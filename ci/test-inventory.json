@@ -2,10 +2,13 @@
   "schema_version": 1,
   "modules": {
     "tests/test_anthropic_batch.py": {
+      "test_adapter_capabilities_reject_an_unrelated_batch_route": {"": []},
       "test_append_aware_snapshot_discards_wal_read_fault": {"[missing-wal]": [], "[short-read]": []},
       "test_async_collection_cancel_closes_stream_and_replays_prefix": {"": []},
       "test_audit_rejects_conflicting_http_header_proof": {"": []},
+      "test_audit_rejects_misbound_durable_mutation_evidence": {"[diagnostic-intent]": [], "[orphan-operation]": [], "[receipt-intent]": []},
       "test_audit_rejects_semantically_misbound_http_diagnostics": {"[missing-header-proof]": [], "[wrong-job]": [], "[wrong-source]": []},
+      "test_audit_v3_codecs_require_integer_versions": {"": []},
       "test_both_resume_routes_deny_v14_without_touching_registry_files": {"[active-wal]": [], "[orphan-wal]": []},
       "test_budget_is_checked_between_rows_from_one_transport_chunk": {"": []},
       "test_buffered_bad_length_is_debited_before_framing_rejection": {"": []},
@@ -38,14 +41,19 @@
       "test_outer_tally_is_independent_of_assessment_validity": {"[errored]": [], "[expired]": [], "[succeeded]": []},
       "test_pending_ready_repair_and_archive": {"": []},
       "test_poll_projects_archive_without_replaying_results": {"[after-eof]": [], "[before-eof]": []},
+      "test_poll_rejects_content_range_and_reports_cleanup_failure": {"": []},
       "test_preparation_rejects_missing_sdk_metadata_before_store_and_client": {"": []},
       "test_preparation_rejects_unqualified_controls_before_store_and_client": {"[account]": [], "[cache]": [], "[native]": [], "[reasoning]": [], "[sampling]": [], "[sdk]": [], "[strict]": [], "[tier]": [], "[tokens]": []},
+      "test_public_anthropic_batch_rejects_mock_options": {"[prepare]": [], "[resume]": []},
       "test_public_remote_controls_fail_before_writer": {"": []},
       "test_ready_rotation_picks_another_shard_after_a_stall_and_restart": {"": []},
       "test_rejection_is_diagnostic_and_never_reposts": {"[full]": [], "[minimal]": []},
       "test_remote_derivative_and_credential_echo_cannot_enter_the_store": {"[full]": [], "[minimal]": []},
       "test_restart_rejects_moving_a_receipt_ahead_of_the_cursor": {"": []},
+      "test_results_wire_rejection_preserves_accepted_create": {"[content-range-close-fails]": [], "[oversized-declaration]": [], "[screened-429]": []},
+      "test_retry_recovery_rejects_changed_child_wire_commitment": {"": []},
       "test_row_screening_preserves_sibling_and_usage": {"[invalid-usage]": [], "[malformed-assessment-json]": []},
+      "test_row_screening_withholds_unattributable_suffix": {"[extra-result-field]": [], "[lone-surrogate]": [], "[non-object-error]": [], "[unknown-key]": []},
       "test_second_shard_cannot_accept_an_already_bound_job": {"": []},
       "test_short_clean_eof_conflicts_with_committed_prefix": {"": []},
       "test_source_failures_do_not_claim_completion": {"[false_length]": [], "[fragmented_frame]": [], "[incomplete_json]": [], "[missing]": [], "[outer_tally]": [], "[over_declared_length]": [], "[over_source]": [], "[stalled_eof]": []},
@@ -55,7 +63,8 @@
       "test_terminal_confirmation_conflict_keeps_committed_rows": {"": []},
       "test_terminal_poll_conflict_preserves_ready_after_stale_prelude": {"": []},
       "test_terminal_receipt_reprojects_once_after_interrupted_poll": {"": []},
-      "test_typed_text_batch_outcome_survives_receipt_replay": {"[max-tokens]": [], "[refusal]": []}
+      "test_typed_text_batch_outcome_survives_receipt_replay": {"[max-tokens]": [], "[refusal]": []},
+      "test_v14_manifest_codec_rejects_wrong_version_or_scope": {"": []}
     },
     "tests/test_anthropic_batch_r.py": {
       "test_actual_anthropic_batch_exports_in_r": {"[full-False]": ["r_interop"], "[minimal-True]": ["r_interop"]}
