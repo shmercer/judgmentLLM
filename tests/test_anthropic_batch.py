@@ -8,9 +8,12 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from contextlib import closing
+from io import BytesIO
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import IO, Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -19,28 +22,39 @@ from judgmentllm import (
     RetrySelection,
     cancel_batch,
     collect_batch,
+    estimate_run,
     export_batch_provenance,
     get_batch_status,
     poll_batch,
     prepare_batch,
+    preview_prompt,
     resume_batch,
     resume_run,
     stop_batch,
     submit_batch,
 )
 from judgmentllm.anthropic_batch_transport import BATCH_PATH
+from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 from judgmentllm.batch_models import (
+    AnthropicBatchHTTPDiagnosticV1,
     AnthropicBatchMemberReceiptV1,
     BatchControlOptionsV1,
 )
 from judgmentllm.evidence.usage import ReportedUsageInput
 from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
 from judgmentllm.execution.native_batch import InvocationBudget
-from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.lifecycle_models import ExecutionPlan, LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError, RunRecord
-from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.native_batch import fact
+from judgmentllm.persistence.ownership import ExecutorOwnership
+from judgmentllm.persistence.repository import (
+    ReadOnlyRepository,
+    RegistrySnapshotChanged,
+    Repository,
+)
+from judgmentllm.results import RubricResult
 from scripts.anthropic_batch_fixture import (
     PRIVATE,
     REJECTION,
@@ -49,6 +63,8 @@ from scripts.anthropic_batch_fixture import (
     installed,
     write_case,
 )
+
+_SOURCE_CURSORS = "kind='cursor' AND json_extract(record_json,'$.position') IS NOT NULL"
 
 
 def records(
@@ -63,6 +79,15 @@ def records(
                 + " ORDER BY fact_seq"
             )
         ]
+
+
+def member_receipts(repo: Repository) -> list[AnthropicBatchMemberReceiptV1]:
+    return [
+        AnthropicBatchMemberReceiptV1.model_validate_json(row[0])
+        for row in repo.connection.execute(
+            "SELECT record_json FROM batch_member_receipts ORDER BY member_key"
+        )
+    ]
 
 
 def ready(root: Path, *, capture: str = "full", count: int = 2) -> Service:
@@ -220,6 +245,130 @@ def test_stream_interrupt_commits_first_short_row_and_replays(
         )
 
 
+def test_committed_prefix_rejects_changed_usage_for_same_member(tmp_path: Path) -> None:
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    with installed(service):
+        initial = collect_batch(
+            "001", store=store, options=BatchControlOptionsV1(max_result_rows=1)
+        )
+    assert initial.outcome == "partial" and initial.batch.missing_members == 1
+    (cursor,) = records(tmp_path, _SOURCE_CURSORS)
+    assert cursor["position"] == 1 and not cursor.get("exhausted", False)
+    with ReadOnlyRepository(store) as repo:
+        (retained,) = member_receipts(repo)
+        prefix = list(repo.iter_results("001"))
+        run_dir = repo.run_directory("001")
+    reference = run_dir / "batch" / "members" / f"{retained.member_key}.json"
+    original_receipt = reference.read_bytes()
+    assert len(prefix) == 2 and all(row.status == "complete" for row in prefix)
+    assert (retained.usage.input_tokens, retained.usage.output_tokens) == (7, 3)
+
+    requests = json.loads(service.body())["requests"]
+    changed, _ = service.result_rows(1, requests, canceled=False)
+    assert changed["custom_id"] == retained.member_key
+    assert changed["result"]["type"] == retained.provider_result == "succeeded"
+    changed["result"]["message"]["usage"]["input_tokens"] = 8
+    service.set("first_wire_row", canonical_bytes(changed).decode())
+    with installed(service):
+        conflict = resume_batch("001", store=store)
+    assert conflict.outcome == "error" and conflict.batch.missing_members == 1
+    assert conflict.collection is not None and conflict.collection.codes == (
+        "source_conflict",
+    )
+    assert conflict.batch.conflicts == 1
+
+    service.set("first_wire_row", None)
+    with installed(Service(service.path)):
+        resumed = resume_batch("001", store=store)
+    assert resumed.outcome == "error" and resumed.collection == conflict.collection
+    assert resumed.batch == conflict.batch
+    assert records(tmp_path, _SOURCE_CURSORS) == [cursor]
+    assert reference.read_bytes() == original_receipt
+    with ReadOnlyRepository(store) as repo:
+        assert member_receipts(repo) == [retained]
+        assert list(repo.iter_results("001")) == prefix
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 1
+        )
+    events = service.events()
+    assert events.count(("GET", BATCH_PATH + "/msgbatch_1/results")) == 2
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+
+
+def test_stream_context_exit_failure_retains_prefix_for_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from anthropic import AsyncAPIResponse
+    from anthropic._response import AsyncResponseContextManager
+
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    service.set("interrupt", True)
+    context_type = cast(
+        type[AsyncResponseContextManager[AsyncAPIResponse[object]]],
+        AsyncResponseContextManager,
+    )
+    original_exit = context_type.__aexit__
+    injected = False
+
+    async def fail_after_exit(
+        context: AsyncResponseContextManager[AsyncAPIResponse[object]],
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        nonlocal injected
+        await original_exit(context, exc_type, exc, traceback)
+        if not injected:
+            assert service.events().count(("CLOSE", "/results")) == 1
+            injected = True
+            raise OSError("synthetic failure after SDK results-context exit")
+
+    with installed(service), monkeypatch.context() as fault:
+        fault.setattr(context_type, "__aexit__", fail_after_exit)
+        with pytest.raises(
+            LifecycleError, match="durable run integrity or storage operation failed"
+        ):
+            collect_batch(
+                "001", store=store, options=BatchControlOptionsV1(max_result_rows=2)
+            )
+    assert injected
+    content = [row for row in records(tmp_path) if row["stage"] == "results_content"]
+    assert [(row["phase"], row["interruption"]) for row in content] == [
+        ("headers", None),
+        ("completion", "cleanup_failed"),
+    ]
+    (cursor,) = records(tmp_path, _SOURCE_CURSORS)
+    assert cursor["position"] == 1 and not cursor.get("exhausted", False)
+    with ReadOnlyRepository(store) as repo:
+        (retained,) = member_receipts(repo)
+        prefix = list(repo.iter_results("001"))
+    assert retained.source_position == 0 and len(prefix) == 2
+
+    service.set("interrupt", False)
+    with installed(Service(service.path)):
+        report = resume_batch("001", store=store)
+    assert report.outcome == "ok" and not report.batch.recovery_required
+    final_cursor = records(tmp_path, _SOURCE_CURSORS)[-1]
+    assert final_cursor["position"] == 2 and final_cursor["exhausted"] is True
+    with ReadOnlyRepository(store) as repo:
+        receipts = member_receipts(repo)
+        results = list(repo.iter_results("001"))
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 2
+        )
+    assert len(results) == 4 and results[:2] == prefix and retained in receipts
+    assert [(r.usage.input_tokens, r.usage.output_tokens) for r in receipts] == [
+        (7, 3)
+    ] * 2
+    events = service.events()
+    assert events.count(("GET", BATCH_PATH + "/msgbatch_1/results")) == 2
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+
+
 @pytest.mark.parametrize("fault", ["unsafe", "oversized"])
 def test_hidden_prelude_is_bounded_before_content_admission(
     tmp_path: Path, fault: str
@@ -237,6 +386,117 @@ def test_hidden_prelude_is_bounded_before_content_admission(
         entry["code"] != "admitted"
         for entry in records(tmp_path, "entity_id LIKE 'anthropic-admission:%'")
     )
+
+
+def test_hidden_prelude_pending_url_does_not_admit_content(tmp_path: Path) -> None:
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    job_path = BATCH_PATH + "/msgbatch_1"
+    before = len(service.events())
+    service.set("pending_url", True)
+    with installed(service):
+        blocked = collect_batch("001", store=store)
+    assert blocked.outcome == "partial" and blocked.batch.missing_members == 2
+    assert blocked.collection is not None and blocked.collection.pending_sources == 1
+    assert service.events()[before:] == [("GET", job_path)]
+    assert not records(tmp_path, "entity_id LIKE 'anthropic-admission:%'")
+
+    service.set("pending_url", False)
+    with installed(service):
+        recovered = collect_batch("001", store=store)
+    assert recovered.outcome == "ok" and not recovered.batch.recovery_required
+    assert service.events().count(("GET", job_path + "/results")) == 1
+    assert service.events().count(("POST", BATCH_PATH)) == 1
+
+
+@pytest.mark.parametrize(
+    ("fault", "status", "interruption", "code"),
+    [
+        pytest.param(
+            "buffered-over-cap",
+            200,
+            "body_limit",
+            "source_limit",
+            id="buffered-over-cap",
+        ),
+        pytest.param(
+            "invalid-timestamp",
+            200,
+            "unsafe_response",
+            "unsafe_metadata",
+            id="invalid-timestamp",
+        ),
+        pytest.param(
+            "malformed-http-error",
+            400,
+            "unsafe_response",
+            "unsafe_metadata",
+            id="malformed-http-error",
+        ),
+    ],
+)
+def test_hidden_prelude_rejects_invalid_response_before_admission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    status: int,
+    interruption: str,
+    code: str,
+) -> None:
+    from httpx2 import Request, Response
+
+    service = ready(tmp_path)
+    job_path = BATCH_PATH + "/msgbatch_1"
+    prior_events = service.events()
+    requests = json.loads(service.body())["requests"]
+    metadata = service.metadata(1, requests, "ended", False)
+    if fault == "invalid-timestamp":
+        metadata["ended_at"] = "2026-11-01T01:00:00"
+    body = canonical_bytes(metadata)
+    if fault == "buffered-over-cap":
+        body = body.ljust(1_048_577, b" ")
+    elif fault == "malformed-http-error":
+        body = REJECTION[:-1]
+    respond = service.request
+
+    async def reject_prelude(request: Request) -> Response:
+        if (request.method, request.url.path) != ("GET", job_path):
+            return await respond(request)
+        service.record("GET", job_path)
+        return Response(
+            status,
+            content=body,
+            headers={"content-type": "application/json", "request-id": "req_fixture"},
+        )
+
+    monkeypatch.setattr(service, "request", reject_prelude)
+    with installed(service):
+        blocked = collect_batch("001", store=tmp_path / "store")
+    assert blocked.outcome == "error" and blocked.batch.missing_members == 2
+    assert blocked.collection is not None and blocked.collection.codes == (code,)
+    events = service.events()
+    assert events == prior_events + [("GET", job_path)]
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+    assert not records(tmp_path, _SOURCE_CURSORS)
+    (admission,) = records(tmp_path, "entity_id LIKE 'anthropic-admission:%'")
+    assert admission["code"] == code
+    assert admission["frontier"] == admission["stalls"] == 0
+
+    header, completion = [
+        row for row in records(tmp_path) if row["stage"].startswith("results_")
+    ]
+    for row, phase in ((header, "headers"), (completion, "completion")):
+        assert (row["stage"], row["phase"]) == ("results_prelude", phase)
+        assert (row["http_status"], row["request_id"]) == (status, "req_fixture")
+        assert row["job_id"] == "msgbatch_1" and row["source_id"]
+    assert completion["call_id"] == header["call_id"]
+    assert completion["headers_sha256"] == bytes_digest(canonical_bytes(header))
+    assert (completion["interruption"], completion["disposition"]) == (
+        interruption,
+        "withheld",
+    )
+    assert completion["error_type"] is None and completion["body"] is None
+    assert_private(tmp_path, extra=(body,))
 
 
 @pytest.mark.parametrize(
@@ -591,6 +851,84 @@ def test_control_probe_rejects_wal_growth_with_a_rewritten_prefix(
     assert samples >= 2 and not (store / "registry.sqlite3-shm").exists()
 
 
+@pytest.mark.parametrize("fault", ["short-read", "missing-wal"])
+def test_append_aware_snapshot_discards_wal_read_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    original = tmp_path / "original"
+    run = RunRecord(
+        run_id="001",
+        task_kind="rubric",
+        provider="mock",
+        endpoint="synthetic",
+        model="synthetic",
+    )
+    with Repository(original) as writer:
+        writer.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer.create_run(run)
+        store = copy_with_orphan_wal(original, tmp_path / "store").resolve()
+
+    database = store / "registry.sqlite3"
+    wal = store / "registry.sqlite3-wal"
+    scratch = tmp_path / "snapshots"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    def snapshot() -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in store.rglob("*") if path.is_file()}
+
+    before = snapshot()
+    wal_size = len(before[wal])
+    assert wal_size > 1
+    opened = False
+    bytes_read = 0
+    original_open = Path.open
+
+    class ShortWal(BytesIO):
+        def read(self, size: int | None = -1, /) -> bytes:
+            nonlocal bytes_read
+            assert size is not None and 0 < size <= 65_536
+            chunk = super().read(size)
+            bytes_read += len(chunk)
+            return chunk
+
+    def faulted_open(
+        path: Path, mode: str = "r", *args: Any, **kwargs: Any
+    ) -> IO[Any]:
+        nonlocal opened
+        if path != wal or mode != "rb":
+            return original_open(path, mode, *args, **kwargs)
+        opened = True
+        (private,) = scratch.iterdir()
+        assert (private / database.name).read_bytes() == before[database]
+        if fault == "missing-wal":
+            raise FileNotFoundError("synthetic WAL vanished during open")
+        with original_open(path, "rb") as source:
+            return ShortWal(source.read(1))
+
+    with monkeypatch.context() as read_fault:
+        read_fault.setattr(Path, "open", faulted_open)
+        with (
+            pytest.raises(
+                RegistrySnapshotChanged, match="registry changed during inspection"
+            ),
+            ReadOnlyRepository(store, preserve_files=True, allow_wal_appends=True),
+        ):
+            pytest.fail("WAL read fault unexpectedly yielded a registry")
+    assert opened
+    if fault == "short-read":
+        assert 0 < bytes_read < wal_size
+    else:
+        assert bytes_read == 0
+    assert not list(scratch.iterdir()) and snapshot() == before
+
+    with ReadOnlyRepository(store, preserve_files=True, allow_wal_appends=True) as repo:
+        path = Path(repo.connection.execute("PRAGMA database_list").fetchone()[2])
+        assert path.resolve().parent.parent == scratch.resolve()
+        assert repo.get_run("001") == run
+    assert not list(scratch.iterdir()) and snapshot() == before
+
+
 @pytest.mark.parametrize(
     "selection",
     [
@@ -678,6 +1016,60 @@ def test_offline_auto_seals_the_requested_model_and_cap(tmp_path: Path) -> None:
         body = row["params"]
         assert body["model"] == config["model"] and body["max_tokens"] == 128000
         assert not {"output_config", "thinking", "temperature", "top_p"} & body.keys()
+
+
+def test_offline_batch_estimate_and_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = write_case(tmp_path / "case", capture="minimal")
+    service = Service(config.parent / "service.sqlite")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setenv("JUDGMENTLLM_RUN_HOME", str(tmp_path / "unexpected-store"))
+    monkeypatch.chdir(tmp_path)
+
+    def snapshot() -> dict[Path, bytes | None]:
+        return {
+            path: path.read_bytes() if path.is_file() else None
+            for path in tmp_path.rglob("*")
+        }
+
+    before = snapshot()
+    with (
+        installed(service),
+        patch(
+            "judgmentllm.providers.anthropic._resolve_credentials",
+            side_effect=AssertionError("credential lookup"),
+        ) as credentials,
+        patch(
+            "anthropic.AsyncAnthropic.__init__",
+            side_effect=AssertionError("client constructed"),
+        ) as client,
+    ):
+        plan = estimate_run(config)
+        rendered = preview_prompt(config, item_id="001", trait_id="01")
+    credentials.assert_not_called()
+    client.assert_not_called()
+    assert service.events() == []
+    assert snapshot() == before
+
+    assert isinstance(plan, ExecutionPlan)
+    assert (plan.response_count, plan.logical_tasks, plan.requests) == (2, 4, 2)
+    assert plan.trait_groups == (("01", "02"),)
+    assert plan.capabilities is not None
+    assert plan.capabilities.modes == ("batch_native",)
+    assert plan.cache_policy == "off"
+    assert plan.pricing == "unknown" and plan.estimated_cost is None
+    assert "Synthetic café sample" not in plan.model_dump_json()
+    assert isinstance(rendered, RenderedAnthropicPromptV1)
+    assert rendered.renderer_version == 3
+    commitment = rendered.output_commitment
+    assert commitment.scope.model == "claude-sonnet-4-6"
+    assert commitment.selection.mechanism == "text"
+    assert commitment.request_policy.service_tier == "standard_only"
+    assert "Synthetic café sample 1" in rendered.text
+    assert "Synthetic café sample 2" not in rendered.text
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])
@@ -1125,6 +1517,85 @@ def test_named_audit_reopen_verifies_retained_diagnostic_body(tmp_path: Path) ->
         export_batch_provenance("001", store=store, bundle_id=audit.manifest.bundle_id)
 
 
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        pytest.param(
+            "job_id", "Anthropic Batch HTTP diagnostic job differs", id="wrong-job"
+        ),
+        pytest.param(
+            "source_id",
+            "Anthropic Batch HTTP diagnostic source differs",
+            id="wrong-source",
+        ),
+        pytest.param(
+            "headers_sha256",
+            "Anthropic Batch HTTP diagnostic lacks its headers",
+            id="missing-header-proof",
+        ),
+    ],
+)
+def test_audit_rejects_semantically_misbound_http_diagnostics(
+    tmp_path: Path, fault: str, message: str
+) -> None:
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    service.set("request_id", "req_" + SECRET)
+    with installed(service):
+        assert collect_batch("001", store=store).outcome == "ok"
+    original = export_batch_provenance("001", store=store)
+    path = Path(original.manifest_path)
+    artifacts = ArtifactStore(path.parents[2], create=False)
+    files = original.manifest.files
+    before = tuple(artifacts.read(file.artifact) for file in files)
+
+    evidence = records(tmp_path)
+    payload = next(
+        row
+        for row in evidence
+        if row["stage"] == "results_prelude" and row["phase"] == "completion"
+    ).copy()
+    if fault == "job_id":
+        payload[fault] = "msgbatch_other"
+    elif fault == "source_id":
+        payload[fault] = bytes_digest(b"unrelated synthetic Batch source")
+    else:
+        # The digest authenticates a real header from a different physical call.
+        content_header = next(
+            row
+            for row in evidence
+            if row["stage"] == "results_content" and row["phase"] == "headers"
+        )
+        payload[fault] = bytes_digest(canonical_bytes(content_header))
+    diagnostic = AnthropicBatchHTTPDiagnosticV1.model_validate(payload)
+    with Repository(store) as repo, ExecutorOwnership(repo, "001") as owner:
+        assert owner.owner is not None
+        fact(
+            repo,
+            "001",
+            owner.owner.token,
+            "status",
+            "anthropic-http:" + diagnostic.call_id,
+            diagnostic,
+        )
+
+    with pytest.raises(
+        LifecycleError, match="^durable run integrity or storage operation failed$"
+    ) as error:
+        export_batch_provenance("001", store=store)
+    assert isinstance(error.value.__context__, IntegrityError)
+    assert error.value.__context__.args == (message,)
+    assert set(path.parent.glob("*.json")) == {path}
+    assert (
+        export_batch_provenance(
+            "001", store=store, bundle_id=original.manifest.bundle_id
+        )
+        == original
+    )
+    assert tuple(artifacts.read(file.artifact) for file in files) == before
+    assert_private(tmp_path)
+
+
 @pytest.mark.parametrize("first", ["errored", "expired", "succeeded"])
 def test_outer_tally_is_independent_of_assessment_validity(
     tmp_path: Path, first: str
@@ -1156,6 +1627,92 @@ def test_outer_tally_is_independent_of_assessment_validity(
     assert service.events().count(("POST", BATCH_PATH)) == 1
 
 
+@pytest.mark.parametrize("fault", ["invalid-usage", "malformed-assessment-json"])
+def test_row_screening_preserves_sibling_and_usage(
+    tmp_path: Path, fault: str
+) -> None:
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    requests = json.loads(service.body())["requests"]
+    affected, sibling = service.result_rows(1, requests, canceled=False)
+    message = affected["result"]["message"]
+    invalid_usage = fault == "invalid-usage"
+    if invalid_usage:
+        message["usage"]["input_tokens"] = -1
+    else:
+        message["content"][0]["text"] = '{"scores":'
+    service.set("first_wire_row", canonical_bytes(affected).decode())
+
+    with installed(service):
+        first = collect_batch(
+            "001", store=store, options=BatchControlOptionsV1(max_result_rows=1)
+        )
+    assert first.outcome == "partial" and first.batch.missing_members == 1
+    with ReadOnlyRepository(store) as repo:
+        (retained,) = member_receipts(repo)
+        affected_results = repo.get_results_for_attempt(
+            "001", retained.identity.attempt_id
+        )
+    assert retained.member_key == affected["custom_id"]
+    assert retained.provider_result == "succeeded" and retained.kind == "response"
+    expected_result = (
+        ("complete", None, "middle", 2)
+        if invalid_usage
+        else ("invalid", "invalid_output", None, None)
+    )
+    assert len(affected_results) == 2
+    for row in affected_results:
+        assert isinstance(row, RubricResult)
+        assert (
+            row.status,
+            row.error_kind,
+            row.category_label,
+            row.primary_score,
+        ) == expected_result
+    assert (retained.usage.input_tokens, retained.usage.output_tokens) == (
+        (None, None) if invalid_usage else (7, 3)
+    )
+    assert retained.usage.usage_source == (
+        "unknown" if invalid_usage else "anthropic.messages.usage"
+    )
+    assert retained.disposition == ("redacted" if invalid_usage else "exact")
+    assert (retained.original is None) == invalid_usage
+
+    with installed(Service(service.path)):
+        final = resume_batch("001", store=store)
+    assert final.outcome == "ok" and not final.batch.recovery_required
+    assert final.batch.missing_members == 0
+    cursor = records(tmp_path, _SOURCE_CURSORS)[-1]
+    assert cursor["exhausted"] and cursor["position"] == 2
+    with ReadOnlyRepository(store) as repo:
+        receipts = {entry.member_key: entry for entry in member_receipts(repo)}
+        assert set(receipts) == {affected["custom_id"], sibling["custom_id"]}
+        assert receipts[affected["custom_id"]] == retained
+        accepted = receipts[sibling["custom_id"]]
+        assert accepted.provider_result == "succeeded" and accepted.kind == "response"
+        assert (accepted.usage.input_tokens, accepted.usage.output_tokens) == (7, 3)
+        assert (
+            repo.get_results_for_attempt("001", retained.identity.attempt_id)
+            == affected_results
+        )
+        successful = repo.get_results_for_attempt("001", accepted.identity.attempt_id)
+        assert len(successful) == 2
+        for row in successful:
+            assert isinstance(row, RubricResult)
+            assert (row.status, row.category_label, row.primary_score) == (
+                "complete",
+                "middle",
+                2,
+            )
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 2
+        )
+    events = service.events()
+    assert events.count(("GET", BATCH_PATH + "/msgbatch_1/results")) == 2
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+
+
 def test_pending_ready_repair_and_archive(tmp_path: Path) -> None:
     config = write_case(tmp_path, capture="full")
     store = tmp_path / "store"
@@ -1178,6 +1735,235 @@ def test_pending_ready_repair_and_archive(tmp_path: Path) -> None:
         "source_unavailable",
     )
     assert not any(p.endswith("/results") for m, p in service.events() if m == "GET")
+
+
+@pytest.mark.parametrize(
+    "exhausted",
+    [pytest.param(False, id="before-eof"), pytest.param(True, id="after-eof")],
+)
+def test_poll_projects_archive_without_replaying_results(
+    tmp_path: Path, exhausted: bool
+) -> None:
+    store = tmp_path / "store"
+    service = ready(tmp_path)
+    options = None if exhausted else BatchControlOptionsV1(max_result_rows=1)
+    with installed(service):
+        collected = collect_batch("001", store=store, options=options)
+    members = 2 if exhausted else 1
+    assert collected.outcome == ("ok" if exhausted else "partial")
+    assert collected.batch.missing_members == 2 - members
+    cursors = records(tmp_path, _SOURCE_CURSORS)
+    assert cursors[-1]["position"] == members
+    assert cursors[-1].get("exhausted", False) == exhausted
+    admission_where = "entity_id LIKE 'anthropic-admission:%'"
+    admitted = records(tmp_path, admission_where)
+    with ReadOnlyRepository(store) as repo:
+        receipts = member_receipts(repo)
+        results = list(repo.iter_results("001"))
+    assert len(results) == 2 * members
+    assert all(row.status == "complete" for row in results)
+    assert [(r.usage.input_tokens, r.usage.output_tokens) for r in receipts] == [
+        (7, 3)
+    ] * members
+
+    service.set("archived", True)
+    service.set("pending_url", True)
+    with installed(service):
+        archived = poll_batch("001", store=store)
+    (projection,) = records(
+        tmp_path,
+        "kind='status' AND json_extract(record_json,'$.archived_at') IS NOT NULL",
+    )
+    assert projection["submission_id"] == receipts[0].identity.submission_id
+    assert projection["remote_id"] == "msgbatch_1"
+    assert projection["provider_state"] == "ended"
+    assert projection["archived_at"] == "2026-11-03T01:00:00Z"
+    assert projection["results_url"] is None
+    assert archived.outcome == ("ok" if exhausted else "error")
+    assert archived.batch.missing_members == 2 - members
+    assert archived.batch.recovery_required == (not exhausted)
+    assert archived.collection is not None
+    assert archived.collection.pending_sources == 0
+    assert archived.collection.failed_sources == (0 if exhausted else 1)
+    assert archived.collection.codes == (() if exhausted else ("source_unavailable",))
+    admissions = records(tmp_path, admission_where)
+    if exhausted:
+        assert admissions == admitted
+    else:
+        assert admissions[:-1] == admitted
+        assert admissions[-1]["code"] == "source_unavailable"
+        assert admissions[-1]["frontier"] == members
+
+    with installed(Service(service.path)):
+        resumed = resume_batch("001", store=store)
+    assert resumed.outcome == archived.outcome
+    assert resumed.batch == archived.batch and resumed.collection == archived.collection
+    assert records(tmp_path, _SOURCE_CURSORS) == cursors
+    assert records(tmp_path, admission_where) == admissions
+    with ReadOnlyRepository(store) as repo:
+        assert member_receipts(repo) == receipts
+        assert list(repo.iter_results("001")) == results
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == members
+        )
+    events = service.events()
+    assert events.count(("GET", BATCH_PATH + "/msgbatch_1/results")) == 1
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+
+
+def test_terminal_confirmation_conflict_keeps_committed_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    original_metadata = service.metadata
+    committed = 0
+    metadata_frontiers: list[int] = []
+
+    def count_committed(stage: str, _identity: str) -> None:
+        nonlocal committed
+        if stage == "after_batch_cursor":
+            committed += 1
+
+    def change_confirmation(
+        ordinal: int, requests: list[dict[str, Any]], status: str, canceled: bool
+    ) -> dict[str, Any]:
+        document = original_metadata(ordinal, requests, status, canceled)
+        metadata_frontiers.append(committed)
+        if committed == 2:
+            document["ended_at"] = "2026-11-01T01:00:01Z"
+        return document
+
+    with installed(service), monkeypatch.context() as fault:
+        fault.setattr(service, "metadata", change_confirmation)
+        report = collect_batch("001", store=store, _fault=count_committed)
+    assert metadata_frontiers == [0, 2]
+    completions = [
+        (row["stage"], row["interruption"])
+        for row in records(tmp_path)
+        if row["phase"] == "completion" and row["stage"].startswith("results_")
+    ]
+    assert completions == [
+        ("results_prelude", None),
+        ("results_content", None),
+        ("results_confirmation", "unsafe_response"),
+    ]
+    assert report.outcome == "error" and report.batch.missing_members == 0
+    assert report.collection is not None and report.collection.codes == (
+        "source_conflict",
+    )
+    cursors = records(tmp_path, _SOURCE_CURSORS)
+    assert [row["position"] for row in cursors] == [1, 2]
+    assert not any(row.get("exhausted", False) for row in cursors)
+    selection = "entity_id='anthropic-selection'"
+    selected = records(tmp_path, selection)
+    assert len(selected) == 1
+    with ReadOnlyRepository(store) as repo:
+        receipts = member_receipts(repo)
+        results = list(repo.iter_results("001"))
+    assert len(results) == 4
+    assert [(r.usage.input_tokens, r.usage.output_tokens) for r in receipts] == [
+        (7, 3)
+    ] * 2
+
+    with installed(Service(service.path)):
+        resumed = resume_batch("001", store=store)
+    assert resumed.outcome == "error" and resumed.collection == report.collection
+    assert records(tmp_path, selection) == selected
+    assert records(tmp_path, _SOURCE_CURSORS) == cursors
+    with ReadOnlyRepository(store) as repo:
+        assert member_receipts(repo) == receipts
+        assert list(repo.iter_results("001")) == results
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 2
+        )
+    events = service.events()
+    assert events.count(("GET", BATCH_PATH + "/msgbatch_1/results")) == 1
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+
+
+def test_terminal_receipt_reprojects_once_after_interrupted_poll(
+    tmp_path: Path,
+) -> None:
+    config = write_case(tmp_path, capture="full")
+    store = tmp_path / "store"
+    service = Service(tmp_path / "service.sqlite")
+    prepare_batch(config, store=store, run_id="001")
+    with installed(service):
+        assert submit_batch("001", store=store).outcome == "ok"
+    stopped = child(tmp_path, "poll", "after_anthropic_terminal_receipt")
+    assert stopped.returncode == 77, stopped.stderr
+    projection = "kind='cursor' AND entity_id LIKE 'anthropic-ready:%'"
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        (reference,) = (repo.run_directory("001") / "batch/anthropic-terminal").glob(
+            "*.json"
+        )
+        pending = reference.read_bytes()
+    assert not records(tmp_path, projection)
+    service.set("archived", True)
+    with installed(Service(service.path)):
+        recovered = collect_batch("001", store=store)
+    assert recovered.batch.missing_members == 2
+    (repaired,) = records(tmp_path, projection)
+    assert canonical_bytes(repaired) == pending
+    state = get_batch_status("001", store=store)
+    assert state.collection is not None and state.collection.codes == (
+        "source_unavailable",
+    )
+    assert not any(p.endswith("/results") for m, p in service.events() if m == "GET")
+    assert service.events().count(("POST", BATCH_PATH)) == 1
+
+
+def test_cancel_acknowledgment_is_bound_to_post(tmp_path: Path) -> None:
+    config = write_case(tmp_path, capture="minimal")
+    store = tmp_path / "store"
+    service = Service(tmp_path / "service.sqlite")
+    prepare_batch(config, store=store, run_id="001")
+    with installed(service):
+        assert submit_batch("001", store=store).outcome == "ok"
+        canceled = cancel_batch("001", store=store)
+    assert canceled.batch.cancel_all and canceled.batch.unresolved_operations == 0
+    (receipt,) = records(
+        tmp_path,
+        "kind='operation' AND entity_id IN "
+        "(SELECT instance_id FROM batch_operations WHERE kind='cancel')",
+    )
+    assert (receipt["outcome"], receipt["remote_id"]) == ("accepted", "msgbatch_1")
+    (completion,) = [
+        row
+        for row in records(tmp_path)
+        if row["stage"] == "cancel" and row["phase"] == "completion"
+    ]
+    assert (completion["intent_id"], completion["job_id"]) == (
+        receipt["instance_id"],
+        receipt["remote_id"],
+    )
+    assert completion["http_status"] == 200 and completion["interruption"] is None
+
+    with installed(Service(service.path)):
+        resumed = resume_batch("001", store=store)
+    assert resumed.batch.unresolved_operations == resumed.batch.missing_members == 0
+    assert not records(tmp_path, "entity_id LIKE 'anthropic-cancel:%'")
+    assert service.events().count(("POST", BATCH_PATH)) == 1
+    assert service.events().count(("POST", BATCH_PATH + "/msgbatch_1/cancel")) == 1
+    with ReadOnlyRepository(store) as repo:
+        path = repo.run_directory("001") / "batch/operations"
+        reference = path / f"{receipt['instance_id']}.json"
+        assert reference.read_bytes() == canonical_bytes(receipt)
+        members = [
+            AnthropicBatchMemberReceiptV1.model_validate_json(row[0])
+            for row in repo.connection.execute(
+                "SELECT record_json FROM batch_member_receipts"
+            )
+        ]
+    assert sorted(member.kind for member in members) == [
+        "confirmed_cancellation",
+        "response",
+    ]
+    assert sum(member.usage.input_tokens or 0 for member in members) == 7
+    assert sum(member.usage.output_tokens or 0 for member in members) == 3
 
 
 def test_cancel_read_does_not_create_post_receipt(tmp_path: Path) -> None:
@@ -1286,6 +2072,7 @@ def test_only_three_admitted_replays_without_progress(tmp_path: Path) -> None:
     [
         "over_source",
         "false_length",
+        "over_declared_length",
         "fragmented_frame",
         "incomplete_json",
         "outer_tally",
@@ -1300,6 +2087,9 @@ def test_source_failures_do_not_claim_completion(tmp_path: Path, fault: str) -> 
         service.set("frame_size", [1_048_576] * 8 + [1024])
     elif fault == "false_length":
         service.set("declared_length", 65_536)
+    elif fault == "over_declared_length":
+        service.set("frame_size", [1024, 1024])
+        service.set("declared_length", 2047)
     elif fault == "fragmented_frame":
         service.set("frame_size", [1_048_577, 1024])
         service.set("fragment_bytes", 33_147)
@@ -1324,11 +2114,11 @@ def test_source_failures_do_not_claim_completion(tmp_path: Path, fault: str) -> 
         state = collect_batch("001", store=tmp_path / "store", options=options)
     assert state.batch.recovery_required
     assert service.events().count(("POST", BATCH_PATH)) == 1
-    if fault in ("incomplete_json", "outer_tally"):
+    if fault in ("incomplete_json", "outer_tally", "over_declared_length"):
         assert state.batch.missing_members == 1
         assert state.collection is not None
         assert state.collection.codes == (
-            "source_framing" if fault == "incomplete_json" else "source_conflict",
+            "source_conflict" if fault == "outer_tally" else "source_framing",
         )
     assert any(
         row["exhausted"]
