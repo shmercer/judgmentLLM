@@ -35,7 +35,7 @@ from judgmentllm import (
     stop_batch,
     submit_batch,
 )
-from judgmentllm.anthropic_batch_transport import BATCH_PATH
+from judgmentllm.anthropic_batch_transport import BATCH_ORIGIN, BATCH_PATH
 from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 from judgmentllm.batch_models import (
     AnthropicBatchHTTPDiagnosticV1,
@@ -687,6 +687,110 @@ def test_hidden_prelude_rejects_invalid_response_before_admission(
     assert_private(tmp_path, extra=(body,))
 
 
+@pytest.mark.parametrize("fault", ["credential-echo", "wrong-job", "wrong-count"])
+def test_hidden_prelude_rejects_misbound_job_before_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+) -> None:
+    from httpx2 import Request, Response
+
+    store = tmp_path / "store"
+    service = ready(tmp_path)
+    job_path = BATCH_PATH + "/msgbatch_1"
+    before = service.events()
+    seal = "kind='operation' OR entity_id LIKE 'anthropic-ready:%'"
+    create, ready_fact = records(tmp_path, seal)
+    requests = json.loads(service.body())["requests"]
+    metadata = service.metadata(1, requests, "ended", False)
+    echo = "sk-ant-synthetic-prelude-canary"
+    if fault == "credential-echo":
+        metadata["debug_detail"] = echo
+    elif fault == "wrong-job":
+        metadata["id"] = "msgbatch_other"
+        metadata["results_url"] = f"{BATCH_ORIGIN}{BATCH_PATH}/msgbatch_other/results"
+    else:
+        counts = metadata["request_counts"]
+        assert counts["processing"] == 0 and counts["succeeded"] == len(requests)
+        counts["succeeded"] += 1
+    body = canonical_bytes(metadata)
+    respond = service.request
+
+    class ObservedParts(Parts):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            self.service.record("READ", self.path)
+            async for part in super().__aiter__():
+                yield part
+
+    async def reply(request: Request) -> Response:
+        response = await respond(request)
+        if (request.method, request.url.path) != ("GET", job_path):
+            return response
+        assert response.status_code == 200 and response.is_closed
+        headers = response.headers.copy()
+        headers["content-length"] = str(len(body))
+        return Response(
+            200,
+            headers=headers,
+            stream=ObservedParts(service, [body], False, path=job_path),
+        )
+
+    monkeypatch.setattr(service, "request", reply)
+    with installed(service), caplog.at_level(logging.DEBUG):
+        blocked = collect_batch("001", store=store)
+    assert blocked.outcome == "error" and blocked.batch.missing_members == 2
+    assert blocked.batch.accepted_jobs == 1 and blocked.batch.unresolved_operations == 0
+    assert blocked.collection is not None and blocked.collection.codes == (
+        "unsafe_metadata",
+    )
+    events = service.events()
+    assert events == before + [
+        ("GET", job_path),
+        ("READ", job_path),
+        ("CLOSE", job_path),
+    ]
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+    assert not records(tmp_path, _SOURCE_CURSORS)
+    assert records(tmp_path, seal) == [create, ready_fact]
+    with ReadOnlyRepository(store) as repo:
+        accepted = repo.get_submission("001", create["instance_id"])
+        assert accepted.certainty == "accepted"
+        assert accepted.remote_id == create["remote_id"] == "msgbatch_1"
+        assert not member_receipts(repo)
+    (failure,) = records(tmp_path, "entity_id LIKE 'anthropic-admission:%'")
+    assert (failure["code"], failure["frontier"], failure["stalls"]) == (
+        "unsafe_metadata",
+        0,
+        0,
+    )
+    header, completion = [
+        row for row in records(tmp_path) if row["stage"].startswith("results_")
+    ]
+    assert (header["stage"], header["phase"]) == ("results_prelude", "headers")
+    assert (completion["stage"], completion["phase"]) == (
+        "results_prelude",
+        "completion",
+    )
+    assert completion["headers_sha256"] == bytes_digest(canonical_bytes(header))
+    assert (
+        completion["http_status"],
+        completion["job_id"],
+        completion["source_id"],
+    ) == (
+        200,
+        create["remote_id"],
+        ready_fact["source_id"],
+    )
+    assert (completion["interruption"], completion["disposition"]) == (
+        "unsafe_response",
+        "withheld",
+    )
+    assert completion["body"] is None
+    assert echo not in caplog.text and bytes_digest(echo.encode()) not in caplog.text
+    assert_private(tmp_path, extra=(echo.encode(), body))
+
+
 @pytest.mark.parametrize(
     ("status", "headers"),
     [
@@ -754,6 +858,100 @@ def test_buffered_bad_length_is_debited_before_framing_rejection(
     requests = json.loads(service.body())["requests"]
     prelude = Response(200, json=service.metadata(1, requests, "ended", False))
     assert charged == [len(prelude.content), 2048]
+
+
+@pytest.mark.parametrize(
+    "ordinary_poll",
+    [
+        pytest.param(True, id="poll-numeric-length-mismatch"),
+        pytest.param(False, id="well-framed-buffered-results"),
+    ],
+)
+def test_buffered_response_framing_failures_preserve_accepted_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ordinary_poll: bool
+) -> None:
+    from httpx2 import Request, Response
+
+    store = tmp_path / "store"
+    service = ready(tmp_path)
+    service.set("buffer_result", not ordinary_poll)
+    job_path = BATCH_PATH + "/msgbatch_1"
+    results_path = job_path + "/results"
+    target = job_path if ordinary_poll else results_path
+    stage = "poll" if ordinary_poll else "results_content"
+    before = service.events()
+    prior_diagnostics = len(records(tmp_path))
+    seal = "kind='operation' OR entity_id LIKE 'anthropic-ready:%'"
+    create, ready_fact = records(tmp_path, seal)
+    requests = json.loads(service.body())["requests"]
+    respond = service.request
+    response_calls: list[str] = []
+
+    class ObservedResponse(Response):
+        async def aread(self) -> bytes:
+            response_calls.append("read")
+            return await super().aread()
+
+        async def aclose(self) -> None:
+            response_calls.append("close")
+            await super().aclose()
+
+    async def reply(request: Request) -> Response:
+        response = await respond(request)
+        if (request.method, request.url.path) != ("GET", target):
+            return response
+        assert response.status_code == 200
+        assert response.is_stream_consumed and response.is_closed
+        body = response.content
+        assert 0 < len(body) < 1_048_576
+        headers = response.headers.copy()
+        assert headers.get_list("content-length") == [str(len(body))]
+        assert "content-range" not in headers and "transfer-encoding" not in headers
+        if ordinary_poll:
+            assert json.loads(body) == service.metadata(1, requests, "ended", False)
+            headers["content-length"] = str(len(body) + 1)
+        else:
+            assert body.endswith(b"\n")
+            rows = [json.loads(line) for line in body.splitlines()]
+            assert rows == service.result_rows(1, requests, canceled=False)
+        return ObservedResponse(200, content=body, headers=headers)
+
+    monkeypatch.setattr(service, "request", reply)
+    action = poll_batch if ordinary_poll else collect_batch
+    with installed(service):
+        blocked = action("001", store=store)
+    assert blocked.batch.missing_members == 2 and blocked.batch.accepted_jobs == 1
+    assert blocked.batch.unresolved_operations == 0 and blocked.collection is not None
+    admissions = records(tmp_path, "entity_id LIKE 'anthropic-admission:%'")
+    events = service.events()
+    if ordinary_poll:
+        assert blocked.outcome == "partial" and blocked.collection.codes == ()
+        assert blocked.collection.pending_sources == 1
+        assert not admissions
+        assert events == before + [("GET", job_path)]
+    else:
+        assert blocked.outcome == "error"
+        assert blocked.collection.codes == ("source_framing",)
+        assert [row["code"] for row in admissions] == ["admitted", "source_framing"]
+        assert events == before + [("GET", job_path), ("GET", results_path)]
+    assert response_calls == ["close"]
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+    assert not records(tmp_path, _SOURCE_CURSORS)
+    assert records(tmp_path, seal) == [create, ready_fact]
+    with ReadOnlyRepository(store) as repo:
+        accepted = repo.get_submission("001", create["instance_id"])
+        assert accepted.certainty == "accepted"
+        assert accepted.remote_id == create["remote_id"] == "msgbatch_1"
+        assert not member_receipts(repo)
+    header, completion = [
+        row for row in records(tmp_path)[prior_diagnostics:] if row["stage"] == stage
+    ]
+    assert (header["phase"], completion["phase"]) == ("headers", "completion")
+    assert completion["headers_sha256"] == bytes_digest(canonical_bytes(header))
+    assert completion["http_status"] == 200
+    assert completion["job_id"] == create["remote_id"]
+    assert completion["interruption"] == "unsafe_response"
+    assert completion["body"] is None
 
 
 def test_budget_is_checked_between_rows_from_one_transport_chunk(
@@ -1181,6 +1379,44 @@ def test_preparation_rejects_unqualified_controls_before_store_and_client(
     ):
         prepare_batch(path, store=tmp_path / "store", run_id="001")
     assert not (tmp_path / "store").exists()
+
+
+def test_preparation_rejects_missing_sdk_metadata_before_store_and_client(
+    tmp_path: Path,
+) -> None:
+    from importlib.metadata import PackageNotFoundError
+
+    path = write_case(tmp_path, capture="minimal")
+    store = tmp_path / "store"
+    with (
+        patch(
+            "judgmentllm.anthropic_batch_transport.metadata.version",
+            side_effect=PackageNotFoundError("anthropic"),
+        ) as version,
+        patch(
+            "judgmentllm.anthropic_batch_transport.import_module",
+            side_effect=AssertionError("SDK imported"),
+        ) as sdk_import,
+        patch(
+            "judgmentllm.providers.anthropic._resolve_credentials",
+            side_effect=AssertionError("credential lookup"),
+        ) as credentials,
+        patch(
+            "judgmentllm.providers.anthropic_batch._protected_client",
+            side_effect=AssertionError("client constructed"),
+        ) as client,
+        pytest.raises(LifecycleError) as error,
+    ):
+        prepare_batch(path, store=store, run_id="001")
+    assert error.value.category == "unsupported_capability"
+    assert error.value.message == (
+        "Install judgmentllm[anthropic] before Anthropic execution"
+    )
+    version.assert_called_once_with("anthropic")
+    sdk_import.assert_not_called()
+    credentials.assert_not_called()
+    client.assert_not_called()
+    assert not store.exists()
 
 
 def test_offline_auto_seals_the_requested_model_and_cap(tmp_path: Path) -> None:
