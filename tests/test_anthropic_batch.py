@@ -29,6 +29,7 @@ from judgmentllm import (
     estimate_run,
     export_batch_provenance,
     get_batch_status,
+    load_run_spec,
     poll_batch,
     prepare_batch,
     preview_prompt,
@@ -37,7 +38,13 @@ from judgmentllm import (
     stop_batch,
     submit_batch,
 )
-from judgmentllm.anthropic_batch_transport import BATCH_ORIGIN, BATCH_PATH
+from judgmentllm.anthropic_batch_transport import (
+    BATCH_ORIGIN,
+    BATCH_PATH,
+    PreparedAnthropicBatchRequest,
+    batch_context,
+    compile_request,
+)
 from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 from judgmentllm.batch_models import (
     AnthropicBatchContextV1,
@@ -67,6 +74,7 @@ from judgmentllm.persistence.repository import (
     RegistrySnapshotChanged,
     Repository,
 )
+from judgmentllm.preparation import open_prepared_run
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     parse_executable_manifest,
@@ -1304,6 +1312,72 @@ def test_public_anthropic_batch_rejects_mock_options(
     } == before
 
 
+@pytest.mark.parametrize("boundary", ["public-poll", "session-init"])
+def test_fixture_scope_mismatch_rejects_before_remote_io(
+    tmp_path: Path, boundary: str
+) -> None:
+    from httpx2 import MockTransport
+
+    service = ready(tmp_path, capture="minimal")
+    store = tmp_path / "store"
+    spec = load_run_spec(tmp_path / "config.json")
+    sealed = batch_context(spec)
+    other = AnthropicBatchContextV1(model="claude-synthetic-other")
+    before = service.events()
+    (create,) = records(tmp_path, "kind='operation'")
+
+    def wrong_fixture(context: AnthropicBatchContextV1) -> AnthropicBatchAdapter:
+        assert context == sealed
+        return AnthropicBatchAdapter(
+            other, fixture_transport=MockTransport(service.request)
+        )
+
+    async def check_constructor() -> None:
+        budget = InvocationBudget(BatchControlOptionsV1())
+        with (
+            pytest.raises(
+                IntegrityError, match="^Anthropic Batch session differs from seal$"
+            ),
+            AnthropicBatchSession("001", store, wrong_fixture(sealed), budget),
+        ):
+            pytest.fail("opened a session with the wrong fixture scope")
+
+    with installed(service):
+        if boundary == "public-poll":
+            files = {
+                path: path.read_bytes() for path in store.rglob("*") if path.is_file()
+            }
+            with pytest.raises(ValueError, match="^Anthropic Batch scope differs$"):
+                wrong_fixture(sealed).validate(spec)
+            with (
+                patch(
+                    "judgmentllm.native_batch._admit_anthropic_fixture", wrong_fixture
+                ),
+                pytest.raises(
+                    LifecycleError,
+                    match="^configuration, source, or recovery inputs are invalid or incompatible$",
+                ) as raised,
+            ):
+                poll_batch("001", store=store)
+            assert raised.value.category == "validation"
+            assert isinstance(raised.value.__context__, ValueError)
+            assert raised.value.__context__.args == (
+                "Anthropic Batch fixture context differs from seal",
+            )
+            assert {
+                path: path.read_bytes() for path in store.rglob("*") if path.is_file()
+            } == files
+        else:
+            asyncio.run(check_constructor())
+            with ReadOnlyRepository(store) as repo:
+                assert repo.get_owner("001") is None
+        assert service.events() == before
+        assert records(tmp_path, "kind='operation'") == [create]
+        recovered = collect_batch("001", store=store)
+    assert recovered.outcome == "ok" and recovered.batch.missing_members == 0
+    assert service.events().count(("POST", BATCH_PATH)) == 1
+
+
 def copy_with_orphan_wal(source: Path, destination: Path) -> Path:
     wal = "registry.sqlite3-wal"
     shm = "registry.sqlite3-shm"
@@ -1770,6 +1844,51 @@ def test_v14_manifest_codec_rejects_wrong_version_or_scope(tmp_path: Path) -> No
         )
     assert manifest_path.read_bytes() == raw
     assert get_batch_status("001", store=store) == prepared
+
+
+def test_prepared_request_rejects_stale_output_commitment(tmp_path: Path) -> None:
+    config = write_case(tmp_path, capture="minimal", count=1)
+    store = tmp_path / "store"
+    service = Service(tmp_path / "service.sqlite")
+    spec = load_run_spec(config)
+    revised_path = tmp_path / "larger-output-cap.json"
+    revised_path.write_text(
+        json.dumps(
+            json.loads(config.read_bytes())
+            | {"generation": {"max_output_tokens": 8192}}
+        ),
+        encoding="utf-8",
+    )
+    revised = load_run_spec(revised_path)
+    adapter = AnthropicBatchAdapter(batch_context(spec))
+
+    with installed(service):
+        prepare_batch(config, store=store, run_id="001")
+        with open_prepared_run(
+            "001", store=store, spec=spec, capabilities=adapter.capabilities(spec)
+        ) as prepared:
+            (dependency,) = prepared.iter_request_dependencies()
+            prompt = prepared.render(dependency)
+            assert isinstance(prompt, RenderedAnthropicPromptV1)
+            wire = compile_request(spec, dependency, prompt)
+            assert wire.output_commitment == prompt.output_commitment
+            assert json.loads(wire.payload)["max_tokens"] == 4096
+            encoded = wire.model_dump()
+            assert PreparedAnthropicBatchRequest.model_validate(encoded) == wire
+            for version in (10, "11"):
+                with pytest.raises(
+                    ValidationError,
+                    match="Anthropic Batch preparation version must be integer 11",
+                ):
+                    PreparedAnthropicBatchRequest.model_validate(
+                        encoded | {"preparation_version": version}
+                    )
+            with pytest.raises(
+                ValueError, match="^Anthropic Batch prompt/output commitment differs$"
+            ):
+                compile_request(revised, dependency, prompt)
+    assert get_batch_status("001", store=store).batch.accepted_jobs == 0
+    assert service.events() == []
 
 
 def test_offline_batch_estimate_and_preview(
@@ -2615,6 +2734,246 @@ def test_audit_rejects_misbound_durable_mutation_evidence(
     posts = [event for event in before_events if event[0] == "POST"]
     assert posts == [("POST", BATCH_PATH), ("POST", BATCH_PATH + "/msgbatch_1/cancel")]
     assert_private(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "header-missing-status",
+        "completion-missing-proof",
+        "results-missing-source",
+        "wrong-call-entity",
+        "missing-intent",
+    ],
+)
+def test_fresh_audit_rejects_unbound_diagnostic_evidence(
+    tmp_path: Path, fault: str
+) -> None:
+    service = ready(tmp_path, capture="minimal")
+    store = tmp_path / "store"
+    with installed(service):
+        assert collect_batch("001", store=store).outcome == "ok"
+    events = service.events()
+    original = export_batch_provenance("001", store=store)
+    path = Path(original.manifest_path)
+    manifest_bytes = path.read_bytes()
+    artifacts = ArtifactStore(path.parents[2], create=False)
+    before = tuple(artifacts.read(file.artifact) for file in original.manifest.files)
+
+    evidence = records(tmp_path)
+    header, completion = (row for row in evidence if row["stage"] == "results_prelude")
+    assert (header["phase"], completion["phase"]) == ("headers", "completion")
+    payload = header.copy()
+    message = None
+    if fault == "header-missing-status":
+        payload.update(http_status=None, request_id=None)
+    elif fault == "completion-missing-proof":
+        payload = completion | {"headers_sha256": None}
+    elif fault == "results-missing-source":
+        payload["source_id"] = None
+    elif fault == "wrong-call-entity":
+        message = "Anthropic Batch HTTP diagnostic call differs"
+    else:
+        (create,) = [
+            row
+            for row in evidence
+            if row["stage"] == "create" and row["phase"] == "headers"
+        ]
+        payload = create | {"intent_id": bytes_digest(b"unrecorded synthetic create")}
+        message = "Anthropic Batch HTTP diagnostic lacks its intent"
+    entity = "anthropic-http:" + payload["call_id"]
+    if fault == "wrong-call-entity":
+        (other,) = [
+            row
+            for row in evidence
+            if row["stage"] == "results_content" and row["phase"] == "headers"
+        ]
+        assert other["call_id"] != payload["call_id"]
+        entity = "anthropic-http:" + other["call_id"]
+
+    raw = canonical_bytes(payload)
+    identity = artifacts.put(raw, "application/json")
+    with Repository(store) as repo, ExecutorOwnership(repo, "001") as owner:
+        assert owner.owner is not None
+        with repo.execution_transaction("001", owner.owner.token):
+            repo.register_artifact("001", identity)
+            repo.connection.execute(
+                "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) "
+                "VALUES ('001','status',?,?,?)",
+                (entity, identity.sha256, raw.decode()),
+            )
+
+    with pytest.raises(LifecycleError) as raised:
+        export_batch_provenance("001", store=store)
+    context = raised.value.__context__
+    if message is None:
+        assert raised.value.category == "validation"
+        assert (
+            raised.value.message
+            == "configuration, source, or recovery inputs are invalid or incompatible"
+        )
+        assert isinstance(context, ValidationError)
+        assert [error["type"] for error in context.errors(include_input=False)] == [
+            "evidence_invalid"
+        ]
+    else:
+        assert raised.value.category == "execution"
+        assert (
+            raised.value.message == "durable run integrity or storage operation failed"
+        )
+        assert isinstance(context, IntegrityError) and context.args == (message,)
+    assert set(path.parent.glob("*.json")) == {path}
+    assert path.read_bytes() == manifest_bytes
+    assert (
+        export_batch_provenance(
+            "001", store=store, bundle_id=original.manifest.bundle_id
+        )
+        == original
+    )
+    assert (
+        tuple(artifacts.read(file.artifact) for file in original.manifest.files)
+        == before
+    )
+    assert service.events() == events
+    assert events.count(("POST", BATCH_PATH)) == 1
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        pytest.param(
+            "encoding",
+            "Anthropic Batch HTTP diagnostic encoding differs",
+            id="noncanonical-json",
+        ),
+        pytest.param(
+            "object",
+            "Anthropic Batch HTTP diagnostic encoding differs",
+            id="wrong-record-object",
+        ),
+        pytest.param(
+            "entity",
+            "Anthropic Batch HTTP diagnostic call differs",
+            id="wrong-call-entity",
+        ),
+        pytest.param(
+            "hash-only",
+            "Anthropic Batch HTTP diagnostic retention differs",
+            id="hash-only-identity",
+        ),
+    ],
+)
+def test_named_audit_revalidates_in_cut_diagnostic_evidence(
+    tmp_path: Path, fault: str, message: str
+) -> None:
+    service = ready(tmp_path, capture="minimal")
+    store = tmp_path / "store"
+    with installed(service):
+        assert collect_batch("001", store=store).outcome == "ok"
+    original = export_batch_provenance("001", store=store)
+    bundle_id = original.manifest.bundle_id
+    path = Path(original.manifest_path)
+    manifest_bytes = path.read_bytes()
+    artifacts = ArtifactStore(path.parents[2], create=False)
+    before = tuple(artifacts.read(file.artifact) for file in original.manifest.files)
+
+    with ReadOnlyRepository(store) as repo:
+        sequence, entity, digest, raw = repo.connection.execute(
+            "SELECT fact_seq,entity_id,receipt_sha256,record_json FROM batch_facts "
+            "WHERE run_id='001' AND kind='status' "
+            "AND json_extract(record_json,'$.stage')='results_prelude' "
+            "AND json_extract(record_json,'$.phase')='completion'"
+        ).fetchone()
+        assert sequence <= original.manifest.cut.fact_high_water_mark
+        assert artifacts.read(repo.get_artifact("001", digest)) == raw.encode()
+    diagnostic = AnthropicBatchHTTPDiagnosticV1.model_validate_json(raw)
+    assert diagnostic.body is not None and diagnostic.body.relative_path is None
+    next_entity, next_digest, next_raw = entity, digest, raw
+    evidence = records(tmp_path)
+    if fault == "encoding":
+        next_raw = " " + raw
+        assert (
+            AnthropicBatchHTTPDiagnosticV1.model_validate_json(next_raw) == diagnostic
+        )
+    elif fault in ("object", "entity"):
+        (other,) = [
+            row
+            for row in evidence
+            if row["stage"] == "results_content" and row["phase"] == "headers"
+        ]
+        assert other["call_id"] != diagnostic.call_id
+        if fault == "object":
+            other_raw = canonical_bytes(other)
+            next_digest = bytes_digest(other_raw)
+            with ReadOnlyRepository(store) as repo:
+                assert (
+                    artifacts.read(repo.get_artifact("001", next_digest)) == other_raw
+                )
+        else:
+            next_entity = "anthropic-http:" + other["call_id"]
+    else:
+        with ReadOnlyRepository(store) as repo:
+            prior_digests = {identity.sha256 for identity in repo.iter_artifacts("001")}
+        service.set("archived", True)
+        service.set("pending_url", True)
+        with installed(service):
+            assert poll_batch("001", store=store).outcome == "ok"
+        (_, latest) = records(tmp_path)[len(evidence) :]
+        assert (latest["stage"], latest["phase"]) == ("poll", "completion")
+        fresh = ArtifactIdentity.model_validate(latest["body"])
+        assert fresh.sha256 not in prior_digests and fresh.relative_path is None
+        with ReadOnlyRepository(store) as repo:
+            assert repo.get_artifact("001", fresh.sha256) == fresh
+        assert artifacts.verify(fresh) is None
+        wrong_body = fresh.model_dump() | {"byte_length": fresh.byte_length + 1}
+        next_raw = canonical_bytes(
+            AnthropicBatchHTTPDiagnosticV1.model_validate(
+                json.loads(raw) | {"body": wrong_body}
+            )
+        ).decode()
+    if next_raw != raw:
+        identity = artifacts.put(next_raw.encode(), "application/json")
+        with Repository(store) as repo:
+            repo.register_artifact("001", identity)
+        next_digest = identity.sha256
+    assert (next_entity, next_digest, next_raw) != (entity, digest, raw)
+
+    def replace_fact(entity_id: str, receipt_sha256: str, record_json: str) -> None:
+        # Simulate damage inside the published cut while retaining its fact sequence.
+        with Repository(store) as repo, repo.transaction():
+            (trigger,) = repo.connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='batch_facts_immutable_update'"
+            ).fetchone()
+            repo.connection.execute("DROP TRIGGER batch_facts_immutable_update")
+            updated = repo.connection.execute(
+                "UPDATE batch_facts SET entity_id=?,receipt_sha256=?,record_json=? "
+                "WHERE run_id='001' AND fact_seq=?",
+                (entity_id, receipt_sha256, record_json, sequence),
+            )
+            assert updated.rowcount == 1
+            repo.connection.execute(trigger)
+
+    events = service.events()
+    assert export_batch_provenance("001", store=store, bundle_id=bundle_id) == original
+    replace_fact(next_entity, next_digest, next_raw)
+    try:
+        with pytest.raises(
+            LifecycleError, match="^durable run integrity or storage operation failed$"
+        ) as raised:
+            export_batch_provenance("001", store=store, bundle_id=bundle_id)
+        assert isinstance(raised.value.__context__, IntegrityError)
+        assert raised.value.__context__.args == (message,)
+    finally:
+        replace_fact(entity, digest, raw)
+    assert export_batch_provenance("001", store=store, bundle_id=bundle_id) == original
+    assert set(path.parent.glob("*.json")) == {path}
+    assert path.read_bytes() == manifest_bytes
+    assert (
+        tuple(artifacts.read(file.artifact) for file in original.manifest.files)
+        == before
+    )
+    assert service.events() == events
+    assert events.count(("POST", BATCH_PATH)) == 1
 
 
 @pytest.mark.parametrize("first", ["errored", "expired", "succeeded"])
