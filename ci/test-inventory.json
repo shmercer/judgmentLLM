@@ -18,6 +18,7 @@
       "test_cancel_reconciles_lost_response_after_read_failure": {"": []},
       "test_cancel_without_proof_retains_unresolved_intent": {"": []},
       "test_collection_reserve_boundary": {"[False-bytes]": [], "[False-steps]": [], "[True-bytes]": [], "[True-steps]": []},
+      "test_collection_stops_after_three_interrupted_admissions": {"": []},
       "test_committed_prefix_rejects_changed_usage_for_same_member": {"": []},
       "test_committed_prefix_rejects_unreceipted_member": {"": []},
       "test_control_probe_rejects_wal_growth_with_a_rewritten_prefix": {"": []},

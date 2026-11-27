@@ -3834,6 +3834,61 @@ def test_only_three_admitted_replays_without_progress(tmp_path: Path) -> None:
     assert service.events().count(("POST", BATCH_PATH)) == 1
 
 
+def test_collection_stops_after_three_interrupted_admissions(tmp_path: Path) -> None:
+    service = ready(tmp_path, capture="minimal")
+    store = tmp_path / "store"
+    seal = "kind='operation' OR entity_id LIKE 'anthropic-ready:%'"
+    create, pinned = records(tmp_path, seal)
+    assert create["outcome"] == "accepted" and create["remote_id"] == "msgbatch_1"
+    assert pinned["status"]["submission_id"] == create["instance_id"]
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        accepted = repo.get_submission("001", create["instance_id"])
+        assert accepted.certainty == "accepted" and accepted.remote_id == "msgbatch_1"
+
+    def admissions() -> list[tuple[int, int, int, str]]:
+        return [
+            (entry["sequence"], entry["frontier"], entry["stalls"], entry["code"])
+            for entry in records(tmp_path, "entity_id LIKE 'anthropic-admission:%'")
+        ]
+
+    before = service.events()
+    job_path = f"{BATCH_PATH}/{accepted.remote_id}"
+    assert not admissions() and not records(tmp_path, _SOURCE_CURSORS)
+    expected: list[tuple[int, int, int, str]] = []
+    for attempt in range(1, 4):
+        stopped = child(tmp_path, "collect", "after_anthropic_batch_admission")
+        assert stopped.returncode == 77, stopped.stderr
+        expected.append((attempt, 0, attempt, "admitted"))
+        assert admissions() == expected
+        assert not records(tmp_path, _SOURCE_CURSORS)
+        assert service.events() == before + [("GET", job_path)] * attempt
+
+    with installed(Service(service.path)):
+        blocked = collect_batch("001", store=store)
+    assert blocked.outcome == "error" and blocked.batch.recovery_required
+    assert blocked.batch.jobs == blocked.batch.accepted_jobs == 1
+    assert blocked.batch.unresolved_operations == 0
+    assert blocked.batch.missing_members == 2
+    assert blocked.collection is not None
+    assert blocked.collection.codes == ("collection_no_progress",)
+    assert blocked.collection.failed_sources == 1
+    assert blocked.collection.pending_sources == 0
+    assert admissions() == expected + [(3, 0, 3, "collection_no_progress")]
+
+    with installed(Service(service.path)):
+        assert collect_batch("001", store=store) == blocked
+    assert admissions() == expected + [(3, 0, 3, "collection_no_progress")]
+    assert not records(tmp_path, _SOURCE_CURSORS)
+    assert records(tmp_path, seal) == [create, pinned]
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert repo.get_submission("001", create["instance_id"]) == accepted
+        assert not member_receipts(repo) and repo.summary("001").results == 0
+        assert repo.connection.execute("SELECT 1 FROM observations").fetchone() is None
+    events = service.events()
+    assert events == before + [("GET", job_path)] * 3
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+
+
 @pytest.mark.parametrize(
     "extra", [pytest.param(0, id="exact-limit"), pytest.param(1, id="one-over-limit")]
 )
