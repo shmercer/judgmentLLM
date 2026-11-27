@@ -446,8 +446,9 @@ schema 4/manifest 12 and an offline public mock consumer only. Its contract-firs
 matrix, sticky-stop/late-cancel amendment and seventh R-driven installed CLI gate
 are binding. Real route encoding, idempotency capabilities, SDK/transport
 qualification and paid tests belong to PR3+. Freeze for independent code review
-before final Level 3 qualification; retain all seven local R gates and the
-existing 180-second deadline. Cache stays OFF with no registry promotion.
+before final Level 3 qualification and retain all seven local R gates. PR2 used a
+180-second wrapper deadline. See the [current installed gate deadline](r-interoperability.md#subphase-5-installed-cli-lifecycle-acceptance).
+Cache stays OFF with no registry promotion.
 
 - Add native batch adapters only for supported endpoints: OpenAI generative, Anthropic, Gemini Developer `generateContent`, Vertex Gemini and Together (subject to live qualification). Gemini Decisions is a separate Developer endpoint with no native Batch support; do not inherit the generative route's capability.
 - Implement deterministic splitting, upload, durable submission ID registry, cancel/status/collect, partial outputs, reordered results and safe resumption.
