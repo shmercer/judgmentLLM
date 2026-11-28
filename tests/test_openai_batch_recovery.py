@@ -2921,6 +2921,262 @@ def _rejects_wait_evidence(
         assert repo.get_owner("001") is None
 
 
+def test_wait_openai_imports_legacy_omitted_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import base64
+    import gzip
+    import io
+    import tarfile
+
+    from judgmentllm.batch_models import (
+        BatchCursorV1,
+        BatchMemberReceiptV1,
+        OpenAIBatchAbsentV1,
+        OpenAIBatchSourceBindingV1,
+        OpenAIBatchStatusV1,
+    )
+    from judgmentllm.persistence.artifacts import ArtifactStore
+    from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+    from judgmentllm.persistence.native_batch import fact, latest
+    from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
+    from judgmentllm.persistence.repository import Repository
+    from judgmentllm.preparation.historical_wire import foreign_original
+    from judgmentllm.preparation.manifest import ExecutableRunManifestV13
+    from judgmentllm.results import RubricResult
+
+    fixture = Path(__file__).parent / "fixtures" / "batch-history"
+    name = "openai-wait-legacy-absence"
+    metadata = json.loads((fixture / f"{name}.json").read_bytes())
+    assert metadata["producer_commit"] == "cc39d8c1dda5de0d84fefeca87f9a434689428a9"
+    assert metadata["producer_tree"] == "eb5f24ff624843a3bbdd109b640b9701db5ab257"
+    assert metadata["synthetic_only"] and metadata["run_id"] == "001"
+    compressed = base64.b64decode(
+        (fixture / f"{name}.tar.gz.base64").read_bytes().strip(), validate=True
+    )
+    assert bytes_digest(compressed) == metadata["archive_sha256"]
+    tar_bytes = gzip.decompress(compressed)
+    assert bytes_digest(tar_bytes) == metadata["tar_sha256"]
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as archive:
+        members = sorted(archive.getmembers(), key=lambda member: member.name)
+        assert len(members) == len({member.name for member in members})
+        assert len(members) == metadata["member_count"] == 39
+        member_digests: list[str] = []
+        for member in members:
+            assert member.isfile()
+            stream = archive.extractfile(member)
+            assert stream is not None
+            with stream:
+                raw = stream.read()
+            assert len(raw) == member.size
+            member_digests.append(
+                f"{bytes_digest(raw)}\t{member.size}\t{member.name}\n"
+            )
+        assert (
+            bytes_digest("".join(member_digests).encode()) == metadata["members_sha256"]
+        )
+        archive.extractall(tmp_path, members=members, filter="data")
+
+    monkeypatch.chdir(tmp_path)
+    run_id: str = metadata["run_id"]
+    submission_id: str = metadata["submission_id"]
+    output_source: str = metadata["output_source_id"]
+    error_source: str = metadata["error_source_id"]
+    file_id: str = metadata["output_file_id"]
+    job_id: str = metadata["job_id"]
+    absence_key = "openai-absent:" + output_source
+    legacy_keys = (absence_key, "openai-binding:" + error_source, error_source)
+    store = tmp_path / "store"
+    service = Service(tmp_path / "service.sqlite")
+    install(monkeypatch, service)
+    before = service.events()
+    assert [list(event) for event in before] == metadata["events"]
+    wire, declared = service.file(file_id)
+    assert declared == len(wire) == metadata["output_file_bytes"]
+    assert bytes_digest(wire) == metadata["output_file_sha256"]
+    (wire_row,) = wire.splitlines()
+    original_row = json.loads(wire_row)
+
+    original = accepted_chain_snapshot(store, include_executor_lock=False)
+    with ReadOnlyRepository(store) as repo:
+        artifacts = ArtifactStore(repo.run_directory(run_id), create=False)
+        manifest_ref = repo.get_manifest(run_id).artifact
+        assert manifest_ref.sha256 == metadata["manifest_sha256"]
+        manifest = ExecutableRunManifestV13.model_validate_json(
+            artifacts.read(manifest_ref)
+        )
+        assert manifest.capture == "full"
+        assert manifest.input.path == Path(metadata["input_path"])
+        (source,) = manifest.sources
+        assert source.original_location == metadata["original_input_path"]
+        assert (
+            foreign_original(source.original_location)
+            or not Path(source.original_location).exists()
+        )
+        sealed_spec = json.loads(artifacts.read(manifest.specification))
+        assert sealed_spec["input"]["path"] == metadata["input_path"]
+        assert sealed_spec["output_path"] == metadata["output_path"]
+        assert not manifest.input.path.exists()
+
+        submitted = repo.get_submission(run_id, submission_id)
+        assert (submitted.certainty, submitted.remote_id, submitted.batch_uid) == (
+            "accepted",
+            job_id,
+            metadata["shard_id"],
+        )
+        legacy = tuple(
+            _latest_batch_fact_row(repo.connection, "cursor", key)
+            for key in legacy_keys
+        )
+        absent_row, binding_row, eof_row = legacy
+        assert tuple(row["receipt_sha256"] for row in legacy) == (
+            metadata["legacy_absence_sha256"],
+            metadata["error_binding_sha256"],
+            metadata["error_eof_sha256"],
+        )
+        absence = OpenAIBatchAbsentV1.model_validate_json(absent_row["record_json"])
+        pinned = absence.ready.status_sha256
+        assert pinned == metadata["pinned_status_sha256"]
+        assert (
+            absence.ready.role == "output" and absence.ready.source_id == output_source
+        )
+        legacy_status_bytes = artifacts.read(repo.get_artifact(run_id, pinned))
+        legacy_status = OpenAIBatchStatusV1.model_validate_json(legacy_status_bytes)
+        assert (legacy_status.remote_id, legacy_status.state) == (job_id, "completed")
+        assert legacy_status.output_file_id is None and not legacy_status.knows_role(
+            "output"
+        )
+        error_binding = OpenAIBatchSourceBindingV1.model_validate_json(
+            binding_row["record_json"]
+        )
+        assert (
+            error_binding.ready.status_sha256 == pinned
+            and error_binding.ready.role == "error"
+        )
+        assert error_binding.file_id == legacy_status.error_file_id
+        assert error_binding.byte_size == 0
+        assert service.file(error_binding.file_id) == (b"", 0)
+        error_eof = BatchCursorV1.model_validate_json(eof_row["record_json"])
+        assert error_eof.source_id == error_source
+        assert error_eof.exhausted and error_eof.position == 0
+        assert latest(repo, run_id, "cursor", output_source, BatchCursorV1) is None
+        assert not original["projections"]["results"]
+        assert not original["projections"]["batch_member_receipts"]
+
+    imported = collect_batch(run_id, store=store, wait=True, use_frozen_snapshot=True)
+    assert imported.outcome == "ok" and not imported.batch.recovery_required
+    assert imported.collection is not None
+    assert (
+        imported.collection.pending_sources == imported.collection.failed_sources == 0
+    )
+    events = service.events()
+    file_path = f"/v1/files/{file_id}"
+    assert events == before + [
+        ("GET", f"/v1/batches/{job_id}"),
+        ("GET", file_path),
+        ("GET", file_path + "/content"),
+        ("GET", file_path),
+    ]
+    with ReadOnlyRepository(store) as repo:
+        assert repo.get_owner(run_id) is None and not executor_is_active(repo, run_id)
+        assert repo.get_submission(run_id, submission_id).model_dump(
+            exclude={"state"}
+        ) == submitted.model_dump(exclude={"state"})
+        (result,) = repo.iter_results(run_id)
+        assert isinstance(result, RubricResult)
+        assert (result.item_id, result.trait_id) == ("000", "000")
+        assert result.status == "complete" and result.category_label == "low"
+        (receipt_row,) = repo.connection.execute(
+            "SELECT record_json FROM batch_member_receipts WHERE run_id=?", (run_id,)
+        )
+        receipt = BatchMemberReceiptV1.model_validate_json(receipt_row["record_json"])
+        assert (
+            receipt.identity.submission_id,
+            receipt.identity.attempt_id,
+            receipt.identity.request_uid,
+        ) == (submission_id, result.attempt_id, result.request_uid)
+        assert (receipt.member_key, receipt.source_id, receipt.source_position) == (
+            original_row["custom_id"],
+            output_source,
+            0,
+        )
+        assert receipt.disposition == "exact" and receipt.original is not None
+        assert receipt.original.sha256 == bytes_digest(wire_row)
+        assert artifacts.read(receipt.retained) == canonical_bytes(original_row)
+        usage = receipt.usage
+        assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+            20,
+            10,
+            30,
+        )
+        assert (usage.cache_read_tokens, usage.reasoning_tokens) == (3, 2)
+        binding = latest(
+            repo,
+            run_id,
+            "cursor",
+            "openai-binding:" + output_source,
+            OpenAIBatchSourceBindingV1,
+            require_retained=True,
+        )
+        assert binding is not None
+        ready = binding.ready
+        ready_row = _ready_rows(repo.connection, submission_id)["output"]
+        assert ready_row["receipt_sha256"] == bytes_digest(canonical_bytes(ready))
+        assert ready.status_sha256 != pinned
+        assert ready == absence.ready.model_copy(
+            update={"status_sha256": ready.status_sha256}
+        )
+        assert (
+            binding.job.remote_id,
+            binding.job.output_file_id,
+            binding.byte_size,
+        ) == (job_id, file_id, declared)
+        output_eof = _latest_batch_fact_row(repo.connection, "cursor", output_source)
+        cursor = BatchCursorV1.model_validate_json(output_eof["record_json"])
+        assert cursor.exhausted and cursor.position == 1
+        for key, old in zip(legacy_keys, legacy, strict=True):
+            assert tuple(
+                _latest_batch_fact_row(repo.connection, "cursor", key)
+            ) == tuple(old)
+
+    settled = accepted_chain_snapshot(store)
+    for kind in ("references", "objects", "registered"):
+        assert original[kind].items() <= settled[kind].items()
+    assert (
+        collect_batch(run_id, store=store, wait=True, use_frozen_snapshot=True)
+        == imported
+    )
+    assert service.events() == events
+    assert_accepted_chain_unchanged(store, settled)
+
+    with Repository(store) as repo, ExecutorOwnership(repo, run_id) as ownership:
+        assert ownership.owner is not None
+        contradiction = fact(
+            repo,
+            run_id,
+            ownership.owner.token,
+            "cursor",
+            absence_key,
+            OpenAIBatchAbsentV1(ready=ready),
+        )
+    with _rejects_wait_evidence(
+        store, service, "absent source differs from its accepted job"
+    ):
+        collect_batch(run_id, store=store, wait=True, use_frozen_snapshot=True)
+    with ReadOnlyRepository(store) as repo:
+        assert (
+            _latest_batch_fact_row(repo.connection, "cursor", absence_key)[
+                "receipt_sha256"
+            ]
+            == contradiction
+        )
+        for old in (*legacy, output_eof):
+            row = repo.connection.execute(
+                "SELECT * FROM batch_facts WHERE fact_seq=?", (old["fact_seq"],)
+            ).fetchone()
+            assert row is not None and tuple(row) == tuple(old)
+
+
 @pytest.mark.parametrize(
     "case",
     [

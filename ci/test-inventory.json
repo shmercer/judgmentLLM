@@ -1640,6 +1640,7 @@
       "test_wait_openai_deadline_bounds_entry_and_status_publication": {"[dispatch]": [], "[entry]": [], "[status-return]": []},
       "test_wait_openai_eof_and_final_metadata_use_return_time": {"[deadline-close]": [], "[last-step]": [], "[late-eof]": [], "[late-final-metadata]": []},
       "test_wait_openai_expiry_does_not_mask_durable_source_failure": {"": []},
+      "test_wait_openai_imports_legacy_omitted_output": {"": []},
       "test_wait_openai_poll_consumes_collection_reserve": {"": []},
       "test_wait_openai_recovers_terminal_reference_projection": {"": []},
       "test_wait_openai_refuses_hash_only_eof": {"": []},
