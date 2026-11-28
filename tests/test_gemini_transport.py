@@ -3,17 +3,21 @@
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import socket
 import subprocess
 import sys
-from collections.abc import Callable
+from base64 import b64encode
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
+from gemini_batch_sdk_probe import StreamTrace, streamed_fixture
 from gemini_fixture import case, wire_for
 from transport_contract import (
     assert_frozen_reconstruction_and_subset_lineage,
@@ -21,6 +25,17 @@ from transport_contract import (
     assert_protected_templates_limits_and_mutation_guard,
 )
 
+from judgmentllm._gemini_batch_wire import (
+    CONTROL_LIMIT,
+    MAX_READS,
+    BatchWireError,
+    CancellationSafeStream,
+    FileWire,
+    JobWire,
+    project_file,
+    project_job,
+    read_body,
+)
 from judgmentllm.config import ExecutionSpec, GenerationSpec, PromptSpecV3, RunSpecV3
 from judgmentllm.evidence.scope import EvidenceProvenance
 from judgmentllm.gemini_batch_transport import compile_row
@@ -595,3 +610,324 @@ def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
     assert result.stdout == b""
+
+
+_WIRE_JOB = "batches/Synthetic_Job"
+_WIRE_FILE = "files/Synthetic_File_" + "X" * 41
+_WIRE_MODEL = "models/synthetic-batch"
+
+
+def test_batch_wire_job_keeps_independent_raw_fields() -> None:
+    def project(**fields: object) -> JobWire:
+        return project_job(
+            json.dumps({"name": _WIRE_JOB, **fields}).encode("utf-8"),
+            expected_name=_WIRE_JOB,
+            expected_model=_WIRE_MODEL,
+            expected_input=_WIRE_FILE,
+        )
+
+    assert project() == JobWire(_WIRE_JOB)
+    assert project(done=False, metadata={"state": "BATCH_STATE_RUNNING"}) == JobWire(
+        _WIRE_JOB, done=False, state="BATCH_STATE_RUNNING"
+    )
+    assert project(
+        response={"responsesFile": "ignored"},
+        metadata={
+            "model": _WIRE_MODEL,
+            "inputConfig": {"fileName": _WIRE_FILE},
+            "output": {"responsesFile": "files/Other_Output"},
+            "batchStats": {"requestCount": "0", "failedRequestCount": None},
+            "state": "BATCH_STATE_SUCCEEDED",
+        },
+    ) == JobWire(
+        _WIRE_JOB,
+        model=_WIRE_MODEL,
+        input_file=_WIRE_FILE,
+        output_file="files/Other_Output",
+        state="BATCH_STATE_SUCCEEDED",
+        outcome="response",
+        request_count=0,
+    )
+    assert project(response={"responsesFile": _WIRE_FILE}).output_file is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"name": "batches/synthetic_job"}, id="wrong-job"),
+        pytest.param({"done": None}, id="null-done"),
+        pytest.param({"done": 0}, id="nonboolean-done"),
+        pytest.param({"metadata": None}, id="null-metadata"),
+        pytest.param({"metadata": {"state": "batch_state_running"}}, id="state-case"),
+        pytest.param(
+            {"metadata": {"state": "JOB_STATE_RUNNING"}}, id="projected-state"
+        ),
+        pytest.param({"metadata": {"model": "models/other"}}, id="wrong-model"),
+        pytest.param(
+            {"metadata": {"inputConfig": {"fileName": "files/Other"}}}, id="wrong-input"
+        ),
+        pytest.param(
+            {"metadata": {"inputConfig": {"requests": {}}}}, id="inline-input"
+        ),
+        pytest.param(
+            {"metadata": {"output": {"inlinedResponses": {}}}}, id="inline-output"
+        ),
+        pytest.param(
+            {"metadata": {"output": {"responsesFile": "files/safe%2Fother"}}},
+            id="unsafe-output",
+        ),
+        pytest.param(
+            {"metadata": {"batchStats": {"requestCount": 0}}}, id="numeric-count"
+        ),
+        pytest.param(
+            {"metadata": {"batchStats": {"requestCount": "9223372036854775808"}}},
+            id="count-overflow",
+        ),
+        pytest.param({"response": {}, "error": {}}, id="two-outcomes"),
+        pytest.param({"done": False, "error": {}}, id="unfinished-outcome"),
+        pytest.param({"error": None}, id="null-outcome"),
+    ],
+)
+def test_batch_wire_job_rejects_invalid_fields(fields: dict[str, object]) -> None:
+    with pytest.raises(BatchWireError, match="^Invalid Gemini Batch wire metadata$"):
+        project_job(
+            json.dumps({"name": _WIRE_JOB, **fields}).encode("utf-8"),
+            expected_name=_WIRE_JOB,
+            expected_model=_WIRE_MODEL,
+            expected_input=_WIRE_FILE,
+        )
+
+
+def test_batch_wire_file_uses_only_applicable_upload_digest() -> None:
+    expected = bytes(32)
+    cases: tuple[tuple[str | None, bytes | None, Literal[True] | None], ...] = (
+        (None, None, None),
+        ("SOURCE_UNSPECIFIED", expected, None),
+        ("GENERATED", expected, None),
+        ("UPLOADED", None, None),
+        ("UPLOADED", expected, True),
+    )
+    for source, digest, matches in cases:
+        fields: dict[str, object] = {
+            "name": _WIRE_FILE,
+            "sizeBytes": "0",
+            "state": {"ignored": "synthetic"},
+            "downloadUri": None,
+            "sha256Hash": b64encode(expected).decode("ascii")
+            if matches
+            else {"ignored": True},
+        }
+        if source is not None:
+            fields["source"] = source
+        assert project_file(
+            json.dumps(fields).encode("utf-8"),
+            expected_name=_WIRE_FILE,
+            expected_source="GENERATED" if source == "GENERATED" else "UPLOADED",
+            expected_sha256=digest,
+        ) == FileWire(_WIRE_FILE, source, 0, matches)
+
+    assert project_file(
+        json.dumps({"name": _WIRE_FILE, "source": "UPLOADED"}).encode("utf-8"),
+        expected_name=_WIRE_FILE,
+        expected_source="UPLOADED",
+        expected_sha256=expected,
+    ) == FileWire(_WIRE_FILE, "UPLOADED")
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param({"name": "files/synthetic_other"}, id="wrong-file"),
+        pytest.param({"name": "files/../other"}, id="path-segment"),
+        pytest.param({"name": "files/" + "x" * 161}, id="name-bound"),
+        pytest.param({"source": "GENERATED"}, id="wrong-role"),
+        pytest.param({"source": None}, id="null-role"),
+        pytest.param({"sizeBytes": 0}, id="numeric-size"),
+        pytest.param({"sizeBytes": "00"}, id="noncanonical-size"),
+        pytest.param({"sha256Hash": None}, id="null-upload-digest"),
+        pytest.param({"sha256Hash": "malformed"}, id="bad-upload-digest"),
+        pytest.param(
+            {"sha256Hash": b64encode(b"X" * 32).decode("ascii")},
+            id="different-upload-digest",
+        ),
+    ],
+)
+def test_batch_wire_file_rejects_invalid_fields(fields: dict[str, object]) -> None:
+    with pytest.raises(BatchWireError, match="^Invalid Gemini Batch wire metadata$"):
+        project_file(
+            json.dumps({"name": _WIRE_FILE, "source": "UPLOADED", **fields}).encode(
+                "utf-8"
+            ),
+            expected_name=_WIRE_FILE,
+            expected_source="UPLOADED",
+            expected_sha256=bytes(32),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "headers"),
+    [
+        pytest.param(
+            302, [("location", "https://synthetic.invalid/redirect")], id="redirect"
+        ),
+        pytest.param(206, [], id="partial"),
+        pytest.param(200, [("content-range", "bytes 0-0/1")], id="range"),
+        pytest.param(200, [("content-encoding", "gzip")], id="compression"),
+        pytest.param(
+            200,
+            [("content-length", "1"), ("transfer-encoding", "chunked")],
+            id="ambiguous-framing",
+        ),
+        pytest.param(
+            200,
+            [("content-length", "1"), ("content-length", "1")],
+            id="duplicate-length",
+        ),
+        pytest.param(200, [("content-length", "-1")], id="negative-length"),
+        pytest.param(
+            200, [("content-length", str(CONTROL_LIMIT + 1))], id="oversized-length"
+        ),
+    ],
+)
+async def test_batch_wire_read_rejects_framing_before_advancing(
+    status: int, headers: list[tuple[str, str]]
+) -> None:
+    response, trace = streamed_fixture((b"x",), status=status, headers=headers)
+    with pytest.raises(BatchWireError):
+        await read_body(response, deadline=asyncio.get_running_loop().time() + 5)
+    assert trace == StreamTrace(response_closed=True)
+
+
+@pytest.mark.asyncio
+async def test_batch_wire_read_accepts_exact_byte_cap_at_eof() -> None:
+    data = b"x" * CONTROL_LIMIT
+    response, trace = streamed_fixture(
+        (data,), headers=[("content-length", str(len(data)))]
+    )
+    assert (
+        await read_body(response, deadline=asyncio.get_running_loop().time() + 5)
+        == data
+    )
+    assert trace == StreamTrace(2, True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunks", "length", "message", "advances"),
+    [
+        pytest.param(
+            (b"x" * CONTROL_LIMIT, b"z"), None, "admitted length", 2, id="cap-plus-one"
+        ),
+        pytest.param((b"x", b"z"), "1", "admitted length", 2, id="declared-overrun"),
+        pytest.param((b"x",), "2", "ended before", 2, id="declared-underrun"),
+        pytest.param(
+            (cast(bytes, bytearray(b"x")),),
+            None,
+            "response chunk",
+            1,
+            id="nonbytes-chunk",
+        ),
+    ],
+)
+async def test_batch_wire_read_rejects_invalid_chunks_or_length(
+    chunks: tuple[bytes, ...],
+    length: str | None,
+    message: str,
+    advances: int,
+) -> None:
+    response, trace = streamed_fixture(
+        chunks, headers=[] if length is None else [("content-length", length)]
+    )
+    with pytest.raises(BatchWireError, match=message):
+        await read_body(response, deadline=asyncio.get_running_loop().time() + 5)
+    assert trace == StreamTrace(advances, True, True)
+
+
+@pytest.mark.asyncio
+async def test_batch_wire_read_charges_empty_chunks_and_eof() -> None:
+    deadline = asyncio.get_running_loop().time() + 5
+    response, trace = streamed_fixture((b"",) * (MAX_READS - 1))
+    assert await read_body(response, deadline=deadline) == b""
+    assert trace == StreamTrace(MAX_READS, True, True)
+
+    response, trace = streamed_fixture((b"",) * MAX_READS)
+    with pytest.raises(BatchWireError, match="read limit"):
+        await read_body(response, deadline=deadline)
+    assert trace == StreamTrace(MAX_READS, True, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall_at", ["read", "iterator", "response"])
+async def test_batch_wire_read_awaits_deadline_bound_cleanup(
+    stall_at: Literal["read", "iterator", "response"],
+) -> None:
+    chunk = b"xx" if stall_at == "iterator" else b"x"
+    response, trace = streamed_fixture((chunk,), stall_at=(stall_at,))
+    deadline = asyncio.get_running_loop().time() + (0.1 if stall_at == "read" else 5)
+    message = "read timed out" if stall_at == "read" else "cleanup timed out"
+    with pytest.raises(BatchWireError, match=message):
+        await read_body(response, deadline=deadline, byte_limit=1)
+    assert trace.iterator_closed and trace.response_closed
+
+
+@pytest.mark.asyncio
+async def test_batch_wire_read_timeout_reaches_blocking_teardown() -> None:
+    response, trace = streamed_fixture((b"x",), stall_at=("read", "iterator"))
+    pending = asyncio.all_tasks()
+    async with asyncio.timeout(3) as outer:
+        with pytest.raises(BatchWireError, match="cleanup timed out"):
+            await read_body(response, deadline=asyncio.get_running_loop().time() + 0.1)
+    assert not outer.expired()
+    assert trace == StreamTrace(1, True, True, read_cancelled=True)
+    assert response.is_closed
+    assert not (asyncio.all_tasks() - pending)
+
+
+@pytest.mark.asyncio
+async def test_batch_wire_read_closes_self_iterator_once() -> None:
+    from httpx2 import AsyncByteStream, Response
+
+    class SelfIterator(AsyncByteStream, CancellationSafeStream):
+        sent = False
+        closes = 0
+
+        def __aiter__(self) -> SelfIterator:
+            return self
+
+        async def __anext__(self) -> bytes:
+            if self.sent:
+                raise StopAsyncIteration
+            self.sent = True
+            return b"x"
+
+        async def aclose(self) -> None:
+            self.closes += 1
+            assert self.closes == 1
+
+    stream = SelfIterator()
+    response = Response(200, headers={"content-length": "1"}, stream=stream)
+    assert (
+        await read_body(response, deadline=asyncio.get_running_loop().time() + 5)
+        == b"x"
+    )
+    assert response.is_closed and stream.closes == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_wire_read_requires_cancellation_safe_stream() -> None:
+    from httpx2 import AsyncByteStream, Response
+
+    class UnmarkedStream(AsyncByteStream):
+        advanced = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            self.advanced = True
+            yield b"x"
+
+    stream = UnmarkedStream()
+    response = Response(200, stream=stream)
+    with pytest.raises(BatchWireError, match="response admission"):
+        await read_body(response, deadline=asyncio.get_running_loop().time() + 5)
+    assert not stream.advanced and not response.is_closed
+    await response.aclose()

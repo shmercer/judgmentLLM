@@ -500,6 +500,16 @@ probe uses synthetic HTTP and checks file upload bytes, the create path and
 `batch.inputConfig.fileName`, and fields lost between raw GET and the SDK view.
 Public Batch registration and durable integration are later work.
 
+The private GET probe bounds raw Job and File responses before SDK conversion.
+It keeps raw `done` independent of Batch state and retains only `requestCount`
+from Batch statistics. It matches server-assigned names exactly within a local
+path-safe bound. The SDK's narrower caller-chosen upload naming rule is a
+separate contract. A File digest is compared only for an explicitly uploaded
+File with an expected digest. The isolated named download checks the SDK's media
+URL and bounded delivery of opaque synthetic bytes without a metadata lookup.
+The reader accepts fixture streams that opt into prompt cancellation on advance
+and keep potentially blocking teardown in cancellation-safe close calls.
+
 The [Developer Batch guide](https://ai.google.dev/gemini-api/docs/batch-api#input-file)
 establishes the keyed input wrapper, original-key attribution, and response or
 status output. Before integration, confirm the accepted MIME and framing, REST

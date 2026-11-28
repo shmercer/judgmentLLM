@@ -5,8 +5,78 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from base64 import b64encode
+from collections.abc import AsyncIterator, Iterable, Sequence
+from dataclasses import dataclass
+from hashlib import sha256
 from importlib.metadata import version
 from io import BytesIO
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from httpx2 import Response
+
+
+@dataclass
+class StreamTrace:
+    advances: int = 0
+    iterator_closed: bool = False
+    response_closed: bool = False
+    read_cancelled: bool = False
+
+
+def streamed_fixture(
+    chunks: Iterable[bytes],
+    *,
+    status: int = 200,
+    headers: Sequence[tuple[str, str]] = (),
+    stall_at: Sequence[Literal["read", "iterator", "response"]] = (),
+) -> tuple[Response, StreamTrace]:
+    from httpx2 import AsyncByteStream, Response
+
+    from judgmentllm._gemini_batch_wire import CancellationSafeStream
+
+    trace = StreamTrace()
+
+    class Iterator:
+        def __init__(self) -> None:
+            self.parts = iter(chunks)
+
+        def __aiter__(self) -> Iterator:
+            return self
+
+        async def __anext__(self) -> bytes:
+            trace.advances += 1
+            if "read" in stall_at:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    trace.read_cancelled = True
+                    raise
+            try:
+                return next(self.parts)
+            except StopIteration:
+                raise StopAsyncIteration from None
+
+        async def aclose(self) -> None:
+            try:
+                if "iterator" in stall_at:
+                    await asyncio.Event().wait()
+            finally:
+                trace.iterator_closed = True
+
+    class Stream(AsyncByteStream, CancellationSafeStream):
+        def __aiter__(self) -> AsyncIterator[bytes]:
+            return Iterator()
+
+        async def aclose(self) -> None:
+            try:
+                if "response" in stall_at:
+                    await asyncio.Event().wait()
+            finally:
+                trace.response_closed = True
+
+    return Response(status, headers=headers, stream=Stream()), trace
 
 
 async def probe(rows: bytes) -> None:
@@ -20,6 +90,17 @@ async def probe(rows: bytes) -> None:
     import httpx2
     from google import genai
 
+    from judgmentllm._gemini_batch_wire import (
+        CONTROL_LIMIT,
+        MEDIA_LIMIT,
+        BatchWireError,
+        FileWire,
+        JobWire,
+        project_file,
+        project_job,
+        read_body,
+    )
+
     assert genai.__version__ == version("google-genai") == "3.5.0"
     assert httpx2.__version__ == version("httpx2") == "2.16.0"
 
@@ -32,18 +113,41 @@ async def probe(rows: bytes) -> None:
     result_file = "files/synthetic-output"
     job_name = "batches/synthetic-job"
     failed_job_name = "batches/synthetic-failure"
+    absent_flag_name = "batches/Synthetic_no_flag"
+    oversized_name = "files/Synthetic_oversized"
+    media_name = "files/Synthetic_media_" + "X" * 41
     get_path = f"/v1beta/{job_name}"
     failed_path = f"/v1beta/{failed_job_name}"
+    absent_flag_path = f"/v1beta/{absent_flag_name}"
+    file_path = f"/v1beta/{file_name}"
+    oversized_path = f"/v1beta/{oversized_name}"
+    media_path = f"/v1beta/{media_name}:download"
     mime = "application/jsonl"
+    media = b"opaque synthetic media\n"
+    upload_digest = sha256(rows).digest()
     calls: list[tuple[str, str]] = []
     raw_gets: list[bytes] = []
+    jobs: list[JobWire] = []
+    files: list[FileWire] = []
+    loop = asyncio.get_running_loop()
 
     def sync_denied(_request: httpx2.Request) -> httpx2.Response:
         raise AssertionError("Unexpected synchronous Batch request")
 
+    async def bounded(raw: bytes, byte_limit: int = CONTROL_LIMIT) -> bytes:
+        response, trace = streamed_fixture(
+            (raw[:1], b"", raw[1:]), headers=[("content-length", str(len(raw)))]
+        )
+        received = await read_body(
+            response, deadline=loop.time() + 5, byte_limit=byte_limit
+        )
+        assert trace == StreamTrace(4, True, True)
+        return received
+
     async def respond(request: httpx2.Request) -> httpx2.Response:
         path = request.url.path
-        assert request.url == httpx2.URL(origin + path)
+        query = "?alt=media" if path == media_path else ""
+        assert str(request.url) == origin + path + query
         calls.append((request.method, path))
         if path == upload_path:
             assert request.headers["x-goog-upload-protocol"] == "resumable"
@@ -72,6 +176,38 @@ async def probe(rows: bytes) -> None:
                 200,
                 json={"name": job_name, "metadata": {"state": "BATCH_STATE_PENDING"}},
             )
+        if path == media_path:
+            return httpx2.Response(200, content=await bounded(media, MEDIA_LIMIT))
+        if path == oversized_path:
+            response, trace = streamed_fixture(
+                (json.dumps({"name": oversized_name}).encode("utf-8"),),
+                headers=[("content-length", str(CONTROL_LIMIT + 1))],
+            )
+            try:
+                raw = await read_body(response, deadline=loop.time() + 5)
+            finally:
+                assert trace == StreamTrace(response_closed=True)
+            return httpx2.Response(200, content=raw)
+        if path == file_path:
+            raw = await bounded(
+                json.dumps(
+                    {
+                        "name": file_name,
+                        "source": "UPLOADED",
+                        "sizeBytes": str(len(rows)),
+                        "sha256Hash": b64encode(upload_digest).decode("ascii"),
+                    }
+                ).encode("utf-8")
+            )
+            files.append(
+                project_file(
+                    raw,
+                    expected_name=file_name,
+                    expected_source="UPLOADED",
+                    expected_sha256=upload_digest,
+                )
+            )
+            return httpx2.Response(200, content=raw)
 
         # Representative synthetic envelopes for testing projection loss.
         metadata = {
@@ -79,34 +215,41 @@ async def probe(rows: bytes) -> None:
             "inputConfig": {"fileName": file_name},
             "batchStats": {"requestCount": "2"},
         }
+        name: str
+        envelope: dict[str, object]
         if path == get_path:
+            name = job_name
             output = {"responsesFile": result_file}
-            response = httpx2.Response(
-                200,
-                json={
-                    "name": job_name,
-                    "done": True,
-                    "metadata": {
-                        **metadata,
-                        "state": "BATCH_STATE_SUCCEEDED",
-                        "output": output,
-                    },
-                    "response": output,
+            envelope = {
+                "name": name,
+                "done": True,
+                "metadata": {
+                    **metadata,
+                    "state": "BATCH_STATE_SUCCEEDED",
+                    "output": output,
                 },
-            )
+                "response": output,
+            }
+        elif path == failed_path:
+            name = failed_job_name
+            envelope = {
+                "name": name,
+                "done": True,
+                "metadata": {**metadata, "state": "BATCH_STATE_FAILED"},
+                "error": {"code": 13, "message": "Synthetic failure"},
+            }
         else:
-            assert path == failed_path
-            response = httpx2.Response(
-                200,
-                json={
-                    "name": failed_job_name,
-                    "done": True,
-                    "metadata": {**metadata, "state": "BATCH_STATE_FAILED"},
-                    "error": {"code": 13, "message": "Synthetic failure"},
-                },
+            assert path == absent_flag_path
+            name = absent_flag_name
+            envelope = {"name": name, "metadata": {"state": "BATCH_STATE_SUCCEEDED"}}
+        raw = await bounded(json.dumps(envelope).encode("utf-8"))
+        jobs.append(
+            project_job(
+                raw, expected_name=name, expected_model=model, expected_input=file_name
             )
-        raw_gets.append(response.content)
-        return response
+        )
+        raw_gets.append(raw)
+        return httpx2.Response(200, content=raw)
 
     with httpx2.Client(
         transport=httpx2.MockTransport(sync_denied), trust_env=False
@@ -136,6 +279,18 @@ async def probe(rows: bytes) -> None:
                 assert job.name == job_name
                 success = await client.batches.get(name=job.name)
                 failure = await client.batches.get(name=failed_job_name)
+                absent_flag = await client.batches.get(name=absent_flag_name)
+                metadata_file = await client.files.get(name=file_name)
+                try:
+                    await client.files.get(name=oversized_name)
+                except BatchWireError as error:
+                    assert "byte limit" in str(error)
+                else:
+                    raise AssertionError("Oversized fixture reached SDK conversion")
+
+                before_media = len(calls)
+                assert await client.files.download(file=media_name) == media
+                assert calls[before_media:] == [("GET", media_path)]
 
     assert calls == [
         ("POST", upload_path),
@@ -143,8 +298,12 @@ async def probe(rows: bytes) -> None:
         ("POST", create_path),
         ("GET", get_path),
         ("GET", failed_path),
+        ("GET", absent_flag_path),
+        ("GET", file_path),
+        ("GET", oversized_path),
+        ("GET", media_path),
     ]
-    raw_success, raw_failure = map(json.loads, raw_gets)
+    raw_success, raw_failure, raw_absent_flag = map(json.loads, raw_gets)
     assert raw_success["response"] == {"responsesFile": result_file}
     assert raw_failure["error"]["code"] == 13
     for raw, job in ((raw_success, success), (raw_failure, failure)):
@@ -158,6 +317,32 @@ async def probe(rows: bytes) -> None:
     assert success.state == genai.types.JobState.JOB_STATE_SUCCEEDED
     assert success.dest is not None and success.dest.file_name == result_file
     assert failure.state == genai.types.JobState.JOB_STATE_FAILED
+    assert jobs == [
+        JobWire(
+            job_name,
+            model,
+            file_name,
+            result_file,
+            True,
+            "BATCH_STATE_SUCCEEDED",
+            "response",
+            2,
+        ),
+        JobWire(
+            failed_job_name,
+            model,
+            file_name,
+            None,
+            True,
+            "BATCH_STATE_FAILED",
+            "error",
+            2,
+        ),
+        JobWire(absent_flag_name, state="BATCH_STATE_SUCCEEDED"),
+    ]
+    assert "done" not in raw_absent_flag and absent_flag.done
+    assert files == [FileWire(file_name, "UPLOADED", len(rows), True)]
+    assert metadata_file.name == file_name and metadata_file.size_bytes == len(rows)
 
 
 if __name__ == "__main__":
