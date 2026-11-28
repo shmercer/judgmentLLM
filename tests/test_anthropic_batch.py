@@ -9,8 +9,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import AsyncIterator
-from contextlib import closing
+from collections.abc import AsyncIterator, Iterator
+from contextlib import closing, contextmanager
 from io import BytesIO
 from pathlib import Path
 from types import TracebackType
@@ -47,11 +47,14 @@ from judgmentllm.anthropic_batch_transport import (
 )
 from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 from judgmentllm.batch_models import (
+    AnthropicBatchCancelObservedV1,
     AnthropicBatchContextV1,
     AnthropicBatchCreateReceiptV1,
     AnthropicBatchHTTPDiagnosticV1,
     AnthropicBatchMemberReceiptV1,
+    AnthropicBatchReadyV1,
     BatchControlOptionsV1,
+    BatchCursorV1,
     BatchLimitsV1,
     BatchOperationIntentV1,
 )
@@ -127,6 +130,18 @@ def ready(root: Path, *, capture: str = "full", count: int = 2) -> Service:
         assert submit_batch("001", store=root / "store").outcome == "ok"
         assert poll_batch("001", store=root / "store").outcome == "ok"
     return service
+
+
+@contextmanager
+def restore_batch_store(store: Path) -> Iterator[None]:
+    # The fixture is quiescent here, with all repository handles closed.
+    backup = store.with_name("intact-store")
+    shutil.copytree(store, backup)
+    try:
+        yield
+    finally:
+        store.rename(store.with_name("damaged-store"))
+        backup.rename(store)
 
 
 def private_body(root: Path, record: dict[str, Any]) -> bytes | None:
@@ -2448,6 +2463,187 @@ def test_restart_rejects_moving_a_receipt_ahead_of_the_cursor(tmp_path: Path) ->
         )
 
 
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        pytest.param(
+            "ready-object",
+            "Anthropic Batch ready projection differs",
+            id="ready-object",
+        ),
+        pytest.param(
+            "ready-source",
+            "Anthropic Batch ready source differs from the accepted job",
+            id="ready-source",
+        ),
+        pytest.param(
+            "create-job",
+            "Anthropic Batch job differs from the accepted create",
+            id="create-job",
+        ),
+        pytest.param(
+            "cursor-source",
+            "Anthropic Batch cursor differs from its source",
+            id="cursor-source",
+        ),
+        pytest.param(
+            "member-source",
+            "Anthropic Batch member receipt differs from its source",
+            id="member-source",
+        ),
+        pytest.param(
+            "receipt-frontier",
+            "Anthropic Batch receipt is outside its cursor frontier",
+            id="receipt-frontier",
+        ),
+    ],
+)
+def test_collection_rejects_damaged_durable_binding(
+    tmp_path: Path, fault: str, message: str
+) -> None:
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    with installed(service):
+        partial = collect_batch(
+            "001", store=store, options=BatchControlOptionsV1(max_result_rows=1)
+        )
+    assert partial.outcome == "partial" and partial.batch.missing_members == 1
+    assert partial.batch.accepted_jobs == 1
+    (cursor_record,) = records(tmp_path, _SOURCE_CURSORS)
+    cursor = BatchCursorV1.model_validate(cursor_record)
+    assert cursor.position == 1 and not cursor.exhausted
+    (ready_record,) = records(tmp_path, "entity_id LIKE 'anthropic-ready:%'")
+    projection = AnthropicBatchReadyV1.model_validate(ready_record)
+    (create_record,) = records(tmp_path, "kind='operation'")
+    create = AnthropicBatchCreateReceiptV1.model_validate(create_record)
+    assert projection.source_id == cursor.source_id
+    assert projection.status.submission_id == cursor.submission_id == create.instance_id
+    assert projection.receipt_sha256 == bytes_digest(canonical_bytes(create))
+    assert projection.receipt_sha256 != cursor.source_id
+
+    with ReadOnlyRepository(store) as repo:
+        (committed,) = member_receipts(repo)
+        prefix = list(repo.iter_results("001"))
+        run_dir = repo.run_directory("001")
+    assert len(prefix) == 2 and all(row.status == "complete" for row in prefix)
+    assert committed.source_id == cursor.source_id and committed.source_position == 0
+    assert (committed.usage.input_tokens, committed.usage.output_tokens) == (7, 3)
+    receipt_path = run_dir / "batch" / "members" / f"{committed.member_key}.json"
+    original_receipt = canonical_bytes(committed)
+    assert receipt_path.read_bytes() == original_receipt
+    events, diagnostics = service.events(), records(tmp_path)
+
+    with restore_batch_store(store):
+        if fault in ("member-source", "receipt-frontier"):
+            update = (
+                {"source_id": projection.receipt_sha256}
+                if fault == "member-source"
+                else {"source_position": cursor.position + 1}
+            )
+            damaged = canonical_bytes(committed.model_copy(update=update))
+            artifacts = ArtifactStore(run_dir, create=False)
+            artifacts.put(damaged, "application/json")
+            # Replace only the name, leaving its old content-addressed object intact.
+            replacement = tmp_path / "member-replacement.json"
+            replacement.write_bytes(damaged)
+            replacement.replace(receipt_path)
+        else:
+            ready_entity = "anthropic-ready:" + create.instance_id
+            with Repository(store) as repo, ExecutorOwnership(repo, "001") as owner:
+                assert owner.owner is not None
+                token = owner.owner.token
+                if fault == "ready-object":
+                    raw = canonical_bytes(projection)
+                    assert bytes_digest(raw) != projection.receipt_sha256
+                    with repo.execution_transaction("001", token):
+                        repo.connection.execute(
+                            "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) "
+                            "VALUES ('001','cursor',?,?,?)",
+                            (ready_entity, projection.receipt_sha256, raw.decode()),
+                        )
+                elif fault == "ready-source":
+                    changed = projection.model_copy(
+                        update={"source_id": projection.receipt_sha256}
+                    )
+                    fact(repo, "001", token, "cursor", ready_entity, changed)
+                elif fault == "create-job":
+                    assert create.remote_id == "msgbatch_1"
+                    changed_create = create.model_copy(
+                        update={"remote_id": "msgbatch_other"}
+                    )
+                    fact(
+                        repo,
+                        "001",
+                        token,
+                        "operation",
+                        create.instance_id,
+                        changed_create,
+                    )
+                else:
+                    assert fault == "cursor-source"
+                    changed_cursor = cursor.model_copy(
+                        update={"source_id": projection.receipt_sha256}
+                    )
+                    fact(repo, "001", token, "cursor", cursor.source_id, changed_cursor)
+
+        with (
+            installed(Service(service.path)),
+            pytest.raises(
+                LifecycleError,
+                match="^durable run integrity or storage operation failed$",
+            ) as raised,
+        ):
+            resume_batch("001", store=store)
+        assert isinstance(raised.value.__context__, IntegrityError)
+        assert raised.value.__context__.args == (message,)
+        assert service.events() == events and records(tmp_path) == diagnostics
+        cursors = records(tmp_path, _SOURCE_CURSORS)
+        assert cursors[0] == cursor_record and len(cursors) == 1 + (
+            fault == "cursor-source"
+        )
+        assert not any(row.get("exhausted") for row in cursors)
+        with ReadOnlyRepository(store) as repo:
+            assert member_receipts(repo) == [committed]
+            assert list(repo.iter_results("001")) == prefix
+            identity = repo.get_artifact("001", bytes_digest(original_receipt))
+            assert (
+                ArtifactStore(run_dir, create=False).read(identity) == original_receipt
+            )
+            assert (
+                repo.connection.execute("SELECT count(*) FROM observations").fetchone()[
+                    0
+                ]
+                == 1
+            )
+
+    assert receipt_path.read_bytes() == original_receipt
+    assert records(tmp_path, _SOURCE_CURSORS) == [cursor_record]
+    with installed(Service(service.path)):
+        recovered = resume_batch("001", store=store)
+    assert recovered.outcome == "ok" and not recovered.batch.recovery_required
+    assert recovered.batch.accepted_jobs == 1 and recovered.batch.missing_members == 0
+    exhausted = records(tmp_path, _SOURCE_CURSORS)[-1]
+    assert exhausted["position"] == 2 and exhausted["exhausted"]
+    with ReadOnlyRepository(store) as repo:
+        receipts = member_receipts(repo)
+        assert committed in receipts
+        assert [
+            (row.usage.input_tokens, row.usage.output_tokens) for row in receipts
+        ] == [
+            (7, 3),
+            (7, 3),
+        ]
+        assert list(repo.iter_results("001"))[: len(prefix)] == prefix
+        assert repo.summary("001").successful_results == 4
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 2
+        )
+    assert [event for event in service.events() if event[0] == "POST"] == [
+        ("POST", BATCH_PATH)
+    ]
+
+
 def test_explicit_retry_seals_one_selected_task_in_a_new_direct_create(
     tmp_path: Path,
 ) -> None:
@@ -3752,6 +3948,116 @@ def test_cancel_acknowledgment_is_bound_to_post(tmp_path: Path) -> None:
     ]
     assert sum(member.usage.input_tokens or 0 for member in members) == 7
     assert sum(member.usage.output_tokens or 0 for member in members) == 3
+
+
+def test_cancel_recovery_rejects_misbound_observation(tmp_path: Path) -> None:
+    class CutAtCancelIntent(BaseException):
+        pass
+
+    store = tmp_path / "store"
+    prepare_batch(write_case(tmp_path, capture="full"), store=store, run_id="001")
+    service = Service(tmp_path / "service.sqlite")
+
+    def cut(stage: str, _identity: str) -> None:
+        if stage == "after_batch_intent":
+            raise CutAtCancelIntent
+
+    with installed(service):
+        assert submit_batch("001", store=store).outcome == "ok"
+        with pytest.raises(CutAtCancelIntent):
+            cancel_batch("001", store=store, _fault=cut)
+    assert service.events() == [("POST", BATCH_PATH)]
+    # Model cancellation by the provider without an acknowledgment of our intent.
+    with closing(sqlite3.connect(service.path)) as db, db:
+        assert db.execute("UPDATE jobs SET canceled=1 WHERE id=1").rowcount == 1
+    with installed(Service(service.path)):
+        collected = resume_batch("001", store=store)
+    assert collected.batch.cancel_all and collected.batch.unresolved_operations == 1
+    assert collected.batch.accepted_jobs == 1 and collected.batch.missing_members == 0
+    cursors = records(tmp_path, _SOURCE_CURSORS)
+    assert cursors[-1]["position"] == 2 and cursors[-1]["exhausted"]
+    where = "entity_id LIKE 'anthropic-cancel:%'"
+    (observation,) = records(tmp_path, where)
+    observed = AnthropicBatchCancelObservedV1.model_validate(observation)
+    assert observed.status.cancel_initiated_at is not None
+    assert observed.status.created_at == "2026-11-01T00:00:00Z"
+    with ReadOnlyRepository(store) as repo:
+        (row,) = repo.connection.execute(
+            "SELECT record_json FROM batch_operations WHERE run_id='001' AND kind='cancel'"
+        ).fetchone()
+        intent = BatchOperationIntentV1.model_validate_json(row)
+        assert observed.intent_id == intent.instance_id
+        assert observed.status.remote_id == intent.remote_id == "msgbatch_1"
+        receipts = member_receipts(repo)
+        prefix = list(repo.iter_results("001"))
+    assert sorted(row.status for row in prefix) == [
+        "cancelled",
+        "cancelled",
+        "complete",
+        "complete",
+    ]
+    assert sorted(receipt.provider_result for receipt in receipts) == [
+        "canceled",
+        "succeeded",
+    ]
+    operations = records(tmp_path, "kind='operation'")
+    (create,) = operations
+    assert create["instance_id"] == observed.status.submission_id
+    events, diagnostics = service.events(), records(tmp_path)
+    new_status = observed.status.model_copy(
+        update={"created_at": "2026-11-01T00:01:00Z"}
+    )
+    misbound = observed.model_copy(update={"status": new_status})
+
+    with restore_batch_store(store):
+        with Repository(store) as repo, ExecutorOwnership(repo, "001") as owner:
+            assert owner.owner is not None
+            fact(
+                repo,
+                "001",
+                owner.owner.token,
+                "cursor",
+                "anthropic-cancel:" + intent.instance_id,
+                misbound,
+            )
+        with (
+            installed(Service(service.path)),
+            pytest.raises(
+                LifecycleError,
+                match="^durable run integrity or storage operation failed$",
+            ) as raised,
+        ):
+            resume_batch("001", store=store)
+        assert isinstance(raised.value.__context__, IntegrityError)
+        assert raised.value.__context__.args == (
+            "Anthropic Batch cancel observation differs",
+        )
+        assert service.events() == events and records(tmp_path) == diagnostics
+        assert records(tmp_path, "kind='operation'") == operations
+        assert records(tmp_path, _SOURCE_CURSORS) == cursors
+        with ReadOnlyRepository(store) as repo:
+            assert member_receipts(repo) == receipts
+            assert list(repo.iter_results("001")) == prefix
+
+    assert records(tmp_path, where) == [observation]
+    with installed(Service(service.path)):
+        recovered = resume_batch("001", store=store)
+    assert recovered.batch == collected.batch
+    assert records(tmp_path, _SOURCE_CURSORS) == cursors
+    assert records(tmp_path, "kind='operation'") == operations
+    with ReadOnlyRepository(store) as repo:
+        assert member_receipts(repo) == receipts
+        assert list(repo.iter_results("001")) == prefix
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 2
+        )
+    assert [
+        row for row in records(tmp_path) if row["stage"] == "cancel_reconciliation"
+    ] == [row for row in diagnostics if row["stage"] == "cancel_reconciliation"]
+    assert [event for event in service.events() if event[0] == "POST"] == [
+        ("POST", BATCH_PATH)
+    ]
 
 
 def test_cancel_read_does_not_create_post_receipt(tmp_path: Path) -> None:
