@@ -311,6 +311,7 @@
       "test_wait_cancellation_drains_under_owner_without_stop": {"": []},
       "test_wait_mock_caps_rounds_without_changing_ordinary_polling": {"": []},
       "test_wait_mock_final_eof_can_use_last_io_step": {"": []},
+      "test_wait_mock_rejects_rebound_status_and_unindexed_eof": {"": []},
       "test_wait_mock_skips_unobserved_shard_and_stops_after_withholding": {"": []},
       "test_wait_rejects_retry_before_resolving_a_run": {"": []}
     },
@@ -1638,6 +1639,8 @@
       "test_wait_openai_poll_consumes_collection_reserve": {"": []},
       "test_wait_openai_recovers_terminal_reference_projection": {"": []},
       "test_wait_openai_refuses_hash_only_eof": {"": []},
+      "test_wait_openai_rejects_missing_retained_prerequisites": {"": []},
+      "test_wait_openai_rejects_rebound_job_and_ready_scope": {"": []},
       "test_wait_openai_requires_known_terminal_source_roles": {"[completed]": [], "[failed]": []},
       "test_wait_openai_stops_at_first_new_terminal_and_collects_one_file": {"": []},
       "test_zero_byte_503_recovers_same_job_in_fresh_process": {"[full-chat.completions]": [], "[full-responses]": [], "[minimal-chat.completions]": [], "[minimal-responses]": []}

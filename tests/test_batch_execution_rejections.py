@@ -426,6 +426,148 @@ async def test_wait_mock_skips_unobserved_shard_and_stops_after_withholding(
 
 
 @pytest.mark.asyncio
+async def test_wait_mock_rejects_rebound_status_and_unindexed_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlite3 import Row
+
+    from test_native_batch import batch_spec, mock_fixture, service_counts
+
+    from judgmentllm import BatchLimitsV1, apoll_batch, prepare_batch
+    from judgmentllm.batch_models import BatchMemberReceiptV1
+    from judgmentllm.persistence.native_batch import put, register
+    from judgmentllm.persistence.repository import ReadOnlyRepository
+
+    spec = batch_spec(tmp_path, responses=2)
+    mock = mock_fixture(tmp_path, input_tokens=7, output_tokens=3).model_copy(
+        update={"limits": BatchLimitsV1(max_members=1)}
+    )
+    root = tmp_path / "store"
+    prepare_batch(spec, store=root, run_id="001", mock=mock)
+    submitted = await asubmit_batch("001", store=root, spec=spec, mock=mock)
+    assert submitted.batch.accepted_jobs == 2
+    await apoll_batch("001", store=root, mock=mock)
+    with ReadOnlyRepository(root) as repo:
+        target, sibling = repo.connection.execute(
+            "SELECT f.* FROM batch_preparations p "
+            "JOIN submissions s ON s.run_id=p.run_id AND s.batch_uid=p.shard_id "
+            "JOIN batch_facts f ON f.run_id=s.run_id AND f.entity_id=s.submission_id "
+            "WHERE p.run_id='001' AND s.certainty='accepted' AND f.kind='status' "
+            "ORDER BY p.ordinal"
+        ).fetchall()
+    forwards = service_counts(root)
+    probes: list[tuple[str, str]] = []
+    status = MockBatchAdapter.status
+    result_source = MockBatchAdapter.result_source
+
+    async def observe_status(
+        self: MockBatchAdapter, submission_id: str, remote_id: str
+    ) -> BatchStatusEvidenceV1:
+        probes.append((submission_id, "status"))
+        return await status(self, submission_id, remote_id)
+
+    async def observe_source(
+        self: MockBatchAdapter, submission_id: str, source: str
+    ) -> str:
+        probes.append((submission_id, source))
+        return await result_source(self, submission_id, source)
+
+    monkeypatch.setattr(MockBatchAdapter, "status", observe_status)
+    monkeypatch.setattr(MockBatchAdapter, "result_source", observe_source)
+
+    def evidence() -> dict[str, tuple[tuple[object, ...], ...]]:
+        with ReadOnlyRepository(root) as repo:
+            return {
+                table: tuple(
+                    tuple(row)
+                    for row in repo.connection.execute(
+                        f"SELECT * FROM {table} WHERE run_id='001' ORDER BY rowid"
+                    )
+                )
+                for table in (
+                    "attempts",
+                    "submissions",
+                    "observations",
+                    "results",
+                    "batch_member_receipts",
+                )
+            }
+
+    async def reject_replacement(
+        row: Row, raw: str, digest: str, diagnostic: str
+    ) -> None:
+        statement = (
+            "UPDATE batch_facts SET record_json=?,receipt_sha256=? WHERE fact_seq=?"
+        )
+        before = evidence()
+        probes_before = tuple(probes)
+        corrupt_row(root, "batch_facts", statement, (raw, digest, row["fact_seq"]))
+        try:
+            with pytest.raises(LifecycleError) as error:
+                await acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+            assert error.value.category == "execution"
+            assert (
+                error.value.message
+                == "durable run integrity or storage operation failed"
+            )
+            cause = error.value.__context__
+            assert isinstance(cause, IntegrityError)
+            assert cause.args == (diagnostic,)
+            assert tuple(probes) == probes_before
+            assert service_counts(root) == forwards and evidence() == before
+            with ReadOnlyRepository(root) as repo:
+                assert repo.get_owner("001") is None and not executor_is_active(
+                    repo, "001"
+                )
+        finally:
+            corrupt_row(
+                root,
+                "batch_facts",
+                statement,
+                (row["record_json"], row["receipt_sha256"], row["fact_seq"]),
+            )
+
+    await reject_replacement(
+        target,
+        sibling["record_json"],
+        sibling["receipt_sha256"],
+        "status differs from its accepted job",
+    )
+    partial = await acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+    assert partial.outcome == "partial" and partial.batch.missing_members == 1
+    assert probes == [(target["entity_id"], "output")]
+    with ReadOnlyRepository(root) as repo:
+        (eof,) = repo.connection.execute(
+            "SELECT * FROM batch_facts WHERE kind='cursor' "
+            "AND json_extract(record_json,'$.exhausted')=1"
+        ).fetchall()
+        cursor = BatchCursorV1.model_validate_json(eof["record_json"])
+        assert (
+            cursor.exhausted
+            and cursor.position == 1
+            and cursor.index_sha256 is not None
+        )
+        assert cursor.submission_id == target["entity_id"]
+        (member,) = repo.connection.execute(
+            "SELECT record_json FROM batch_member_receipts"
+        ).fetchall()
+        receipt = BatchMemberReceiptV1.model_validate_json(member["record_json"])
+        assert receipt.identity.submission_id == cursor.submission_id
+        assert (receipt.usage.input_tokens, receipt.usage.output_tokens) == (7, 3)
+
+    unindexed = cursor.model_copy(update={"index_sha256": None})
+    with Repository(root) as repo:
+        retained = put(repo, "001", unindexed)
+        register(repo, "001", retained)
+    await reject_replacement(
+        eof,
+        canonical_bytes(unindexed).decode(),
+        retained.sha256,
+        "indexed source EOF lacks its index commitment",
+    )
+
+
+@pytest.mark.asyncio
 async def test_wait_mock_final_eof_can_use_last_io_step(
     prepared_batch: tuple[RunSpecV2, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
