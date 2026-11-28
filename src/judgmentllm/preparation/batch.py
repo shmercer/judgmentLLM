@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Iterator
 from hashlib import sha256
+from itertools import islice
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from judgmentllm.batch_models import (
+    BatchLimitsV1,
     BatchMemberReceiptV1,
     BatchMemberV1,
     BatchShardV1,
@@ -34,6 +36,7 @@ from judgmentllm.planning import plan_record, stable_id
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV12,
     ExecutableRunManifestV13,
+    ExecutableRunManifestV15,
 )
 from judgmentllm.preparation.native import _input_ids  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.session import _render_request, _request_dependency  # pyright: ignore[reportPrivateUsage]
@@ -75,12 +78,22 @@ def content(builder: SourceBuilder, raw: bytes, media: str) -> ArtifactIdentity:
     return identity
 
 
+def _starts_shard(
+    limits: BatchLimitsV1, members: int, size: int, row_size: int
+) -> bool:
+    return members > 0 and (
+        members >= limits.max_members or size + row_size > limits.max_input_bytes
+    )
+
+
 def preseal_batches(
     builder: SourceBuilder,
     spec: RunSpecification,
     template: str | None,
-    manifest: ExecutableRunManifestV12 | ExecutableRunManifestV13,
-    adapter: NativeBatchAdapter,
+    manifest: ExecutableRunManifestV12
+    | ExecutableRunManifestV13
+    | ExecutableRunManifestV15,
+    adapter: NativeBatchAdapter | None,
     checkpoint: Callable[[str, str | None], None],
 ) -> tuple[int, int, str]:
     repository, run_id = builder.repository, builder.run_id
@@ -150,11 +163,13 @@ def preseal_batches(
         shard_ordinal += 1
         shard_data, shard_members = bytearray(), []
 
-    with repository.execution_transaction(run_id, builder.owner_token):
-        repository.connection.execute(
-            "INSERT INTO batch_runs VALUES (?,?)",
-            (run_id, canonical_bytes(manifest.batch_context).decode()),
-        )
+    gemini = isinstance(manifest, ExecutableRunManifestV15)
+    if not gemini:
+        with repository.execution_transaction(run_id, builder.owner_token):
+            repository.connection.execute(
+                "INSERT INTO batch_runs VALUES (?,?)",
+                (run_id, canonical_bytes(manifest.batch_context).decode()),
+            )
     kind = "response" if spec.task_kind == "rubric" else "pair"
     source_id = next(s.source_id for s in manifest.sources if s.role == kind)
     for record_id in _input_ids(repository, run_id, source_id, kind):
@@ -168,30 +183,41 @@ def preseal_batches(
             assert left is None or isinstance(left, ResponseItem)
             assert right is None or isinstance(right, ResponseItem)
             dependency = _request_dependency(manifest, planned, record, left, right)
-            rendered = render_batch_request(
-                spec,
-                template,
-                planned,
-                builder.lookup,
-                selection=getattr(manifest, "output_selection", None),
-            )
-            wire = adapter.prepare(spec, dependency, rendered)
-            if not batch_wire(wire):  # pyright: ignore[reportUnnecessaryIsInstance]
-                raise IntegrityError("batch compiler requires its V2 output commitment")
             attempt_id = stable_id("attempt", run_id, planned.request_uid, 1)
             key = semantic_digest(
                 "batch-member-key-v1", [run_id, planned.request_uid, attempt_id]
             )
-            row = encode_row(key, wire)
+            if gemini:
+                from judgmentllm.gemini_batch_transport import compile_member
+
+                prompt_bytes, payload_bytes, row = compile_member(
+                    spec, planned, builder.lookup, member_key=key, template=template
+                )
+                task_ids = tuple(task.task_id for task in planned.tasks)
+            else:
+                assert adapter is not None
+                rendered = render_batch_request(
+                    spec,
+                    template,
+                    planned,
+                    builder.lookup,
+                    selection=getattr(manifest, "output_selection", None),
+                )
+                wire = adapter.prepare(spec, dependency, rendered)
+                if not batch_wire(wire):  # pyright: ignore[reportUnnecessaryIsInstance]
+                    raise IntegrityError(
+                        "batch compiler requires its V2 output commitment"
+                    )
+                prompt_bytes = rendered.text.encode("utf-8")
+                payload_bytes = wire.payload
+                row = encode_row(key, wire)
+                task_ids = wire.task_ids
             if len(row) > limits.max_input_bytes:
                 raise IntegrityError("one batch member exceeds the sealed input limit")
-            if shard_members and (
-                len(shard_members) >= limits.max_members
-                or len(shard_data) + len(row) > limits.max_input_bytes
-            ):
+            if _starts_shard(limits, len(shard_members), len(shard_data), len(row)):
                 flush()
-            prompt = content(builder, rendered.text.encode("utf-8"), "text/plain")
-            payload = content(builder, wire.payload, "application/json")
+            prompt = content(builder, prompt_bytes, "text/plain")
+            payload = content(builder, payload_bytes, "application/json")
             member = BatchMemberV1(
                 run_id=run_id,
                 shard_id=stable_id("native-batch-shard", run_id, shard_ordinal),
@@ -200,9 +226,7 @@ def preseal_batches(
                 attempt_id=attempt_id,
                 position=ordinal,
                 dependency_sha256=dependency.dependency_sha256,
-                membership_sha256=semantic_digest(
-                    "attempt-membership", list(wire.task_ids)
-                ),
+                membership_sha256=semantic_digest("attempt-membership", list(task_ids)),
                 prompt=prompt,
                 payload=payload,
                 row_sha256=bytes_digest(row),
@@ -225,7 +249,7 @@ def preseal_batches(
                         scheduling_ordinal=ordinal,
                         dependency_sha256=dependency.dependency_sha256,
                     ),
-                    wire.task_ids,
+                    task_ids,
                 )
                 repository.create_attempt(
                     AttemptRecord(
@@ -237,7 +261,7 @@ def preseal_batches(
                         payload_sha256=payload.sha256,
                         membership_sha256=member.membership_sha256,
                     ),
-                    wire.task_ids,
+                    task_ids,
                 )
                 repository.transition(
                     "request", run_id, planned.request_uid, "prepared"
@@ -252,12 +276,18 @@ def preseal_batches(
 
 def members_for(prepared: PreparedRun, shard_id: str) -> Iterator[BatchMemberV1]:
     for row in prepared.repository.connection.execute(
-        "SELECT record_json,receipt_sha256 FROM batch_prepared_members WHERE run_id=? AND shard_id=? ORDER BY position",
+        "SELECT record_json,receipt_sha256,member_key,attempt_id,position FROM batch_prepared_members WHERE run_id=? AND shard_id=? ORDER BY position",
         (prepared.manifest.run_id, shard_id),
     ):
         member = BatchMemberV1.model_validate_json(row[0])
         if bytes_digest(canonical_bytes(member)) != row[1]:
             raise IntegrityError("batch member receipt differs from its index")
+        if isinstance(prepared.manifest, ExecutableRunManifestV15) and (
+            member.member_key,
+            member.attempt_id,
+            member.position,
+        ) != (row["member_key"], row["attempt_id"], row["position"]):
+            raise IntegrityError("Gemini Batch member index differs from its receipt")
         prepared.store.verify(
             prepared.repository.get_artifact(prepared.manifest.run_id, row[1])
         )
@@ -287,10 +317,45 @@ def reconstruct(
     return dependency, wire
 
 
+def _verify_gemini_artifact(
+    prepared: PreparedRun,
+    identity: ArtifactIdentity,
+    digest: str,
+    size: int,
+    media: str,
+) -> None:
+    if (identity.sha256, identity.byte_length, identity.media_type) != (
+        digest,
+        size,
+        media,
+    ) or (identity.relative_path is not None) != (prepared.manifest.capture == "full"):
+        raise IntegrityError("Gemini Batch bytes or capture differ from the seal")
+    prepared.store.verify(identity)
+
+
 def verify_batches(prepared: PreparedRun) -> None:
     manifest = prepared.manifest
-    if not isinstance(manifest, (ExecutableRunManifestV12, ExecutableRunManifestV13)):
+    if not isinstance(
+        manifest,
+        (ExecutableRunManifestV12, ExecutableRunManifestV13, ExecutableRunManifestV15),
+    ):
         return
+    gemini = isinstance(manifest, ExecutableRunManifestV15)
+    limits = manifest.batch_context.limits
+    if gemini:
+        from judgmentllm.gemini_batch_transport import batch_context
+
+        context = batch_context(prepared.spec)
+        marker = prepared.repository.connection.execute(
+            "SELECT context_json FROM batch_runs WHERE run_id=?", (manifest.run_id,)
+        ).fetchone()
+        if (
+            context != manifest.batch_context
+            or marker is None
+            or marker[0] != canonical_bytes(context).decode()
+        ):
+            raise IntegrityError("Gemini Batch context differs from its seal")
+    rebuilt_shard = rebuilt_members = rebuilt_size = 0
     index = sha256(b"judgmentllm.batch-index.v1\n")
     count = shards = children = 0
     dependencies = iter(prepared.iter_request_dependencies())
@@ -301,6 +366,10 @@ def verify_batches(prepared: PreparedRun) -> None:
         shard_model(manifest.batch_context),
     ):
         if shard.ordinal >= manifest.batch_shard_count:
+            if isinstance(manifest, ExecutableRunManifestV15):
+                raise IntegrityError(
+                    "Gemini Batch preparation contains an unsealed shard"
+                )
             if shard.ordinal != manifest.batch_shard_count + children:
                 raise IntegrityError("retry shard order differs from authorization")
             verify_child_shard(prepared, shard, manifest)
@@ -310,8 +379,32 @@ def verify_batches(prepared: PreparedRun) -> None:
             raise IntegrityError("batch shard order differs from seal")
         if shard.context != manifest.batch_context:
             raise IntegrityError("initial shard acquired a different context")
-        prepared.store.verify(shard.input)
-        members = tuple(members_for(prepared, shard.shard_id))
+        stored_members = members_for(prepared, shard.shard_id)
+        if gemini:
+            if shard.run_id != manifest.run_id or shard.shard_id != stable_id(
+                "native-batch-shard", manifest.run_id, shard.ordinal
+            ):
+                raise IntegrityError(
+                    "Gemini Batch shard identity differs from the source plan"
+                )
+            members = tuple(islice(stored_members, limits.max_members + 1))
+            if len(members) > limits.max_members:
+                raise IntegrityError(
+                    "Gemini Batch shard exceeds the sealed member limit"
+                )
+            crosswalk = prepared.repository.connection.execute(
+                "SELECT position,attempt_id FROM batch_members WHERE run_id=? AND batch_uid=? ORDER BY position LIMIT ?",
+                (manifest.run_id, shard.shard_id, limits.max_members + 1),
+            ).fetchall()
+            if tuple(tuple(row) for row in crosswalk) != tuple(
+                (offset, member.attempt_id) for offset, member in enumerate(members)
+            ):
+                raise IntegrityError(
+                    "Gemini Batch shard crosswalk differs from its members"
+                )
+        else:
+            prepared.store.verify(shard.input)
+            members = tuple(stored_members)
         if (
             len(members) != shard.member_count
             or semantic_digest(
@@ -320,6 +413,8 @@ def verify_batches(prepared: PreparedRun) -> None:
             != shard.membership_sha256
         ):
             raise IntegrityError("batch shard membership differs from seal")
+        shard_digest = sha256()
+        shard_size = 0
         for member in members:
             dependency = next(dependencies, None)
             if (
@@ -364,9 +459,81 @@ def verify_batches(prepared: PreparedRun) -> None:
                 member.membership_sha256,
             ):
                 raise IntegrityError("batch attempt differs from sealed member")
-            prepared.store.verify(member.prompt)
-            prepared.store.verify(member.payload)
+            if gemini:
+                from judgmentllm.gemini_batch_transport import compile_member
+
+                request = prepared.repository.get_request(
+                    manifest.run_id, member.request_uid
+                )
+                if (
+                    member.run_id != manifest.run_id
+                    or member.shard_id != shard.shard_id
+                    or request.scheduling_ordinal != member.position
+                    or request.dependency_sha256 != dependency.dependency_sha256
+                    or member.attempt_id
+                    != stable_id("attempt", manifest.run_id, member.request_uid, 1)
+                    or attempt.request_uid != member.request_uid
+                    or attempt.attempt_number != 1
+                    or attempt.authorization_id is not None
+                    or member.parent_receipt_sha256 is not None
+                    or member.membership_sha256
+                    != semantic_digest("attempt-membership", list(task_ids))
+                ):
+                    raise IntegrityError(
+                        "Gemini Batch attempt identity differs from the source plan"
+                    )
+                prompt, payload, row_bytes = compile_member(
+                    prepared.spec,
+                    dependency.request,
+                    prepared._get,  # pyright: ignore[reportPrivateUsage]
+                    member_key=member.member_key,
+                    template=prepared.template,
+                )
+                size = len(row_bytes)
+                if size > limits.max_input_bytes or (size, bytes_digest(row_bytes)) != (
+                    member.row_bytes,
+                    member.row_sha256,
+                ):
+                    raise IntegrityError(
+                        "Gemini Batch row differs from the source plan"
+                    )
+                if _starts_shard(limits, rebuilt_members, rebuilt_size, size):
+                    rebuilt_shard += 1
+                    rebuilt_members = rebuilt_size = 0
+                if shard.ordinal != rebuilt_shard:
+                    raise IntegrityError(
+                        "Gemini Batch shard boundary differs from the source plan"
+                    )
+                rebuilt_members += 1
+                rebuilt_size += size
+                shard_digest.update(row_bytes)
+                shard_size += size
+                _verify_gemini_artifact(
+                    prepared,
+                    member.prompt,
+                    bytes_digest(prompt),
+                    len(prompt),
+                    "text/plain",
+                )
+                _verify_gemini_artifact(
+                    prepared,
+                    member.payload,
+                    bytes_digest(payload),
+                    len(payload),
+                    "application/json",
+                )
+            else:
+                prepared.store.verify(member.prompt)
+                prepared.store.verify(member.payload)
             count += 1
+        if gemini:
+            _verify_gemini_artifact(
+                prepared,
+                shard.input,
+                shard_digest.hexdigest(),
+                shard_size,
+                "application/x-ndjson",
+            )
         index.update(canonical_bytes(shard) + b"\n")
         shards += 1
     if next(dependencies, None) is not None or (shards, count, index.hexdigest()) != (

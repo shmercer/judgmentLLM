@@ -6,14 +6,17 @@ import re
 from collections.abc import Callable
 from typing import Literal
 
+from judgmentllm.batch_models import GeminiBatchContextV1
 from judgmentllm.config import RunSpecification, RunSpecV3, validate_run_spec
-from judgmentllm.gemini_prompts import render_gemini_request
+from judgmentllm.gemini_prompts import RenderedGeminiPromptV1, render_gemini_request
 from judgmentllm.gemini_transport import (
     GeminiRequestPolicyV1,
     GeminiSelectionV1,
     OutputCommitmentV6,
     build_gemini_request_body,
+    model_path,
     project_gemini_schema,
+    validate_sampling,
 )
 from judgmentllm.google_sdk import GOOGLE_SDK_RUNTIME
 from judgmentllm.models import PairTask, ResponseItem
@@ -30,16 +33,10 @@ _JSON_SCHEMA: Literal["gemini.generate_content.response_json_schema"] = (
 )
 
 
-def compile_row(
-    spec: RunSpecification,
-    request: PlannedRequest,
-    lookup: Callable[[Literal["response", "pair"], str], ResponseItem | PairTask],
-    *,
-    member_key: str,
-    template: str | None = None,
-    native_fixture: bool = False,
-) -> bytes:
-    """Compile one planned member. The native fixture describes offline bytes only."""
+def require_gemini_batch(
+    spec: RunSpecification, *, native_fixture: bool = False
+) -> RunSpecV3:
+    """Admit only the local file-backed compiler scope."""
     checked = validate_run_spec(spec)
     if not isinstance(checked, RunSpecV3) or (
         checked.provider,
@@ -59,8 +56,6 @@ def compile_row(
         raise ValueError("Gemini Developer Batch does not accept generation.reasoning")
     if checked.strict_capabilities:
         raise ValueError("Gemini Developer Batch serving capabilities are unverified")
-    if re.fullmatch(r"[0-9a-f]{64}", member_key) is None:
-        raise ValueError("Gemini Developer Batch requires a sealed member key")
 
     policy = checked.prompt.structured_output
     requested = checked.prompt.native_mechanism
@@ -73,7 +68,22 @@ def compile_row(
         raise ValueError(
             "Gemini Batch native output requires private fixture admission"
         )
+    model_path(checked.model)
+    validate_sampling(checked.generation)
+    return checked
 
+
+def batch_context(spec: RunSpecification) -> GeminiBatchContextV1:
+    return GeminiBatchContextV1(model=require_gemini_batch(spec).model)
+
+
+def _render(
+    checked: RunSpecV3,
+    template: str | None,
+    request: PlannedRequest,
+    lookup: Callable[[Literal["response", "pair"], str], ResponseItem | PairTask],
+    native_fixture: bool,
+) -> RenderedGeminiPromptV1:
     # The existing projection profile and the Batch SDK runtime have separate identities.
     scope = NativeProjectionScopeV1(
         provider=checked.provider,
@@ -99,8 +109,8 @@ def compile_row(
         contract=contract,
         selection=GeminiSelectionV1(
             kind="qualification_probe" if native_fixture else "text",
-            policy=policy,
-            requested_mechanism=requested,
+            policy=checked.prompt.structured_output,
+            requested_mechanism=checked.prompt.native_mechanism,
             mechanism=_JSON_SCHEMA if native_fixture else "text",
             native_support="unknown",
             authority_kind="qualification_probe" if native_fixture else "unqualified",
@@ -120,12 +130,59 @@ def compile_row(
         repetition="omit" if native_fixture else "canonical_neutral",
         context_sha256=context,
     )
-    rendered = render_gemini_request(checked, template, request, lookup, output)
+    return render_gemini_request(checked, template, request, lookup, output)
+
+
+def render_request(
+    spec: RunSpecification,
+    template: str | None,
+    request: PlannedRequest,
+    lookup: Callable[[Literal["response", "pair"], str], ResponseItem | PairTask],
+) -> RenderedGeminiPromptV1:
+    return _render(require_gemini_batch(spec), template, request, lookup, False)
+
+
+def compile_member(
+    spec: RunSpecification,
+    request: PlannedRequest,
+    lookup: Callable[[Literal["response", "pair"], str], ResponseItem | PairTask],
+    *,
+    member_key: str,
+    template: str | None = None,
+    native_fixture: bool = False,
+) -> tuple[bytes, bytes, bytes]:
+    """Return the exact prompt, request payload, and keyed upload row."""
+    checked = require_gemini_batch(spec, native_fixture=native_fixture)
+    if re.fullmatch(r"[0-9a-f]{64}", member_key) is None:
+        raise ValueError("Gemini Developer Batch requires a sealed member key")
+    rendered = _render(checked, template, request, lookup, native_fixture)
     payload = build_gemini_request_body(
         endpoint=checked.endpoint,
         model=checked.model,
         prompt=rendered.text,
-        output=output,
+        output=rendered.output_commitment,
         generation=checked.generation,
     )
-    return b'{"key":"' + member_key.encode("ascii") + b'","request":' + payload + b"}\n"
+    row = b'{"key":"' + member_key.encode("ascii") + b'","request":' + payload + b"}\n"
+    return rendered.text.encode("utf-8"), payload, row
+
+
+def compile_row(
+    spec: RunSpecification,
+    request: PlannedRequest,
+    lookup: Callable[[Literal["response", "pair"], str], ResponseItem | PairTask],
+    *,
+    member_key: str,
+    template: str | None = None,
+    native_fixture: bool = False,
+) -> bytes:
+    """Compile one planned member. The native fixture describes offline bytes only."""
+    _, _, row = compile_member(
+        spec,
+        request,
+        lookup,
+        member_key=member_key,
+        template=template,
+        native_fixture=native_fixture,
+    )
+    return row

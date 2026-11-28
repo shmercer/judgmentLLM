@@ -16,6 +16,7 @@ from judgmentllm.gemini_transport import (
     prepare_production_request,
     production_context,
 )
+from judgmentllm.io import write_jsonl
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.preparation.session import RequestDependency
 from judgmentllm.transport import physical_identity
@@ -81,3 +82,39 @@ def wire_for(
         template=template,
     )
     return wire, spec, dep, context
+
+
+def batch_preparation_case(
+    directory: Path, *, pairwise: bool = False, empty: bool = False
+) -> RunSpecV3:
+    directory.mkdir(parents=True, exist_ok=True)
+    spec, dependency, responses = case(
+        directory,
+        pairwise=pairwise,
+        policy="text" if pairwise else "auto",
+        explanations=not pairwise,
+        layout="together" if pairwise else "scores_first",
+        generation=None
+        if pairwise
+        else GenerationSpec(temperature=0, max_output_tokens=128),
+    )
+    template = directory / "batch.j2"
+    template.write_text(
+        "{{ criterion }}\n{{ first_response }}\n{{ second_response }}\n{{ output_instructions }}"
+        if pairwise
+        else "{{ rubric }}\n{{ response }}\n{{ output_instructions }}",
+        encoding="utf-8",
+    )
+    write_jsonl(spec.input.path, () if empty else responses.values())
+    if pairwise:
+        assert spec.pairs is not None and dependency.request.pair is not None
+        write_jsonl(spec.pairs.path, (dependency.request.pair,))
+    return spec.model_copy(
+        update={
+            "model": "synthetic-batch",
+            "account_scope": None,
+            "capture": "minimal" if pairwise else "full",
+            "prompt": spec.prompt.model_copy(update={"preset": None, "file": template}),
+            "execution": spec.execution.model_copy(update={"mode": "batch_native"}),
+        }
+    )

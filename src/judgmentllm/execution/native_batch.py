@@ -52,8 +52,12 @@ from judgmentllm.persistence.native_batch import (
     stopped,
 )
 from judgmentllm.persistence.ownership import ExecutorOwnership
-from judgmentllm.persistence.repository import Repository
-from judgmentllm.preparation import _load_manifest, open_prepared_run  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.preparation import (
+    _load_manifest,  # pyright: ignore[reportPrivateUsage]
+    open_prepared_run,
+    preflight_run_write,
+)
 from judgmentllm.preparation.batch import encode_row, members_for, reconstruct
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV12,
@@ -190,6 +194,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         budget: InvocationBudget,
         fault: Fault | None = None,
     ):
+        with ReadOnlyRepository(root) as inspection:
+            preflight_run_write(inspection, run_id)
         self.repository = Repository(root)
         self.ownership = ExecutorOwnership(self.repository, run_id)
         self.prepared = None

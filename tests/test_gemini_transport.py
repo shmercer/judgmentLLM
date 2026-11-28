@@ -18,13 +18,14 @@ from typing import Any, Literal, cast
 
 import pytest
 from gemini_batch_sdk_probe import StreamTrace, streamed_fixture
-from gemini_fixture import case, wire_for
+from gemini_fixture import batch_preparation_case, case, wire_for
 from transport_contract import (
     assert_frozen_reconstruction_and_subset_lineage,
     assert_probe_selection_does_not_claim_serving_model_support,
     assert_protected_templates_limits_and_mutation_guard,
 )
 
+from judgmentllm import lifecycle, native_batch, preparation
 from judgmentllm._gemini_batch_wire import (
     CONTROL_LIMIT,
     MAX_READS,
@@ -38,7 +39,15 @@ from judgmentllm._gemini_batch_wire import (
     project_result_row,
     read_body,
 )
-from judgmentllm.config import ExecutionSpec, GenerationSpec, PromptSpecV3, RunSpecV3
+from judgmentllm.batch_models import BatchMockOptions, GeminiBatchShardV1
+from judgmentllm.config import (
+    ExecutionSpec,
+    GenerationSpec,
+    PromptSpecV3,
+    RunSpecV3,
+    load_run_spec,
+    validate_run_spec,
+)
 from judgmentllm.evidence.scope import EvidenceProvenance
 from judgmentllm.execution.processing import interpret
 from judgmentllm.gemini_batch_transport import compile_row
@@ -53,14 +62,27 @@ from judgmentllm.gemini_transport import (
     production_context,
     production_context_digest,
 )
+from judgmentllm.lifecycle_models import ExecutionPlan, LifecycleError
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.output_contracts import decode_assessment_output
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
+    bytes_digest,
     canonical_bytes,
     semantic_digest,
 )
-from judgmentllm.planning import PlannedRequest, plan_record
+from judgmentllm.persistence.models import IntegrityError, RunRecord
+from judgmentllm.persistence.native_batch import put, register, rows
+from judgmentllm.persistence.ownership import ExecutorOwnership
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.planning import PlannedRequest, plan_record, stable_id
 from judgmentllm.preparation import RequestDependency
+from judgmentllm.preparation.batch import members_for
+from judgmentllm.preparation.freezing import PreparationError
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV15,
+    parse_executable_manifest,
+)
 from judgmentllm.providers import ParsedResponse
 from judgmentllm.providers.gemini_response import _generate_content_output, _usage
 from judgmentllm.reasoning import ReasoningSpec
@@ -1146,3 +1168,612 @@ def test_batch_result_rows_interpret_two_contexts_by_key(
     assert (pair.status, pair.winner_id) == ("complete", "002")
     assert pair.original_order == ["001", "002"]
     assert pair.presented_order == ["002", "001"]
+
+
+def _deny_v15_effect(*_: object, **_kwargs: object) -> None:
+    pytest.fail("Gemini Batch reached a writer, ownership or provider dispatch")
+
+
+@pytest.mark.parametrize(
+    "pairwise",
+    [pytest.param(False, id="full-rubric"), pytest.param(True, id="minimal-pair")],
+)
+def test_gemini_v15_prepare_and_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pairwise: bool
+) -> None:
+    from test_cli_lifecycle import control
+
+    from judgmentllm.providers.gemini import GeminiAdapter
+
+    spec = batch_preparation_case(tmp_path, pairwise=pairwise)
+    config, store = tmp_path / "run.json", tmp_path / "store"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    monkeypatch.setattr(lifecycle, "_production_context", _deny_v15_effect)
+    monkeypatch.setattr(GeminiAdapter, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(native_batch, "MockBatchAdapter", _deny_v15_effect)
+    preview = lifecycle.estimate_run(config)
+    assert isinstance(preview, ExecutionPlan)
+    assert preview.requests == (1 if pairwise else 2)
+    assert preview.logical_tasks == (1 if pairwise else 4)
+    assert preview.capabilities is preview.estimated_cost is None
+    assert preview.pricing == "unknown"
+    assert lifecycle.validate_inputs(config).valid
+    status = native_batch.prepare_batch(
+        spec if pairwise else config, store=store, run_id="001"
+    )
+    assert status.batch.jobs == 1 and status.batch.accepted_jobs == 0
+    assert not status.batch.recovery_required and status.collection is None
+    assert not lifecycle.get_run("001", store=store).recovery_required
+    assert not (store / "mock-batch-service.sqlite3").exists()
+    selection = ["--run", "001", "--store", str(store)]
+    for flag in (["--mock-max-members", "1000"], ["--mock-no-retrieval"]):
+        rejected, _ = control(["batch", "status", *selection, *flag], 2)
+        assert (
+            rejected["error"]["message"]
+            == "mock controls cannot configure a Gemini Batch run"
+        )
+
+    manifest_path = status.artifacts["manifest"]
+    assert manifest_path is not None
+    fixed = Path(manifest_path)
+    raw = fixed.read_bytes()
+    manifest = parse_executable_manifest(raw)
+    assert isinstance(manifest, ExecutableRunManifestV15)
+    assert raw == canonical_bytes(manifest)
+    assert manifest.configuration_origin == ("python" if pairwise else "file")
+    assert manifest.configuration_location == (
+        None if pairwise else str(config.resolve())
+    )
+    assert (
+        manifest.batch_context.google_wire_runtime
+        == "google-genai-3.5.0-offline-parity-v1"
+    )
+    assert manifest.batch_context.httpx2_version == "2.16.0"
+    assert manifest.batch_member_count == preview.requests
+    for version in (12, 13, 14, "15", 15.0):
+        malformed = canonical_bytes(
+            manifest.model_dump(mode="json") | {"schema_version": version}
+        )
+        with pytest.raises(ValueError):
+            parse_executable_manifest(malformed)
+
+    original_store = ArtifactStore.__init__
+
+    def check_store(
+        self: ArtifactStore, root: str | Path, *, create: bool = True
+    ) -> None:
+        assert not create
+        original_store(self, root, create=create)
+
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ArtifactStore, "__init__", check_store)
+    with pytest.raises(LifecycleError):
+        native_batch.prepare_batch(spec, store=store, run_id="001")
+    if pairwise:
+        with pytest.raises(PreparationError, match="requires the original RunSpec"):
+            preparation.open_prepared_run("001", store=store)
+    # The file loader resolves the fixture's relative output_path against run.json.
+    mismatched = load_run_spec(config) if pairwise else spec
+    with pytest.raises(PreparationError, match="configuration or assessment differs"):
+        preparation.open_prepared_run("001", store=store, spec=mismatched)
+    reopen_spec = spec if pairwise else None
+    with pytest.raises(PreparationError, match="unchanged originals"):
+        preparation.open_prepared_run(
+            "001", store=store, spec=reopen_spec, use_frozen_snapshot=True
+        )
+    with preparation.open_prepared_run("001", store=store, spec=reopen_spec) as opened:
+        assert isinstance(opened.repository, ReadOnlyRepository)
+        assert opened.manifest_sha256 == bytes_digest(raw)
+        (shard,) = tuple(
+            rows(opened.repository, "batch_preparations", "001", GeminiBatchShardV1)
+        )
+        rebuilt = bytearray()
+        for dependency, member in zip(
+            opened.iter_request_dependencies(),
+            members_for(opened, shard.shard_id),
+            strict=True,
+        ):
+            planned = dependency.request
+            attempt = stable_id("attempt", "001", planned.request_uid, 1)
+            key = semantic_digest(
+                "batch-member-key-v1", ["001", planned.request_uid, attempt]
+            )
+            assert (member.attempt_id, member.member_key) == (attempt, key)
+            prompt = opened.render(dependency).text.encode("utf-8")
+            row = compile_row(
+                opened.spec,
+                planned,
+                opened._get,
+                member_key=key,
+                template=opened.template,
+            )
+            prefix = b'{"key":"' + key.encode() + b'","request":'
+            assert (
+                row.startswith(prefix)
+                and row.endswith(b"}\n")
+                and row.count(b"\n") == 1
+            )
+            payload = row[len(prefix) : -2]
+            assert (bytes_digest(row), len(row)) == (
+                member.row_sha256,
+                member.row_bytes,
+            )
+            assert (bytes_digest(prompt), len(prompt)) == (
+                member.prompt.sha256,
+                member.prompt.byte_length,
+            )
+            assert (bytes_digest(payload), len(payload)) == (
+                member.payload.sha256,
+                member.payload.byte_length,
+            )
+            if pairwise:
+                assert planned.pair is not None and planned.pair.presented_order == [
+                    "002",
+                    "001",
+                ]
+                assert (
+                    member.prompt.relative_path is member.payload.relative_path is None
+                )
+            else:
+                assert planned.trait_ids == ("01", "02")
+                assert opened.store.read(member.prompt) == prompt
+                assert opened.store.read(member.payload) == payload
+            rebuilt.extend(row)
+        assert (bytes_digest(bytes(rebuilt)), len(rebuilt)) == (
+            shard.input.sha256,
+            shard.input.byte_length,
+        )
+        if pairwise:
+            assert shard.input.relative_path is None
+        else:
+            assert opened.store.read(shard.input) == bytes(rebuilt)
+
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys\n"
+            "from judgmentllm.config import validate_run_spec_json\n"
+            "from judgmentllm.preparation import open_prepared_run\n"
+            "wire = sys.stdin.buffer.read()\n"
+            "spec = validate_run_spec_json(wire.decode('utf-8')) if wire else None\n"
+            "with open_prepared_run('001', store=sys.argv[1], spec=spec) as run:\n"
+            "    print(run.manifest_sha256)\n",
+            str(store),
+        ],
+        input=canonical_bytes(reopen_spec) if reopen_spec is not None else b"",
+        cwd=tmp_path,
+        env={
+            **{
+                name: os.environ[name]
+                for name in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL")
+                if name in os.environ
+            },
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        },
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert (child.returncode, child.stdout.strip()) == (
+        0,
+        bytes_digest(raw).encode("ascii"),
+    ), child.stderr.decode("utf-8", errors="replace")
+    assert fixed.read_bytes() == raw
+    spec.input.path.write_bytes(spec.input.path.read_bytes() + b"\n")
+    with pytest.raises(PreparationError, match="original sources changed"):
+        preparation.open_prepared_run("001", store=store, spec=reopen_spec)
+
+
+def test_gemini_v15_empty_scope_checked_before_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = batch_preparation_case(tmp_path, empty=True)
+    monkeypatch.setattr(lifecycle, "_production_context", _deny_v15_effect)
+    preview = lifecycle.estimate_run(spec)
+    assert isinstance(preview, ExecutionPlan) and preview.requests == 0
+    store = tmp_path / "empty"
+    status = native_batch.prepare_batch(spec, store=store, run_id="001")
+    assert status.batch.jobs == status.batch.accepted_jobs == 0
+    with preparation.open_prepared_run("001", store=store) as opened:
+        assert isinstance(opened.manifest, ExecutableRunManifestV15)
+        assert (
+            opened.manifest.batch_member_count == opened.manifest.batch_shard_count == 0
+        )
+
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    invalid = (
+        spec.model_copy(
+            update={
+                "endpoint": "models.embed_content",
+                "prompt": spec.prompt.model_copy(
+                    update={"structured_output": "text", "native_mechanism": None}
+                ),
+            }
+        ),
+        spec.model_copy(update={"strict_capabilities": True}),
+        spec.model_copy(update={"account_scope": "synthetic-account"}),
+        spec.model_copy(update={"model": "publishers/synthetic/models/sample"}),
+        spec.model_copy(update={"generation": GenerationSpec(temperature=3)}),
+        spec.model_copy(
+            update={
+                "prompt": spec.prompt.model_copy(update={"structured_output": "native"})
+            }
+        ),
+    )
+    for rejected in invalid:
+        assert isinstance(validate_run_spec(rejected), RunSpecV3)
+        assert not lifecycle.validate_inputs(rejected).valid
+        with pytest.raises(LifecycleError):
+            lifecycle.estimate_run(rejected)
+        with pytest.raises(LifecycleError):
+            native_batch.prepare_batch(
+                rejected, store=tmp_path / "absent", run_id="001"
+            )
+        with pytest.raises(PreparationError):
+            preparation.prepare_run(rejected, store=tmp_path / "absent", run_id="001")
+    with pytest.raises(LifecycleError):
+        native_batch.prepare_batch(
+            spec, store=tmp_path / "absent", run_id="001", mock=BatchMockOptions()
+        )
+    assert not (tmp_path / "absent").exists()
+
+
+@pytest.mark.parametrize("state", ["marker-only", "sealed"])
+def test_gemini_v15_prepare_rejects_existing_identity_across_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    from openai_batch_fixture import specification as openai_spec
+    from test_decisions_lifecycle import native_spec
+    from test_native_batch import batch_spec
+    from test_preparation_recovery import interrupt_at
+
+    from judgmentllm.preparation.decisions import prepare_decisions_run
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    mock = batch_spec(tmp_path / "mock")
+    openai = openai_spec(tmp_path / "openai")
+    decisions = native_spec(tmp_path / "decisions")
+    config = tmp_path / "decisions.json"
+    config.write_text(decisions.model_dump_json(), encoding="utf-8")
+    if state == "marker-only":
+        with monkeypatch.context() as patch:
+            interrupt_at(patch, "source_open")
+            with pytest.raises(KeyboardInterrupt):
+                native_batch.prepare_batch(spec, store=store, run_id="001")
+    else:
+        native_batch.prepare_batch(spec, store=store, run_id="001")
+    with ReadOnlyRepository(store) as inspection:
+        existing = inspection.get_run("001")
+        assert (existing.manifest_sha256 is None) == (state == "marker-only")
+
+    monkeypatch.setattr(native_batch, "MockBatchAdapter", _deny_v15_effect)
+    monkeypatch.setattr(OpenAIBatchAdapter, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    for incoming in (mock, openai):
+        with pytest.raises(LifecycleError) as rejected:
+            native_batch.prepare_batch(incoming, store=store, run_id="001")
+        assert rejected.value.category == "execution"
+    for incoming in (mock, openai, decisions, config):
+        with pytest.raises(PreparationError, match="run already exists"):
+            preparation.prepare_run(incoming, store=store, run_id="001")
+    with pytest.raises(PreparationError, match="run already exists"):
+        prepare_decisions_run(decisions, store=store, run_id="001")
+    assert not (store / "mock-batch-service.sqlite3").exists()
+    with ReadOnlyRepository(store) as inspection:
+        assert inspection.get_run("001") == existing
+
+
+def test_gemini_v15_template_preview_is_denied_but_plan_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_cli_lifecycle import control, runner
+
+    from judgmentllm import cli, gemini_transport, preview
+
+    spec = batch_preparation_case(tmp_path)
+    config = tmp_path / "run.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    monkeypatch.setattr(lifecycle, "_production_context", _deny_v15_effect)
+    monkeypatch.setattr(gemini_transport, "production_context", _deny_v15_effect)
+    plan, _ = control(["plan", "--config", str(config)])
+    assert plan["data"]["requests"] == 2 and plan["data"]["logical_tasks"] == 4
+
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(preview, "read_responses", _deny_v15_effect)
+    with pytest.raises(
+        LifecycleError, match="does not support template preview"
+    ) as error:
+        preview.preview_prompt(spec, item_id="001")
+    assert error.value.category == "unsupported_capability"
+    args = ["templates", "preview", "--config", str(config), "--item-id", "001"]
+    rejected, _ = control(args, 2)
+    assert rejected["error"]["category"] == "unsupported_capability"
+    assert rejected["error"]["message"] == error.value.message
+    human = runner.invoke(cli.app, args, color=False)
+    assert human.exit_code == 2 and not human.stdout
+    assert error.value.message in human.stderr
+
+
+def test_gemini_v15_run_and_marker_roll_back_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    create_run = Repository.create_run
+
+    def interrupt(self: Repository, record: RunRecord) -> None:
+        create_run(self, record)
+        assert self.connection.in_transaction
+        assert self.get_run("001").state == "created"
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Repository, "create_run", interrupt)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    with pytest.raises(KeyboardInterrupt):
+        native_batch.prepare_batch(spec, store=store, run_id="001")
+    with ReadOnlyRepository(store) as inspection:
+        for table in ("runs", "batch_runs", "events"):
+            assert (
+                inspection.connection.execute(
+                    f"SELECT count(*) FROM {table} WHERE run_id='001'"
+                ).fetchone()[0]
+                == 0
+            )
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "marker-only",
+        "published-unsealed",
+        "sealed",
+        "marker-conflict",
+        "marker-missing",
+    ],
+)
+def test_gemini_v15_mutations_reject_before_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    from test_batch_compatibility import _edit_v12_row
+    from test_preparation_recovery import interrupt_at
+
+    from judgmentllm.decisions.provenance import export_decisions_provenance
+    from judgmentllm.execution.bulk_provenance import export_bulk_provenance
+    from judgmentllm.execution.cancellation import cancel_run as cancel_idle
+    from judgmentllm.execution.core import execute_run, recover_run
+    from judgmentllm.execution.retry import authorize_subset_retry
+    from judgmentllm.providers.protocol import ProviderAdapter
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+
+    def interrupt(*_: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    if state in {"marker-only", "published-unsealed"}:
+        with monkeypatch.context() as patch:
+            if state == "marker-only":
+                patch.setattr(preparation, "ExecutorOwnership", interrupt)
+            else:
+                interrupt_at(patch, "before_seal")
+            with pytest.raises(KeyboardInterrupt):
+                native_batch.prepare_batch(spec, store=store, run_id="001")
+    else:
+        native_batch.prepare_batch(spec, store=store, run_id="001")
+    with Repository(store) as repository:
+        fixed = repository.run_directory("001") / "manifest.json"
+        before = repository.get_run("001")
+        assert (before.manifest_sha256 is not None) == (
+            state not in {"marker-only", "published-unsealed"}
+        )
+        assert fixed.exists() == (state != "marker-only")
+        marker = repository.connection.execute(
+            "SELECT context_json FROM batch_runs WHERE run_id='001'"
+        ).fetchone()
+        assert marker is not None
+        if state == "marker-conflict":
+            marker_json = json.loads(marker[0])
+            marker_json["model"] = "other-synthetic-model"
+            _edit_v12_row(
+                repository,
+                "batch_runs_immutable_update",
+                "UPDATE batch_runs SET context_json=? WHERE run_id='001'",
+                (canonical_bytes(marker_json).decode(),),
+            )
+        elif state == "marker-missing":
+            _edit_v12_row(
+                repository,
+                "batch_runs_immutable_delete",
+                "DELETE FROM batch_runs WHERE run_id='001'",
+                (),
+            )
+        manifest_bytes = fixed.read_bytes() if fixed.exists() else None
+
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(lifecycle, "_execution_adapter", _deny_v15_effect)
+    monkeypatch.setattr(native_batch, "MockBatchAdapter", _deny_v15_effect)
+    monkeypatch.setattr(lifecycle, "export_bulk_provenance", _deny_v15_effect)
+    operations: tuple[Callable[..., object], ...] = (
+        native_batch.submit_batch,
+        native_batch.poll_batch,
+        native_batch.collect_batch,
+        native_batch.resume_batch,
+        native_batch.cancel_batch,
+        native_batch.stop_batch,
+        native_batch.export_batch_provenance,
+        lifecycle.resume_run,
+        lifecycle.cancel_run,
+        lifecycle.export_run_results,
+        lifecycle.export_run_provenance,
+    )
+    for operation in operations:
+        with pytest.raises(LifecycleError) as rejected:
+            operation("001", store=store)
+        assert rejected.value.category == (
+            "execution"
+            if state in {"marker-conflict", "marker-missing"}
+            else "unsupported_capability"
+        )
+    for operation in (cancel_idle, export_decisions_provenance):
+        with pytest.raises((LifecycleError, PreparationError)):
+            operation("001", store=store)
+    with pytest.raises((LifecycleError, PreparationError)):
+        export_bulk_provenance("001", root=store)
+    adapter = cast(ProviderAdapter, object())
+    with pytest.raises((LifecycleError, PreparationError)):
+        authorize_subset_retry(
+            "001", store=store, adapter=adapter, task_ids=("01",), operation_id="r1"
+        )
+    for execution in (execute_run, recover_run):
+        with pytest.raises((LifecycleError, PreparationError)):
+            asyncio.run(execution("001", store=store, adapter=adapter))
+    if state != "sealed":
+        with pytest.raises(PreparationError):
+            preparation.open_prepared_run("001", store=store)
+
+    with ReadOnlyRepository(store) as inspection:
+        assert inspection.get_run("001") == before
+        for table in (
+            "batch_operations",
+            "batch_facts",
+            "submissions",
+            "retry_operations",
+            "exports",
+        ):
+            assert (
+                inspection.connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE run_id='001'"
+                ).fetchone()[0]
+                == 0
+            )
+    assert (fixed.read_bytes() if fixed.exists() else None) == manifest_bytes
+
+
+@pytest.mark.parametrize(
+    "table,column,value",
+    [
+        pytest.param("batch_prepared_members", "member_key", "f" * 64, id="member-key"),
+        pytest.param(
+            "batch_prepared_members", "attempt_id", "other", id="member-attempt"
+        ),
+        pytest.param("batch_prepared_members", "position", 99, id="member-position"),
+        pytest.param("batch_preparations", "shard_id", "other", id="shard-id"),
+        pytest.param("batch_preparations", "ordinal", 99, id="shard-ordinal"),
+    ],
+)
+def test_gemini_v15_reopen_rejects_mismatched_sql_index(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    column: str,
+    value: str | int,
+) -> None:
+    from test_batch_compatibility import _edit_v12_row
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    native_batch.prepare_batch(spec, store=store, run_id="001")
+    kind, order = (
+        ("shard", "ordinal")
+        if table == "batch_preparations"
+        else ("member", "position")
+    )
+    with Repository(store) as repository:
+        # Simulate index-only corruption even for columns backed by foreign keys.
+        repository.connection.execute("PRAGMA foreign_keys=OFF")
+        try:
+            _edit_v12_row(
+                repository,
+                f"{table}_immutable_update",
+                f"UPDATE {table} SET {column}=? WHERE run_id='001' AND {order}=0",
+                (value,),
+            )
+        finally:
+            repository.connection.execute("PRAGMA foreign_keys=ON")
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    with pytest.raises(IntegrityError, match=f"{kind} index differs from its receipt"):
+        preparation.open_prepared_run("001", store=store)
+
+
+@pytest.mark.parametrize("fault", ["member-row", "retained-shard"])
+def test_gemini_v15_reopen_rejects_changed_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from test_batch_compatibility import _edit_v12_row
+
+    from judgmentllm.batch_models import BatchMemberV1
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    native_batch.prepare_batch(spec, store=store, run_id="001")
+    with Repository(store) as repository:
+        if fault == "member-row":
+            original = repository.connection.execute(
+                "SELECT record_json FROM batch_prepared_members WHERE run_id='001' AND position=0"
+            ).fetchone()[0]
+            member = BatchMemberV1.model_validate_json(original)
+            forged = member.model_copy(update={"row_bytes": member.row_bytes + 1})
+            receipt = put(repository, "001", forged)
+            register(repository, "001", receipt)
+            _edit_v12_row(
+                repository,
+                "batch_prepared_members_immutable_update",
+                "UPDATE batch_prepared_members SET record_json=?,receipt_sha256=? WHERE run_id='001' AND position=0",
+                (canonical_bytes(forged).decode(), receipt.sha256),
+            )
+        else:
+            (shard,) = tuple(
+                rows(repository, "batch_preparations", "001", GeminiBatchShardV1)
+            )
+            assert shard.input.relative_path is not None
+            (repository.run_directory("001") / shard.input.relative_path).write_bytes(
+                b"unsealed\n"
+            )
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    with pytest.raises(
+        IntegrityError,
+        match="row differs" if fault == "member-row" else "content verification",
+    ):
+        preparation.open_prepared_run("001", store=store)
+
+
+@pytest.mark.parametrize("fault", ["row-bytes", "early-shard"])
+def test_gemini_v15_reconstructs_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from judgmentllm import gemini_batch_transport
+    from judgmentllm.preparation import batch
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    compile_member = gemini_batch_transport.compile_member
+    first = True
+
+    def change_once(*args: Any, **kwargs: Any) -> tuple[bytes, bytes, bytes]:
+        nonlocal first
+        prompt, payload, row = compile_member(*args, **kwargs)
+        if first:
+            first = False
+            return prompt, payload, b" " + row
+        return prompt, payload, row
+
+    def force_early_shard(*args: Any, **kwargs: Any) -> tuple[int, int, str]:
+        def split(_limits: object, members: int, _size: int, _row_size: int) -> bool:
+            return members > 0
+
+        with monkeypatch.context() as patch:
+            patch.setattr(batch, "_starts_shard", split)
+            return preseal(*args, **kwargs)
+
+    preseal = batch.preseal_batches
+    if fault == "row-bytes":
+        monkeypatch.setattr(gemini_batch_transport, "compile_member", change_once)
+    else:
+        monkeypatch.setattr(batch, "preseal_batches", force_early_shard)
+    message = "row differs" if fault == "row-bytes" else "shard boundary differs"
+    with pytest.raises(IntegrityError, match=message):
+        preparation.prepare_run(spec, store=store, run_id="001")
+    with ReadOnlyRepository(store) as inspection:
+        assert inspection.get_run("001").manifest_sha256 is None
+        assert not (inspection.run_directory("001") / "manifest.json").exists()

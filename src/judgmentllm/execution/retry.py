@@ -35,8 +35,8 @@ from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
     PreparedRun,
     RequestDependency,
-    _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
     open_prepared_run,
+    preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import ProviderAdapter
@@ -697,7 +697,7 @@ def authorize_subset_retry(
     if not selected or len(set(selected)) != len(selected):
         raise RetryAuthorizationError("retry selection requires unique task IDs")
     with ReadOnlyRepository(store) as inspection:
-        _preflight_v12_write(inspection, run_id)
+        preflight_run_write(inspection, run_id)
     with Repository(store) as bootstrap, ExecutorOwnership(bootstrap, run_id) as owner:
         assert owner.owner is not None
         owner_token = owner.owner.token

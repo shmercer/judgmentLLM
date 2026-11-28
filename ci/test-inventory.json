@@ -368,6 +368,7 @@
     },
     "tests/test_batch_r.py": {
       "test_r_consumer_rejects_changed_csv_and_zero_unknown_usage": {"[lossless_identity]": ["r_interop"], "[r_score]": ["r_interop"], "[unknown_usage]": ["r_interop"]},
+      "test_r_consumes_installed_gemini_v15_prepare": {"": ["r_interop"]},
       "test_real_r_consumes_python_batch_exports": {"[batch-missing]": ["r_interop"], "[batch-pairwise]": ["r_interop"], "[batch-terminal-full]": ["r_interop"], "[batch-terminal-minimal]": ["r_interop"]}
     },
     "tests/test_batch_recovery.py": {
@@ -1205,6 +1206,15 @@
       "test_current_prepared_objects_revalidate_without_content_leaks": {"[dependency_sha256-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff]": [], "[model-changed]": [], "[payload-{}]": [], "[rendered_text-changed]": [], "[task_ids-value3]": []},
       "test_foreign_or_unversioned_scope_never_reuses_production_identity": {"[changed0]": [], "[changed1]": [], "[changed2]": [], "[changed3]": [], "[changed4]": []},
       "test_frozen_reconstruction_and_subset_lineage": {"": []},
+      "test_gemini_v15_empty_scope_checked_before_writer": {"": []},
+      "test_gemini_v15_mutations_reject_before_writer": {"[marker-conflict]": [], "[marker-missing]": [], "[marker-only]": [], "[published-unsealed]": [], "[sealed]": []},
+      "test_gemini_v15_prepare_and_reopen": {"[full-rubric]": [], "[minimal-pair]": []},
+      "test_gemini_v15_prepare_rejects_existing_identity_across_routes": {"[marker-only]": [], "[sealed]": []},
+      "test_gemini_v15_reconstructs_before_publication": {"[early-shard]": [], "[row-bytes]": []},
+      "test_gemini_v15_reopen_rejects_changed_wire": {"[member-row]": [], "[retained-shard]": []},
+      "test_gemini_v15_reopen_rejects_mismatched_sql_index": {"[member-attempt]": [], "[member-key]": [], "[member-position]": [], "[shard-id]": [], "[shard-ordinal]": []},
+      "test_gemini_v15_run_and_marker_roll_back_together": {"": []},
+      "test_gemini_v15_template_preview_is_denied_but_plan_counts": {"": []},
       "test_known_unsupported_auto_and_changed_registry_replay": {"": []},
       "test_output_ingress_sanitizes_invalid_private_configuration": {"": []},
       "test_probe_selection_does_not_claim_serving_model_support": {"": []},
@@ -2173,6 +2183,9 @@
       "test_interrupted_seal_recovery_reverifies_every_commitment": {"[fixed_manifest]": [], "[index]": [], "[original]": [], "[snapshot]": []},
       "test_interruption_after_seal_does_not_replace_manifest": {"": []},
       "test_minimal_capture_cannot_authorize_missing_originals": {"": []},
+      "test_preparation_rechecks_after_concurrent_initialization": {"[distinct]": [], "[duplicate-v15]": []},
+      "test_preparation_refuses_invalid_registry_before_writer": {"[corrupt]": [], "[partial]": [], "[unversioned-marker]": []},
+      "test_preparation_retries_rolled_back_registry": {"[decisions]": [], "[generic]": []},
       "test_process_death_releases_lock_and_never_promotes_partial_staging": {"[manifest_published]": [], "[manifest_sealed]": [], "[record_indexed]": [], "[snapshot_published]": []},
       "test_sealed_manifest_rejects_replacement_configuration": {"": []},
       "test_separate_process_owner_blocks_preparation_while_readers_work": {"": []},

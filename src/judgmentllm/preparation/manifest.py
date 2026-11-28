@@ -970,6 +970,61 @@ from judgmentllm.batch_models import OpenAIBatchContextV1  # noqa: E402
 
 ExecutableRunManifestV13.model_rebuild()
 
+
+class ExecutableRunManifestV15(ExecutableRunManifest):
+    """Gemini Developer Batch local preparation with no execution authority."""
+
+    schema_version: Literal[15] = 15  # pyright: ignore[reportIncompatibleVariableOverride]
+    run_spec_version: Literal[3] = 3
+    output_contract_version: Literal[2] = 2
+    output_commitment_version: Literal[6] = 6
+    request_identity_version: Literal[3] = 3  # pyright: ignore[reportIncompatibleVariableOverride]
+    template: TemplateCommitmentV3  # pyright: ignore[reportIncompatibleVariableOverride]
+    batch_context: GeminiBatchContextV1
+    batch_shard_count: int = Field(ge=0)
+    batch_member_count: int = Field(ge=0)
+    batch_index_sha256: SHA256
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 15:
+            raise ValueError("schema_version must be the supported integer 15")
+        return value
+
+    @field_validator(
+        "run_spec_version",
+        "output_contract_version",
+        "output_commitment_version",
+        "request_identity_version",
+        mode="before",
+    )
+    @classmethod
+    def native_versions(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("batch versions must be integers")
+        return value
+
+    @model_validator(mode="after")
+    def batch_scope(self) -> Self:
+        if (
+            self.generation.provider != "gemini"
+            or self.generation.endpoint != self.batch_context.endpoint
+            or self.generation.model != self.batch_context.model
+            or self.execution.mode != "batch_native"
+            or self.execution.cache_policy != "off"
+            or self.execution.tier is not None
+            or self.capabilities is not None
+            or self.strict_capabilities
+        ):
+            raise ValueError("Gemini Batch seal has incompatible preparation scope")
+        return self
+
+
+from judgmentllm.batch_models import GeminiBatchContextV1  # noqa: E402
+
+ExecutableRunManifestV15.model_rebuild()
+
 ExecutableManifest = (
     ExecutableRunManifest
     | ExecutableRunManifestV2
@@ -984,6 +1039,7 @@ ExecutableManifest = (
     | ExecutableRunManifestV11
     | ExecutableRunManifestV12
     | ExecutableRunManifestV13
+    | ExecutableRunManifestV15
 )
 
 
@@ -999,6 +1055,8 @@ def parse_executable_manifest(raw: bytes) -> ExecutableManifest:
         if isinstance(value, dict)
         else None
     )
+    if type(version) is int and version == 15:
+        return ExecutableRunManifestV15.model_validate_json(raw)
     if type(version) is int and version == 13:
         return ExecutableRunManifestV13.model_validate_json(raw)
     if type(version) is int and version == 12:

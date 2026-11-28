@@ -489,7 +489,36 @@ approved before any credentials or provider calls. Earlier study consent does no
 transfer. No implementation, offline fixture, qualification command or SDK match
 authorizes paid use, publication or merge.
 
-## Gemini Developer Batch offline compiler (M5 PR5)
+## Gemini Developer Batch offline preparation (M5 PR5)
+
+RunSpec V3 with Gemini Developer `models.generate_content` and `batch_native`
+supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
+off and text or non-strict `auto`. Local model-path and sampling checks apply
+even to empty inputs. `plan` reports counts, and `templates preview` rejects this
+route. Preparation has no serving profile, token or price estimate. It accepts
+the existing full and minimal capture policies.
+
+Use a separate schema-4 store directory for V15 and keep it exclusive to
+V15-aware binaries. An older binary can misinterpret an interrupted preparation
+that has a marker but no published manifest, and can locally cancel it. Store
+schema 4 alone provides no forward compatibility.
+
+V15 seals the prepared inputs, local Batch context and immutable shard index.
+The context records the reviewed google-genai 3.5.0 and httpx2 2.16.0 wire scope.
+Local status reports zero accepted jobs. The inherited registry state
+`submitted` records a local seal for this format. V15-aware controls reject
+submission, refresh, collection, resume, stop, cancel, retry and export before
+opening a writer. Explicit mock controls also fail on local status.
+Any preparation targeting an existing V15 run ID is rejected before adapter
+setup or writable registry access.
+
+Use `open_prepared_run` to verify a complete V15 seal against unchanged
+original inputs. It opens the registry read-only and regenerates the prompt,
+request and keyed LF row, then checks member identity, shard boundaries and the
+index. SQLite index fields must agree with their typed receipts. Full capture
+verifies retained bytes. Minimal Python-origin preparation
+requires the original compatible RunSpec at reopen. Interrupted preparation
+requires a new run ID, and V15 accepts no snapshot authorization.
 
 The internal compiler emits a keyed UTF-8 JSONL row from a typed V3 request.
 It uses the protected Gemini V6 representation with a separate Batch context
@@ -498,7 +527,7 @@ local assessment instructions. A private native-format fixture embeds the
 Google REST JSON Schema fragment in `request.generationConfig`. The cold SDK
 probe uses synthetic HTTP and checks file upload bytes, the create path and
 `batch.inputConfig.fileName`, and fields lost between raw GET and the SDK view.
-Public Batch registration and durable integration are later work.
+Remote operations and durable result integration are later work.
 
 The private GET probe bounds raw Job and File responses before SDK conversion.
 It keeps raw `done` independent of Batch state and retains only `requestCount`
