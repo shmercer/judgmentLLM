@@ -52,6 +52,7 @@ from judgmentllm.batch_models import (
     AnthropicBatchHTTPDiagnosticV1,
     AnthropicBatchMemberReceiptV1,
     BatchControlOptionsV1,
+    BatchLimitsV1,
     BatchOperationIntentV1,
 )
 from judgmentllm.evidence.usage import ReportedUsageInput
@@ -376,6 +377,71 @@ def test_committed_prefix_rejects_unreceipted_member(tmp_path: Path) -> None:
     assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
 
 
+def test_committed_prefix_rejects_withheld_replay_at_saved_frontier(
+    tmp_path: Path,
+) -> None:
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    with installed(service):
+        initial = collect_batch(
+            "001", store=store, options=BatchControlOptionsV1(max_result_rows=1)
+        )
+    assert initial.outcome == "partial" and initial.batch.missing_members == 1
+    (cursor,) = records(tmp_path, _SOURCE_CURSORS)
+    assert cursor["position"] == 1 and not cursor.get("exhausted", False)
+    with ReadOnlyRepository(store) as repo:
+        (retained,) = member_receipts(repo)
+        prefix = list(repo.iter_results("001"))
+        references = repo.run_directory("001") / "batch" / "members"
+    (reference,) = references.glob("*.json")
+    original_receipt = reference.read_bytes()
+    assert retained.source_position == 0 and len(prefix) == 2
+    assert all(result.status == "complete" for result in prefix)
+    assert (retained.usage.input_tokens, retained.usage.output_tokens) == (7, 3)
+
+    requests = json.loads(service.body())["requests"]
+    first, _ = service.result_rows(1, requests, canceled=False)
+    assert first["custom_id"] == retained.member_key
+    assert first["result"]["type"] == retained.provider_result == "succeeded"
+    first["result"]["debug_detail"] = PRIVATE
+    raw = canonical_bytes(first)
+    service.set("first_wire_row", raw.decode())
+    with installed(Service(service.path)):
+        conflict = resume_batch("001", store=store)
+    assert conflict.outcome == "error" and conflict.batch.missing_members == 1
+    assert conflict.batch.conflicts == 0
+    assert conflict.collection is not None and conflict.collection.codes == (
+        "source_conflict",
+    )
+
+    service.set("first_wire_row", None)
+    with installed(Service(service.path)):
+        resumed = resume_batch("001", store=store)
+    assert resumed.outcome == "error" and resumed.collection == conflict.collection
+    assert resumed.batch == conflict.batch
+    assert records(tmp_path, _SOURCE_CURSORS) == [cursor]
+    assert not records(tmp_path, "kind='withheld'")
+    assert list(references.glob("*.json")) == [reference]
+    assert reference.read_bytes() == original_receipt
+    with ReadOnlyRepository(store) as repo:
+        assert member_receipts(repo) == [retained]
+        assert list(repo.iter_results("001")) == prefix
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 1
+        )
+    assert [
+        (row["stage"], row["interruption"])
+        for row in records(tmp_path)
+        if row["phase"] == "completion"
+        and row["stage"] in ("results_content", "results_confirmation")
+    ] == [("results_content", "row_quota"), ("results_content", "unsafe_response")]
+    events = service.events()
+    assert events.count(("GET", BATCH_PATH + "/msgbatch_1/results")) == 2
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+    assert_private(tmp_path, extra=(raw,))
+
+
 def test_short_clean_eof_conflicts_with_committed_prefix(tmp_path: Path) -> None:
     service = ready(tmp_path)
     store = tmp_path / "store"
@@ -581,6 +647,107 @@ def test_async_collection_cancel_closes_stream_and_replays_prefix(
     assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
 
 
+def test_async_collection_cancel_during_prelude_releases_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from httpx2 import Request, Response
+
+    service = ready(tmp_path)
+    store = tmp_path / "store"
+    job_path = BATCH_PATH + "/msgbatch_1"
+    requests = json.loads(service.body())["requests"]
+    body = canonical_bytes(service.metadata(1, requests, "ended", False))
+    prior_events = service.events()
+    prior_diagnostics = len(records(tmp_path))
+    (create,) = records(tmp_path, "kind='operation'")
+    respond = service.request
+
+    async def cancel_during_read() -> None:
+        blocked, release = asyncio.Event(), asyncio.Event()
+
+        class PausedMetadata(Parts):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                first, tail = self.parts
+                service.record("READ", job_path)
+                yield first
+                blocked.set()
+                await release.wait()
+                yield tail
+
+        response = Response(
+            200,
+            headers={
+                "content-type": "application/json",
+                "content-length": str(len(body)),
+                "request-id": "req_fixture",
+            },
+            stream=PausedMetadata(
+                service, [body[:16], body[16:]], False, path=job_path
+            ),
+        )
+
+        async def reply(request: Request) -> Response:
+            if (request.method, request.url.path) != ("GET", job_path):
+                return await respond(request)
+            service.record("GET", job_path)
+            return response
+
+        with monkeypatch.context() as fault:
+            fault.setattr(service, "request", reply)
+            async with asyncio.TaskGroup() as tasks:
+                task = tasks.create_task(acollect_batch("001", store=store))
+                try:
+                    await asyncio.wait_for(blocked.wait(), timeout=10)
+                    (header,) = records(tmp_path)[prior_diagnostics:]
+                    assert (header["stage"], header["phase"]) == (
+                        "results_prelude",
+                        "headers",
+                    )
+                    assert not response.is_closed
+                    assert task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, timeout=10)
+                finally:
+                    release.set()
+        assert response.is_stream_consumed and response.is_closed
+
+    with installed(service):
+        asyncio.run(cancel_during_read())
+    assert service.events() == prior_events + [
+        ("GET", job_path),
+        ("READ", job_path),
+        ("CLOSE", job_path),
+    ]
+    header, completion = records(tmp_path)[prior_diagnostics:]
+    assert (completion["stage"], completion["phase"]) == (
+        "results_prelude",
+        "completion",
+    )
+    assert completion["call_id"] == header["call_id"]
+    assert completion["headers_sha256"] == bytes_digest(canonical_bytes(header))
+    assert (completion["http_status"], completion["request_id"]) == (200, "req_fixture")
+    assert (completion["submission_id"], completion["job_id"]) == (
+        create["instance_id"],
+        create["remote_id"],
+    )
+    assert (completion["interruption"], completion["disposition"]) == (
+        "cancelled",
+        "withheld",
+    )
+    assert completion["body"] is None and completion["error_type"] is None
+    stopped = get_batch_status("001", store=store)
+    assert stopped.run_status == "cancelled"
+    assert stopped.batch.local_stop and not stopped.batch.cancel_all
+    assert stopped.batch.accepted_jobs == 1 and stopped.batch.unresolved_operations == 0
+    assert stopped.batch.recovery_required and stopped.batch.missing_members == 2
+    assert records(tmp_path, "kind='operation'") == [create]
+    assert not records(tmp_path, "entity_id LIKE 'anthropic-admission:%'")
+    assert not records(tmp_path, _SOURCE_CURSORS)
+    with ReadOnlyRepository(store) as repo:
+        assert not member_receipts(repo) and repo.summary("001").results == 0
+    assert service.events().count(("POST", BATCH_PATH)) == 1
+
+
 @pytest.mark.parametrize("fault", ["unsafe", "oversized"])
 def test_hidden_prelude_is_bounded_before_content_admission(
     tmp_path: Path, fault: str
@@ -645,6 +812,13 @@ def test_hidden_prelude_pending_url_does_not_admit_content(tmp_path: Path) -> No
             "unsafe_metadata",
             id="malformed-http-error",
         ),
+        pytest.param(
+            "unrecognized-error-type",
+            400,
+            "unsafe_response",
+            "unsafe_metadata",
+            id="unrecognized-error-type",
+        ),
     ],
 )
 def test_hidden_prelude_rejects_invalid_response_before_admission(
@@ -669,6 +843,10 @@ def test_hidden_prelude_rejects_invalid_response_before_admission(
         body = body.ljust(1_048_577, b" ")
     elif fault == "malformed-http-error":
         body = REJECTION[:-1]
+    elif fault == "unrecognized-error-type":
+        rejection = json.loads(REJECTION)
+        rejection["error"]["type"] = "synthetic_unrecognized_error"
+        body = canonical_bytes(rejection)
     respond = service.request
 
     async def reject_prelude(request: Request) -> Response:
@@ -1842,6 +2020,14 @@ def test_v14_manifest_codec_rejects_wrong_version_or_scope(tmp_path: Path) -> No
         parse_executable_manifest(
             canonical_bytes(payload | {"batch_context": other_context})
         )
+    limits = BatchLimitsV1.model_validate(
+        manifest.batch_context.limits.model_dump() | {"max_members": 999}
+    )
+    changed_context = payload["batch_context"] | {"limits": limits}
+    with pytest.raises(ValidationError, match="Invalid evidence record"):
+        parse_executable_manifest(
+            canonical_bytes(payload | {"batch_context": changed_context})
+        )
     assert manifest_path.read_bytes() == raw
     assert get_batch_status("001", store=store) == prepared
 
@@ -2722,6 +2908,23 @@ def test_audit_rejects_misbound_durable_mutation_evidence(
     assert raised.value.__context__.args == (message,)
     assert set(path.parent.glob("*.json")) == {path}
     assert path.read_bytes() == manifest_bytes
+    if fault == "receipt":
+        cursors = records(tmp_path, _SOURCE_CURSORS)
+        assert (cursors[-1]["position"], cursors[-1]["exhausted"]) == (2, True)
+        with (
+            installed(Service(service.path)),
+            pytest.raises(
+                LifecycleError,
+                match="^durable run integrity or storage operation failed$",
+            ) as resume_error,
+        ):
+            resume_batch("001", store=store)
+        context = resume_error.value.__context__
+        assert isinstance(context, IntegrityError)
+        assert context.args == (
+            "Anthropic Batch receipt differs from the original intent",
+        )
+        assert records(tmp_path, _SOURCE_CURSORS) == cursors
     reopened = export_batch_provenance(
         "001", store=store, bundle_id=original.manifest.bundle_id
     )
@@ -2744,6 +2947,7 @@ def test_audit_rejects_misbound_durable_mutation_evidence(
         "results-missing-source",
         "wrong-call-entity",
         "missing-intent",
+        "non-object-status",
     ],
 )
 def test_fresh_audit_rejects_unbound_diagnostic_evidence(
@@ -2773,6 +2977,8 @@ def test_fresh_audit_rejects_unbound_diagnostic_evidence(
         payload["source_id"] = None
     elif fault == "wrong-call-entity":
         message = "Anthropic Batch HTTP diagnostic call differs"
+    elif fault == "non-object-status":
+        message = "batch control record is invalid"
     else:
         (create,) = [
             row
@@ -2791,7 +2997,7 @@ def test_fresh_audit_rejects_unbound_diagnostic_evidence(
         assert other["call_id"] != payload["call_id"]
         entity = "anthropic-http:" + other["call_id"]
 
-    raw = canonical_bytes(payload)
+    raw = canonical_bytes([] if fault == "non-object-status" else payload)
     identity = artifacts.put(raw, "application/json")
     with Repository(store) as repo, ExecutorOwnership(repo, "001") as owner:
         assert owner.owner is not None
