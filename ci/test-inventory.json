@@ -284,6 +284,7 @@
       "test_cursor_is_typed_frozen_and_not_a_provider_token": {"": []},
       "test_historical_cursor_does_not_gain_source_exhaustion_proof": {"": []},
       "test_member_receipt_rejects_retention_and_physical_identity_conflicts": {"[attempt]": [], "[minimal-path]": [], "[observation]": [], "[original-path]": [], "[redacted-original]": [], "[submission]": []},
+      "test_openai_batch_status_rejects_inconsistent_authoritative_absence": {"": []},
       "test_operation_cap_and_receipt_binding_are_explicit": {"": []},
       "test_operation_rejects_missing_or_unexpected_predecessor_and_job": {"[changes0]": [], "[changes1]": [], "[changes2]": []},
       "test_receipt_rejects_missing_job_or_inapplicable_fence": {"[accepted]": [], "[unresolved]": []}
@@ -309,6 +310,7 @@
       "test_unfinished_shards_require_the_original_fixture_and_bytes": {"[collect]": [], "[payload]": [], "[submit]": []},
       "test_unterminated_record_is_rejected_before_cursor_or_result_commit": {"": []},
       "test_wait_cancellation_drains_under_owner_without_stop": {"": []},
+      "test_wait_cancelled_during_final_transition_preserves_eof": {"": []},
       "test_wait_mock_caps_rounds_without_changing_ordinary_polling": {"": []},
       "test_wait_mock_final_eof_can_use_last_io_step": {"": []},
       "test_wait_mock_rejects_rebound_status_and_unindexed_eof": {"": []},
@@ -1607,7 +1609,9 @@
       "test_job_association_is_required_even_with_matching_content": {"[endpoint]": [], "[id]": [], "[input_file_id]": []},
       "test_one_row_budget_replays_prefix_and_finishes_eligible_sibling": {"[full-chat.completions]": [], "[full-responses]": [], "[minimal-chat.completions]": [], "[minimal-responses]": []},
       "test_one_step_ready_selection_defers_the_callers_retry": {"": []},
+      "test_openai_collect_rejects_null_file_without_pinned_projection": {"": []},
       "test_openai_refresh_enriches_terminal_roles_without_rebinding": {"": []},
+      "test_openai_terminal_projection_rejects_wrong_status_references": {"": []},
       "test_physical_row_quota_preserves_the_committed_prefix": {"[next-chunk]": [], "[replay-reserve]": []},
       "test_pinned_size_and_actual_eof": {"[0-0-None]": [], "[1-2-source_overrun]": [], "[1073741824-0-source_limit]": [], "[2-1-source_underrun]": [], "[8388609-0-source_limit]": []},
       "test_poll_never_downloads_files_even_for_uncertain_upload": {"": []},
@@ -1643,6 +1647,7 @@
       "test_wait_openai_rejects_rebound_job_and_ready_scope": {"": []},
       "test_wait_openai_requires_known_terminal_source_roles": {"[completed]": [], "[failed]": []},
       "test_wait_openai_stops_at_first_new_terminal_and_collects_one_file": {"": []},
+      "test_wait_openai_withholds_later_receipt_without_run_marker": {"": []},
       "test_zero_byte_503_recovers_same_job_in_fresh_process": {"[full-chat.completions]": [], "[full-responses]": [], "[minimal-chat.completions]": [], "[minimal-responses]": []}
     },
     "tests/test_openai_batch_resources.py": {
@@ -1696,6 +1701,7 @@
       "test_upload_discovery_requires_complete_original_bytes": {"[cached-with-distractor]": [], "[non-list]": [], "[oversize]": [], "[short]": [], "[unavailable]": []},
       "test_v3_live_preparation_requires_explicit_transport_without_sending": {"": []},
       "test_valid_cancel_ack_never_reposts_the_owned_job": {"": []},
+      "test_wait_sdk_requires_read_diagnostics_and_closes_late_response": {"": []},
       "test_wrong_route_context_releases_real_executor_ownership": {"[endpoint-chat.completions]": [], "[model-different-model]": []},
       "test_zero_byte_content_classifies_http_status_before_sdk_error_reads": {"[200-async-eager-chat.completions]": [], "[200-async-eager-responses]": [], "[200-cached-chat.completions]": [], "[200-cached-responses]": [], "[200-streamed-chat.completions]": [], "[200-streamed-responses]": [], "[200-sync-eager-chat.completions]": [], "[200-sync-eager-responses]": [], "[503-async-eager-chat.completions]": [], "[503-async-eager-responses]": [], "[503-cached-chat.completions]": [], "[503-cached-responses]": [], "[503-streamed-chat.completions]": [], "[503-streamed-responses]": [], "[503-sync-eager-chat.completions]": [], "[503-sync-eager-responses]": []}
     },

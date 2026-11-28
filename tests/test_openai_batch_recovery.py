@@ -422,6 +422,62 @@ def test_openai_refresh_enriches_terminal_roles_without_rebinding(
     assert output_proofs() == before and reference.read_bytes() == receipt
 
 
+def test_openai_collect_rejects_null_file_without_pinned_projection(
+    accepted_wait_job: tuple[Any, Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx2
+
+    from judgmentllm.batch_models import OpenAIBatchReadyV1, OpenAIBatchStatusV1
+
+    service, spec, store = accepted_wait_job
+    original_request = service.request
+    reveal_error = False
+
+    def job_metadata(request: httpx2.Request) -> httpx2.Response:
+        response: httpx2.Response = original_request(request)
+        if (request.method, request.url.path) != ("GET", "/v1/batches/batch_1"):
+            return response
+        body = json.loads(response.read())
+        response.close()
+        body["output_file_id"] = None
+        if not reveal_error:
+            body.pop("error_file_id")
+        return httpx2.Response(200, json=body)
+
+    monkeypatch.setattr(service, "request", job_metadata)
+    events = service.events()
+    poll_batch("001", store=store)
+    with ReadOnlyRepository(store) as repo:
+        (older,) = repo.connection.execute(
+            "SELECT * FROM batch_facts WHERE run_id='001' AND kind='status'"
+        ).fetchall()
+    pinned = OpenAIBatchStatusV1.model_validate_json(older["record_json"])
+    assert pinned.state == "completed" and pinned.absent_roles == ("output",)
+    assert not pinned.knows_role("error")
+
+    reveal_error = True
+    poll_batch("001", store=store)
+    assert service.events()[len(events) :] == [("GET", "/v1/batches/batch_1")] * 2
+    with ReadOnlyRepository(store) as repo:
+        newer = _latest_batch_fact_row(repo.connection, "status", pinned.submission_id)
+        current = OpenAIBatchStatusV1.model_validate_json(newer["record_json"])
+        assert current.absent_roles == ("output",) and current.output_file_id is None
+        assert current.error_file_id == "file-error_1"
+        assert newer["receipt_sha256"] != older["receipt_sha256"]
+        ready = _ready_rows(repo.connection, pinned.submission_id)
+        output = OpenAIBatchReadyV1.model_validate_json(ready["output"]["record_json"])
+        assert output.status_sha256 == older["receipt_sha256"]
+        assert ready["output"]["fact_seq"] < ready["error"]["fact_seq"]
+
+    with (
+        _change_batch_fact(store, older, entity_id=pinned.submission_id + ":missing"),
+        _rejects_wait_evidence(
+            store, service, "selected source lacks an accepted file binding"
+        ),
+    ):
+        collect_batch("001", store=store, spec=spec)
+
+
 @pytest.mark.asyncio
 async def test_wait_openai_expiry_does_not_mask_durable_source_failure(
     accepted_wait_job: tuple[Any, Any, Any], monkeypatch: pytest.MonkeyPatch
@@ -3027,6 +3083,132 @@ def _setup_terminal_sibling(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> A
             "UPDATE jobs SET body=? WHERE id=?", (json.dumps(job), accepted[1][1])
         )
     return service, spec, store, accepted, directory
+
+
+def test_openai_terminal_projection_rejects_wrong_status_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import BatchCursorV1, OpenAIBatchStatusV1
+    from judgmentllm.persistence.artifacts import ArtifactStore
+
+    service, spec, store, accepted, directory = _setup_terminal_sibling(
+        tmp_path, monkeypatch
+    )
+    first, second = accepted[0][0], accepted[1][0]
+    assert poll_batch("001", store=store).batch.accepted_jobs == 2
+    with ReadOnlyRepository(store) as repo:
+        running = _latest_batch_fact_row(repo.connection, "status", first)
+        terminal = _latest_batch_fact_row(repo.connection, "status", second)
+        running_status = OpenAIBatchStatusV1.model_validate_json(running["record_json"])
+        terminal_status = OpenAIBatchStatusV1.model_validate_json(
+            terminal["record_json"]
+        )
+        assert (running_status.submission_id, running_status.state) == (
+            first,
+            "running",
+        )
+        assert (terminal_status.submission_id, terminal_status.state) == (
+            second,
+            "completed",
+        )
+        running_artifact = repo.get_artifact("001", running["receipt_sha256"])
+        terminal_artifact = repo.get_artifact("001", terminal["receipt_sha256"])
+
+    artifacts = ArtifactStore(directory, create=False)
+    name = f"batch/openai-status/{first}.json"
+    assert not artifacts.reference_path(name).exists()
+    alias = artifacts.publish_reference(running_artifact, name)
+    try:
+        with _rejects_wait_evidence(
+            store, service, "terminal status reference is not terminal"
+        ):
+            collect_batch("001", store=store, spec=spec, wait=True)
+    finally:
+        alias.unlink()
+
+    collect_batch("001", store=store, spec=spec)
+    settled = collect_batch("001", store=store, spec=spec)
+    assert settled.collection is not None
+    assert settled.collection.pending_sources == settled.collection.failed_sources == 0
+    with ReadOnlyRepository(store) as repo:
+        assert (
+            _latest_batch_fact_row(repo.connection, "status", first)["receipt_sha256"]
+            == running_artifact.sha256
+        )
+        cursor_rows = repo.connection.execute(
+            "SELECT record_json FROM batch_facts WHERE kind='cursor' "
+            "AND json_extract(record_json,'$.exhausted')=1"
+        ).fetchall()
+        cursors = [
+            BatchCursorV1.model_validate_json(row["record_json"]) for row in cursor_rows
+        ]
+        assert sorted(cursor.position for cursor in cursors) == [0, 1]
+        assert {cursor.submission_id for cursor in cursors} == {second}
+
+    alias = artifacts.publish_reference(terminal_artifact, name)
+    try:
+        with _rejects_wait_evidence(
+            store, service, "screened status reference conflicts with accepted job"
+        ):
+            collect_batch("001", store=store, spec=spec)
+    finally:
+        alias.unlink()
+
+
+def test_wait_openai_withholds_later_receipt_without_run_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from judgmentllm.batch_models import OpenAIBatchStatusV1
+    from judgmentllm.persistence.ownership import executor_is_active
+    from judgmentllm.providers import openai_batch as provider
+
+    service, spec, store, accepted, _ = _setup_terminal_sibling(tmp_path, monkeypatch)
+    (first_id, first_job, _), (_, second_job, _) = accepted
+    assert isinstance(second_job, str)
+
+    def resolve_canary(provider_name: str) -> SimpleNamespace:
+        assert provider_name == "openai"
+        return SimpleNamespace(_api_key=lambda: second_job)
+
+    options = BatchControlOptionsV1(max_polls=1)
+    before = accepted_chain_snapshot(store)
+    events = service.events()
+    first_get = ("GET", "/v1/batches/" + first_job)
+    second_get = ("GET", "/v1/batches/" + second_job)
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "_resolve_credentials", resolve_canary)
+        partial = collect_batch(
+            "001", store=store, spec=spec, wait=True, options=options
+        )
+    assert partial.outcome == "partial" and partial.batch.missing_members == 2
+    assert service.events()[len(events) :] == [first_get]
+    after = accepted_chain_snapshot(store)
+    (status,) = after["projections"]["status_facts"]
+    assert after["projections"] == {
+        **before["projections"],
+        "status_facts": (status,),
+    }
+    with ReadOnlyRepository(store) as repo:
+        row = _latest_batch_fact_row(repo.connection, "status", first_id)
+        observed = OpenAIBatchStatusV1.model_validate_json(row["record_json"])
+        assert (observed.submission_id, observed.remote_id, observed.state) == (
+            first_id,
+            first_job,
+            "running",
+        )
+        assert not repo.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id='001' AND kind='withheld'"
+        ).fetchone()
+        assert repo.get_owner("001") is None and not executor_is_active(repo, "001")
+
+    events = service.events()
+    resumed = collect_batch("001", store=store, spec=spec, wait=True, options=options)
+    assert resumed.batch.accepted_jobs == 2 and resumed.batch.missing_members == 1
+    reads = service.events()[len(events) :]
+    assert reads[:2] == [first_get, second_get]
+    assert all(method == "GET" for method, _ in reads)
 
 
 def test_wait_openai_rejects_rebound_job_and_ready_scope(

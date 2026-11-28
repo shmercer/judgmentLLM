@@ -1122,6 +1122,116 @@ async def test_cancellation_during_final_storage_failure_still_records_stop(
 
 
 @pytest.mark.asyncio
+async def test_wait_cancelled_during_final_transition_preserves_eof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_native_batch import batch_spec, mock_fixture, service_counts
+
+    from judgmentllm import get_batch_status, prepare_batch
+    from judgmentllm.persistence.repository import Entity, ReadOnlyRepository
+
+    spec = batch_spec(tmp_path, responses=1)
+    mock = mock_fixture(tmp_path, input_tokens=7, output_tokens=3)
+    root = tmp_path / "store"
+    prepare_batch(spec, store=root, run_id="001", mock=mock)
+    assert (
+        await asubmit_batch("001", store=root, spec=spec, mock=mock)
+    ).batch.accepted_jobs == 1
+    output = await acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+    assert output.outcome == "partial" and output.batch.missing_members == 0
+    forwards = service_counts(root)
+
+    def member_evidence(repo: Repository) -> tuple[object, ...]:
+        (receipt,) = repo.connection.execute(
+            "SELECT * FROM batch_member_receipts WHERE run_id='001'"
+        ).fetchall()
+        (result,) = repo.iter_results("001")
+        return (
+            result,
+            tuple(receipt),
+            repo.get_submission("001", receipt["submission_id"]),
+        )
+
+    with ReadOnlyRepository(root) as repo:
+        original = member_evidence(repo)
+        before = repo.get_run("001").state
+
+    probes: list[str] = []
+    result_source = MockBatchAdapter.result_source
+
+    async def observe_source(
+        self: MockBatchAdapter, submission_id: str, source: str
+    ) -> str:
+        probes.append(source)
+        return await result_source(self, submission_id, source)
+
+    monkeypatch.setattr(MockBatchAdapter, "result_source", observe_source)
+    transition = Repository.transition
+
+    def fail_final_transition(
+        self: Repository,
+        entity: Entity,
+        run_id: str,
+        entity_id: str,
+        target: str,
+        *,
+        authorization_id: str | None = None,
+        remote_id: str | None = None,
+    ) -> None:
+        transition(
+            self,
+            entity,
+            run_id,
+            entity_id,
+            target,
+            authorization_id=authorization_id,
+            remote_id=remote_id,
+        )
+        if entity == "run" and target == "completed":
+            assert asyncio.current_task() is waiter
+            assert self.connection.in_transaction and self.get_owner(run_id) is not None
+            assert self.get_run(run_id).state == "completed"
+            assert waiter.cancel("caller cancelled during final transition")
+            raise OSError("synthetic final transition storage failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Repository, "transition", fail_final_transition)
+        waiter = asyncio.create_task(
+            acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    interrupted = get_batch_status("001", store=root)
+    assert interrupted.run_status == before
+    assert not interrupted.batch.local_stop and not interrupted.batch.cancel_all
+    assert probes == ["error"]
+    eof_query = (
+        "SELECT record_json FROM batch_facts WHERE run_id='001' AND kind='cursor' "
+        "AND json_extract(record_json,'$.exhausted')=1 ORDER BY fact_seq"
+    )
+    with ReadOnlyRepository(root) as repo:
+        assert member_evidence(repo) == original
+        eof = tuple(row["record_json"] for row in repo.connection.execute(eof_query))
+        assert [BatchCursorV1.model_validate_json(raw).position for raw in eof] == [
+            1,
+            0,
+        ]
+        assert repo.get_owner("001") is None and not executor_is_active(repo, "001")
+
+    final = await acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+    assert final.outcome == "ok" and final.run_status == "completed"
+    assert probes == ["error"] and service_counts(root) == forwards
+    with ReadOnlyRepository(root) as repo:
+        assert member_evidence(repo) == original
+        assert (
+            tuple(row["record_json"] for row in repo.connection.execute(eof_query))
+            == eof
+        )
+        assert repo.get_owner("001") is None and not executor_is_active(repo, "001")
+
+
+@pytest.mark.asyncio
 async def test_completed_error_member_still_requires_unread_source_eof(
     tmp_path: Path,
 ) -> None:
