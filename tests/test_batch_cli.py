@@ -36,6 +36,51 @@ def test_batch_machine_controls_use_public_services(tmp_path: Path) -> None:
     control(["batch", "status", "--help"])
 
 
+def test_batch_wait_collects_only_after_acceptance(tmp_path: Path) -> None:
+    from test_native_batch import service_counts
+
+    config = configuration(tmp_path)
+    store = tmp_path / "store"
+    selection = ["--run", "001", "--store", str(store)]
+    wait = ["batch", "collect", *selection, "--wait", "--poll-interval-seconds", "1"]
+    control(["batch", "prepare", "--config", str(config), *selection])
+    pending, _ = control(wait, 3)
+    assert pending["data"]["batch"]["accepted_jobs"] == 0
+    assert service_counts(store) == {"forwards": 0, "jobs": 0, "cancelled": 0}
+    control(["batch", "submit", *selection])
+    partial, _ = control(wait, 3)
+    assert partial["data"]["batch"]["missing_members"] == 0
+    assert partial["data"]["batch"]["recovery_required"]
+    finished, _ = control(wait)
+    assert finished["run_status"] == "completed"
+    assert not finished["data"]["batch"]["recovery_required"]
+    assert service_counts(store) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param(["collect", "--wait", "--retry-task", "task"], id="retry-task"),
+        pytest.param(["collect", "--wait", "--retry-id", "retry"], id="retry-id"),
+        pytest.param(["collect", "--wait", "--allow-completed"], id="allow-completed"),
+        pytest.param(["resume", "--wait"], id="resume"),
+        pytest.param(["status", "--wait"], id="local-status"),
+        pytest.param(["collect", "--poll-interval-seconds", "0"], id="interval-alone"),
+        pytest.param(
+            ["collect", "--wait", "--poll-interval-seconds", "0"], id="zero-interval"
+        ),
+        pytest.param(["collect", "--wait", "--max-polls", "31"], id="round-limit"),
+    ],
+)
+def test_batch_wait_cannot_enter_other_controls(
+    tmp_path: Path, arguments: list[str]
+) -> None:
+    store = tmp_path / "absent"
+    result, _ = control(["batch", *arguments, "--run", "001", "--store", str(store)], 2)
+    assert result["error"]["category"] == "validation"
+    assert not store.exists()
+
+
 def test_separate_cli_processes_keep_original_identity(tmp_path: Path) -> None:
     config = configuration(tmp_path)
     source = str(Path(__file__).resolve().parents[1] / "src")

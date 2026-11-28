@@ -16,6 +16,7 @@ from judgmentllm import (
     BatchMockOptions,
     RetrySelection,
     RunSpecV2,
+    acollect_batch,
     aresume_batch,
     asubmit_batch,
 )
@@ -87,6 +88,307 @@ async def test_scientific_retry_is_rejected_outside_explicit_resume(
     assert error.value.category == "validation"
     with Repository(root) as repository:
         assert not executor_is_active(repository, "001")
+
+
+@pytest.mark.asyncio
+async def test_wait_rejects_retry_before_resolving_a_run(tmp_path: Path) -> None:
+    store = tmp_path / "absent"
+    with pytest.raises(LifecycleError) as error:
+        await acollect_batch(
+            "001",
+            store=store,
+            wait=True,
+            retry=RetrySelection(task_ids=("selected",), operation_id="retry"),
+        )
+    assert error.value.category == "validation" and not store.exists()
+
+
+@pytest.mark.asyncio
+async def test_wait_mock_caps_rounds_without_changing_ordinary_polling(
+    prepared_batch: tuple[RunSpecV2, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm import apoll_batch
+
+    spec, root = prepared_batch
+    await asubmit_batch("001", store=root, spec=spec)
+    polls = 0
+
+    async def running(
+        self: MockBatchAdapter, submission_id: str, remote_id: str
+    ) -> BatchStatusEvidenceV1:
+        nonlocal polls
+        polls += 1
+        return BatchStatusEvidenceV1(
+            submission_id=submission_id, remote_id=remote_id, state="running"
+        )
+
+    monkeypatch.setattr(MockBatchAdapter, "status", running)
+    result = await acollect_batch(
+        "001",
+        store=root,
+        spec=spec,
+        wait=True,
+        options=BatchControlOptionsV1(poll_interval_seconds=0.001),
+    )
+    assert result.outcome == "partial" and polls == 30
+    await apoll_batch(
+        "001",
+        store=root,
+        options=BatchControlOptionsV1(max_polls=31, poll_interval_seconds=0),
+    )
+    assert polls == 61
+
+
+@pytest.mark.asyncio
+async def test_wait_cancellation_drains_under_owner_without_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from batch_clock import batch_clock
+    from test_native_batch import batch_spec, mock_fixture, service_counts
+
+    from judgmentllm import get_batch_status, prepare_batch
+    from judgmentllm.batch_models import BatchMemberReceiptV1, BatchMemberV1
+    from judgmentllm.persistence.models import OwnershipError
+    from judgmentllm.persistence.native_batch import latest
+    from judgmentllm.persistence.ownership import ExecutorOwnership
+    from judgmentllm.persistence.repository import ReadOnlyRepository
+
+    spec = batch_spec(tmp_path, responses=1)
+    mock_rows: list[dict[str, object]] = [{}]
+    mock = mock_fixture(tmp_path, rows=mock_rows, input_tokens=7, output_tokens=3)
+    root = tmp_path / "store"
+    prepare_batch(spec, store=root, run_id="001", mock=mock)
+    submitted = await asubmit_batch("001", store=root, spec=spec, mock=mock)
+    assert submitted.batch.accepted_jobs == 1
+    before = get_batch_status("001", store=root)
+    forwards = service_counts(root)
+    assert forwards == {"forwards": 2, "jobs": 1, "cancelled": 0}
+    accepted_job = (
+        "SELECT submission_id,remote_id,batch_uid FROM submissions "
+        "WHERE run_id='001' AND certainty='accepted'"
+    )
+    with ReadOnlyRepository(root) as repo:
+        (accepted,) = map(tuple, repo.connection.execute(accepted_job))
+        submission_id, remote_id, shard_id = accepted
+        assert remote_id is not None
+        (member,) = rows(repo, "batch_prepared_members", "001", BatchMemberV1)
+        (shard,) = rows(repo, "batch_preparations", "001", BatchShardV1)
+        assert member.shard_id == shard.shard_id == shard_id
+    sources = tuple(
+        semantic_digest(
+            "batch-result-source-v1",
+            [submission_id, role, shard.context.fixture_sha256],
+        )
+        for role in ("output", "error")
+    )
+
+    async def cancelled_wait(close_failure: type[Exception]) -> asyncio.CancelledError:
+        entered, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        closing, close_release = asyncio.Event(), asyncio.Event()
+
+        async def status(
+            self: MockBatchAdapter, submission_id: str, remote_id: str
+        ) -> BatchStatusEvidenceV1:
+            entered.set()
+            try:
+                await asyncio.Future[None]()
+            except asyncio.CancelledError:
+                draining.set()
+                await release.wait()
+            raise RuntimeError("synthetic read failure during cancellation drain")
+
+        async def close(self: MockBatchAdapter) -> None:
+            closing.set()
+            await close_release.wait()
+            raise close_failure("synthetic close failure")
+
+        with batch_clock(monkeypatch) as clock, monkeypatch.context() as patch:
+            patch.setattr(MockBatchAdapter, "status", status)
+            patch.setattr(MockBatchAdapter, "aclose", close, raising=False)
+            task = asyncio.create_task(
+                acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+            )
+            try:
+                await clock.gate(entered, task)
+                task.cancel("caller cancelled the wait")
+                await clock.gate(draining, task)
+                with Repository(root) as repo, pytest.raises(OwnershipError):
+                    ExecutorOwnership(repo, "001").acquire()
+                release.set()
+                await clock.gate(closing, task)
+                with Repository(root) as repo, pytest.raises(OwnershipError):
+                    ExecutorOwnership(repo, "001").acquire()
+                task.cancel("caller cancelled again during close")
+                close_release.set()
+                with pytest.raises(
+                    asyncio.CancelledError, match="caller cancelled the wait"
+                ) as interruption:
+                    await clock.wait(task)
+            finally:
+                close_release.set()
+                await clock.cleanup(task, release)
+        assert get_batch_status("001", store=root) == before
+        assert service_counts(root) == forwards
+        with Repository(root) as repo:
+            assert not executor_is_active(repo, "001")
+            assert not (repo.run_directory("001") / "batch" / "stop.json").exists()
+            assert not repo.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE kind IN ('stop','cancel_all','status')"
+            ).fetchone()
+        return interruption.value
+
+    await cancelled_wait(OSError)
+    previous_interruption = await cancelled_wait(RuntimeError)
+
+    with batch_clock(monkeypatch) as clock:
+
+        async def read_past_deadline() -> None:
+            clock.advance(1)
+            try:
+                await asyncio.Future[None]()
+            except asyncio.CancelledError:
+                raise RuntimeError(
+                    "synthetic read failure during deadline drain"
+                ) from None
+
+        async def deadline_only() -> None:
+            budget = InvocationBudget(
+                BatchControlOptionsV1(deadline_seconds=1), waiting=True
+            )
+            await budget.call(read_past_deadline)
+
+        deadline_task = asyncio.create_task(deadline_only())
+        try:
+            with pytest.raises(RuntimeError, match="deadline drain"):
+                await clock.wait(deadline_task)
+        finally:
+            if not deadline_task.done():
+                deadline_task.cancel()
+                await clock.wait(asyncio.gather(deadline_task, return_exceptions=True))
+
+    def collected_evidence():
+        with ReadOnlyRepository(root) as repo:
+            (current_job,) = map(tuple, repo.connection.execute(accepted_job))
+            (current_member,) = rows(
+                repo, "batch_prepared_members", "001", BatchMemberV1
+            )
+            assert current_job == accepted and current_member == member
+            assert repo.summary("001").attempts == 1
+            (result,) = repo.iter_results("001")
+            assert (result.status, result.request_uid, result.attempt_id) == (
+                "complete",
+                member.request_uid,
+                member.attempt_id,
+            )
+            (observation_row,) = repo.connection.execute(
+                "SELECT observation_id FROM observations WHERE run_id='001'"
+            )
+            observation = repo.get_observation("001", observation_row[0])
+            assert (observation.submission_id, observation.attempt_id) == (
+                submission_id,
+                member.attempt_id,
+            )
+            (receipt_row,) = repo.connection.execute(
+                "SELECT submission_id,shard_id,member_key,attempt_id,observation_id,"
+                "receipt_sha256,record_json FROM batch_member_receipts "
+                "WHERE run_id='001'"
+            )
+            assert tuple(receipt_row)[:5] == (
+                submission_id,
+                shard_id,
+                member.member_key,
+                member.attempt_id,
+                observation.observation_id,
+            )
+            receipt = BatchMemberReceiptV1.model_validate_json(
+                receipt_row["record_json"]
+            )
+            assert receipt.source_id == sources[0]
+            assert (receipt.usage.input_tokens, receipt.usage.output_tokens) == (7, 3)
+            cursors = tuple(
+                latest(
+                    repo, "001", "cursor", source, BatchCursorV1, require_retained=True
+                )
+                for source in sources
+            )
+            assert not executor_is_active(repo, "001")
+            assert not (repo.run_directory("001") / "batch" / "stop.json").exists()
+            assert not repo.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE kind IN ('stop','cancel_all')"
+            ).fetchone()
+        assert service_counts(root) == forwards
+        return (result, observation, receipt, receipt_row["receipt_sha256"]), cursors
+
+    try:
+        raise previous_interruption
+    except asyncio.CancelledError:
+        first = await acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+    assert first.outcome == "partial" and first.batch.missing_members == 0
+    evidence, (output, error) = collected_evidence()
+    assert output is not None and output.exhausted and output.index_sha256 is not None
+    assert (output.submission_id, output.position) == (submission_id, 1)
+    assert error is None
+
+    final = await acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+    assert final.outcome == "ok" and not final.batch.recovery_required
+    settled = collected_evidence()
+    recovered, (output_after, error) = settled
+    assert recovered == evidence and output_after == output
+    assert error is not None and error.exhausted and error.index_sha256 is not None
+    assert (error.submission_id, error.position) == (submission_id, 0)
+
+    repeated = await acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+    assert repeated == final
+    assert collected_evidence() == settled
+
+
+@pytest.mark.asyncio
+async def test_wait_mock_final_eof_can_use_last_io_step(
+    prepared_batch: tuple[RunSpecV2, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import aclosing
+
+    from batch_clock import batch_clock
+
+    spec, root = prepared_batch
+    await asubmit_batch("001", store=root, spec=spec)
+    original = MockBatchAdapter.results
+    visited: list[str] = []
+    with batch_clock(monkeypatch) as clock:
+
+        async def observed(
+            adapter: MockBatchAdapter,
+            submission_id: str,
+            remote_id: str,
+            source: str,
+            members: list[tuple[str, int, PreparedRequestV2]],
+            cursor: BatchCursorV1 | None = None,
+        ) -> AsyncIterator[bytes]:
+            visited.append(source)
+            async with aclosing(
+                original(adapter, submission_id, remote_id, source, members, cursor)
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk
+            if source == "error":
+                budget = clock.budgets[-1]
+                assert budget.steps == budget.options.max_io_steps
+                clock.advance(budget.deadline - clock.now - 0.25)
+
+        monkeypatch.setattr(MockBatchAdapter, "results", observed)
+        first = await acollect_batch("001", store=root, spec=spec, wait=True)
+        assert first.outcome == "partial" and first.batch.missing_members == 0
+        assert visited == ["output"]
+        result = await acollect_batch(
+            "001",
+            store=root,
+            spec=spec,
+            wait=True,
+            options=BatchControlOptionsV1(deadline_seconds=5, max_io_steps=3),
+        )
+    assert result.outcome == "ok" and not result.batch.recovery_required
+    assert visited == ["output", "error"]
+    assert clock.budgets[-1].steps == 3 and clock.now < clock.budgets[-1].deadline
 
 
 @pytest.mark.asyncio

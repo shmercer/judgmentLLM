@@ -1,11 +1,11 @@
-"""Public native-batch lifecycle. The only executable adapter is offline mock."""
+"""Public native-batch lifecycle and bounded collection of accepted work."""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
+from typing import Literal, TypedDict, Unpack
 
 from judgmentllm._lifecycle_store import discover_store, resolve_run
 from judgmentllm.batch_models import (
@@ -15,13 +15,21 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.execution.batch_exports import (
+    BatchAuditReportV1,
+    BatchAuditReportV2,
+)
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
     Fault,
     InvocationBudget,
 )
-from judgmentllm.lifecycle import _checked_spec, _errors, _no_event_loop  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.lifecycle import (
+    _checked_spec,  # pyright: ignore[reportPrivateUsage]
+    _errors,  # pyright: ignore[reportPrivateUsage]
+    _no_event_loop,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.lifecycle_models import RetrySelection
 from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
 from judgmentllm.persistence.ownership import ExecutorOwnership
@@ -37,12 +45,6 @@ from judgmentllm.preparation.manifest import (
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
-
-if TYPE_CHECKING:
-    from judgmentllm.execution.batch_exports import (
-        BatchAuditReportV1,
-        BatchAuditReportV2,
-    )
 
 
 class BatchContinuationV1(TypedDict, total=False):
@@ -160,7 +162,7 @@ def _batch_status(
 
 
 async def _control(
-    action: Literal["submit", "poll", "collect", "resume", "cancel", "stop"],
+    action: Literal["submit", "poll", "collect", "wait", "resume", "cancel", "stop"],
     run_id: str | Path,
     *,
     store: str | Path | None = None,
@@ -171,9 +173,16 @@ async def _control(
     _fault: Fault | None = None,
     retry: RetrySelection | None = None,
 ) -> BatchRunStatusV1:
+    waiting = action == "wait"
     with _errors():
+        budget = None
+        if waiting:
+            if retry is not None:
+                raise ValueError("batch wait cannot accept a retry selection")
+            budget = InvocationBudget(options or BatchControlOptionsV1(), waiting=True)
         identifier, root = resolve_run(run_id, store)
-        budget = InvocationBudget(options or BatchControlOptionsV1())
+        if budget is None:
+            budget = InvocationBudget(options or BatchControlOptionsV1())
     with _errors(identifier, root), ReadOnlyRepository(root) as repository:
         _preflight_v12_write(repository, identifier)
         manifest = _load_manifest(repository, identifier, unsealed=False)
@@ -198,7 +207,7 @@ async def _control(
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
             require_sdk()
             adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
-            adapter.reconcile_uploads = action != "poll"
+            adapter.reconcile_uploads = action not in ("poll", "wait")
             session_type = OpenAIBatchSession
     else:
         adapter = MockBatchAdapter(
@@ -207,89 +216,100 @@ async def _control(
         )
         session_type = BatchSession
     exhausted = False
+    wait_outcome: Literal["ok", "partial", "error"] = "ok"
+    status = None
     with (
         _errors(identifier, root),
         session_type(identifier, root, adapter, budget, _fault) as session,
     ):
         try:
-            if action in ("cancel", "stop"):
-                session.stop(remote=action == "cancel")
-            selected = False
-            if isinstance(session, OpenAIBatchSession) and action in (
-                "collect",
-                "resume",
-            ):
-                selected = await session.collect_ready(spec, use_frozen_snapshot)
-                if selected and retry is not None:
-                    exhausted = (
-                        True  # The caller's retry is deferred, never silently consumed.
-                    )
-            if action != "stop" and not selected:
-                if openai and action in ("submit", "resume", "collect"):
-                    session.open_sources(spec, use_frozen_snapshot)
-                await session.recover_operations()
-                if action in ("submit", "collect", "resume"):
-                    if not openai:
+            if waiting:
+                wait_outcome = await session.wait_collect(spec, use_frozen_snapshot)
+            else:
+                if action in ("cancel", "stop"):
+                    session.stop(remote=action == "cancel")
+                selected = False
+                if isinstance(session, OpenAIBatchSession) and action in (
+                    "collect",
+                    "resume",
+                ):
+                    selected = await session.collect_ready(spec, use_frozen_snapshot)
+                    if selected and retry is not None:
+                        exhausted = True  # The caller's retry is deferred.
+                if action != "stop" and not selected:
+                    if openai and action in ("submit", "resume", "collect"):
                         session.open_sources(spec, use_frozen_snapshot)
-                    from judgmentllm.preparation.batch_retry import (
-                        recover_retry_preparations,
-                    )
-
-                    recover_retry_preparations(session)
-                if retry is not None:
-                    if action != "resume":
-                        raise ValueError(
-                            "scientific retry requires explicit batch resume"
+                    await session.recover_operations()
+                    if action in ("submit", "collect", "resume"):
+                        if not openai:
+                            session.open_sources(spec, use_frozen_snapshot)
+                        from judgmentllm.preparation.batch_retry import (
+                            recover_retry_preparations,
                         )
-                    from judgmentllm.preparation.batch_retry import prepare_batch_retry
 
-                    prepare_batch_retry(session, retry)
-                if action in ("submit", "resume"):
-                    await session.submit()
-                if action in ("cancel", "resume"):
-                    await session.cancel_known()
-                if action in ("poll", "resume"):
-                    await session.poll()
-                if action in ("collect", "resume"):
-                    if isinstance(session, OpenAIBatchSession):
-                        await session.collect_ready(spec, use_frozen_snapshot)
-                    else:
-                        await session.collect()
+                        recover_retry_preparations(session)
+                    if retry is not None:
+                        if action != "resume":
+                            raise ValueError(
+                                "scientific retry requires explicit batch resume"
+                            )
+                        from judgmentllm.preparation.batch_retry import (
+                            prepare_batch_retry,
+                        )
+
+                        prepare_batch_retry(session, retry)
+                    if action in ("submit", "resume"):
+                        await session.submit()
+                    if action in ("cancel", "resume"):
+                        await session.cancel_known()
+                    if action in ("poll", "resume"):
+                        await session.poll()
+                    if action in ("collect", "resume"):
+                        if isinstance(session, OpenAIBatchSession):
+                            await session.collect_ready(spec, use_frozen_snapshot)
+                        else:
+                            await session.collect()
             if budget.external_cancelled():
                 raise asyncio.CancelledError
-            session.finish()
+            if not waiting or wait_outcome != "partial":
+                session.finish()
         except BatchEvidenceWithheld:
-            session.write_fact(
-                "withheld", identifier, BatchDiagnosticV1(code="unsafe_evidence")
-            )
+            if not waiting:
+                session.write_fact(
+                    "withheld", identifier, BatchDiagnosticV1(code="unsafe_evidence")
+                )
             exhausted = True
         except (BudgetExhausted, TimeoutError, OSError):
             if budget.external_cancelled():
-                session.stop(remote=False)
+                if not waiting:
+                    session.stop(remote=False)
                 raise asyncio.CancelledError from None
             if isinstance(session, OpenAIBatchSession) and action in (
                 "collect",
                 "resume",
+                "wait",
             ):
                 session.selection_pending = True
             exhausted = True
-        except BaseException:
-            if budget.external_cancelled():
+        except BaseException as error:
+            if waiting and isinstance(error, asyncio.CancelledError):
+                budget.latch_wait_cancellation(error)
+            elif not waiting and budget.external_cancelled():
                 session.stop(remote=False)
             raise
         finally:
-            if isinstance(session, OpenAIBatchSession):
-                from typing import Any, cast
-
-                from judgmentllm.lifecycle import _close_adapter  # pyright: ignore[reportPrivateUsage]
-
-                await _close_adapter(cast(Any, session.adapter))
-    status = get_batch_status(identifier, store=root)
+            if waiting or isinstance(session, OpenAIBatchSession):
+                await budget.close_reader(session.adapter)
+        if waiting:
+            status = _batch_status(identifier, root)
+    if status is None:
+        status = get_batch_status(identifier, store=root)
     partial = exhausted or status.batch.unresolved_operations or status.batch.conflicts
-    if action in ("collect", "resume"):
+    if action in ("collect", "resume", "wait"):
         partial = partial or status.batch.recovery_required
+    acceptance_pending = status.batch.accepted_jobs != status.batch.jobs
     if action == "submit":
-        partial = partial or status.batch.accepted_jobs != status.batch.jobs
+        partial = partial or acceptance_pending
     if (
         isinstance(session, OpenAIBatchSession)
         and session.selection_pending
@@ -309,14 +329,21 @@ async def _control(
             }
         )
         partial = True
-    outcome = (
-        "error"
-        if status.collection is not None
-        and (status.collection.failed_sources or status.collection.prelude_failed)
-        else "partial"
-        if partial
-        else "ok"
-    )
+    if (
+        wait_outcome == "error"
+        or status.outcome == "error"
+        or (waiting and status.batch.conflicts)
+    ):
+        outcome = "error"
+    elif waiting and (
+        exhausted
+        or wait_outcome == "partial"
+        or acceptance_pending
+        or status.batch.unresolved_operations
+    ):
+        outcome = "partial"
+    else:
+        outcome = "partial" if partial else "ok"
     return status.model_copy(update={"outcome": outcome})
 
 
@@ -333,9 +360,9 @@ async def apoll_batch(
 
 
 async def acollect_batch(
-    run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path, *, wait: bool = False, **kwargs: Unpack[BatchContinuationV1]
 ) -> BatchRunStatusV1:
-    return await _control("collect", run_id, **kwargs)
+    return await _control("wait" if wait else "collect", run_id, **kwargs)
 
 
 async def aresume_batch(
@@ -365,10 +392,10 @@ def poll_batch(
 
 
 def collect_batch(
-    run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path, *, wait: bool = False, **kwargs: Unpack[BatchContinuationV1]
 ) -> BatchRunStatusV1:
     _no_event_loop("collect_batch")
-    return asyncio.run(acollect_batch(run_id, **kwargs))
+    return asyncio.run(acollect_batch(run_id, wait=wait, **kwargs))
 
 
 def resume_batch(

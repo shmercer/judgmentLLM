@@ -22,6 +22,7 @@ from typing import Any, cast
 
 from judgmentllm._auth import _resolve_credentials
 from judgmentllm.batch_models import (
+    OPENAI_BATCH_ROLES,
     BatchOperationReceiptV1,
     OpenAIBatchContextV1,
     OpenAIBatchStatusV1,
@@ -304,7 +305,7 @@ class OpenAIBatchAdapter:
                         "OpenAI Batch response exceeds its authorized byte size"
                     )
                 adapter.budget.receive_bytes(len(chunk))
-                adapter.budget.remaining()
+                adapter.budget.read_ready()
 
             async def __aiter__(self) -> AsyncIterator[bytes]:
                 from judgmentllm.execution.native_batch import BudgetExhausted
@@ -326,11 +327,23 @@ class OpenAIBatchAdapter:
                         yield chunk[offset : offset + 65_536]
 
             async def aclose(self) -> None:
+                wait_result = (
+                    adapter.budget.waiting
+                    and self.call is not None
+                    and self.call.operation == "file_content"
+                )
                 try:
-                    await self.stream.aclose()
+                    if wait_result:
+                        await adapter.budget.drain_wait_close(self.stream.aclose())
+                    else:
+                        await self.stream.aclose()
                 except Exception:
                     if self.call is not None and self.call.reason is None:
                         self.call.reason = "unknown_stage"
+                    if wait_result:
+                        raise ProviderIntegrityError(
+                            "OpenAI Batch result stream cleanup failed"
+                        ) from None
                     raise
 
         class GuardedTransport(http.AsyncBaseTransport):
@@ -407,11 +420,25 @@ class OpenAIBatchAdapter:
                     raise ProviderIntegrityError(
                         "OpenAI Batch forwarding was already consumed"
                     )
+                call = _DIAGNOSTIC.get()
+                if adapter.budget.waiting and (
+                    method != "GET"
+                    or call is None
+                    or call.operation
+                    not in (
+                        "job_get",
+                        "file_metadata_initial",
+                        "file_content",
+                        "file_metadata_final",
+                    )
+                ):
+                    raise ProviderIntegrityError(
+                        "OpenAI Batch wait requires a job/result read"
+                    )
                 adapter.before_forward()
-                adapter.budget.remaining()
+                adapter.budget.read_ready()
                 guard()
                 forwarded["sent"] = True
-                call = _DIAGNOSTIC.get()
                 if call is not None:
                     call.forwarded = True
                 try:
@@ -420,6 +447,12 @@ class OpenAIBatchAdapter:
                     if call is not None:
                         call.reason = "delegate"
                     raise
+                if adapter.budget.waiting:
+                    try:
+                        adapter.budget.read_ready()
+                    except BaseException:
+                        await adapter.budget.close_reader(response)
+                        raise
                 if call is not None:
                     call.response = response
                     call.http_status = status_code(response.status_code)
@@ -436,8 +469,6 @@ class OpenAIBatchAdapter:
                     if not call.deferred_headers:
                         adapter.emit(call, "headers")
                 if not response.is_success:
-                    from judgmentllm.lifecycle import _close_adapter  # pyright: ignore[reportPrivateUsage]
-
                     # Reject status before the SDK eagerly reads error bodies.
                     # Unread bodies are truncated; cached bytes already arrived.
                     if call is not None:
@@ -451,7 +482,7 @@ class OpenAIBatchAdapter:
                                     raise OSError(
                                         "OpenAI Batch HTTP error exceeds control bound"
                                     )
-                            adapter.budget.remaining()
+                            adapter.budget.read_ready()
                             if (
                                 call is not None
                                 and response.is_stream_consumed
@@ -469,7 +500,7 @@ class OpenAIBatchAdapter:
                             raise
                     finally:
                         try:
-                            await _close_adapter(response)
+                            await adapter.budget.close_reader(response)
                         except BaseException:
                             adapter.budget.closed = True
                             raise
@@ -536,7 +567,7 @@ class OpenAIBatchAdapter:
                 ):
                     call.reason = "sdk_wrapper"
                 raise
-            self.budget.remaining()
+            self.budget.read_ready()
             raw = response.http_response.content
             try:
                 result = _mapping(decode_assessment_output(raw))
@@ -726,6 +757,13 @@ class OpenAIBatchAdapter:
                         error_file_id=None
                         if body.get("error_file_id") is None
                         else self.provider_id(body["error_file_id"], "file-"),
+                        absent_roles=tuple(
+                            role
+                            for role in OPENAI_BATCH_ROLES
+                            if generic != "running"
+                            and role + "_file_id" in body
+                            and body[role + "_file_id"] is None
+                        ),
                     )
                 )
             )
@@ -808,7 +846,11 @@ class OpenAIBatchAdapter:
         except Exception:
             raise OSError("OpenAI Batch file content is unavailable") from None
         finally:
-            await context.__aexit__(None, None, None)
+            close = context.__aexit__(None, None, None)
+            if self.budget.waiting:
+                await self.budget.drain_wait_close(close)
+            else:
+                await close
 
     async def reconcile_operation(self, intent: Any) -> Any:
         require_sdk()
