@@ -1,11 +1,11 @@
-"""Private Gemini Developer Batch GET projections for the offline fixture."""
+"""Private Gemini Developer Batch wire projections for offline fixtures."""
 
 from __future__ import annotations
 
 import asyncio
 import re
 from base64 import b64encode
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Set
 from dataclasses import dataclass
 from math import isfinite
 from typing import TYPE_CHECKING, Literal, cast
@@ -20,6 +20,7 @@ MEDIA_LIMIT = 65_536
 MAX_READS = 1_024
 _CLOSE_SECONDS = 1
 _INVALID_METADATA = "Invalid Gemini Batch wire metadata"
+_INVALID_RESULT_ROW = "Invalid Gemini Batch result row"
 # Local path guard for opaque server IDs. Caller-chosen upload names have a different grammar.
 _SERVER_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,160}")
 _BATCH_STATES = frozenset(
@@ -197,6 +198,40 @@ def project_file(
             raise BatchWireError(_INVALID_METADATA)
         digest_matches = True
     return FileWire(name, source, _int64(body, "sizeBytes"), digest_matches)
+
+
+def project_result_row(
+    raw: bytes, *, expected_keys: Set[str]
+) -> tuple[str, dict[str, object]]:
+    """Project one delimiter-free fixture row without assigning an outcome."""
+    if (
+        type(raw) is not bytes
+        or not 0 < len(raw) <= MEDIA_LIMIT
+        or b"\r" in raw
+        or b"\n" in raw
+    ):
+        raise BatchWireError(_INVALID_RESULT_ROW)
+    try:
+        decoded = decode_assessment_output(raw)
+    except ValueError:
+        raise BatchWireError(_INVALID_RESULT_ROW) from None
+    if type(decoded) is not dict:
+        raise BatchWireError(_INVALID_RESULT_ROW)
+    row = cast(dict[str, object], decoded)
+    if row.keys() != {"key", "response"}:
+        raise BatchWireError(_INVALID_RESULT_ROW)
+    key, response = row["key"], row["response"]
+    if (
+        type(key) is not str
+        or re.fullmatch(r"[0-9a-f]{64}", key) is None
+        or key not in expected_keys
+        or type(response) is not dict
+    ):
+        raise BatchWireError(_INVALID_RESULT_ROW)
+    body = cast(dict[str, object], response)
+    if type(body.get("candidates")) is not list:
+        raise BatchWireError(_INVALID_RESULT_ROW)
+    return key, body
 
 
 def _declared_length(response: Response) -> int | None:

@@ -1188,6 +1188,8 @@
       "test_batch_file_rejects_unsupported_options": {"[account]": [], "[cache]": [], "[decisions]": [], "[mode]": [], "[native]": [], "[reasoning]": [], "[strict]": [], "[tier]": [], "[vertex]": []},
       "test_batch_file_rows_keep_exact_jsonl": {"": []},
       "test_batch_file_through_locked_sdk": {"": ["serial"]},
+      "test_batch_result_row_admission": {"[candidate-less-feedback]": [], "[carriage-return]": [], "[duplicate-nested-field]": [], "[empty]": [], "[exact-cap-no-metadata]": [], "[invalid-json]": [], "[invalid-utf8]": [], "[line-feed]": [], "[mixed-wrapper]": [], "[non-array-candidates]": [], "[non-object-response]": [], "[non-object-row]": [], "[non-string-key]": [], "[nonbytes]": [], "[nonfinite]": [], "[over-cap]": [], "[status-wrapper]": [], "[unknown-key]": [], "[uppercase-key]": []},
+      "test_batch_result_rows_interpret_two_contexts_by_key": {"[blank-explanation]": [], "[duplicate-score]": [], "[missing-score]": []},
       "test_batch_wire_file_rejects_invalid_fields": {"[bad-upload-digest]": [], "[different-upload-digest]": [], "[name-bound]": [], "[noncanonical-size]": [], "[null-role]": [], "[null-upload-digest]": [], "[numeric-size]": [], "[path-segment]": [], "[wrong-file]": [], "[wrong-role]": []},
       "test_batch_wire_file_uses_only_applicable_upload_digest": {"": []},
       "test_batch_wire_job_keeps_independent_raw_fields": {"": []},

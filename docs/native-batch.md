@@ -510,6 +510,12 @@ URL and bounded delivery of opaque synthetic bytes without a metadata lookup.
 The reader accepts fixture streams that opt into prompt cancellation on advance
 and keep potentially blocking teardown in cancellation-safe close calls.
 
+The private result-row projector admits one delimiter-free UTF-8 record up to
+65,536 bytes for an expected key. It uses the candidate-bearing response shape
+recorded in Google's Batch cookbook. Unsupported envelopes leave the member
+unresolved. The reverse-order fixture exercises existing Gemini interpretation
+and counts usage once per key across two detached task contexts.
+
 The [Developer Batch guide](https://ai.google.dev/gemini-api/docs/batch-api#input-file)
 establishes the keyed input wrapper, original-key attribution, and response or
 status output. Before integration, confirm the accepted MIME and framing, REST

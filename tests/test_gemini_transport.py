@@ -28,16 +28,19 @@ from transport_contract import (
 from judgmentllm._gemini_batch_wire import (
     CONTROL_LIMIT,
     MAX_READS,
+    MEDIA_LIMIT,
     BatchWireError,
     CancellationSafeStream,
     FileWire,
     JobWire,
     project_file,
     project_job,
+    project_result_row,
     read_body,
 )
 from judgmentllm.config import ExecutionSpec, GenerationSpec, PromptSpecV3, RunSpecV3
 from judgmentllm.evidence.scope import EvidenceProvenance
+from judgmentllm.execution.processing import interpret
 from judgmentllm.gemini_batch_transport import compile_row
 from judgmentllm.gemini_registry import _QualifiedProfile
 from judgmentllm.gemini_transport import (
@@ -51,14 +54,19 @@ from judgmentllm.gemini_transport import (
     production_context_digest,
 )
 from judgmentllm.models import PairTask, ResponseItem
+from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.persistence.hashing import (
     canonical_bytes,
     semantic_digest,
 )
 from judgmentllm.planning import PlannedRequest, plan_record
+from judgmentllm.preparation import RequestDependency
+from judgmentllm.providers import ParsedResponse
+from judgmentllm.providers.gemini_response import _generate_content_output, _usage
 from judgmentllm.reasoning import ReasoningSpec
+from judgmentllm.results import PairwiseResult, RubricResult
 from judgmentllm.service_tiers import ServiceQualificationScope
-from judgmentllm.transport import TransportIntegrityError, physical_identity
+from judgmentllm.transport import TransportIntegrityError, _contract, physical_identity
 
 
 @pytest.fixture(autouse=True)
@@ -931,3 +939,210 @@ async def test_batch_wire_read_requires_cancellation_safe_stream() -> None:
         await read_body(response, deadline=asyncio.get_running_loop().time() + 5)
     assert not stream.advanced and not response.is_closed
     await response.aclose()
+
+
+_RUBRIC_RESULT_KEY = "a" * 64
+_RESULT_PREFIX = b'{"key":"' + _RUBRIC_RESULT_KEY.encode("ascii") + b'",'
+_RESULT_ROW = _RESULT_PREFIX + b'"response":{"candidates":[]}}'
+
+
+@pytest.mark.parametrize(
+    ("raw", "admitted"),
+    [
+        pytest.param(_RESULT_ROW.ljust(MEDIA_LIMIT), True, id="exact-cap-no-metadata"),
+        pytest.param(_RESULT_ROW.ljust(MEDIA_LIMIT + 1), False, id="over-cap"),
+        pytest.param(b"", False, id="empty"),
+        pytest.param(bytearray(_RESULT_ROW), False, id="nonbytes"),
+        pytest.param(_RESULT_ROW + b"\r", False, id="carriage-return"),
+        pytest.param(_RESULT_ROW + b"\n", False, id="line-feed"),
+        pytest.param(_RESULT_ROW + b"\xff", False, id="invalid-utf8"),
+        pytest.param(_RESULT_ROW[:-1], False, id="invalid-json"),
+        pytest.param(
+            _RESULT_PREFIX + b'"response":{"candidates":[],"candidates":[]}}',
+            False,
+            id="duplicate-nested-field",
+        ),
+        pytest.param(
+            _RESULT_PREFIX + b'"response":{"candidates":[],"usageMetadata":NaN}}',
+            False,
+            id="nonfinite",
+        ),
+        pytest.param(b"[]", False, id="non-object-row"),
+        pytest.param(
+            _RESULT_ROW.replace(b"a" * 64, b"b" * 64), False, id="unknown-key"
+        ),
+        pytest.param(
+            _RESULT_ROW.replace(b"a" * 64, b"A" * 64), False, id="uppercase-key"
+        ),
+        pytest.param(
+            b'{"key":1,"response":{"candidates":[]}}', False, id="non-string-key"
+        ),
+        pytest.param(_RESULT_PREFIX + b'"status":{}}', False, id="status-wrapper"),
+        pytest.param(_RESULT_ROW[:-1] + b',"error":{}}', False, id="mixed-wrapper"),
+        pytest.param(
+            _RESULT_PREFIX + b'"response":null}', False, id="non-object-response"
+        ),
+        pytest.param(
+            _RESULT_PREFIX + b'"response":{"promptFeedback":{"blockReason":"SAFETY"}}}',
+            False,
+            id="candidate-less-feedback",
+        ),
+        pytest.param(
+            _RESULT_PREFIX + b'"response":{"candidates":{}}}',
+            False,
+            id="non-array-candidates",
+        ),
+    ],
+)
+def test_batch_result_row_admission(raw: object, admitted: bool) -> None:
+    keys = {_RUBRIC_RESULT_KEY, _RUBRIC_RESULT_KEY.upper()}
+    if admitted:
+        assert project_result_row(cast(bytes, raw), expected_keys=keys) == (
+            _RUBRIC_RESULT_KEY,
+            {"candidates": []},
+        )
+    else:
+        with pytest.raises(BatchWireError, match="^Invalid Gemini Batch result row$"):
+            project_result_row(cast(bytes, raw), expected_keys=keys)
+
+
+@pytest.mark.parametrize(
+    ("fault", "error_kind"),
+    [
+        pytest.param("duplicate", "duplicate_output", id="duplicate-score"),
+        pytest.param("missing", "missing_output", id="missing-score"),
+        pytest.param("blank", "invalid_output", id="blank-explanation"),
+    ],
+)
+def test_batch_result_rows_interpret_two_contexts_by_key(
+    tmp_path: Path, fault: str, error_kind: str
+) -> None:
+    rubric_spec, rubric_request, _ = _batch_inputs(tmp_path / "rubric", native=True)
+    pair_spec, pair_request, _ = _batch_inputs(tmp_path / "pair")
+    assert rubric_request.request_uid != pair_request.request_uid
+    rubric_key, pair_key = _RUBRIC_RESULT_KEY, "b" * 64
+    contexts = {
+        rubric_key: (rubric_spec, rubric_request, "001", "attempt-rubric"),
+        pair_key: (pair_spec, pair_request, "002", "attempt-pair"),
+    }
+
+    def candidate_row(key: str, text: str, prompt: int, output: int) -> bytes:
+        return json.dumps(
+            {
+                "key": key,
+                "response": {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"role": "model", "parts": [{"text": text}]},
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": prompt,
+                        "candidatesTokenCount": output,
+                    },
+                    "modelVersion": "synthetic-reported-model",
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+    good_score = {"trait_id": "01", "category_label": "low 雪"}
+    second_score = {"trait_id": "02", "category_label": "limited"}
+    scores = [second_score, good_score]
+    if fault == "duplicate":
+        scores.append(second_score)
+    elif fault == "missing":
+        scores.remove(second_score)
+    explanation = 'Synthetic "note" 雪.\nSecond line.'
+    rubric_text = json.dumps(
+        {
+            "scores": scores,
+            "explanations": [
+                {"trait_id": "01", "text": explanation},
+                {
+                    "trait_id": "02",
+                    "text": " \t\n" if fault == "blank" else "Synthetic.",
+                },
+            ],
+        },
+        ensure_ascii=False,
+    )
+    # Two independent task contexts, with the result rows in reverse order.
+    rows = (
+        candidate_row(pair_key, '{"winner_id":"essay_01"}', 7, 3),
+        candidate_row(rubric_key, rubric_text, 20, 4),
+    )
+
+    def admit(raw_rows: tuple[bytes, ...]) -> dict[str, dict[str, object]]:
+        admitted: dict[str, dict[str, object]] = {}
+        for raw in raw_rows:
+            key, body = project_result_row(raw, expected_keys=contexts.keys())
+            if key in admitted:
+                raise BatchWireError("Duplicate synthetic Gemini result key")
+            admitted[key] = body
+        return admitted
+
+    with pytest.raises(BatchWireError, match="^Duplicate synthetic Gemini result key$"):
+        admit((*rows, rows[1]))
+    assert admit(rows[:1]).keys() == {pair_key}
+    admitted = admit(rows)
+    assert tuple(admitted) == tuple(reversed(contexts))
+
+    results: dict[str, tuple[RubricResult | PairwiseResult, ...]] = {}
+    usage_by_key: list[tuple[str, int | None, int | None]] = []
+    for key, body in admitted.items():
+        spec, request, run_id, attempt_id = contexts[key]
+        assert body["modelVersion"] == "synthetic-reported-model"
+        kind, text, outcome = _generate_content_output(body)
+        assert kind == "response" and outcome == "completed" and text is not None
+        parsed = ParsedResponse.model_validate(
+            {"kind": kind, "output": decode_assessment_output(text)}
+        )
+        usage = _usage(spec.endpoint, body.get("usageMetadata"))
+        assert usage is not None and usage.total_tokens is None
+        usage_by_key.append((key, usage.input_tokens, usage.output_tokens))
+        interpreted = interpret(
+            parsed,
+            spec,
+            RequestDependency(request=request, dependency_sha256="0" * 64),
+            run_id,
+            attempt_id,
+            contract=_contract(spec, request, presentation_version=2),
+        )
+        assert [
+            (result.run_id, result.request_uid, result.attempt_id, result.task_id)
+            for result in interpreted.results
+        ] == [
+            (run_id, request.request_uid, attempt_id, task.task_id)
+            for task in request.tasks
+        ]
+        assert all(
+            result.input_tokens is result.output_tokens is None
+            for result in interpreted.results
+        )
+        results[key] = interpreted.results
+
+    assert usage_by_key == [(pair_key, 7, 3), (rubric_key, 20, 4)]
+    good, invalid = results[rubric_key]
+    assert isinstance(good, RubricResult) and isinstance(invalid, RubricResult)
+    assert good.item_id == invalid.item_id == "001"
+    assert (good.trait_id, good.status, good.category_label, good.explanation) == (
+        "01",
+        "complete",
+        "low 雪",
+        explanation,
+    )
+    assert (invalid.trait_id, invalid.status, invalid.error_kind) == (
+        "02",
+        "invalid",
+        error_kind,
+    )
+    assert (
+        invalid.category_label is invalid.primary_score is invalid.explanation is None
+    )
+    (pair,) = results[pair_key]
+    assert isinstance(pair, PairwiseResult)
+    assert (pair.status, pair.winner_id) == ("complete", "002")
+    assert pair.original_order == ["001", "002"]
+    assert pair.presented_order == ["002", "001"]
