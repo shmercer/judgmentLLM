@@ -621,6 +621,8 @@ def test_batch_file_rejects_invalid_key_and_fixture_mechanism(tmp_path: Path) ->
 
 @pytest.mark.serial
 def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
+    from test_native_batch import batch_spec
+
     compiled_rows = _batch_rows(tmp_path)
     spec = batch_preparation_case(tmp_path / "sealed", pairwise=True).model_copy(
         update={"capture": "full"}
@@ -630,6 +632,7 @@ def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
     assert (status.batch.jobs, status.batch.accepted_jobs) == (1, 0)
     with preparation.open_prepared_run("001", store=store, spec=spec) as opened:
         assert isinstance(opened.manifest, ExecutableRunManifestV15)
+        assert isinstance(opened.spec, RunSpecV3)
         assert opened.manifest.execution.cache_policy == "off"
         assert opened.spec.prompt.structured_output == "text"
         (shard,) = rows(
@@ -643,6 +646,18 @@ def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
         )
         sealed = opened.store.verify(shard.input)
         assert sealed is not None
+
+    # Only the disposable V12 fixtures receive journal writes in the child.
+    journal_spec = batch_spec(tmp_path / "journal-inputs", responses=1)
+    accepted = tmp_path / "accepted-journal"
+    ambiguous = tmp_path / "ambiguous-journal"
+    for root in (accepted, ambiguous):
+        journal = native_batch.prepare_batch(journal_spec, store=root, run_id="001")
+        assert (
+            journal.batch.jobs,
+            journal.batch.accepted_jobs,
+            journal.batch.missing_members,
+        ) == (1, 0, 1)
 
     probe = Path(__file__).resolve().with_name("gemini_batch_sdk_probe.py")
     # The cold interpreter inherits only system launcher and locale settings.
@@ -660,6 +675,8 @@ def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
             str(sealed),
             shard.input.sha256,
             member.member_key,
+            str(accepted),
+            str(ambiguous),
         ],
         input=compiled_rows,
         capture_output=True,
