@@ -74,6 +74,16 @@
       "platforms": [],
       "reason": "Actual local R/jsonlite parses Python-produced full and minimal audit 3 without provider access"
     },
+    "tests/test_anthropic_batch_wire_fixture.py": {
+      "cost": "io",
+      "domain": "provider-sdk",
+      "platforms": [
+        "linux",
+        "win32",
+        "darwin"
+      ],
+      "reason": "Pinned Anthropic Batch SDK wire and historical V14 reconstruction with offline fixtures"
+    },
     "tests/test_anthropic_cancellation.py": {
       "cost": "io",
       "domain": "provider-sdk",
@@ -2001,6 +2011,7 @@
     "anthropic": [
       "tests/test_anthropic_batch.py",
       "tests/test_anthropic_batch_r.py",
+      "tests/test_anthropic_batch_wire_fixture.py",
       "tests/test_anthropic_cancellation.py",
       "tests/test_anthropic_diagnostics.py",
       "tests/test_anthropic_integrity.py",

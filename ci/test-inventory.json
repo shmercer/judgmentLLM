@@ -81,6 +81,12 @@
     "tests/test_anthropic_batch_r.py": {
       "test_actual_anthropic_batch_exports_in_r": {"[full-False]": ["r_interop"], "[minimal-True]": ["r_interop"]}
     },
+    "tests/test_anthropic_batch_wire_fixture.py": {
+      "test_batch_cache_requires_explicit_policy_and_exact_fixture_scope": {"": []},
+      "test_batch_wire_rejects_configured_sampling_before_sdk": {"[temperature]": [], "[top_p]": []},
+      "test_historical_v14_reconstructs_original_batch_bytes": {"": []},
+      "test_native_format_and_effort_share_batch_output_config": {"": []}
+    },
     "tests/test_anthropic_cancellation.py": {
       "test_cancel_before_http_forward_does_not_create_invocation_evidence": {"[messages]": []},
       "test_cancellation_after_http_forward_retains_unknown_usage": {"[full-messages]": [], "[minimal-messages]": []},

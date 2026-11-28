@@ -1,0 +1,255 @@
+"""Private parity probe for the locked Batch wire and historical V14 bytes."""
+
+import json
+from pathlib import Path
+from typing import Literal
+
+import httpx2
+import pytest
+from anthropic import __version__ as anthropic_version
+from anthropic._base_client import AsyncAPIClient
+from anthropic.resources.messages.batches import AsyncBatches
+from anthropic.types.messages.batch_create_params import Request
+from anthropic_fixture import case
+
+from judgmentllm import anthropic_batch_transport as transport
+from judgmentllm import load_run_spec, prepare_batch
+from judgmentllm.anthropic_batch_transport import AnthropicBatchWireFixture
+from judgmentllm.batch_models import AnthropicBatchShardV1
+from judgmentllm.config import ExecutionSpec, GenerationSpec, RunSpecV3
+from judgmentllm.persistence.hashing import canonical_bytes
+from judgmentllm.persistence.native_batch import rows
+from judgmentllm.planning import PlannedRequest
+from judgmentllm.preparation import open_prepared_run
+from judgmentllm.preparation.batch import members_for, reconstruct
+from judgmentllm.preparation.manifest import ExecutableRunManifestV14
+from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
+from judgmentllm.reasoning import ReasoningSpec
+from scripts.anthropic_batch_fixture import write_case
+
+PROMPT = "Synthetic rubric input. 雪"
+
+
+def _candidate(
+    tmp_path: Path,
+    *,
+    model: str = "claude-sonnet-4-6",
+    cache: Literal["explicit"] | None = None,
+    generation: GenerationSpec | None = None,
+) -> tuple[RunSpecV3, PlannedRequest]:
+    spec, dependency, _ = case(tmp_path, policy="native")
+    execution = ExecutionSpec.model_validate(
+        dict(spec.execution) | {"mode": "batch_native", "cache_policy": cache}
+    )
+    return (
+        RunSpecV3.model_validate(
+            dict(spec)
+            | {
+                "account_scope": None,
+                "execution": execution,
+                "generation": generation,
+                "model": model,
+            }
+        ),
+        dependency.request,
+    )
+
+
+async def _assert_sdk_post(wire: AnthropicBatchWireFixture) -> None:
+    captured: list[httpx2.Request] = []
+
+    def receive(request: httpx2.Request) -> httpx2.Response:
+        captured.append(request)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "msgbatch_wire_fixture",
+                "type": "message_batch",
+                "processing_status": "in_progress",
+                "created_at": "2026-11-01T00:00:00Z",
+                "expires_at": "2026-11-02T00:00:00Z",
+                "request_counts": {
+                    "processing": 1,
+                    "succeeded": 0,
+                    "errored": 0,
+                    "canceled": 0,
+                    "expired": 0,
+                },
+            },
+        )
+
+    # Use the actual SDK resource and request encoder without the credential client.
+    async with AsyncAPIClient(
+        version=anthropic_version,
+        base_url=transport.BATCH_ORIGIN,
+        _strict_response_validation=True,
+        max_retries=0,
+        open_telemetry=False,
+        custom_headers={"anthropic-version": "2026-10-21"},
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(receive), trust_env=False
+        ),
+    ) as client:
+        request: Request = {
+            "custom_id": "wire_fixture",
+            "params": json.loads(wire.params),
+        }
+        await AsyncBatches(client).create(requests=[request])
+
+    (sent,) = captured
+    assert sent.method == "POST"
+    assert str(sent.url) == transport.BATCH_ORIGIN + transport.BATCH_PATH
+    assert sent.headers["anthropic-version"] == wire.scope.api_version == "2026-10-21"
+    assert "authorization" not in sent.headers
+    assert sent.content == (
+        b'{"requests":[{"custom_id":"wire_fixture","params":' + wire.params + b"}]}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_format_and_effort_share_batch_output_config(
+    tmp_path: Path,
+) -> None:
+    generation = GenerationSpec(
+        max_output_tokens=512, reasoning=ReasoningSpec(effort="low", mode="adaptive")
+    )
+    spec, request = _candidate(
+        tmp_path, model="claude-sonnet-5-5", generation=generation
+    )
+    wire = AnthropicBatchWireFixture.compile(spec, request, prompt=PROMPT)
+    assert wire.reasoning_policy is not None
+    assert wire.reasoning_policy.requested == generation.reasoning
+    assert wire.request_policy.service_tier is None
+    assert wire.request_policy.cache == "off"
+    params = json.loads(wire.params)
+    output_config = params.pop("output_config")
+    assert set(output_config) == {"format", "effort"}
+    assert output_config["effort"] == "low"
+    native = output_config["format"]
+    assert native["type"] == "json_schema"
+    assert native["schema"]["required"] == ["scores"]
+    assert native["schema"]["additionalProperties"] is False
+    assert params == {
+        "max_tokens": 512,
+        "messages": [{"role": "user", "content": PROMPT}],
+        "model": "claude-sonnet-5-5",
+        "stream": False,
+        "thinking": {"type": "adaptive"},
+    }
+    await _assert_sdk_post(wire)
+    with pytest.raises(ValueError, match="requires V3 non-strict Messages text"):
+        transport.batch_context(spec)
+
+
+@pytest.mark.asyncio
+async def test_batch_cache_requires_explicit_policy_and_exact_fixture_scope(
+    tmp_path: Path,
+) -> None:
+    off, request = _candidate(tmp_path)
+    uncached = AnthropicBatchWireFixture.compile(
+        off, request, prompt=PROMPT, allow_explicit_cache=True
+    )
+    assert uncached.request_policy.cache == "off"
+    assert json.loads(uncached.params)["messages"] == [
+        {"role": "user", "content": PROMPT}
+    ]
+    assert uncached.request_policy.effective_max_tokens == 4096
+
+    explicit, _ = _candidate(tmp_path, cache="explicit")
+    with pytest.raises(ValueError, match="exact Anthropic Batch fixture scope"):
+        AnthropicBatchWireFixture.compile(explicit, request, prompt=PROMPT)
+    other, _ = _candidate(tmp_path, cache="explicit", model="claude-sonnet-5-5")
+    with pytest.raises(ValueError, match="exact Anthropic Batch fixture scope"):
+        AnthropicBatchWireFixture.compile(
+            other, request, prompt=PROMPT, allow_explicit_cache=True
+        )
+    cached = AnthropicBatchWireFixture.compile(
+        explicit, request, prompt=PROMPT, allow_explicit_cache=True
+    )
+    assert cached.request_policy.cache == "explicit_whole_text_5m"
+    params = json.loads(cached.params)
+    assert params.pop("messages") == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": PROMPT,
+                    "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                }
+            ],
+        }
+    ]
+    baseline = json.loads(uncached.params)
+    del baseline["messages"]
+    assert params == baseline
+    await _assert_sdk_post(uncached)
+    await _assert_sdk_post(cached)
+
+
+@pytest.mark.parametrize("field", ["temperature", "top_p"])
+def test_batch_wire_rejects_configured_sampling_before_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    def unexpected_sdk() -> None:
+        pytest.fail("unsupported sampling reached SDK readiness")
+
+    monkeypatch.setattr(transport, "require_sdk", unexpected_sdk)
+    spec, request = _candidate(
+        tmp_path, generation=GenerationSpec.model_validate({field: 1})
+    )
+    preflight = "Anthropic Batch fixture preflight (API 2026-10-21) failed. "
+    with pytest.raises(ValueError) as sampling:
+        AnthropicBatchWireFixture.compile(spec, request, prompt=PROMPT)
+    assert str(sampling.value) == (
+        f"{preflight}generation.{field} is unsupported for this provider, "
+        "endpoint, and model"
+    )
+
+    unverified, request = _candidate(
+        tmp_path, generation=GenerationSpec(reasoning=ReasoningSpec(effort="low"))
+    )
+    with pytest.raises(ValueError) as reasoning:
+        AnthropicBatchWireFixture.compile(unverified, request, prompt=PROMPT)
+    assert str(reasoning.value) == (
+        f"{preflight}generation.reasoning requires exact "
+        "provider/endpoint/model/SDK control evidence"
+    )
+
+
+def test_historical_v14_reconstructs_original_batch_bytes(tmp_path: Path) -> None:
+    config = write_case(tmp_path, capture="full", count=1)
+    store = tmp_path / "store"
+    prepared_status = prepare_batch(config, store=store, run_id="001")
+    manifest_path = prepared_status.artifacts["manifest"]
+    assert manifest_path is not None
+    manifest_bytes = Path(manifest_path).read_bytes()
+    spec = load_run_spec(config)
+    adapter = AnthropicBatchAdapter(transport.batch_context(spec))
+
+    with open_prepared_run(
+        "001", store=store, spec=spec, capabilities=adapter.capabilities(spec)
+    ) as prepared:
+        assert isinstance(prepared.manifest, ExecutableRunManifestV14)
+        assert canonical_bytes(prepared.manifest) == manifest_bytes
+        (shard,) = rows(
+            prepared.repository, "batch_preparations", "001", AnthropicBatchShardV1
+        )
+        (member,) = members_for(prepared, shard.shard_id)
+        _, wire = reconstruct(prepared, adapter, member)
+        assert isinstance(wire, transport.PreparedAnthropicBatchRequest)
+        assert wire.preparation_version == 11
+        prompt = prepared.store.read(member.prompt).decode("utf-8")
+        expected_params = (
+            b'{"max_tokens":4096,"messages":[{"role":"user","content":'
+            + canonical_bytes(prompt)
+            + b'}],"model":"claude-sonnet-4-6","service_tier":"standard_only","stream":false}'
+        )
+        assert wire.payload == prepared.store.read(member.payload) == expected_params
+        assert prepared.store.read(shard.input) == (
+            b'{"requests":[{"custom_id":'
+            + canonical_bytes(member.member_key)
+            + b',"params":'
+            + expected_params
+            + b"}]}"
+        )

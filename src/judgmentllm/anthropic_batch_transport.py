@@ -1,8 +1,9 @@
 """Offline compilation for the pinned Anthropic Messages Batch route."""
 
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from importlib import import_module, metadata
-from typing import Literal
+from typing import Literal, Self
 
 from pydantic import field_validator
 
@@ -16,21 +17,33 @@ from judgmentllm.anthropic_transport import (
     AnthropicSelectionV1,
     OutputCommitmentV5,
     build_anthropic_request_body,
+    project_anthropic_schema,
 )
 from judgmentllm.batch_models import AnthropicBatchContextV1
-from judgmentllm.config import RunSpecification, RunSpecV3
+from judgmentllm.config import RunSpecification, RunSpecV3, validate_run_spec
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.native_schema import NativeProjectionScopeV1
 from judgmentllm.native_selection import _features
-from judgmentllm.output_contracts import generate_output_schema, serialize_output_schema
+from judgmentllm.output_commitments import ordered_json_bytes
+from judgmentllm.output_contracts import (
+    decode_assessment_output,
+    generate_output_schema,
+    serialize_output_schema,
+)
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
     semantic_digest,
 )
-from judgmentllm.planning import CapabilityProfile, PlannedRequest
+from judgmentllm.planning import CapabilityProfile, PlannedRequest, validate_generation
 from judgmentllm.preparation.session import RequestDependency
 from judgmentllm.providers.protocol import PreparedRequest
+from judgmentllm.providers.reasoning import (
+    build_reasoning_policy,
+    generation_capabilities,
+    wire_controls,
+)
+from judgmentllm.reasoning import ReasoningPolicyV1
 from judgmentllm.service_tiers import service_policy
 from judgmentllm.transport import _contract
 
@@ -224,3 +237,97 @@ def render_request(
     return render_anthropic_request(
         checked, template, request, lookup, _output(checked, request)
     )
+
+
+@dataclass(frozen=True)
+class AnthropicBatchWireFixture:
+    """Private in-memory wire probe, with no dispatch or durable codec."""
+
+    scope: NativeProjectionScopeV1
+    request_policy: AnthropicRequestPolicyV1
+    reasoning_policy: ReasoningPolicyV1 | None
+    params: bytes = field(repr=False)
+
+    @classmethod
+    def compile(
+        cls,
+        spec: RunSpecification,
+        request: PlannedRequest,
+        *,
+        prompt: str,
+        allow_explicit_cache: bool = False,
+    ) -> Self:
+        checked = validate_run_spec(spec)
+        if (
+            not isinstance(checked, RunSpecV3)
+            or (checked.provider, checked.endpoint, checked.execution.mode)
+            != ("anthropic", "messages", "batch_native")
+            or checked.prompt.structured_output != "native"
+            or checked.prompt.cache_breakpoints is not None
+            or checked.execution.tier is not None
+            or checked.account_scope is not None
+        ):
+            raise ValueError("Anthropic Batch wire fixture requires V3 native Messages")
+
+        cache = checked.execution.cache_policy
+        if cache != "off" and not (
+            cache == "explicit"
+            and allow_explicit_cache
+            and checked.model == "claude-sonnet-4-6"
+        ):
+            raise ValueError(
+                "Explicit caching requires the exact Anthropic Batch fixture scope"
+            )
+
+        scope = scope_for(checked.model)
+        capabilities = generation_capabilities(
+            checked, scope, production_generation_capabilities(scope)
+        )
+        report = validate_generation(checked, capabilities=capabilities)
+        if not report.valid:
+            reasons = ". ".join(
+                issue.message for issue in report.issues if issue.severity == "error"
+            )
+            raise ValueError(
+                f"Anthropic Batch fixture preflight (API {scope.api_version}) failed. "
+                f"{reasons}"
+            )
+
+        require_sdk()
+        settings = checked.generation
+        limit = settings.max_output_tokens if settings else None
+        policy = AnthropicRequestPolicyV1(
+            max_tokens_source="adapter_default_4096" if limit is None else "requested",
+            effective_max_tokens=4096 if limit is None else limit,
+            cache="explicit_whole_text_5m" if cache == "explicit" else "off",
+        )
+        # Batch reasoning is independent of the live service-tier commitment.
+        reasoning = build_reasoning_policy(checked, scope)
+        controls = wire_controls(settings, reasoning)
+        contract = _contract(checked, request, presentation_version=2)
+        projection = project_anthropic_schema(contract, scope=scope)
+        content: object = prompt
+        if policy.cache == "explicit_whole_text_5m":
+            content = [
+                {
+                    "type": "text",
+                    "text": prompt,
+                    "cache_control": {"type": "ephemeral", "ttl": "5m"},
+                }
+            ]
+        params: dict[str, object] = {
+            "max_tokens": policy.effective_max_tokens,
+            "messages": [{"role": "user", "content": content}],
+            "model": checked.model,
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": decode_assessment_output(projection.native_schema_text),
+                },
+                **controls.get("output_config", {}),
+            },
+            "stream": False,
+        }
+        if "thinking" in controls:
+            params["thinking"] = controls["thinking"]
+        return cls(scope, policy, reasoning, ordered_json_bytes(params))
