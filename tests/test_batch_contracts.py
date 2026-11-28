@@ -53,10 +53,13 @@ def test_openai_batch_status_rejects_inconsistent_authoritative_absence() -> Non
     }
     file_present = {**terminal, "absent_roles": ("output",)}
     for invalid in (running, file_present):
-        with pytest.raises(
-            ValidationError, match="invalid authoritative Batch source absence"
-        ):
+        with pytest.raises(ValidationError) as error:
             OpenAIBatchStatusV1.model_validate(invalid)
+        assert error.value.errors(
+            include_url=False, include_input=False, include_context=False
+        ) == [
+            {"type": "evidence_invalid", "loc": (), "msg": "Invalid evidence record."}
+        ]
 
 
 def test_operation_cap_and_receipt_binding_are_explicit() -> None:
