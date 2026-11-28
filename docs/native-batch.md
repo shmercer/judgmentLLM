@@ -488,3 +488,27 @@ per-row output caps and cumulative jobs/tokens/spend/time/retention/cleanup must
 approved before any credentials or provider calls. Earlier study consent does not
 transfer. No implementation, offline fixture, qualification command or SDK match
 authorizes paid use, publication or merge.
+
+## Gemini Developer Batch offline compiler (M5 PR5)
+
+The internal compiler emits a keyed UTF-8 JSONL row from a typed V3 request.
+It uses the protected Gemini V6 representation with a separate Batch context
+and leaves unset generation controls omitted. Text and non-strict `auto` use
+local assessment instructions. A private native-format fixture embeds the
+Google REST JSON Schema fragment in `request.generationConfig`. The cold SDK
+probe uses synthetic HTTP and checks file upload bytes, the create path and
+`batch.inputConfig.fileName`, and fields lost between raw GET and the SDK view.
+Public Batch registration and durable integration are later work.
+
+The [Developer Batch guide](https://ai.google.dev/gemini-api/docs/batch-api#input-file)
+establishes the keyed input wrapper, original-key attribution, and response or
+status output. Before integration, confirm the accepted MIME and framing, REST
+generation fields inside uploaded rows, exact success and error nesting, and
+which Operation fields bind the accepted job to its model, input, output and
+counts. Establish generated File identity, immutability, exact size, download
+and expiry semantics. Verify how to bind a returned upload name and content
+digest to the original intent after a lost acknowledgment, and which operation
+identifier can authoritatively recover a lost create. Durable upload also needs
+guards for the original session URL and SDK chunk retries. Serving admission
+needs model-specific bounds on framed rows and result files. Serving support
+and recovery authority remain unverified by the compiler and SDK fixture.

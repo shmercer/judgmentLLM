@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import os
 import socket
+import subprocess
+import sys
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 from gemini_fixture import case, wire_for
@@ -18,10 +21,9 @@ from transport_contract import (
     assert_protected_templates_limits_and_mutation_guard,
 )
 
-from judgmentllm.config import (
-    GenerationSpec,
-)
+from judgmentllm.config import ExecutionSpec, GenerationSpec, PromptSpecV3, RunSpecV3
 from judgmentllm.evidence.scope import EvidenceProvenance
+from judgmentllm.gemini_batch_transport import compile_row
 from judgmentllm.gemini_registry import _QualifiedProfile
 from judgmentllm.gemini_transport import (
     GeminiProductionContext,
@@ -33,10 +35,13 @@ from judgmentllm.gemini_transport import (
     production_context,
     production_context_digest,
 )
+from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.persistence.hashing import (
     canonical_bytes,
     semantic_digest,
 )
+from judgmentllm.planning import PlannedRequest, plan_record
+from judgmentllm.reasoning import ReasoningSpec
 from judgmentllm.service_tiers import ServiceQualificationScope
 from judgmentllm.transport import TransportIntegrityError, physical_identity
 
@@ -384,3 +389,209 @@ def test_foreign_or_unversioned_scope_never_reuses_production_identity(
         forged = replace(context, scope=context.scope.model_copy(update=changed))
         production_context_digest(forged)
     assert production_context(spec) == context
+
+
+_BATCH_HEADER = 'Fixture "text" \\ sample.\n'
+_BATCH_RUBRIC = (
+    _BATCH_HEADER + "{{ rubric }}\n{{ response }}\n{{ output_instructions }}"
+)
+_BATCH_PAIR = _BATCH_HEADER + (
+    "{{ criterion }}\n{{ first_response }}\n{{ second_response }}\n{{ output_instructions }}"
+)
+
+
+def _batch_inputs(
+    tmp_path: Path, *, native: bool = False
+) -> tuple[
+    RunSpecV3,
+    PlannedRequest,
+    Callable[[Literal["response", "pair"], str], ResponseItem | PairTask],
+]:
+    spec, dependency, items = case(
+        tmp_path,
+        pairwise=not native,
+        policy="native" if native else "text",
+        explanations=native,
+        layout="scores_first" if native else "together",
+        generation=(
+            GenerationSpec(temperature=0, top_p=0.75, max_output_tokens=128)
+            if native
+            else None
+        ),
+    )
+    spec = spec.model_copy(
+        update={
+            "execution": spec.execution.model_copy(update={"mode": "batch_native"}),
+            "account_scope": None,
+            "model": "synthetic-batch",
+            "prompt": spec.prompt.model_copy(
+                update={"preset": None, "file": tmp_path / "batch.j2"}
+            ),
+        }
+    )
+    pair = dependency.request.pair
+
+    def lookup(
+        kind: Literal["response", "pair"], identifier: str
+    ) -> ResponseItem | PairTask:
+        if kind == "pair":
+            assert pair is not None and identifier == pair.pair_uid
+            return pair
+        return items[identifier]
+
+    request = next(
+        plan_record(
+            spec,
+            pair or items["001"],
+            template_text=_BATCH_RUBRIC if native else _BATCH_PAIR,
+        )
+    )
+    return spec, request, lookup
+
+
+def _batch_rows(tmp_path: Path) -> bytes:
+    spec, request, lookup = _batch_inputs(tmp_path, native=True)
+    rubric = compile_row(
+        spec,
+        request,
+        lookup,
+        member_key="a" * 64,
+        template=_BATCH_RUBRIC,
+        native_fixture=True,
+    )
+    spec, request, lookup = _batch_inputs(tmp_path)
+    pair = compile_row(spec, request, lookup, member_key="b" * 64, template=_BATCH_PAIR)
+    # Treat the fixture as UTF-8 text so checkout newline conversion is harmless.
+    expected = (
+        (Path(__file__).with_name("fixtures") / "gemini_batch_requests.jsonl")
+        .read_text(encoding="utf-8")
+        .encode("utf-8")
+    )
+    assert rubric + pair == expected
+    return rubric + pair
+
+
+def test_batch_file_rows_keep_exact_jsonl(tmp_path: Path) -> None:
+    _batch_rows(tmp_path)
+
+
+def test_batch_auto_keeps_text(tmp_path: Path) -> None:
+    spec, request, lookup = _batch_inputs(tmp_path)
+    auto = spec.model_copy(
+        update={"prompt": spec.prompt.model_copy(update={"structured_output": "auto"})}
+    )
+    assert compile_row(
+        auto, request, lookup, member_key="b" * 64, template=_BATCH_PAIR
+    ) == compile_row(spec, request, lookup, member_key="b" * 64, template=_BATCH_PAIR)
+
+
+@pytest.mark.parametrize(
+    ("changed", "message"),
+    [
+        pytest.param(
+            {
+                "provider": "vertex",
+                "prompt": PromptSpecV3(structured_output="text", file=Path("batch.j2")),
+            },
+            "generateContent",
+            id="vertex",
+        ),
+        pytest.param(
+            {
+                "endpoint": "decisions",
+                "prompt": PromptSpecV3(structured_output="text", file=Path("batch.j2")),
+            },
+            "generateContent",
+            id="decisions",
+        ),
+        pytest.param(
+            {"execution": ExecutionSpec(mode="live", cache_policy="off")},
+            "batch_native",
+            id="mode",
+        ),
+        pytest.param(
+            {"execution": ExecutionSpec(mode="batch_native", cache_policy="explicit")},
+            "cache off",
+            id="cache",
+        ),
+        pytest.param(
+            {
+                "execution": ExecutionSpec(
+                    mode="batch_native", cache_policy="off", tier="default"
+                )
+            },
+            "tier",
+            id="tier",
+        ),
+        pytest.param({"account_scope": "synthetic"}, "account overrides", id="account"),
+        pytest.param(
+            {"generation": GenerationSpec(reasoning=ReasoningSpec(effort="low"))},
+            r"generation\.reasoning",
+            id="reasoning",
+        ),
+        pytest.param({"strict_capabilities": True}, "unverified", id="strict"),
+        pytest.param(
+            {
+                "prompt": PromptSpecV3(
+                    structured_output="native",
+                    file=Path("batch.j2"),
+                    native_mechanism="gemini.generate_content.response_json_schema",
+                )
+            },
+            "private fixture",
+            id="native",
+        ),
+    ],
+)
+def test_batch_file_rejects_unsupported_options(
+    tmp_path: Path, changed: dict[str, object], message: str
+) -> None:
+    spec, request, _ = _batch_inputs(tmp_path)
+
+    def deny_lookup(_kind: str, _identifier: str) -> ResponseItem:
+        raise AssertionError("Invalid Batch options reached rendering")
+
+    with pytest.raises(ValueError, match=message):
+        compile_row(
+            spec.model_copy(update=changed), request, deny_lookup, member_key="a" * 64
+        )
+
+
+def test_batch_file_rejects_invalid_key_and_fixture_mechanism(tmp_path: Path) -> None:
+    spec, request, lookup = _batch_inputs(tmp_path, native=True)
+    with pytest.raises(ValueError, match="sealed member key"):
+        compile_row(spec, request, lookup, member_key='name"\n', native_fixture=True)
+    prompt = spec.prompt.model_copy(
+        update={"native_mechanism": "gemini.generate_content.response_schema"}
+    )
+    with pytest.raises(ValueError, match="JSON Schema mechanism"):
+        compile_row(
+            spec.model_copy(update={"prompt": prompt}),
+            request,
+            lookup,
+            member_key="a" * 64,
+            native_fixture=True,
+        )
+
+
+@pytest.mark.serial
+def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
+    rows = _batch_rows(tmp_path)
+    probe = Path(__file__).resolve().with_name("gemini_batch_sdk_probe.py")
+    # The cold interpreter inherits only system launcher and locale settings.
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL")
+        if key in os.environ
+    }
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", str(probe)],
+        input=rows,
+        capture_output=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
+    assert result.stdout == b""
