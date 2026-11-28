@@ -621,7 +621,29 @@ def test_batch_file_rejects_invalid_key_and_fixture_mechanism(tmp_path: Path) ->
 
 @pytest.mark.serial
 def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
-    rows = _batch_rows(tmp_path)
+    compiled_rows = _batch_rows(tmp_path)
+    spec = batch_preparation_case(tmp_path / "sealed", pairwise=True).model_copy(
+        update={"capture": "full"}
+    )
+    store = tmp_path / "store"
+    status = native_batch.prepare_batch(spec, store=store, run_id="001")
+    assert (status.batch.jobs, status.batch.accepted_jobs) == (1, 0)
+    with preparation.open_prepared_run("001", store=store, spec=spec) as opened:
+        assert isinstance(opened.manifest, ExecutableRunManifestV15)
+        assert opened.manifest.execution.cache_policy == "off"
+        assert opened.spec.prompt.structured_output == "text"
+        (shard,) = rows(
+            opened.repository, "batch_preparations", "001", GeminiBatchShardV1
+        )
+        (member,) = members_for(opened, shard.shard_id)
+        assert shard.context.model == "synthetic-batch"
+        assert (shard.input.sha256, shard.input.byte_length) == (
+            member.row_sha256,
+            member.row_bytes,
+        )
+        sealed = opened.store.verify(shard.input)
+        assert sealed is not None
+
     probe = Path(__file__).resolve().with_name("gemini_batch_sdk_probe.py")
     # The cold interpreter inherits only system launcher and locale settings.
     env = {
@@ -630,8 +652,16 @@ def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
         if key in os.environ
     }
     result = subprocess.run(
-        [sys.executable, "-I", "-B", str(probe)],
-        input=rows,
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(probe),
+            str(sealed),
+            shard.input.sha256,
+            member.member_key,
+        ],
+        input=compiled_rows,
         capture_output=True,
         cwd=tmp_path,
         env=env,
@@ -640,6 +670,7 @@ def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
     assert result.stdout == b""
+    assert native_batch.get_batch_status("001", store=store).batch == status.batch
 
 
 _WIRE_JOB = "batches/Synthetic_Job"

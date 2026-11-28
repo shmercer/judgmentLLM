@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import version
 from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -79,14 +80,9 @@ def streamed_fixture(
     return Response(status, headers=headers, stream=Stream()), trace
 
 
-async def probe(rows: bytes) -> None:
-    # Install after the event loop creates its own wakeup sockets.
-    def deny_socket(event: str, _args: tuple[object, ...]) -> None:
-        if event.startswith("socket."):
-            raise AssertionError("Socket activity is forbidden in the Batch probe")
-
-    sys.addaudithook(deny_socket)
-    assert "google.genai" not in sys.modules and "httpx2" not in sys.modules
+async def _exchange(
+    rows: bytes, *, member_key: str | None = None, lose_create_ack: bool = False
+) -> None:
     import httpx2
     from google import genai
 
@@ -98,6 +94,7 @@ async def probe(rows: bytes) -> None:
         JobWire,
         project_file,
         project_job,
+        project_result_row,
         read_body,
     )
 
@@ -115,7 +112,9 @@ async def probe(rows: bytes) -> None:
     failed_job_name = "batches/synthetic-failure"
     absent_flag_name = "batches/Synthetic_no_flag"
     oversized_name = "files/Synthetic_oversized"
-    media_name = "files/Synthetic_media_" + "X" * 41
+    media_name = (
+        result_file if member_key is not None else "files/Synthetic_media_" + "X" * 41
+    )
     get_path = f"/v1beta/{job_name}"
     failed_path = f"/v1beta/{failed_job_name}"
     absent_flag_path = f"/v1beta/{absent_flag_name}"
@@ -123,7 +122,22 @@ async def probe(rows: bytes) -> None:
     oversized_path = f"/v1beta/{oversized_name}"
     media_path = f"/v1beta/{media_name}:download"
     mime = "application/jsonl"
-    media = b"opaque synthetic media\n"
+    result_body = {
+        "candidates": [
+            {
+                "finishReason": "STOP",
+                "content": {"parts": [{"text": '{"winner_id":"essay_01"}'}]},
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3},
+        "modelVersion": "synthetic-reported-model",
+    }
+    media = (
+        b"opaque synthetic media\n"
+        if member_key is None
+        else json.dumps({"key": member_key, "response": result_body}).encode() + b"\n"
+    )
+    forwards = [("POST", upload_path), ("POST", finalize_path), ("POST", create_path)]
     upload_digest = sha256(rows).digest()
     calls: list[tuple[str, str]] = []
     raw_gets: list[bytes] = []
@@ -169,9 +183,11 @@ async def probe(rows: bytes) -> None:
                 json={"file": {"name": file_name}},
             )
         if path == create_path:
-            assert json.loads(await request.aread()) == {
-                "batch": {"inputConfig": {"fileName": file_name}}
-            }
+            assert await request.aread() == (
+                b'{"batch": {"inputConfig": {"fileName": "files/synthetic-input"}}}'
+            )
+            if lose_create_ack:
+                raise httpx2.ReadTimeout("Synthetic create acknowledgement lost")
             return httpx2.Response(
                 200,
                 json={"name": job_name, "metadata": {"state": "BATCH_STATE_PENDING"}},
@@ -213,7 +229,7 @@ async def probe(rows: bytes) -> None:
         metadata = {
             "model": model,
             "inputConfig": {"fileName": file_name},
-            "batchStats": {"requestCount": "2"},
+            "batchStats": {"requestCount": "2" if member_key is None else "1"},
         }
         name: str
         envelope: dict[str, object]
@@ -275,9 +291,40 @@ async def probe(rows: bytes) -> None:
                     file=BytesIO(rows), config={"mime_type": mime}
                 )
                 assert file.name == file_name
-                job = await client.batches.create(model=model, src=file.name)
-                assert job.name == job_name
+                try:
+                    job = await client.batches.create(model=model, src=file.name)
+                except httpx2.ReadTimeout:
+                    job = None
+                if lose_create_ack:
+                    # A forwarded create without its acknowledgement identifies no job.
+                    assert job is None and calls == forwards
+                    return
+                assert job is not None and job.name == job_name
                 success = await client.batches.get(name=job.name)
+                if member_key is not None:
+                    assert jobs == [
+                        JobWire(
+                            job.name,
+                            model,
+                            file.name,
+                            result_file,
+                            True,
+                            "BATCH_STATE_SUCCEEDED",
+                            "response",
+                            1,
+                        )
+                    ]
+                    source = jobs[0].output_file
+                    assert source is not None
+                    downloaded = await client.files.download(file=source)
+                    row, newline, rest = downloaded.partition(b"\n")
+                    assert newline == b"\n" and not rest
+                    assert project_result_row(row, expected_keys={member_key}) == (
+                        member_key,
+                        result_body,
+                    )
+                    assert calls == [*forwards, ("GET", get_path), ("GET", media_path)]
+                    return
                 failure = await client.batches.get(name=failed_job_name)
                 absent_flag = await client.batches.get(name=absent_flag_name)
                 metadata_file = await client.files.get(name=file_name)
@@ -293,9 +340,7 @@ async def probe(rows: bytes) -> None:
                 assert calls[before_media:] == [("GET", media_path)]
 
     assert calls == [
-        ("POST", upload_path),
-        ("POST", finalize_path),
-        ("POST", create_path),
+        *forwards,
         ("GET", get_path),
         ("GET", failed_path),
         ("GET", absent_flag_path),
@@ -345,5 +390,35 @@ async def probe(rows: bytes) -> None:
     assert metadata_file.name == file_name and metadata_file.size_bytes == len(rows)
 
 
+async def probe(
+    rows: bytes, *, sealed_rows: bytes, member_key: str, sha256_hex: str
+) -> None:
+    # Install after the event loop creates its own wakeup sockets.
+    def deny_socket(event: str, _args: tuple[object, ...]) -> None:
+        if event.startswith("socket."):
+            raise AssertionError("Socket activity is forbidden in the Batch probe")
+
+    sys.addaudithook(deny_socket)
+    assert "google.genai" not in sys.modules and "httpx2" not in sys.modules
+    assert sha256(sealed_rows).hexdigest() == sha256_hex
+    row, newline, rest = sealed_rows.partition(b"\n")
+    assert newline == b"\n" and not rest
+    entry = json.loads(row)
+    assert entry.keys() == {"key", "request"} and entry["key"] == member_key
+    assert entry["request"].keys() == {"contents", "generationConfig"}
+    assert entry["request"]["generationConfig"] == {"candidateCount": 1}
+    await _exchange(rows)
+    await _exchange(sealed_rows, member_key=member_key)
+    await _exchange(sealed_rows, member_key=member_key, lose_create_ack=True)
+
+
 if __name__ == "__main__":
-    asyncio.run(probe(sys.stdin.buffer.read()))
+    _, seal_path, digest, key = sys.argv
+    asyncio.run(
+        probe(
+            sys.stdin.buffer.read(),
+            sealed_rows=Path(seal_path).read_bytes(),
+            member_key=key,
+            sha256_hex=digest,
+        )
+    )
