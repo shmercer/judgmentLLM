@@ -981,6 +981,88 @@ async def test_batch_wire_read_requires_cancellation_safe_stream() -> None:
     await response.aclose()
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "advance-error",
+        "iterator-close-error",
+        "expired-before-advance",
+        "already-consumed",
+    ],
+)
+def test_batch_wire_read_failure_preserves_ownership(fault: str) -> None:
+    from traceback import format_exception
+
+    from httpx2 import AsyncByteStream, Response
+
+    expected_message, expected_advances = {
+        "advance-error": ("Gemini Batch response read failed", 1),
+        "iterator-close-error": ("Gemini Batch response cleanup failed", 2),
+        "expired-before-advance": ("Gemini Batch response read timed out", 0),
+        "already-consumed": ("Invalid Gemini Batch response admission", 1),
+    }[fault]
+    advance_detail = "synthetic private advance detail"
+    close_detail = "synthetic private close detail"
+    advances = iterator_closes = stream_closes = 0
+
+    class ChunkIterator:
+        def __aiter__(self) -> ChunkIterator:
+            return self
+
+        async def __anext__(self) -> bytes:
+            nonlocal advances
+            advances += 1
+            if fault == "advance-error":
+                raise OSError(advance_detail)
+            if advances == 1:
+                return b"x"
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            nonlocal iterator_closes
+            iterator_closes += 1
+            if fault == "iterator-close-error":
+                raise OSError(close_detail)
+
+    class Stream(AsyncByteStream, CancellationSafeStream):
+        def __aiter__(self) -> ChunkIterator:
+            return ChunkIterator()
+
+        async def aclose(self) -> None:
+            nonlocal stream_closes
+            stream_closes += 1
+
+    async def probe() -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (-1 if fault == "expired-before-advance" else 5)
+        response = Response(200, headers={"content-length": "1"}, stream=Stream())
+        raw = response.aiter_raw() if fault == "already-consumed" else None
+        pending = asyncio.all_tasks()
+        async with asyncio.timeout(3) as outer:
+            try:
+                if raw is not None:
+                    assert await anext(raw) == b"x"
+                    assert response.is_stream_consumed and not response.is_closed
+                    assert (advances, stream_closes) == (1, 0)
+                with pytest.raises(BatchWireError) as denied:
+                    await read_body(response, deadline=deadline)
+                assert str(denied.value) == expected_message
+                if fault in {"advance-error", "iterator-close-error"}:
+                    formatted = "".join(format_exception(denied.value, chain=True))
+                    assert advance_detail not in formatted
+                    assert close_detail not in formatted
+                assert response.is_closed and stream_closes == 1
+                assert iterator_closes == (0 if raw is not None else 1)
+            finally:
+                if raw is not None:
+                    await raw.aclose()
+        assert not outer.expired()
+        assert (advances, stream_closes) == (expected_advances, 1)
+        assert not asyncio.all_tasks() - pending
+
+    asyncio.run(probe())
+
+
 _RUBRIC_RESULT_KEY = "a" * 64
 _RESULT_PREFIX = b'{"key":"' + _RUBRIC_RESULT_KEY.encode("ascii") + b'",'
 _RESULT_ROW = _RESULT_PREFIX + b'"response":{"candidates":[]}}'
@@ -1385,6 +1467,43 @@ def test_gemini_v15_prepare_and_reopen(
         preparation.open_prepared_run("001", store=store, spec=reopen_spec)
 
 
+@pytest.mark.parametrize("fault", ["inner-version", "serving-profile"])
+def test_gemini_v15_manifest_rejects_coercion_and_authority(
+    tmp_path: Path, fault: str
+) -> None:
+    from pydantic import ValidationError
+
+    from judgmentllm.planning import CapabilityProfile
+
+    spec = batch_preparation_case(tmp_path, empty=True)
+    status = native_batch.prepare_batch(spec, store=tmp_path / "store", run_id="001")
+    manifest_path = status.artifacts["manifest"]
+    assert manifest_path is not None
+    raw = Path(manifest_path).read_bytes()
+    manifest = parse_executable_manifest(raw)
+    assert isinstance(manifest, ExecutableRunManifestV15)
+    assert canonical_bytes(manifest) == raw
+    fields = manifest.model_dump(mode="json")
+    if fault == "inner-version":
+        fields["output_commitment_version"] = "6"
+        location = ("output_commitment_version",)
+        message = "batch versions must be integers"
+    else:
+        fields["capabilities"] = CapabilityProfile(modes=("batch_native",)).model_dump(
+            mode="json"
+        )
+        location = ()
+        message = "Gemini Batch seal has incompatible preparation scope"
+    with pytest.raises(ValidationError) as denied:
+        parse_executable_manifest(canonical_bytes(fields))
+    (issue,) = denied.value.errors()
+    assert (issue["loc"], issue["type"], issue["msg"]) == (
+        location,
+        "value_error",
+        f"Value error, {message}",
+    )
+
+
 def test_gemini_v15_empty_scope_checked_before_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1583,6 +1702,56 @@ def test_gemini_v15_run_and_marker_roll_back_together(
                 ).fetchone()[0]
                 == 0
             )
+
+
+def test_gemini_v15_malformed_marker_only_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_batch_compatibility import _durable_v12_bytes, _edit_v12_row
+    from test_preparation_recovery import interrupt_at
+
+    from judgmentllm.batch_models import GEMINI_BATCH_PREPARATION
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    with monkeypatch.context() as patch:
+        interrupt_at(patch, "source_open")
+        with pytest.raises(KeyboardInterrupt):
+            native_batch.prepare_batch(spec, store=store, run_id="001")
+    with Repository(store) as repository:
+        assert repository.get_run("001").manifest_sha256 is None
+        assert not (repository.run_directory("001") / "manifest.json").exists()
+        connection = repository.connection
+        marker = connection.execute(
+            "SELECT context_json FROM batch_runs WHERE run_id='001'"
+        ).fetchone()
+        assert marker is not None
+        fields = json.loads(marker[0])
+        assert fields["protocol"] == GEMINI_BATCH_PREPARATION
+        fields["model"] = []
+        _edit_v12_row(
+            repository,
+            "batch_runs_immutable_update",
+            "UPDATE batch_runs SET context_json=? WHERE run_id='001'",
+            (canonical_bytes(fields).decode(),),
+        )
+        database_after_fault = tuple(connection.iterdump())
+
+    files_after_fault = _durable_v12_bytes(store)
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    with pytest.raises(PreparationError) as reopened:
+        preparation.open_prepared_run("001", store=store).close()
+    assert str(reopened.value) == "invalid Gemini Batch preparation marker"
+    with pytest.raises(LifecycleError) as stopped:
+        native_batch.stop_batch("001", store=store)
+    assert (stopped.value.category, stopped.value.message, stopped.value.retryable) == (
+        "execution",
+        "durable run integrity or storage operation failed",
+        False,
+    )
+    with ReadOnlyRepository(store) as inspection:
+        assert tuple(inspection.connection.iterdump()) == database_after_fault
+    assert _durable_v12_bytes(store) == files_after_fault
 
 
 @pytest.mark.parametrize(
@@ -1860,6 +2029,59 @@ def test_gemini_v15_reopen_rejects_changed_wire(
         match="row differs" if fault == "member-row" else "content verification",
     ):
         preparation.open_prepared_run("001", store=store)
+
+
+@pytest.mark.parametrize("fault", ["retry-parent", "capture-lost"])
+def test_gemini_v15_reopen_rejects_incompatible_sealed_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from test_batch_compatibility import _durable_v12_bytes, _edit_v12_row
+
+    from judgmentllm.batch_models import BatchMemberV1
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    native_batch.prepare_batch(spec, store=store, run_id="001")
+    with Repository(store) as repository:
+        fixed = repository.run_directory("001") / "manifest.json"
+        seal = fixed.read_bytes()
+        assert repository.get_run("001").manifest_sha256 == bytes_digest(seal)
+        connection = repository.connection
+        first, sibling = connection.execute(
+            "SELECT record_json,receipt_sha256 FROM batch_prepared_members "
+            "WHERE run_id='001' ORDER BY position"
+        ).fetchall()
+        member = BatchMemberV1.model_validate_json(first[0])
+        if fault == "retry-parent":
+            assert member.parent_receipt_sha256 is None
+            forged = member.model_copy(update={"parent_receipt_sha256": sibling[1]})
+            message = "Gemini Batch attempt identity differs from the source plan"
+        else:
+            assert member.payload.relative_path is not None
+            payload = member.payload.model_copy(update={"relative_path": None})
+            forged = member.model_copy(update={"payload": payload})
+            message = "Gemini Batch bytes or capture differ from the seal"
+        receipt = put(repository, "001", forged)
+        register(repository, "001", receipt)
+        _edit_v12_row(
+            repository,
+            "batch_prepared_members_immutable_update",
+            "UPDATE batch_prepared_members SET record_json=?,receipt_sha256=? "
+            "WHERE run_id='001' AND position=0",
+            (canonical_bytes(forged).decode(), receipt.sha256),
+        )
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        database_after_fault = tuple(connection.iterdump())
+    assert fixed.read_bytes() == seal
+
+    files_after_fault = _durable_v12_bytes(store)
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    with pytest.raises(IntegrityError) as denied:
+        preparation.open_prepared_run("001", store=store).close()
+    assert str(denied.value) == message
+    with ReadOnlyRepository(store) as inspection:
+        assert tuple(inspection.connection.iterdump()) == database_after_fault
+    assert _durable_v12_bytes(store) == files_after_fault
 
 
 @pytest.mark.parametrize("fault", ["row-bytes", "early-shard"])
