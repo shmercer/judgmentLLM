@@ -794,6 +794,24 @@ def test_batch_wire_file_rejects_invalid_fields(fields: dict[str, object]) -> No
         )
 
 
+def test_batch_wire_file_rejects_duplicate_and_oversize_metadata() -> None:
+    def project(raw: bytes) -> FileWire:
+        return project_file(raw, expected_name=_WIRE_FILE, expected_source="UPLOADED")
+
+    name = json.dumps(_WIRE_FILE).encode("ascii")
+    metadata = b'{"name":' + name + b"}"
+    assert project(metadata) == FileWire(_WIRE_FILE)
+    with pytest.raises(BatchWireError, match="^Invalid Gemini Batch wire metadata$"):
+        project(b'{"name":' + name + b',"name":' + name + b"}")
+
+    at_cap = metadata.ljust(1_048_576, b" ")
+    assert project(at_cap) == FileWire(_WIRE_FILE)
+    with pytest.raises(
+        BatchWireError, match="^Gemini Batch metadata exceeds the byte limit$"
+    ):
+        project(at_cap + b" ")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "headers"),
@@ -1421,6 +1439,48 @@ def test_gemini_v15_empty_scope_checked_before_writer(
     assert not (tmp_path / "absent").exists()
 
 
+def test_gemini_v15_rejects_supplied_authority_before_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.planning import CapabilityProfile
+    from judgmentllm.providers.gemini import GeminiAdapter
+
+    spec = batch_preparation_case(tmp_path / "inputs", empty=True)
+    profile = CapabilityProfile(modes=("batch_native",))
+    store = tmp_path / "store"
+    monkeypatch.setattr(lifecycle, "_production_context", _deny_v15_effect)
+    monkeypatch.setattr(GeminiAdapter, "__init__", _deny_v15_effect)
+    accepted = lifecycle.validate_inputs(spec)
+    assert accepted.valid and accepted.response_count == 0
+
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    report = lifecycle.validate_inputs(spec, capabilities=profile)
+    assert (report.valid, report.total_issues, report.truncated) == (False, 1, False)
+    (issue,) = report.issues
+    assert issue.model_dump() == {
+        "code": "invalid_inputs",
+        "field": "input",
+        "message": "source/configuration validation failed",
+        "severity": "error",
+    }
+    with pytest.raises(LifecycleError) as denied:
+        lifecycle.estimate_run(spec, capabilities=profile)
+    assert (denied.value.category, denied.value.message, denied.value.retryable) == (
+        "validation",
+        "configuration, source, or recovery inputs are invalid or incompatible",
+        False,
+    )
+    with pytest.raises(
+        PreparationError,
+        match="^Gemini Batch preparation cannot acquire execution authority$",
+    ):
+        preparation.prepare_run(
+            spec, store=store, run_id="001", capabilities=profile
+        ).close()
+    assert not store.exists()
+
+
 @pytest.mark.parametrize("state", ["marker-only", "sealed"])
 def test_gemini_v15_prepare_rejects_existing_identity_across_routes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
@@ -1696,6 +1756,69 @@ def test_gemini_v15_reopen_rejects_mismatched_sql_index(
     monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
     with pytest.raises(IntegrityError, match=f"{kind} index differs from its receipt"):
         preparation.open_prepared_run("001", store=store)
+
+
+def test_gemini_v15_reopen_rejects_batch_members_crosswalk_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_batch_compatibility import _durable_v12_bytes, _edit_v12_row
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    native_batch.prepare_batch(spec, store=store, run_id="001")
+    with preparation.open_prepared_run("001", store=store) as opened:
+        assert isinstance(opened.repository, ReadOnlyRepository)
+        (shard,) = tuple(
+            rows(opened.repository, "batch_preparations", "001", GeminiBatchShardV1)
+        )
+        first, last = tuple(members_for(opened, shard.shard_id))
+
+    original_files = _durable_v12_bytes(store)
+    crosswalk = (
+        "SELECT position,attempt_id FROM batch_members WHERE run_id='001' "
+        "AND batch_uid=? ORDER BY position"
+    )
+    receipts = (
+        "SELECT receipt_sha256,CAST(record_json AS BLOB) FROM batch_preparations "
+        "WHERE run_id='001' UNION ALL "
+        "SELECT receipt_sha256,CAST(record_json AS BLOB) FROM batch_prepared_members "
+        "WHERE run_id='001' ORDER BY receipt_sha256"
+    )
+    with Repository(store) as repository:
+        connection = repository.connection
+        original_receipts = [tuple(row) for row in connection.execute(receipts)]
+        assert len(original_receipts) == 3
+        assert [
+            tuple(row) for row in connection.execute(crosswalk, (shard.shard_id,))
+        ] == [(0, first.attempt_id), (1, last.attempt_id)]
+        _edit_v12_row(
+            repository,
+            "batch_members_no_update",
+            "UPDATE batch_members SET position=2 WHERE run_id='001' "
+            "AND batch_uid=? AND position=1",
+            (shard.shard_id,),
+        )
+        assert [
+            tuple(row) for row in connection.execute(crosswalk, (shard.shard_id,))
+        ] == [(0, first.attempt_id), (2, last.attempt_id)]
+        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert [tuple(row) for row in connection.execute(receipts)] == original_receipts
+        database_after_edit = tuple(connection.iterdump())
+
+    files_after_edit = _durable_v12_bytes(store)
+    # The bridge edit changes only the registry file, preserving all sealed bytes.
+    assert files_after_edit == original_files | {
+        "registry.sqlite3": files_after_edit["registry.sqlite3"]
+    }
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    with pytest.raises(
+        IntegrityError, match="^Gemini Batch shard crosswalk differs from its members$"
+    ):
+        preparation.open_prepared_run("001", store=store).close()
+    with ReadOnlyRepository(store) as inspection:
+        assert tuple(inspection.connection.iterdump()) == database_after_edit
+    assert _durable_v12_bytes(store) == files_after_edit
 
 
 @pytest.mark.parametrize("fault", ["member-row", "retained-shard"])
