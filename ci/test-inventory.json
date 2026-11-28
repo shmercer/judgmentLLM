@@ -311,6 +311,7 @@
       "test_wait_cancellation_drains_under_owner_without_stop": {"": []},
       "test_wait_mock_caps_rounds_without_changing_ordinary_polling": {"": []},
       "test_wait_mock_final_eof_can_use_last_io_step": {"": []},
+      "test_wait_mock_skips_unobserved_shard_and_stops_after_withholding": {"": []},
       "test_wait_rejects_retry_before_resolving_a_run": {"": []}
     },
     "tests/test_batch_exports_retry.py": {
@@ -1630,10 +1631,12 @@
       "test_two_poll_rounds_keep_the_original_remote_identity": {"": []},
       "test_unfit_or_expired_invocation_can_resume_without_collection_debit": {"[metadata_expiry-full-chat.completions]": [], "[metadata_expiry-full-responses]": [], "[metadata_expiry-minimal-chat.completions]": [], "[metadata_expiry-minimal-responses]": [], "[selection-full-chat.completions]": [], "[selection-full-responses]": [], "[selection-minimal-chat.completions]": [], "[selection-minimal-responses]": [], "[steps-full-chat.completions]": [], "[steps-full-responses]": [], "[steps-minimal-chat.completions]": [], "[steps-minimal-responses]": []},
       "test_upload_resolver_requires_its_owned_preparation": {"[other-owned-ready]": [], "[other-owned-shard]": [], "[payload-seal]": [], "[shard-digest]": [], "[unopened]": []},
+      "test_wait_openai_byte_limit_retry_and_row_cap": {"": []},
       "test_wait_openai_deadline_bounds_entry_and_status_publication": {"[dispatch]": [], "[entry]": [], "[status-return]": []},
       "test_wait_openai_eof_and_final_metadata_use_return_time": {"[deadline-close]": [], "[last-step]": [], "[late-eof]": [], "[late-final-metadata]": []},
       "test_wait_openai_expiry_does_not_mask_durable_source_failure": {"": []},
       "test_wait_openai_poll_consumes_collection_reserve": {"": []},
+      "test_wait_openai_recovers_terminal_reference_projection": {"": []},
       "test_wait_openai_refuses_hash_only_eof": {"": []},
       "test_wait_openai_requires_known_terminal_source_roles": {"[completed]": [], "[failed]": []},
       "test_wait_openai_stops_at_first_new_terminal_and_collects_one_file": {"": []},

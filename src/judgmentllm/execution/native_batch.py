@@ -879,8 +879,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         self, spec: RunSpecification | None, use_frozen_snapshot: bool
     ) -> None:
         """Finish at most one present source of an already accepted job."""
-        if self.prepared is None:
-            self.open_sources(spec, use_frozen_snapshot)
+        self.open_sources(spec, use_frozen_snapshot)
         await self.collect()
 
     async def wait_collect(

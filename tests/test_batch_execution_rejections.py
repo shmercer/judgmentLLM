@@ -218,7 +218,16 @@ async def test_wait_cancellation_drains_under_owner_without_stop(
                 await clock.gate(closing, task)
                 with Repository(root) as repo, pytest.raises(OwnershipError):
                     ExecutorOwnership(repo, "001").acquire()
-                task.cancel("caller cancelled again during close")
+                for message in (
+                    "caller cancelled again during close",
+                    "caller cancelled a third time during close",
+                ):
+                    assert task.cancel(message)
+                    close_turn = asyncio.Event()
+                    asyncio.get_running_loop().call_soon(close_turn.set)
+                    await clock.gate(close_turn, task)
+                with Repository(root) as repo, pytest.raises(OwnershipError):
+                    ExecutorOwnership(repo, "001").acquire()
                 close_release.set()
                 with pytest.raises(
                     asyncio.CancelledError, match="caller cancelled the wait"
@@ -340,6 +349,80 @@ async def test_wait_cancellation_drains_under_owner_without_stop(
     repeated = await acollect_batch("001", store=root, spec=spec, mock=mock, wait=True)
     assert repeated == final
     assert collected_evidence() == settled
+
+
+@pytest.mark.asyncio
+async def test_wait_mock_skips_unobserved_shard_and_stops_after_withholding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_native_batch import batch_spec, mock_fixture, service_counts
+
+    from judgmentllm import BatchLimitsV1, prepare_batch
+    from judgmentllm.batch_models import BatchDiagnosticV1
+    from judgmentllm.persistence.repository import ReadOnlyRepository
+
+    spec = batch_spec(tmp_path, responses=2)
+    mock = mock_fixture(tmp_path, status_failures=1, unsafe_cursor=True).model_copy(
+        update={"limits": BatchLimitsV1(max_members=1)}
+    )
+    root = tmp_path / "store"
+    prepare_batch(spec, store=root, run_id="001", mock=mock)
+    submitted = await asubmit_batch("001", store=root, spec=spec, mock=mock)
+    assert submitted.batch.accepted_jobs == 2
+    forwards = service_counts(root)
+    with ReadOnlyRepository(root) as repo:
+        _, terminal = repo.connection.execute(
+            "SELECT s.submission_id,s.remote_id FROM batch_preparations p "
+            "JOIN submissions s ON s.run_id=p.run_id AND s.batch_uid=p.shard_id "
+            "WHERE p.run_id='001' AND s.certainty='accepted' ORDER BY p.ordinal"
+        ).fetchall()
+    submission_id, remote_id = terminal
+    adapter = MockBatchAdapter(root / "mock-batch-service.sqlite3", mock)
+    with pytest.raises(OSError, match="synthetic finalizing status 503"):
+        await adapter.status(submission_id, remote_id)
+
+    probes: list[tuple[str, str]] = []
+    result_source = MockBatchAdapter.result_source
+
+    async def observe_source(self: MockBatchAdapter, job: str, source: str) -> str:
+        probes.append((job, source))
+        return await result_source(self, job, source)
+
+    monkeypatch.setattr(MockBatchAdapter, "result_source", observe_source)
+    pending = await acollect_batch(
+        "001",
+        store=root,
+        spec=spec,
+        mock=mock,
+        wait=True,
+        options=BatchControlOptionsV1(max_polls=1),
+    )
+    assert pending.outcome == "partial" and pending.batch.missing_members == 2
+    assert probes == [(submission_id, "output")]
+    assert service_counts(root) == forwards
+    with ReadOnlyRepository(root) as repo:
+        (status,) = repo.connection.execute(
+            "SELECT record_json FROM batch_facts WHERE kind='status'"
+        ).fetchall()
+        observed = BatchStatusEvidenceV1.model_validate_json(status["record_json"])
+        assert (observed.submission_id, observed.remote_id, observed.state) == (
+            submission_id,
+            remote_id,
+            "completed",
+        )
+        (withheld,) = repo.connection.execute(
+            "SELECT entity_id,record_json FROM batch_facts WHERE kind='withheld'"
+        ).fetchall()
+        assert withheld["entity_id"] == semantic_digest(
+            "batch-result-source-v1",
+            [submission_id, "output", adapter.context().fixture_sha256],
+        )
+        assert (
+            BatchDiagnosticV1.model_validate_json(withheld["record_json"]).code
+            == "unsafe_evidence"
+        )
+        assert repo.summary("001").results == 0
+        assert not executor_is_active(repo, "001")
 
 
 @pytest.mark.asyncio
