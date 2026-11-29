@@ -2072,6 +2072,7 @@
       "tests/test_cache_policy.py",
       "tests/test_decisions_installed_parity.py",
       "tests/test_gemini_lifecycle.py",
+      "tests/test_gemini_transport.py",
       "tests/test_native_other_providers.py",
       "tests/test_native_preseal_validation.py",
       "tests/test_native_schema.py",
