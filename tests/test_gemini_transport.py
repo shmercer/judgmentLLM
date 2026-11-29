@@ -71,7 +71,7 @@ from judgmentllm.persistence.hashing import (
     canonical_bytes,
     semantic_digest,
 )
-from judgmentllm.persistence.models import IntegrityError, RunRecord
+from judgmentllm.persistence.models import IntegrityError, RunRecord, utc_now
 from judgmentllm.persistence.native_batch import put, register, rows
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
@@ -850,6 +850,8 @@ def test_batch_wire_file_rejects_duplicate_and_oversize_metadata() -> None:
     metadata = b'{"name":' + name + b"}"
     assert project(metadata) == FileWire(_WIRE_FILE)
     with pytest.raises(BatchWireError, match="^Invalid Gemini Batch wire metadata$"):
+        project(cast(bytes, metadata.decode("ascii")))
+    with pytest.raises(BatchWireError, match="^Invalid Gemini Batch wire metadata$"):
         project(b'{"name":' + name + b',"name":' + name + b"}")
 
     at_cap = metadata.ljust(1_048_576, b" ")
@@ -1036,9 +1038,12 @@ async def test_batch_wire_read_requires_cancellation_safe_stream() -> None:
         "iterator-close-error",
         "expired-before-advance",
         "already-consumed",
+        "late-eof",
     ],
 )
-def test_batch_wire_read_failure_preserves_ownership(fault: str) -> None:
+def test_batch_wire_read_failure_preserves_ownership(
+    fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from traceback import format_exception
 
     from httpx2 import AsyncByteStream, Response
@@ -1048,6 +1053,7 @@ def test_batch_wire_read_failure_preserves_ownership(fault: str) -> None:
         "iterator-close-error": ("Gemini Batch response cleanup failed", 2),
         "expired-before-advance": ("Gemini Batch response read timed out", 0),
         "already-consumed": ("Invalid Gemini Batch response admission", 1),
+        "late-eof": ("Gemini Batch response read timed out", 2),
     }[fault]
     advance_detail = "synthetic private advance detail"
     close_detail = "synthetic private close detail"
@@ -1092,8 +1098,17 @@ def test_batch_wire_read_failure_preserves_ownership(fault: str) -> None:
                     assert await anext(raw) == b"x"
                     assert response.is_stream_consumed and not response.is_closed
                     assert (advances, stream_closes) == (1, 0)
-                with pytest.raises(BatchWireError) as denied:
-                    await read_body(response, deadline=deadline)
+                with monkeypatch.context() as clock:
+                    if fault == "late-eof":
+                        # The final advance returns EOF before the timer can run.
+                        real_time = loop.time
+                        clock.setattr(
+                            loop,
+                            "time",
+                            lambda: deadline if advances >= 2 else real_time(),
+                        )
+                    with pytest.raises(BatchWireError) as denied:
+                        await read_body(response, deadline=deadline)
                 assert str(denied.value) == expected_message
                 if fault in {"advance-error", "iterator-close-error"}:
                     formatted = "".join(format_exception(denied.value, chain=True))
@@ -1331,6 +1346,7 @@ def test_gemini_v15_prepare_and_reopen(
 ) -> None:
     from test_cli_lifecycle import control
 
+    from judgmentllm.execution.retry import subset_dependency
     from judgmentllm.providers.gemini import GeminiAdapter
 
     spec = batch_preparation_case(tmp_path, pairwise=pairwise)
@@ -1476,6 +1492,16 @@ def test_gemini_v15_prepare_and_reopen(
             assert shard.input.relative_path is None
         else:
             assert opened.store.read(shard.input) == bytes(rebuilt)
+            parent = next(opened.iter_request_dependencies())
+            first, second = parent.request.tasks
+            assert first.task_id != second.task_id
+            subset = subset_dependency(parent, (first.task_id,))
+            assert subset.request.tasks == (first,)
+            with pytest.raises(
+                PreparationError,
+                match="^Gemini Batch preparation cannot render subset attempts$",
+            ):
+                opened.render_attempt(subset)
 
     child = subprocess.run(
         [
@@ -2048,6 +2074,136 @@ def test_gemini_v15_reopen_rejects_batch_members_crosswalk_drift(
     with ReadOnlyRepository(store) as inspection:
         assert tuple(inspection.connection.iterdump()) == database_after_edit
     assert _durable_v12_bytes(store) == files_after_edit
+
+
+def test_gemini_v15_reopen_preserves_shard_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_batch_compatibility import _durable_v12_bytes
+
+    from judgmentllm import gemini_batch_transport
+    from judgmentllm.batch_models import BatchLimitsV1, GeminiBatchContextV1
+
+    spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
+    run_id = "001"
+    batch_context = gemini_batch_transport.batch_context
+    limits = BatchLimitsV1(max_members=1)
+
+    def one_member_context(current: RunSpecV3) -> GeminiBatchContextV1:
+        return batch_context(current).model_copy(update={"limits": limits})
+
+    monkeypatch.setattr(gemini_batch_transport, "batch_context", one_member_context)
+    status = native_batch.prepare_batch(spec, store=store, run_id=run_id)
+    assert (status.batch.jobs, status.batch.accepted_jobs) == (2, 0)
+    manifest_path = status.artifacts["manifest"]
+    assert manifest_path is not None
+    fixed = Path(manifest_path)
+    seal = fixed.read_bytes()
+
+    with monkeypatch.context() as guard:
+        guard.setattr(Repository, "__init__", _deny_v15_effect)
+        guard.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+        with preparation.open_prepared_run(run_id, store=store, spec=spec) as opened:
+            assert isinstance(opened.repository, ReadOnlyRepository)
+            assert opened.manifest_sha256 == bytes_digest(seal)
+            assert isinstance(opened.manifest, ExecutableRunManifestV15)
+            assert opened.manifest.batch_context.limits == limits
+            assert (
+                opened.manifest.batch_shard_count,
+                opened.manifest.batch_member_count,
+            ) == (2, 2)
+            shards = tuple(
+                rows(
+                    opened.repository, "batch_preparations", run_id, GeminiBatchShardV1
+                )
+            )
+            assert len(shards) == 2
+            for ordinal, (shard, dependency) in enumerate(
+                zip(shards, opened.iter_request_dependencies(), strict=True)
+            ):
+                shard_id = stable_id("native-batch-shard", run_id, ordinal)
+                assert (shard.shard_id, shard.ordinal, shard.member_count) == (
+                    shard_id,
+                    ordinal,
+                    1,
+                )
+                (member,) = members_for(opened, shard_id)
+                request_id = dependency.request.request_uid
+                attempt = stable_id("attempt", run_id, request_id, 1)
+                key = semantic_digest(
+                    "batch-member-key-v1", [run_id, request_id, attempt]
+                )
+                assert (
+                    member.position,
+                    member.request_uid,
+                    member.attempt_id,
+                    member.member_key,
+                ) == (ordinal, request_id, attempt, key)
+                crosswalk = opened.repository.connection.execute(
+                    "SELECT position,attempt_id FROM batch_members "
+                    "WHERE run_id=? AND batch_uid=?",
+                    (run_id, shard_id),
+                )
+                assert [tuple(row) for row in crosswalk] == [(0, attempt)]
+                payload = opened.store.read(member.payload)
+                row = opened.store.read(shard.input)
+                prefix = f'{{"key":"{key}","request":'.encode("ascii")
+                assert row == prefix + payload + b"}\n"
+                assert row.count(b"\n") == 1
+
+    extra = shards[-1].model_copy(
+        update={"ordinal": 2, "shard_id": stable_id("native-batch-shard", run_id, 2)}
+    )
+    with Repository(store) as repository, repository.transaction():
+        receipt = put(repository, run_id, extra)
+        register(repository, run_id, receipt)
+        connection = repository.connection
+        connection.execute(
+            "INSERT INTO batches(run_id,batch_uid,state,provider,mode,membership_sha256,created_at) "
+            "VALUES (?,?,'prepared','gemini','batch_native',?,?)",
+            (run_id, extra.shard_id, extra.membership_sha256, utc_now()),
+        )
+        connection.execute(
+            "INSERT INTO batch_preparations VALUES (?,?,?,?,?)",
+            (
+                run_id,
+                extra.shard_id,
+                extra.ordinal,
+                receipt.sha256,
+                canonical_bytes(extra).decode(),
+            ),
+        )
+    with ReadOnlyRepository(store) as inspection:
+        connection = inspection.connection
+        assert inspection.get_run(run_id).manifest_sha256 == bytes_digest(seal)
+        assert tuple(
+            rows(inspection, "batch_preparations", run_id, GeminiBatchShardV1)
+        ) == (*shards, extra)
+        for table, column in (
+            ("batch_members", "batch_uid"),
+            ("batch_prepared_members", "shard_id"),
+        ):
+            assert [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT {column} FROM {table} WHERE run_id=? ORDER BY {column}",
+                    (run_id,),
+                )
+            ] == sorted(shard.shard_id for shard in shards)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        database_after_append = tuple(connection.iterdump())
+    assert fixed.read_bytes() == seal
+    files_after_append = _durable_v12_bytes(store)
+
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    with pytest.raises(
+        IntegrityError, match="^Gemini Batch preparation contains an unsealed shard$"
+    ):
+        preparation.open_prepared_run(run_id, store=store, spec=spec).close()
+    with ReadOnlyRepository(store) as inspection:
+        assert tuple(inspection.connection.iterdump()) == database_after_append
+    assert _durable_v12_bytes(store) == files_after_append
 
 
 @pytest.mark.parametrize("fault", ["member-row", "retained-shard"])
