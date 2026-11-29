@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Generator
 from contextlib import closing, contextmanager
 from io import BytesIO
 from pathlib import Path
@@ -137,7 +137,7 @@ def ready(root: Path, *, capture: str = "full", count: int = 2) -> Service:
 
 
 @contextmanager
-def restore_batch_store(store: Path) -> Iterator[None]:
+def restore_batch_store(store: Path) -> Generator[None, None, None]:
     # The fixture is quiescent here, with all repository handles closed.
     backup = store.with_name("intact-store")
     shutil.copytree(store, backup)
@@ -825,9 +825,12 @@ def test_prelude_diagnostic_publish_failure_closes_before_content(
             and staged.identity.media_type == "application/json"
         ):
             raw = staged.verify().read_bytes()
-            record = json.loads(raw)
+            decoded: object = json.loads(raw)
+            record = (
+                cast(dict[str, object], decoded) if isinstance(decoded, dict) else None
+            )
             if (
-                isinstance(record, dict)
+                record is not None
                 and record.get("record_type") == "anthropic_batch_http_diagnostic_v1"
                 and (record.get("stage"), record.get("phase"))
                 == ("results_prelude", "completion")
@@ -3617,15 +3620,19 @@ def test_fresh_audit_rejects_unbound_diagnostic_evidence(
         ]
         payload = create | {"intent_id": bytes_digest(b"unrecorded synthetic create")}
         message = "Anthropic Batch HTTP diagnostic lacks its intent"
-    entity = "anthropic-http:" + payload["call_id"]
+    call_id: object = payload["call_id"]
+    assert isinstance(call_id, str) and call_id
+    entity = "anthropic-http:" + call_id
     if fault == "wrong-call-entity":
         (other,) = [
             row
             for row in evidence
             if row["stage"] == "results_content" and row["phase"] == "headers"
         ]
-        assert other["call_id"] != payload["call_id"]
-        entity = "anthropic-http:" + other["call_id"]
+        other_call_id: object = other["call_id"]
+        assert isinstance(other_call_id, str) and other_call_id
+        assert other_call_id != call_id
+        entity = "anthropic-http:" + other_call_id
 
     raw = canonical_bytes([] if fault == "non-object-status" else payload)
     identity = artifacts.put(raw, "application/json")
