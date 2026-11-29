@@ -624,9 +624,14 @@ def prepare_decisions_run(
     capabilities: CapabilityProfile | None = None,
     context: DecisionsContext | None = None,
 ) -> DecisionsPreparedRun:
-    from judgmentllm.preparation import _checkpoint, _memory_source  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.preparation import (
+        _checkpoint,  # pyright: ignore[reportPrivateUsage]
+        _memory_source,  # pyright: ignore[reportPrivateUsage]
+        _preflight_prepare_destination,  # pyright: ignore[reportPrivateUsage]
+    )
     from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
 
+    _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
     repository = Repository(store)
     prepared: DecisionsPreparedRun | None = None
     try:

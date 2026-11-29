@@ -698,6 +698,16 @@ def model_path(model: str) -> str:
     return model if model.startswith("models/") else "models/" + model
 
 
+def validate_sampling(settings: GenerationSpec | None) -> None:
+    """Apply Gemini's local wire bound to already typed generation settings."""
+    if (
+        settings is not None
+        and settings.temperature is not None
+        and settings.temperature > 2
+    ):
+        raise TransportIntegrityError()
+
+
 def build_gemini_request_body(
     *,
     endpoint: str,
@@ -711,8 +721,6 @@ def build_gemini_request_body(
     Typed sampling controls become floats in the SDK; the user's original
     numeric representations remain in the independent generation commitment.
     """
-    from judgmentllm.config import GenerationSpec
-
     model_path(model)
     if (
         endpoint != "models.generate_content"
@@ -728,11 +736,10 @@ def build_gemini_request_body(
     )
     if generation is not None and settings is None:
         raise TransportIntegrityError()
+    validate_sampling(settings)
     config: dict[str, object] = {}
     if settings is not None:
         if settings.temperature is not None:
-            if settings.temperature > 2:
-                raise TransportIntegrityError()
             config["temperature"] = float(settings.temperature)
         if settings.top_p is not None:
             config["topP"] = float(settings.top_p)

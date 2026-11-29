@@ -19,6 +19,7 @@ from judgmentllm.config import (
 )
 from judgmentllm.decisions.transport import DecisionsDependencyV1
 from judgmentllm.io import read_pairs, read_responses
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import PairTask, ResponseItem, VersionedModel
 from judgmentllm.planning import CapabilityProfile, plan_record, plan_run
 from judgmentllm.prompts import RenderedAssessmentPrompt
@@ -190,6 +191,11 @@ def preview_prompt(
         if isinstance(spec, (RunSpec, RunSpecV2, RunSpecV3, RunSpecV4))
         else load_run_spec(spec)
     )
+    if (spec.provider, spec.execution.mode) == ("gemini", "batch_native"):
+        raise LifecycleError(
+            "unsupported_capability",
+            "Gemini Batch does not support template preview. Use plan for counts.",
+        )
     if isinstance(spec, RunSpecV4):
         return _decisions_preview(spec, item_id, trait_id, pair_uid, capabilities)
     if spec.cache_policy_version == 3:

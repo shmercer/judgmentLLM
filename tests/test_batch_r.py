@@ -2,11 +2,14 @@
 
 import csv
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from gemini_fixture import batch_preparation_case
 from test_batch_exports_retry import file_path
 
 from judgmentllm import (
@@ -117,3 +120,92 @@ def test_r_consumer_rejects_changed_csv_and_zero_unknown_usage(
             writer.writerows(rows)
     rejected = consume(report)
     assert rejected.returncode != 0
+
+
+@pytest.mark.r_interop
+def test_r_consumes_installed_gemini_v15_prepare(tmp_path: Path) -> None:
+    rscript = shutil.which("Rscript")
+    console = Path(sys.executable).parent / (
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    assert rscript is not None, "required local Rscript is unavailable"
+    assert console.is_file(), "required installed judgmentllm executable is unavailable"
+    spec = batch_preparation_case(tmp_path / "inputs")
+    config = tmp_path / "config.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    env = {
+        key: os.environ[key]
+        for key in (
+            "PATH",
+            "SYSTEMROOT",
+            "LANG",
+            "LC_ALL",
+            "R_LIBS",
+            "R_LIBS_USER",
+            "R_LIBS_SITE",
+        )
+        if key in os.environ
+    }
+    env.update(
+        HOME=str(tmp_path), USERPROFILE=str(tmp_path), PYTHONDONTWRITEBYTECODE="1"
+    )
+    prepared = subprocess.run(
+        [
+            str(console),
+            "batch",
+            "prepare",
+            "--config",
+            str(config),
+            "--run",
+            "001",
+            "--store",
+            str(tmp_path / "store"),
+            "--json",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert prepared.returncode == 0, prepared.stderr.decode("utf-8", errors="replace")
+    assert len(prepared.stdout.splitlines()) == 1
+    output = tmp_path / "prepare.json"
+    output.write_bytes(prepared.stdout)
+    r_env = env | {
+        key: os.environ[key]
+        for key in ("HOME", "USERPROFILE", "R_USER")
+        if key in os.environ
+    }
+    consumed = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            "-e",
+            """
+            if (!requireNamespace("jsonlite", quietly = TRUE)) stop("jsonlite is required")
+            envelope <- jsonlite::fromJSON(commandArgs(TRUE)[[1L]], simplifyVector = FALSE)
+            stopifnot(identical(envelope$schema_version, 1L),
+              identical(envelope$command, "batch prepare"), identical(envelope$run_id, "001"),
+              identical(envelope$status, "ok"), identical(envelope$data$batch$jobs, 1L),
+              identical(envelope$data$batch$accepted_jobs, 0L),
+              identical(envelope$data$batch$recovery_required, FALSE),
+              is.null(envelope$data$collection), is.null(envelope$error))
+            seal <- jsonlite::fromJSON(envelope$artifacts$manifest, simplifyVector = FALSE)
+            stopifnot(identical(seal$schema_version, 15L), identical(seal$run_id, "001"),
+              identical(seal$generation$provider, "gemini"),
+              identical(seal$execution$mode, "batch_native"),
+              identical(seal$batch_context$protocol, "gemini-developer-batch-preparation-v1"),
+              identical(seal$batch_shard_count, 1L), identical(seal$batch_member_count, 2L),
+              is.null(seal$capabilities), grepl("^[0-9a-f]{64}$", seal$batch_index_sha256))
+            """,
+            str(output),
+        ],
+        cwd=tmp_path,
+        env=r_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert consumed.returncode == 0, (consumed.stdout, consumed.stderr)

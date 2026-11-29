@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 # pyright: reportPrivateUsage=false, reportUnknownArgumentType=false
+import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from gemini_batch_sdk_probe import streamed_fixture
 from gemini_fixture import wire_for
 from gemini_offline import envelope
 
+from judgmentllm._gemini_batch_wire import MEDIA_LIMIT, project_result_row, read_body
 from judgmentllm.assessment_diagnostics import diagnose_assessment_output
 from judgmentllm.evidence._base import EvidenceIdentity
 from judgmentllm.evidence.usage import (
@@ -20,6 +23,7 @@ from judgmentllm.evidence.usage import (
 )
 from judgmentllm.gemini_assessment import GeminiAssessmentComponentV3
 from judgmentllm.gemini_usage import GeminiUsageInput, interpret_gemini_usage
+from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.providers.gemini import GeminiAdapter
 from judgmentllm.providers.gemini_response import (
     _extract_assessment_component,
@@ -264,6 +268,63 @@ def test_usage_preserves_missing_and_separate_thinking_counts() -> None:
     assert ProviderUsage.model_validate_json(record.model_dump_json()) == record
     with pytest.raises(ValueError):
         ProviderUsage.model_validate(dict(record) | {"provider": "vertex"})
+
+
+@pytest.mark.asyncio
+async def test_keyed_batch_result_with_prompt_token_details() -> None:
+    input_file = Path(__file__).with_name("fixtures") / "gemini_batch_requests.jsonl"
+    expected_key = json.loads(input_file.read_text(encoding="utf-8").splitlines()[1])[
+        "key"
+    ]
+    endpoint = "models.generate_content"
+    body = envelope(
+        '{"winner_id":"essay_01"}',
+        usageMetadata={
+            "promptTokenCount": 20,
+            "candidatesTokenCount": 10,
+            "thoughtsTokenCount": 4,
+            "totalTokenCount": 34,
+            "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 20}],
+        },
+    )
+    row = {"key": "b" * 64, "response": body}
+    file_bytes = json.dumps(row, separators=(",", ":")).encode("utf-8") + b"\n"
+    response, _ = streamed_fixture(
+        (file_bytes[:-1], file_bytes[-1:]),
+        headers=[("content-length", str(len(file_bytes)))],
+    )
+    raw = await read_body(
+        response,
+        deadline=asyncio.get_running_loop().time() + 5,
+        byte_limit=MEDIA_LIMIT,
+    )
+    assert raw == file_bytes
+    key, result = project_result_row(raw[:-1], expected_keys={expected_key})
+    assert key == expected_key
+    assert result["responseId"] == "synthetic-response-001"
+    kind, output, outcome = _generate_content_output(result)
+    assert (kind, outcome) == ("response", "completed")
+    assert output is not None
+    assert decode_assessment_output(output) == {"winner_id": "essay_01"}
+
+    counters = cast(dict[str, object], result["usageMetadata"])
+    usage = _usage(endpoint, counters)
+    assert usage is not None
+    assert (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.reasoning_tokens,
+        usage.total_tokens,
+    ) == (20, 10, 4, 34)
+    assert usage.cache_read_tokens is None
+    assert not _safe_original_envelope(result, endpoint)
+
+    scalar_counters = counters.copy()
+    del scalar_counters["promptTokensDetails"]
+    assert _safe_original_envelope(
+        result | {"usageMetadata": scalar_counters}, endpoint
+    )
+    assert _usage(endpoint, scalar_counters) == usage
 
 
 def test_adapter_drops_unsafe_envelope_and_thoughts_without_dropping_assessment(

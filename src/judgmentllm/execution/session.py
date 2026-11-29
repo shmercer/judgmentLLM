@@ -82,8 +82,8 @@ from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
     PreparedRun,
     RequestDependency,
-    _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
     open_prepared_run,
+    preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import (
@@ -138,7 +138,7 @@ class ExecutionSession:
         self.fault = fault
         self.retry_policy = DEFAULT_RETRY_POLICY
         with ReadOnlyRepository(store) as inspection:
-            _preflight_v12_write(inspection, run_id)
+            preflight_run_write(inspection, run_id)
         self.bootstrap = Repository(store)
         self.ownership = ExecutorOwnership(self.bootstrap, run_id)
         self.prepared: PreparedRun | None = None

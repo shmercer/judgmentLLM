@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
@@ -10,6 +11,7 @@ from judgmentllm.batch_models import (
     BatchLimitsV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    OpenAIBatchStatusV1,
 )
 from judgmentllm.persistence.hashing import canonical_bytes
 
@@ -27,6 +29,37 @@ def test_batch_control_has_finite_shared_bounds() -> None:
     for field, value in (("deadline_seconds", float("inf")), ("max_io_steps", 0)):
         with pytest.raises(ValueError):
             BatchControlOptionsV1.model_validate({field: value})
+
+
+def test_openai_batch_status_rejects_inconsistent_authoritative_absence() -> None:
+    terminal = {
+        "submission_id": "a" * 64,
+        "remote_id": "batch_synthetic",
+        "input_file_id": "file-input_1",
+        "endpoint": "/v1/responses",
+        "state": "completed",
+        "provider_state": "completed",
+        "output_file_id": "file-output_1",
+        "error_file_id": None,
+        "absent_roles": ("error",),
+    }
+    status = OpenAIBatchStatusV1.model_validate(terminal)
+    assert status.knows_role("error") and status.file_for("error") is None
+    running = {
+        **terminal,
+        "state": "running",
+        "provider_state": "in_progress",
+        "output_file_id": None,
+    }
+    file_present = {**terminal, "absent_roles": ("output",)}
+    for invalid in (running, file_present):
+        with pytest.raises(ValidationError) as error:
+            OpenAIBatchStatusV1.model_validate(invalid)
+        assert error.value.errors(
+            include_url=False, include_input=False, include_context=False
+        ) == [
+            {"type": "evidence_invalid", "loc": (), "msg": "Invalid evidence record."}
+        ]
 
 
 def test_operation_cap_and_receipt_binding_are_explicit() -> None:

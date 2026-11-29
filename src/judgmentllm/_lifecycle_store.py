@@ -30,7 +30,7 @@ from judgmentllm.persistence.repository import (
     RegistrySnapshotChanged,
     Repository,
 )
-from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation import _is_gemini_batch_preparation, _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.manifest import ExecutableRunManifestV2
 
 
@@ -263,12 +263,20 @@ def inspect_run(
             else None
         )
         from judgmentllm.persistence.native_batch import detail
-        from judgmentllm.preparation.manifest import NativeBatchManifest
+        from judgmentllm.preparation.manifest import (
+            ExecutableRunManifestV15,
+            NativeBatchManifest,
+        )
 
         batch = (
             detail(repository, run_id, manifest.batch_shard_count)
-            if isinstance(manifest, NativeBatchManifest)
+            if isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15)
             else None
+        )
+        preparation_only = isinstance(manifest, ExecutableRunManifestV15) or (
+            manifest is None
+            and run.provider == "gemini"
+            and _is_gemini_batch_preparation(repository, run_id)
         )
         row = repository.connection.execute(
             "SELECT (SELECT COUNT(*) FROM requests WHERE run_id=?) requests,"
@@ -380,7 +388,8 @@ def inspect_run(
         retry_operations=summary.retry_operations,
         submission_certainty=SubmissionCounts(**certainties),
         executor_active=active,
-        recovery_required=bool(
+        recovery_required=not preparation_only
+        and bool(
             summary.unresolved_submissions
             or (batch is not None and batch.recovery_required)
             or (active is False and run.state in {"created", "submitted", "running"})

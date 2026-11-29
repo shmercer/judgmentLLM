@@ -1,4 +1,4 @@
-"""Public native-batch lifecycle and local inspection."""
+"""Public native-batch lifecycle and bounded collection of accepted work."""
 
 from __future__ import annotations
 
@@ -7,11 +7,9 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
-from judgmentllm._lifecycle_store import (
-    discover_store,
-    resolve_control_run,
-    resolve_run,
-)
+from judgmentllm._lifecycle_store import discover_store
+from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
+from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
 from judgmentllm.batch_models import (
     AnthropicBatchContextV1,
     BatchControlOptionsV1,
@@ -20,13 +18,22 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.execution.batch_exports import (
+    BatchAuditReportV1,
+    BatchAuditReportV2,
+    BatchAuditReportV3,
+)
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
     Fault,
     InvocationBudget,
 )
-from judgmentllm.lifecycle import _checked_spec, _errors, _no_event_loop  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.lifecycle import (
+    _checked_spec,  # pyright: ignore[reportPrivateUsage]
+    _errors,  # pyright: ignore[reportPrivateUsage]
+    _no_event_loop,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
 from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
 from judgmentllm.persistence.ownership import ExecutorOwnership
@@ -34,22 +41,20 @@ from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
+    _require_new_run,  # pyright: ignore[reportPrivateUsage]
+    preflight_run_write,  # pyright: ignore[reportPrivateUsage]
     prepare_run,
 )
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
+    ExecutableRunManifestV15,
     NativeBatchManifest,
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 
 if TYPE_CHECKING:
-    from judgmentllm.execution.batch_exports import (
-        BatchAuditReportV1,
-        BatchAuditReportV2,
-        BatchAuditReportV3,
-    )
     from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 
 
@@ -80,48 +85,63 @@ def prepare_batch(
     """Freeze all members and deterministic shards without a remote mutation."""
     with _errors():
         spec = _checked_spec(spec_or_path)
-        if spec.provider == "openai" and spec.schema_version == 3:
-            from judgmentllm.openai_batch_transport import (
-                batch_context,
-                require_openai_batch,
-            )
-            from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+        openai = spec.provider == "openai" and spec.schema_version == 3
+        if openai:
+            from judgmentllm.openai_batch_transport import require_openai_batch
 
             require_openai_batch(spec)
             if mock is not None:
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
+        elif spec.provider == "anthropic":
+            from judgmentllm.anthropic_batch_transport import require_anthropic_batch
+
+            if mock is not None:
+                raise ValueError(
+                    "mock controls cannot configure an Anthropic Batch run"
+                )
+            require_anthropic_batch(spec)
+        elif spec.provider == "gemini":
+            from judgmentllm.gemini_batch_transport import require_gemini_batch
+
+            require_gemini_batch(spec)
+            if mock is not None:
+                raise ValueError("mock controls cannot configure a Gemini Batch run")
+        else:
+            require_mock_batch(spec)
+        root = discover_store(store, spec)
+        identifier = run_id or uuid.uuid4().hex
+        if (root / "registry.sqlite3").exists():
+            with ReadOnlyRepository(root) as repository:
+                require_storage(repository)
+                _require_new_run(
+                    repository, identifier, only_gemini_batch=spec.provider != "gemini"
+                )
+        if openai:
+            from judgmentllm.openai_batch_transport import batch_context
+            from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
             adapter = OpenAIBatchAdapter(batch_context(spec))
             adapter.validate(spec)
         elif spec.provider == "anthropic":
             from judgmentllm.anthropic_batch_transport import batch_context
             from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 
-            if mock is not None:
-                raise ValueError(
-                    "mock controls cannot configure an Anthropic Batch run"
-                )
             adapter = AnthropicBatchAdapter(batch_context(spec))
             adapter.validate(spec)
-        else:
-            require_mock_batch(spec)
-            adapter = None
-        root = discover_store(store, spec)
-        if (root / "registry.sqlite3").exists():
-            with ReadOnlyRepository(root) as repository:
-                require_storage(repository)
-        options = mock or BatchMockOptions()
-        if adapter is None:
+        elif spec.provider != "gemini":
+            options = mock or BatchMockOptions()
             adapter = MockBatchAdapter(
                 options.ledger_path or root / "mock-batch-service.sqlite3",
                 options,
                 create=True,
             )
-        identifier = run_id or uuid.uuid4().hex
+        else:
+            adapter = None
         with prepare_run(
             spec_or_path,
             store=root,
             run_id=identifier,
-            capabilities=adapter.capabilities(spec),
+            capabilities=adapter.capabilities(spec) if adapter is not None else None,
             exhaustive_rendering=True,
             _batch_adapter=adapter,
         ):
@@ -134,7 +154,9 @@ def get_batch_status(
 ) -> BatchRunStatusV1:
     """Inspect a short local snapshot; no adapter or assessment source is opened."""
     with _errors():
-        identifier, root = resolve_run(run_id, store, allow_v12_posix_read=True)
+        identifier, root = resolve_run_for_inspection(
+            run_id, store, allow_v12_posix_read=True
+        )
     return _batch_status(identifier, root, allow_v12_posix_read=True)
 
 
@@ -152,7 +174,7 @@ def _batch_status(
                 unsealed=False,
                 allow_v12_posix_read=allow_v12_posix_read,
             )
-            if not isinstance(manifest, NativeBatchManifest):
+            if not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15):
                 raise ValueError("run has no native batch manifest")
             state = repository.get_run(identifier).state
             batch_detail = detail(repository, identifier, manifest.batch_shard_count)
@@ -189,7 +211,7 @@ def _batch_status(
 
 
 async def _control(
-    action: Literal["submit", "poll", "collect", "resume", "cancel", "stop"],
+    action: Literal["submit", "poll", "collect", "wait", "resume", "cancel", "stop"],
     run_id: str | Path,
     *,
     store: str | Path | None = None,
@@ -200,22 +222,34 @@ async def _control(
     _fault: Fault | None = None,
     retry: RetrySelection | None = None,
 ) -> BatchRunStatusV1:
+    waiting = action == "wait"
     with _errors():
-        identifier, root, preserve = resolve_control_run(run_id, store)
-        budget = InvocationBudget(options or BatchControlOptionsV1())
+        budget = None
+        if waiting:
+            if retry is not None:
+                raise ValueError("batch wait cannot accept a retry selection")
+            budget = InvocationBudget(options or BatchControlOptionsV1(), waiting=True)
+        identifier, root, preserve = resolve_run(run_id, store)
+        if budget is None:
+            budget = InvocationBudget(options or BatchControlOptionsV1())
     with (
         _errors(identifier, root),
         ReadOnlyRepository(
             root, preserve_files=preserve, allow_wal_appends=preserve
         ) as repository,
     ):
-        _preflight_v12_write(repository, identifier)
+        preflight_run_write(repository, identifier)
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
     anthropic_adapter = None
     if isinstance(manifest, ExecutableRunManifestV14):
         with _errors(identifier, root):
+            if waiting:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Anthropic Batch remote controls are disabled",
+                )
             if mock is not None:
                 raise ValueError(
                     "mock controls cannot configure an Anthropic Batch run"
@@ -244,7 +278,7 @@ async def _control(
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
             require_sdk()
             adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
-            adapter.reconcile_uploads = action != "poll"
+            adapter.reconcile_uploads = action not in ("poll", "wait")
             session_type = OpenAIBatchSession
     else:
         adapter = MockBatchAdapter(
@@ -253,97 +287,112 @@ async def _control(
         )
         session_type = BatchSession
     exhausted = False
+    wait_outcome: Literal["ok", "partial", "error"] = "ok"
+    status = None
     with (
         _errors(identifier, root),
         session_type(identifier, root, adapter, budget, _fault) as session,
     ):
         try:
-            if action in ("cancel", "stop"):
-                session.stop(remote=action == "cancel")
-            selected = False
-            if isinstance(
-                session, (OpenAIBatchSession, AnthropicBatchSession)
-            ) and action in (
-                "collect",
-                "resume",
-            ):
-                selected = await session.collect_ready(spec, use_frozen_snapshot)
-                if selected and retry is not None:
-                    exhausted = (
-                        True  # The caller's retry is deferred, never silently consumed.
-                    )
-            if action != "stop" and not selected:
-                if (openai or anthropic_adapter is not None) and action in (
-                    "submit",
-                    "resume",
+            if waiting:
+                wait_outcome = await session.wait_collect(spec, use_frozen_snapshot)
+            else:
+                if action in ("cancel", "stop"):
+                    session.stop(remote=action == "cancel")
+                selected = False
+                if isinstance(
+                    session, (OpenAIBatchSession, AnthropicBatchSession)
+                ) and action in (
                     "collect",
+                    "resume",
                 ):
-                    session.open_sources(spec, use_frozen_snapshot)
-                await session.recover_operations()
-                if action in ("submit", "collect", "resume"):
-                    if not openai and anthropic_adapter is None:
+                    selected = await session.collect_ready(spec, use_frozen_snapshot)
+                    if selected and retry is not None:
+                        exhausted = True  # The caller's retry is deferred.
+                if action != "stop" and not selected:
+                    if (openai or anthropic_adapter is not None) and action in (
+                        "submit",
+                        "resume",
+                        "collect",
+                    ):
                         session.open_sources(spec, use_frozen_snapshot)
-                    from judgmentllm.preparation.batch_retry import (
-                        recover_retry_preparations,
-                    )
-
-                    recover_retry_preparations(session)
-                if retry is not None:
-                    if action != "resume":
-                        raise ValueError(
-                            "scientific retry requires explicit batch resume"
+                    await session.recover_operations()
+                    if action in ("submit", "collect", "resume"):
+                        if not openai and anthropic_adapter is None:
+                            session.open_sources(spec, use_frozen_snapshot)
+                        from judgmentllm.preparation.batch_retry import (
+                            recover_retry_preparations,
                         )
-                    from judgmentllm.preparation.batch_retry import prepare_batch_retry
 
-                    prepare_batch_retry(session, retry)
-                if action in ("submit", "resume"):
-                    await session.submit()
-                if action in ("cancel", "resume"):
-                    await session.cancel_known()
-                if action in ("poll", "resume"):
-                    await session.poll()
-                if action in ("collect", "resume"):
-                    if isinstance(session, (OpenAIBatchSession, AnthropicBatchSession)):
-                        await session.collect_ready(spec, use_frozen_snapshot)
-                    else:
-                        await session.collect()
+                        recover_retry_preparations(session)
+                    if retry is not None:
+                        if action != "resume":
+                            raise ValueError(
+                                "scientific retry requires explicit batch resume"
+                            )
+                        from judgmentllm.preparation.batch_retry import (
+                            prepare_batch_retry,
+                        )
+
+                        prepare_batch_retry(session, retry)
+                    if action in ("submit", "resume"):
+                        await session.submit()
+                    if action in ("cancel", "resume"):
+                        await session.cancel_known()
+                    if action in ("poll", "resume"):
+                        await session.poll()
+                    if action in ("collect", "resume"):
+                        if isinstance(
+                            session, (OpenAIBatchSession, AnthropicBatchSession)
+                        ):
+                            await session.collect_ready(spec, use_frozen_snapshot)
+                        else:
+                            await session.collect()
             if budget.external_cancelled():
                 raise asyncio.CancelledError
-            session.finish()
+            if not waiting or wait_outcome != "partial":
+                session.finish()
         except BatchEvidenceWithheld:
-            session.write_fact(
-                "withheld", identifier, BatchDiagnosticV1(code="unsafe_evidence")
-            )
+            if not waiting:
+                session.write_fact(
+                    "withheld", identifier, BatchDiagnosticV1(code="unsafe_evidence")
+                )
             exhausted = True
         except (BudgetExhausted, TimeoutError, OSError):
             if budget.external_cancelled():
-                session.stop(remote=False)
+                if not waiting:
+                    session.stop(remote=False)
                 raise asyncio.CancelledError from None
             if isinstance(
                 session, (OpenAIBatchSession, AnthropicBatchSession)
             ) and action in (
                 "collect",
                 "resume",
+                "wait",
             ):
                 session.selection_pending = True
             exhausted = True
-        except BaseException:
-            if budget.external_cancelled():
+        except BaseException as error:
+            if waiting and isinstance(error, asyncio.CancelledError):
+                budget.latch_wait_cancellation(error)
+            elif not waiting and budget.external_cancelled():
                 session.stop(remote=False)
             raise
         finally:
-            if isinstance(session, (OpenAIBatchSession, AnthropicBatchSession)):
-                from typing import Any, cast
-
-                from judgmentllm.lifecycle import _close_adapter  # pyright: ignore[reportPrivateUsage]
-
-                await _close_adapter(cast(Any, session.adapter))
-    status = get_batch_status(identifier, store=root)
+            if waiting or isinstance(
+                session, (OpenAIBatchSession, AnthropicBatchSession)
+            ):
+                await budget.close_reader(session.adapter)
+        if waiting:
+            status = _batch_status(identifier, root)
+    if status is None:
+        status = get_batch_status(identifier, store=root)
     partial = exhausted or status.batch.unresolved_operations or status.batch.conflicts
-    if action in ("collect", "resume"):
+    if action in ("collect", "resume", "wait"):
         partial = partial or status.batch.recovery_required
+    acceptance_pending = status.batch.accepted_jobs != status.batch.jobs
     if action == "submit":
-        partial = partial or status.batch.accepted_jobs != status.batch.jobs
+        partial = partial or acceptance_pending
     if (
         isinstance(session, (OpenAIBatchSession, AnthropicBatchSession))
         and session.selection_pending
@@ -363,14 +412,21 @@ async def _control(
             }
         )
         partial = True
-    outcome = (
-        "error"
-        if status.collection is not None
-        and (status.collection.failed_sources or status.collection.prelude_failed)
-        else "partial"
-        if partial
-        else "ok"
-    )
+    if (
+        wait_outcome == "error"
+        or status.outcome == "error"
+        or (waiting and status.batch.conflicts)
+    ):
+        outcome = "error"
+    elif waiting and (
+        exhausted
+        or wait_outcome == "partial"
+        or acceptance_pending
+        or status.batch.unresolved_operations
+    ):
+        outcome = "partial"
+    else:
+        outcome = "partial" if partial else "ok"
     return status.model_copy(update={"outcome": outcome})
 
 
@@ -387,9 +443,9 @@ async def apoll_batch(
 
 
 async def acollect_batch(
-    run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path, *, wait: bool = False, **kwargs: Unpack[BatchContinuationV1]
 ) -> BatchRunStatusV1:
-    return await _control("collect", run_id, **kwargs)
+    return await _control("wait" if wait else "collect", run_id, **kwargs)
 
 
 async def aresume_batch(
@@ -419,10 +475,10 @@ def poll_batch(
 
 
 def collect_batch(
-    run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path, *, wait: bool = False, **kwargs: Unpack[BatchContinuationV1]
 ) -> BatchRunStatusV1:
     _no_event_loop("collect_batch")
-    return asyncio.run(acollect_batch(run_id, **kwargs))
+    return asyncio.run(acollect_batch(run_id, wait=wait, **kwargs))
 
 
 def resume_batch(
@@ -443,7 +499,9 @@ def stop_batch(
     run_id: str | Path, *, store: str | Path | None = None
 ) -> BatchRunStatusV1:
     with _errors():
-        identifier, root = resolve_run(run_id, store)
+        identifier, root = resolve_run_for_inspection(run_id, store)
+    with _errors(identifier, root), ReadOnlyRepository(root) as inspection:
+        preflight_run_write(inspection, identifier)
     _batch_status(identifier, root)
     with _errors(identifier, root), Repository(root) as repository:
         require_storage(repository)
@@ -460,7 +518,7 @@ def export_batch_provenance(
     from judgmentllm.execution.batch_exports import export_batch_audit
 
     with _errors():
-        identifier, root = resolve_run(
+        identifier, root = resolve_run_for_inspection(
             run_id,
             store,
             allow_v12_posix_read=bundle_id is not None,

@@ -163,10 +163,17 @@ def templates_preview(
             typer.echo(rendered.text.encode("utf-8"), nl=False)
         else:
             typer.echo(rendered.text)
-    except LifecycleError:
-        if spec is None or spec.cache_policy_version != 3:
+    except LifecycleError as error:
+        if spec is not None and spec.cache_policy_version == 3:
+            message = "Explicit cache preview could not be prepared."
+        elif spec is not None and (spec.provider, spec.execution.mode) == (
+            "gemini",
+            "batch_native",
+        ):
+            message = error.message
+        else:
             raise
-        typer.echo("Error: Explicit cache preview could not be prepared.", err=True)
+        typer.echo(f"Error: {message}", err=True)
         raise typer.Exit(2) from None
     except (ValueError, OSError) as error:
         message = (

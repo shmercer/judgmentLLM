@@ -82,8 +82,10 @@ def batch_clock(
     clock = BatchClock(asyncio.get_running_loop())
     original = InvocationBudget.__init__
 
-    def capture(self: InvocationBudget, options: BatchControlOptionsV1) -> None:
-        original(self, options)
+    def capture(
+        self: InvocationBudget, options: BatchControlOptionsV1, *, waiting: bool = False
+    ) -> None:
+        original(self, options, waiting=waiting)
         clock.budgets.append(self)
         if expire_before_entry:
             clock.advance(self.options.deadline_seconds)

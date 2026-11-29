@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import TypeVar
 
-from judgmentllm.batch_models import BatchDetailV1, BatchStopV1
+from judgmentllm.batch_models import (
+    GEMINI_BATCH_PREPARATION,
+    BatchDetailV1,
+    BatchStopV1,
+    GeminiBatchShardV1,
+)
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
@@ -149,15 +154,28 @@ def stopped(repository: Repository, run_id: str, kind: str = "stop") -> bool:
 
 
 def rows(
-    repository: Repository, table: str, run_id: str, model: type[T]
+    repository: Repository,
+    table: str,
+    run_id: str,
+    model: type[T],
+    *,
+    accepted_only: bool = False,
 ) -> Iterator[T]:
     # Callers choose a static table; keyset pages never retain the run product.
     columns = {"batch_preparations": "ordinal", "batch_prepared_members": "position"}
     column = columns[table]
+    accepted = (
+        " AND EXISTS(SELECT 1 FROM submissions s WHERE s.run_id=p.run_id "
+        "AND s.batch_uid=p.shard_id AND s.certainty='accepted')"
+        if accepted_only
+        else ""
+    )
     after = -1
     while True:
         page = repository.connection.execute(
-            f"SELECT {column},record_json,receipt_sha256 FROM {table} WHERE run_id=? AND {column}>? ORDER BY {column} LIMIT 128",
+            f"SELECT p.{column},p.record_json,p.receipt_sha256,p.shard_id "
+            f"FROM {table} p WHERE p.run_id=? AND p.{column}>?{accepted} "
+            f"ORDER BY p.{column} LIMIT 128",
             (run_id, after),
         ).fetchall()
         if not page:
@@ -166,6 +184,13 @@ def rows(
             result = model.model_validate_json(row[1])
             if bytes_digest(canonical_bytes(result)) != row[2]:
                 raise IntegrityError("batch preparation receipt conflicts")
+            if isinstance(result, GeminiBatchShardV1) and (
+                result.shard_id,
+                result.ordinal,
+            ) != (row["shard_id"], row["ordinal"]):
+                raise IntegrityError(
+                    "Gemini Batch shard index differs from its receipt"
+                )
             ArtifactStore(repository.run_directory(run_id), create=False).verify(
                 repository.get_artifact(run_id, row[2])
             )
@@ -248,25 +273,24 @@ def detail(repository: Repository, run_id: str, shard_count: int) -> BatchDetail
         ).fetchone()[0]
     )
     context = connection.execute(
-        "SELECT context_json FROM batch_runs WHERE run_id=?", (run_id,)
+        "SELECT json_extract(context_json,'$.protocol') FROM batch_runs WHERE run_id=?",
+        (run_id,),
     ).fetchone()
-    if context is not None and '"openai-native-batch-v1"' in context[0]:
-        from judgmentllm.batch_models import OpenAIBatchReadyV1
-        from judgmentllm.execution.openai_batch import collection_summary, source_done
+    protocol = context[0] if context is not None else None
+    if protocol == "openai-native-batch-v1":
+        from judgmentllm.execution.openai_batch import (
+            collection_summary,
+            ready_sources,
+            source_done,
+        )
 
-        ready = [
-            OpenAIBatchReadyV1.model_validate_json(row[0])
-            for row in connection.execute(
-                "SELECT record_json FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id LIKE 'openai-ready:%'",
-                (run_id,),
-            )
-        ]
+        ready = list(ready_sources(repository, run_id))
         unread_sources = len(ready) < 2 * accepted or any(
-            not source_done(repository, run_id, source.source_id) for source in ready
+            not source_done(repository, run_id, source) for source in ready
         )
         collection = collection_summary(repository, run_id)
         unread_sources |= bool(collection.failed_sources or collection.prelude_failed)
-    if context is not None and '"anthropic-native-batch-v1"' in context[0]:
+    elif protocol == "anthropic-native-batch-v1":
         from judgmentllm.execution.anthropic_batch import collection_summary
 
         ready_count = connection.execute(
@@ -285,5 +309,6 @@ def detail(repository: Repository, run_id: str, shard_count: int) -> BatchDetail
         unresolved_operations=unresolved,
         missing_members=missing,
         conflicts=conflicts,
-        recovery_required=bool(unresolved or missing or conflicts or unread_sources),
+        recovery_required=protocol != GEMINI_BATCH_PREPARATION
+        and bool(unresolved or missing or conflicts or unread_sources),
     )

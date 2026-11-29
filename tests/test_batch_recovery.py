@@ -162,6 +162,63 @@ def test_death_boundaries_never_repeat_a_send(
         assert status.batch.missing_members == 0
 
 
+@pytest.mark.parametrize(
+    "cut", ["after_batch_forward", "after_batch_operation_receipt"]
+)
+def test_wait_leaves_unprojected_acceptance_and_stop_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    from judgmentllm.batch_models import BatchStopV1
+    from judgmentllm.execution.native_batch import BatchSession
+    from judgmentllm.persistence.native_batch import put
+    from judgmentllm.persistence.ownership import executor_is_active
+    from judgmentllm.persistence.repository import Repository
+    from judgmentllm.preparation import batch_retry
+    from judgmentllm.providers.batch_mock import MockBatchAdapter
+
+    spec, mock = setup(tmp_path)
+    root = tmp_path / "store"
+    assert child(tmp_path, "submit", cut, "create").returncode == 73
+    with Repository(root) as repo:
+        reference = "batch/cancel_all.json"
+        put(
+            repo,
+            "001",
+            BatchStopV1(run_id="001", kind="cancel_all"),
+            reference=reference,
+        )
+        stop = repo.run_directory("001") / reference
+        stop_bytes = stop.read_bytes()
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail(
+            "wait entered submission, reconciliation, retry, or unaccepted reads"
+        )
+
+    for method in (
+        "recover_operations",
+        "submit",
+        "cancel_known",
+        "stop",
+        "open_sources",
+    ):
+        monkeypatch.setattr(BatchSession, method, forbidden)
+    monkeypatch.setattr(batch_retry, "recover_retry_preparations", forbidden)
+    monkeypatch.setattr(MockBatchAdapter, "status", forbidden)
+    before = get_batch_status("001", store=root)
+    result = collect_batch("001", store=root, spec=spec, mock=mock, wait=True)
+    assert result.outcome == "partial" and result.batch == before.batch
+    assert result.batch.accepted_jobs == 0 and result.batch.unresolved_operations == 1
+    assert not result.batch.local_stop and not result.batch.cancel_all
+    assert stop.read_bytes() == stop_bytes
+    assert service_counts(root) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+    with ReadOnlyRepository(root) as repo:
+        assert not executor_is_active(repo, "001")
+        assert not repo.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE kind IN ('stop','cancel_all','status')"
+        ).fetchone()
+
+
 def test_missing_sibling_after_terminal_job_stays_unresolved(tmp_path: Path) -> None:
     spec, mock = setup(
         tmp_path,

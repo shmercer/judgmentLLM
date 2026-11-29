@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -13,13 +16,16 @@ import pytest
 
 import judgmentllm.preparation as preparation
 from judgmentllm.persistence.artifacts import ArtifactStore
-from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
     IntegrityError,
     OwnershipError,
+    RunRecord,
+    SchemaVersionError,
 )
-from judgmentllm.persistence.repository import Repository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.schema import SCHEMA_VERSION
 from judgmentllm.preparation.freezing import PreparationError
 
 
@@ -58,6 +64,158 @@ def interrupt_at(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
             raise KeyboardInterrupt()
 
     monkeypatch.setattr(preparation, "_checkpoint", checkpoint)
+
+
+@pytest.mark.parametrize("route", ["generic", "decisions"])
+def test_preparation_retries_rolled_back_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    from test_decisions_lifecycle import native_spec
+
+    if route == "decisions":
+        config = tmp_path / "run.json"
+        config.write_text(native_spec(tmp_path).model_dump_json(), encoding="utf-8")
+    else:
+        config = fixture_spec(tmp_path)
+    store = tmp_path / "store"
+
+    def interrupt(connection: sqlite3.Connection) -> str:
+        assert connection.in_transaction
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='runs'"
+        ).fetchone()
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr("judgmentllm.persistence.schema._schema_digest", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            preparation.prepare_run(config, store=store, run_id="001")
+
+    database = store / "registry.sqlite3"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as probe:
+        assert probe.execute("PRAGMA user_version").fetchone() == (0,)
+        assert probe.execute("SELECT name FROM sqlite_master").fetchall() == []
+    with pytest.raises(SchemaVersionError, match="unsupported database schema version"):
+        ReadOnlyRepository(store).close()
+
+    with preparation.prepare_run(config, store=store, run_id="001") as prepared:
+        connection = prepared.repository.connection
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert prepared.manifest.schema_version == (8 if route == "decisions" else 1)
+        assert (
+            prepared.repository.get_run("001").manifest_sha256
+            == prepared.manifest_sha256
+        )
+
+
+@pytest.mark.parametrize("state", ["partial", "corrupt", "unversioned-marker"])
+def test_preparation_refuses_invalid_registry_before_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    from gemini_fixture import batch_preparation_case
+    from test_decisions_lifecycle import native_spec
+
+    from judgmentllm import native_batch
+
+    store = tmp_path / "store"
+    store.mkdir()
+    database = store / "registry.sqlite3"
+    if state == "unversioned-marker":
+        gemini = batch_preparation_case(tmp_path / "gemini")
+        with monkeypatch.context() as patch:
+            interrupt_at(patch, "source_open")
+            with pytest.raises(KeyboardInterrupt):
+                native_batch.prepare_batch(gemini, store=store, run_id="001")
+        with Repository(store) as repository:
+            assert repository.get_run("001").manifest_sha256 is None
+            assert repository.connection.execute("SELECT 1 FROM batch_runs").fetchone()
+            repository.connection.execute("PRAGMA user_version=0")
+    elif state == "partial":
+        with closing(sqlite3.connect(database)) as connection:
+            connection.execute("CREATE VIEW partial_schema AS SELECT 1")
+    else:
+        database.write_bytes(b"damaged synthetic registry")
+    original = database.read_bytes()
+
+    def deny(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("invalid registry reached writable setup")
+
+    monkeypatch.setattr(Repository, "__init__", deny)
+    for incoming in (fixture_spec(tmp_path), native_spec(tmp_path / "decisions")):
+        with pytest.raises((SchemaVersionError, sqlite3.DatabaseError)):
+            preparation.prepare_run(incoming, store=store, run_id="001")
+    assert database.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "run_id",
+    [pytest.param("002", id="distinct"), pytest.param("001", id="duplicate-v15")],
+)
+def test_preparation_rechecks_after_concurrent_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_id: str
+) -> None:
+    from judgmentllm.batch_models import GeminiBatchContextV1
+
+    config, store = fixture_spec(tmp_path), tmp_path / "store"
+    store.mkdir()
+    with closing(sqlite3.connect(store / "registry.sqlite3")) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        assert connection.execute("PRAGMA user_version").fetchone() == (0,)
+
+    context = GeminiBatchContextV1(model="synthetic-batch")
+    existing = RunRecord(
+        run_id="001",
+        task_kind="rubric",
+        provider="gemini",
+        endpoint=context.endpoint,
+        model=context.model,
+    )
+    marker = canonical_bytes(context).decode("utf-8")
+
+    def initialize_store() -> None:
+        with Repository(store) as repository, repository.transaction():
+            repository.create_run(existing)
+            repository.connection.execute(
+                "INSERT INTO batch_runs VALUES (?,?)", (existing.run_id, marker)
+            )
+
+    inspections = 0
+
+    def inspect(root: str | Path) -> ReadOnlyRepository:
+        nonlocal inspections
+        inspections += 1
+        try:
+            return ReadOnlyRepository(root)
+        except SchemaVersionError:
+            assert inspections == 1
+            initializer.submit(initialize_store).result(timeout=10)
+            raise
+
+    def open_writer(root: str | Path) -> Repository:
+        assert inspections == 2
+        assert run_id != existing.run_id, "duplicate V15 reached writable setup"
+        return Repository(root)
+
+    with ThreadPoolExecutor(max_workers=1) as initializer:
+        monkeypatch.setattr(preparation, "ReadOnlyRepository", inspect)
+        monkeypatch.setattr(preparation, "Repository", open_writer)
+        if run_id == existing.run_id:
+            with pytest.raises(PreparationError, match="run already exists"):
+                preparation.prepare_run(config, store=store, run_id=run_id).close()
+        else:
+            with preparation.prepare_run(
+                config, store=store, run_id=run_id
+            ) as prepared:
+                assert prepared.manifest.run_id == run_id
+                assert prepared.repository.get_run(run_id).manifest_sha256 is not None
+
+    assert inspections == 2
+    with ReadOnlyRepository(store) as inspection:
+        assert inspection.get_run(existing.run_id) == existing
+        row = inspection.connection.execute(
+            "SELECT context_json FROM batch_runs WHERE run_id=?", (existing.run_id,)
+        ).fetchone()
+        assert row is not None and row[0] == marker
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])

@@ -7,15 +7,17 @@ never restart under the same run identity.
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, cast
 
 import yaml
 
 from judgmentllm import __version__, gemini_types, vertex_types
+from judgmentllm.batch_models import GEMINI_BATCH_PREPARATION, GeminiBatchContextV1
 from judgmentllm.config import (
     InputSpec,
     RunSpec,
@@ -44,10 +46,12 @@ from judgmentllm.persistence.models import (
     NotFoundError,
     OwnershipError,
     RunRecord,
+    SchemaVersionError,
     utc_now,
 )
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.schema import _CHECKSUMS  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.planning import CapabilityProfile, ValidationIssue, plan_run
 from judgmentllm.preparation.capture import SourceBuilder as _Builder  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import (
@@ -76,6 +80,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV12,
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
+    ExecutableRunManifestV15,
     ExemplarCommitment,
     FrozenSnapshotAuthorization,
     NativeBatchManifest,
@@ -136,6 +141,8 @@ def _manifest(
     | vertex_types.VertexProductionContext
     | gemini_types.GeminiProductionContext
     | None = None,
+    *,
+    gemini_batch: GeminiBatchContextV1 | None = None,
 ) -> ExecutableManifest:
     assert not isinstance(spec, RunSpecV4)
     plan = plan_run(spec, capabilities=capabilities)
@@ -239,6 +246,16 @@ def _manifest(
     )
     if spec.schema_version == 2:
         manifest_data["output_selection"] = resolve_schema_selection(spec, capabilities)
+    if gemini_batch is not None:
+        return ExecutableRunManifestV15.model_validate(
+            manifest_data
+            | {
+                "batch_context": gemini_batch,
+                "batch_shard_count": 0,
+                "batch_member_count": 0,
+                "batch_index_sha256": "0" * 64,
+            }
+        )
     if spec.schema_version == 3 and spec.execution.mode == "batch_native":
         if spec.provider == "anthropic":
             from judgmentllm.anthropic_batch_transport import (
@@ -290,6 +307,56 @@ def _manifest(
     return manifest_type.model_validate(manifest_data)
 
 
+def _require_new_run(
+    repository: Repository, run_id: str, *, only_gemini_batch: bool = False
+) -> None:
+    try:
+        repository.get_run(run_id)
+    except NotFoundError:
+        return
+    if only_gemini_batch and not _is_gemini_batch_preparation(repository, run_id):
+        return
+    raise PreparationError(
+        "run already exists; reopen verified preparation or use a new run"
+    )
+
+
+def _preflight_prepare_destination(
+    store: str | Path, run_id: str, *, only_gemini_batch: bool
+) -> None:
+    database = Path(store).resolve() / "registry.sqlite3"
+    if not database.exists():
+        return
+    try:
+        inspection = ReadOnlyRepository(database.parent)
+    except SchemaVersionError:
+        with closing(
+            sqlite3.connect(
+                database.as_uri() + "?mode=ro",
+                uri=True,
+                timeout=5.0,
+                isolation_level=None,
+            )
+        ) as probe:
+            # A rolled-back first initialization leaves at most the catalog page.
+            probe.execute("BEGIN")
+            version = probe.execute("PRAGMA user_version").fetchone()[0]
+            if (
+                version == 0
+                and probe.execute("PRAGMA page_count").fetchone() in ((0,), (1,))
+                and probe.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                is None
+                and probe.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+            ):
+                return
+            if version not in _CHECKSUMS:
+                raise
+        # Initialization may have committed between the read-only snapshots.
+        inspection = ReadOnlyRepository(database.parent)
+    with inspection:
+        _require_new_run(inspection, run_id, only_gemini_batch=only_gemini_batch)
+
+
 def prepare_run(
     spec_or_path: RunSpecification | str | Path,
     *,
@@ -326,18 +393,9 @@ def prepare_run(
             capabilities=capabilities,
         )
     assert not isinstance(spec_or_path, RunSpecV4)
-    repository = Repository(store)
+    repository: Repository | None = None
     prepared: PreparedRun | None = None
     try:
-        # Reject reused identities without attempting to delete/restart ingestion.
-        try:
-            repository.get_run(run_id)
-        except NotFoundError:
-            pass
-        else:
-            raise PreparationError(
-                "run already exists; reopen verified preparation or use a new run"
-            )
         origin = (
             None
             if isinstance(spec_or_path, (RunSpec, RunSpecV2, RunSpecV3))
@@ -363,10 +421,8 @@ def prepare_run(
             if type(version) is int and version == 4:
                 from judgmentllm.preparation.decisions import prepare_decisions_run
 
-                repository.require_decisions_storage()
                 if transport_context is not None:
                     raise PreparationError("V4 cannot acquire legacy transport context")
-                repository.close()
                 return prepare_decisions_run(
                     origin, store=store, run_id=run_id, capabilities=capabilities
                 )
@@ -386,6 +442,23 @@ def prepare_run(
             discovered[str(origin)] = (sig, digest)
             spec = _load_run_spec(origin, document_reader=discover_document)
             initial = sig, digest
+        gemini_batch = None
+        if spec.provider == "gemini" and spec.execution.mode == "batch_native":
+            from judgmentllm.gemini_batch_transport import batch_context
+
+            gemini_batch = batch_context(spec)
+            if any(
+                value is not None
+                for value in (capabilities, transport_context, _batch_adapter)
+            ):
+                raise PreparationError(
+                    "Gemini Batch preparation cannot acquire execution authority"
+                )
+        _preflight_prepare_destination(
+            store, run_id, only_gemini_batch=gemini_batch is None
+        )
+        repository = Repository(store)
+        _require_new_run(repository, run_id)
         profile = _revalidate_record(capabilities) if capabilities else None
         if spec.execution.mode == "batch_native":
             from judgmentllm.persistence.native_batch import require_storage
@@ -401,10 +474,10 @@ def prepare_run(
                 )
 
                 require_anthropic_batch(spec)
-            else:
+            elif gemini_batch is None:
                 require_mock_batch(spec)
             require_storage(repository)
-            if _batch_adapter is None:
+            if _batch_adapter is None and gemini_batch is None:
                 raise PreparationError(
                     "native batch requires explicit batch preparation"
                 )
@@ -420,6 +493,7 @@ def prepare_run(
             spec.schema_version == 3
             and transport_context is None
             and _batch_adapter is None
+            and gemini_batch is None
         ):
             raise PreparationError(
                 "native-capable preparation requires transport context"
@@ -453,16 +527,24 @@ def prepare_run(
                 ):
                     raise PreparationError("production transport scope differs")
         plan_run(spec, capabilities=profile)
-        repository.create_run(
-            RunRecord(
-                run_id=run_id,
-                task_kind=spec.task_kind,
-                provider=spec.provider,
-                endpoint=spec.endpoint,
-                model=spec.model,
-                capture=spec.capture,
-            )
+        record = RunRecord(
+            run_id=run_id,
+            task_kind=spec.task_kind,
+            provider=spec.provider,
+            endpoint=spec.endpoint,
+            model=spec.model,
+            capture=spec.capture,
         )
+        if gemini_batch is None:
+            repository.create_run(record)
+        else:
+            # Generic controls must see the preparation marker even after an interruption.
+            with repository.transaction():
+                repository.create_run(record)
+                repository.connection.execute(
+                    "INSERT INTO batch_runs VALUES (?,?)",
+                    (run_id, canonical_bytes(gemini_batch).decode()),
+                )
         with ExecutorOwnership(repository, run_id) as ownership, ExitStack() as stack:
             assert ownership.owner is not None
             builder = _Builder(
@@ -510,11 +592,15 @@ def prepare_run(
             )
             builder.finish()
             manifest = _manifest(
-                builder, spec, origin, template, profile, transport_context
+                builder,
+                spec,
+                origin,
+                template,
+                profile,
+                transport_context,
+                gemini_batch=gemini_batch,
             )
             if _batch_adapter is not None:
-                from judgmentllm.preparation.batch import preseal_batches
-
                 if not isinstance(
                     manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
                 ):
@@ -532,6 +618,15 @@ def prepare_run(
                     raise PreparationError(
                         "batch adapter differs from the sealed context"
                     )
+            if (
+                isinstance(manifest, ExecutableRunManifestV15)
+                or _batch_adapter is not None
+            ):
+                from judgmentllm.preparation.batch import preseal_batches
+
+                assert isinstance(
+                    manifest, NativeBatchManifest | ExecutableRunManifestV15
+                )
                 shard_count, member_count, digest = preseal_batches(
                     builder, spec, template, manifest, _batch_adapter, _checkpoint
                 )
@@ -542,6 +637,17 @@ def prepare_run(
                         "batch_index_sha256": digest,
                     }
                 )
+            if isinstance(manifest, ExecutableRunManifestV15):
+                _verify_metadata(repository, manifest)
+                prepared = PreparedRun(
+                    repository,
+                    manifest,
+                    spec,
+                    template,
+                    None,
+                    record_reader=_read_record,
+                )
+                prepared.verify_transport_index()
             if isinstance(
                 manifest,
                 (
@@ -604,8 +710,9 @@ def prepare_run(
                 record_reader=_read_record,
                 transport_context=transport_context,
             )
-        prepared.verify_compatibility(capabilities=profile)
-        prepared.verify_transport_index()
+        if not isinstance(prepared.manifest, ExecutableRunManifestV15):
+            prepared.verify_compatibility(capabilities=profile)
+            prepared.verify_transport_index()
         if prepared.manifest.cache_policy_version == 3:
             from judgmentllm.cache_advisory import publish_initial_cache_advisories
 
@@ -614,7 +721,7 @@ def prepare_run(
     except BaseException as error:
         if prepared is not None:
             prepared.close()
-        else:
+        elif repository is not None:
             repository.close()
         if isinstance(error, (OSError, ValueError, yaml.YAMLError)):
             raise PreparationError(
@@ -687,14 +794,18 @@ def _load_manifest(
         raise PreparationError("published manifest conflicts with its immutable object")
     if not unsealed and repository.get_manifest(run_id).artifact != identity:
         raise PreparationError("published manifest conflicts with the database seal")
+    if isinstance(manifest, ExecutableRunManifestV15) and storage_schema != 4:
+        raise PreparationError("Gemini Batch preparation requires schema 4")
     if storage_schema == 4:
         marker = repository.connection.execute(
             "SELECT context_json FROM batch_runs WHERE run_id=?", (run_id,)
         ).fetchone()
-        if (marker is not None) != isinstance(manifest, NativeBatchManifest):
+        if (marker is not None) != isinstance(
+            manifest, NativeBatchManifest | ExecutableRunManifestV15
+        ):
             raise PreparationError("batch marker differs from frozen manifest")
         if marker is not None:
-            assert isinstance(manifest, NativeBatchManifest)
+            assert isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15)
             if marker[0] != canonical_bytes(manifest.batch_context).decode():
                 raise PreparationError("batch context differs from frozen manifest")
     if (repository.decisions_version(run_id) == 4) != (
@@ -748,6 +859,53 @@ def _preflight_v12_write(repository: Repository, run_id: str) -> None:
         raise PreparationError("native V12 source provenance is required for writes")
 
 
+def _is_gemini_batch_preparation(repository: Repository, run_id: str) -> bool:
+    if repository.connection.execute("PRAGMA user_version").fetchone()[0] != 4:
+        return False
+    run = repository.get_run(run_id)
+    marker = repository.connection.execute(
+        "SELECT context_json, json_extract(context_json,'$.protocol') FROM batch_runs WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    marked = marker is not None and marker[1] == GEMINI_BATCH_PREPARATION
+    gemini = (run.provider, run.endpoint) == ("gemini", "models.generate_content")
+    if not marked and not gemini:
+        return False
+    if marker is not None:
+        try:
+            context = GeminiBatchContextV1.model_validate_json(marker[0])
+        except ValueError:
+            raise PreparationError("invalid Gemini Batch preparation marker") from None
+        if (
+            not gemini
+            or context.model != run.model
+            or canonical_bytes(context).decode() != marker[0]
+        ):
+            raise PreparationError(
+                "Gemini Batch preparation marker conflicts with its run"
+            )
+    fixed = repository.run_directory(run_id) / "manifest.json"
+    if run.manifest_sha256 is not None or fixed.exists() or fixed.is_symlink():
+        manifest = _load_manifest(
+            repository, run_id, unsealed=run.manifest_sha256 is None
+        )
+        if isinstance(manifest, ExecutableRunManifestV15) != marked:
+            raise PreparationError(
+                "Gemini Batch preparation marker conflicts with its manifest"
+            )
+    return marked
+
+
+def preflight_run_write(repository: Repository, run_id: str) -> None:
+    _preflight_v12_write(repository, run_id)
+    if _is_gemini_batch_preparation(repository, run_id):
+        from judgmentllm.lifecycle_models import LifecycleError
+
+        raise LifecycleError(
+            "unsupported_capability", "Gemini Batch is limited to offline preparation"
+        )
+
+
 def _verify_metadata(repository: Repository, manifest: ExecutableManifest) -> None:
     rows = tuple(repository.iter_sources(manifest.run_id))
     if len(rows) != len(manifest.sources):
@@ -783,7 +941,10 @@ def _restore_context(
     supplied: RunSpecification | None,
     historical_wire: HistoricalWire | None = None,
 ) -> tuple[RunSpecification, str | None]:
-    store = ArtifactStore(repository.run_directory(manifest.run_id))
+    store = ArtifactStore(
+        repository.run_directory(manifest.run_id),
+        create=not isinstance(manifest, ExecutableRunManifestV15),
+    )
     if manifest.capture == "full":
         frozen = (
             historical_wire.restore()
@@ -940,7 +1101,25 @@ def open_prepared_run(
     """
     with ReadOnlyRepository(store) as inspection:
         _preflight_v12_write(inspection, run_id)
-    repository = Repository(store)
+        root = inspection.root
+        gemini_batch = _is_gemini_batch_preparation(inspection, run_id)
+        if gemini_batch and (
+            inspection.get_run(run_id).manifest_sha256 is None
+            or use_frozen_snapshot
+            or any(
+                value is not None
+                for value in (
+                    capabilities,
+                    capability_resolver,
+                    owner_token,
+                    transport_context,
+                )
+            )
+        ):
+            raise PreparationError(
+                "Gemini Batch reopen requires a sealed run with unchanged originals"
+            )
+    repository = ReadOnlyRepository(root) if gemini_batch else Repository(root)
     prepared: PreparedRun | None = None
     try:
         run = repository.get_run(run_id)
@@ -957,8 +1136,12 @@ def open_prepared_run(
             elif unsealed or use_frozen_snapshot:
                 stack.enter_context(ExecutorOwnership(repository, run_id))
             manifest = _load_manifest(repository, run_id, unsealed=unsealed)
+            if gemini_batch and not isinstance(manifest, ExecutableRunManifestV15):
+                raise PreparationError("Gemini Batch seal scope changed during reopen")
             _verify_metadata(repository, manifest)
-            artifacts = ArtifactStore(repository.run_directory(run_id))
+            artifacts = ArtifactStore(
+                repository.run_directory(run_id), create=not gemini_batch
+            )
             historical_wire = None
             if unsealed and any(
                 foreign_original(source.original_location)

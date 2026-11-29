@@ -57,6 +57,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV3,
     ExecutableRunManifestV4,
     ExecutableRunManifestV5,
+    ExecutableRunManifestV15,
     configuration_digest,
 )
 from judgmentllm.preparation.records import (  # pyright: ignore[reportPrivateUsage]
@@ -191,7 +192,10 @@ class PreparedRun:
         self.capabilities = capabilities
         self.transport_context = transport_context
         self._transport_index_verified = False
-        self.store = ArtifactStore(repository.run_directory(manifest.run_id))
+        self.store = ArtifactStore(
+            repository.run_directory(manifest.run_id),
+            create=not isinstance(manifest, ExecutableRunManifestV15),
+        )
         self._historical_wire = historical_wire
         self.manifest_sha256 = bytes_digest(
             historical_wire.manifest.encode(manifest)
@@ -503,6 +507,10 @@ class PreparedRun:
             )
 
             return render_batch(spec, template, request, self._get)
+        if isinstance(self.manifest, ExecutableRunManifestV15):
+            from judgmentllm.gemini_batch_transport import render_request
+
+            return render_request(spec, template, request, self._get)
         if self.manifest.schema_version == 13:
             from judgmentllm.openai_batch_transport import render_request
 
@@ -1010,6 +1018,10 @@ class PreparedRun:
             # It already rechecks sources, configuration, the original plan and
             # every dependency before rendering; no parent render is discarded.
             return self.render(dependency)
+        if isinstance(self.manifest, ExecutableRunManifestV15):
+            raise PreparationError(
+                "Gemini Batch preparation cannot render subset attempts"
+            )
         parent = self.dependency_for_request(dependency.request.request_uid)
         self.render(parent)
         expected_tasks = tuple(t for t in parent.request.tasks if t.task_id in selected)

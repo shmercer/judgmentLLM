@@ -43,6 +43,7 @@ from judgmentllm.anthropic_batch_transport import (
     BATCH_PATH,
     PreparedAnthropicBatchRequest,
     batch_context,
+    batch_source_id,
     compile_request,
 )
 from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
@@ -53,6 +54,7 @@ from judgmentllm.batch_models import (
     AnthropicBatchHTTPDiagnosticV1,
     AnthropicBatchMemberReceiptV1,
     AnthropicBatchReadyV1,
+    AnthropicBatchSelectionV1,
     BatchControlOptionsV1,
     BatchCursorV1,
     BatchLimitsV1,
@@ -72,7 +74,7 @@ from judgmentllm.persistence.models import (
     PersistenceError,
     RunRecord,
 )
-from judgmentllm.persistence.native_batch import fact
+from judgmentllm.persistence.native_batch import fact, read_reference
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
@@ -80,6 +82,7 @@ from judgmentllm.persistence.repository import (
     Repository,
 )
 from judgmentllm.preparation import open_prepared_run
+from judgmentllm.preparation.batch_retry import prepare_batch_retry
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     parse_executable_manifest,
@@ -3105,6 +3108,205 @@ def test_ready_rotation_picks_another_shard_after_a_stall_and_restart(
         if method == "GET" and path.endswith("/results")
     ] == [f"{BATCH_PATH}/msgbatch_{ordinal}/results" for ordinal in (1, 2, 3, 2)]
     assert service.events().count(("POST", BATCH_PATH)) == 3
+
+
+@pytest.mark.serial
+def test_accepted_projection_paginates_and_rewinds_after_reopen(tmp_path: Path) -> None:
+    service = ready(tmp_path, capture="minimal", count=129)
+    store = tmp_path / "store"
+    with installed(service):
+        first = collect_batch("001", store=store)
+        assert first.outcome == "partial" and first.batch.missing_members == 1
+        parent = collect_batch("001", store=store)
+    assert parent.outcome == "ok" and not parent.batch.recovery_required
+
+    parent_cursors = records(tmp_path, _SOURCE_CURSORS)
+    assert parent_cursors[-1]["position"] == 129 and parent_cursors[-1]["exhausted"]
+    ready_where = "kind='cursor' AND entity_id LIKE 'anthropic-ready:%'"
+    (parent_ready,) = records(tmp_path, ready_where)
+    with ReadOnlyRepository(store) as repo:
+        parent_results = list(repo.iter_results("001"))
+        parent_receipts = member_receipts(repo)
+        terminal_dir = repo.run_directory("001") / "batch" / "anthropic-terminal"
+        seal = repo.get_manifest("001").artifact.sha256
+    assert len(parent_results) == 258 and len(parent_receipts) == 129
+    assert all(row.status == "complete" for row in parent_results)
+    parents = [row for row in parent_results if row.trait_id == "01"]
+    assert len(parents) == len({row.request_uid for row in parents}) == 129
+
+    spec = load_run_spec(tmp_path / "config.json")
+
+    async def prepare_children() -> None:
+        adapter = AnthropicBatchAdapter(batch_context(spec))
+        budget = InvocationBudget(BatchControlOptionsV1())
+        with AnthropicBatchSession("001", store, adapter, budget) as session:
+            session.open_sources(spec, use_frozen_snapshot=False)
+            for ordinal, row in enumerate(parents, start=1):
+                budget.remaining()
+                prepare_batch_retry(
+                    session,
+                    RetrySelection(
+                        task_ids=(row.task_id,),
+                        operation_id=f"projection-retry-{ordinal:03}",
+                        allow_completed=True,
+                    ),
+                )
+            budget.remaining()
+
+    before = service.events()
+    with installed(service):
+        asyncio.run(prepare_children())
+        assert service.events() == before
+        submitted = submit_batch("001", store=store)
+    assert submitted.outcome == "ok"
+    assert submitted.batch.jobs == submitted.batch.accepted_jobs == 130
+    assert submitted.batch.missing_members == 129
+    assert submitted.batch.unresolved_operations == 0
+    after_submit = service.events()
+    assert after_submit == before + [("POST", BATCH_PATH)] * 129
+    assert after_submit.count(("POST", BATCH_PATH)) == 130
+
+    with ReadOnlyRepository(store) as repo:
+        parent_row, *eligible = [
+            tuple(row)
+            for row in repo.connection.execute(
+                "SELECT rowid,submission_id,batch_uid,remote_id FROM submissions "
+                "WHERE run_id=? AND certainty='accepted' AND batch_uid IS NOT NULL "
+                "ORDER BY rowid",
+                ("001",),
+            )
+        ]
+    _, parent_id, _, parent_job = parent_row
+    assert parent_id == parent_ready["status"]["submission_id"]
+    assert parent_job == "msgbatch_1"
+    assert len(eligible) == 129
+    _, late_id, late_shard, late_job = eligible[0]
+    assert late_job == "msgbatch_2"
+    assert records(tmp_path, ready_where) == [parent_ready]
+    parent_name = f"{parent_id}.json"
+    assert {path.name for path in terminal_dir.glob("*.json")} == {parent_name}
+    create_facts = records(tmp_path, "kind='operation'")
+    creates = [
+        AnthropicBatchCreateReceiptV1.model_validate(row) for row in create_facts
+    ]
+    assert [(receipt.instance_id, receipt.remote_id) for receipt in creates] == [
+        (row[1], row[3]) for row in (parent_row, *eligible)
+    ]
+    assert len({receipt.remote_id for receipt in creates}) == 130
+
+    projection_where = "kind='cursor' AND entity_id='anthropic-projection'"
+    assert not records(tmp_path, projection_where)
+    with installed(Service(service.path)):
+        waiting = collect_batch("001", store=store)
+    assert waiting.outcome == "partial" and waiting.batch.missing_members == 129
+    assert waiting.collection is not None and waiting.collection.selection_pending
+    advance = AnthropicBatchSelectionV1(sequence=1, after=eligible[127][0])
+    assert records(tmp_path, projection_where) == [advance.model_dump()]
+    assert eligible[128][0] > advance.after
+    assert service.events() == after_submit
+
+    service.set("traits_2", ["01"])
+    stopped = child(tmp_path, "poll", "after_anthropic_terminal_receipt")
+    assert stopped.returncode == 77, stopped.stderr
+    late_path = f"{BATCH_PATH}/{late_job}"
+    after_poll = service.events()
+    assert after_poll == after_submit + [
+        ("GET", f"{BATCH_PATH}/{parent_job}"),
+        ("GET", late_path),
+    ]
+    assert records(tmp_path, projection_where) == [advance.model_dump()]
+    assert records(tmp_path, ready_where) == [parent_ready]
+    late_name = f"{late_id}.json"
+    assert {path.name for path in terminal_dir.glob("*.json")} == {
+        parent_name,
+        late_name,
+    }
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        late = read_reference(
+            repo, "001", f"batch/anthropic-terminal/{late_name}", AnthropicBatchReadyV1
+        )
+    assert late is not None
+    accepted = creates[1]
+    assert (late.shard_id, late.manifest_sha256) == (late_shard, seal)
+    assert late.receipt_sha256 == bytes_digest(canonical_bytes(accepted))
+    assert late.source_id == batch_source_id(seal, late_shard, late_id)
+    assert (late.status.submission_id, late.status.remote_id) == (late_id, late_job)
+    assert (late.status.created_at, late.status.expires_at) == (
+        accepted.created_at,
+        accepted.expires_at,
+    )
+    assert late.status.provider_state == "ended" and late.status.counts.succeeded == 1
+    assert late.status.results_url == f"{BATCH_ORIGIN}{late_path}/results"
+
+    # Collect in the coverage process, with a fresh session after the child exits.
+    with installed(Service(service.path)):
+        recovered = collect_batch("001", store=store)
+    assert recovered.outcome == "partial" and recovered.batch.missing_members == 128
+    assert recovered.batch.accepted_jobs == 130
+    assert recovered.batch.unresolved_operations == 0
+    assert (
+        recovered.collection is not None and not recovered.collection.selection_pending
+    )
+    assert service.events() == after_poll + [
+        ("GET", late_path),
+        ("GET", late_path + "/results"),
+        ("CLOSE", "/results"),
+        ("GET", late_path),
+    ]
+    assert records(tmp_path, "kind='operation'") == create_facts
+    assert records(tmp_path, ready_where) == [
+        parent_ready,
+        late.model_dump(mode="json"),
+    ]
+
+    rewind = AnthropicBatchSelectionV1(sequence=2, after=0)
+    with ReadOnlyRepository(store) as repo:
+        late_entity = f"anthropic-ready:{late_id}"
+        projected = [
+            tuple(row)
+            for row in repo.connection.execute(
+                "SELECT entity_id,record_json FROM batch_facts WHERE run_id=? AND "
+                "((kind='cursor' AND entity_id IN ('anthropic-projection',?)) "
+                "OR (kind='status' AND entity_id=?)) ORDER BY fact_seq",
+                ("001", late_entity, late_id),
+            )
+        ]
+        assert projected == [
+            ("anthropic-projection", canonical_bytes(advance).decode()),
+            ("anthropic-projection", canonical_bytes(rewind).decode()),
+            (late_id, canonical_bytes(late.status).decode()),
+            (late_entity, canonical_bytes(late).decode()),
+        ]
+        results = list(repo.iter_results("001"))
+        assert results[: len(parent_results)] == parent_results
+        (new_result,) = results[len(parent_results) :]
+        assert isinstance(new_result, RubricResult)
+        assert (
+            new_result.task_id == parents[0].task_id and new_result.status == "complete"
+        )
+        assert (new_result.category_label, new_result.primary_score) == ("middle", 2)
+        receipts = member_receipts(repo)
+        assert [
+            r for r in receipts if r.identity.submission_id == parent_id
+        ] == parent_receipts
+        (receipt,) = [r for r in receipts if r.identity.submission_id != parent_id]
+        assert receipt.identity.submission_id == late_id
+        assert receipt.identity.attempt_id == new_result.attempt_id
+        assert receipt.source_id == late.source_id and receipt.source_position == 0
+        assert (receipt.usage.input_tokens, receipt.usage.output_tokens) == (7, 3)
+        assert dict(
+            repo.connection.execute(
+                "SELECT submission_id,count(*) FROM observations WHERE run_id=? "
+                "GROUP BY submission_id",
+                ("001",),
+            )
+        ) == {parent_id: 129, late_id: 1}
+    cursors = records(tmp_path, _SOURCE_CURSORS)
+    assert cursors[: len(parent_cursors)] == parent_cursors
+    assert [
+        (row["source_id"], row["position"], row.get("exhausted", False))
+        for row in cursors[len(parent_cursors) :]
+    ] == [(late.source_id, 1, False), (late.source_id, 1, True)]
 
 
 def test_named_audit_reopen_verifies_retained_diagnostic_body(tmp_path: Path) -> None:

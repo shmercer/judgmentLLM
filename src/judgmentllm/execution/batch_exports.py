@@ -57,7 +57,7 @@ from judgmentllm.persistence.native_batch import latest, read_reference, registe
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
-    _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
+    preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV12,
@@ -357,7 +357,7 @@ def export_batch_audit(
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3:
     with ReadOnlyRepository(root, preserve_files=bundle_id is not None) as inspection:
         if bundle_id is None:
-            _preflight_v12_write(inspection, run_id)
+            preflight_run_write(inspection, run_id)
         manifest = _load_manifest(
             inspection,
             run_id,

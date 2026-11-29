@@ -1190,6 +1190,94 @@ async def test_sdk_control_guard_blocks_unapproved_forward(
 
 
 @pytest.mark.asyncio
+async def test_wait_sdk_requires_read_diagnostics_and_closes_late_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator
+
+    import httpx2
+    from batch_clock import batch_clock
+
+    from judgmentllm import BatchControlOptionsV1
+    from judgmentllm.execution.native_batch import InvocationBudget
+    from judgmentllm.openai_batch_transport import batch_context
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+    from judgmentllm.providers.protocol import ProviderIntegrityError
+
+    service = Service(tmp_path / "service.sqlite")
+    install(monkeypatch, service)
+    context = batch_context(specification(tmp_path, responses=1))
+    file_id = "file-output_guard"
+    with service.connect() as db:
+        db.execute(
+            "INSERT INTO files VALUES (?,?,?,?,?)",
+            (file_id, "batch_output", "guard.jsonl", b"", 0),
+        )
+    adapter = OpenAIBatchAdapter(
+        context, budget=InvocationBudget(BatchControlOptionsV1(), waiting=True)
+    )
+    try:
+        with pytest.raises(ProviderIntegrityError) as error:
+            await adapter.file_metadata(file_id)
+        assert error.value.args == ("OpenAI Batch wait requires a job/result read",)
+        assert service.events() == []
+    finally:
+        await adapter.aclose()
+
+    stream_events: list[str] = []
+    replies: list[httpx2.Response] = []
+    original_request = service.request
+
+    class MetadataStream(httpx2.AsyncByteStream):
+        def __init__(self, raw: bytes) -> None:
+            self.raw = raw
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            stream_events.append("read")
+            yield self.raw
+
+        async def aclose(self) -> None:
+            stream_events.append("close")
+
+    with batch_clock(monkeypatch) as clock, monkeypatch.context() as patch:
+        options = BatchControlOptionsV1(deadline_seconds=1)
+        budget = InvocationBudget(options, waiting=True)
+
+        def late_metadata(request: httpx2.Request) -> httpx2.Response:
+            response: httpx2.Response = original_request(request)
+            raw = response.read()
+            response.close()
+            late = httpx2.Response(
+                200, headers=response.headers, stream=MetadataStream(raw)
+            )
+            replies.append(late)
+            clock.advance(options.deadline_seconds)
+            return late
+
+        patch.setattr(service, "request", late_metadata)
+        adapter = OpenAIBatchAdapter(context, budget=budget)
+        try:
+            with adapter.diagnose("file_metadata_initial", "a" * 64) as call:
+                with pytest.raises(OSError) as late_error:
+                    await adapter.file_metadata(file_id)
+                assert late_error.value.args == (
+                    "OpenAI Batch control evidence is unavailable",
+                )
+                assert (
+                    call.forwarded
+                    and call.http_status is None
+                    and call.response is None
+                )
+            assert budget.closed
+        finally:
+            await adapter.aclose()
+    (reply,) = replies
+    assert reply.is_closed and not reply.is_stream_consumed
+    assert stream_events == ["close"]
+    assert service.events() == [("GET", "/v1/files/" + file_id)]
+
+
+@pytest.mark.asyncio
 async def test_encoded_control_response_closes_without_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
