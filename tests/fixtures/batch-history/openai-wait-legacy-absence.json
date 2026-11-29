@@ -1,0 +1,66 @@
+{
+  "producer_commit": "cc39d8c1dda5de0d84fefeca87f9a434689428a9",
+  "producer_tree": "eb5f24ff624843a3bbdd109b640b9701db5ab257",
+  "producer_source_tar_sha256": "415b8c5e88a59d9b7259141543ebadcd35225b05160d91202896c3e190a28511",
+  "producer_script_sha256": "4a3b7b933a509390d8c73dc6a01eb23c8e9ed7cef62f8a9c0f2aea929eda15de",
+  "producer_proof_sha256": "07890083443091a99e39e783dcaecff1d80088187f6bae27bffd61890cd9f9dd",
+  "uv_lock_sha256": "afb7387312933bdd2f7fba6cca5c84d67497b2cac571cfabdbfccd21d61b8185",
+  "synthetic_only": true,
+  "input_path": "responses.jsonl",
+  "original_input_path": "/case/responses.jsonl",
+  "output_path": "store",
+  "archive_sha256": "0b19dec3c7a4cc89bac71584c15198f98f18c3712b2644ef85e2a81de987e40b",
+  "tar_sha256": "5230444cde27d96914344c42799d3a851150daa147bd58dc6c92a5af585fdecf",
+  "member_count": 39,
+  "dependencies": {
+    "Jinja2": "3.1.6",
+    "PyYAML": "6.0.3",
+    "httpx2": "2.16.0",
+    "openai": "3.42.1",
+    "pydantic": "2.14.2",
+    "pytest": "9.2.0",
+    "typer": "0.27.3"
+  },
+  "error_binding_sha256": "e264f1b6d433309e6237c1f385afc58af6b27a604f7c67c4d88c613c50498223",
+  "error_eof_sha256": "1d910b5fdd92e3d2f3f5392c7abbf3dd0182cb85af7b15572e0a9186d7ba97b6",
+  "error_source_id": "d587e1ffbaff776fed7dee3780d85a1278542e84e5e131c2701028692056714d",
+  "events": [
+    [
+      "POST",
+      "/v1/files"
+    ],
+    [
+      "POST",
+      "/v1/batches"
+    ],
+    [
+      "GET",
+      "/v1/batches/batch_1"
+    ],
+    [
+      "GET",
+      "/v1/files/file-error_1"
+    ],
+    [
+      "GET",
+      "/v1/files/file-error_1/content"
+    ],
+    [
+      "GET",
+      "/v1/files/file-error_1"
+    ]
+  ],
+  "job_id": "batch_1",
+  "legacy_absence_sha256": "2847b47eb0f7faf14c3af652ec853b54739af8a588729d855f2f763d7f0e75a1",
+  "manifest_sha256": "bd332444b3fca6618436a03844f687156ef4ae2a12f79b41ccf6ff5bc232e310",
+  "members_sha256": "1f892ace591235ae6e7ff6918797593ea88e6ea3ad2934c91f13b2eedcb13f88",
+  "output_file_bytes": 728,
+  "output_file_id": "file-output_1",
+  "output_file_sha256": "815dad3d478817ca1887b003504dd318bb214aa13e1e247bf2ac7390b3069321",
+  "output_source_id": "6cb079674526ead7ce8b85bd277238f2dd9db6328ea41f49b9d27fb469a487ae",
+  "pinned_status_sha256": "9701afb8f0572b8f2717ccb705c0a5153ab087e572e2194d32b4e98fd42e21bf",
+  "python": "3.11.18",
+  "run_id": "001",
+  "shard_id": "native-batch-shard-65a8f76763f4bcdc958c0a2a2ea65c2520d76ed0d8ba0d31678a42593dffe286",
+  "submission_id": "74da3426cfccdd618f6fdfce7b8e6c8c18a6300e35cb3794b079082cf0cfaf74"
+}

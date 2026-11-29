@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import TypeVar
+from typing import Any, Literal, TypeVar
 
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
@@ -27,6 +27,7 @@ from judgmentllm.config import RunSpecification
 from judgmentllm.evidence._base import EvidenceIdentity
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.execution.processing import interpret
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -74,11 +75,23 @@ class BudgetExhausted(Exception):
 
 
 class InvocationBudget:
-    def __init__(self, options: BatchControlOptionsV1):
+    def __init__(self, options: BatchControlOptionsV1, *, waiting: bool = False):
+        entered = asyncio.get_running_loop().time() if waiting else None
+        if waiting:
+            if options.poll_interval_seconds <= 0 or options.max_polls > 30:
+                raise LifecycleError(
+                    "validation",
+                    "batch wait requires a positive poll interval and at most 30 rounds",
+                )
+            if "max_polls" not in options.model_fields_set:
+                options = options.model_copy(update={"max_polls": 30})
         self.options = BatchControlOptionsV1.model_validate_json(
             options.model_dump_json()
         )
-        self.deadline = asyncio.get_running_loop().time() + options.deadline_seconds
+        self.waiting = waiting
+        self.deadline = (
+            asyncio.get_running_loop().time() if entered is None else entered
+        ) + self.options.deadline_seconds
         self.steps = self.result_rows = self.bytes = 0
         self.closed = False
         invocation = asyncio.current_task()
@@ -86,6 +99,46 @@ class InvocationBudget:
         self._invocation = invocation
         self._initial_cancels = invocation.cancelling()
         self._external_cancel = False
+        self._wait_cancellation: asyncio.CancelledError | None = None
+
+    def latch_wait_cancellation(self, error: asyncio.CancelledError) -> None:
+        if (
+            self.waiting
+            and self._wait_cancellation is None
+            and asyncio.current_task() is self._invocation
+            and self.external_cancelled()
+        ):
+            self._wait_cancellation = error
+
+    async def drain_wait_close(self, close: Awaitable[object]) -> None:
+        """Drain the close before giving verified owner cancellation precedence."""
+        owner = asyncio.current_task() is self._invocation
+        interruption = None
+        pending = asyncio.ensure_future(close)
+        try:
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError as error:
+                    self.latch_wait_cancellation(error)
+                    if interruption is None:
+                        interruption = error
+            pending.result()
+        except (Exception, asyncio.CancelledError):
+            if not owner or self._wait_cancellation is None:
+                raise
+        if owner and self._wait_cancellation is not None:
+            raise self._wait_cancellation from None
+        if interruption is not None:
+            raise interruption from None
+
+    async def close_reader(self, reader: Any) -> None:
+        from judgmentllm.lifecycle import _close_adapter  # pyright: ignore[reportPrivateUsage]
+
+        if self.waiting:
+            await self.drain_wait_close(_close_adapter(reader))
+        else:
+            await _close_adapter(reader)
 
     def external_cancelled(self) -> bool:
         # Sample only after the invocation's wait_for/timeout context unwinds.
@@ -108,12 +161,33 @@ class InvocationBudget:
             raise BudgetExhausted
         return remaining
 
+    def read_ready(self) -> None:
+        # An admitted read can deliver proof on the last step.
+        if not self.waiting:
+            self.remaining()
+            return
+        if self._invocation.cancelling() > self._initial_cancels:
+            self.closed = True
+            raise asyncio.CancelledError
+        if asyncio.get_running_loop().time() >= self.deadline:
+            self.closed = True
+            raise BudgetExhausted
+
     async def call(self, function: Callable[[], Awaitable[T]]) -> T:
         timeout = self.remaining()
         self.steps += 1
-        task = asyncio.ensure_future(function())
+
+        async def read() -> T:
+            self.read_ready()
+            return await function()
+
+        task = asyncio.ensure_future(read() if self.waiting else function())
         try:
-            result = await asyncio.wait_for(task, timeout)
+            if self.waiting:
+                async with asyncio.timeout_at(self.deadline):
+                    result = await asyncio.shield(task)
+            else:
+                result = await asyncio.wait_for(task, timeout)
         except (
             TimeoutError,
             asyncio.CancelledError,
@@ -121,12 +195,16 @@ class InvocationBudget:
             StopAsyncIteration,
         ) as error:
             external = self.external_cancelled()
+            if isinstance(error, asyncio.CancelledError):
+                self.latch_wait_cancellation(error)
             if asyncio.get_running_loop().time() >= self.deadline:
                 self.closed = True
             if (
                 not isinstance(error, (TimeoutError, asyncio.CancelledError))
                 and not external
             ):
+                if self.waiting:
+                    self.read_ready()
                 raise
             self.closed = True
             task.cancel()
@@ -134,22 +212,38 @@ class InvocationBudget:
             while not task.done():
                 try:
                     await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    self.external_cancelled()
+                except asyncio.CancelledError as interrupted:
+                    if self.waiting:
+                        self.latch_wait_cancellation(interrupted)
+                    else:
+                        self.external_cancelled()
                 except Exception:
                     if not task.done():
                         raise
             terminal = None if task.cancelled() else task.exception()
+            if (
+                self._wait_cancellation is not None
+                and asyncio.current_task() is self._invocation
+            ):
+                raise self._wait_cancellation from None
             if terminal is not None and not isinstance(
                 terminal, (OSError, StopAsyncIteration)
             ):
                 raise terminal from None
             if self.external_cancelled():
                 raise asyncio.CancelledError from None
+            if self.waiting:
+                self.read_ready()
             if terminal is not None and terminal is not error:
                 raise terminal from None
             raise
-        if asyncio.get_running_loop().time() >= self.deadline:
+        except BatchEvidenceWithheld:
+            if self.waiting:
+                self.read_ready()
+            raise
+        if self.waiting:
+            self.read_ready()
+        elif asyncio.get_running_loop().time() >= self.deadline:
             self.closed = True
         if self.external_cancelled():
             self.closed = True
@@ -205,7 +299,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 raise IntegrityError("run is not a native batch preparation")
             owner = self.ownership.acquire()
             self.token = owner.token
-            restore_stops(self.repository, run_id, self.token)
+            if not self.budget.waiting:
+                restore_stops(self.repository, run_id, self.token)
             self.manifest = manifest
             self.shard_model = shard_model(manifest.batch_context)
             self.status_model = BatchStatusEvidenceV1
@@ -288,8 +383,9 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             "operation",
             intent.instance_id,
             BatchOperationReceiptV1,
+            require_retained=self.budget.waiting,
         )
-        if receipt is None:
+        if receipt is None and not self.budget.waiting:
             receipt = read_reference(
                 self.repository,
                 self.run_id,
@@ -299,6 +395,37 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         if receipt is not None:
             self.adapter.decode_receipt(canonical_bytes(receipt), intent)
         return receipt
+
+    def accepted_create(
+        self, submission: SubmissionRecord
+    ) -> tuple[BatchOperationIntentV1, BatchOperationReceiptV1]:
+        row = self.repository.connection.execute(
+            "SELECT record_json,intent_sha256 FROM batch_operations "
+            "WHERE run_id=? AND instance_id=? AND kind='create'",
+            (self.run_id, submission.submission_id),
+        ).fetchone()
+        if row is None:
+            raise IntegrityError("accepted job lacks its original create intent")
+        intent = BatchOperationIntentV1.model_validate_json(row[0])
+        if bytes_digest(canonical_bytes(intent)) != row[1]:
+            raise IntegrityError("accepted job create intent differs")
+        retained = self.store.verify(self.repository.get_artifact(self.run_id, row[1]))
+        if self.budget.waiting and (
+            retained is None
+            or (intent.run_id, intent.shard_id, intent.instance_id, intent.kind)
+            != (self.run_id, submission.batch_uid, submission.submission_id, "create")
+            or (intent.manifest_sha256, intent.service_id)
+            != (self.manifest_sha256, self.manifest.batch_context.service_id)
+        ):
+            raise IntegrityError("accepted job create intent differs")
+        receipt = self.operation_receipt(intent)
+        if (
+            receipt is None
+            or receipt.remote_id != submission.remote_id
+            or (self.budget.waiting and receipt.outcome != "accepted")
+        ):
+            raise IntegrityError("accepted job lacks its original receipt")
+        return intent, receipt
 
     def accept_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
@@ -651,60 +778,158 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         ).fetchone()
         return self.repository.get_submission(self.run_id, row[0]) if row else None
 
+    def accepted_jobs(self) -> Iterator[tuple[BatchShardV1, SubmissionRecord]]:
+        for shard in rows(
+            self.repository,
+            "batch_preparations",
+            self.run_id,
+            self.shard_model,
+            accepted_only=self.budget.waiting,
+        ):
+            submission = self.accepted_submission(shard.shard_id)
+            if submission is not None:
+                yield shard, submission
+
     async def poll(self) -> None:
         for poll_number in range(self.budget.options.max_polls):
-            for shard in rows(
-                self.repository, "batch_preparations", self.run_id, self.shard_model
-            ):
-                submission = self.accepted_submission(shard.shard_id)
-                if submission is None:
-                    continue
-                assert submission.remote_id is not None
-                remote_id = submission.remote_id
-                try:
-                    status = await self.budget.call(
-                        lambda submission=submission, remote_id=remote_id: (
-                            self.adapter.status(submission.submission_id, remote_id)
-                        )
-                    )
-                except OSError:
-                    raise
-                status = BatchStatusEvidenceV1.model_validate_json(
-                    canonical_bytes(status)
-                )
-                if (status.submission_id, status.remote_id) != (
-                    submission.submission_id,
-                    remote_id,
-                ):
-                    self.write_fact(
-                        "withheld",
-                        submission.submission_id,
-                        BatchDiagnosticV1(code="unsafe_evidence"),
-                    )
-                    continue
-                previous = latest(
-                    self.repository,
-                    self.run_id,
-                    "status",
-                    submission.submission_id,
-                    BatchStatusEvidenceV1,
-                )
-                if (
-                    previous is not None
-                    and previous.state in ("completed", "failed", "cancelled")
-                    and status.state != previous.state
-                ):
-                    self.write_fact(
-                        "conflict",
-                        submission.submission_id,
-                        BatchDiagnosticV1(code="conflicting_terminal"),
-                    )
-                    continue
-                self.write_fact("status", submission.submission_id, status)
+            for shard, submission in self.accepted_jobs():
+                await self.poll_job(shard, submission)
             if poll_number + 1 < self.budget.options.max_polls:
                 await self.budget.call(
                     lambda: asyncio.sleep(self.budget.options.poll_interval_seconds)
                 )
+
+    async def poll_job(self, shard: BatchShardV1, submission: SubmissionRecord) -> bool:
+        """Refresh an accepted job and report new terminal or source evidence."""
+        remote_id = submission.remote_id
+        assert remote_id is not None
+        status = await self.budget.call(
+            lambda: self.adapter.status(submission.submission_id, remote_id)
+        )
+        status = BatchStatusEvidenceV1.model_validate_json(canonical_bytes(status))
+        if self.budget.waiting:
+            self.budget.read_ready()
+        if (status.submission_id, status.remote_id) != (
+            submission.submission_id,
+            remote_id,
+        ):
+            self.write_fact(
+                "withheld",
+                submission.submission_id,
+                BatchDiagnosticV1(code="unsafe_evidence"),
+            )
+            return False
+        previous = latest(
+            self.repository,
+            self.run_id,
+            "status",
+            submission.submission_id,
+            BatchStatusEvidenceV1,
+        )
+        if (
+            previous is not None
+            and previous.state != "running"
+            and status.state != previous.state
+        ):
+            self.write_fact(
+                "conflict",
+                submission.submission_id,
+                BatchDiagnosticV1(code="conflicting_terminal"),
+            )
+            return False
+        if self.budget.waiting:
+            self.budget.read_ready()
+        self.write_fact("status", submission.submission_id, status)
+        return status.state != "running" and (
+            previous is None or previous.state == "running"
+        )
+
+    def wait_status(self, submission: SubmissionRecord) -> BatchStatusEvidenceV1 | None:
+        status = latest(
+            self.repository,
+            self.run_id,
+            "status",
+            submission.submission_id,
+            self.status_model,
+            require_retained=True,
+        )
+        if status is not None and (status.submission_id, status.remote_id) != (
+            submission.submission_id,
+            submission.remote_id,
+        ):
+            raise IntegrityError("status differs from its accepted job")
+        return status
+
+    def wait_sources(
+        self,
+        shard: BatchShardV1,
+        submission: SubmissionRecord,
+        status: BatchStatusEvidenceV1,
+    ) -> Literal["ready", "pending", "settled", "failed"]:
+        pending = False
+        for source in ("output", "error"):
+            _, cursor = self.result_cursor(shard, submission, source)
+            if cursor is None or not cursor.exhausted:
+                pending = True
+            elif cursor.index_sha256 is None:
+                raise IntegrityError("indexed source EOF lacks its index commitment")
+        return "ready" if pending else "settled"
+
+    async def collect_wait_ready(
+        self, spec: RunSpecification | None, use_frozen_snapshot: bool
+    ) -> None:
+        """Finish at most one present source of an already accepted job."""
+        self.open_sources(spec, use_frozen_snapshot)
+        await self.collect()
+
+    async def wait_collect(
+        self, spec: RunSpecification | None, use_frozen_snapshot: bool
+    ) -> Literal["ok", "partial", "error"]:
+        rounds = 0
+        collected = terminal_progress = False
+        self.budget.read_ready()
+        while True:
+            poll: list[tuple[BatchShardV1, SubmissionRecord]] = []
+            ready = failed = False
+            for shard, submission in self.accepted_jobs():
+                self.accepted_create(submission)
+                status = self.wait_status(submission)
+                if status is None or status.state == "running":
+                    poll.append((shard, submission))
+                else:
+                    sources = self.wait_sources(shard, submission, status)
+                    if sources == "pending":
+                        poll.append((shard, submission))
+                    ready |= sources == "ready"
+                    failed |= sources == "failed"
+            if failed:
+                return "error"
+            if ready and not collected:
+                self.budget.read_ready()
+                await self.collect_wait_ready(spec, use_frozen_snapshot)
+                collected = True
+                continue
+            if not ready and not poll:
+                return "ok"
+            if (
+                collected
+                or terminal_progress
+                or rounds == self.budget.options.max_polls
+            ):
+                return "partial"
+            if rounds:
+                await self.budget.call(
+                    lambda: asyncio.sleep(self.budget.options.poll_interval_seconds)
+                )
+            rounds += 1
+            for shard, submission in poll:
+                try:
+                    terminal_progress = await self.poll_job(shard, submission)
+                except OSError:
+                    if self.budget.closed:
+                        raise
+                if terminal_progress:
+                    break
 
     def _withheld_result_digest(self, source_id: str, position: int) -> str:
         return semantic_digest("batch-withheld-v1", [source_id, position])
@@ -897,7 +1122,12 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             [submission.submission_id, source, shard.context.fixture_sha256],
         )
         cursor = latest(
-            self.repository, self.run_id, "cursor", source_id, BatchCursorV1
+            self.repository,
+            self.run_id,
+            "cursor",
+            source_id,
+            BatchCursorV1,
+            require_retained=self.budget.waiting,
         )
         if cursor is not None and (
             cursor.run_id,
@@ -909,12 +1139,11 @@ class BatchSession(AbstractContextManager["BatchSession"]):
 
     async def collect(self) -> None:
         assert self.prepared is not None
-        for shard in rows(
-            self.repository, "batch_preparations", self.run_id, self.shard_model
-        ):
-            submission = self.accepted_submission(shard.shard_id)
-            if submission is None:
-                continue
+        for shard, submission in self.accepted_jobs():
+            if self.budget.waiting:
+                status = self.wait_status(submission)
+                if status is None or status.state == "running":
+                    continue
             members = list(members_for(self.prepared, shard.shard_id))
             complete = all(
                 self.repository.get_results_for_attempt(self.run_id, m.attempt_id)
@@ -922,7 +1151,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             )
             if complete:
                 for member in members:
-                    self.budget.remaining()
+                    self.budget.read_ready()
                     prior = read_reference(
                         self.repository,
                         self.run_id,
@@ -964,7 +1193,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             expected_wires = {key: wire for key, _, wire in compiled}
             # Full receipts recover without any service read or new invocation.
             for member in members:
-                self.budget.remaining()
+                self.budget.read_ready()
                 prior = read_reference(
                     self.repository,
                     self.run_id,
@@ -1055,6 +1284,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                     self.write_fact(
                         "withheld", source_id, BatchDiagnosticV1(code="unsafe_evidence")
                     )
+                    if self.budget.waiting:
+                        return
                     continue
                 prefix = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
                 position = cursor.position if cursor is not None else 0
@@ -1098,6 +1329,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                                 raise IntegrityError(
                                     "batch source EOF differs from its immutable index"
                                 ) from None
+                            if self.budget.waiting:
+                                self.budget.read_ready()
                             self.write_fact(
                                 "cursor",
                                 source_id,
@@ -1133,7 +1366,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                                 "batch result record exceeds its sealed limit"
                             )
                         while b"\n" in buffer:
-                            self.budget.remaining()
+                            self.budget.read_ready()
                             if (
                                 self.budget.result_rows
                                 >= self.budget.options.max_result_rows
@@ -1220,7 +1453,12 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                             ):
                                 raise BudgetExhausted
                 finally:
-                    await stream.aclose()
+                    if self.budget.waiting:
+                        await self.budget.close_reader(stream)
+                    else:
+                        await stream.aclose()
+                if self.budget.waiting:
+                    return
 
     def finish(self) -> None:
         if stopped(self.repository, self.run_id):

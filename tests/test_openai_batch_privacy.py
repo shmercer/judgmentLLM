@@ -1739,7 +1739,10 @@ def test_responses_upgrade_replays_withheld_uuid(
         service.file("file-output_1", body=changed)
     posts = [event for event in service.events() if event[0] == "POST"]
     for _ in range(3):
-        status = resume_batch("001", store=store, spec=spec)
+        if case == "unchanged-prefix":
+            status = collect_batch("001", store=store, spec=spec, wait=True)
+        else:
+            status = resume_batch("001", store=store, spec=spec)
         assert status.collection is not None
         if status.collection.failed_sources or not status.collection.pending_sources:
             break
@@ -1759,7 +1762,7 @@ def test_responses_upgrade_replays_withheld_uuid(
         else:
             assert collection.failed_sources == collection.pending_sources == 0
             assert final is not None and final.exhausted and final.position == 3
-            assert status.batch.missing_members == 1
+            assert status.outcome == "partial" and status.batch.missing_members == 1
             assert after.keys() == before.keys() | {unread["custom_id"]}
             assert after[accepted["custom_id"]] == before[accepted["custom_id"]]
     assert [event for event in service.events() if event[0] == "POST"] == posts

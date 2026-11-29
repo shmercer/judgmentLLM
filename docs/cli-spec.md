@@ -695,3 +695,11 @@ See the [operator guide](../examples/study-native/live-qualification.md).
 ## M5 PR3 OpenAI Batch dispatch
 
 Use the existing `batch prepare/submit/status/collect/resume/cancel` commands with a V3 generative OpenAI config. Omit all mock flags; explicitly supplied mock defaults are also rejected. `status` without refresh remains local and `poll` does not collect. Current collection failures use processing exit 1, bounded pending work exit 3 and local inspection keeps a successful envelope with durable failure details. [Contract](native-batch.md#openai-generative-batch-m5-pr3).
+
+For an already submitted run, `batch collect --wait --poll-interval-seconds 1
+--deadline-seconds 30` waits for verified accepted jobs and collects at most one
+present source. The wait interval must be positive. Polling stops at the first
+new terminal job or source discovery, with up to 30 rounds. Use `--max-polls`
+to set a lower positive limit. Pending work returns exit 3 and can be collected
+again from the same store. Durable integrity or collection failures return exit
+1. [Wait and collection contract](native-batch.md#wait-for-accepted-jobs).

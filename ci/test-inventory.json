@@ -244,6 +244,8 @@
     "tests/test_batch_cli.py": {
       "test_batch_machine_controls_use_public_services": {"": []},
       "test_batch_namespace_cannot_change_execution_mode": {"[bulk_live]": [], "[live]": []},
+      "test_batch_wait_cannot_enter_other_controls": {"[allow-completed]": [], "[interval-alone]": [], "[local-status]": [], "[resume]": [], "[retry-id]": [], "[retry-task]": [], "[round-limit]": [], "[zero-interval]": []},
+      "test_batch_wait_collects_only_after_acceptance": {"": []},
       "test_local_status_and_explicit_cli_retry_keep_original_task": {"": []},
       "test_local_status_does_not_fall_through_when_output_handler_returns": {"": []},
       "test_retry_controls_fail_before_opening_a_store": {"[resume-arguments1]": [], "[status-arguments2]": [], "[status-arguments3]": [], "[submit-arguments0]": []},
@@ -282,6 +284,7 @@
       "test_cursor_is_typed_frozen_and_not_a_provider_token": {"": []},
       "test_historical_cursor_does_not_gain_source_exhaustion_proof": {"": []},
       "test_member_receipt_rejects_retention_and_physical_identity_conflicts": {"[attempt]": [], "[minimal-path]": [], "[observation]": [], "[original-path]": [], "[redacted-original]": [], "[submission]": []},
+      "test_openai_batch_status_rejects_inconsistent_authoritative_absence": {"": []},
       "test_operation_cap_and_receipt_binding_are_explicit": {"": []},
       "test_operation_rejects_missing_or_unexpected_predecessor_and_job": {"[changes0]": [], "[changes1]": [], "[changes2]": []},
       "test_receipt_rejects_missing_job_or_inapplicable_fence": {"[accepted]": [], "[unresolved]": []}
@@ -305,7 +308,14 @@
       "test_session_initialization_releases_ownership_on_rejection": {"[context]": [], "[plain-manifest]": []},
       "test_unexpected_shield_failure_is_propagated_with_owned_cleanup": {"": []},
       "test_unfinished_shards_require_the_original_fixture_and_bytes": {"[collect]": [], "[payload]": [], "[submit]": []},
-      "test_unterminated_record_is_rejected_before_cursor_or_result_commit": {"": []}
+      "test_unterminated_record_is_rejected_before_cursor_or_result_commit": {"": []},
+      "test_wait_cancellation_drains_under_owner_without_stop": {"": []},
+      "test_wait_cancelled_during_final_transition_preserves_eof": {"": []},
+      "test_wait_mock_caps_rounds_without_changing_ordinary_polling": {"": []},
+      "test_wait_mock_final_eof_can_use_last_io_step": {"": []},
+      "test_wait_mock_rejects_rebound_status_and_unindexed_eof": {"": []},
+      "test_wait_mock_skips_unobserved_shard_and_stops_after_withholding": {"": []},
+      "test_wait_rejects_retry_before_resolving_a_run": {"": []}
     },
     "tests/test_batch_exports_retry.py": {
       "test_audit_files_share_one_cut_and_old_bundle_survives_collection": {"": []},
@@ -381,7 +391,8 @@
       "test_malformed_create_ack_recovers_original_operation": {"[nonobject]": [], "[wrong-operation]": []},
       "test_member_receipt_recovers_without_retrieval_only_when_retained": {"[full]": [], "[minimal]": []},
       "test_missing_sibling_after_terminal_job_stays_unresolved": {"": []},
-      "test_native_snapshot_authority_is_store_and_session_scoped": {"": []}
+      "test_native_snapshot_authority_is_store_and_session_scoped": {"": []},
+      "test_wait_leaves_unprojected_acceptance_and_stop_untouched": {"[after_batch_forward]": [], "[after_batch_operation_receipt]": []}
     },
     "tests/test_batch_rejections.py": {
       "test_general_resume_dispatches_the_frozen_native_batch": {"[False]": [], "[True]": []},
@@ -1598,6 +1609,9 @@
       "test_job_association_is_required_even_with_matching_content": {"[endpoint]": [], "[id]": [], "[input_file_id]": []},
       "test_one_row_budget_replays_prefix_and_finishes_eligible_sibling": {"[full-chat.completions]": [], "[full-responses]": [], "[minimal-chat.completions]": [], "[minimal-responses]": []},
       "test_one_step_ready_selection_defers_the_callers_retry": {"": []},
+      "test_openai_collect_rejects_null_file_without_pinned_projection": {"": []},
+      "test_openai_refresh_enriches_terminal_roles_without_rebinding": {"": []},
+      "test_openai_terminal_projection_rejects_wrong_status_references": {"": []},
       "test_physical_row_quota_preserves_the_committed_prefix": {"[next-chunk]": [], "[replay-reserve]": []},
       "test_pinned_size_and_actual_eof": {"[0-0-None]": [], "[1-2-source_overrun]": [], "[1073741824-0-source_limit]": [], "[2-1-source_underrun]": [], "[8388609-0-source_limit]": []},
       "test_poll_never_downloads_files_even_for_uncertain_upload": {"": []},
@@ -1622,6 +1636,19 @@
       "test_two_poll_rounds_keep_the_original_remote_identity": {"": []},
       "test_unfit_or_expired_invocation_can_resume_without_collection_debit": {"[metadata_expiry-full-chat.completions]": [], "[metadata_expiry-full-responses]": [], "[metadata_expiry-minimal-chat.completions]": [], "[metadata_expiry-minimal-responses]": [], "[selection-full-chat.completions]": [], "[selection-full-responses]": [], "[selection-minimal-chat.completions]": [], "[selection-minimal-responses]": [], "[steps-full-chat.completions]": [], "[steps-full-responses]": [], "[steps-minimal-chat.completions]": [], "[steps-minimal-responses]": []},
       "test_upload_resolver_requires_its_owned_preparation": {"[other-owned-ready]": [], "[other-owned-shard]": [], "[payload-seal]": [], "[shard-digest]": [], "[unopened]": []},
+      "test_wait_openai_byte_limit_retry_and_row_cap": {"": []},
+      "test_wait_openai_deadline_bounds_entry_and_status_publication": {"[dispatch]": [], "[entry]": [], "[status-return]": []},
+      "test_wait_openai_eof_and_final_metadata_use_return_time": {"[deadline-close]": [], "[last-step]": [], "[late-eof]": [], "[late-final-metadata]": []},
+      "test_wait_openai_expiry_does_not_mask_durable_source_failure": {"": []},
+      "test_wait_openai_imports_legacy_omitted_output": {"": []},
+      "test_wait_openai_poll_consumes_collection_reserve": {"": []},
+      "test_wait_openai_recovers_terminal_reference_projection": {"": []},
+      "test_wait_openai_refuses_hash_only_eof": {"": []},
+      "test_wait_openai_rejects_missing_retained_prerequisites": {"": []},
+      "test_wait_openai_rejects_rebound_job_and_ready_scope": {"": []},
+      "test_wait_openai_requires_known_terminal_source_roles": {"[completed]": [], "[failed]": []},
+      "test_wait_openai_stops_at_first_new_terminal_and_collects_one_file": {"": []},
+      "test_wait_openai_withholds_later_receipt_without_run_marker": {"": []},
       "test_zero_byte_503_recovers_same_job_in_fresh_process": {"[full-chat.completions]": [], "[full-responses]": [], "[minimal-chat.completions]": [], "[minimal-responses]": []}
     },
     "tests/test_openai_batch_resources.py": {
@@ -1675,6 +1702,7 @@
       "test_upload_discovery_requires_complete_original_bytes": {"[cached-with-distractor]": [], "[non-list]": [], "[oversize]": [], "[short]": [], "[unavailable]": []},
       "test_v3_live_preparation_requires_explicit_transport_without_sending": {"": []},
       "test_valid_cancel_ack_never_reposts_the_owned_job": {"": []},
+      "test_wait_sdk_requires_read_diagnostics_and_closes_late_response": {"": []},
       "test_wrong_route_context_releases_real_executor_ownership": {"[endpoint-chat.completions]": [], "[model-different-model]": []},
       "test_zero_byte_content_classifies_http_status_before_sdk_error_reads": {"[200-async-eager-chat.completions]": [], "[200-async-eager-responses]": [], "[200-cached-chat.completions]": [], "[200-cached-responses]": [], "[200-streamed-chat.completions]": [], "[200-streamed-responses]": [], "[200-sync-eager-chat.completions]": [], "[200-sync-eager-responses]": [], "[503-async-eager-chat.completions]": [], "[503-async-eager-responses]": [], "[503-cached-chat.completions]": [], "[503-cached-responses]": [], "[503-streamed-chat.completions]": [], "[503-streamed-responses]": [], "[503-sync-eager-chat.completions]": [], "[503-sync-eager-responses]": []}
     },
