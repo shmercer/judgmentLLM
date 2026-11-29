@@ -7,10 +7,12 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 from base64 import b64encode
 from collections.abc import AsyncIterator, Callable
+from contextlib import closing
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -19,6 +21,8 @@ from typing import Any, Literal, cast
 import pytest
 from gemini_batch_sdk_probe import StreamTrace, streamed_fixture
 from gemini_fixture import batch_preparation_case, case, wire_for
+from test_batch_compatibility import HistoricalCopy
+from test_batch_compatibility import historical_copy as historical_copy
 from transport_contract import (
     assert_frozen_reconstruction_and_subset_lineage,
     assert_probe_selection_does_not_claim_serving_model_support,
@@ -39,7 +43,12 @@ from judgmentllm._gemini_batch_wire import (
     project_result_row,
     read_body,
 )
-from judgmentllm.batch_models import BatchMockOptions, GeminiBatchShardV1
+from judgmentllm.batch_models import (
+    BatchLimitsV1,
+    BatchMockOptions,
+    GeminiBatchContextV1,
+    GeminiBatchShardV1,
+)
 from judgmentllm.config import (
     ExecutionSpec,
     GenerationSpec,
@@ -1337,6 +1346,216 @@ def _deny_v15_effect(*_: object, **_kwargs: object) -> None:
     pytest.fail("Gemini Batch reached a writer, ownership or provider dispatch")
 
 
+def _v15_store_snapshot(store: Path) -> tuple[dict[str, bytes], tuple[str, ...]]:
+    with ReadOnlyRepository(store) as repository:
+        database = tuple(repository.connection.iterdump())
+    sidecars = {store / "registry.sqlite3-wal", store / "registry.sqlite3-shm"}
+    files = {
+        path.relative_to(store).as_posix(): path.read_bytes()
+        for path in store.rglob("*")
+        if path not in sidecars and path.is_file()
+    }
+    return files, database
+
+
+def _copy_empty_v15_seal(
+    tmp_path: Path, store: Path, run_id: str
+) -> ExecutableRunManifestV15:
+    donor = tmp_path / "donor"
+    spec = batch_preparation_case(tmp_path / "inputs", empty=True)
+    native_batch.prepare_batch(spec, store=donor, run_id=run_id)
+    with ReadOnlyRepository(donor) as repository:
+        run = repository.get_run(run_id)
+        seal = repository.get_manifest(run_id)
+        directory = repository.run_directory(run_id)
+        raw = (directory / "manifest.json").read_bytes()
+        assert ArtifactStore(directory, create=False).read(seal.artifact) == raw
+    manifest = ExecutableRunManifestV15.model_validate_json(raw)
+    assert manifest.run_id == run.run_id == run_id
+    assert (manifest.batch_shard_count, manifest.batch_member_count) == (0, 0)
+    assert canonical_bytes(manifest) == raw
+    assert run.manifest_sha256 == seal.artifact.sha256 == bytes_digest(raw)
+
+    # Copy only the sealed run metadata, as in an incomplete archive restore.
+    with Repository(store) as repository:
+        repository.create_run(
+            run.model_copy(update={"state": "created", "manifest_sha256": None})
+        )
+        artifacts = ArtifactStore(repository.run_directory(run_id))
+        artifact = artifacts.put(raw, "application/json")
+        assert artifact == seal.artifact
+        repository.register_artifact(run_id, artifact)
+        artifacts.publish_manifest(artifact)
+        repository.seal_run(run_id, seal)
+    return manifest
+
+
+def test_gemini_v15_schema3_rejects_copied_seal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, historical_copy: HistoricalCopy
+) -> None:
+    store, original_id, _, original_raw, _ = historical_copy
+    run_id = "new-v15"
+    schema = "SELECT type,name,sql FROM sqlite_master ORDER BY type,name"
+    migrations = "SELECT * FROM schema_migrations ORDER BY version"
+    with ReadOnlyRepository(store) as repository:
+        assert repository.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        original_run = repository.get_run(original_id)
+        original_seal = repository.get_manifest(original_id)
+        original_path = repository.run_directory(original_id) / "manifest.json"
+        original_schema = repository.connection.execute(schema).fetchall()
+        original_migrations = repository.connection.execute(migrations).fetchall()
+    original_files, _ = _v15_store_snapshot(store)
+
+    manifest = _copy_empty_v15_seal(tmp_path, store, run_id)
+    files_before, database_before = _v15_store_snapshot(store)
+    assert all(
+        files_before[path] == raw
+        for path, raw in original_files.items()
+        if path != "registry.sqlite3"
+    )
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(lifecycle, "_execution_adapter", _deny_v15_effect)
+    with pytest.raises(LifecycleError) as denied:
+        lifecycle.get_run(run_id, store=store)
+    error = denied.value
+    assert (error.category, error.message, error.retryable) == (
+        "execution",
+        "durable run integrity or storage operation failed",
+        False,
+    )
+    cause = error.__context__
+    assert error.__suppress_context__ and isinstance(cause, PreparationError)
+    assert str(cause) == "Gemini Batch preparation requires schema 4"
+    assert lifecycle.get_run(original_id, store=store).batch is None
+    with ReadOnlyRepository(store) as repository:
+        assert repository.get_run(original_id) == original_run
+        assert repository.get_manifest(original_id) == original_seal
+        assert repository.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert repository.connection.execute(schema).fetchall() == original_schema
+        assert (
+            repository.connection.execute(migrations).fetchall() == original_migrations
+        )
+        assert repository.get_manifest(run_id).artifact.sha256 == bytes_digest(
+            canonical_bytes(manifest)
+        )
+    assert original_path.read_bytes() == original_raw
+    assert _v15_store_snapshot(store) == (files_before, database_before)
+
+
+def test_gemini_v15_reopen_rejects_marker_commit_during_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_batch_compatibility import _durable_v12_bytes
+
+    from judgmentllm.providers.gemini import GeminiAdapter
+
+    store, run_id = tmp_path / "store", "001"
+    manifest = _copy_empty_v15_seal(tmp_path, store, run_id)
+    marker = canonical_bytes(manifest.batch_context).decode()
+    select_marker = "SELECT context_json FROM batch_runs WHERE run_id=?"
+    with ReadOnlyRepository(store) as repository:
+        assert repository.connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert (
+            repository.connection.execute(select_marker, (run_id,)).fetchone() is None
+        )
+        database_before = tuple(repository.connection.iterdump())
+    files_before = _durable_v12_bytes(store)
+    load = preparation._load_manifest
+    committed: list[tuple[str, ...]] = []
+
+    def commit_then_load(
+        reader: Repository, selected: str, *, unsealed: bool
+    ) -> ExecutableRunManifestV15:
+        assert isinstance(reader, ReadOnlyRepository)
+        assert selected == run_id and not unsealed
+        assert not reader.connection.in_transaction and not committed
+        assert reader.connection.execute(select_marker, (run_id,)).fetchone() is None
+        with closing(sqlite3.connect(store / "registry.sqlite3", timeout=5)) as writer:
+            writer.execute("PRAGMA foreign_keys=ON")
+            with writer:
+                writer.execute("INSERT INTO batch_runs VALUES (?,?)", (run_id, marker))
+            assert not writer.in_transaction
+            assert writer.execute("PRAGMA foreign_key_check").fetchall() == []
+            committed.append(tuple(writer.iterdump()))
+        loaded = load(reader, selected, unsealed=unsealed)
+        assert isinstance(loaded, ExecutableRunManifestV15) and loaded == manifest
+        return loaded
+
+    monkeypatch.setattr(preparation, "_load_manifest", commit_then_load)
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(GeminiAdapter, "__init__", _deny_v15_effect)
+    with pytest.raises(
+        PreparationError,
+        match="^Gemini Batch preparation marker conflicts with its manifest$",
+    ):
+        preparation.open_prepared_run(run_id, store=store).close()
+    (database_after_commit,) = committed
+    with ReadOnlyRepository(store) as repository:
+        assert tuple(repository.connection.iterdump()) == database_after_commit
+        marker_rows = repository.connection.execute(select_marker, (run_id,))
+        assert [tuple(row) for row in marker_rows] == [(marker,)]
+    assert (
+        tuple(
+            line
+            for line in database_after_commit
+            if not line.startswith('INSERT INTO "batch_runs" ')
+        )
+        == database_before
+    )
+    files_after = _durable_v12_bytes(store)
+    assert files_after == files_before | {
+        "registry.sqlite3": files_after["registry.sqlite3"]
+    }
+
+
+def test_gemini_v15_reopen_rejects_replaced_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_preparation_recovery import fixture_spec
+
+    from judgmentllm.providers.gemini import GeminiAdapter
+
+    store = (tmp_path / "store").resolve()
+    replacement, preserved = tmp_path / "other", tmp_path / "saved"
+    run_id = "001"
+    spec = batch_preparation_case(tmp_path / "gemini", empty=True)
+    native_batch.prepare_batch(spec, store=store, run_id=run_id)
+    mock_inputs = tmp_path / "mock"
+    mock_inputs.mkdir()
+    with preparation.prepare_run(
+        fixture_spec(mock_inputs), store=replacement, run_id=run_id
+    ) as ordinary:
+        assert ordinary.manifest.schema_version == 1
+        assert ordinary.repository.get_run(run_id).manifest_sha256 is not None
+    original_snapshot = _v15_store_snapshot(store)
+    replacement_snapshot = _v15_store_snapshot(replacement)
+    close = ReadOnlyRepository.close
+    replaced = False
+
+    def replace_after_close(repository: ReadOnlyRepository) -> None:
+        nonlocal replaced
+        close(repository)
+        if repository.root == store and not replaced:
+            store.rename(preserved)
+            replacement.rename(store)
+            replaced = True
+
+    with monkeypatch.context() as guard:
+        guard.setattr(ReadOnlyRepository, "close", replace_after_close)
+        guard.setattr(Repository, "__init__", _deny_v15_effect)
+        guard.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+        guard.setattr(GeminiAdapter, "__init__", _deny_v15_effect)
+        with pytest.raises(
+            PreparationError, match="^Gemini Batch seal scope changed during reopen$"
+        ):
+            preparation.open_prepared_run(run_id, store=store).close()
+    assert replaced and not replacement.exists()
+    assert _v15_store_snapshot(preserved) == original_snapshot
+    assert _v15_store_snapshot(store) == replacement_snapshot
+
+
 @pytest.mark.parametrize(
     "pairwise",
     [pytest.param(False, id="full-rubric"), pytest.param(True, id="minimal-pair")],
@@ -1541,7 +1760,7 @@ def test_gemini_v15_prepare_and_reopen(
         preparation.open_prepared_run("001", store=store, spec=reopen_spec)
 
 
-@pytest.mark.parametrize("fault", ["inner-version", "serving-profile"])
+@pytest.mark.parametrize("fault", ["inner-version", "serving-profile", "outer-version"])
 def test_gemini_v15_manifest_rejects_coercion_and_authority(
     tmp_path: Path, fault: str
 ) -> None:
@@ -1558,7 +1777,13 @@ def test_gemini_v15_manifest_rejects_coercion_and_authority(
     assert isinstance(manifest, ExecutableRunManifestV15)
     assert canonical_bytes(manifest) == raw
     fields = manifest.model_dump(mode="json")
-    if fault == "inner-version":
+    parse = parse_executable_manifest
+    if fault == "outer-version":
+        fields["schema_version"] = 15.0
+        location = ("schema_version",)
+        message = "schema_version must be the supported integer 15"
+        parse = ExecutableRunManifestV15.model_validate_json
+    elif fault == "inner-version":
         fields["output_commitment_version"] = "6"
         location = ("output_commitment_version",)
         message = "batch versions must be integers"
@@ -1569,7 +1794,7 @@ def test_gemini_v15_manifest_rejects_coercion_and_authority(
         location = ()
         message = "Gemini Batch seal has incompatible preparation scope"
     with pytest.raises(ValidationError) as denied:
-        parse_executable_manifest(canonical_bytes(fields))
+        parse(canonical_bytes(fields))
     (issue,) = denied.value.errors()
     assert (issue["loc"], issue["type"], issue["msg"]) == (
         location,
@@ -2076,23 +2301,32 @@ def test_gemini_v15_reopen_rejects_batch_members_crosswalk_drift(
     assert _durable_v12_bytes(store) == files_after_edit
 
 
+def _use_gemini_member_limit(
+    monkeypatch: pytest.MonkeyPatch, limits: BatchLimitsV1
+) -> Callable[[RunSpecV3], GeminiBatchContextV1]:
+    from judgmentllm import gemini_batch_transport
+
+    batch_context = gemini_batch_transport.batch_context
+
+    def one_member_context(current: RunSpecV3) -> GeminiBatchContextV1:
+        return batch_context(current).model_copy(update={"limits": limits})
+
+    monkeypatch.setattr(gemini_batch_transport, "batch_context", one_member_context)
+    return batch_context
+
+
 def test_gemini_v15_reopen_preserves_shard_boundary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from test_batch_compatibility import _durable_v12_bytes
 
     from judgmentllm import gemini_batch_transport
-    from judgmentllm.batch_models import BatchLimitsV1, GeminiBatchContextV1
+    from judgmentllm.providers.gemini import GeminiAdapter
 
     spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
     run_id = "001"
-    batch_context = gemini_batch_transport.batch_context
     limits = BatchLimitsV1(max_members=1)
-
-    def one_member_context(current: RunSpecV3) -> GeminiBatchContextV1:
-        return batch_context(current).model_copy(update={"limits": limits})
-
-    monkeypatch.setattr(gemini_batch_transport, "batch_context", one_member_context)
+    original_context = _use_gemini_member_limit(monkeypatch, limits)
     status = native_batch.prepare_batch(spec, store=store, run_id=run_id)
     assert (status.batch.jobs, status.batch.accepted_jobs) == (2, 0)
     manifest_path = status.artifacts["manifest"]
@@ -2151,6 +2385,18 @@ def test_gemini_v15_reopen_preserves_shard_boundary(
                 assert row == prefix + payload + b"}\n"
                 assert row.count(b"\n") == 1
 
+        before_context_check = _v15_store_snapshot(store)
+        guard.setattr(GeminiAdapter, "__init__", _deny_v15_effect)
+        with monkeypatch.context() as stock_limits:
+            stock_limits.setattr(
+                gemini_batch_transport, "batch_context", original_context
+            )
+            with pytest.raises(
+                IntegrityError, match="^Gemini Batch context differs from its seal$"
+            ):
+                preparation.open_prepared_run(run_id, store=store, spec=spec).close()
+        assert _v15_store_snapshot(store) == before_context_check
+
     extra = shards[-1].model_copy(
         update={"ordinal": 2, "shard_id": stable_id("native-batch-shard", run_id, 2)}
     )
@@ -2206,6 +2452,99 @@ def test_gemini_v15_reopen_preserves_shard_boundary(
     assert _durable_v12_bytes(store) == files_after_append
 
 
+def test_gemini_v15_reopen_rejects_overfull_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_batch_compatibility import _durable_v12_bytes, _edit_v12_row
+
+    from judgmentllm.batch_models import BatchMemberV1
+    from judgmentllm.providers.gemini import GeminiAdapter
+
+    spec, store, run_id = batch_preparation_case(tmp_path), tmp_path / "store", "001"
+    _use_gemini_member_limit(monkeypatch, BatchLimitsV1(max_members=1))
+    native_batch.prepare_batch(spec, store=store, run_id=run_id)
+    with preparation.open_prepared_run(run_id, store=store, spec=spec) as opened:
+        first, second = tuple(
+            rows(opened.repository, "batch_preparations", run_id, GeminiBatchShardV1)
+        )
+        assert (first.member_count, second.member_count) == (1, 1)
+        (original_first,) = members_for(opened, first.shard_id)
+        (original_second,) = members_for(opened, second.shard_id)
+        assert (original_first.position, original_second.position) == (0, 1)
+    original_files = _durable_v12_bytes(store)
+
+    moved = BatchMemberV1.model_validate(
+        original_second.model_dump() | {"shard_id": first.shard_id}
+    )
+    with Repository(store) as repository:
+        connection = repository.connection
+        with repository.transaction():
+            # Both sides of the composite member FK move in the same transaction.
+            connection.execute("PRAGMA defer_foreign_keys=ON")
+            receipt = put(repository, run_id, moved)
+            register(repository, run_id, receipt)
+            _edit_v12_row(
+                repository,
+                "batch_members_no_update",
+                "UPDATE batch_members SET batch_uid=?,position=? "
+                "WHERE run_id=? AND batch_uid=? AND attempt_id=?",
+                (first.shard_id, 1, run_id, second.shard_id, moved.attempt_id),
+            )
+            _edit_v12_row(
+                repository,
+                "batch_prepared_members_immutable_update",
+                "UPDATE batch_prepared_members SET shard_id=?,record_json=?,receipt_sha256=? "
+                "WHERE run_id=? AND shard_id=? AND member_key=?",
+                (
+                    first.shard_id,
+                    canonical_bytes(moved).decode(),
+                    receipt.sha256,
+                    run_id,
+                    second.shard_id,
+                    moved.member_key,
+                ),
+            )
+        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert tuple(
+            rows(repository, "batch_preparations", run_id, GeminiBatchShardV1)
+        ) == (first, second)
+        assert [
+            tuple(row)
+            for row in connection.execute(
+                "SELECT position,attempt_id FROM batch_members "
+                "WHERE run_id=? AND batch_uid=? ORDER BY position",
+                (run_id, first.shard_id),
+            )
+        ] == [(0, original_first.attempt_id), (1, moved.attempt_id)]
+        assert [
+            (row[0], BatchMemberV1.model_validate_json(row[1]))
+            for row in connection.execute(
+                "SELECT position,record_json FROM batch_prepared_members "
+                "WHERE run_id=? AND shard_id=? ORDER BY position",
+                (run_id, first.shard_id),
+            )
+        ] == [(0, original_first), (1, moved)]
+        database_after_fault = tuple(connection.iterdump())
+    files_after_fault = _durable_v12_bytes(store)
+    assert all(
+        files_after_fault[path] == raw
+        for path, raw in original_files.items()
+        if path != "registry.sqlite3"
+    )
+
+    monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(GeminiAdapter, "__init__", _deny_v15_effect)
+    with pytest.raises(
+        IntegrityError, match="^Gemini Batch shard exceeds the sealed member limit$"
+    ):
+        preparation.open_prepared_run(run_id, store=store, spec=spec).close()
+    with ReadOnlyRepository(store) as repository:
+        assert tuple(repository.connection.iterdump()) == database_after_fault
+    assert _durable_v12_bytes(store) == files_after_fault
+
+
 @pytest.mark.parametrize("fault", ["member-row", "retained-shard"])
 def test_gemini_v15_reopen_rejects_changed_wire(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
@@ -2247,13 +2586,14 @@ def test_gemini_v15_reopen_rejects_changed_wire(
         preparation.open_prepared_run("001", store=store)
 
 
-@pytest.mark.parametrize("fault", ["retry-parent", "capture-lost"])
+@pytest.mark.parametrize("fault", ["retry-parent", "capture-lost", "shard-run-id"])
 def test_gemini_v15_reopen_rejects_incompatible_sealed_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     from test_batch_compatibility import _durable_v12_bytes, _edit_v12_row
 
     from judgmentllm.batch_models import BatchMemberV1
+    from judgmentllm.providers.gemini import GeminiAdapter
 
     spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
     native_batch.prepare_batch(spec, store=store, run_id="001")
@@ -2262,29 +2602,53 @@ def test_gemini_v15_reopen_rejects_incompatible_sealed_receipt(
         seal = fixed.read_bytes()
         assert repository.get_run("001").manifest_sha256 == bytes_digest(seal)
         connection = repository.connection
-        first, sibling = connection.execute(
-            "SELECT record_json,receipt_sha256 FROM batch_prepared_members "
-            "WHERE run_id='001' ORDER BY position"
-        ).fetchall()
-        member = BatchMemberV1.model_validate_json(first[0])
-        if fault == "retry-parent":
-            assert member.parent_receipt_sha256 is None
-            forged = member.model_copy(update={"parent_receipt_sha256": sibling[1]})
-            message = "Gemini Batch attempt identity differs from the source plan"
+        if fault == "shard-run-id":
+            (shard,) = rows(repository, "batch_preparations", "001", GeminiBatchShardV1)
+            forged_shard = GeminiBatchShardV1.model_validate(
+                shard.model_dump() | {"run_id": "other"}
+            )
+            receipt = put(repository, "001", forged_shard)
+            register(repository, "001", receipt)
+            _edit_v12_row(
+                repository,
+                "batch_preparations_immutable_update",
+                "UPDATE batch_preparations SET record_json=?,receipt_sha256=? "
+                "WHERE run_id='001' AND shard_id=? AND ordinal=?",
+                (
+                    canonical_bytes(forged_shard).decode(),
+                    receipt.sha256,
+                    shard.shard_id,
+                    shard.ordinal,
+                ),
+            )
+            assert tuple(
+                rows(repository, "batch_preparations", "001", GeminiBatchShardV1)
+            ) == (forged_shard,)
+            message = "Gemini Batch shard identity differs from the source plan"
         else:
-            assert member.payload.relative_path is not None
-            payload = member.payload.model_copy(update={"relative_path": None})
-            forged = member.model_copy(update={"payload": payload})
-            message = "Gemini Batch bytes or capture differ from the seal"
-        receipt = put(repository, "001", forged)
-        register(repository, "001", receipt)
-        _edit_v12_row(
-            repository,
-            "batch_prepared_members_immutable_update",
-            "UPDATE batch_prepared_members SET record_json=?,receipt_sha256=? "
-            "WHERE run_id='001' AND position=0",
-            (canonical_bytes(forged).decode(), receipt.sha256),
-        )
+            first, sibling = connection.execute(
+                "SELECT record_json,receipt_sha256 FROM batch_prepared_members "
+                "WHERE run_id='001' ORDER BY position"
+            ).fetchall()
+            member = BatchMemberV1.model_validate_json(first[0])
+            if fault == "retry-parent":
+                assert member.parent_receipt_sha256 is None
+                forged = member.model_copy(update={"parent_receipt_sha256": sibling[1]})
+                message = "Gemini Batch attempt identity differs from the source plan"
+            else:
+                assert member.payload.relative_path is not None
+                payload = member.payload.model_copy(update={"relative_path": None})
+                forged = member.model_copy(update={"payload": payload})
+                message = "Gemini Batch bytes or capture differ from the seal"
+            receipt = put(repository, "001", forged)
+            register(repository, "001", receipt)
+            _edit_v12_row(
+                repository,
+                "batch_prepared_members_immutable_update",
+                "UPDATE batch_prepared_members SET record_json=?,receipt_sha256=? "
+                "WHERE run_id='001' AND position=0",
+                (canonical_bytes(forged).decode(), receipt.sha256),
+            )
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         database_after_fault = tuple(connection.iterdump())
     assert fixed.read_bytes() == seal
@@ -2292,6 +2656,8 @@ def test_gemini_v15_reopen_rejects_incompatible_sealed_receipt(
     files_after_fault = _durable_v12_bytes(store)
     monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
     monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
+    if fault == "shard-run-id":
+        monkeypatch.setattr(GeminiAdapter, "__init__", _deny_v15_effect)
     with pytest.raises(IntegrityError) as denied:
         preparation.open_prepared_run("001", store=store).close()
     assert str(denied.value) == message
