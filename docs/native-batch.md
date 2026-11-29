@@ -541,3 +541,72 @@ per-row output caps and cumulative jobs/tokens/spend/time/retention/cleanup must
 approved before any credentials or provider calls. Earlier study consent does not
 transfer. No implementation, offline fixture, qualification command or SDK match
 authorizes paid use, publication or merge.
+
+## Gemini Developer Batch offline preparation (M5 PR5)
+
+RunSpec V3 with Gemini Developer `models.generate_content` and `batch_native`
+supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
+off and text or non-strict `auto`. Local model-path and sampling checks apply
+even to empty inputs. `plan` reports counts, and `templates preview` rejects this
+route. Preparation has no serving profile, token or price estimate. It accepts
+the existing full and minimal capture policies.
+
+Use a separate schema-4 store directory for V15 and keep it exclusive to
+V15-aware binaries. An older binary can misinterpret an interrupted preparation
+that has a marker but no published manifest, and can locally cancel it. Store
+schema 4 alone provides no forward compatibility.
+
+V15 seals the prepared inputs, local Batch context and immutable shard index.
+The context records the reviewed google-genai 3.5.0 and httpx2 2.16.0 wire scope.
+Local status reports zero accepted jobs. The inherited registry state
+`submitted` records a local seal for this format. V15-aware controls reject
+submission, refresh, collection, resume, stop, cancel, retry and export before
+opening a writer. Explicit mock controls also fail on local status.
+Any preparation targeting an existing V15 run ID is rejected before adapter
+setup or writable registry access.
+
+Use `open_prepared_run` to verify a complete V15 seal against unchanged
+original inputs. It opens the registry read-only and regenerates the prompt,
+request and keyed LF row, then checks member identity, shard boundaries and the
+index. SQLite index fields must agree with their typed receipts. Full capture
+verifies retained bytes. Minimal Python-origin preparation
+requires the original compatible RunSpec at reopen. Interrupted preparation
+requires a new run ID, and V15 accepts no snapshot authorization.
+
+The internal compiler emits a keyed UTF-8 JSONL row from a typed V3 request.
+It uses the protected Gemini V6 representation with a separate Batch context
+and leaves unset generation controls omitted. Text and non-strict `auto` use
+local assessment instructions. A private native-format fixture embeds the
+Google REST JSON Schema fragment in `request.generationConfig`. The cold SDK
+probe uses synthetic HTTP and checks file upload bytes, the create path and
+`batch.inputConfig.fileName`, and fields lost between raw GET and the SDK view.
+Remote operations and durable result integration are later work.
+
+The private GET probe bounds raw Job and File responses before SDK conversion.
+It keeps raw `done` independent of Batch state and retains only `requestCount`
+from Batch statistics. It matches server-assigned names exactly within a local
+path-safe bound. The SDK's narrower caller-chosen upload naming rule is a
+separate contract. A File digest is compared only for an explicitly uploaded
+File with an expected digest. The isolated named download checks the SDK's media
+URL and bounded delivery of opaque synthetic bytes without a metadata lookup.
+The reader accepts fixture streams that opt into prompt cancellation on advance
+and keep potentially blocking teardown in cancellation-safe close calls.
+
+The private result-row projector admits one delimiter-free UTF-8 record up to
+65,536 bytes for an expected key. It uses the candidate-bearing response shape
+recorded in Google's Batch cookbook. Unsupported envelopes leave the member
+unresolved. The reverse-order fixture exercises existing Gemini interpretation
+and counts usage once per key across two detached task contexts.
+
+The [Developer Batch guide](https://ai.google.dev/gemini-api/docs/batch-api#input-file)
+establishes the keyed input wrapper, original-key attribution, and response or
+status output. Before integration, confirm the accepted MIME and framing, REST
+generation fields inside uploaded rows, exact success and error nesting, and
+which Operation fields bind the accepted job to its model, input, output and
+counts. Establish generated File identity, immutability, exact size, download
+and expiry semantics. Verify how to bind a returned upload name and content
+digest to the original intent after a lost acknowledgment, and which operation
+identifier can authoritatively recover a lost create. Durable upload also needs
+guards for the original session URL and SDK chunk retries. Serving admission
+needs model-specific bounds on framed rows and result files. Serving support
+and recovery authority remain unverified by the compiler and SDK fixture.

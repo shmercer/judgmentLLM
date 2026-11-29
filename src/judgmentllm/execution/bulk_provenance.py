@@ -35,7 +35,7 @@ from judgmentllm.persistence.models import (
     SubmissionState,
 )
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
-from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
 
 class BulkMemberLink(ExecutionModel):
@@ -145,6 +145,8 @@ def _chunks(path: Path) -> Iterator[bytes]:
 
 
 def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
+    with ReadOnlyRepository(root) as inspection:
+        preflight_run_write(inspection, run_id)
     with Repository(root) as repository:
         manifest = _load_manifest(repository, run_id, unsealed=False)
         if manifest.execution.mode != "bulk_live":

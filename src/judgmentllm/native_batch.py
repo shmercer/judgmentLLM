@@ -37,11 +37,14 @@ from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
+    _require_new_run,  # pyright: ignore[reportPrivateUsage]
+    preflight_run_write,  # pyright: ignore[reportPrivateUsage]
     prepare_run,
 )
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV12,
     ExecutableRunManifestV13,
+    ExecutableRunManifestV15,
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
@@ -67,38 +70,49 @@ def prepare_batch(
     """Freeze all members and deterministic shards without a remote mutation."""
     with _errors():
         spec = _checked_spec(spec_or_path)
-        if spec.provider == "openai" and spec.schema_version == 3:
-            from judgmentllm.openai_batch_transport import (
-                batch_context,
-                require_openai_batch,
-            )
-            from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+        openai = spec.provider == "openai" and spec.schema_version == 3
+        if openai:
+            from judgmentllm.openai_batch_transport import require_openai_batch
 
             require_openai_batch(spec)
             if mock is not None:
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
-            adapter = OpenAIBatchAdapter(batch_context(spec))
-            adapter.validate(spec)
+        elif spec.provider == "gemini":
+            from judgmentllm.gemini_batch_transport import require_gemini_batch
+
+            require_gemini_batch(spec)
+            if mock is not None:
+                raise ValueError("mock controls cannot configure a Gemini Batch run")
         else:
             require_mock_batch(spec)
-            adapter = None
         root = discover_store(store, spec)
+        identifier = run_id or uuid.uuid4().hex
         if (root / "registry.sqlite3").exists():
             with ReadOnlyRepository(root) as repository:
                 require_storage(repository)
-        options = mock or BatchMockOptions()
-        if adapter is None:
+                _require_new_run(
+                    repository, identifier, only_gemini_batch=spec.provider != "gemini"
+                )
+        if openai:
+            from judgmentllm.openai_batch_transport import batch_context
+            from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+            adapter = OpenAIBatchAdapter(batch_context(spec))
+            adapter.validate(spec)
+        elif spec.provider != "gemini":
+            options = mock or BatchMockOptions()
             adapter = MockBatchAdapter(
                 options.ledger_path or root / "mock-batch-service.sqlite3",
                 options,
                 create=True,
             )
-        identifier = run_id or uuid.uuid4().hex
+        else:
+            adapter = None
         with prepare_run(
             spec_or_path,
             store=root,
             run_id=identifier,
-            capabilities=adapter.capabilities(spec),
+            capabilities=adapter.capabilities(spec) if adapter is not None else None,
             exhaustive_rendering=True,
             _batch_adapter=adapter,
         ):
@@ -130,7 +144,12 @@ def _batch_status(
                 allow_v12_posix_read=allow_v12_posix_read,
             )
             if not isinstance(
-                manifest, (ExecutableRunManifestV12, ExecutableRunManifestV13)
+                manifest,
+                (
+                    ExecutableRunManifestV12,
+                    ExecutableRunManifestV13,
+                    ExecutableRunManifestV15,
+                ),
             ):
                 raise ValueError("run has no native batch manifest")
             state = repository.get_run(identifier).state
@@ -184,7 +203,7 @@ async def _control(
         if budget is None:
             budget = InvocationBudget(options or BatchControlOptionsV1())
     with _errors(identifier, root), ReadOnlyRepository(root) as repository:
-        _preflight_v12_write(repository, identifier)
+        preflight_run_write(repository, identifier)
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not isinstance(
             manifest, (ExecutableRunManifestV12, ExecutableRunManifestV13)
@@ -417,6 +436,8 @@ def stop_batch(
 ) -> BatchRunStatusV1:
     with _errors():
         identifier, root = resolve_run(run_id, store)
+    with _errors(identifier, root), ReadOnlyRepository(root) as inspection:
+        preflight_run_write(inspection, identifier)
     _batch_status(identifier, root)
     with _errors(identifier, root), Repository(root) as repository:
         require_storage(repository)

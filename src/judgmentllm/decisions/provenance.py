@@ -71,7 +71,7 @@ from judgmentllm.persistence.receipts import (
 )
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
-from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
@@ -898,6 +898,8 @@ def export_decisions_provenance(
         if fault is not None:
             fault(stage)
 
+    with ReadOnlyRepository(store) as inspection:
+        preflight_run_write(inspection, run_id)
     with Repository(store) as repository:
         manifest = _load_manifest(repository, run_id, unsealed=False)
         if not isinstance(manifest, ExecutableRunManifestV8):

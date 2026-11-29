@@ -9,6 +9,7 @@ from pydantic import Field, model_validator
 
 from judgmentllm.evidence._base import EvidenceIdentity, EvidenceModel
 from judgmentllm.evidence.usage import ProviderUsage
+from judgmentllm.google_sdk import GOOGLE_WIRE_RUNTIME, GoogleWireRuntime
 from judgmentllm.models import ID
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
@@ -245,6 +246,28 @@ class OpenAIBatchShardV1(BatchShardV1):
     context: OpenAIBatchContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+GEMINI_BATCH_PREPARATION = "gemini-developer-batch-preparation-v1"
+
+
+class GeminiBatchContextV1(EvidenceModel):
+    """Exact offline compilation scope. The seal grants no provider authority."""
+
+    protocol: Literal["gemini-developer-batch-preparation-v1"] = (
+        GEMINI_BATCH_PREPARATION
+    )
+    endpoint: Literal["models.generate_content"] = "models.generate_content"
+    model: ID
+    api_version: Literal["v1beta"] = "v1beta"
+    google_wire_runtime: GoogleWireRuntime = GOOGLE_WIRE_RUNTIME
+    httpx2_version: Literal["2.16.0"] = "2.16.0"
+    limits: BatchLimitsV1 = Field(default_factory=BatchLimitsV1)
+
+
+class GeminiBatchShardV1(BatchShardV1):
+    record_type: Literal["gemini_batch_shard_v1"] = "gemini_batch_shard_v1"
+    context: GeminiBatchContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
 OpenAIBatchRole = Literal["output", "error"]
 OPENAI_BATCH_ROLES: tuple[OpenAIBatchRole, ...] = ("output", "error")
 
@@ -369,13 +392,13 @@ BatchRunStatusV1.model_rebuild()
 
 
 def shard_model(
-    context: BatchContextV1 | OpenAIBatchContextV1,
-) -> type[BatchShardV1] | type[OpenAIBatchShardV1]:
-    return (
-        OpenAIBatchShardV1
-        if isinstance(context, OpenAIBatchContextV1)
-        else BatchShardV1
-    )
+    context: BatchContextV1 | OpenAIBatchContextV1 | GeminiBatchContextV1,
+) -> type[BatchShardV1]:
+    if isinstance(context, GeminiBatchContextV1):
+        return GeminiBatchShardV1
+    if isinstance(context, OpenAIBatchContextV1):
+        return OpenAIBatchShardV1
+    return BatchShardV1
 
 
 class OpenAIBatchAbsentV1(EvidenceModel):

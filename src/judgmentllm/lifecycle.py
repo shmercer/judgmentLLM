@@ -97,6 +97,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV9,
     ExecutableRunManifestV10,
     ExecutableRunManifestV11,
+    ExecutableRunManifestV15,
 )
 from judgmentllm.providers import MockAdapter, MockScenario, ProviderError
 
@@ -534,6 +535,11 @@ def _require_presentation(spec: RunSpecification) -> None:
                 "production Decisions adapters are assigned to PRs C-E",
             )
         return
+    if spec.provider == "gemini" and spec.execution.mode == "batch_native":
+        from judgmentllm.gemini_batch_transport import require_gemini_batch
+
+        require_gemini_batch(spec)
+        return
     if (
         isinstance(spec, RunSpecV3)
         and spec.provider == "openai"
@@ -570,6 +576,15 @@ def _profile(
     *,
     allow_invalid: bool = False,
 ) -> CapabilityProfile | None:
+    if spec.provider == "gemini" and spec.execution.mode == "batch_native":
+        from judgmentllm.gemini_batch_transport import require_gemini_batch
+
+        require_gemini_batch(spec)
+        if capabilities is not None:
+            raise ValueError(
+                "Gemini Batch preparation cannot acquire serving capabilities"
+            )
+        return None
     if isinstance(spec, RunSpecV4):
         if (spec.provider, spec.endpoint) == GEMINI_DECISIONS_ROUTE:
             from judgmentllm.providers.gemini_decisions import GeminiDecisionsAdapter
@@ -733,10 +748,7 @@ def validate_inputs(
 
     issues: tuple[ValidationIssue, ...] = ()
     try:
-        with (
-            _errors(),
-            tempfile.TemporaryDirectory(prefix="judgmentllm-validation-") as temporary,
-        ):
+        with _errors():
             spec = _checked_spec(spec_or_path)
             if (issue := bulk_execution_issue(spec)) is not None:
                 return InputValidationReport(
@@ -752,15 +764,20 @@ def validate_inputs(
                     total_issues=len(issues),
                     truncated=len(issues) > 100,
                 )
-            with prepare_run(
-                spec_or_path,
-                store=Path(temporary) / "store",
-                run_id="validation",
-                capabilities=profile,
-                exhaustive_rendering=exhaustive_rendering,
-                transport_context=_offline_context(spec),
-                _batch_adapter=_offline_batch_adapter(spec),
-            ) as prepared:
+            with (
+                tempfile.TemporaryDirectory(
+                    prefix="judgmentllm-validation-"
+                ) as temporary,
+                prepare_run(
+                    spec_or_path,
+                    store=Path(temporary) / "store",
+                    run_id="validation",
+                    capabilities=profile,
+                    exhaustive_rendering=exhaustive_rendering,
+                    transport_context=_offline_context(spec),
+                    _batch_adapter=_offline_batch_adapter(spec),
+                ) as prepared,
+            ):
                 sources = prepared.manifest.sources
                 return InputValidationReport(
                     valid=True,
@@ -813,21 +830,21 @@ def estimate_run(
     """Prepare once privately and derive exact counts without a task product."""
     from judgmentllm.cache_advisory import cache_advisory_report
 
-    with (
-        _errors(),
-        tempfile.TemporaryDirectory(prefix="judgmentllm-plan-") as temporary,
-    ):
+    with _errors():
         spec = _checked_spec(spec_or_path)
         _require_presentation(spec)
         profile = _profile(spec, capabilities)
-        with prepare_run(
-            spec_or_path,
-            store=Path(temporary) / "store",
-            run_id="plan",
-            capabilities=profile,
-            transport_context=_offline_context(spec),
-            _batch_adapter=_offline_batch_adapter(spec),
-        ) as prepared:
+        with (
+            tempfile.TemporaryDirectory(prefix="judgmentllm-plan-") as temporary,
+            prepare_run(
+                spec_or_path,
+                store=Path(temporary) / "store",
+                run_id="plan",
+                capabilities=profile,
+                transport_context=_offline_context(spec),
+                _batch_adapter=_offline_batch_adapter(spec),
+            ) as prepared,
+        ):
             manifest = prepared.manifest
             responses = sum(
                 s.record_count for s in manifest.sources if s.role == "response"
@@ -925,7 +942,9 @@ def estimate_run(
                 logical_tasks=responses * len(manifest.traits)
                 if spec.task_kind == "rubric"
                 else pairs,
-                requests=responses * len(manifest.trait_groups)
+                requests=manifest.batch_member_count
+                if isinstance(manifest, ExecutableRunManifestV15)
+                else responses * len(manifest.trait_groups)
                 if spec.task_kind == "rubric"
                 else pairs,
                 trait_groups=manifest.trait_groups,
@@ -1251,10 +1270,10 @@ async def aresume_run(
             run = repository.get_run(identifier)
             from judgmentllm.preparation import (
                 _load_manifest,  # pyright: ignore[reportPrivateUsage]
-                _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
+                preflight_run_write,  # pyright: ignore[reportPrivateUsage]
             )
 
-            _preflight_v12_write(repository, identifier)
+            preflight_run_write(repository, identifier)
             sealed = (
                 _load_manifest(repository, identifier, unsealed=False)
                 if run.manifest_sha256 is not None
@@ -1417,12 +1436,13 @@ def export_run_provenance(
     | BatchAuditReportV2
 ):
     """Publish the immutable companion selected by a run's sealed manifest."""
-    from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
     with _errors():
         identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):
         with ReadOnlyRepository(root) as repository:
+            preflight_run_write(repository, identifier)
             manifest = _load_manifest(repository, identifier, unsealed=False)
         if manifest.schema_version in (12, 13):
             from judgmentllm.native_batch import export_batch_provenance
@@ -1436,12 +1456,13 @@ def export_run_provenance(
 def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunStatus:
     """Cancel local scheduling for an idle run."""
     from judgmentllm.execution.cancellation import cancel_run as cancel_idle
-    from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
     with _errors():
         identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):
         with ReadOnlyRepository(root) as repository:
+            preflight_run_write(repository, identifier)
             batch = (
                 _load_manifest(repository, identifier, unsealed=False).schema_version
                 in (12, 13)

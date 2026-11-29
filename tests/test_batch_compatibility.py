@@ -927,6 +927,17 @@ def test_genuine_schema3_stays_byte_compatible_and_cannot_accept_batch(
         )
         response = next(prepared.iter_responses())
         assert next(prepared.iter_request_dependencies()).request.response == response
+    with pytest.raises(LifecycleError) as status_denied:
+        get_batch_status(run_id, store=root)
+    assert (
+        status_denied.value.category,
+        status_denied.value.message,
+        status_denied.value.retryable,
+    ) == (
+        "validation",
+        "configuration, source, or recovery inputs are invalid or incompatible",
+        False,
+    )
     combinations: tuple[
         tuple[Literal["jsonl", "csv"], Literal["canonical", "r"]], ...
     ] = (("jsonl", "canonical"), ("csv", "canonical"), ("csv", "r"))

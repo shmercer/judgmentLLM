@@ -9,7 +9,7 @@ from pathlib import Path
 from judgmentllm.persistence.models import ExecutionSummary
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
-from judgmentllm.preparation import _preflight_v12_write  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation import preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
 
 def cancel_owned(
@@ -74,7 +74,7 @@ def cancel_run(run_id: str, *, store: str | Path) -> ExecutionSummary:
     and invokes this same operation before releasing exclusive ownership.
     """
     with ReadOnlyRepository(store) as inspection:
-        _preflight_v12_write(inspection, run_id)
+        preflight_run_write(inspection, run_id)
     with Repository(store) as repository:
         ownership = ExecutorOwnership(repository, run_id)
         owner = ownership.acquire()

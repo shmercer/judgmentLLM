@@ -139,10 +139,12 @@ def register_commands(app: typer.Typer) -> None:
                 if _mock_supplied(ctx):
                     from judgmentllm.lifecycle import get_run
 
-                    if get_run(run, store=store).provider == "openai":
+                    provider = get_run(run, store=store).provider
+                    label = {"openai": "an OpenAI", "gemini": "a Gemini"}.get(provider)
+                    if label is not None:
                         raise LifecycleError(
                             "validation",
-                            "mock controls cannot configure an OpenAI Batch run",
+                            f"mock controls cannot configure {label} Batch run",
                         )
                 return result
 
