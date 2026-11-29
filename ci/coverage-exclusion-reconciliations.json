@@ -417,6 +417,52 @@
       ],
       "removed_excluded_lines": [],
       "reason": "Coverage parser lines for the type-only Batch preparation imports and guard."
+    },
+    {
+      "path": "src/judgmentllm/lifecycle.py",
+      "candidate_source_sha256": "9309d4fe4b3d68101819997324ced9fea11e937f87f1f144fe58e27b574cd0c3",
+      "historical_source_sha256": "309ce231298e6ccfe06c4768ae4f5d284b47bdd20765b1d8a014a5ff3c15bcf2",
+      "added_excluded_lines": [
+        107
+      ],
+      "removed_excluded_lines": [],
+      "reason": "Type-only import from execution.batch_exports."
+    },
+    {
+      "path": "src/judgmentllm/native_batch.py",
+      "candidate_source_sha256": "7c0183c5af7fb770b5282de676c01abad18b7c6fd225901bbd0fe3177794c354",
+      "historical_source_sha256": null,
+      "added_excluded_lines": [
+        56,
+        57,
+        58
+      ],
+      "removed_excluded_lines": [],
+      "reason": "Blank line, TYPE_CHECKING guard, and AnthropicBatchAdapter import."
+    },
+    {
+      "path": "src/judgmentllm/preparation/__init__.py",
+      "candidate_source_sha256": "dbad7b36ee7d9c318962497e6651bc8db09d148d3cf80f5591940c922f2a2357",
+      "historical_source_sha256": "812631443e70499a9cc0e99dc7e2276b0451dd66f59fd1cc9dfe8cbf9647709c",
+      "added_excluded_lines": [
+        103
+      ],
+      "removed_excluded_lines": [],
+      "reason": "BatchAdapter import inside TYPE_CHECKING."
+    },
+    {
+      "path": "src/judgmentllm/preparation/batch.py",
+      "candidate_source_sha256": "02375fb90811d29eb8ebf147112d7010d83432b0d643dd2def5aa4c9bbf1d269",
+      "historical_source_sha256": null,
+      "added_excluded_lines": [
+        50,
+        51,
+        52,
+        53,
+        54
+      ],
+      "removed_excluded_lines": [],
+      "reason": "Blank line, TYPE_CHECKING guard, and imports of SourceBuilder, PreparedRun, RequestDependency, and BatchAdapter."
     }
   ]
 }
