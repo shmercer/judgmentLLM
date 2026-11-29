@@ -268,6 +268,10 @@ class GeminiBatchShardV1(BatchShardV1):
     context: GeminiBatchContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+OpenAIBatchRole = Literal["output", "error"]
+OPENAI_BATCH_ROLES: tuple[OpenAIBatchRole, ...] = ("output", "error")
+
+
 class OpenAIBatchStatusV1(BatchStatusEvidenceV1):
     record_type: Literal["openai_batch_status_v1"] = "openai_batch_status_v1"
     input_file_id: ID
@@ -284,6 +288,29 @@ class OpenAIBatchStatusV1(BatchStatusEvidenceV1):
     ]
     output_file_id: ID | None
     error_file_id: ID | None
+    absent_roles: tuple[OpenAIBatchRole, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+
+    def file_for(self, role: OpenAIBatchRole) -> str | None:
+        return self.output_file_id if role == "output" else self.error_file_id
+
+    def knows_role(self, role: OpenAIBatchRole) -> bool:
+        return self.file_for(role) is not None or role in self.absent_roles
+
+    @model_validator(mode="after")
+    def explicit_absences(self) -> Self:
+        if self.absent_roles and (
+            self.state == "running"
+            or self.absent_roles
+            != tuple(
+                role
+                for role in OPENAI_BATCH_ROLES
+                if role in self.absent_roles and self.file_for(role) is None
+            )
+        ):
+            raise ValueError("invalid authoritative Batch source absence")
+        return self
 
 
 class OpenAIBatchReadyV1(EvidenceModel):
@@ -293,7 +320,7 @@ class OpenAIBatchReadyV1(EvidenceModel):
     shard_id: ID
     submission_id: ID
     source_id: SHA256
-    role: Literal["output", "error"]
+    role: OpenAIBatchRole
     status_sha256: SHA256
 
 
@@ -313,7 +340,7 @@ class OpenAIBatchSourceBindingV1(EvidenceModel):
         if (
             self.ready.submission_id != self.job.submission_id
             or self.ready.status_sha256 != bytes_digest(canonical_bytes(self.job))
-            or self.file_id != getattr(self.job, self.ready.role + "_file_id")
+            or self.file_id != self.job.file_for(self.ready.role)
             or self.job.state == "running"
         ):
             raise ValueError("result file differs from its accepted job/source")

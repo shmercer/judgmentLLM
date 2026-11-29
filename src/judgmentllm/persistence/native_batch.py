@@ -154,15 +154,28 @@ def stopped(repository: Repository, run_id: str, kind: str = "stop") -> bool:
 
 
 def rows(
-    repository: Repository, table: str, run_id: str, model: type[T]
+    repository: Repository,
+    table: str,
+    run_id: str,
+    model: type[T],
+    *,
+    accepted_only: bool = False,
 ) -> Iterator[T]:
     # Callers choose a static table; keyset pages never retain the run product.
     columns = {"batch_preparations": "ordinal", "batch_prepared_members": "position"}
     column = columns[table]
+    accepted = (
+        " AND EXISTS(SELECT 1 FROM submissions s WHERE s.run_id=p.run_id "
+        "AND s.batch_uid=p.shard_id AND s.certainty='accepted')"
+        if accepted_only
+        else ""
+    )
     after = -1
     while True:
         page = repository.connection.execute(
-            f"SELECT {column},record_json,receipt_sha256,shard_id FROM {table} WHERE run_id=? AND {column}>? ORDER BY {column} LIMIT 128",
+            f"SELECT p.{column},p.record_json,p.receipt_sha256,p.shard_id "
+            f"FROM {table} p WHERE p.run_id=? AND p.{column}>?{accepted} "
+            f"ORDER BY p.{column} LIMIT 128",
             (run_id, after),
         ).fetchall()
         if not page:
@@ -265,18 +278,15 @@ def detail(repository: Repository, run_id: str, shard_count: int) -> BatchDetail
     ).fetchone()
     protocol = context[0] if context is not None else None
     if protocol == "openai-native-batch-v1":
-        from judgmentllm.batch_models import OpenAIBatchReadyV1
-        from judgmentllm.execution.openai_batch import collection_summary, source_done
+        from judgmentllm.execution.openai_batch import (
+            collection_summary,
+            ready_sources,
+            source_done,
+        )
 
-        ready = [
-            OpenAIBatchReadyV1.model_validate_json(row[0])
-            for row in connection.execute(
-                "SELECT record_json FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id LIKE 'openai-ready:%'",
-                (run_id,),
-            )
-        ]
+        ready = list(ready_sources(repository, run_id))
         unread_sources = len(ready) < 2 * accepted or any(
-            not source_done(repository, run_id, source.source_id) for source in ready
+            not source_done(repository, run_id, source) for source in ready
         )
         collection = collection_summary(repository, run_id)
         unread_sources |= bool(collection.failed_sources or collection.prelude_failed)

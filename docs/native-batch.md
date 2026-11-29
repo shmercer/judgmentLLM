@@ -182,6 +182,59 @@ rewrites that cut. The current run can independently require recovery. Read CSV
 companion columns as characters and decode every cell with jsonlite; this
 preserves nulls, nested vectors and leading-zero IDs.
 
+### Wait for accepted jobs
+
+`batch collect --wait` and `collect_batch(..., wait=True)` (also
+`acollect_batch`) poll already accepted jobs and collect their admitted results
+under one owner lock. The waiter checks for ready sources before each polling
+round and ends polling as soon as a job first becomes terminal or its read
+reveals another source role. It processes at most one present source per
+invocation, including a present empty file. The wait interval must be positive
+and defaults to 1 second. `--max-polls` defaults to 30 for wait and accepts lower
+positive limits. The deadline defaults to 30 seconds. Existing row, source
+size, I/O and privacy limits apply throughout the invocation.
+
+The monotonic deadline starts when the collection service enters, before
+opening the run. It applies both at dispatch and when each read returns.
+A response from the last admitted step can settle its proof if it arrives in
+time. Late status, EOF and final metadata cannot advance durable proof. The
+waiter drains and closes owned reads before releasing the lock, so cleanup may
+outlast the deadline. Caller cancellation propagates after cleanup, including
+when closing the reader raises an I/O error.
+
+Wait uses only verified, already projected job acceptance and the existing
+status and source readers. It rejects scientific retry arguments. It skips
+operation reconciliation, interrupted stop replay, submission, cancellation and
+retry recovery. The durable writes are read evidence and its local projections.
+An unfinished acceptance, unknown source, pending EOF, missing member outcome
+or local timeout returns partial with exit 3. A provider terminal failure can
+still leave member outcomes missing. A durable integrity or collection failure
+returns exit 1 even when other work remains pending. A later invocation uses
+the original job IDs, source bindings and cursors.
+
+The existing OpenAI reserve includes steps spent polling earlier in the wait.
+An unfit source stays pending before content admission. An already recorded
+admission remains part of that source's durable no-progress limit.
+
+Each adapter must bind status and sources to the original accepted handle and
+identify present, authoritatively absent and unknown sources. It must prove
+present sources with retained, associated EOF evidence before declaring local
+settlement. The mock uses indexed streams, including real EOF for empty
+streams. OpenAI uses screened terminal status and Files bindings. A supplied
+file ID or explicit null establishes that role independently, including on
+ordinary status refresh. An omitted role stays unknown unless earlier evidence
+already established it. A later read of the same accepted terminal job can
+resolve unknown roles while retaining the earlier verified bindings. A legacy
+null with no recorded authority stays unknown. An OpenAI file requires a
+retained cursor backed by the accepted source binding, the actual byte count,
+iterator EOF and final matching metadata. A hash-only cursor fails integrity
+verification.
+
+When the reviewed Anthropic adapter from #84 is available on the integration
+base, add its reserve regression with poll steps consumed before collection.
+Prove that an unfit read remains pending before content admission and a fresh
+wait recovers the same accepted source with adequate bounds.
+
 ## Contract-first acceptance
 
 | Boundary | Required synthetic evidence |

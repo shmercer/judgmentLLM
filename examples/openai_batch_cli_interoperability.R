@@ -23,7 +23,12 @@ for (case in list(c("openai-batch-responses-full", "responses", "full"), c("open
   old_bytes <- readBin(old_path, "raw", n = file.info(old_path)$size)
   openai_cli(c("batch", "status", selection))
   openai_cli(c("batch", "resume", selection), 3L)
-  openai_cli(c("batch", "resume", selection))
+  if (identical(case[[2L]], "chat.completions")) {
+    waited <- openai_cli(c("batch", "collect", selection, "--wait", "--poll-interval-seconds", "1"))
+    stopifnot(!waited$data$batch$recovery_required)
+  } else {
+    openai_cli(c("batch", "resume", selection))
+  }
   final <- openai_cli(c("results", "provenance", selection))$data
   checked <- check_openai_batch_audit(final$manifest_path, case[[2L]], case[[3L]])
   stopifnot(length(checked$members) == 2L, length(checked$results) == if (case[[2L]] == "responses") 4L else 2L,

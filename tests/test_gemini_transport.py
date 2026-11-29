@@ -1816,6 +1816,7 @@ def test_gemini_v15_mutations_reject_before_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
     from test_batch_compatibility import _edit_v12_row
+    from test_cli_lifecycle import control
     from test_preparation_recovery import interrupt_at
 
     from judgmentllm.decisions.provenance import export_decisions_provenance
@@ -1887,14 +1888,25 @@ def test_gemini_v15_mutations_reject_before_writer(
         lifecycle.export_run_results,
         lifecycle.export_run_provenance,
     )
+    invalid_marker = state in {"marker-conflict", "marker-missing"}
+    category = "execution" if invalid_marker else "unsupported_capability"
     for operation in operations:
         with pytest.raises(LifecycleError) as rejected:
             operation("001", store=store)
-        assert rejected.value.category == (
-            "execution"
-            if state in {"marker-conflict", "marker-missing"}
-            else "unsupported_capability"
-        )
+        assert rejected.value.category == category
+    wait_denied, _ = control(
+        ["batch", "collect", "--run", "001", "--store", str(store), "--wait"],
+        1 if invalid_marker else 2,
+    )
+    assert wait_denied["command"] == "batch collect"
+    assert wait_denied["status"] == "error"
+    assert wait_denied["run_id"] == "001"
+    assert wait_denied["error"]["category"] == category
+    assert wait_denied["error"]["message"] == (
+        "durable run integrity or storage operation failed"
+        if invalid_marker
+        else "Gemini Batch is limited to offline preparation"
+    )
     for operation in (cancel_idle, export_decisions_provenance):
         with pytest.raises((LifecycleError, PreparationError)):
             operation("001", store=store)

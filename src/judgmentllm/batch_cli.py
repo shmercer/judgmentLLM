@@ -9,11 +9,13 @@ from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchLimitsV1,
     BatchMockOptions,
+    BatchRunStatusV1,
 )
 from judgmentllm.cli_controls import LifecycleGroup, perform
 from judgmentllm.config import load_run_spec
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
 from judgmentllm.native_batch import (
+    BatchContinuationV1,
     cancel_batch,
     collect_batch,
     get_batch_status,
@@ -68,8 +70,21 @@ def register_commands(app: typer.Typer) -> None:
         mock_no_reconciliation: Annotated[bool, typer.Option()] = False,
         mock_no_retrieval: Annotated[bool, typer.Option()] = False,
         mock_max_members: Annotated[int, typer.Option(min=1)] = 1000,
+        wait: Annotated[
+            bool,
+            typer.Option(
+                "--wait", help="Wait for accepted jobs and collect one source."
+            ),
+        ] = False,
         deadline_seconds: Annotated[float, typer.Option(min=0)] = 30,
-        max_polls: Annotated[int, typer.Option(min=1)] = 1,
+        poll_interval_seconds: Annotated[
+            float,
+            typer.Option(min=0, help="Positive interval between wait polling rounds."),
+        ] = 1,
+        max_polls: Annotated[
+            int | None,
+            typer.Option(min=1, help="Polling rounds (up to 30 with --wait)."),
+        ] = None,
         max_io_steps: Annotated[int, typer.Option(min=1)] = 1024,
         max_result_rows: Annotated[int, typer.Option(min=1)] = 128,
         retry_task: Annotated[list[str] | None, typer.Option("--retry-task")] = None,
@@ -80,6 +95,25 @@ def register_commands(app: typer.Typer) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if wait and name != "collect":
+                raise LifecycleError("validation", "--wait requires batch collect")
+            interval_source = ctx.get_parameter_source("poll_interval_seconds")
+            if (
+                not wait
+                and interval_source is not None
+                and interval_source.name == "COMMANDLINE"
+            ):
+                raise LifecycleError(
+                    "validation", "--poll-interval-seconds requires --wait"
+                )
+            if wait and any(
+                source is not None and source.name == "COMMANDLINE"
+                for field in ("retry_task", "retry_id", "allow_completed")
+                for source in (ctx.get_parameter_source(field),)
+            ):
+                raise LifecycleError(
+                    "validation", "batch wait cannot accept retry options"
+                )
             if retry_task:
                 if name != "resume" or retry_id is None:
                     raise LifecycleError(
@@ -116,16 +150,18 @@ def register_commands(app: typer.Typer) -> None:
 
             perform(local_status)
             return
-        function = {
-            "submit": submit_batch,
-            "status": poll_batch,
-            "collect": collect_batch,
-            "resume": resume_batch,
-            "cancel": cancel_batch,
-        }[str(name)]
-        perform(
-            lambda: function(
-                run,
+
+        def run_control() -> BatchRunStatusV1:
+            retry = retry_selection()
+            options = BatchControlOptionsV1(
+                deadline_seconds=deadline_seconds,
+                poll_interval_seconds=poll_interval_seconds,
+                max_io_steps=max_io_steps,
+                max_result_rows=max_result_rows,
+            )
+            if max_polls is not None:
+                options = options.model_copy(update={"max_polls": max_polls})
+            arguments = BatchContinuationV1(
                 store=store,
                 spec=load_run_spec(config) if config else None,
                 use_frozen_snapshot=use_frozen_snapshot,
@@ -138,16 +174,20 @@ def register_commands(app: typer.Typer) -> None:
                 )
                 if _mock_supplied(ctx)
                 else None,
-                options=BatchControlOptionsV1(
-                    deadline_seconds=deadline_seconds,
-                    max_polls=max_polls,
-                    max_io_steps=max_io_steps,
-                    max_result_rows=max_result_rows,
-                ),
-                retry=retry_selection(),
-            ),
-            processing=True,
-        )
+                options=options,
+                retry=retry,
+            )
+            if name == "collect":
+                return collect_batch(run, wait=wait, **arguments)
+            function = {
+                "submit": submit_batch,
+                "status": poll_batch,
+                "resume": resume_batch,
+                "cancel": cancel_batch,
+            }[str(name)]
+            return function(run, **arguments)
+
+        perform(run_control, processing=True)
 
     for name in ("submit", "status", "collect", "resume", "cancel"):
         group.command(name)(control)
