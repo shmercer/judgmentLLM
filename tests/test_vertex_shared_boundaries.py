@@ -118,6 +118,25 @@ def test_offline_public_validation_keeps_generation_errors_actionable(
         lifecycle.estimate_run(spec)
 
 
+def test_vertex_estimate_rejects_native_batch_before_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = production_spec(tmp_path / "inputs", explanations=False)
+    spec.execution = spec.execution.model_copy(update={"mode": "batch_native"})
+
+    def unexpected_client(*args: object, **kwargs: object) -> None:
+        pytest.fail("Vertex Batch estimate attempted client creation")
+
+    monkeypatch.setattr(
+        "judgmentllm.providers.vertex._protected_client", unexpected_client
+    )
+    with pytest.raises(
+        lifecycle.LifecycleError, match=r"Vertex.*execution\.mode"
+    ) as raised:
+        lifecycle.estimate_run(spec)
+    assert raised.value.category == "unsupported_capability"
+
+
 def test_vertex_rendering_cannot_gain_historical_mock_authority(tmp_path: Path) -> None:
     from judgmentllm.config import RunSpec
     from judgmentllm.output_contracts import generate_output_schema
