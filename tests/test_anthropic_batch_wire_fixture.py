@@ -217,6 +217,25 @@ def test_batch_wire_rejects_configured_sampling_before_sdk(
     )
 
 
+def test_batch_wire_requires_native_format_before_sdk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec, request = _candidate(tmp_path)
+    text = RunSpecV3.model_validate(
+        dict(spec) | {"prompt": {"structured_output": "text"}}
+    )
+
+    def unexpected_sdk() -> None:
+        pytest.fail("out-of-scope wire fixture reached SDK readiness")
+
+    monkeypatch.setattr(transport, "require_sdk", unexpected_sdk)
+    with pytest.raises(ValueError) as raised:
+        AnthropicBatchWireFixture.compile(text, request, prompt=PROMPT)
+    assert raised.value.args == (
+        "Anthropic Batch wire fixture requires V3 native Messages",
+    )
+
+
 def test_historical_v14_reconstructs_original_batch_bytes(tmp_path: Path) -> None:
     config = write_case(tmp_path, capture="full", count=1)
     store = tmp_path / "store"
