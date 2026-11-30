@@ -1,4 +1,45 @@
 {
   "schema_version": 1,
-  "entries": []
+  "entries": [
+    {
+      "scope_sha256": "67741acd427bf0de1c6c6dd60623033182e46c43d8260a72b29e3fca0f1da294",
+      "path": "src/judgmentllm/execution/anthropic_batch.py",
+      "lines": [
+        835,
+        836
+      ],
+      "arcs": [
+        [
+          831,
+          835
+        ]
+      ],
+      "classification": "redundant",
+      "justification": "The supported Anthropic collect and resume path starts with a fresh zero row counter and positive quota. The sole caller selects at most one collection per invocation, so no spent counter enters collection. Replayed rows do not consume quota. Each newly committed delimited row reaches the identical check before the loop can iterate; a buffered EOF row exits the loop, and failures unwind through cleanup. The named tests assert a bounded partial invocation, durable resume without duplicate submission, and complete results at both a one-row quota and the default limit.",
+      "test_nodeids": [
+        "tests/test_anthropic_batch.py::test_exact_local_source_and_record_limits_replay_over_default_quota",
+        "tests/test_anthropic_batch.py::test_success_mixed_replay_and_http_provenance[full]"
+      ]
+    },
+    {
+      "scope_sha256": "67741acd427bf0de1c6c6dd60623033182e46c43d8260a72b29e3fca0f1da294",
+      "path": "src/judgmentllm/execution/batch_exports.py",
+      "lines": [
+        752
+      ],
+      "arcs": [
+        [
+          751,
+          752
+        ]
+      ],
+      "classification": "redundant",
+      "justification": "The private helper has one caller: named audit reopen for a validated Anthropic V14 run. That caller selects and strictly decodes the V3 manifest and verifies its retained canonical bytes before invoking the helper; missing, wrong-version, or mismatched bundle evidence fails before use. Other run versions do not enter this helper. The named tests assert integer-only V3 decoding, rejection of damaged retained diagnostic evidence, and exact round-trip of the named audit bundle.",
+      "test_nodeids": [
+        "tests/test_anthropic_batch.py::test_audit_v3_codecs_require_integer_versions",
+        "tests/test_anthropic_batch.py::test_named_audit_reopen_verifies_retained_diagnostic_body",
+        "tests/test_anthropic_batch.py::test_success_mixed_replay_and_http_provenance[full]"
+      ]
+    }
+  ]
 }
