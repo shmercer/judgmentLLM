@@ -2023,6 +2023,7 @@
       "tests/test_anthropic_sdk_adapter.py",
       "tests/test_anthropic_transport.py",
       "tests/test_cache_policy.py",
+      "tests/test_gemini_transport.py",
       "tests/test_native_other_providers.py",
       "tests/test_native_preseal_validation.py",
       "tests/test_native_schema_privacy.py",
@@ -2032,6 +2033,7 @@
       "tests/test_bulk_live_sdk.py"
     ],
     "gemini": [
+      "tests/test_batch_execution_rejections.py",
       "tests/test_decisions_installed_parity.py",
       "tests/test_gemini_authority_compatibility.py",
       "tests/test_gemini_boundaries.py",
