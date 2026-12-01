@@ -414,7 +414,10 @@ def export_batch_audit(
                     )
             if anthropic:
                 _verify_named_http_diagnostics(
-                    inspection, store, manifest.capture, bundle
+                    inspection,
+                    store,
+                    manifest.capture,
+                    cast(BatchAuditManifestV3, bundle),
                 )
             return report(inspection, store, bundle)
     job_model = (
@@ -746,10 +749,8 @@ def _verify_named_http_diagnostics(
     repository: Repository,
     store: ArtifactStore,
     capture: str,
-    bundle: BatchAuditManifestV1,
+    bundle: BatchAuditManifestV3,
 ) -> None:
-    if not isinstance(bundle, BatchAuditManifestV3):
-        raise IntegrityError("Anthropic Batch audit manifest differs")
     for sequence, entity, digest, raw in repository.connection.execute(
         "SELECT fact_seq,entity_id,receipt_sha256,record_json FROM batch_facts "
         "WHERE run_id=? AND kind='status' AND entity_id LIKE 'anthropic-http:%' AND fact_seq<=?",

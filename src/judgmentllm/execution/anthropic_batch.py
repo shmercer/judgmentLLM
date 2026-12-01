@@ -828,12 +828,6 @@ class AnthropicBatchSession(BatchSession):
 
         try:
             while True:
-                if (
-                    position >= target
-                    and self.budget.result_rows >= self.budget.options.max_result_rows
-                ):
-                    close_code = "row_quota"
-                    return
                 try:
                     chunk = await self.budget.call(lambda: anext(stream))
                 except StopAsyncIteration:
