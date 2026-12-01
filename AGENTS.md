@@ -8,6 +8,14 @@ Before changing tests, fixtures/helpers, pytest configuration or CI metadata, re
 the authoritative [verification policy](docs/ci-optimization.md) and
 [testing guide](docs/testing-guide.md).
 
+Use the [JudgmentLLM validation skill](.agents/skills/judgmentllm-validate/SKILL.md)
+for focused validation, coverage diagnosis, or CI triage. For native Batch
+contract work, also use the [Batch contract skill](.agents/skills/judgmentllm-batch-contract/SKILL.md).
+Make the smallest complete change that satisfies the request. Check affected
+callers and normal entry points, and reuse existing helpers and fixtures when
+they preserve the contract. Run every applicable check the protected plan
+requires and keep its acceptance gates intact.
+
 ## Implementation principles
 
 1. Prefer simple, readable Python and small cohesive modules over complex abstractions. Do not introduce LangChain, LiteLLM, or a broad LLM framework.
