@@ -16,10 +16,19 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from shutil import copytree
 from typing import Any, Literal, cast, get_type_hints
 
 import pytest
-from gemini_batch_sdk_probe import StreamTrace, streamed_fixture
+from gemini_batch_sdk_probe import (
+    AuthorityEvent,
+    AuthorityFixture,
+    AuthorityReadFixture,
+    AuthorityStore,
+    StreamTrace,
+    authority_events,
+    streamed_fixture,
+)
 from gemini_fixture import batch_preparation_case, case, wire_for
 from test_batch_compatibility import HistoricalCopy
 from test_batch_compatibility import historical_copy as historical_copy
@@ -46,6 +55,8 @@ from judgmentllm._gemini_batch_wire import (
 from judgmentllm.batch_models import (
     BatchLimitsV1,
     BatchMockOptions,
+    BatchOperationReceiptV1,
+    BatchShardV1,
     GeminiBatchContextV1,
     GeminiBatchShardV1,
 )
@@ -701,6 +712,335 @@ def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
     from httpx2 import Response
 
     assert get_type_hints(read_body)["response"] is Response
+    _check_batch_receipt_authority(tmp_path / "authority", probe, env)
+
+
+def _authority_snapshot(root: Path) -> dict[str, bytes | None]:
+    # Keep directory entries and every file, including WAL and SHM sidecars.
+    return {
+        path.relative_to(root).as_posix(): None if path.is_dir() else path.read_bytes()
+        for path in root.rglob("*")
+    }
+
+
+def _check_batch_receipt_authority(
+    directory: Path, probe: Path, env: dict[str, str]
+) -> None:
+    from test_batch_compatibility import _edit_v12_row
+    from test_native_batch import batch_spec
+
+    from judgmentllm.execution.native_batch import BatchSession
+    from judgmentllm.persistence.native_batch import latest, read_reference
+
+    directory.mkdir()
+    child_env = env | {key: str(directory) for key in ("TEMP", "TMP", "TMPDIR")}
+
+    def child(
+        mode: Literal["authority-produce", "authority-read", "authority-repair"],
+        fixture: AuthorityFixture,
+        diagnostic: str | None = None,
+    ) -> list[AuthorityEvent]:
+        before = authority_events(fixture)
+        config = directory / "fixture.json"
+        config.write_bytes(canonical_bytes(fixture))
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(probe), mode, str(config)],
+            capture_output=True,
+            cwd=directory,
+            env=child_env,
+            timeout=30,
+            check=False,
+        )
+        assert result.returncode == (0 if diagnostic is None else 2), (
+            result.stderr.decode("utf-8", errors="replace")
+        )
+        assert result.stdout == b""
+        assert result.stderr.decode("utf-8").splitlines() == (
+            [] if diagnostic is None else [diagnostic]
+        )
+        after = authority_events(fixture)
+        assert after[: len(before)] == before
+        return after[len(before) :]
+
+    def selected_store(
+        root: Path, run_id: str, model: type[BatchShardV1]
+    ) -> tuple[AuthorityStore, BatchShardV1]:
+        with ReadOnlyRepository(root, preserve_files=True) as inspection:
+            (shard,) = rows(inspection, "batch_preparations", run_id, model)
+            return {
+                "root": str(root),
+                "run_id": run_id,
+                "shard_id": shard.shard_id,
+                "manifest_sha256": inspection.get_manifest(run_id).artifact.sha256,
+            }, shard
+
+    def prepare_seal(run_id: str) -> tuple[AuthorityStore, GeminiBatchShardV1]:
+        root = directory / ("v15-" + run_id)
+        spec = batch_preparation_case(directory / ("inputs-" + run_id))
+        native_batch.prepare_batch(spec, store=root, run_id=run_id)
+        seal, shard = selected_store(root, run_id, GeminiBatchShardV1)
+        assert isinstance(shard, GeminiBatchShardV1)
+        assert shard.member_count == 2 and shard.context.model == "synthetic-batch"
+        return seal, shard
+
+    journal_spec = batch_spec(directory / "mock", responses=1)
+
+    def produce(
+        name: str,
+        seal: AuthorityStore,
+        *,
+        model: str = "models/synthetic-batch",
+        lost: bool = False,
+    ) -> AuthorityReadFixture:
+        root = directory / name
+        native_batch.prepare_batch(journal_spec, store=root, run_id=name)
+        journal, _ = selected_store(root, name, BatchShardV1)
+        fixture: AuthorityFixture = {
+            "journal": journal,
+            "seal": seal,
+            "producer": name,
+            "ledger": str(directory / (name + ".jsonl")),
+            "create_model": model,
+            "lose_create_ack": lost,
+        }
+        child("authority-produce", fixture)
+        with ReadOnlyRepository(root, preserve_files=True) as inspection:
+            assert inspection.get_owner(name) is None
+            upload, create = inspection.connection.execute(
+                "SELECT kind,instance_id FROM batch_operations WHERE run_id=? "
+                "AND shard_id=? AND sequence=1 ORDER BY rowid",
+                (name, journal["shard_id"]),
+            ).fetchall()
+            assert (upload["kind"], create["kind"]) == ("upload", "create")
+            current = inspection.get_submission(name, create["instance_id"])
+            assert (current.state, current.certainty, current.remote_id) == (
+                "submitting",
+                "unknown",
+                None,
+            )
+            assert (
+                latest(
+                    inspection,
+                    name,
+                    "operation",
+                    create["instance_id"],
+                    BatchOperationReceiptV1,
+                )
+                is None
+            )
+        return {
+            **fixture,
+            "upload_instance": upload["instance_id"],
+            "create_instance": create["instance_id"],
+        }
+
+    def read(
+        fixture: AuthorityReadFixture,
+        *,
+        job_name: str | None = None,
+        diagnostic: str | None = None,
+    ) -> None:
+        roots = [Path(fixture[part]["root"]) for part in ("journal", "seal")]
+        before = [_authority_snapshot(root) for root in roots]
+        events = child("authority-read", fixture, diagnostic)
+        assert [_authority_snapshot(root) for root in roots] == before
+        if diagnostic is not None:
+            assert events == []
+            return
+        assert job_name is not None
+        (forward,) = events
+        assert forward["event"] == "forward" and forward["phase"] == "read"
+        assert forward["instance_id"] == fixture["create_instance"]
+        assert (forward["method"], forward["url"], forward["body_length"]) == (
+            "GET",
+            "https://gemini-batch.invalid/v1beta/" + job_name,
+            0,
+        )
+        assert forward["body_sha256"] == bytes_digest(b"")
+
+    seal, shard = prepare_seal("001")
+    donor_seal, donor_shard = prepare_seal("002")
+    original = produce("original", seal)
+    donor = produce("donor", donor_seal)
+    wrong_model = produce("wrong-model", seal, model="models/synthetic-other")
+    lost = produce("lost", seal, lost=True)
+
+    def acknowledgments(fixture: AuthorityReadFixture, payload: str) -> tuple[str, str]:
+        events = authority_events(fixture)
+        start, finalize, create = [
+            event
+            for event in events
+            if event["event"] == "forward" and event["phase"] == "produce"
+        ]
+        assert [
+            (event["method"], event["url"]) for event in (start, finalize, create)
+        ] == [
+            ("POST", "https://gemini-batch.invalid/upload/v1beta/files"),
+            ("POST", "https://gemini-batch.invalid/upload-fixture"),
+            (
+                "POST",
+                "https://gemini-batch.invalid/v1beta/"
+                + fixture["create_model"]
+                + ":batchGenerateContent",
+            ),
+        ]
+        assert finalize["body_sha256"] == payload
+        names = [
+            (event["instance_id"], event["name"])
+            for event in events
+            if event["event"] == "ack"
+        ]
+        (upload_instance, file_name), (create_instance, job_name) = names
+        assert (upload_instance, create_instance) == (
+            fixture["upload_instance"],
+            fixture["create_instance"],
+        )
+        return file_name, job_name
+
+    assert shard.input.sha256 != donor_shard.input.sha256
+    assert original["create_model"] == donor["create_model"]
+    original_file, original_job = acknowledgments(original, shard.input.sha256)
+    donor_file, donor_job = acknowledgments(donor, donor_shard.input.sha256)
+    assert original_file != donor_file and original_job != donor_job
+    read(original, job_name=original_job)
+    read(donor, job_name=donor_job)
+    read(
+        {**donor, "seal": seal},
+        diagnostic="Gemini Batch upload differs from the V15 shard",
+    )
+    acknowledgments(wrong_model, shard.input.sha256)
+    read(
+        wrong_model,
+        diagnostic="Gemini Batch create URL model differs from the V15 seal",
+    )
+
+    corrupt = directory / "crosswalk"
+    copytree(seal["root"], corrupt)
+    crosswalk = (
+        "SELECT position,attempt_id FROM batch_members WHERE run_id=? "
+        "AND batch_uid=? ORDER BY position"
+    )
+    binding = (seal["run_id"], shard.shard_id)
+    with Repository(corrupt) as writer:
+        first, second = [
+            tuple(row) for row in writer.connection.execute(crosswalk, binding)
+        ]
+        assert (first[0], second[0]) == (0, 1)
+        _edit_v12_row(
+            writer,
+            "batch_members_no_update",
+            "UPDATE batch_members SET position=2 WHERE run_id=? AND batch_uid=? AND position=1",
+            binding,
+        )
+        assert [
+            tuple(row) for row in writer.connection.execute(crosswalk, binding)
+        ] == [first, (2, second[1])]
+        assert writer.connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    with ReadOnlyRepository(corrupt, preserve_files=True) as inspection:
+        artifact = ArtifactStore(inspection.run_directory(seal["run_id"]), create=False)
+        assert bytes_digest(artifact.read(shard.input)) == shard.input.sha256
+    assert {
+        path: data
+        for path, data in _authority_snapshot(corrupt).items()
+        if not path.startswith("registry.sqlite3")
+    } == {
+        path: data
+        for path, data in _authority_snapshot(Path(seal["root"])).items()
+        if not path.startswith("registry.sqlite3")
+    }
+    read(
+        {**original, "seal": {**seal, "root": str(corrupt)}},
+        diagnostic="Gemini Batch shard crosswalk differs from its members",
+    )
+
+    repaired = directory / "repaired"
+    copytree(original["journal"]["root"], repaired)
+    repaired_fixture: AuthorityReadFixture = {
+        **original,
+        "journal": {**original["journal"], "root": str(repaired)},
+    }
+    assert child("authority-repair", repaired_fixture) == []
+    run_id, instance = original["journal"]["run_id"], original["create_instance"]
+    reference = BatchSession.receipt_reference(instance)
+
+    def repaired_evidence() -> tuple[Path, BatchOperationReceiptV1, bytes]:
+        with ReadOnlyRepository(repaired, preserve_files=True) as inspection:
+            assert inspection.get_owner(run_id) is None
+            submission = inspection.get_submission(run_id, instance)
+            assert (submission.state, submission.certainty, submission.remote_id) == (
+                "acknowledged",
+                "accepted",
+                original_job,
+            )
+            fact = latest(
+                inspection,
+                run_id,
+                "operation",
+                instance,
+                BatchOperationReceiptV1,
+                require_retained=True,
+            )
+            assert fact is not None and fact.outcome == "accepted"
+            assert fact.remote_id == original_job
+            store = ArtifactStore(inspection.run_directory(run_id), create=False)
+            identity = inspection.get_artifact(
+                run_id, bytes_digest(canonical_bytes(fact))
+            )
+            return store.reference_path(reference), fact, store.read(identity)
+
+    retained = repaired_evidence()
+    named, fact, raw = retained
+    assert named.read_bytes() == raw == canonical_bytes(fact)
+    read(repaired_fixture, job_name=original_job)
+
+    conflicting = directory / "shard-remote-id"
+    copytree(repaired, conflicting)
+    with Repository(conflicting) as writer:
+        changes = writer.connection.total_changes
+        writer.connection.execute(
+            "UPDATE batches SET remote_id=? WHERE run_id=? AND batch_uid=? AND remote_id=?",
+            (donor_job, run_id, original["journal"]["shard_id"], original_job),
+        )
+        assert writer.connection.total_changes == changes + 1
+    read(
+        {
+            **repaired_fixture,
+            "journal": {**repaired_fixture["journal"], "root": str(conflicting)},
+        },
+        diagnostic="Gemini Batch shard remote ID differs from its create projection",
+    )
+
+    without_reference = _authority_snapshot(repaired)
+    assert without_reference.pop(named.relative_to(repaired).as_posix()) == raw
+    named.unlink()
+    assert repaired_evidence() == retained
+    assert _authority_snapshot(repaired) == without_reference
+    missing = "Named Gemini Batch create receipt is missing"
+    read(repaired_fixture, diagnostic=missing)
+
+    with ReadOnlyRepository(lost["journal"]["root"], preserve_files=True) as inspection:
+        assert (
+            read_reference(
+                inspection,
+                lost["journal"]["run_id"],
+                BatchSession.receipt_reference(lost["create_instance"]),
+                BatchOperationReceiptV1,
+            )
+            is None
+        )
+    read(lost, diagnostic=missing)
+    for fixture, expected_reads in (
+        (original, 2),
+        (donor, 1),
+        (wrong_model, 0),
+        (lost, 0),
+    ):
+        forwards = [
+            event for event in authority_events(fixture) if event["event"] == "forward"
+        ]
+        assert [(event["phase"], event["method"]) for event in forwards] == [
+            ("produce", "POST")
+        ] * 3 + [("read", "GET")] * expected_reads
 
 
 _WIRE_JOB = "batches/Synthetic_Job"
