@@ -29,7 +29,8 @@
     "tests/test_vertex_qualification_execution.py::test_concurrent_guards_cannot_consume_the_same_allocation_twice",
     "tests/test_vertex_qualification_execution.py::test_guard_token_duplicate_and_ledger_reset_cannot_replenish",
     "tests/test_vertex_qualification_execution.py::test_authorization_before_credentials_or_clients",
-    "tests/test_cache_policy.py"
+    "tests/test_cache_policy.py",
+    "tests/test_anthropic_batch.py"
   ],
   "mandatory_smoke": [
     "tests/test_persistence_hashing.py::test_scalar_subclasses_do_not_bypass_canonical_validation",
@@ -57,6 +58,32 @@
     "tests/test_vertex_lifecycle.py::test_missing_credentials_fail_before_store_or_submission"
   ],
   "modules": {
+    "tests/test_anthropic_batch.py": {
+      "cost": "heavy",
+      "domain": "provider-sdk",
+      "platforms": [
+        "linux",
+        "win32",
+        "darwin"
+      ],
+      "reason": "Locked SDK transport, bounded raw replay, private HTTP evidence, and real restart and WAL recovery across native OS paths; exact-limit replay uses the serial partition"
+    },
+    "tests/test_anthropic_batch_r.py": {
+      "cost": "process",
+      "domain": "r-interface",
+      "platforms": [],
+      "reason": "Actual local R/jsonlite parses Python-produced full and minimal audit 3 without provider access"
+    },
+    "tests/test_anthropic_batch_wire_fixture.py": {
+      "cost": "io",
+      "domain": "provider-sdk",
+      "platforms": [
+        "linux",
+        "win32",
+        "darwin"
+      ],
+      "reason": "Pinned Anthropic Batch SDK wire and historical V14 reconstruction with offline fixtures"
+    },
     "tests/test_anthropic_cancellation.py": {
       "cost": "io",
       "domain": "provider-sdk",
@@ -1982,6 +2009,9 @@
   },
   "providers": {
     "anthropic": [
+      "tests/test_anthropic_batch.py",
+      "tests/test_anthropic_batch_r.py",
+      "tests/test_anthropic_batch_wire_fixture.py",
       "tests/test_anthropic_cancellation.py",
       "tests/test_anthropic_diagnostics.py",
       "tests/test_anthropic_integrity.py",
@@ -1993,6 +2023,7 @@
       "tests/test_anthropic_sdk_adapter.py",
       "tests/test_anthropic_transport.py",
       "tests/test_cache_policy.py",
+      "tests/test_gemini_transport.py",
       "tests/test_native_other_providers.py",
       "tests/test_native_preseal_validation.py",
       "tests/test_native_schema_privacy.py",
@@ -2002,6 +2033,7 @@
       "tests/test_bulk_live_sdk.py"
     ],
     "gemini": [
+      "tests/test_batch_execution_rejections.py",
       "tests/test_decisions_installed_parity.py",
       "tests/test_gemini_authority_compatibility.py",
       "tests/test_gemini_boundaries.py",
@@ -2162,6 +2194,7 @@
     "src/judgmentllm/_lifecycle_store.py",
     "src/judgmentllm/_verification.py",
     "src/judgmentllm/anthropic_assessment.py",
+    "src/judgmentllm/anthropic_batch_transport.py",
     "src/judgmentllm/anthropic_diagnostics.py",
     "src/judgmentllm/anthropic_prompts.py",
     "src/judgmentllm/anthropic_qualification.py",
@@ -2195,6 +2228,7 @@
     "src/judgmentllm/evidence/scope.py",
     "src/judgmentllm/evidence/usage.py",
     "src/judgmentllm/execution/__init__.py",
+    "src/judgmentllm/execution/anthropic_batch.py",
     "src/judgmentllm/execution/cancellation.py",
     "src/judgmentllm/execution/core.py",
     "src/judgmentllm/execution/durable_evidence.py",
@@ -2351,7 +2385,9 @@
     "src/judgmentllm/openai_batch_transport.py",
     "src/judgmentllm/providers/openai_batch.py",
     "src/judgmentllm/providers/openai_batch_diagnostics.py",
-    "src/judgmentllm/providers/openai_batch_response.py"
+    "src/judgmentllm/providers/openai_batch_response.py",
+    "src/judgmentllm/providers/anthropic_batch.py",
+    "src/judgmentllm/providers/anthropic_batch_response.py"
   ],
   "smoke": [
     "tests/test_persistence_hashing.py::test_scalar_subclasses_do_not_bypass_canonical_validation",
@@ -2433,6 +2469,8 @@
   },
   "provider_sources": {
     "src/judgmentllm/providers/anthropic.py": "anthropic",
+    "src/judgmentllm/providers/anthropic_batch.py": "anthropic",
+    "src/judgmentllm/providers/anthropic_batch_response.py": "anthropic",
     "src/judgmentllm/providers/anthropic_response.py": "anthropic",
     "src/judgmentllm/providers/anthropic_schema.py": "anthropic",
     "src/judgmentllm/providers/gemini.py": "gemini",

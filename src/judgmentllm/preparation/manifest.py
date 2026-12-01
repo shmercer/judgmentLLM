@@ -966,9 +966,58 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
         return self
 
 
-from judgmentllm.batch_models import OpenAIBatchContextV1  # noqa: E402
+from judgmentllm.batch_models import AnthropicBatchContextV1, OpenAIBatchContextV1  # noqa: E402
 
 ExecutableRunManifestV13.model_rebuild()
+
+
+class ExecutableRunManifestV14(ExecutableRunManifest):
+    """Anthropic Messages Batch with its own offline route seal."""
+
+    schema_version: Literal[14] = 14  # pyright: ignore[reportIncompatibleVariableOverride]
+    run_spec_version: Literal[3] = 3
+    output_contract_version: Literal[2] = 2
+    output_commitment_version: Literal[5] = 5
+    request_identity_version: Literal[3] = 3  # pyright: ignore[reportIncompatibleVariableOverride]
+    template: TemplateCommitmentV3  # pyright: ignore[reportIncompatibleVariableOverride]
+    batch_context: AnthropicBatchContextV1
+    batch_shard_count: int = Field(ge=0)
+    batch_member_count: int = Field(ge=0)
+    batch_index_sha256: SHA256
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 14:
+            raise ValueError("schema_version must be integer 14")
+        return value
+
+    @field_validator(
+        "schema_version",
+        "run_spec_version",
+        "output_contract_version",
+        "output_commitment_version",
+        "request_identity_version",
+        mode="before",
+    )
+    @classmethod
+    def native_versions(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("batch versions must be integers")
+        return value
+
+    @model_validator(mode="after")
+    def batch_scope(self) -> Self:
+        if (
+            (self.generation.provider, self.generation.endpoint, self.generation.model)
+            != ("anthropic", self.batch_context.endpoint, self.batch_context.model)
+            or self.execution.mode != "batch_native"
+            or self.execution.cache_policy != "off"
+            or self.execution.tier is not None
+            or self.strict_capabilities
+        ):
+            raise ValueError("Anthropic Batch seal has incompatible scope")
+        return self
 
 
 class ExecutableRunManifestV15(ExecutableRunManifest):
@@ -1025,6 +1074,10 @@ from judgmentllm.batch_models import GeminiBatchContextV1  # noqa: E402
 
 ExecutableRunManifestV15.model_rebuild()
 
+NativeBatchManifest = (
+    ExecutableRunManifestV12 | ExecutableRunManifestV13 | ExecutableRunManifestV14
+)
+
 ExecutableManifest = (
     ExecutableRunManifest
     | ExecutableRunManifestV2
@@ -1039,6 +1092,7 @@ ExecutableManifest = (
     | ExecutableRunManifestV11
     | ExecutableRunManifestV12
     | ExecutableRunManifestV13
+    | ExecutableRunManifestV14
     | ExecutableRunManifestV15
 )
 
@@ -1057,6 +1111,8 @@ def parse_executable_manifest(raw: bytes) -> ExecutableManifest:
     )
     if type(version) is int and version == 15:
         return ExecutableRunManifestV15.model_validate_json(raw)
+    if type(version) is int and version == 14:
+        return ExecutableRunManifestV14.model_validate_json(raw)
     if type(version) is int and version == 13:
         return ExecutableRunManifestV13.model_validate_json(raw)
     if type(version) is int and version == 12:

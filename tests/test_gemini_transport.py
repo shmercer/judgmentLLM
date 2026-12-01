@@ -1909,11 +1909,14 @@ def test_gemini_v15_prepare_rejects_existing_identity_across_routes(
     from test_preparation_recovery import interrupt_at
 
     from judgmentllm.preparation.decisions import prepare_decisions_run
+    from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
     from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+    from scripts.anthropic_batch_fixture import write_case
 
     spec, store = batch_preparation_case(tmp_path), tmp_path / "store"
     mock = batch_spec(tmp_path / "mock")
     openai = openai_spec(tmp_path / "openai")
+    anthropic = write_case(tmp_path / "anthropic", capture="minimal")
     decisions = native_spec(tmp_path / "decisions")
     config = tmp_path / "decisions.json"
     config.write_text(decisions.model_dump_json(), encoding="utf-8")
@@ -1930,13 +1933,14 @@ def test_gemini_v15_prepare_rejects_existing_identity_across_routes(
 
     monkeypatch.setattr(native_batch, "MockBatchAdapter", _deny_v15_effect)
     monkeypatch.setattr(OpenAIBatchAdapter, "__init__", _deny_v15_effect)
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", _deny_v15_effect)
     monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
     monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)
-    for incoming in (mock, openai):
+    for incoming in (mock, openai, anthropic):
         with pytest.raises(LifecycleError) as rejected:
             native_batch.prepare_batch(incoming, store=store, run_id="001")
         assert rejected.value.category == "execution"
-    for incoming in (mock, openai, decisions, config):
+    for incoming in (mock, openai, anthropic, decisions, config):
         with pytest.raises(PreparationError, match="run already exists"):
             preparation.prepare_run(incoming, store=store, run_id="001")
     with pytest.raises(PreparationError, match="run already exists"):

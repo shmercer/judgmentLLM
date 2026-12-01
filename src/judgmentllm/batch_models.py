@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, model_validator
 
 from judgmentllm.evidence._base import EvidenceIdentity, EvidenceModel
 from judgmentllm.evidence.usage import ProviderUsage
@@ -388,17 +390,243 @@ class OpenAIBatchCollectionV1(EvidenceModel):
     codes: tuple[str, ...] = ()
 
 
+class AnthropicBatchContextV1(EvidenceModel):
+    protocol: Literal["anthropic-native-batch-v1"] = "anthropic-native-batch-v1"
+    service_id: Literal["anthropic-v1"] = "anthropic-v1"
+    endpoint: Literal["messages"] = "messages"
+    model: ID
+    sdk_version: Literal["2.3.0"] = "2.3.0"
+    http_version: Literal["2.16.0"] = "2.16.0"
+    api_version: Literal["2026-10-21"] = "2026-10-21"
+    limits: BatchLimitsV1 = Field(default_factory=BatchLimitsV1)
+    max_source_bytes: Literal[8_388_608] = 8_388_608
+
+    @model_validator(mode="after")
+    def exact_limits(self) -> Self:
+        if self.limits != BatchLimitsV1():
+            raise ValueError("Anthropic Batch limits differ from the route")
+        return self
+
+
+class AnthropicBatchShardV1(BatchShardV1):
+    record_type: Literal["anthropic_batch_shard_v1"] = "anthropic_batch_shard_v1"
+    context: AnthropicBatchContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+AnthropicBatchResult = Literal["succeeded", "errored", "canceled", "expired"]
+
+
+class AnthropicBatchMemberReceiptV1(BatchMemberReceiptV1):
+    provider_result: AnthropicBatchResult
+
+
+class AnthropicBatchCountsV1(EvidenceModel):
+    processing: int = Field(ge=0)
+    succeeded: int = Field(ge=0)
+    errored: int = Field(ge=0)
+    canceled: int = Field(ge=0)
+    expired: int = Field(ge=0)
+
+    @property
+    def total(self) -> int:
+        return (
+            self.processing
+            + self.succeeded
+            + self.errored
+            + self.canceled
+            + self.expired
+        )
+
+
+def _anthropic_timestamp(value: str) -> str:
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})",
+        value,
+    ):
+        raise ValueError("invalid Batch timestamp")
+    datetime.fromisoformat(value)
+    return value
+
+
+_AnthropicTimestamp = Annotated[str, AfterValidator(_anthropic_timestamp)]
+
+
+class AnthropicBatchStatusV1(BatchStatusEvidenceV1):
+    provider_state: Literal["in_progress", "canceling", "ended"]
+    created_at: _AnthropicTimestamp
+    expires_at: _AnthropicTimestamp
+    ended_at: _AnthropicTimestamp | None
+    archived_at: _AnthropicTimestamp | None
+    cancel_initiated_at: _AnthropicTimestamp | None
+    results_url: str | None
+    counts: AnthropicBatchCountsV1
+
+
+class AnthropicBatchCreateReceiptV1(BatchOperationReceiptV1):
+    outcome: Literal["accepted"] = "accepted"  # pyright: ignore[reportIncompatibleVariableOverride]
+    remote_id: ID = Field()  # pyright: ignore[reportIncompatibleVariableOverride]
+    created_at: _AnthropicTimestamp
+    expires_at: _AnthropicTimestamp
+
+
+class AnthropicBatchReadyV1(EvidenceModel):
+    record_type: Literal["anthropic_batch_ready_v1"] = "anthropic_batch_ready_v1"
+    shard_id: ID
+    source_id: SHA256
+    manifest_sha256: SHA256
+    receipt_sha256: SHA256
+    status: AnthropicBatchStatusV1
+
+
+class AnthropicBatchSelectionV1(EvidenceModel):
+    record_type: Literal["anthropic_batch_selection_v1"] = (
+        "anthropic_batch_selection_v1"
+    )
+    sequence: int = Field(gt=0)
+    after: int = Field(ge=0)
+
+
+class AnthropicBatchAdmissionV1(EvidenceModel):
+    record_type: Literal["anthropic_batch_admission_v1"] = (
+        "anthropic_batch_admission_v1"
+    )
+    sequence: int = Field(gt=0)
+    frontier: int = Field(ge=0)
+    stalls: int = Field(ge=0, le=3)
+    code: Literal[
+        "admitted",
+        "collection_no_progress",
+        "source_limit",
+        "source_conflict",
+        "source_framing",
+        "source_unavailable",
+        "unsafe_metadata",
+    ]
+
+
+class AnthropicBatchCancelObservedV1(EvidenceModel):
+    record_type: Literal["anthropic_batch_cancel_observed_v1"] = (
+        "anthropic_batch_cancel_observed_v1"
+    )
+    intent_id: SHA256
+    status: AnthropicBatchStatusV1
+
+
+AnthropicBatchHTTPStage = Literal[
+    "create",
+    "cancel",
+    "poll",
+    "cancel_reconciliation",
+    "results_prelude",
+    "results_content",
+    "results_confirmation",
+]
+AnthropicBatchError = Literal[
+    "invalid_request_error",
+    "authentication_error",
+    "permission_error",
+    "not_found_error",
+    "rate_limit_error",
+    "timeout_error",
+    "overloaded_error",
+    "api_error",
+    "billing_error",
+]
+AnthropicBatchInterruption = Literal[
+    "transport_error",
+    "deadline",
+    "budget",
+    "body_limit",
+    "unsafe_response",
+    "row_quota",
+    "cancelled",
+    "cleanup_failed",
+]
+
+
+class AnthropicBatchHTTPDiagnosticV1(EvidenceModel):
+    record_type: Literal["anthropic_batch_http_diagnostic_v1"] = (
+        "anthropic_batch_http_diagnostic_v1"
+    )
+    call_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    stage: AnthropicBatchHTTPStage
+    phase: Literal["headers", "completion"]
+    intent_id: SHA256 | None = None
+    submission_id: SHA256 | None = None
+    job_id: str | None = Field(default=None, pattern=r"^msgbatch_[A-Za-z0-9_-]{1,160}$")
+    source_id: SHA256 | None = None
+    http_status: int | None = Field(default=None, ge=100, le=599)
+    request_id: str | None = Field(default=None, pattern=r"^req_[A-Za-z0-9_-]{1,160}$")
+    headers_sha256: SHA256 | None = None
+    error_type: AnthropicBatchError | None = None
+    interruption: AnthropicBatchInterruption | None = None
+    disposition: Literal["exact", "redacted", "withheld"] | None = None
+    body: ArtifactIdentity | None = None
+
+    @model_validator(mode="after")
+    def evidence_scope(self) -> Self:
+        mutation = self.stage in ("create", "cancel", "cancel_reconciliation")
+        results = self.stage.startswith("results_")
+        if (
+            mutation != (self.intent_id is not None)
+            or (self.stage != "create")
+            != (self.submission_id is not None and self.job_id is not None)
+            or (self.submission_id is None) != (self.job_id is None)
+            or results != (self.source_id is not None)
+            or self.http_status is None
+            and self.request_id is not None
+            or (self.disposition in ("exact", "redacted")) != (self.body is not None)
+            or self.body is not None
+            and self.body.byte_length > 1_048_576
+        ):
+            raise ValueError("Anthropic Batch HTTP diagnostic binding differs")
+        if self.phase == "headers":
+            if self.http_status is None or any(
+                value is not None
+                for value in (
+                    self.headers_sha256,
+                    self.error_type,
+                    self.interruption,
+                    self.disposition,
+                )
+            ):
+                raise ValueError(
+                    "Anthropic Batch HTTP headers contain completion evidence"
+                )
+        elif (self.http_status is None) != (self.headers_sha256 is None):
+            raise ValueError("Anthropic Batch HTTP completion lacks its headers proof")
+        return self
+
+
+BatchContext = BatchContextV1 | OpenAIBatchContextV1 | AnthropicBatchContextV1
+
 BatchRunStatusV1.model_rebuild()
 
 
 def shard_model(
-    context: BatchContextV1 | OpenAIBatchContextV1 | GeminiBatchContextV1,
+    context: BatchContext | GeminiBatchContextV1,
 ) -> type[BatchShardV1]:
+    if isinstance(context, AnthropicBatchContextV1):
+        return AnthropicBatchShardV1
     if isinstance(context, GeminiBatchContextV1):
         return GeminiBatchShardV1
     if isinstance(context, OpenAIBatchContextV1):
         return OpenAIBatchShardV1
     return BatchShardV1
+
+
+def member_receipt_model(context: BatchContext) -> type[BatchMemberReceiptV1]:
+    if isinstance(context, AnthropicBatchContextV1):
+        return AnthropicBatchMemberReceiptV1
+    return BatchMemberReceiptV1
+
+
+def operation_receipt_model(
+    context: BatchContext, kind: str
+) -> type[BatchOperationReceiptV1]:
+    if isinstance(context, AnthropicBatchContextV1) and kind == "create":
+        return AnthropicBatchCreateReceiptV1
+    return BatchOperationReceiptV1
 
 
 class OpenAIBatchAbsentV1(EvidenceModel):

@@ -49,6 +49,130 @@ from judgmentllm.providers.batch_mock import MockBatchAdapter
 from judgmentllm.providers.protocol import PreparedRequestV2
 
 
+def test_batch_status_keeps_v14_recovery_separate_from_v15_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gemini_fixture import batch_preparation_case
+
+    from judgmentllm import (
+        collect_batch,
+        get_batch_status,
+        get_run,
+        poll_batch,
+        prepare_batch,
+        resume_batch,
+        submit_batch,
+    )
+    from judgmentllm.persistence.models import PersistenceError
+    from judgmentllm.providers.gemini import GeminiAdapter
+    from scripts.anthropic_batch_fixture import (
+        BATCH_PATH,
+        Service,
+        installed,
+        write_case,
+    )
+
+    def interrupt_create(stage: str, _identity: str) -> None:
+        if stage == "after_batch_operation_receipt":
+            raise PersistenceError("synthetic interruption before create projection")
+
+    directory = tmp_path / "anthropic"
+    config = write_case(directory, capture="minimal")
+    store = directory / "store"
+    prepare_batch(config, store=store, run_id="001")
+    service = Service(directory / "service.sqlite")
+    service.set("status", "in_progress")
+    with installed(service):
+        with pytest.raises(
+            LifecycleError, match="durable run integrity or storage operation failed"
+        ):
+            submit_batch("001", store=store, _fault=interrupt_create)
+        unresolved = get_batch_status("001", store=store).batch
+        assert (
+            unresolved.jobs,
+            unresolved.accepted_jobs,
+            unresolved.unresolved_operations,
+            unresolved.missing_members,
+        ) == (1, 0, 1, 2)
+        assert unresolved.recovery_required
+
+        resume_batch("001", store=store)
+        accepted = get_batch_status("001", store=store).batch
+        assert (
+            accepted.accepted_jobs,
+            accepted.unresolved_operations,
+            accepted.missing_members,
+        ) == (1, 0, 2)
+        assert accepted.recovery_required
+
+        service.set("status", "ended")
+        poll_batch("001", store=store)
+        ready = get_batch_status("001", store=store)
+        assert ready.collection is not None and ready.collection.pending_sources == 1
+        assert ready.batch.recovery_required
+        settled = collect_batch("001", store=store)
+    assert settled.outcome == "ok" and not settled.batch.recovery_required
+    assert (
+        settled.batch.accepted_jobs,
+        settled.batch.unresolved_operations,
+        settled.batch.missing_members,
+    ) == (1, 0, 0)
+    assert get_run("001", store=store).batch == settled.batch
+    assert service.events().count(("POST", BATCH_PATH)) == 1
+
+    def deny_gemini_client(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Gemini adapter constructed during local preparation")
+
+    monkeypatch.setattr(GeminiAdapter, "__init__", deny_gemini_client)
+    directory = tmp_path / "gemini"
+    spec = batch_preparation_case(directory)
+    store = directory / "store"
+    prepare_batch(spec, store=store, run_id="001")
+    prepared = get_batch_status("001", store=store)
+    assert (
+        prepared.batch.jobs,
+        prepared.batch.accepted_jobs,
+        prepared.batch.unresolved_operations,
+        prepared.batch.missing_members,
+    ) == (1, 0, 0, 2)
+    assert prepared.collection is None and not prepared.batch.recovery_required
+    run = get_run("001", store=store)
+    assert run.batch == prepared.batch and not run.recovery_required
+
+
+def test_v14_wait_denied_before_fixture_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm import collect_batch, prepare_batch
+    from judgmentllm.persistence.ownership import ExecutorOwnership
+    from scripts.anthropic_batch_fixture import write_case
+
+    store = tmp_path / "store"
+    prepare_batch(write_case(tmp_path, capture="minimal"), store=store, run_id="001")
+    before = {path: path.read_bytes() for path in store.rglob("*") if path.is_file()}
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("V14 wait reached a fixture, writer, owner, or client entry point")
+
+    monkeypatch.setattr("judgmentllm.native_batch._admit_anthropic_fixture", unexpected)
+    monkeypatch.setattr(Repository, "__init__", unexpected)
+    monkeypatch.setattr(ExecutorOwnership, "__init__", unexpected)
+    monkeypatch.setattr(
+        "judgmentllm.providers.anthropic._resolve_credentials", unexpected
+    )
+    monkeypatch.setattr(
+        "judgmentllm.providers.anthropic_batch._protected_client", unexpected
+    )
+
+    with pytest.raises(LifecycleError) as denied:
+        collect_batch("001", store=store, wait=True)
+    assert denied.value.category == "unsupported_capability"
+    assert denied.value.message == "Anthropic Batch remote controls are disabled"
+    assert {
+        path: path.read_bytes() for path in store.rglob("*") if path.is_file()
+    } == before
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["plain-manifest", "context"])
 async def test_session_initialization_releases_ownership_on_rejection(
@@ -698,13 +822,14 @@ async def test_collection_rejects_unverified_index_metadata_before_results(
 
     session = batch_session
     await session.submit()
-    original = session.adapter.result_index
+    adapter = cast(MockBatchAdapter, session.adapter)
+    original = adapter.result_index
     if fault == "source":
 
         async def source(*args: object) -> str:
             return "f" * 64
 
-        monkeypatch.setattr(session.adapter, "result_source", source)
+        monkeypatch.setattr(adapter, "result_source", source)
         await session.collect()
     else:
         if fault == "budget":
@@ -714,12 +839,12 @@ async def test_collection_rejects_unverified_index_metadata_before_results(
             )
 
         async def index(
-            submission: str,
-            remote: str,
+            submission_id: str,
+            remote_id: str,
             source: str,
             members: list[tuple[str, int, PreparedRequestV2]],
         ) -> tuple[BatchSourceCommitmentV1, bytes]:
-            commitment, raw = await original(submission, remote, source, members)
+            commitment, raw = await original(submission_id, remote_id, source, members)
             if fault == "index-size":
                 return commitment, b" " * (
                     session.manifest.batch_context.limits.max_record_bytes + 1
@@ -733,7 +858,7 @@ async def test_collection_rejects_unverified_index_metadata_before_results(
                 )
             return commitment, raw
 
-        monkeypatch.setattr(session.adapter, "result_index", index)
+        monkeypatch.setattr(adapter, "result_index", index)
         with pytest.raises(BudgetExhausted if fault == "budget" else IntegrityError):
             await session.collect()
     assert session.repository.summary("001").results == 0
