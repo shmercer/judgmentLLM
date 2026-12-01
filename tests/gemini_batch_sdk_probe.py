@@ -9,6 +9,7 @@ from base64 import b64encode
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
+from importlib import import_module
 from importlib.metadata import version
 from io import BytesIO
 from pathlib import Path
@@ -684,6 +685,8 @@ async def probe(
             raise AssertionError("Socket activity is forbidden in the Batch probe")
 
     sys.addaudithook(deny_socket)
+    assert "google.genai" not in sys.modules and "httpx2" not in sys.modules
+    import_module("judgmentllm._gemini_batch_wire")
     assert "google.genai" not in sys.modules and "httpx2" not in sys.modules
     assert sha256(sealed_rows).hexdigest() == sha256_hex
     row, newline, rest = sealed_rows.partition(b"\n")

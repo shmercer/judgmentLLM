@@ -16,7 +16,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_type_hints
 
 import pytest
 from gemini_batch_sdk_probe import StreamTrace, streamed_fixture
@@ -698,6 +698,10 @@ def test_batch_file_through_locked_sdk(tmp_path: Path) -> None:
     assert result.stdout == b""
     assert native_batch.get_batch_status("001", store=store).batch == status.batch
 
+    from httpx2 import Response
+
+    assert get_type_hints(read_body)["response"] is Response
+
 
 _WIRE_JOB = "batches/Synthetic_Job"
 _WIRE_FILE = "files/Synthetic_File_" + "X" * 41
@@ -819,6 +823,41 @@ def test_batch_wire_file_uses_only_applicable_upload_digest() -> None:
         expected_source="UPLOADED",
         expected_sha256=expected,
     ) == FileWire(_WIRE_FILE, "UPLOADED")
+
+    upload = b'{"key":"sample"}\n'
+    hex_digest = bytes_digest(upload)
+    expected_digest = bytes.fromhex(hex_digest)
+    receipt = (
+        "ZDhiNGQ0NGQ5ZTcxNmU5NTJkNjcwMzNlYzk5YWM4MGNjMTIwMmUwYzQ0NzgwNjAx"
+        "ODk5M2MxMjg1NDg2ZmNjNQ=="
+    )
+
+    def project_upload(digest_receipt: str) -> FileWire:
+        return project_file(
+            json.dumps(
+                {
+                    "name": _WIRE_FILE,
+                    "source": "UPLOADED",
+                    "sizeBytes": "17",
+                    "sha256Hash": digest_receipt,
+                }
+            ).encode("utf-8"),
+            expected_name=_WIRE_FILE,
+            expected_source="UPLOADED",
+            expected_sha256=expected_digest,
+        )
+
+    assert project_upload(receipt) == FileWire(_WIRE_FILE, "UPLOADED", 17, True)
+    for invalid in (
+        receipt[:-4] + "NR==",  # Same decoded hex with noncanonical pad bits.
+        b64encode(hex_digest.upper().encode("ascii")).decode("ascii"),
+        b64encode(b"g" * 64).decode("ascii"),
+        b64encode(bytes_digest(upload[:-1]).encode("ascii")).decode("ascii"),
+    ):
+        with pytest.raises(
+            BatchWireError, match="^Invalid Gemini Batch wire metadata$"
+        ):
+            project_upload(invalid)
 
 
 @pytest.mark.parametrize(
