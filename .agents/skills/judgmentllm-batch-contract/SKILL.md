@@ -31,10 +31,13 @@ provider-document or synthetic protocol evidence.
   and lost upload/create acknowledgment recovery against the reviewed contract.
   Keep Decisions out of this native Batch route. Preparation and a synthetic SDK
   probe establish only their tested offline boundaries.
-- **Anthropic** — Scope planned work to Message Batches. Confirm the per-request
-  key, job binding and result stream framing against the reviewed Batch adapter
-  or provider documentation. Require explicit evidence for lost-create recovery,
-  stream settlement and cancel behavior before relying on them. [Anthropic route guide](../../../docs/anthropic.md)
+- **Anthropic** — [Messages Batch V14](../../../docs/native-batch.md#anthropic-messages-batch-m5-pr4)
+  supports offline preparation and audit, with a synthetic adapter fixture.
+  Public remote controls are disabled and not live-qualified. Recover from a
+  retained acceptance receipt; if create acknowledgment is lost without one,
+  listing cannot exactly correlate the job, so keep the submission unresolved
+  and do not repeat the POST. Verify keyed results and stream settlement before
+  activation. [R acceptance](../../../docs/r-interoperability.md#m5-pr4-anthropic-batch-acceptance)
 - **Vertex** — Scope planned work to the separately reviewed Vertex Gemini route.
   Establish project, location, storage input/output and IAM boundaries against
   the provider contract. GCS and BigQuery are integration choices to verify.
