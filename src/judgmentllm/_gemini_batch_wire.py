@@ -8,12 +8,10 @@ from base64 import b64encode
 from collections.abc import AsyncIterator, Set
 from dataclasses import dataclass
 from math import isfinite
-from typing import TYPE_CHECKING, Literal, cast
+from typing import Literal, cast
 
+from judgmentllm import gemini_types
 from judgmentllm.output_contracts import decode_assessment_output
-
-if TYPE_CHECKING:
-    from httpx2 import Response
 
 CONTROL_LIMIT = 1_048_576
 MEDIA_LIMIT = 65_536
@@ -192,9 +190,10 @@ def project_file(
         raise BatchWireError(_INVALID_METADATA)
     digest_matches = None
     if source == "UPLOADED" and expected_sha256 is not None and "sha256Hash" in body:
-        if len(expected_sha256) != 32 or body["sha256Hash"] != b64encode(
-            expected_sha256
-        ).decode("ascii"):
+        if len(expected_sha256) != 32 or body["sha256Hash"] not in (
+            b64encode(expected_sha256).decode("ascii"),
+            b64encode(expected_sha256.hex().encode("ascii")).decode("ascii"),
+        ):
             raise BatchWireError(_INVALID_METADATA)
         digest_matches = True
     return FileWire(name, source, _int64(body, "sizeBytes"), digest_matches)
@@ -234,7 +233,7 @@ def project_result_row(
     return key, body
 
 
-def _declared_length(response: Response) -> int | None:
+def _declared_length(response: gemini_types.Response) -> int | None:
     headers = response.headers
     lengths = headers.get_list("content-length")
     encoding = headers.get_list("content-encoding")
@@ -259,7 +258,9 @@ def _declared_length(response: Response) -> int | None:
     return int(lengths[0])
 
 
-async def _close(response: Response, chunks: AsyncIterator[bytes] | None) -> None:
+async def _close(
+    response: gemini_types.Response, chunks: AsyncIterator[bytes] | None
+) -> None:
     try:
         try:
             close_iterator = (
@@ -280,7 +281,7 @@ async def _close(response: Response, chunks: AsyncIterator[bytes] | None) -> Non
 
 
 async def read_body(
-    response: Response, *, deadline: float, byte_limit: int = CONTROL_LIMIT
+    response: gemini_types.Response, *, deadline: float, byte_limit: int = CONTROL_LIMIT
 ) -> bytes:
     """Read a fixture response before passing bytes to the SDK.
 

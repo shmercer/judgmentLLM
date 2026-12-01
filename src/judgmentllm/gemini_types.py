@@ -23,6 +23,8 @@ _MODULES = {
 
 
 def __getattr__(name: str) -> object:
+    if name == "Response":
+        return getattr(import_module("httpx2"), name)
     module = _MODULES.get(name)
     if module is None:
         raise AttributeError("Unknown Gemini type")

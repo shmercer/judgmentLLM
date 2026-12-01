@@ -1,3 +1,5 @@
+from httpx2 import Response as Response
+
 from judgmentllm.gemini_assessment import (
     GeminiAssessmentComponentMetadataV3 as GeminiAssessmentComponentMetadataV3,
 )
