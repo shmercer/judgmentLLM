@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import re
 from base64 import b64encode
-from collections.abc import AsyncIterator, Set
+from collections.abc import AsyncIterator, Awaitable, Callable, Set
+from contextlib import nullcontext
 from dataclasses import dataclass
 from math import isfinite
 from typing import Literal, cast
@@ -19,6 +20,7 @@ MAX_READS = 1_024
 _CLOSE_SECONDS = 1
 _INVALID_METADATA = "Invalid Gemini Batch wire metadata"
 _INVALID_RESULT_ROW = "Invalid Gemini Batch result row"
+_READ_TIMED_OUT = "Gemini Batch response read timed out"
 # Local path guard for opaque server IDs. Caller-chosen upload names have a different grammar.
 _SERVER_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,160}")
 _BATCH_STATES = frozenset(
@@ -120,7 +122,21 @@ def project_job(
     raw: bytes, *, expected_name: str, expected_model: str, expected_input: str
 ) -> JobWire:
     """Read only the raw fields used by the file-backed fixture."""
-    body = _metadata(raw)
+    return _project_job(
+        _metadata(raw),
+        expected_name=expected_name,
+        expected_model=expected_model,
+        expected_input=expected_input,
+    )
+
+
+def _project_job(
+    body: dict[str, object],
+    *,
+    expected_name: str,
+    expected_model: str,
+    expected_input: str,
+) -> JobWire:
     name = _name(body.get("name"), "batches")
     metadata = _object(body.get("metadata", {}))
     source = _object(metadata.get("inputConfig", {}))
@@ -197,6 +213,103 @@ def project_file(
             raise BatchWireError(_INVALID_METADATA)
         digest_matches = True
     return FileWire(name, source, _int64(body, "sizeBytes"), digest_matches)
+
+
+def _result_job(
+    raw: bytes, job_name: str, model: str, input_file: str, request_count: int
+) -> JobWire:
+    body = _metadata(raw)
+    job = _project_job(
+        body, expected_name=job_name, expected_model=model, expected_input=input_file
+    )
+    if (
+        job.done is not True
+        or job.state != "BATCH_STATE_SUCCEEDED"
+        or job.outcome != "response"
+        or job.model != model
+        or job.input_file != input_file
+        or job.request_count != request_count
+        or job.output_file is None
+        or job.output_file == input_file
+    ):
+        raise BatchWireError("Gemini Batch job does not bind the result File")
+    response = _object(body["response"])
+    if _name(response.get("responsesFile"), "files") != job.output_file or {
+        "inlinedResponses",
+        "inlinedEmbedContentResponses",
+    }.intersection(response):
+        raise BatchWireError("Gemini Batch job has conflicting result Files")
+    return job
+
+
+async def read_named_result(
+    fetch: Callable[[str, int | None], Awaitable[bytes]],
+    *,
+    job_name: str,
+    model: str,
+    input_file: str,
+    request_count: int,
+    deadline: float,
+) -> bytes:
+    """Prove a named read from fixture authority without interpreting its contents.
+
+    ``fetch`` admits an exact named metadata GET for a None size, or media GET
+    for a File size. It calls ``read_body`` with this same deadline before SDK
+    buffering, and returns only the bounded raw bytes.
+    """
+    _name(job_name, "batches")
+    _name(input_file, "files")
+    if not isfinite(deadline):
+        raise BatchWireError("Invalid Gemini Batch response admission")
+    loop = asyncio.get_running_loop()
+    owner = asyncio.current_task()
+    assert owner is not None
+    cancellation_start = owner.cancelling()
+
+    async def get(name: str, size: int | None = None) -> bytes:
+        if loop.time() >= deadline:
+            raise TimeoutError
+        raw = await fetch(name, size)
+        if loop.time() >= deadline:
+            raise TimeoutError
+        return raw
+
+    async def get_job() -> JobWire:
+        return _result_job(
+            await get(job_name), job_name, model, input_file, request_count
+        )
+
+    async def get_file(name: str) -> FileWire:
+        return project_file(
+            await get(name), expected_name=name, expected_source="GENERATED"
+        )
+
+    try:
+        async with asyncio.timeout_at(deadline):
+            job = await get_job()
+            assert job.output_file is not None
+            file = await get_file(job.output_file)
+            if (
+                file.source != "GENERATED"
+                or file.size is None
+                or file.size > MEDIA_LIMIT
+            ):
+                raise BatchWireError("Invalid Gemini Batch generated File binding")
+            media = await get(file.name, file.size)
+            if await get_file(file.name) != file:
+                raise BatchWireError("Gemini Batch result File binding changed")
+            if await get_job() != job:
+                raise BatchWireError("Gemini Batch job binding changed")
+            if loop.time() >= deadline:
+                raise TimeoutError
+            return media
+    except TimeoutError:
+        raise BatchWireError(_READ_TIMED_OUT) from None
+    finally:
+        # The timeout has removed its own cancellation by this point. A caller
+        # cancellation still wins if an exception from cleanup masked it.
+        if owner.cancelling() > cancellation_start:
+            raise asyncio.CancelledError from None
 
 
 def project_result_row(
@@ -280,8 +393,28 @@ async def _close(
         raise BatchWireError("Gemini Batch response cleanup failed") from None
 
 
+async def _drain_close(
+    response: gemini_types.Response, chunks: AsyncIterator[bytes] | None
+) -> None:
+    cleanup = asyncio.create_task(_close(response, chunks))
+    interrupted = False
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            interrupted = True
+    cleanup.result()
+    if interrupted:
+        raise asyncio.CancelledError
+
+
 async def read_body(
-    response: gemini_types.Response, *, deadline: float, byte_limit: int = CONTROL_LIMIT
+    response: gemini_types.Response,
+    *,
+    deadline: float,
+    byte_limit: int = CONTROL_LIMIT,
+    expected_size: int | None = None,
+    deadline_owned_by_caller: bool = False,
 ) -> bytes:
     """Read a fixture response before passing bytes to the SDK.
 
@@ -301,14 +434,30 @@ async def read_body(
             or response.is_closed
             or not isfinite(deadline)
             or not 0 < byte_limit <= CONTROL_LIMIT
+            or (
+                expected_size is not None
+                and (
+                    type(expected_size) is not int
+                    or not 0 <= expected_size <= byte_limit
+                )
+            )
         ):
             raise BatchWireError("Invalid Gemini Batch response admission")
         length = _declared_length(response)
+        if expected_size is not None:
+            if length is not None and length != expected_size:
+                raise BatchWireError(
+                    "Gemini Batch Content-Length differs from File size"
+                )
+            length = expected_size
         if length is not None and length > byte_limit:
             raise BatchWireError("Gemini Batch response exceeds the byte limit")
         cap = byte_limit if length is None else length
         loop = asyncio.get_running_loop()
-        async with asyncio.timeout_at(deadline):
+        timeout = (
+            nullcontext() if deadline_owned_by_caller else asyncio.timeout_at(deadline)
+        )
+        async with timeout:
             # HTTPX drops empty chunks in aiter_raw. Count raw advances, including EOF.
             chunks = aiter(stream)
             body = bytearray()
@@ -336,8 +485,11 @@ async def read_body(
     except BatchWireError:
         raise
     except TimeoutError:
-        raise BatchWireError("Gemini Batch response read timed out") from None
+        raise BatchWireError(_READ_TIMED_OUT) from None
     except Exception:
         raise BatchWireError("Gemini Batch response read failed") from None
     finally:
-        await _close(response, chunks)
+        if deadline_owned_by_caller:
+            await _drain_close(response, chunks)
+        else:
+            await _close(response, chunks)
