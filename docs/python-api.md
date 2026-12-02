@@ -1362,3 +1362,12 @@ exports dispatch from mock manifest 12 or OpenAI manifest 13 without weakening o
 ## M5 PR3 OpenAI generative Batch
 
 The existing `prepare_batch`, submit/poll/collect/resume/cancel/stop and provenance services also support V3 OpenAI Responses/Chat configurations with `batch_native`, cache OFF, no tier/bulk limits. OpenAI rejects any `mock` argument. Controls retain typed finite options and add an optional collection summary for OpenAI; status/stop/export stay SDK/credential-free. [Exact scope, recovery, limits and versions](native-batch.md#openai-generative-batch-m5-pr3).
+
+## Gemini Developer Batch execution intent
+
+`prepare_batch(spec, enable_remote=True)` writes V16 execution intent without
+transport access. The default is V15. The opt-in is limited to Developer V3
+`models.generate_content` Batch and requires a dedicated store. V16 audit
+report 4 uses the existing result and companion layout. Local inspection and
+stop remain available. Public remote controls are disabled.
+[V16 contract](native-batch.md#gemini-developer-batch-synthetic-lifecycle)

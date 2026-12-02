@@ -726,3 +726,81 @@ identifier can authoritatively recover a lost create. Durable upload also needs
 guards for the original session URL and SDK chunk retries. Serving admission
 needs model-specific bounds on framed rows and result files. Serving support
 and recovery authority remain unverified by the compiler and SDK fixture.
+
+## Gemini Developer Batch synthetic lifecycle
+
+`batch prepare --enable-remote` and `prepare_batch(..., enable_remote=True)`
+seal execution intent as V16 in a dedicated schema-4 store. V15 is the default.
+Keep V16 roots exclusive to V16-aware binaries and use a new run ID after
+interrupted preparation. Reopen verifies unchanged originals, the exact
+original spec for Python-origin minimal capture, and the sealed crosswalk.
+Public submit, refresh, collect, resume, and remote cancel reject before
+writable setup. Status, local stop, and local result and audit exports are
+available for sealed V16 runs. The lifecycle uses a private synthetic
+transport with google-genai 3.5.0 and httpx2 2.16.0.
+
+V16 accepts non-strict text or `auto` with the Gemini JSON Schema selector.
+Both compile to text with `generationConfig.candidateCount: 1`. Use cache
+off and default concurrency. The seal commits whether `max_output_tokens`
+was supplied. The assessment scope is independent or explicitly grouped
+ordinal scoring and forced-choice pairwise judgment. Local bounds are 16 members and 16 MiB of
+input per shard, 1 MiB per control response, and 64 KiB per result File.
+
+The fixture sends one upload start and one offset-zero finalize. The pinned
+SDK's upload helper chunks at 8 MiB and internally retries, so the synthetic
+adapter uses explicit guarded HTTP for those two calls. Create and named
+reads still cross the SDK. Exact uploaded bytes, both canonical digest
+encodings and the verified original File bind create. A mutation receipt is
+published at verified raw EOF before conversion or awaited close. Missing
+acknowledgments stay unresolved. Only explicit submit starts an unregistered
+mutation. Resume repairs a retained receipt and reads the original job.
+
+| Fixture exchange | Required proof from HTTP 200 |
+| --- | --- |
+| Upload start | An empty body and one admitted session URL |
+| Upload finalize | Final status and the exact named File acknowledgment at EOF |
+| Input File | Matching name, `UPLOADED`, exact size and an affirmative canonical digest |
+| Create | Named Operation acknowledgment at EOF with no conflicting identities |
+| Named Job | Original Job, model, input and member count, plus consistent state and terminal evidence |
+| Generated File and media | Matching named File, `GENERATED`, bounded size, exact bytes and natural EOF, followed by both confirmations |
+
+A well-formed omission leaves proof pending. The guard rejects redirects,
+unexpected success statuses, partial framing and contradictions. Mutation
+HTTP rejection leaves the intent unresolved. Named reads keep 404, 408, 410,
+429 and server errors pending. The guard classifies rejected reads from the
+status and applies success framing to HTTP 200 only. Rejected streams close
+unread, and already buffered bytes count against the invocation. Echoes of
+the private upload-session path are screened in control and result bodies,
+including decoded output and replay, before body hashing or retention.
+
+Collection checks the raw Job, File, media, File and Job in that order under
+one invocation deadline. Truncation fails. Physically received bytes and raw
+advances, including EOF and empty chunks, are charged once. A final admitted
+step can settle within the deadline. After the earlier reads, a 400-byte File
+for two sealed members needs 393 remaining steps and 2,097,552 remaining bytes.
+That reserves one dispatch and up to 128 advances for each of three exchanges,
+one screening setup and up to four screened records, one import, and two
+1 MiB control bodies in addition to the File. An unfit reserve spends no durable
+admission. A fitting reserve is debited immediately before dispatch. Three
+stalled admissions fail the source, including admissions interrupted before
+dispatch. Only new verified frontier or first retained EOF resets the allowance.
+Deadline or caller cancellation stops publication of new source proof or sticky
+failure. Owned cleanup completes before unlock. A new invocation can record a
+three-admission failure before admitting further media.
+
+The single File commits its complete screened keyed sequence before import.
+Verified EOF with missing members stays pending. A proven keyed provider error
+settles its member with unknown usage. Full capture can repair a stored row
+at its original position. Minimal capture rechecks the same source. Each
+invocation records its first eligible source before the prelude. The next
+invocation starts after that mark and wraps in sealed shard order. Pending
+or failed preludes can yield to ready siblings. One source claims collection,
+including across both resume passes, and at most one media admission is recorded.
+Wait uses accepted jobs and preserves the original job through deadline and
+cancellation.
+
+Named audit V4 reopen verifies the controls, selected source marks and member
+links at the original cut. Member receipts must match observations recorded
+by the event high-water mark, and retained rows must match the screened source
+commitment. Synthetic evidence establishes no serving compatibility or
+activation authority.

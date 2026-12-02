@@ -17,7 +17,12 @@ from typing import TYPE_CHECKING, BinaryIO, cast
 import yaml
 
 from judgmentllm import __version__, gemini_types, vertex_types
-from judgmentllm.batch_models import GEMINI_BATCH_PREPARATION, GeminiBatchContextV1
+from judgmentllm.batch_models import (
+    GEMINI_BATCH_EXECUTION,
+    GEMINI_BATCH_PREPARATION,
+    GeminiBatchContextV1,
+    GeminiBatchExecutionContextV1,
+)
 from judgmentllm.config import (
     InputSpec,
     RunSpec,
@@ -81,6 +86,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
+    ExecutableRunManifestV16,
     ExemplarCommitment,
     FrozenSnapshotAuthorization,
     NativeBatchManifest,
@@ -247,7 +253,12 @@ def _manifest(
     if spec.schema_version == 2:
         manifest_data["output_selection"] = resolve_schema_selection(spec, capabilities)
     if gemini_batch is not None:
-        return ExecutableRunManifestV15.model_validate(
+        gemini_manifest_type = (
+            ExecutableRunManifestV16
+            if isinstance(gemini_batch, GeminiBatchExecutionContextV1)
+            else ExecutableRunManifestV15
+        )
+        return gemini_manifest_type.model_validate(
             manifest_data
             | {
                 "batch_context": gemini_batch,
@@ -322,7 +333,11 @@ def _require_new_run(
 
 
 def _preflight_prepare_destination(
-    store: str | Path, run_id: str, *, only_gemini_batch: bool
+    store: str | Path,
+    run_id: str,
+    *,
+    only_gemini_batch: bool,
+    gemini_execution: bool = False,
 ) -> None:
     database = Path(store).resolve() / "registry.sqlite3"
     if not database.exists():
@@ -355,6 +370,7 @@ def _preflight_prepare_destination(
         inspection = ReadOnlyRepository(database.parent)
     with inspection:
         _require_new_run(inspection, run_id, only_gemini_batch=only_gemini_batch)
+        inspection.require_preparation_root(gemini_execution=gemini_execution)
 
 
 def prepare_run(
@@ -371,6 +387,7 @@ def prepare_run(
     | gemini_types.GeminiProductionContext
     | None = None,
     _batch_adapter: BatchAdapter | None = None,
+    _gemini_execution: bool = False,
 ) -> PreparedRun:
     """Freeze, validate, index and seal a new run under exclusive OS ownership.
 
@@ -421,7 +438,7 @@ def prepare_run(
             if type(version) is int and version == 4:
                 from judgmentllm.preparation.decisions import prepare_decisions_run
 
-                if transport_context is not None:
+                if transport_context is not None or _gemini_execution:
                     raise PreparationError("V4 cannot acquire legacy transport context")
                 return prepare_decisions_run(
                     origin, store=store, run_id=run_id, capabilities=capabilities
@@ -443,10 +460,17 @@ def prepare_run(
             spec = _load_run_spec(origin, document_reader=discover_document)
             initial = sig, digest
         gemini_batch = None
-        if spec.provider == "gemini" and spec.execution.mode == "batch_native":
-            from judgmentllm.gemini_batch_transport import batch_context
+        if _gemini_execution or (
+            spec.provider == "gemini" and spec.execution.mode == "batch_native"
+        ):
+            from judgmentllm.gemini_batch_transport import (
+                batch_context,
+                execution_context,
+            )
 
-            gemini_batch = batch_context(spec)
+            gemini_batch = (
+                execution_context(spec) if _gemini_execution else batch_context(spec)
+            )
             if any(
                 value is not None
                 for value in (capabilities, transport_context, _batch_adapter)
@@ -455,7 +479,10 @@ def prepare_run(
                     "Gemini Batch preparation cannot acquire execution authority"
                 )
         _preflight_prepare_destination(
-            store, run_id, only_gemini_batch=gemini_batch is None
+            store,
+            run_id,
+            only_gemini_batch=gemini_batch is None,
+            gemini_execution=_gemini_execution,
         )
         repository = Repository(store)
         _require_new_run(repository, run_id)
@@ -535,7 +562,9 @@ def prepare_run(
             model=spec.model,
             capture=spec.capture,
         )
-        if gemini_batch is None:
+        if isinstance(gemini_batch, GeminiBatchExecutionContextV1):
+            repository.create_run(record, _gemini_batch_execution=gemini_batch)
+        elif gemini_batch is None:
             repository.create_run(record)
         else:
             # Generic controls must see the preparation marker even after an interruption.
@@ -859,21 +888,27 @@ def _preflight_v12_write(repository: Repository, run_id: str) -> None:
         raise PreparationError("native V12 source provenance is required for writes")
 
 
-def _is_gemini_batch_preparation(repository: Repository, run_id: str) -> bool:
+def _gemini_batch_scope(repository: Repository, run_id: str) -> str | None:
     if repository.connection.execute("PRAGMA user_version").fetchone()[0] != 4:
-        return False
+        return None
     run = repository.get_run(run_id)
     marker = repository.connection.execute(
         "SELECT context_json, json_extract(context_json,'$.protocol') FROM batch_runs WHERE run_id=?",
         (run_id,),
     ).fetchone()
-    marked = marker is not None and marker[1] == GEMINI_BATCH_PREPARATION
+    protocol = marker[1] if marker is not None else None
+    marked = protocol in (GEMINI_BATCH_PREPARATION, GEMINI_BATCH_EXECUTION)
     gemini = (run.provider, run.endpoint) == ("gemini", "models.generate_content")
     if not marked and not gemini:
-        return False
+        return None
     if marker is not None:
         try:
-            context = GeminiBatchContextV1.model_validate_json(marker[0])
+            context_model = (
+                GeminiBatchExecutionContextV1
+                if protocol == GEMINI_BATCH_EXECUTION
+                else GeminiBatchContextV1
+            )
+            context = context_model.model_validate_json(marker[0])
         except ValueError:
             raise PreparationError("invalid Gemini Batch preparation marker") from None
         if (
@@ -889,16 +924,31 @@ def _is_gemini_batch_preparation(repository: Repository, run_id: str) -> bool:
         manifest = _load_manifest(
             repository, run_id, unsealed=run.manifest_sha256 is None
         )
-        if isinstance(manifest, ExecutableRunManifestV15) != marked:
+        expected = (
+            manifest.batch_context.protocol
+            if isinstance(manifest, ExecutableRunManifestV15)
+            else None
+        )
+        if expected != (protocol if marked else None):
             raise PreparationError(
                 "Gemini Batch preparation marker conflicts with its manifest"
             )
-    return marked
+    return protocol if marked else None
 
 
-def preflight_run_write(repository: Repository, run_id: str) -> None:
+def _is_gemini_batch_preparation(repository: Repository, run_id: str) -> bool:
+    return _gemini_batch_scope(repository, run_id) is not None
+
+
+def preflight_run_write(
+    repository: Repository, run_id: str, *, gemini_execution: bool = False
+) -> None:
     _preflight_v12_write(repository, run_id)
-    if _is_gemini_batch_preparation(repository, run_id):
+    scope = _gemini_batch_scope(repository, run_id)
+    if scope == GEMINI_BATCH_EXECUTION and gemini_execution:
+        repository.require_preparation_root(gemini_execution=True)
+        _load_manifest(repository, run_id, unsealed=False)
+    elif scope is not None:
         from judgmentllm.lifecycle_models import LifecycleError
 
         raise LifecycleError(
@@ -1092,6 +1142,7 @@ def open_prepared_run(
     | vertex_types.VertexProductionContext
     | gemini_types.GeminiProductionContext
     | None = None,
+    _gemini_owner_token: str | None = None,
 ) -> PreparedRun:
     """Verify and reopen; explicit snapshot permission is scoped to this call.
 
@@ -1102,7 +1153,10 @@ def open_prepared_run(
     with ReadOnlyRepository(store) as inspection:
         _preflight_v12_write(inspection, run_id)
         root = inspection.root
-        gemini_batch = _is_gemini_batch_preparation(inspection, run_id)
+        scope = _gemini_batch_scope(inspection, run_id)
+        gemini_batch = scope is not None
+        if _gemini_owner_token is not None and scope != GEMINI_BATCH_EXECUTION:
+            raise PreparationError("Gemini Batch reopen has incompatible ownership")
         if gemini_batch and (
             inspection.get_run(run_id).manifest_sha256 is None
             or use_frozen_snapshot
@@ -1129,14 +1183,19 @@ def open_prepared_run(
             )
         unsealed = run.manifest_sha256 is None
         with ExitStack() as stack:
-            if owner_token is not None:
+            if _gemini_owner_token is not None:
+                repository.require_owner(run_id, _gemini_owner_token)
+            elif owner_token is not None:
                 owner = repository.get_owner(run_id)
                 if owner is None or owner.token != owner_token:
                     raise OwnershipError("executor owner token does not match")
             elif unsealed or use_frozen_snapshot:
                 stack.enter_context(ExecutorOwnership(repository, run_id))
             manifest = _load_manifest(repository, run_id, unsealed=unsealed)
-            if gemini_batch and not isinstance(manifest, ExecutableRunManifestV15):
+            if gemini_batch and (
+                not isinstance(manifest, ExecutableRunManifestV15)
+                or manifest.batch_context.protocol != scope
+            ):
                 raise PreparationError("Gemini Batch seal scope changed during reopen")
             _verify_metadata(repository, manifest)
             artifacts = ArtifactStore(

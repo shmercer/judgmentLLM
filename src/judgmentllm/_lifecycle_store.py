@@ -273,7 +273,7 @@ def inspect_run(
             if isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15)
             else None
         )
-        preparation_only = isinstance(manifest, ExecutableRunManifestV15) or (
+        preparation_only = type(manifest) is ExecutableRunManifestV15 or (
             manifest is None
             and run.provider == "gemini"
             and _is_gemini_batch_preparation(repository, run_id)

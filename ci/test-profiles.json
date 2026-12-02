@@ -810,6 +810,18 @@
       ],
       "reason": "OS paths, SQLite/ownership, real processes, privacy or actual SDK transport"
     },
+    "tests/test_gemini_batch.py": {
+      "cost": "io",
+      "domain": "provider-sdk",
+      "platforms": ["linux", "win32", "darwin"],
+      "reason": "Pinned synthetic SDK, private Batch evidence, exact EOF and SQLite control contracts"
+    },
+    "tests/test_gemini_batch_processes.py": {
+      "cost": "process",
+      "domain": "durable-execution",
+      "platforms": ["linux", "win32", "darwin"],
+      "reason": "Fresh OS owners prove the receipt, media admission and grouped commit restart cuts"
+    },
     "tests/test_generation.py": {
       "cost": "quick",
       "domain": "core-contract",
@@ -2034,6 +2046,8 @@
     ],
     "gemini": [
       "tests/test_batch_execution_rejections.py",
+      "tests/test_gemini_batch.py",
+      "tests/test_gemini_batch_processes.py",
       "tests/test_decisions_installed_parity.py",
       "tests/test_gemini_authority_compatibility.py",
       "tests/test_gemini_boundaries.py",
@@ -2060,6 +2074,8 @@
     ],
     "google": [
       "tests/test_decisions_installed_parity.py",
+      "tests/test_gemini_batch.py",
+      "tests/test_gemini_batch_processes.py",
       "tests/test_gemini_authority_compatibility.py",
       "tests/test_gemini_boundaries.py",
       "tests/test_gemini_cancellation.py",
@@ -2229,6 +2245,7 @@
     "src/judgmentllm/evidence/usage.py",
     "src/judgmentllm/execution/__init__.py",
     "src/judgmentllm/execution/anthropic_batch.py",
+    "src/judgmentllm/execution/gemini_batch.py",
     "src/judgmentllm/execution/cancellation.py",
     "src/judgmentllm/execution/core.py",
     "src/judgmentllm/execution/durable_evidence.py",
@@ -2244,6 +2261,9 @@
     "src/judgmentllm/gemini_qualification_execution.py",
     "src/judgmentllm/gemini_registry.py",
     "src/judgmentllm/gemini_transport.py",
+    "src/judgmentllm/gemini_batch_models.py",
+    "src/judgmentllm/gemini_batch_transport.py",
+    "src/judgmentllm/_gemini_batch_wire.py",
     "src/judgmentllm/gemini_types.py",
     "src/judgmentllm/gemini_types.pyi",
     "src/judgmentllm/gemini_usage.py",
@@ -2387,7 +2407,9 @@
     "src/judgmentllm/providers/openai_batch_diagnostics.py",
     "src/judgmentllm/providers/openai_batch_response.py",
     "src/judgmentllm/providers/anthropic_batch.py",
-    "src/judgmentllm/providers/anthropic_batch_response.py"
+    "src/judgmentllm/providers/anthropic_batch_response.py",
+    "src/judgmentllm/providers/gemini_batch.py",
+    "src/judgmentllm/providers/gemini_batch_response.py"
   ],
   "smoke": [
     "tests/test_persistence_hashing.py::test_scalar_subclasses_do_not_bypass_canonical_validation",
@@ -2474,6 +2496,8 @@
     "src/judgmentllm/providers/anthropic_response.py": "anthropic",
     "src/judgmentllm/providers/anthropic_schema.py": "anthropic",
     "src/judgmentllm/providers/gemini.py": "gemini",
+    "src/judgmentllm/providers/gemini_batch.py": "gemini",
+    "src/judgmentllm/providers/gemini_batch_response.py": "gemini",
     "src/judgmentllm/providers/gemini_decisions.py": "gemini",
     "src/judgmentllm/providers/gemini_decisions_response.py": "gemini",
     "src/judgmentllm/providers/gemini_response.py": "gemini",

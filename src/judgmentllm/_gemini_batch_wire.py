@@ -13,10 +13,24 @@ from typing import Literal, cast
 
 from judgmentllm import gemini_types
 from judgmentllm.output_contracts import decode_assessment_output
+from judgmentllm.providers.google_response import contains_credential
 
 CONTROL_LIMIT = 1_048_576
 MEDIA_LIMIT = 65_536
 MAX_READS = 1_024
+UPLOAD_SESSION_PATH = "/upload-fixture/"
+_SESSION_DECODE_PASSES = 8
+_SESSION_ESCAPE = re.compile(rb'%[0-9a-fA-F]{2}|\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])')
+_JSON_SHORT_ESCAPES = {
+    rb"\"": b'"',
+    rb"\\": b"\\",
+    rb"\/": b"/",
+    rb"\b": b"\b",
+    rb"\f": b"\f",
+    rb"\n": b"\n",
+    rb"\r": b"\r",
+    rb"\t": b"\t",
+}
 _CLOSE_SECONDS = 1
 _INVALID_METADATA = "Invalid Gemini Batch wire metadata"
 _INVALID_RESULT_ROW = "Invalid Gemini Batch result row"
@@ -38,6 +52,38 @@ _BATCH_STATES = frozenset(
 
 class BatchWireError(ValueError):
     """A fixed diagnostic that does not contain remote fields or bytes."""
+
+
+class BatchWirePending(OSError):
+    """A well-formed response or transport failure could not prove the operation."""
+
+
+class BatchWireCleanupError(BatchWireError):
+    """A controlled close failed after the primary work returned."""
+
+
+def has_private_batch_value(raw: bytes, credential: str) -> bool:
+    """Screen a size-bounded Batch body before deriving evidence."""
+    if contains_credential(raw, credential):
+        return True
+    namespace = UPLOAD_SESSION_PATH.encode("ascii")
+    for _ in range(_SESSION_DECODE_PASSES):
+        if namespace in raw:
+            return True
+        raw, replacements = _SESSION_ESCAPE.subn(_decode_session_escape, raw)
+        if not replacements:
+            return False
+    # Each pass contracts the view. An escape left at the limit is unclassified.
+    return namespace in raw or _SESSION_ESCAPE.search(raw) is not None
+
+
+def _decode_session_escape(match: re.Match[bytes]) -> bytes:
+    escape = match[0]
+    if escape.startswith(b"%"):
+        return bytes((int(escape[1:], 16),))
+    if escape.startswith(rb"\u"):
+        return chr(int(escape[2:], 16)).encode("utf-8", errors="surrogatepass")
+    return _JSON_SHORT_ESCAPES[escape]
 
 
 class CancellationSafeStream:
@@ -67,6 +113,16 @@ class FileWire:
     source: str | None = None
     size: int | None = None
     uploaded_digest_matches: Literal[True] | None = None
+
+
+@dataclass(frozen=True)
+class ControlledRead:
+    step: Callable[[], None]
+    settle: Callable[[], None]
+    receive: Callable[[int], None]
+    eof: Callable[[bytes], None]
+    max_reads: int
+    cancelling: Callable[[], bool]
 
 
 def _object(value: object) -> dict[str, object]:
@@ -195,7 +251,17 @@ def project_file(
     expected_sha256: bytes | None = None,
 ) -> FileWire:
     """Describe an expected File without granting authority to its media."""
-    body = _metadata(raw)
+    return _project_file(
+        _metadata(raw), expected_name, expected_source, expected_sha256
+    )
+
+
+def _project_file(
+    body: dict[str, object],
+    expected_name: str,
+    expected_source: Literal["UPLOADED", "GENERATED"],
+    expected_sha256: bytes | None,
+) -> FileWire:
     name = _name(body.get("name"), "files")
     source = _string(body, "source")
     if name != expected_name or source not in (
@@ -206,13 +272,17 @@ def project_file(
         raise BatchWireError(_INVALID_METADATA)
     digest_matches = None
     if source == "UPLOADED" and expected_sha256 is not None and "sha256Hash" in body:
-        if len(expected_sha256) != 32 or body["sha256Hash"] not in (
-            b64encode(expected_sha256).decode("ascii"),
-            b64encode(expected_sha256.hex().encode("ascii")).decode("ascii"),
-        ):
-            raise BatchWireError(_INVALID_METADATA)
+        _require_digest(body["sha256Hash"], expected_sha256)
         digest_matches = True
     return FileWire(name, source, _int64(body, "sizeBytes"), digest_matches)
+
+
+def _require_digest(value: object, expected: bytes) -> None:
+    if len(expected) != 32 or value not in (
+        b64encode(expected).decode("ascii"),
+        b64encode(expected.hex().encode("ascii")).decode("ascii"),
+    ):
+        raise BatchWireError(_INVALID_METADATA)
 
 
 def _result_job(
@@ -346,15 +416,174 @@ def project_result_row(
     return key, body
 
 
-def _declared_length(response: gemini_types.Response) -> int | None:
+def _rpc_status(value: object) -> int | None:
+    error = _object(value)
+    code = error.get("code")
+    details = error.get("details")
+    if (
+        set(error) - {"code", "message", "details"}
+        or "code" in error
+        and (type(code) is not int or not 1 <= code <= 16)
+        or "message" in error
+        and type(error["message"]) is not str
+        or "details" in error
+        and (
+            type(details) is not list
+            or any(type(detail) is not dict for detail in cast(list[object], details))
+        )
+    ):
+        raise BatchWireError(_INVALID_METADATA)
+    return cast(int | None, code)
+
+
+def rpc_code(value: object) -> int:
+    code = _rpc_status(value)
+    if code is None:
+        raise BatchWireError(_INVALID_METADATA)
+    return code
+
+
+def checked_job(
+    raw: bytes,
+    *,
+    expected_name: str,
+    expected_model: str,
+    expected_input: str,
+    count: int,
+    acknowledgement: bool = False,
+) -> tuple[JobWire, int | None]:
+    body = _metadata(raw)
+    original_name = body.get("name")
+    projected = _project_job(
+        {"name": expected_name, **body},
+        expected_name=expected_name,
+        expected_model=expected_model,
+        expected_input=expected_input,
+    )
+    state, done = projected.state, projected.done
+    running = state in ("BATCH_STATE_PENDING", "BATCH_STATE_RUNNING")
+    succeeded = state == "BATCH_STATE_SUCCEEDED"
+    failed = state in (
+        "BATCH_STATE_FAILED",
+        "BATCH_STATE_CANCELLED",
+        "BATCH_STATE_EXPIRED",
+    )
+    result_name = None
+    code = _rpc_status(body["error"]) if "error" in body else None
+    if "response" in body:
+        response = _object(body["response"])
+        if {"inlinedResponses", "inlinedEmbedContentResponses"}.intersection(response):
+            raise BatchWireError(_INVALID_METADATA)
+        if "responsesFile" in response:
+            result_name = _name(response["responsesFile"], "files")
+    if (
+        projected.request_count not in (None, count)
+        or expected_input in (projected.output_file, result_name)
+        or (
+            projected.output_file is not None
+            and result_name is not None
+            and projected.output_file != result_name
+        )
+        or running
+        and (done is True or projected.outcome is not None)
+        or (running or failed)
+        and projected.output_file is not None
+        or (succeeded or failed)
+        and done is False
+        or succeeded
+        and projected.outcome == "error"
+        or failed
+        and projected.outcome == "response"
+    ):
+        raise BatchWireError(_INVALID_METADATA)
+    if (
+        original_name is None
+        or not acknowledgement
+        and (
+            projected.model is None
+            or projected.input_file is None
+            or projected.request_count is None
+            or not (running or succeeded or failed)
+            or succeeded
+            and (
+                done is not True or result_name is None or projected.output_file is None
+            )
+            or failed
+            and (done is not True or code is None)
+        )
+    ):
+        raise BatchWirePending("Gemini Batch job proof is pending")
+    return projected, code
+
+
+def acknowledged_resource(
+    raw: bytes,
+    resource: Literal["files", "batches"],
+    *,
+    size: int | None = None,
+    digest: bytes | None = None,
+) -> str:
+    body = _metadata(raw)
+    fields = _object(body.get("file", {})) if resource == "files" else body
+    name = _name(fields["name"], resource) if "name" in fields else None
+    if resource == "files":
+        candidate_name = name or "files/unknown"
+        file = _project_file(
+            {"name": candidate_name, **fields}, candidate_name, "UPLOADED", None
+        )
+        if size is not None and file.size not in (None, size):
+            raise BatchWireError(_INVALID_METADATA)
+        if digest is not None and "sha256Hash" in fields:
+            _require_digest(fields["sha256Hash"], digest)
+    if name is None:
+        raise BatchWirePending("Gemini Batch acknowledgement is pending")
+    return name
+
+
+def checked_file(
+    raw: bytes,
+    *,
+    name: str,
+    source: Literal["UPLOADED", "GENERATED"],
+    size: int | None = None,
+    digest: bytes | None = None,
+) -> FileWire:
+    body = _metadata(raw)
+    projected = _project_file({"name": name, **body}, name, source, None)
+    if digest is not None and "sha256Hash" in body:
+        _require_digest(body["sha256Hash"], digest)
+    if projected.size is not None and (
+        size is not None
+        and projected.size != size
+        or source == "GENERATED"
+        and projected.size > MEDIA_LIMIT
+    ):
+        raise BatchWireError("Gemini Batch File size differs from admission")
+    if (
+        "name" not in body
+        or projected.source != source
+        or projected.size is None
+        or digest is not None
+        and "sha256Hash" not in body
+    ):
+        raise BatchWirePending("Gemini Batch File proof is pending")
+    return FileWire(
+        projected.name,
+        projected.source,
+        projected.size,
+        True if digest is not None else None,
+    )
+
+
+def response_length(response: gemini_types.Response) -> int | None:
+    """Validate framing headers for an admitted success response."""
     headers = response.headers
     lengths = headers.get_list("content-length")
     encoding = headers.get_list("content-encoding")
     transfer = headers.get_list("transfer-encoding")
     media = headers.get_list("content-type")
     if (
-        response.status_code != 200
-        or "content-range" in headers
+        "content-range" in headers
         or [value.lower() for value in encoding] not in ([], ["identity"])
         or (
             transfer
@@ -408,6 +637,47 @@ async def _drain_close(
         raise asyncio.CancelledError
 
 
+async def drain_controlled_close(
+    close: Awaitable[None], cancelling: Callable[[], bool]
+) -> None:
+    cleanup = asyncio.ensure_future(close)
+    interrupted: asyncio.CancelledError | None = None
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError as error:
+            if cancelling() and interrupted is None:
+                interrupted = error
+        except Exception:
+            break
+    try:
+        cleanup.result()
+    except asyncio.CancelledError:
+        raise BatchWireCleanupError("Gemini Batch cleanup was interrupted") from None
+    finally:
+        # The request can already be pending when close starts. Propagate it
+        # even when the shielded close also failed, so the owning timeout
+        # context can distinguish expiry from caller cancellation.
+        if interrupted is not None or cancelling():
+            raise (interrupted or asyncio.CancelledError()) from None
+
+
+async def close_controlled(
+    response: gemini_types.Response,
+    chunks: AsyncIterator[bytes] | None,
+    *,
+    failed: bool,
+    cancelling: Callable[[], bool],
+) -> None:
+    try:
+        await drain_controlled_close(_close(response, chunks), cancelling)
+    except Exception:
+        if not failed:
+            raise BatchWireCleanupError(
+                "Gemini Batch response cleanup failed"
+            ) from None
+
+
 async def read_body(
     response: gemini_types.Response,
     *,
@@ -415,6 +685,7 @@ async def read_body(
     byte_limit: int = CONTROL_LIMIT,
     expected_size: int | None = None,
     deadline_owned_by_caller: bool = False,
+    control: ControlledRead | None = None,
 ) -> bytes:
     """Read a fixture response before passing bytes to the SDK.
 
@@ -426,8 +697,13 @@ async def read_body(
     if not isinstance(stream, AsyncByteStream) or not isinstance(
         stream, CancellationSafeStream
     ):
+        if control is not None:
+            await close_controlled(
+                response, None, failed=True, cancelling=control.cancelling
+            )
         raise BatchWireError("Invalid Gemini Batch response admission")
     chunks: AsyncIterator[bytes] | None = None
+    failed = True
     try:
         if (
             response.is_stream_consumed
@@ -443,7 +719,9 @@ async def read_body(
             )
         ):
             raise BatchWireError("Invalid Gemini Batch response admission")
-        length = _declared_length(response)
+        if response.status_code != 200:
+            raise BatchWireError("Invalid Gemini Batch response framing")
+        length = response_length(response)
         if expected_size is not None:
             if length is not None and length != expected_size:
                 raise BatchWireError(
@@ -461,21 +739,32 @@ async def read_body(
             # HTTPX drops empty chunks in aiter_raw. Count raw advances, including EOF.
             chunks = aiter(stream)
             body = bytearray()
-            for _ in range(MAX_READS):
+            for _ in range(MAX_READS if control is None else control.max_reads):
                 if loop.time() >= deadline:
                     raise TimeoutError
+                if control is not None:
+                    control.step()
                 try:
                     chunk = await anext(chunks)
                 except StopAsyncIteration:
+                    if control is not None:
+                        control.settle()
                     if loop.time() >= deadline:
                         raise TimeoutError from None
                     if length is not None and len(body) != length:
                         raise BatchWireError(
                             "Gemini Batch response ended before its length"
                         ) from None
-                    return bytes(body)
+                    raw = bytes(body)
+                    if control is not None:
+                        control.eof(raw)
+                    failed = False
+                    return raw
                 if type(chunk) is not bytes:
                     raise BatchWireError("Invalid Gemini Batch response chunk")
+                if control is not None:
+                    control.receive(len(chunk))
+                    control.settle()
                 if len(chunk) > cap - len(body):
                     raise BatchWireError(
                         "Gemini Batch response exceeds its admitted length"
@@ -485,11 +774,19 @@ async def read_body(
     except BatchWireError:
         raise
     except TimeoutError:
+        if control is not None:
+            raise
         raise BatchWireError(_READ_TIMED_OUT) from None
     except Exception:
+        if control is not None:
+            raise
         raise BatchWireError("Gemini Batch response read failed") from None
     finally:
-        if deadline_owned_by_caller:
+        if control is not None:
+            await close_controlled(
+                response, chunks, failed=failed, cancelling=control.cancelling
+            )
+        elif deadline_owned_by_caller:
             await _drain_close(response, chunks)
         else:
             await _close(response, chunks)

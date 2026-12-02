@@ -858,3 +858,17 @@ IDs, outcome and usage provenance, capture differences and the immutable
 earlier cut. All seven strict gates remain required, including the installed
 gate under the current 240-second wrapper deadline. The independent R consumer also reads the same Python-generated
 exports in focused tests. [Anthropic acceptance contract](native-batch.md#anthropic-messages-batch-m5-pr4).
+
+## Gemini Developer Batch synthetic acceptance
+
+The seventh strict gate includes grouped full-capture and reversed-pair
+minimal-capture V16 cases. Separate installed-console processes exercise the
+private synthetic fixture. R reads partial and completed audit V4 exports and
+checks stable IDs, original and presented order, mappings, missing values,
+once-per-member usage and the earlier immutable cut. The existing 240-second
+gate deadline and all seven strict local gates apply.
+
+The separate offline compatibility probe uses
+`scripts/gemini_batch_fixture.py older SCRATCH CLEAN_94` on the approved runner.
+The genuine clean #94 checkout must open V15 and reject sealed and marker-only
+V16 roots before writer or transport access.

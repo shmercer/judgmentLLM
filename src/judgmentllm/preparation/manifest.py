@@ -1070,12 +1070,33 @@ class ExecutableRunManifestV15(ExecutableRunManifest):
         return self
 
 
-from judgmentllm.batch_models import GeminiBatchContextV1  # noqa: E402
+from judgmentllm.batch_models import (  # noqa: E402
+    GeminiBatchContextV1,
+    GeminiBatchExecutionContextV1,
+)
 
 ExecutableRunManifestV15.model_rebuild()
 
+
+class ExecutableRunManifestV16(ExecutableRunManifestV15):
+    """Developer Batch execution intent, with transport admission separate."""
+
+    schema_version: Literal[16] = 16  # pyright: ignore[reportIncompatibleVariableOverride]
+    batch_context: GeminiBatchExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 16:
+            raise ValueError("schema_version must be the supported integer 16")
+        return value
+
+
 NativeBatchManifest = (
-    ExecutableRunManifestV12 | ExecutableRunManifestV13 | ExecutableRunManifestV14
+    ExecutableRunManifestV12
+    | ExecutableRunManifestV13
+    | ExecutableRunManifestV14
+    | ExecutableRunManifestV16
 )
 
 ExecutableManifest = (
@@ -1094,6 +1115,7 @@ ExecutableManifest = (
     | ExecutableRunManifestV13
     | ExecutableRunManifestV14
     | ExecutableRunManifestV15
+    | ExecutableRunManifestV16
 )
 
 
@@ -1109,6 +1131,8 @@ def parse_executable_manifest(raw: bytes) -> ExecutableManifest:
         if isinstance(value, dict)
         else None
     )
+    if type(version) is int and version == 16:
+        return ExecutableRunManifestV16.model_validate_json(raw)
     if type(version) is int and version == 15:
         return ExecutableRunManifestV15.model_validate_json(raw)
     if type(version) is int and version == 14:

@@ -16,17 +16,20 @@ from judgmentllm.batch_models import (
     BatchDiagnosticV1,
     BatchMockOptions,
     BatchRunStatusV1,
+    GeminiBatchExecutionContextV1,
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution.batch_exports import (
     BatchAuditReportV1,
     BatchAuditReportV2,
     BatchAuditReportV3,
+    BatchAuditReportV4,
 )
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
     Fault,
+    GeminiInvocationBudget,
     InvocationBudget,
 )
 from judgmentllm.lifecycle import (
@@ -49,6 +52,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
+    ExecutableRunManifestV16,
     NativeBatchManifest,
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
@@ -56,12 +60,19 @@ from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 
 if TYPE_CHECKING:
     from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
+    from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
 
 
 def _admit_anthropic_fixture(context: AnthropicBatchContextV1) -> AnthropicBatchAdapter:
     """Only the private offline test harness supplies a transport here."""
     raise LifecycleError(
         "unsupported_capability", "Anthropic Batch remote controls are disabled"
+    )
+
+
+def _admit_gemini_fixture(context: GeminiBatchExecutionContextV1) -> GeminiBatchAdapter:
+    raise LifecycleError(
+        "unsupported_capability", "Gemini Batch remote controls are disabled"
     )
 
 
@@ -81,10 +92,13 @@ def prepare_batch(
     store: str | Path | None = None,
     run_id: str | None = None,
     mock: BatchMockOptions | None = None,
+    enable_remote: bool = False,
 ) -> BatchRunStatusV1:
     """Freeze all members and deterministic shards without a remote mutation."""
     with _errors():
         spec = _checked_spec(spec_or_path)
+        if enable_remote and spec.provider != "gemini":
+            raise ValueError("only Gemini Batch accepts execution preparation intent")
         openai = spec.provider == "openai" and spec.schema_version == 3
         if openai:
             from judgmentllm.openai_batch_transport import require_openai_batch
@@ -101,9 +115,15 @@ def prepare_batch(
                 )
             require_anthropic_batch(spec)
         elif spec.provider == "gemini":
-            from judgmentllm.gemini_batch_transport import require_gemini_batch
+            from judgmentllm.gemini_batch_transport import (
+                execution_context,
+                require_gemini_batch,
+            )
 
-            require_gemini_batch(spec)
+            if enable_remote:
+                execution_context(spec)
+            else:
+                require_gemini_batch(spec)
             if mock is not None:
                 raise ValueError("mock controls cannot configure a Gemini Batch run")
         else:
@@ -116,6 +136,7 @@ def prepare_batch(
                 _require_new_run(
                     repository, identifier, only_gemini_batch=spec.provider != "gemini"
                 )
+                repository.require_preparation_root(gemini_execution=enable_remote)
         if openai:
             from judgmentllm.openai_batch_transport import batch_context
             from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
@@ -144,6 +165,7 @@ def prepare_batch(
             capabilities=adapter.capabilities(spec) if adapter is not None else None,
             exhaustive_rendering=True,
             _batch_adapter=adapter,
+            _gemini_execution=enable_remote,
         ):
             pass
         return get_batch_status(identifier, store=root)
@@ -189,6 +211,10 @@ def _batch_status(
                 )
 
                 collection = anthropic_collection_summary(repository, identifier)
+            if isinstance(manifest, ExecutableRunManifestV16):
+                from judgmentllm.execution.gemini_batch import collection_summary
+
+                collection = collection_summary(repository, identifier)
         finally:
             repository.connection.execute("ROLLBACK")
         directory = repository.run_directory(identifier)
@@ -197,7 +223,8 @@ def _batch_status(
             run_id=identifier,
             run_status=state,
             outcome="error"
-            if collection is not None
+            if not isinstance(manifest, ExecutableRunManifestV16)
+            and collection is not None
             and (collection.failed_sources or collection.prelude_failed)
             else "ok",
             batch=batch_detail,
@@ -222,6 +249,7 @@ async def _control(
     _fault: Fault | None = None,
     retry: RetrySelection | None = None,
 ) -> BatchRunStatusV1:
+    entered = asyncio.get_running_loop().time()
     waiting = action == "wait"
     with _errors():
         budget = None
@@ -238,10 +266,35 @@ async def _control(
             root, preserve_files=preserve, allow_wal_appends=preserve
         ) as repository,
     ):
-        preflight_run_write(repository, identifier)
+        preflight_run_write(repository, identifier, gemini_execution=True)
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
+    if isinstance(manifest, ExecutableRunManifestV16):
+        with _errors(identifier, root):
+            if action == "cancel":
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Gemini Batch remote cancellation is disabled",
+                )
+            if mock is not None or use_frozen_snapshot or retry is not None:
+                raise ValueError(
+                    "Gemini Batch requires original sources and its sealed settings"
+                )
+            adapter = _admit_gemini_fixture(manifest.batch_context)
+            return await _control_gemini(
+                action,
+                identifier,
+                root,
+                spec,
+                adapter,
+                GeminiInvocationBudget(
+                    options or BatchControlOptionsV1(),
+                    waiting=waiting,
+                    entered=entered,
+                ),
+                _fault,
+            )
     anthropic_adapter = None
     if isinstance(manifest, ExecutableRunManifestV14):
         with _errors(identifier, root):
@@ -430,6 +483,86 @@ async def _control(
     return status.model_copy(update={"outcome": outcome})
 
 
+async def _control_gemini(
+    action: Literal["submit", "poll", "collect", "wait", "resume", "stop"],
+    identifier: str,
+    root: Path,
+    spec: RunSpecification | None,
+    adapter: GeminiBatchAdapter,
+    budget: GeminiInvocationBudget,
+    fault: Fault | None,
+) -> BatchRunStatusV1:
+    from judgmentllm._gemini_batch_wire import BatchWireError
+    from judgmentllm.execution.gemini_batch import GeminiBatchSession
+
+    outcome: Literal["ok", "partial", "error"] = "ok"
+    session = GeminiBatchSession(identifier, root, adapter, budget, fault)
+    cleanup_failed = False
+    with session:
+        try:
+            if action == "stop":
+                session.stop(remote=False)
+            else:
+                session.open_sources(spec, False)
+                if action in ("submit", "resume"):
+                    await session.recover_operations()
+                if action == "submit":
+                    await session.submit()
+                elif action == "poll":
+                    await session.poll()
+                elif action in ("wait", "resume"):
+                    await session.collect_pending()
+                else:
+                    await session.collect_ready()
+                if outcome == "ok":
+                    budget.read_ready()
+                    session.finish()
+        except (BudgetExhausted, OSError):
+            outcome = "partial"
+        except BatchWireError as error:
+            raise LifecycleError("execution", str(error)) from None
+        finally:
+            try:
+                await budget.close_reader(adapter)
+            except asyncio.CancelledError as error:
+                try:
+                    if not budget.waiting and budget.external_cancelled():
+                        session.stop(remote=False)
+                finally:
+                    raise error from None
+            except Exception:
+                cleanup_failed = True
+    status = get_batch_status(identifier, store=root)
+    detail = status.batch
+    collection = status.collection
+    if session.collection_budget_unfit and collection is not None:
+        collection = collection.model_copy(
+            update={
+                "selection_pending": True,
+                "codes": tuple(sorted({*collection.codes, "collection_budget_unfit"})),
+            }
+        )
+    if detail.conflicts or (
+        action in ("poll", "collect", "wait", "resume")
+        and collection is not None
+        and collection.failed_sources
+    ):
+        outcome = "error"
+    elif (
+        outcome == "partial"
+        or session.selection_pending
+        or detail.unresolved_operations
+        or action == "submit"
+        and detail.accepted_jobs != detail.jobs
+        or action in ("wait", "collect", "resume")
+        and (detail.recovery_required or detail.accepted_jobs != detail.jobs)
+    ):
+        outcome = "partial"
+    if cleanup_failed and outcome == "ok":
+        raise LifecycleError("execution", "Gemini Batch cleanup failed")
+    return status.model_copy(update={"outcome": outcome, "collection": collection})
+
+
 async def asubmit_batch(
     run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
 ) -> BatchRunStatusV1:
@@ -501,8 +634,8 @@ def stop_batch(
     with _errors():
         identifier, root = resolve_run_for_inspection(run_id, store)
     with _errors(identifier, root), ReadOnlyRepository(root) as inspection:
-        preflight_run_write(inspection, identifier)
-    _batch_status(identifier, root)
+        preflight_run_write(inspection, identifier, gemini_execution=True)
+    _batch_status(identifier, root, allow_v12_posix_read=False)
     with _errors(identifier, root), Repository(root) as repository:
         require_storage(repository)
         with ExecutorOwnership(repository, identifier) as ownership:
@@ -513,7 +646,7 @@ def stop_batch(
 
 def export_batch_provenance(
     run_id: str | Path, *, store: str | Path | None = None, bundle_id: str | None = None
-) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3:
+) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
     """Publish or reopen the normalized/provenance bundle from one audit cut."""
     from judgmentllm.execution.batch_exports import export_batch_audit
 

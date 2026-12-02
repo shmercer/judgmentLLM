@@ -1,0 +1,162 @@
+"""Screen and interpret keyed synthetic Gemini Batch results before persistence."""
+
+import re
+from collections.abc import Set
+from typing import Literal
+
+from pydantic import Field
+
+from judgmentllm._gemini_batch_wire import (
+    MEDIA_LIMIT,
+    BatchWireError,
+    has_private_batch_value,
+    project_result_row,
+    rpc_code,
+)
+from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.evidence.usage import ReportedUsageInput
+from judgmentllm.gemini_batch_models import RPCCode, ScreenedBatchRow
+from judgmentllm.output_contracts import decode_assessment_output
+from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
+from judgmentllm.persistence.models import SHA256
+from judgmentllm.providers.evidence import ProviderEvidence, ProviderObservationContext
+from judgmentllm.providers.gemini_response import (
+    _extract_assessment_component,
+    _generate_content_output,
+    _mapping,
+    _safe_original_envelope,
+    _usage,
+)
+from judgmentllm.providers.protocol import ParsedResponse, ProviderResponse
+
+_ENDPOINT = "models.generate_content"
+_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+_ERROR = "Gemini Batch result row is invalid or unsafe"
+
+
+class _ScreenedRow(EvidenceModel):
+    record_type: Literal["screened_gemini_batch_row_v1"] = (
+        "screened_gemini_batch_row_v1"
+    )
+    key: SHA256
+    kind: Literal["response", "refusal", "provider_error"]
+    assessment: str | None = Field(repr=False)
+    usage: ReportedUsageInput
+    context: ProviderObservationContext
+    status_code: RPCCode | None = None
+
+
+def _safe_token(value: object) -> str | None:
+    if type(value) is str and _TOKEN.fullmatch(value):
+        return value
+    return None
+
+
+def screen_row(
+    raw: bytes, keys: Set[str], *, credential: str, replay: bool = False
+) -> ScreenedBatchRow:
+    if not raw or len(raw) > MEDIA_LIMIT or b"\r" in raw or b"\n" in raw:
+        raise BatchWireError(_ERROR)
+    if has_private_batch_value(raw, credential):
+        raise BatchWireError(_ERROR)
+    try:
+        row = _mapping(decode_assessment_output(raw))
+        key = row.get("key")
+        if type(key) is not str or key not in keys:
+            raise BatchWireError(_ERROR)
+        exact = False
+        if replay and row.get("record_type") == "screened_gemini_batch_row_v1":
+            saved = _ScreenedRow.model_validate_json(raw)
+            if canonical_bytes(saved) != raw:
+                raise BatchWireError(_ERROR)
+        elif set(row) == {"key", "status"}:
+            saved = _ScreenedRow(
+                key=key,
+                kind="provider_error",
+                assessment=None,
+                usage=ReportedUsageInput(),
+                status_code=rpc_code(row["status"]),
+                context=ProviderObservationContext(
+                    provider_outcome="provider_failure",
+                    sdk_version="3.5.0",
+                    invocation_kind="native_batch",
+                ),
+            )
+        else:
+            _, body = project_result_row(raw, expected_keys=keys)
+            kind, text, outcome = _generate_content_output(body)
+            if text is not None and has_private_batch_value(text.encode(), credential):
+                raise BatchWireError(_ERROR)
+            component = _extract_assessment_component(body, _ENDPOINT)
+            if text is not None and component.extraction_status != "extracted":
+                raise BatchWireError(_ERROR)
+            model = _safe_token(body.get("modelVersion"))
+            response_id = _safe_token(body.get("responseId"))
+            try:
+                usage = _usage(_ENDPOINT, body.get("usageMetadata"))
+                exact = _safe_original_envelope(body, _ENDPOINT) and (
+                    body.get("modelVersion"),
+                    body.get("responseId"),
+                ) == (model, response_id)
+            except ValueError:
+                usage = None
+            saved = _ScreenedRow.model_validate(
+                dict(
+                    key=key,
+                    kind=kind,
+                    assessment=text,
+                    usage=usage or ReportedUsageInput(),
+                    context=ProviderObservationContext.model_validate(
+                        dict(
+                            sdk_version="3.5.0",
+                            invocation_kind="native_batch",
+                            provider_outcome=outcome,
+                            reported_model=model,
+                            remote_response_id=response_id,
+                        )
+                    ),
+                )
+            )
+        if saved.assessment is not None and has_private_batch_value(
+            saved.assessment.encode(), credential
+        ):
+            raise BatchWireError(_ERROR)
+        normalized = canonical_bytes(saved)
+        safe = canonical_bytes(row) if exact else normalized
+        if len(safe) > MEDIA_LIMIT or any(
+            has_private_batch_value(body, credential) for body in (normalized, safe)
+        ):
+            raise BatchWireError(_ERROR)
+        response = ProviderResponse(
+            observation_key=semantic_digest(
+                "batch-observation-v1",
+                [key, "output" if saved.kind == "response" else "error"],
+            ),
+            kind=saved.kind,
+            raw=normalized,
+            evidence=ProviderEvidence(
+                provenance="synthetic_fixture",
+                safe_response=safe,
+                original_body_safe=exact,
+                usage=saved.usage,
+                observation_context=saved.context,
+            ),
+        )
+        return key, response, saved.usage, safe, exact
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        raise BatchWireError(_ERROR) from None
+
+
+def parse(response: ProviderResponse) -> ParsedResponse:
+    saved = _ScreenedRow.model_validate_json(response.raw)
+    if saved.kind != response.kind:
+        raise BatchWireError(_ERROR)
+    try:
+        output = (
+            decode_assessment_output(saved.assessment)
+            if saved.kind == "response" and saved.assessment is not None
+            else None
+        )
+        return ParsedResponse.model_validate(dict(kind=saved.kind, output=output))
+    except ValueError:
+        return ParsedResponse(kind=saved.kind)

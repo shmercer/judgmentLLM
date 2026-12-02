@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from judgmentllm.execution.batch_exports import (
         BatchAuditReportV1,
         BatchAuditReportV2,
+        BatchAuditReportV4,
     )
     from judgmentllm.production_transport import ProductionContext
     from judgmentllm.providers.protocol import ProviderAdapter
@@ -1288,7 +1289,7 @@ async def aresume_run(
                 preflight_run_write,  # pyright: ignore[reportPrivateUsage]
             )
 
-            preflight_run_write(repository, identifier)
+            preflight_run_write(repository, identifier, gemini_execution=True)
             sealed = (
                 _load_manifest(repository, identifier, unsealed=False)
                 if run.manifest_sha256 is not None
@@ -1300,7 +1301,7 @@ async def aresume_run(
                 else isinstance(sealed, ExecutableRunManifestV8)
             )
         decisions_manifest = None
-        if sealed is not None and sealed.schema_version in (12, 13, 14):
+        if sealed is not None and sealed.schema_version in (12, 13, 14, 16):
             from judgmentllm.batch_models import BatchMockOptions
             from judgmentllm.native_batch import aresume_batch
 
@@ -1449,6 +1450,7 @@ def export_run_provenance(
     | BulkProvenanceReport
     | BatchAuditReportV1
     | BatchAuditReportV2
+    | BatchAuditReportV4
 ):
     """Publish the immutable companion selected by a run's sealed manifest."""
     from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
@@ -1457,9 +1459,9 @@ def export_run_provenance(
         identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):
         with ReadOnlyRepository(root) as repository:
-            preflight_run_write(repository, identifier)
+            preflight_run_write(repository, identifier, gemini_execution=True)
             manifest = _load_manifest(repository, identifier, unsealed=False)
-        if manifest.schema_version in (12, 13, 14):
+        if manifest.schema_version in (12, 13, 14, 16):
             from judgmentllm.native_batch import export_batch_provenance
 
             return export_batch_provenance(identifier, store=root)
@@ -1477,10 +1479,10 @@ def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunSta
         identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):
         with ReadOnlyRepository(root) as repository:
-            preflight_run_write(repository, identifier)
+            preflight_run_write(repository, identifier, gemini_execution=True)
             batch = (
                 _load_manifest(repository, identifier, unsealed=False).schema_version
-                in (12, 13, 14)
+                in (12, 13, 14, 16)
                 if repository.get_run(identifier).manifest_sha256 is not None
                 else False
             )

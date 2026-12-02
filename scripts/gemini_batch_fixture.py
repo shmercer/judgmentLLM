@@ -1,0 +1,536 @@
+"""Independent synthetic service and installed-console seam for Gemini Batch tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import platform
+import runpy
+import socket
+import sqlite3
+import subprocess
+import sys
+from base64 import b64encode
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from pathlib import Path
+from typing import Any, cast
+from unittest.mock import patch
+
+from httpx2 import AsyncByteStream, MockTransport, Request, Response
+
+from judgmentllm import native_batch
+from judgmentllm._gemini_batch_wire import CancellationSafeStream
+from judgmentllm.batch_models import GeminiBatchExecutionContextV1
+from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+
+ORIGIN = "https://gemini-batch.invalid"
+INPUT = "files/Synthetic_Input"
+OUTPUT = "files/Synthetic_Output"
+JOB = "batches/Synthetic_Job"
+MODEL = "models/synthetic-batch"
+SESSION = ORIGIN + "/upload-fixture/private-session-marker"
+PRIVATE = "provider-error-private-sentinel"
+
+
+class Parts(AsyncByteStream, CancellationSafeStream):
+    def __init__(
+        self,
+        raw: bytes,
+        *,
+        advances: int = 2,
+        on_eof: Callable[[], Awaitable[None]] | None = None,
+        on_close: Callable[[], Awaitable[None]] | None = None,
+    ):
+        self.raw, self.advances = raw, advances
+        self.on_eof, self.on_close = on_eof, on_close
+        self.reads = 0
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        self.reads += 1
+        yield self.raw
+        for _ in range(self.advances - 2):
+            self.reads += 1
+            yield b""
+        self.reads += 1
+        if self.on_eof is not None:
+            await self.on_eof()
+
+    async def aclose(self) -> None:
+        self.closed = True
+        if self.on_close is not None:
+            await self.on_close()
+
+
+class Service:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.path = directory / "service.sqlite"
+        self.scenario = "mixed"
+        self.override: Callable[[str, bytes], Response | None] | None = None
+        self.override_shard: Callable[[int, str, bytes], Response | None] | None = None
+        self.raw_result: bytes | None = None
+        self.shard_results: dict[int, bytes] = {}
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "CREATE TABLE IF NOT EXISTS calls(seq INTEGER PRIMARY KEY, slot INTEGER, stage TEXT)"
+            )
+            database.execute(
+                "CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY, value TEXT)"
+            )
+
+    def set(self, name: str, value: object, slot: int = 0) -> None:
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "INSERT OR REPLACE INTO state VALUES (?,?)",
+                (f"{slot}:{name}", json.dumps(value)),
+            )
+
+    def get(self, name: str, slot: int = 0) -> Any:
+        with closing(sqlite3.connect(self.path)) as database:
+            row = database.execute(
+                "SELECT value FROM state WHERE name=?", (f"{slot}:{name}",)
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def calls(self, slot: int | None = None) -> list[str]:
+        with closing(sqlite3.connect(self.path)) as database:
+            return [
+                row[0]
+                for row in database.execute(
+                    "SELECT stage FROM calls WHERE (? IS NULL OR slot=?) ORDER BY seq",
+                    (slot, slot),
+                )
+            ]
+
+    def results(self, slot: int = 0) -> bytes:
+        keys = self.get("keys", slot)
+        if self.get("pairwise"):
+            assessed = {"winner_id": "essay_01"}
+        else:
+            assessed = {
+                "scores": [
+                    {"trait_id": trait, "category_label": label}
+                    for trait, label in (("01", "top"), ("02", "001"))
+                ]
+            }
+        success = {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {
+                        "role": "model",
+                        "parts": [{"text": json.dumps(assessed)}],
+                    },
+                }
+            ],
+            "modelVersion": "different-synthetic-serving-version",
+            "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3},
+        }
+        if self.scenario == "four":
+            values = [
+                {"key": key, "status": {"code": 1}} for key in (*reversed(keys), *keys)
+            ]
+            encoded = b"".join(
+                json.dumps(value, separators=(",", ":")).encode() + b"\n"
+                for value in values
+            )
+            return encoded[:-1].ljust(399) + b"\n"
+        rows = [{"key": key, "response": success} for key in reversed(keys)]
+        if self.scenario == "mixed" and len(rows) > 1:
+            rows[-1].pop("response")
+            rows[-1]["status"] = {"code": 13, "message": PRIVATE}
+        return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
+
+    async def request(self, request: Request) -> Response:
+        url = str(request.url)
+        slots = range(self.get("shards") or 1)
+        if url == ORIGIN + "/upload/v1beta/files":
+            stage, slot = "start", self.calls().count("start")
+            assert slot in slots
+        elif url == ORIGIN + "/v1beta/" + MODEL + ":batchGenerateContent":
+            stage = "create"
+            supplied_file = json.loads(request.content)["batch"]["inputConfig"][
+                "fileName"
+            ]
+            slot = next(i for i in slots if supplied_file == shard_resource(INPUT, i))
+        else:
+            routes = {
+                resource: (stage, slot)
+                for slot in slots
+                for resource, stage in (
+                    (shard_resource(SESSION, slot), "finalize"),
+                    (ORIGIN + "/v1beta/" + shard_resource(INPUT, slot), "input"),
+                    (ORIGIN + "/v1beta/" + shard_resource(JOB, slot), "job"),
+                    (ORIGIN + "/v1beta/" + shard_resource(OUTPUT, slot), "file"),
+                    (
+                        ORIGIN
+                        + "/v1beta/"
+                        + shard_resource(OUTPUT, slot)
+                        + ":download?alt=media",
+                        "media",
+                    ),
+                )
+            }
+            assert url in routes
+            stage, slot = routes[url]
+        input_name, job_name, output_name = (
+            shard_resource(resource, slot) for resource in (INPUT, JOB, OUTPUT)
+        )
+        assert request.method == (
+            "POST" if stage in ("start", "finalize", "create") else "GET"
+        )
+        with closing(sqlite3.connect(self.path)) as database, database:
+            database.execute(
+                "INSERT INTO calls(slot,stage) VALUES (?,?)", (slot, stage)
+            )
+        headers = {"x-request-id": "req_gemini_fixture"}
+        body = b""
+        if stage == "start":
+            assert self.calls(slot).count("start") == 1
+            assert (
+                request.headers["x-goog-upload-header-content-type"]
+                == "application/jsonl"
+            )
+            assert request.headers["x-goog-upload-command"] == "start"
+            self.set(
+                "size",
+                int(request.headers["x-goog-upload-header-content-length"]),
+                slot,
+            )
+            headers["x-goog-upload-url"] = shard_resource(SESSION, slot)
+        elif stage == "finalize":
+            assert self.calls(slot).count("finalize") == 1
+            assert request.headers["x-goog-upload-command"] == "upload, finalize"
+            assert request.headers["x-goog-upload-offset"] == "0"
+            raw = await request.aread()
+            assert len(raw) == self.get("size", slot) and raw.endswith(b"\n")
+            rows = [json.loads(line) for line in raw.splitlines()]
+            assert all(set(row) == {"key", "request"} for row in rows)
+            self.set("keys", [row["key"] for row in rows], slot)
+            self.set(
+                "digest", b64encode(sha256(raw).hexdigest().encode()).decode(), slot
+            )
+            headers["x-goog-upload-status"] = "final"
+            body = json.dumps({"file": {"name": input_name}}).encode()
+        elif stage == "input":
+            assert self.get("digest", slot) is not None
+            body = json.dumps(
+                {
+                    "name": input_name,
+                    "source": "UPLOADED",
+                    "sizeBytes": str(self.get("size", slot)),
+                    "sha256Hash": self.get("digest", slot),
+                }
+            ).encode()
+        elif stage == "create":
+            assert self.calls(slot).count("create") == 1
+            assert json.loads(request.content) == {
+                "batch": {"inputConfig": {"fileName": input_name}}
+            }
+            body = json.dumps(
+                {"name": job_name, "metadata": {"state": "BATCH_STATE_PENDING"}}
+            ).encode()
+        else:
+            assert self.calls(slot).count("create") == 1
+            result = self.shard_results.get(slot, self.raw_result)
+            if result is None:
+                result = self.results(slot)
+            if stage == "job":
+                body = json.dumps(
+                    {
+                        "name": job_name,
+                        "done": True,
+                        "response": {"responsesFile": output_name},
+                        "metadata": {
+                            "model": MODEL,
+                            "state": "BATCH_STATE_SUCCEEDED",
+                            "inputConfig": {"fileName": input_name},
+                            "output": {"responsesFile": output_name},
+                            "batchStats": {
+                                "requestCount": str(len(self.get("keys", slot)))
+                            },
+                        },
+                    }
+                ).encode()
+            elif stage == "file":
+                body = json.dumps(
+                    {
+                        "name": output_name,
+                        "source": "GENERATED",
+                        "sizeBytes": str(len(result)),
+                    }
+                ).encode()
+            else:
+                body = result
+        if self.override_shard is not None:
+            supplied = self.override_shard(slot, stage, body)
+            if supplied is not None:
+                return supplied
+        if self.override is not None:
+            supplied = self.override(stage, body)
+            if supplied is not None:
+                return supplied
+        return Response(200, headers=headers, stream=Parts(body))
+
+
+def shard_resource(name: str, slot: int) -> str:
+    return name if slot == 0 else f"{name}_{slot}"
+
+
+@contextmanager
+def installed(service: Service) -> Generator[None]:
+    def adapter(context: GeminiBatchExecutionContextV1) -> GeminiBatchAdapter:
+        return GeminiBatchAdapter(context, transport=MockTransport(service.request))
+
+    def denied(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("Gemini Batch fixture attempted external I/O")
+
+    original_connect = socket.socket.connect
+    pair_code = getattr(socket.socketpair, "__code__", None)
+
+    def connect(sock: socket.socket, address: object) -> None:
+        caller = sys._getframe(1)  # pyright: ignore[reportPrivateUsage]
+        listener = caller.f_locals.get("lsock")
+        if (
+            platform.system() != "Windows"
+            or caller.f_code is not pair_code
+            or caller.f_locals.get("csock") is not sock
+            or not isinstance(listener, socket.socket)
+            or listener.family != socket.AF_INET
+            or not isinstance(address, tuple)
+            or address != listener.getsockname()
+            or listener.getsockname()[0] != "127.0.0.1"
+        ):
+            denied()
+            return
+        original_connect(sock, cast(tuple[object, ...], address))
+
+    with (
+        patch.object(native_batch, "_admit_gemini_fixture", adapter),
+        patch.object(socket, "getaddrinfo", denied),
+        patch.object(socket, "create_connection", denied),
+        patch.object(socket.socket, "connect", connect),
+        patch.object(socket.socket, "connect_ex", denied),
+    ):
+        yield
+
+
+def write_case(
+    directory: Path, *, capture: str = "full", pairwise: bool = False, count: int = 2
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / "responses.jsonl"
+    source.write_text(
+        "".join(
+            json.dumps({"item_id": f"{i:03}", "text": f"Synthetic response {i}"}) + "\n"
+            for i in range(1, count + 1)
+        ),
+        encoding="utf-8",
+    )
+    config: dict[str, object] = dict(
+        schema_version=3,
+        task_kind="pairwise" if pairwise else "rubric",
+        provider="gemini",
+        endpoint="models.generate_content",
+        model="synthetic-batch",
+        input=str(source),
+        capture=capture,
+        prompt={"structured_output": "text"},
+        execution={
+            "mode": "batch_native",
+            "grouping": "independent" if pairwise else "grouped",
+        },
+    )
+    if pairwise:
+        pairs = directory / "pairs.jsonl"
+        pairs.write_text(
+            "".join(
+                json.dumps(
+                    dict(
+                        pair_id="01",
+                        pair_uid=uid,
+                        left_item_id="001",
+                        right_item_id="002",
+                        trait_id="01",
+                        presented_order=order,
+                    )
+                )
+                + "\n"
+                for uid, order in (("01", ["001", "002"]), ("02", ["002", "001"]))
+            ),
+            encoding="utf-8",
+        )
+        config.update(
+            pairs=str(pairs),
+            criteria=[dict(trait_id="01", name="Quality", description="Compare")],
+        )
+    else:
+        config["rubric"] = dict(
+            rubric_id="01",
+            name="Synthetic",
+            traits=[
+                dict(
+                    trait_id=trait,
+                    name=trait,
+                    description="Assess",
+                    levels=[
+                        dict(label=label, numeric_value=value)
+                        for label, value in (("001", 1), ("middle", 2), ("top", 7))
+                    ],
+                )
+                for trait in ("01", "02")
+            ],
+        )
+    path = directory / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    service = Service(directory)
+    service.set("pairwise", pairwise)
+    service.set("shards", (count + 15) // 16)
+    return path
+
+
+def create(root: Path) -> None:
+    write_case(root / "gemini-batch-grouped-full")
+    write_case(root / "gemini-batch-pair-minimal", capture="minimal", pairwise=True)
+
+
+def verify_older_reader(root: Path, checkout: Path) -> None:
+    """Exercise the genuine #94 reader from a clean baseline checkout."""
+    from judgmentllm.persistence.models import RunRecord
+    from judgmentllm.persistence.repository import Repository
+
+    identity = subprocess.check_output(
+        [
+            "git",
+            "--no-replace-objects",
+            "-C",
+            str(checkout),
+            "rev-parse",
+            "HEAD",
+            "HEAD^{tree}",
+        ],
+        text=True,
+    ).splitlines()
+    assert identity == [
+        "81e3909941486e8cb76510f2072d4be7623dcbf8",
+        "a9fc0ad3b84aaced65e77402f8cbb3323650c8d8",
+    ]
+    assert not subprocess.check_output(
+        ["git", "--no-optional-locks", "-C", str(checkout), "status", "--porcelain"],
+    )
+    root = root.resolve()
+    config = write_case(root)
+    store = root / "store"
+    native_batch.prepare_batch(config, store=store, run_id="sealed", enable_remote=True)
+    legacy = root / "legacy"
+    native_batch.prepare_batch(config, store=legacy, run_id="v15")
+    context = GeminiBatchExecutionContextV1(model="synthetic-batch")
+    with Repository(store) as repository:
+        repository.create_run(
+            RunRecord(
+                run_id="marker",
+                provider="gemini",
+                endpoint=context.endpoint,
+                model=context.model,
+                capture="full",
+                task_kind="rubric",
+            ),
+            _gemini_batch_execution=context,
+        )
+    code = """
+import socket
+import sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from judgmentllm import lifecycle, native_batch, preparation
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.repository import Repository
+for module in (lifecycle, native_batch, preparation):
+    assert Path(module.__file__).resolve().is_relative_to(sys.argv[1])
+
+def denied(*args, **kwargs):
+    raise AssertionError("the #94 reader reached a writer or transport")
+
+with (
+    patch.object(Repository, "__init__", denied),
+    patch.object(lifecycle, "_execution_adapter", denied),
+    patch.object(socket, "getaddrinfo", denied),
+    patch.object(socket, "create_connection", denied),
+):
+    with preparation.open_prepared_run("v15", store=sys.argv[3]) as prepared:
+        assert prepared.manifest.schema_version == 15
+    assert native_batch.get_batch_status("v15", store=sys.argv[3]).outcome == "ok"
+    for run in ("sealed", "marker"):
+        for control in (
+            preparation.open_prepared_run, native_batch.get_batch_status,
+            lifecycle.cancel_run, lifecycle.resume_run, native_batch.cancel_batch,
+        ):
+            try:
+                control(run, store=sys.argv[2])
+            except (LifecycleError, preparation.PreparationError):
+                continue
+            raise AssertionError("the #94 reader admitted a V16 run")
+"""
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper()
+        in {"PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TEMP", "TMP"}
+    }
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            code,
+            str(checkout.resolve() / "src"),
+            str(store),
+            str(legacy),
+        ],
+        cwd=root,
+        env=environment,
+        check=True,
+        timeout=30,
+    )
+
+
+def main() -> None:
+    command, directory, *arguments = sys.argv[1:]
+    root = Path(directory)
+    if command == "older":
+        verify_older_reader(root, Path(arguments[0]))
+        return
+    service = Service(root)
+    with installed(service):
+        if command == "cli":
+            console, *options = arguments
+            sys.argv = [console, *options]
+            runpy.run_path(console, run_name="__main__")
+        elif command == "cut":
+            verb, checkpoint = arguments
+            boundary, _, stage_required = checkpoint.partition(":")
+
+            def fault(stage: str, _identity: str) -> None:
+                if stage == boundary and (
+                    not stage_required or stage_required in service.calls()
+                ):
+                    os._exit(73)
+
+            operation = {
+                "submit": native_batch.asubmit_batch,
+                "collect": native_batch.acollect_batch,
+            }[verb]
+            asyncio.run(operation("001", store=root / "store", _fault=fault))
+            raise AssertionError("Gemini Batch process cut was not reached")
+        else:
+            raise SystemExit("Unsupported synthetic fixture command")
+
+
+if __name__ == "__main__":
+    main()
