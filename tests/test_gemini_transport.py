@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from shutil import copytree
-from typing import Any, Literal, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, cast, get_type_hints
 
 import pytest
 from gemini_batch_sdk_probe import (
@@ -38,7 +38,7 @@ from transport_contract import (
     assert_protected_templates_limits_and_mutation_guard,
 )
 
-from judgmentllm import lifecycle, native_batch, preparation
+from judgmentllm import _gemini_batch_wire, lifecycle, native_batch, preparation
 from judgmentllm._gemini_batch_wire import (
     CONTROL_LIMIT,
     MAX_READS,
@@ -109,6 +109,9 @@ from judgmentllm.reasoning import ReasoningSpec
 from judgmentllm.results import PairwiseResult, RubricResult
 from judgmentllm.service_tiers import ServiceQualificationScope
 from judgmentllm.transport import TransportIntegrityError, _contract, physical_identity
+
+if TYPE_CHECKING:
+    from httpx2 import Response
 
 
 @pytest.fixture(autouse=True)
@@ -723,8 +726,19 @@ def _authority_snapshot(root: Path) -> dict[str, bytes | None]:
     }
 
 
+@pytest.mark.serial
+def test_batch_named_media_through_locked_sdk(tmp_path: Path) -> None:
+    probe = Path(__file__).resolve().with_name("gemini_batch_sdk_probe.py")
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL")
+        if key in os.environ
+    }
+    _check_batch_receipt_authority(tmp_path / "authority", probe, env, named_media=True)
+
+
 def _check_batch_receipt_authority(
-    directory: Path, probe: Path, env: dict[str, str]
+    directory: Path, probe: Path, env: dict[str, str], *, named_media: bool = False
 ) -> None:
     from test_batch_compatibility import _edit_v12_row
     from test_native_batch import batch_spec
@@ -736,7 +750,9 @@ def _check_batch_receipt_authority(
     child_env = env | {key: str(directory) for key in ("TEMP", "TMP", "TMPDIR")}
 
     def child(
-        mode: Literal["authority-produce", "authority-read", "authority-repair"],
+        mode: Literal[
+            "authority-produce", "authority-read", "authority-repair", "authority-media"
+        ],
         fixture: AuthorityFixture,
         diagnostic: str | None = None,
     ) -> list[AuthorityEvent]:
@@ -859,6 +875,15 @@ def _check_batch_receipt_authority(
         assert forward["body_sha256"] == bytes_digest(b"")
 
     seal, shard = prepare_seal("001")
+    if named_media:
+        fixture = produce("named-media", seal)
+        roots = [Path(fixture[part]["root"]) for part in ("journal", "seal")]
+        before = [_authority_snapshot(root) for root in roots]
+        events = child("authority-media", fixture)
+        assert events == []
+        assert [_authority_snapshot(root) for root in roots] == before
+        return
+
     donor_seal, donor_shard = prepare_seal("002")
     original = produce("original", seal)
     donor = produce("donor", donor_seal)
@@ -1512,6 +1537,351 @@ def test_batch_wire_read_failure_preserves_ownership(
         assert not asyncio.all_tasks() - pending
 
     asyncio.run(probe())
+
+
+_NAMED_RESULT_FILE = "files/Synthetic_Results"
+_NAMED_RESULT_BYTES = b"opaque synthetic result\n"
+_NAMED_REQUEST_COUNT = 2
+_NAMED_FETCHES = (
+    (_WIRE_JOB, None),
+    (_NAMED_RESULT_FILE, None),
+    (_NAMED_RESULT_FILE, len(_NAMED_RESULT_BYTES)),
+    (_NAMED_RESULT_FILE, None),
+    (_WIRE_JOB, None),
+)
+_RESPONSE_CLOSED = ("response-close", "response-closed")
+_BODY_READ = ("data", "eof", "iterator-close", "iterator-closed", *_RESPONSE_CLOSED)
+
+
+def _named_job_body(
+    *,
+    done: bool = True,
+    output: str = _NAMED_RESULT_FILE,
+    response_file: str | None = None,
+) -> bytes:
+    metadata: dict[str, object] = {
+        "model": _WIRE_MODEL,
+        "inputConfig": {"fileName": _WIRE_FILE},
+        "state": "BATCH_STATE_SUCCEEDED" if done else "BATCH_STATE_RUNNING",
+        "batchStats": {"requestCount": str(_NAMED_REQUEST_COUNT)},
+    }
+    job: dict[str, object] = {"name": _WIRE_JOB, "done": done, "metadata": metadata}
+    if done:
+        metadata["output"] = {"responsesFile": output}
+        job["response"] = {
+            "responsesFile": output if response_file is None else response_file
+        }
+    return json.dumps(job).encode("utf-8")
+
+
+def _named_file_body(size: int | None = len(_NAMED_RESULT_BYTES)) -> bytes:
+    metadata = {"name": _NAMED_RESULT_FILE, "source": "GENERATED"}
+    if size is not None:
+        metadata["sizeBytes"] = str(size)
+    return json.dumps(metadata).encode("utf-8")
+
+
+def _named_wire_replies(media: Response) -> list[Response]:
+    job, file = _named_job_body(), _named_file_body()
+    return [
+        streamed_fixture((job,))[0],
+        streamed_fixture((file,))[0],
+        media,
+        streamed_fixture((file,))[0],
+        streamed_fixture((job,))[0],
+    ]
+
+
+async def _read_named_wire(
+    replies: list[Response],
+    events: list[str | tuple[str, int | None]],
+    *,
+    deadline: float,
+    after_read: Callable[[Response, bytes], None] | None = None,
+) -> bytes:
+    script = zip(_NAMED_FETCHES, replies, strict=True)
+
+    async def fetch(name: str, size: int | None) -> bytes:
+        events.append((name, size))
+        expected, response = next(script)
+        assert (name, size) == expected
+        body = await read_body(
+            response,
+            deadline=deadline,
+            byte_limit=CONTROL_LIMIT if size is None else MEDIA_LIMIT,
+            expected_size=size,
+            deadline_owned_by_caller=True,
+        )
+        if after_read is not None:
+            after_read(response, body)
+        return body
+
+    return await _gemini_batch_wire.read_named_result(
+        fetch,
+        job_name=_WIRE_JOB,
+        model=_WIRE_MODEL,
+        input_file=_WIRE_FILE,
+        request_count=_NAMED_REQUEST_COUNT,
+        deadline=deadline,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exact-eof",
+        "nonterminal-job",
+        "conflicting-job-output",
+        "missing-file-size",
+        "content-length-conflict",
+        "file-confirmation-changed",
+        "job-confirmation-changed",
+    ],
+)
+async def test_batch_wire_named_result_binding(case: str) -> None:
+    events: list[str | tuple[str, int | None]] = []
+    changed_size = len(_NAMED_RESULT_BYTES) + 1
+    other_output = "files/Synthetic_Other_Results"
+    length_conflict = case == "content-length-conflict"
+    media, trace = streamed_fixture(
+        (_NAMED_RESULT_BYTES,),
+        headers=[("content-length", str(changed_size))] if length_conflict else [],
+        observe_event=events.append,
+    )
+    assert ("content-length" in media.headers) == length_conflict
+    replies = _named_wire_replies(media)
+    count, diagnostic = 5, None
+    if case == "nonterminal-job":
+        replies[0] = streamed_fixture((_named_job_body(done=False),))[0]
+        count, diagnostic = 1, "Gemini Batch job does not bind the result File"
+    elif case == "conflicting-job-output":
+        replies[0] = streamed_fixture((_named_job_body(response_file=other_output),))[0]
+        count, diagnostic = 1, "Gemini Batch job has conflicting result Files"
+    elif case == "missing-file-size":
+        replies[1] = streamed_fixture((_named_file_body(None),))[0]
+        count, diagnostic = 2, "Invalid Gemini Batch generated File binding"
+    elif length_conflict:
+        count, diagnostic = 3, "Gemini Batch Content-Length differs from File size"
+    elif case == "file-confirmation-changed":
+        replies[3] = streamed_fixture((_named_file_body(changed_size),))[0]
+        count, diagnostic = 4, "Gemini Batch result File binding changed"
+    elif case == "job-confirmation-changed":
+        replies[4] = streamed_fixture((_named_job_body(output=other_output),))[0]
+        diagnostic = "Gemini Batch job binding changed"
+
+    read = _read_named_wire(
+        replies, events, deadline=asyncio.get_running_loop().time() + 5
+    )
+    if diagnostic is None:
+        assert await read == _NAMED_RESULT_BYTES
+    else:
+        with pytest.raises(BatchWireError) as denied:
+            await read
+        assert str(denied.value) == diagnostic
+
+    stream_events: tuple[str, ...] = ()
+    if length_conflict:
+        stream_events = _RESPONSE_CLOSED
+        assert trace == StreamTrace(response_closed=True)
+    elif count >= 3:
+        stream_events = _BODY_READ
+        assert trace == StreamTrace(2, True, True)
+    assert events == [
+        *_NAMED_FETCHES[: min(count, 3)],
+        *stream_events,
+        *_NAMED_FETCHES[3:count],
+    ]
+    assert [response.is_closed for response in replies] == [
+        index < count for index in range(5)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["nonfinite", "expired-before-fetch", "late-fetch-return", "late-final-projection"],
+)
+async def test_batch_wire_named_result_deadline(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str | tuple[str, int | None]] = []
+    media, _ = streamed_fixture((_NAMED_RESULT_BYTES,), observe_event=events.append)
+    replies = _named_wire_replies(media)
+    confirmation_body = _named_file_body()
+    confirmation, confirmation_trace = streamed_fixture((confirmation_body,))
+    replies[3] = confirmation
+    loop = asyncio.get_running_loop()
+    deadline = float("inf") if case == "nonfinite" else 10.0
+    now = deadline if case == "expired-before-fetch" else 0.0
+
+    def after_read(response: Response, body: bytes) -> None:
+        nonlocal now
+        if response is confirmation:
+            assert body == confirmation_body
+            assert response.is_closed and confirmation_trace == StreamTrace(
+                2, True, True
+            )
+            assert loop.time() < deadline
+            events.append("file-confirmation-closed")
+            now = deadline
+
+    project = _gemini_batch_wire._result_job
+    projected: list[JobWire] = []
+
+    def project_then_advance(
+        raw: bytes, job_name: str, model: str, input_file: str, request_count: int
+    ) -> JobWire:
+        nonlocal now
+        job = project(raw, job_name, model, input_file, request_count)
+        if projected:
+            assert job == projected[0]
+            assert events[-1] == _NAMED_FETCHES[4] and replies[4].is_closed
+            assert loop.time() < deadline
+            events.append("job-confirmation-projected")
+            now = deadline
+        projected.append(job)
+        return job
+
+    with monkeypatch.context() as clock:
+        clock.setattr(loop, "time", lambda: now)
+        if case == "late-final-projection":
+            clock.setattr(_gemini_batch_wire, "_result_job", project_then_advance)
+        with pytest.raises(BatchWireError) as denied:
+            await _read_named_wire(
+                replies,
+                events,
+                deadline=deadline,
+                after_read=after_read if case == "late-fetch-return" else None,
+            )
+    assert str(denied.value) == (
+        "Invalid Gemini Batch response admission"
+        if case == "nonfinite"
+        else "Gemini Batch response read timed out"
+    )
+    if case == "late-fetch-return":
+        assert events == [
+            *_NAMED_FETCHES[:3],
+            *_BODY_READ,
+            _NAMED_FETCHES[3],
+            "file-confirmation-closed",
+        ]
+    elif case == "late-final-projection":
+        assert events == [
+            *_NAMED_FETCHES[:3],
+            *_BODY_READ,
+            *_NAMED_FETCHES[3:],
+            "job-confirmation-projected",
+        ]
+    else:
+        assert events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "caller-during-clean-close",
+        "caller-during-failing-close",
+        "deadline-only-failing-close",
+    ],
+)
+async def test_batch_wire_named_result_cleanup(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str | tuple[str, int | None]] = []
+    held, release = asyncio.Event(), asyncio.Event()
+    deadline_only = case == "deadline-only-failing-close"
+    clean_close = case == "caller-during-clean-close"
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    budget = 10.0
+    deadline = real_time() + budget
+
+    async def hold_advance() -> None:
+        events.append("advance-held")
+        held.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            assert not release.is_set() and loop.time() >= deadline
+            events.append("advance-cancelled")
+            raise
+
+    async def close_iterator() -> None:
+        if not deadline_only:
+            events.append("iterator-held")
+            held.set()
+            await release.wait()
+        if not clean_close:
+            events.append("iterator-close-failed")
+            raise OSError("Synthetic iterator close failure")
+
+    media, trace = streamed_fixture(
+        (_NAMED_RESULT_BYTES,),
+        observe_event=events.append,
+        before_eof=hold_advance if deadline_only else None,
+        before_iterator_close=close_iterator,
+    )
+    replies = _named_wire_replies(media)
+    prefix = [*_NAMED_FETCHES[:3], "data"]
+    prefix.extend(
+        ("advance-held",)
+        if deadline_only
+        else ("eof", "iterator-close", "iterator-held")
+    )
+    expected = [
+        *prefix,
+        *(("advance-cancelled", "iterator-close") if deadline_only else ()),
+        "iterator-closed" if clean_close else "iterator-close-failed",
+        *_RESPONSE_CLOSED,
+    ]
+    pending = asyncio.all_tasks()
+
+    async def read_and_check_cleanup() -> bytes:
+        try:
+            return await _read_named_wire(replies, events, deadline=deadline)
+        finally:
+            assert events == expected
+            assert media.is_closed and trace == StreamTrace(2, True, True)
+            assert not replies[3].is_closed and not replies[4].is_closed
+            assert not asyncio.all_tasks() - pending - {asyncio.current_task(), gate}
+
+    with monkeypatch.context() as clock:
+        gate = asyncio.create_task(held.wait())
+        owner = asyncio.create_task(read_and_check_cleanup())
+        try:
+            await asyncio.wait(
+                (owner, gate), timeout=5, return_when=asyncio.FIRST_COMPLETED
+            )
+            assert held.is_set() and not owner.done()
+            assert events == prefix
+            if deadline_only:
+                # Cross the original deadline with the final advance still suspended.
+                clock.setattr(loop, "time", lambda: real_time() + budget)
+            else:
+                assert owner.cancel()
+                await asyncio.sleep(0)
+                assert not owner.done() and events == prefix
+                release.set()
+
+            done, _ = await asyncio.wait((owner,), timeout=5)
+            assert owner in done
+            if deadline_only:
+                with pytest.raises(BatchWireError) as denied:
+                    await owner
+                assert str(denied.value) == "Gemini Batch response cleanup failed"
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await owner
+        finally:
+            release.set()
+            if not owner.done():
+                owner.cancel()
+            gate.cancel()
+            await asyncio.gather(owner, gate, return_exceptions=True)
+
+    assert not asyncio.all_tasks() - pending
 
 
 _RUBRIC_RESULT_KEY = "a" * 64

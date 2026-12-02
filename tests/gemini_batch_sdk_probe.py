@@ -9,12 +9,13 @@ from base64 import b64encode
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Coroutine,
     Iterable,
     Sequence,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib import import_module
@@ -92,12 +93,20 @@ def streamed_fixture(
     status: int = 200,
     headers: Sequence[tuple[str, str]] = (),
     stall_at: Sequence[Literal["read", "iterator", "response"]] = (),
+    observe_event: Callable[[str], None] | None = None,
+    before_eof: Callable[[], Awaitable[None]] | None = None,
+    before_iterator_close: Callable[[], Awaitable[None]] | None = None,
+    after_response_close: Callable[[], None] | None = None,
 ) -> tuple[Response, StreamTrace]:
     from httpx2 import AsyncByteStream, Response
 
     from judgmentllm._gemini_batch_wire import CancellationSafeStream
 
     trace = StreamTrace()
+
+    def observe(event: str) -> None:
+        if observe_event is not None:
+            observe_event(event)
 
     class Iterator:
         def __init__(self) -> None:
@@ -115,27 +124,40 @@ def streamed_fixture(
                     trace.read_cancelled = True
                     raise
             try:
-                return next(self.parts)
+                chunk = next(self.parts)
             except StopIteration:
+                if before_eof is not None:
+                    await before_eof()
+                observe("eof")
                 raise StopAsyncIteration from None
+            observe("data" if chunk else "empty")
+            return chunk
 
         async def aclose(self) -> None:
+            observe("iterator-close")
             try:
                 if "iterator" in stall_at:
                     await asyncio.Event().wait()
+                if before_iterator_close is not None:
+                    await before_iterator_close()
             finally:
                 trace.iterator_closed = True
+            observe("iterator-closed")
 
     class Stream(AsyncByteStream, CancellationSafeStream):
         def __aiter__(self) -> AsyncIterator[bytes]:
             return Iterator()
 
         async def aclose(self) -> None:
+            observe("response-close")
             try:
                 if "response" in stall_at:
                     await asyncio.Event().wait()
             finally:
                 trace.response_closed = True
+            observe("response-closed")
+            if after_response_close is not None:
+                after_response_close()
 
     return Response(status, headers=headers, stream=Stream()), trace
 
@@ -905,7 +927,423 @@ async def _exchange(
     assert metadata_file.name == file_name and metadata_file.size_bytes == len(rows)
 
 
-async def _read_authority(fixture: AuthorityReadFixture) -> None:
+async def _named_sdk_read(
+    respond: Callable[[Request], Awaitable[Response]],
+    entered: Callable[[Request], None],
+    *,
+    job_name: str,
+    model: str,
+    input_file: str,
+    request_count: int,
+    request_range: bool,
+) -> bytes:
+    from httpx2 import Response
+
+    from judgmentllm._gemini_batch_wire import (
+        CONTROL_LIMIT,
+        MEDIA_LIMIT,
+        BatchWireError,
+        read_body,
+        read_named_result,
+    )
+
+    deadline = asyncio.get_running_loop().time() + 10
+    expected_url: str | None = None
+    media_size: int | None = None
+    bounded: bytes | None = None
+
+    async def guard(request: Request) -> Response:
+        nonlocal expected_url, bounded
+        entered(request)
+        if (
+            request.method != "GET"
+            or str(request.url) != expected_url
+            or request.content
+            or "range" in request.headers
+        ):
+            raise BatchWireError("Unexpected Gemini Batch named GET")
+        expected_url = None
+        bounded = await read_body(
+            await respond(request),
+            deadline=deadline,
+            byte_limit=CONTROL_LIMIT if media_size is None else MEDIA_LIMIT,
+            expected_size=media_size,
+            deadline_owned_by_caller=True,
+        )
+        # The SDK may buffer this copy. It never owns the original stream.
+        return Response(200, content=bounded)
+
+    async with _fixture_client(guard) as client:
+
+        async def fetch(name: str, size: int | None) -> bytes:
+            nonlocal expected_url, media_size, bounded
+            suffix = "" if size is None else ":download?alt=media"
+            expected_url = f"{_ORIGIN}/v1beta/{name}{suffix}"
+            media_size, bounded = size, None
+            try:
+                if size is not None:
+                    media = await client.files.download(
+                        file=name,
+                        config={"http_options": {"headers": {"Range": "bytes=0-"}}}
+                        if request_range
+                        else None,
+                    )
+                    assert media == bounded
+                elif name.startswith("files/"):
+                    await client.files.get(name=name)
+                else:
+                    await client.batches.get(name=name)
+                assert bounded is not None
+                return bounded
+            finally:
+                expected_url = None
+
+        return await read_named_result(
+            fetch,
+            job_name=job_name,
+            model=model,
+            input_file=input_file,
+            request_count=request_count,
+            deadline=deadline,
+        )
+
+
+async def _check_named_media(
+    *, job_name: str, model: str, input_file: str, keys: tuple[str, ...]
+) -> None:
+    from judgmentllm._gemini_batch_wire import MAX_READS, MEDIA_LIMIT, BatchWireError
+
+    result_file = "files/synthetic-generated-output"
+    other_file = "files/synthetic-other-output"
+    assert result_file != input_file
+    assert len(keys) == 2
+    candidate = {
+        "content": {"role": "model", "parts": [{"text": "1"}]},
+        "finishReason": "STOP",
+    }
+    rows = tuple(
+        json.dumps({"key": key, "response": {"candidates": [candidate]}}).encode()
+        + b"\n"
+        for key in keys
+    )
+    payload = b"".join(rows)
+    job_url = f"{_ORIGIN}/v1beta/{job_name}"
+    file_url = f"{_ORIGIN}/v1beta/{result_file}"
+    media_url = file_url + ":download?alt=media"
+    route = (job_url, file_url, media_url, file_url, job_url)
+    loop = asyncio.get_running_loop()
+
+    async def exercise(
+        case: str, forwards: int, error: str | None, media_events: list[str]
+    ) -> None:
+        events: list[object] = []
+        served = 0
+        media_trace: StreamTrace | None = None
+        ready, release = asyncio.Event(), asyncio.Event()
+        deadline_at_eof = case in {"eof-stall", "deadline-close-failure"}
+        late_confirmation = case == "late-file-confirmation"
+        now = 0
+        pinned_size = len(payload) + (case == "short")
+        parts = (rows[0], b"", rows[1])
+        status = 200
+        headers: list[tuple[str, str]] = []
+        if case == "empty":
+            pinned_size, parts = 0, ()
+        elif case == "redirect":
+            status, headers = 302, [("location", f"{_ORIGIN}/unexpected")]
+        elif case == "partial":
+            status, headers = 206, [("content-range", "bytes 0-0/2")]
+        elif case == "length-conflict":
+            headers = [("content-length", str(pinned_size + 1))]
+        elif case == "overrun":
+            headers = [("content-length", str(pinned_size))]
+            parts += (b"z",)
+        elif case == "read-limit":
+            parts += (b"",) * (MAX_READS - len(parts))
+
+        async def before_eof() -> None:
+            nonlocal now
+            if case == "cancel-before-eof" or deadline_at_eof:
+                events.append("eof-blocked")
+                ready.set()
+                if deadline_at_eof:
+                    now = 10
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    events.append("final-advance-cancelled")
+                    raise
+
+        async def before_iterator_close() -> None:
+            if case == "cancel-after-eof":
+                ready.set()
+                await release.wait()
+            if case in {
+                "close-failure",
+                "deadline-close-failure",
+                "cancel-before-eof",
+                "cancel-after-eof",
+            }:
+                events.append("iterator-close-failed")
+                raise OSError("Synthetic iterator close failure")
+
+        def after_response_close() -> None:
+            nonlocal now
+            if late_confirmation:
+                now = 8
+
+        def record(phase: str, request: Request) -> None:
+            events.append(
+                (
+                    phase,
+                    request.method,
+                    str(request.url),
+                    request.headers.get("range"),
+                    request.content,
+                )
+            )
+
+        def entered(request: Request) -> None:
+            record("entered", request)
+
+        async def respond(request: Request) -> Response:
+            nonlocal served, media_trace
+            record("forwarded", request)
+            served += 1
+            url = str(request.url)
+            if url == media_url:
+                response, media_trace = streamed_fixture(
+                    parts,
+                    status=status,
+                    headers=headers,
+                    observe_event=events.append,
+                    before_eof=before_eof,
+                    before_iterator_close=before_iterator_close,
+                    after_response_close=after_response_close,
+                )
+                if case in {"success", "empty", "short"}:
+                    assert "content-length" not in response.headers
+                return response
+            if url == job_url:
+                output = (
+                    other_file if case == "job-changed" and served == 5 else result_file
+                )
+                body: dict[str, object] = {
+                    "name": "batches/synthetic-foreign"
+                    if case == "wrong-job"
+                    else job_name,
+                    "done": True,
+                    "metadata": {
+                        "model": model,
+                        "inputConfig": {"fileName": input_file},
+                        "state": "BATCH_STATE_SUCCEEDED",
+                        "batchStats": {
+                            "requestCount": str(len(keys) + (case == "wrong-count"))
+                        },
+                        "output": {"responsesFile": output},
+                    },
+                    "response": {
+                        "responsesFile": other_file
+                        if case == "conflicting-output"
+                        else output
+                    },
+                }
+            else:
+                assert url == file_url
+                confirming = served == 4
+                size = (
+                    MEDIA_LIMIT + 1
+                    if case == "oversize"
+                    else pinned_size + (case == "file-changed" and confirming)
+                )
+                body = {
+                    "name": other_file if case == "wrong-file" else result_file,
+                    "source": "UPLOADED" if case == "uploaded" else "GENERATED",
+                    "sizeBytes": str(size),
+                }
+                if case == "missing-size":
+                    del body["sizeBytes"]
+                if late_confirmation and confirming:
+                    events.append(("file confirmation waiting", loop.time()))
+                    ready.set()
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        events.append(("file confirmation cancelled", loop.time()))
+                        raise
+            response, _ = streamed_fixture((json.dumps(body).encode(),))
+            if late_confirmation and url == file_url and served == 4:
+                events.append(("file confirmation handed off", loop.time()))
+            return response
+
+        pending = asyncio.all_tasks()
+        controlled = deadline_at_eof or late_confirmation
+        with patch.object(loop, "time", lambda: now) if controlled else nullcontext():
+            task = asyncio.create_task(
+                _named_sdk_read(
+                    respond,
+                    entered,
+                    job_name=job_name,
+                    model=model,
+                    input_file=input_file,
+                    request_count=len(keys),
+                    request_range=case == "range",
+                )
+            )
+            if case.startswith("cancel-") or late_confirmation:
+                gate = asyncio.create_task(ready.wait())
+                await asyncio.wait((task, gate), return_when=asyncio.FIRST_COMPLETED)
+                if late_confirmation and ready.is_set():
+                    now = 10
+                    checkpoint = loop.create_future()
+                    loop.call_at(now, checkpoint.set_result, None)
+                    await checkpoint
+                    # Let the deadline's cancellation reach the suspended GET.
+                    await asyncio.sleep(0)
+                    now = 11
+                    events.append(("file confirmation ready", loop.time()))
+                elif ready.is_set():
+                    assert task.cancel()
+                    events.append("caller-cancel")
+                gate.cancel()
+                await asyncio.gather(gate, return_exceptions=True)
+                release.set()
+            try:
+                result = await task
+            except BatchWireError as denied:
+                assert str(denied) == error, (case, str(denied))
+            except asyncio.CancelledError:
+                assert error == "caller-cancelled", case
+            else:
+                assert error is None, case
+                assert result == (b"" if case == "empty" else payload)
+                events.append("returned")
+        assert not asyncio.all_tasks() - pending, case
+
+        timeline: list[object] = []
+        for url in route[:forwards]:
+            timeline.extend(
+                (phase, "GET", url, None, b"") for phase in ("entered", "forwarded")
+            )
+            if url == media_url:
+                timeline.extend(media_events)
+        if case == "range":
+            timeline.append(("entered", "GET", media_url, "bytes=0-", b""))
+        if late_confirmation:
+            timeline.extend(
+                (
+                    ("file confirmation waiting", 8),
+                    ("file confirmation cancelled", 10),
+                    ("file confirmation ready", 11),
+                )
+            )
+        if error is None:
+            timeline.append("returned")
+        assert events == timeline, case
+        if media_trace is not None:
+            assert media_trace.advances == sum(
+                step in {"data", "empty", "eof", "eof-blocked"} for step in media_events
+            ), case
+
+    data = ["data", "empty", "data"]
+    closing = ["response-close", "response-closed"]
+    closed = ["iterator-close", "iterator-closed", *closing]
+    finished = [*data, "eof", *closed]
+    close_failed = ["iterator-close", "iterator-close-failed", *closing]
+    caller_cancelled = "caller-cancelled"
+    timed_out = "Gemini Batch response read timed out"
+    cleanup_failed = "Gemini Batch response cleanup failed"
+    invalid_framing = "Invalid Gemini Batch response framing"
+    invalid_metadata = "Invalid Gemini Batch wire metadata"
+    invalid_file = "Invalid Gemini Batch generated File binding"
+    for case, count, error, events in (
+        ("success", 5, None, finished),
+        ("empty", 5, None, ["eof", *closed]),
+        ("wrong-job", 1, invalid_metadata, []),
+        ("wrong-count", 1, "Gemini Batch job does not bind the result File", []),
+        ("conflicting-output", 1, "Gemini Batch job has conflicting result Files", []),
+        ("wrong-file", 2, invalid_metadata, []),
+        ("uploaded", 2, invalid_metadata, []),
+        ("missing-size", 2, invalid_file, []),
+        ("oversize", 2, invalid_file, []),
+        ("range", 2, "Unexpected Gemini Batch named GET", []),
+        ("redirect", 3, invalid_framing, closing),
+        ("partial", 3, invalid_framing, closing),
+        (
+            "length-conflict",
+            3,
+            "Gemini Batch Content-Length differs from File size",
+            closing,
+        ),
+        (
+            "short",
+            3,
+            "Gemini Batch response ended before its length",
+            finished,
+        ),
+        (
+            "overrun",
+            3,
+            "Gemini Batch response exceeds its admitted length",
+            [*data, "data", *closed],
+        ),
+        (
+            "read-limit",
+            3,
+            "Gemini Batch response exceeds the read limit",
+            data + ["empty"] * (MAX_READS - len(data)) + closed,
+        ),
+        (
+            "eof-stall",
+            3,
+            timed_out,
+            [*data, "eof-blocked", "final-advance-cancelled", *closed],
+        ),
+        (
+            "close-failure",
+            3,
+            cleanup_failed,
+            [*data, "eof", *close_failed],
+        ),
+        (
+            "deadline-close-failure",
+            3,
+            cleanup_failed,
+            [*data, "eof-blocked", "final-advance-cancelled", *close_failed],
+        ),
+        (
+            "cancel-before-eof",
+            3,
+            caller_cancelled,
+            [
+                *data,
+                "eof-blocked",
+                "caller-cancel",
+                "final-advance-cancelled",
+                *close_failed,
+            ],
+        ),
+        (
+            "cancel-after-eof",
+            3,
+            caller_cancelled,
+            [*data, "eof", "iterator-close", "caller-cancel", *close_failed[1:]],
+        ),
+        (
+            "file-changed",
+            4,
+            "Gemini Batch result File binding changed",
+            finished,
+        ),
+        ("job-changed", 5, "Gemini Batch job binding changed", finished),
+        ("late-file-confirmation", 4, timed_out, finished),
+    ):
+        await exercise(case, count, error, events)
+
+
+async def _read_authority(
+    fixture: AuthorityReadFixture, *, named_media: bool = False
+) -> None:
     from httpx2 import Response
 
     from judgmentllm import preparation
@@ -1089,6 +1527,15 @@ async def _read_authority(fixture: AuthorityReadFixture) -> None:
         finally:
             assert len(v15_readers) == 2
 
+        if named_media:
+            await _check_named_media(
+                job_name=job_name,
+                model=actual_model,
+                input_file=file_name,
+                keys=tuple(crosswalk),
+            )
+            return
+
         async def respond(request: Request) -> Response:
             await _record_forward(fixture, "read", create, request)
             assert request.method == "GET"
@@ -1124,9 +1571,11 @@ async def _authority_probe(mode: str, config: Path) -> int:
     from judgmentllm.persistence.repository import ReadOnlyRepository
 
     raw = json.loads(config.read_bytes())
-    if mode == "authority-read":
+    if mode in ("authority-read", "authority-media"):
         try:
-            await _read_authority(cast(AuthorityReadFixture, raw))
+            await _read_authority(
+                cast(AuthorityReadFixture, raw), named_media=mode == "authority-media"
+            )
         except IntegrityError as error:
             print(str(error), file=sys.stderr)
             return 2
