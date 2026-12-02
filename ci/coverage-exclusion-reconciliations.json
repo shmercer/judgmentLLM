@@ -463,6 +463,53 @@
       ],
       "removed_excluded_lines": [],
       "reason": "Blank line, TYPE_CHECKING guard, and imports of SourceBuilder, PreparedRun, RequestDependency, and BatchAdapter."
+    },
+    {
+      "path": "src/judgmentllm/lifecycle.py",
+      "candidate_source_sha256": "258a33070919a5726791489279fbb721d9f5313d6218722048914a059c0626fe",
+      "historical_source_sha256": "309ce231298e6ccfe06c4768ae4f5d284b47bdd20765b1d8a014a5ff3c15bcf2",
+      "added_excluded_lines": [
+        107
+      ],
+      "removed_excluded_lines": [],
+      "reason": "BatchAuditReportV1, BatchAuditReportV2, and BatchAuditReportV4 imports inside TYPE_CHECKING."
+    },
+    {
+      "path": "src/judgmentllm/native_batch.py",
+      "candidate_source_sha256": "70ec10bad611eb8ade0084fa7e7301496f6f175cd8726b050a62ca015be698d3",
+      "historical_source_sha256": null,
+      "added_excluded_lines": [
+        60,
+        61,
+        62,
+        63
+      ],
+      "removed_excluded_lines": [],
+      "reason": "TYPE_CHECKING guard with AnthropicBatchAdapter and GeminiBatchAdapter imports and the adjacent blank line."
+    },
+    {
+      "path": "src/judgmentllm/preparation/__init__.py",
+      "candidate_source_sha256": "1545a582ee4e6a93d8aac1208e531ba3dbb6d5a39c3abd442cbbdfb28a997699",
+      "historical_source_sha256": "812631443e70499a9cc0e99dc7e2276b0451dd66f59fd1cc9dfe8cbf9647709c",
+      "added_excluded_lines": [
+        109
+      ],
+      "removed_excluded_lines": [],
+      "reason": "BatchAdapter import inside TYPE_CHECKING."
+    },
+    {
+      "path": "src/judgmentllm/preparation/batch.py",
+      "candidate_source_sha256": "408219902ef137f5a0022c57702d1b99709bf9a6f8ed6557c851f3f0d418972f",
+      "historical_source_sha256": null,
+      "added_excluded_lines": [
+        51,
+        52,
+        53,
+        54,
+        55
+      ],
+      "removed_excluded_lines": [],
+      "reason": "TYPE_CHECKING guard with SourceBuilder, PreparedRun, RequestDependency, and BatchAdapter imports and the adjacent blank line."
     }
   ]
 }
