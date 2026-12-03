@@ -12,9 +12,11 @@ and the [testing guide](../../../docs/testing-guide.md).
   discovery for the relevant tests. Use an existing synthetic fixture through
   the public interface and check the observable result, durable state and
   process boundary. Keep required serial and resource tests isolated.
-- Use Standard verification for PR acceptance. When diagnosing coverage, trace
-  the missed behavior and verify that the test exercises and asserts it. Keep
-  focused measurements separate from the aggregate branch-enabled run.
+- After cutover, use hosted Standard verification for the full Standard result.
+  Use local Standard when reproducing or troubleshooting a result. When
+  diagnosing coverage, trace the missed behavior and verify that the test
+  exercises and asserts it. Keep focused measurements separate from the
+  aggregate branch-enabled run.
 - Run actual R, native OS or isolated resource checks for affected contracts.
   Preserve existing fixture deadlines, resource limits and assertions. Use
   [local verification](../../../docs/local-ci.md) for Pop!_OS process ownership

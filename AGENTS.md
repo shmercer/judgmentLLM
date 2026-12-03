@@ -29,7 +29,7 @@ they preserve the contract. Verify the normal entry point for the change.
 10. Use mocked, synthetic provider fixtures in all standard tests and CI. Real/paid API tests must be explicitly opt-in and budget-limited.
 11. Treat model catalogs as informative and capability-tested, not hardcoded allowlists. Unknown model IDs may be passed to providers subject to validation.
 12. Python>=3.11; support Linux, Windows, macOS; keep the core pure Python.
-13. Before each PR, use Standard verification and run focused R, native platform or isolated resource checks for affected contracts. Record results and any applicable checks still pending.
+13. After cutover, hosted Standard verification supplies the full Standard result for ordinary PRs. Use focused local tests during development and the local Standard command for reproduction or troubleshooting. Run additional R, native platform or isolated resource checks for affected contracts outside Standard. Record results and any applicable checks still pending.
 14. Implement one milestone at a time; avoid speculative features and unnecessary dependencies. Update tests and user documentation alongside every behavioral change.
 15. Use SemVer once public packages are published. Version schemas and record backward-incompatible changes.
 16. Verify changed schemas, normalized results, exports, execution services and CLI contracts consumed by R with deterministic Python-generated outputs and actual R/jsonlite. Preserve IDs, original and presented order, outcomes, attempts, scores, complete probability mappings, provenance, missing values and leading zeros.

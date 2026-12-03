@@ -3,14 +3,17 @@
 ## Standard verification
 
 Every pull request to `main` runs **Standard verification** in GitHub Actions
-on Ubuntu/Python 3.11. It runs Ruff, Pyright, documentation checks and the
-offline Python suite. The ordinary tests use bounded pytest-xdist. Tests marked
-`serial` run afterward in one pytest process on the same runner.
+on Ubuntu/Python 3.11. Two ordinary shards run alongside the serial job.
+A stable hash of each ordinary pytest node ID assigns it to one shard. Each
+shard uses four pytest-xdist workers and has a 120-minute limit. The serial job
+uses one pytest process and has a 60-minute limit.
 
-The two partitions contribute to one branch-enabled coverage dataset. The job
-reports coverage.py's combined statement and branch percentage and fails below
-**85%**. **90%** is an aspiration. Test failures and missing coverage data fail
-the job. For local commands, see the [testing guide](testing-guide.md).
+The required job checks that the ordinary matrix and serial job succeeded, runs
+Ruff, Pyright and documentation checks once, and combines all three coverage
+datasets from the same workflow run. It reports coverage.py's combined statement and branch percentage
+and fails below **85%**. **90%** is an aspiration. Failed or cancelled test
+jobs and missing or empty coverage inputs cannot satisfy the required check.
+For local commands, see the [testing guide](testing-guide.md).
 
 ## Extended verification
 
@@ -23,9 +26,10 @@ Run it before releases. Keep the separate
 [installed version compatibility](version-compatibility-qualification.md) and
 [scale](scale-qualification.md) checks when applicable.
 
-For routine PRs, Standard verification is the default. Add focused checks for
-concrete risks in the change. Run strict R for changed CLI, schema or export
-contracts consumed by R. Use the affected native platform for OS-specific
+After cutover, hosted Standard verification supplies the full Standard result
+for routine PRs. Use focused local tests during development and add checks for
+concrete affected contracts outside Standard. Run strict R for changed CLI,
+schema or export contracts consumed by R. Use the affected native platform for OS-specific
 process, filesystem or packaging behavior. Run affected resource tests in
 isolation when changing memory, concurrency, queue or workload bounds. A
 synthetic test can establish an offline contract. Live calls and publication

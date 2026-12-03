@@ -20,8 +20,9 @@ local CPU or memory is constrained. Avoid overlapping full local test runs.
 | `r_interop` | The test invokes actual R and requires Rscript/jsonlite. |
 | `smoke` | Short essential tests for development feedback. |
 
-Run the same acceptance command used by the Standard verification job when
-you need the full Linux/Python 3.11 result locally.
+After cutover, hosted Standard verification supplies the full Standard result
+for ordinary PRs. The local Standard command is optional for reproducing or
+troubleshooting that result.
 
 ```bash
 uv run --offline --no-sync python ci/verify.py standard

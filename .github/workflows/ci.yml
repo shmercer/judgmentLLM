@@ -14,21 +14,85 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ordinary:
+    name: Standard ordinary tests (${{ matrix.shard }}/2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Historical compatibility tests read committed Git objects.
+          fetch-depth: 0
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - &uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - &sync
+        run: uv sync --locked --all-extras --group dev --python 3.11
+      - env:
+          ORDINARY_SHARD: ${{ matrix.shard }}
+        run: |
+          uv run --offline --no-sync python ci/verify.py ordinary --workers 4 \
+            --shard "$ORDINARY_SHARD" --coverage-file "$RUNNER_TEMP/coverage-ordinary-$ORDINARY_SHARD.data"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: standard-coverage-ordinary-${{ matrix.shard }}
+          path: ${{ runner.temp }}/coverage-ordinary-${{ matrix.shard }}.data
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  serial:
+    name: Standard serial tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *python
+      - *uv
+      - *sync
+      - run: uv run --offline --no-sync python ci/verify.py serial --coverage-file "$RUNNER_TEMP/coverage-serial.data"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: standard-coverage-serial
+          path: ${{ runner.temp }}/coverage-serial.data
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
   standard:
     name: Standard verification
+    needs: [ordinary, serial]
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 20
     env:
       PYRIGHT_PYTHON_USE_BUNDLED_PYRIGHT: '1'
       PYRIGHT_PYTHON_NODEJS_WHEEL: '1'
       PYRIGHT_PYTHON_GLOBAL_NODE: '0'
       PYRIGHT_PYTHON_IGNORE_WARNINGS: '1'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          # Historical compatibility tests read committed Git objects.
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Require the ordinary matrix and serial job to succeed
+        env:
+          ORDINARY_RESULT: ${{ needs.ordinary.result }}
+          SERIAL_RESULT: ${{ needs.serial.result }}
+        run: |
+          if [[ "$ORDINARY_RESULT" != success || "$SERIAL_RESULT" != success ]]; then
+            printf 'Required test results: ordinary=%s serial=%s\n' "$ORDINARY_RESULT" "$SERIAL_RESULT" >&2
+            exit 1
+          fi
+      - *checkout
       - name: Record tested revision
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -36,17 +100,29 @@ jobs:
           printf 'Source head %s\n' "$PR_HEAD_SHA"
           checkout_sha="$(git rev-parse HEAD)"
           printf 'Checkout SHA %s\n' "$checkout_sha"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.11'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
-        with:
-          version: '0.13.6'
-          enable-cache: false
-      - run: uv sync --locked --all-extras --group dev --python 3.11
+      - *python
+      - *uv
+      - *sync
       - run: uv run --offline --no-sync ruff check .
       - run: uv run --offline --no-sync ruff format --check .
       - run: uv run --offline --no-sync pyright
       - shell: bash
         run: git ls-files -z '*.md' | xargs -0 uv run --offline --no-sync python ci/docs_check.py .
-      - run: uv run --offline --no-sync python ci/verify.py standard
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: standard-coverage-ordinary-1
+          path: ${{ runner.temp }}/ordinary-coverage-1
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: standard-coverage-ordinary-2
+          path: ${{ runner.temp }}/ordinary-coverage-2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: standard-coverage-serial
+          path: ${{ runner.temp }}/serial-coverage
+      - name: Check aggregate branch-enabled coverage
+        run: |
+          uv run --offline --no-sync python ci/verify.py report \
+            --coverage-file "$RUNNER_TEMP/ordinary-coverage-1/coverage-ordinary-1.data" \
+            --coverage-file "$RUNNER_TEMP/ordinary-coverage-2/coverage-ordinary-2.data" \
+            --coverage-file "$RUNNER_TEMP/serial-coverage/coverage-serial.data"
