@@ -32,6 +32,7 @@ from judgmentllm.execution.batch_exports import (
     export_batch_audit,
 )
 from judgmentllm.execution.native_batch import GeminiInvocationBudget
+from judgmentllm.gemini_batch_transport import execution_context
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
@@ -202,11 +203,20 @@ def test_gemini_v16_rejects_settings_even_when_empty(tmp_path: Path) -> None:
     document = json.loads(config.read_bytes())
     document["generation"] = {"temperature": 0}
     config.write_text(json.dumps(document), encoding="utf-8")
-    with pytest.raises(LifecycleError, match="unsupported settings"):
-        native_batch.prepare_batch(
-            load_run_spec(config), store=tmp_path / "store", enable_remote=True
-        )
-    assert not (tmp_path / "store").exists()
+    spec = load_run_spec(config)
+    with pytest.raises(
+        ValueError, match=r"^Gemini Batch execution intent has unsupported settings$"
+    ):
+        execution_context(spec)
+
+    root = tmp_path / "store"
+    with pytest.raises(LifecycleError) as denied:
+        native_batch.prepare_batch(spec, store=root, enable_remote=True)
+    assert (denied.value.category, denied.value.message) == (
+        "validation",
+        "configuration, source, or recovery inputs are invalid or incompatible",
+    )
+    assert not root.exists()
 
 
 def test_gemini_keyed_mixed_rows_and_named_audit(batch: tuple[Path, Service]) -> None:
