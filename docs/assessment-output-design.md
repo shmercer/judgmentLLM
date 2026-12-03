@@ -829,7 +829,7 @@ requested/observed/adherence joins, unknown versus mismatch, together's nested
 key order, absence of unsafe key names under minimal capture, and one metadata
 row per observation across grouped traits and retries. Extend required
 R/jsonlite CI gates in M3; missing Rscript/jsonlite or failed assertions fails
-Ubuntu/Python 3.11 and all seven local lanes. The future `rubricLLM` wrapper passes
+the strict R lane when the export contract changes. The future `rubricLLM` wrapper passes
 these same configs and commands at run/group/file granularity, with no R auth or
 assessment engine and no required HTTP server.
 
@@ -1106,8 +1106,6 @@ explicit caching, Express Mode, batch/bulk and non-generative eligibility checks
 remain unavailable or deferred. Current documentation's exact-model ignored
 sampling settings are rejected before forwarding. The [unexecuted proposal](vertex-live-qualification-proposal.md)
 remains deferred for missing setup/model eligibility, with no executable model
-scope, physical requests, rates, consent or executor. This Level3 change requires
-protected-base exact-head CI acceptance, primary coverage, representative
-Windows/macOS, all seven strict Linux R/jsonlite gates and affected security,
+scope, physical requests, rates, consent or executor. Verify with Standard CI, affected native and strict R tests, and the security,
 credential, recovery and cross-provider regressions. No live requests,
 credential/keyring access, capability promotion or publication is authorized.

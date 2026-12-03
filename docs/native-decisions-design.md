@@ -564,20 +564,12 @@ rendered repeated-input bytes, bounded memory/queues and retained provenance.
 The 12-trait/13-criterion counts establish packing, not statistical equivalence
 or a fixed monetary saving. Later separately authorized live plans must record
 exact source, SDK/model, capability/limit evidence, calls and observed usage;
-missing model identity or unknown prices limits what can qualify. No historical
-performance campaign, universal Level 4 or duplicate local grid is automatic.
+missing model identity or unknown prices limits what can qualify.
 
-Follow the post-PR60 [risk policy](ci-optimization.md) and
-[testing guide](testing-guide.md): A contains only non-executable prose, but the
-automatic plan selects **Level 3** because `docs/implementation-plan.md` is a
-protected acceptance-control path. Honor that stronger plan; do not override it
-with the generic Level 0 documentation category. B's shared schema/persistence
-work is Level 3. C–E use their highest touched boundary
-(shared/schema/authentication/dependency work is Level 3, regardless of adapter
-size); F follows its actual integration/release scope. Inspect the automatic
-plan before qualification. Applicable strict R executes locally; hosted
-functional results are separate. Test metadata/selection changes require their
-documented selftests. Live calls and publication require separate authority.
+Run Standard verification and the strict R fixtures for changes to Decisions
+contracts. Run the relevant native process, resource and installed package
+tests where those boundaries change. Live calls and publication require
+separate authority.
 
 ## 9. Decision ledger and handoff gate
 

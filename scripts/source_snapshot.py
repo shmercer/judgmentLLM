@@ -8,7 +8,11 @@ import json
 import re
 import subprocess
 import tarfile
+from io import BufferedReader
 from pathlib import Path, PurePosixPath
+from typing import Any, cast
+
+MANIFEST = ".judgmentllm-source.json"
 
 
 def stage(repo: Path, ref: str, output: Path) -> dict[str, object]:
@@ -46,20 +50,20 @@ def stage(repo: Path, ref: str, output: Path) -> dict[str, object]:
                 continue
             if not member.isfile() or member.name in files:
                 raise ValueError("source archive requires unique regular files")
-            if member.name == ".judgmentllm-source.json":
+            if member.name == MANIFEST:
                 raise ValueError("reserved source provenance filename is tracked")
             stream = source.extractfile(member)
             if stream is None:
                 raise ValueError("source archive member is unreadable")
             with stream:
-                identity = hashlib.sha256()
-                while chunk := stream.read(1024 * 1024):
-                    identity.update(chunk)
-                files[member.name] = identity.hexdigest()
-    required = {"pyproject.toml", "uv.lock", "ci/local/gates.py"}
+                # TarFile returns an ExFileObject, a buffered binary reader.
+                files[member.name] = hashlib.file_digest(
+                    cast(BufferedReader, stream), "sha256"
+                ).hexdigest()
+    required = {"pyproject.toml", "uv.lock", "scripts/smoke_install.py"}
     if not required.issubset(files):
         raise ValueError(
-            "proposed commit must contain the local CI harness and lockfile"
+            "proposed commit must contain the package build files and lockfile"
         )
     with archive.open("rb") as stream:
         archive_hash = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -74,6 +78,62 @@ def stage(repo: Path, ref: str, output: Path) -> dict[str, object]:
         json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     return manifest
+
+
+def verify_source(source: Path, commit: str, archive_sha256: str) -> dict[str, str]:
+    """Verify metadata and every declared tracked file without trusting path escapes."""
+    raw: object = json.loads((source / MANIFEST).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Source manifest must be a JSON object")
+    manifest = cast(dict[str, Any], raw)
+    if manifest.get("format_version") != 1 or (
+        manifest.get("commit"),
+        manifest.get("archive_sha256"),
+    ) != (commit, archive_sha256):
+        raise ValueError("Source manifest does not match requested commit/archive")
+    raw_files: object = manifest.get("files")
+    if not isinstance(raw_files, dict):
+        raise ValueError("Source manifest files must be a JSON object")
+    files = cast(dict[str, object], raw_files)
+    if not {
+        "pyproject.toml",
+        "uv.lock",
+        "scripts/smoke_install.py",
+    }.issubset(files):
+        raise ValueError("Source manifest lacks required tracked source files")
+    verified: dict[str, str] = {}
+    for relative, expected in files.items():
+        if not isinstance(expected, str):
+            raise ValueError("Source manifest file entries must be strings")
+        parts = PurePosixPath(relative).parts
+        if (
+            not parts
+            or parts[0] in {"/", ".git"}
+            or ".." in parts
+            or "\\" in relative
+            or ":" in relative
+            or relative == MANIFEST
+            or str(PurePosixPath(relative)) != relative
+            or re.fullmatch(r"[0-9a-f]{64}", expected) is None
+        ):
+            raise ValueError(f"Invalid source manifest entry: {relative!r}")
+        path = source.joinpath(*parts)
+        if not path.resolve().is_relative_to(source) or any(
+            source.joinpath(*parts[:index]).is_symlink()
+            for index in range(1, len(parts) + 1)
+        ):
+            raise ValueError(
+                f"Source manifest path escapes or uses a symlink: {relative}"
+            )
+        if not path.is_file():
+            raise ValueError(f"Tracked source file is missing: {relative}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise ValueError(f"Tracked source bytes differ: {relative}")
+        verified[relative] = expected
+    if manifest.get("lockfile_sha256") != verified["uv.lock"]:
+        raise ValueError("Source manifest lockfile commitment differs")
+    return verified
 
 
 def main() -> None:

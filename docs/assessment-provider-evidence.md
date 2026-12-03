@@ -556,8 +556,6 @@ explicit caching, Express Mode, batch/bulk and non-generative eligibility checks
 remain unavailable or deferred. Current documentation's exact-model ignored
 sampling settings are rejected before forwarding. The [unexecuted proposal](vertex-live-qualification-proposal.md)
 remains deferred for missing setup/model eligibility, with no executable model
-scope, physical requests, rates, consent or executor. This Level3 change requires
-protected-base exact-head CI acceptance, primary coverage, representative
-Windows/macOS, all seven strict Linux R/jsonlite gates and affected security,
+scope, physical requests, rates, consent or executor. Verify with Standard CI, affected native and strict R tests, and the security,
 credential, recovery and cross-provider regressions. No live requests,
 credential/keyring access, capability promotion or publication is authorized.

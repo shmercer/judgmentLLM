@@ -1,5 +1,8 @@
 # Milestone 2, Subphase 5 verification
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 This records the original implementation qualification. Subsequent PR #10
 read-only inspection and process-safety corrections are documented in
 [PR #10 review corrections](pr-10-review-corrections.md); their exact-head

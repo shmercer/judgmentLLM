@@ -72,5 +72,4 @@ grant. Companion/revision receipts, interruption/reopening, canary scans and
 historical schema-1 compatibility are covered in `test_durable_evidence_lifecycle`,
 `test_evidence_failure_retry`, `test_evidence_persistence` and
 `test_provider_evidence_boundary`. Never add real credentials or live SDK calls.
-Use scratch/build/qualification paths outside synchronized folders. Keep all seven
-strict R gates, assessment columns and historical retained fixtures unchanged.
+Use scratch/build/qualification paths outside synchronized folders. Preserve the strict R assertions, assessment columns and retained historical fixtures.

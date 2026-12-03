@@ -1,5 +1,8 @@
 # Milestone 2 Subphase 3 — submission and recovery verification
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 Branch: `codex/milestone-2-submission-recovery`. Base: freshly fetched
 `origin/main` at `8a6b4ca2ca444dc15242ea202dc61319f84fd980` (merged PR #5).
 The initial checkout was clean. Verification below distinguishes local results

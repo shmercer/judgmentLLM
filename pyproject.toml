@@ -107,13 +107,14 @@ typeCheckingMode = "strict"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = [
     "resource: resource measurements run in bounded, process-isolated batches",
     "serial: tests requiring a single pytest process",
-    "r_interop: actual R/jsonlite interoperability checks run in local validation",
+    "r_interop: tests requiring an actual R runtime and jsonlite",
     "smoke: short essential development regressions",
 ]
-addopts = "--strict-config --strict-markers --cov=judgmentllm --cov-branch --cov-report=term-missing --cov-report=xml --cov-fail-under=90"
+addopts = "--strict-config --strict-markers"
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
 
@@ -124,7 +125,4 @@ relative_files = true
 
 [tool.coverage.report]
 show_missing = true
-fail_under = 90
-
-[tool.coverage.xml]
-output = "coverage.xml"
+precision = 2

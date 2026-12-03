@@ -27,7 +27,7 @@ separate from reported usage and cost.
 Python/CLI lifecycle with official SDK 3.42.1 and offline synthetic acceptance.
 Production acceptance, privacy-filtered replay and physical provenance have
 additive versions; historical synthetic contracts remain exact. Normalized/R
-schema 1, SQLite3 and the seven strict local R gates remain unchanged. Live
+schema 1, SQLite3 and the existing R assertions remain unchanged. Live
 qualification, Jev/Gemini integration and release remain deferred.
 
 

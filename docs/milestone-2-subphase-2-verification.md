@@ -1,5 +1,8 @@
 # Milestone 2 Subphase 2 — immutable source preparation verification
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 Date: 2026-11-02. Branch: `codex/milestone-2-source-preparation`.
 Base: `c201bcf8c8af6e31fbc7d6afaea8b33a53ed5529`, freshly fetched
 `origin/main`, including merged PRs #3 and #4. The initial checkout was clean.

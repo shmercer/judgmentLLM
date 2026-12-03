@@ -111,7 +111,7 @@ result/CSV/R columns do not change; generation/provenance records retain safe
 requested-control metadata. The existing strict R generation gate consumes
 separately persisted Python-produced omission/effort/temperature records.
 
-PR2-A is high risk: exact-source local coverage/historical, seven strict R gates,
-applicable resource/durability checks, and protected-base Linux/Windows/macOS
+PR2-A uses Standard verification, strict R, historical fixtures and applicable
+resource, durability and native platform
 functional acceptance are required. Offline fixtures use synthetic keys and
 mock HTTP; no live call or qualification is authorized.

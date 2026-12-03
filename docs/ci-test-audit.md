@@ -1,5 +1,8 @@
 # CI baseline and test-suite audit
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 The baseline and optimization study below are historical evidence. Their old
 universal verification frequency is superseded by the [risk policy](ci-optimization.md).
 No historical failure or incomplete campaign is relabeled as successful.

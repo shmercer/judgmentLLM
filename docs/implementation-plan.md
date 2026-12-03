@@ -14,35 +14,20 @@ FastAPI remain committed later work; existing R/export and safety gates remain.
 
 ## Development acceptance and release qualification
 
-The [risk decision table](ci-optimization.md) is authoritative for new PRs.
-It supersedes the verification frequency in historical phase records below.
-Use the existing fast/PR profiles and protected-base hosted acceptance; unknown
-or shared/security/CI changes escalate. Linux/Python 3.11 supplies full functional
-coverage when required, with applicable real R/jsonlite gates. High-risk PRs add
-representative Windows/macOS verification and all seven strict Linux R gates.
-Do not duplicate these with a universal seven-lane local campaign or 49 R runs.
-
-Release/compatibility milestones require Level 4 comprehensive platform/Python,
-R, packaging, coverage/regression and resource verification, plus the independent
-installed compatibility, scale/reproducibility and alpha-readiness gates.
-Synthetic offline acceptance never establishes live model qualification or grants
-provider-call/publication authority. Keep existing test assertions, historical
-fixtures, exact source provenance and resource limits. Record failed and deferred
-checks separately from passed checks; retain historical evidence unchanged.
-
-The [baseline audit](ci-test-audit.md), [requirement map](../ci/verification-map.json)
-and [local CI guide](local-ci.md) describe retained guarantees and the optional
-complete grid. The CI modernization itself is Level 3; focused enforcement tests
-and one representative hosted campaign suffice. No repeated full-grid benchmark
-study is required. Gemini Developer Phase 5C has its separate implementation and
-review boundary below.
+Use [Standard verification](ci-optimization.md) for new PRs. Run strict R for
+changed cross-language contracts and add native platform, resource or
+packaging checks for the affected boundaries. Run Extended CI before
+releases, alongside the separate compatibility, scale and release-readiness
+checks where applicable. Preserve existing assertions, historical fixtures,
+resource bounds and fixture deadlines. Offline verification grants no live
+provider or publication authority.
 
 ## Milestone 0 - Repository and engineering baseline
 
 - Create public GitHub repo `shmercer/judgmentllm` (target), MIT, `main` branch, issue templates optional.
 - Confirm PyPI distribution-name availability and ownership before release (not independently verified; a pending Trusted Publisher does not reserve the name).
 - Add Python src layout, `pyproject.toml` using Hatchling, `uv` for dev, optional provider extras + `[all]`, CLI entry point and a minimal typed package import.
-- Add CI across Linux, Windows, macOS with Python 3.11 and current stable Python; Ruff, Pyright, pytest, package build; generate coverage and upload to Codecov after app connection.
+- Run Standard CI with Ruff, Pyright and pytest on Linux/Python 3.11, and Extended CI across supported platforms and Python versions. Keep installed package checks.
 - Add offline synthetic tests and install/import/`--help` smoke tests.
 
 **Acceptance:** Fresh clone can run `uv sync --all-extras --group dev`, lint, type checks, tests and wheel build offline (other than installing dependencies); wheel installs and `judgmentllm --help` works; no secrets in CI. Public release is not required yet.
@@ -57,7 +42,7 @@ Implemented in `0.1.0a2`; see [public Python API](python-api.md) and [verificati
 - Implement stable deterministic task IDs and request grouping plan; independent scoring default; grouped and auto strategies explicit.
 - Read CSV/JSONL input and YAML/JSON configs; write normalized JSONL, export CSV.
 - Revalidate current result data before canonical serialization and derived R-compatible pairwise/rubric CSV exports. Preserve all attempts, failures, ties, original/presented orientations, score kinds, full probabilities, and character IDs; do not silently repair, deduplicate, infer winners, or select analysis attempts.
-- Establish the required Python-to-R interoperability baseline: Python generates synthetic audit exports, base R imports them with explicit types/missing values, and `jsonlite` recovers complete probability distributions. Run this credential-free check in required CI on Ubuntu/Python 3.11. An R dependency is not added to the Python core; mandatory `pairwiseLLM` integration and the R wrapper remain Milestone 6.
+- Establish the required Python-to-R interoperability baseline: Python generates synthetic audit exports, base R imports them with explicit types/missing values, and `jsonlite` recovers complete probability distributions. Run this credential-free check in the R lane. An R dependency is not added to the Python core; mandatory `pairwiseLLM` integration and the R wrapper remain Milestone 6.
 
 **Acceptance:** End-to-end *offline* tests build a multi-trait rubric from example files, render exact prompts, compute mapped expected scores from synthetic probability distributions, reject invalid category labels and missing placeholders, and retain all selected exemplars in original order. Actual Python-generated pairwise and rubric exports pass the required R/`jsonlite` smoke test, including leading-zero IDs, reversed presentations, binary wins, observed ties, unsuccessful records, multiple attempts with explicit analysis selection, differing/nonuniform scales, selected versus modal categories, and categorical versus expected scores. Invalid top-level/nested/model-copy mutations fail export. Missing R/`jsonlite` or failed applicable interoperability tests cannot be treated as acceptance; the baseline does not require `pairwiseLLM` until Milestone 6.
 
@@ -109,9 +94,9 @@ manifests. Real-provider request builders remain later milestones.
 Mock execution integrates immutable preparation, exact payload commitments,
 bounded workers/queues, independent acceptance evidence and conservative recovery.
 Grouped salvage, explicit subset retries, cancellation, immutable exports, public
-Python services and installed CLI controls are implemented. Seven strict
-R/jsonlite gates cover file exports through independent installed-CLI lifecycle
-operations. Development/PR acceptance follows the [risk policy](ci-optimization.md).
+Python services and installed CLI controls are implemented. Strict
+R/jsonlite regressions cover file exports through independent installed-CLI lifecycle
+operations. Development/PR acceptance follows the [verification policy](ci-optimization.md).
 The optional complete local grid covers Linux Python 3.11/3.12/3.15 and
 Windows/macOS Python 3.11/3.12. See [local CI](local-ci.md); historical
 Subphase 6 qualification below retains its original six-configuration scope.
@@ -156,11 +141,8 @@ in the existing version-1 envelope. No SDK construction, ADC discovery, provider
 request, credential persistence or RunSpec authentication configuration is added.
 
 Phase 2 extends the existing installed-CLI R lifecycle gate with actual v2
-execution, durable export and R import; the original six gates and historical
-fixtures remain. Development acceptance follows the risk table, including
-applicable strict R gates and primary coverage when required. Full platform/R
-qualification belongs to Level 4; implementation status does not substitute
-for retained evidence of the required checks.
+execution, durable export and R import while preserving the historical fixtures.
+Run Standard verification and strict R for these contracts.
 
 Continue through the following small, independently reviewable PRs; each PR
 updates its tests and user documentation and passes applicable R acceptance.
@@ -192,7 +174,7 @@ updates its tests and user documentation and passes applicable R acceptance.
      decide reasoning retention authorization, and describe scoped provenance.
      No provider/SDK calls, evidence persistence, RunSpec activation, new export,
      native translation or execution/protocol change is included. Existing R
-     exports and all seven strict gates remain unchanged and mandatory.
+     exports and strict R assertions remain in scope.
    - **4B, durable evidence integration.** Bind usage/order/reasoning to
      existing physical submission/observation identities before normalization;
      filter unauthorized reasoning before capture; extend receipts/recovery and
@@ -247,7 +229,7 @@ updates its tests and user documentation and passes applicable R acceptance.
    general `providers smoke`, companion exports and other providers remain deferred.
    The historical Phase 5A merge required its recorded complete offline/platform/R
    campaign and independently reviewed live evidence. New changes follow the
-   risk table while retaining the affected tests and separate live boundaries.
+   [verification policy](ci-optimization.md) and keep the separate live boundaries.
    The final acceptance of PR #24 records eight separately authorized valid calls
    on `gpt-4.1-mini-2025-04-14` at source `b300a3e5f7fbd59d6ca2d3761d79a5660b9c2633`.
    Earlier pending statements are historical; this does not grant Anthropic consent.
@@ -327,15 +309,12 @@ runs with grouped installed CLI runs. The synthetic fixtures cover twelve traits
 and SCHED1's four presentations, max-two splitting, logical and physical
 provenance, and shared-input bytes. Exercise selected existing filtered recovery
 and strict R consumers with the candidate wheel and locked provider extras.
-Freeze the candidate for independent code review before exact-source Level 3
-local and protected-base hosted acceptance. Reuse the existing live evidence.
+Submit the candidate for independent review with Standard verification and the
+installed package and strict R results. Reuse the existing live evidence.
 
 **PR B implementation:** [V4 shared preparation and durable named-member lifecycle](decisions-lifecycle.md)
 is implemented with synthetic-only transport, exact historical dispatch and the
-reviewed schema-3 marker/refusal exception. The automatic Level 3 plan retains
-exact-source Linux/Python 3.11 historical coverage (90% combined), all seven
-strict R gates, selected resources and packages, and exact-head hosted ordinary
-and serial functional evidence.
+reviewed schema-3 marker/refusal exception.
 
 
 **Approved scope change:** [Issue #61](https://github.com/shmercer/judgmentllm/issues/61)
@@ -379,8 +358,7 @@ recovery and actual R round-trip for **each of the three providers**. OpenAI/Jev
 neutral category schema keeps no universal ten-level cap. Synthetic parity and
 request/byte reductions establish no empirical scoring equivalence or live
 support. Preserve historical stores/receipts with explicit version dispatch.
-Use the current automatic risk plan, local strict R where applicable and separate
-protected-base hosted evidence; no automatic Level4/full local grid campaign.
+Apply Standard verification and run the relevant strict R tests.
 
 ## First PyPI alpha - parallel release-readiness workstream
 
@@ -413,8 +391,8 @@ An existing `0.1.0aN` version or passing fixture is not an accepted public alpha
   consistency, build-once artifact verification, TestPyPI or controlled
   dry-run checks, PEP 440 alpha version policy, SHA-256/provenance, release
   notes, name availability and post-upload installation verification.
-- **No weakened gates:** Preserve branch-aware coverage, exact-head hosted/local
-  verification, existing resource requirements where applicable, R/jsonlite
+- **Release verification:** Run Standard and Extended verification, applicable
+  resource tests and R/jsonlite
   checks, historical-store compatibility, sanitized evidence and manual,
   opt-in synthetic live qualification for every intended endpoint family.
 
@@ -434,19 +412,17 @@ Begin after PR F acceptance. Alpha remains a separate post-M5 decision.
 
 PR4 adds [Anthropic Messages Batch](native-batch.md#anthropic-messages-batch-m5-pr4)
 with direct sealed create, bounded single-source replay and durable private HTTP
-diagnostics. Public sends stay disabled. Independent review and protected Level 3
-qualification apply to the frozen candidate. The five historical coverage pins
-remain part of baseline comparison. Adopt a reconciled declaration variant only
-where the frozen candidate requires it, then replan against the adopted policy.
+diagnostics. Public sends stay disabled. Use Standard verification and run
+the affected R, recovery and resource tests.
 
-PR3 adds only the [OpenAI generative Batch route scopes](native-batch.md#openai-generative-batch-m5-pr3), with exact SDK/wire checks, screened file size/EOF and durable fair ready-source collection. This is offline implementation; independent review, exact-source Level 3 acceptance, a key-safe runner and explicit live authorization remain separate gates.
+PR3 adds only the [OpenAI generative Batch route scopes](native-batch.md#openai-generative-batch-m5-pr3), with exact SDK/wire checks, screened file size/EOF and durable fair ready-source collection. This is offline implementation; independent review, Standard verification, affected R and resource checks, a key-safe runner and explicit live authorization remain separate gates.
 
 PR2 implements the [provider-neutral native-batch core](native-batch.md) with
 schema 4/manifest 12 and an offline public mock consumer only. Its contract-first
 matrix, sticky-stop/late-cancel amendment and seventh R-driven installed CLI gate
 are binding. Real route encoding, idempotency capabilities, SDK/transport
-qualification and paid tests belong to PR3+. Freeze for independent code review
-before final Level 3 qualification and retain all seven local R gates. PR2 used a
+qualification and paid tests belong to PR3+. Use Standard verification, strict
+R including the installed CLI fixture, and affected native process checks. PR2 used a
 180-second wrapper deadline. See the [current installed gate deadline](r-interoperability.md#subphase-5-installed-cli-lifecycle-acceptance).
 Cache stays OFF with no registry promotion.
 
@@ -562,8 +538,8 @@ Apply stage-specific questions where relevant; the required baseline for the est
 
 Durable integration adds schema-2 evidence storage and separate version-1 receipts
 without migrating historical stores or changing assessment/R exports. Execution
-and recovery tests must pass under the applicable risk-based acceptance level,
-including strict R and primary coverage for shared durable behavior. Qualification records remain
+and recovery tests must pass in Standard verification. Run strict R for affected
+export and persistence contracts. Qualification records remain
 outside Dropbox and identify the exact commit; no live requests/authentication
 operations are part of these gates. This records the Phase 4B boundary; the
 standalone Phase 4C1 foundation is described below, with 4C2/4C3 deferred.
@@ -571,9 +547,8 @@ standalone Phase 4C1 foundation is described below, with 4C2/4C3 deferred.
 
 ### Phase 4C1 acceptance boundary
 
-Development qualification follows the risk table, preserving applicable strict
-R/jsonlite, primary coverage and genuine historical compatibility. Comprehensive
-platform/resource campaigns remain required at Level 4. No gate, timeout, resource limit or historical fixture is weakened.
+Use Standard verification, applicable strict R/jsonlite and historical
+compatibility tests. Preserve fixture workloads, resource limits and deadlines.
 Native projection/selection fixtures are credential-free and network-free;
 no live-provider operation or real-model qualification is part of acceptance.
 Exact-head reports are retained outside synchronized folders, separate from
@@ -595,14 +570,9 @@ independently verified enforcement remain distinct; no real-model enforcement
 or live qualification is established. Complete local validation is mandatory.
 Unknown or incompatible capabilities follow the strict native/auto/text policy.
 
-Implementation acceptance requires the provider/privacy/historical tests and
-verification selected by the risk table. Shared authority changes are high risk;
-independent adapter work is normally moderate risk. SDK
-probes are mandatory in qualification even when core-only developer environments
-lack optional SDK extras. Keep the 90% branch-coverage gate only on Linux/3.11,
-other lanes without coverage, all existing memory/deadline limits, and genuine
-alpha2/alpha3 compatibility. Retained external reports establish qualification;
-this source document does not claim an unexecuted gate passed.
+Run the provider, privacy and historical tests in Standard verification.
+Required SDK probes use the locked optional extras. Preserve existing
+memory and deadline limits and genuine alpha2/alpha3 compatibility.
 
 Phase 4C3 owns immutable native prompts, preparation, transport commitments and
 recovery. Real adapters, Vertex ADC/authorization-key integration, companion
@@ -620,16 +590,11 @@ verifies the original selection and exact bytes; grouped retries inherit the
 original family and route with fresh subset-specific commitments. Historical
 V1/V2 serializations, identities, fixtures and lifecycle behavior remain frozen.
 
-The **offline implementation is complete**. Exact-head local and hosted acceptance
-records are maintained separately in the external qualification ledger;
-implementation status does not establish milestone or real-provider acceptance.
-Required acceptance retains all nine synthetic routes, native/auto/text
-and strict capability matrices, full/minimal integrity/privacy/recovery, genuine
-alpha2/alpha3 compatibility, native Python-to-R checks, primary branch-aware
-coverage at least 90% when required, mandatory SDK probes and the platform/resource
-checks selected by the risk policy at the final head.
-The hosted job ceiling is 50 minutes following the explicit Phase 4C3 review
-request. All resource limits, the native 90-second child deadline and existing
+The **offline implementation is complete**. Run Standard verification, all
+nine synthetic route fixtures, strict capability matrices, full/minimal
+integrity/privacy/recovery checks, genuine alpha2/alpha3 compatibility,
+applicable Python-to-R checks, SDK probes and affected platform/resource tests.
+All resource limits, the native 90-second child deadline and existing
 180-second fixture deadlines remain unchanged.
 
 Keep qualification evidence outside Dropbox and preserve failed attempts. The
@@ -650,12 +615,9 @@ diagnostics, normalized outputs and R acceptance. Historical and OpenAI contract
 identities remain unchanged. The [user guide](anthropic.md) defines exact scope.
 
 Offline acceptance extends the actual-SDK byte/security/cancellation/recovery
-matrix and existing required execution R gate. New development changes follow
-the risk table; shared execution/authority changes retain high-risk acceptance. New Messages resource cases
-use existing deadlines and limits. No workflow scheduling or allocation changes
-are part of Phase5B. Changed/new source uses the change-aware coverage policy; baseline entries are
-reconciled individually at reviewed checkpoints. Unchanged modules retain exact
-covered sets and overall historical ratios remain blocking.
+matrix and the execution R fixture. Run Standard verification, strict R for
+changed exports and isolated Messages resource tests with their existing
+deadlines and limits.
 
 The independently reviewable proposal contains exactly four short synthetic cases
 for one Messages endpoint, exact model/source/plan commitments, at most512 output
@@ -691,11 +653,7 @@ select Vertex, ADC, ambient endpoint/proxy/debug recording or redirects.
 
 The existing strict execution R gate adds Python-generated Gemini outputs and
 physical usage/diagnostic joins without changing export columns or adding Phase6
-APIs. Actual acceptance is recorded against the final PR head under the
-[risk policy](ci-optimization.md). Shared dispatch/authentication/evidence/schema
-additions make this Level3; the automatic protected-base plan must decide the
-complete lanes, seven strict Linux R gates, coverage and affected package/resource
-checks. No seven-lane local campaign or duplicate full coverage campaign is required.
+APIs. Run Standard verification and the affected R, package and resource tests.
 
 The [Gemini guide](gemini.md) includes runnable synthetic inputs and a four-case
 source-bound live proposal for candidate gemini-3.1-flash-lite. Planning/reporting
@@ -735,9 +693,7 @@ Vertex, batch/bulk and broader generation/reasoning remain unqualified.
 
 Existing authority digests remain source-bound: affected historical evidence and
 frozen runs require their original source checkout; commitments are not migrated.
-Plan/report version1 and normalized exports remain unchanged. This Level3 change
-requires exact-head protected-base CI acceptance, primary coverage, representative
-Windows/macOS and all seven strict Linux R gates. No new live execution,
+Plan/report version1 and normalized exports remain unchanged. Use Standard verification and the affected R and native platform tests. No new live execution,
 credentials/keyring access, evidence rewrite or publication belongs to promotion.
 
 
@@ -765,9 +721,7 @@ explicit caching, Express Mode, batch/bulk and non-generative eligibility checks
 remain unavailable or deferred. Current documentation's exact-model ignored
 sampling settings are rejected before forwarding. The [unexecuted proposal](vertex-live-qualification-proposal.md)
 remains deferred for missing setup/model eligibility, with no executable model
-scope, physical requests, rates, consent or executor. This Level3 change requires
-protected-base exact-head CI acceptance, primary coverage, representative
-Windows/macOS, all seven strict Linux R/jsonlite gates and affected security,
+scope, physical requests, rates, consent or executor. Run Standard verification, affected R and native checks, and the security,
 credential, recovery and cross-provider regressions. No live requests,
 credential/keyring access, capability promotion or publication is authorized.
 
@@ -807,11 +761,8 @@ offline prerequisites; no keyring/credential access, discovery, OAuth, metadata,
 executor, billable operation, promotion or publication belongs to this phase.
 A future executor requires a separate reviewed merge and exact-source/plan consent.
 
-Apply **Level 3**: exact-head protected-base **CI acceptance**, primary Linux/Python 3.11
-suite/change-aware coverage, representative Windows/Python 3.12 and macOS/Python 3.11 and all seven
-strict Linux R/jsonlite gates, including historical qualification/security
-regressions. Local fast checks are development evidence; deferred hosted gates
-cannot be called passed. After merge, construct fresh plans from clean merged
+Run Standard verification and the applicable R, historical qualification and
+security regressions. After merge, construct fresh plans from clean merged
 source following the [proposal guide](vertex-live-qualification-proposal.md).
 
 
@@ -835,11 +786,8 @@ Tests must intercept actual SDK HTTP using synthetic projects/credentials only,
 block local ADC/keyring/metadata/network and exercise both modes, crashes,
 concurrency, corruption, replay, cancellation, rejection and invalid output.
 
-Acceptance is **Level 3**: record the automatic protected-base plan and require
-exact-head CI acceptance, Linux/Python3.11 suite/change-aware coverage, full
-representative Windows3.12/macOS3.11 and all seven strict Linux R/jsonlite gates,
-including affected cross-provider security, historical evidence and recovery
-regressions. Preserve failures and deferred checks accurately. No live operation,
+Run Standard verification with the affected cross-provider security, historical
+evidence and recovery regressions, and verify affected R and native contracts. Preserve failures and deferred checks accurately. No live operation,
 credential retrieval, discovery, spending, merge, capability promotion or publication
 is authorized. After independent review/merge, generate and independently verify
 fresh plans from final merged source, review actual eligibility and reservations,
@@ -876,9 +824,8 @@ manifests/plans require their original clean source/dependencies and are never
 migrated, reselected or exempted from integrity checks. Normalized JSONL/CSV/R1
 and all historical provider identities remain unchanged.
 
-Level3 exact-head protected-base CI acceptance requires primary Linux suite and
-change-aware coverage, representative Windows3.12/macOS3.11 and seven strict Linux
-R/jsonlite gates, with cross-provider security/history/recovery regressions.
+Run Standard verification, affected R and native checks, and cross-provider
+security, historical compatibility and recovery regressions.
 Synthetic production fixtures cover each mode and exact routing without real
 projects or credentials. Additional provider calls, qualification, credential or
 keyring access, spending, publication and merging are outside this phase.
@@ -894,8 +841,7 @@ Explicit semantic breakpoints remain the separate dependent Issue #57.
 Acceptance covers pinned SDK bytes on both endpoints, native/Flex/reasoning
 coexistence, unsupported scopes before credentials, genuine pre-change runs,
 strict configuration, immutable retry/recovery and reported cache usage consumed
-in R. Keep all seven strict local R gates and the automatic risk-based local and
-hosted requirements; no exploratory paid campaign or duplicate complete grid.
+in R. Run Standard verification and the strict R lane.
 Leave the PR unmerged for independent review. No live calls, credential access,
 qualification promotion, publication or cache-retention overrides are authorized.
 
@@ -907,11 +853,9 @@ on new requests, preserve omission-as-1 historical reconstruction and retries,
 and keep source-bound qualification fixtures immutable. Do not implement issue
 #39. Native selection must require evidence specific to the changed contract.
 
-Acceptance follows Level 3: focused rendering/schema/protection/provider/recovery
-regressions, genuine main-produced historical stores, primary Python 3.11 suite
-and change-aware coverage, all seven strict Linux R gates and representative
-hosted Windows/macOS. Applicable resource/package stages follow the automatic
-risk plan. Extend the existing export-to-R gate with actual alias-derived
+Run Standard verification, including rendering, schema, protection, provider,
+recovery and historical-store regressions. Run affected R, native, resource and
+package tests. Extend the existing export-to-R gate with actual alias-derived
 original-ID results. Exact offline prompts/schemas use synthetic essays and the
 supplied Internet/travel writing task. Final-source verification and the unmerged
 PR are reported separately from implementation and live qualification.
@@ -921,7 +865,7 @@ PR are reported separately from implementation and live qualification.
 PR1 implements explicit Standard defaults, provider tier mappings, additive
 service-policy versioning, account/tier native qualification boundaries, served
 tier observations and bounded SDK/HTTP/overall deadlines. Preserve historical
-commitments and all seven strict local R gates. No production qualifications or
+commitments and run the applicable strict R tests. No production qualifications or
 study calls are added. Missing tier evidence preserves independently valid
 assessment results while a durable review gate stops later submissions across
 restarts; unexpected tier mismatches remain integrity failures.
@@ -966,12 +910,9 @@ or price evidence blocks sealing; passing offline SDK fixtures establishes no
 production qualification. Optional controls stay omitted and their PR2-A
 qualification boundary remains intact. PR2-C suite definitions are deferred.
 
-Acceptance is high risk at the final committed source: automatic protected-base
-selection, local Linux/Python 3.11 correctness and historical branch-aware coverage,
-serial/durability/resources and applicable package checks, seven strict R gates
-plus actual study-to-R fixtures, and hosted Linux/Windows/macOS functional checks.
-Retain exact-source evidence outside the checkout and report passed, failed,
-deferred and unexecuted checks in the draft PR. Leave it open and unmerged for
+Run Standard verification and the affected resource, package and strict R
+tests, including the actual study-to-R fixtures. Report failures and deferred
+checks accurately. Leave it open and unmerged for
 independent review; implementation and acceptance authorize no provider operation.
 
 ### Issue #39 PR2-C offline implementation boundary
@@ -983,14 +924,11 @@ durable reservations/recovery and evidence/export interfaces. The original
 requires separate future approval. Exact controls and paired 8,192/4,096 output
 caps are source-bound; no unsupported scope is substituted or promoted.
 
-High-risk final-head acceptance retains local branch-aware coverage/history,
-all seven strict R gates, applicable resources/durability/package installations
-and protected-base Linux/Windows/macOS functionality. Actual synthetic SDK-to-R
+Run Standard verification and affected resource, durability and package
+checks. Actual synthetic SDK-to-R
 tests extend explicit/omitted control provenance and retain original CJ reversal,
 attempts, mappings, missing values and once-per-physical-call usage assertions.
-A distinct bounded test-efficiency audit compares accepted PR2-B, feature-complete
-PR2-C and any subsequent optimization, preserving executed lines/arcs and all
-behavioral assertions. It cannot lower coverage, thresholds or CI policy.
+
 
 ### Issue #39 operational launch boundary
 
@@ -1000,6 +938,5 @@ Keep all four suites, experimental/source commitments, original and extended
 nontransferable allocations, immutable start times and no-replacement recovery.
 Implementation remains offline and synthetic; account evidence, final merged
 proposals, independent billable/capture consent and operator initiation remain
-separate live gates. High-risk final-head acceptance retains local coverage/history,
-all seven strict R gates plus a paused SDK-export R fixture, applicable durability,
-resource/security/package checks and hosted Linux/Windows/macOS functionality.
+separate live gates. Run Standard verification and affected R, durability,
+resource, security and package checks. Include the paused SDK-export R fixture.

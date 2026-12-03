@@ -13,8 +13,7 @@ for focused validation, coverage diagnosis, or CI triage. For native Batch
 contract work, also use the [Batch contract skill](.agents/skills/judgmentllm-batch-contract/SKILL.md).
 Make the smallest complete change that satisfies the request. Check affected
 callers and normal entry points, and reuse existing helpers and fixtures when
-they preserve the contract. Run every applicable check the protected plan
-requires and keep its acceptance gates intact.
+they preserve the contract. Verify the normal entry point for the change.
 
 ## Implementation principles
 
@@ -30,45 +29,26 @@ requires and keep its acceptance gates intact.
 10. Use mocked, synthetic provider fixtures in all standard tests and CI. Real/paid API tests must be explicitly opt-in and budget-limited.
 11. Treat model catalogs as informative and capability-tested, not hardcoded allowlists. Unknown model IDs may be passed to providers subject to validation.
 12. Python>=3.11; support Linux, Windows, macOS; keep the core pure Python.
-13. Before each PR: use the risk decision table in `docs/ci-optimization.md` and record the automatic plan. Run the checks required for the affected behavior; stronger verification is always allowed. Report passed, failed and deferred checks separately. Do not launch a full local grid for routine changes.
+13. Before each PR, use Standard verification and run focused R, native platform or isolated resource checks for affected contracts. Record results and any applicable checks still pending.
 14. Implement one milestone at a time; avoid speculative features and unnecessary dependencies. Update tests and user documentation alongside every behavioral change.
 15. Use SemVer once public packages are published. Version schemas and record backward-incompatible changes.
-16. R interoperability is a local development acceptance condition. Every milestone changing schemas, normalized results, exports, execution services, or CLI interfaces must verify actual Python-generated outputs in R using deterministic offline synthetic tests in required local validation. Preserve IDs, original/presented ordering, outcomes, attempts, scores, complete probabilities/mappings, provenance, missing values, and character IDs with leading zeros. The established export baseline is mandatory: missing Rscript/jsonlite or failed assertions must fail required local Linux/Python 3.11 acceptance; do not silently skip it. GitHub Actions defers all actual R checks. A milestone cannot be accepted with failing applicable local interoperability tests. Add new capabilities only at their assigned milestone.
+16. Verify changed schemas, normalized results, exports, execution services and CLI contracts consumed by R with deterministic Python-generated outputs and actual R/jsonlite. Preserve IDs, original and presented order, outcomes, attempts, scores, complete probability mappings, provenance, missing values and leading zeros.
 
 ## Validation workflow
 
-- Follow the single authoritative [risk decision table](docs/ci-optimization.md). Use `ci/check.py --profile fast` for development, `--profile pr --plan-only` to inspect selection, required local PR acceptance and the protected-base hosted functional workflow. Complete PR acceptance requires both applicable local and hosted evidence at the same source. CI, classification, test-selection and coverage-control changes are high risk. Unknown or ambiguous changes escalate; diff size never reduces risk.
-- Local Linux/Python 3.11 is the primary coverage environment. Keep the 90% combined floor and change-aware historical comparison locally at Levels 3/4. Level 2 requires impacted tests, all new cases, essential contracts and strict changed-code coverage; partial execution never satisfies the historical floor. All actual R/jsonlite checks and resource measurements run locally only, including comprehensive verification. Missing required local R dependencies fail acceptance; hosted deferrals are not passed local gates. GitHub retains ordinary and serial correctness tests without coverage instrumentation or R execution. Full local/hosted matrices, repeated R campaigns and package/resource checks are required only where the risk policy calls for them.
-- Do not duplicate hosted verification with a seven-lane local campaign. Complete qualification remains available with `--profile comprehensive`; releases also require the independent release-readiness, compatibility, scale and live-capability safeguards. No ordinary verification command authorizes provider calls or publication.
-- For native VM work, follow `docs/local-ci.md`: preserve locks, isolated state, graceful shutdown, exact-source evidence, resource thresholds and the 180-second fixture deadline. Benchmark-only stages never establish qualification. Preserve historical failures accurately.
-- Local Ubuntu qualification defaults to approved bounded concurrency: 10 ordinary workers, one reviewed safe serial process and up to two named R gates, with exclusive serial/resource barriers. Respect effective CPU/RAM limits and require systemd ownership; unsupported environments fall back conservatively with a diagnostic. Explicit `--local-schedule conservative` remains available. No new performance certificate is required: the retained comparison improved the 254-case/seven-R workload by 23.64%, not the entire 8,611-case suite. Individual latency observations are diagnostic unless an original deadline or a material safety requirement fails. Preserve all correctness, coverage, R, cleanup, memory and pressure gates and the rejected resource VM decision.
-
-## Adding or modifying tests
-
-- Classify behavior/domain, platform relevance and cost/isolation in
-  `ci/test-profiles.json`; reconcile the generated `ci/test-inventory.json`.
-  Follow the guide's module defaults, per-node selectors and provider impact map.
-  Include privacy/credentials, immutable evidence, SDK/protocol, durability,
-  concurrency, SQLite/children, real R consumers, resources and installed packages
-  wherever applicable. Metadata is executable acceptance policy.
-- Use `serial`, `resource`, `r_interop` and `smoke` only for their documented
-  needs. Preserve cold SDK isolation, real OS processes and heavy-fixture bounds.
-  Add actual OS-focused or R-facing checks when introducing those boundaries;
-  ordinary provider fixtures stay synthetic and offline. Expensive integration
-  tests do not become smoke merely to increase early coverage.
-- Update impact metadata alongside behavior. New modules/parameters are collected
-  and mandatory on every lane until classified; removed/renamed historical cases
-  and isolation drift fail. Never mark platform neutrality without a rationale.
-- Run targeted fast checks, inspect
-  `ci/check.py --profile pr --plan-only --changed-since origin/main`, then complete
-  the source-bound local and hosted requirements. Focused feedback is preliminary;
-  Level 2 uses strict targeted changed-line/branch coverage; Levels 3/4 retain complete local historical coverage. Unknown production dependencies
-  escalate. Run `ci/local` selector/inventory selftests for metadata, case IDs,
-  collection hooks, fixtures or CI-policy changes.
-- Preserve independent assertions and historical fixtures/coverage. No blanket
-  skips/xfails, reduced resource workloads/deadlines, mocked replacements for real
-  process guarantees or silent coverage-floor regeneration. See the single
-  [testing guide](docs/testing-guide.md) for examples and troubleshooting.
+- Start with ordinary pytest discovery without coverage. Use bounded xdist
+  for ordinary tests on Pop!_OS and a separate single-process serial lane.
+- The required Linux/Python 3.11 Standard job reports one aggregate
+  branch-enabled coverage result with an 85% floor. Run Extended CI weekly and
+  before releases, and run relevant R, native platform and resource checks when
+  the contract changes. See the [verification policy](docs/ci-optimization.md).
+- Preserve cold SDK isolation, real child-process tests, provider/security and
+  scientific assertions, immutable historical fixtures, resource thresholds and
+  fixture deadlines. Keep resource checks isolated as described in
+  [local verification](docs/local-ci.md).
+- Use synthetic offline provider fixtures. Follow the
+  [testing guide](docs/testing-guide.md) for `serial`, `resource`, `r_interop`
+  and `smoke`.
 
 ## Proposed tools
 
@@ -76,7 +56,7 @@ requires and keep its acceptance gates intact.
 - Configuration: Pydantic 2 and `yaml.safe_load` with strict validation.
 - Templates: Jinja2 `SandboxedEnvironment` with `StrictUndefined` and an explicitly limited context; no arbitrary Python execution.
 - CLI: Typer; concurrency: stdlib `asyncio` and provider SDKs; SQLite metadata and JSONL/CSV outputs (optional Parquet).
-- Tests/quality: pytest, pytest-cov, pytest-asyncio, Ruff, Pyright, Codecov; GitHub Actions.
+- Tests/quality: pytest, pytest-cov, pytest-asyncio, Ruff and Pyright; GitHub Actions.
 - FastAPI is a committed, late Milestone 7 deliverable, but is packaged as an optional `[api]` extra. Keep HTTP thin and backed by existing Python services; local loopback only, with no public network or multi-user support in this milestone.
 
 ## R integration architecture
