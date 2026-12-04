@@ -1,4 +1,4 @@
-"""Guarded Gemini Developer Batch transport for private synthetic fixtures."""
+"""Guarded Gemini Developer Batch control transport."""
 
 from __future__ import annotations
 
@@ -10,15 +10,18 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, TypeVar
+from urllib.parse import unquote_to_bytes
 
 from judgmentllm._gemini_batch_wire import (
     UPLOAD_SESSION_PATH,
     BatchWireCleanupError,
     BatchWireError,
     BatchWirePending,
+    CancellationSafeStream,
     ControlledRead,
     acknowledged_resource,
     close_controlled,
+    has_escaped_batch_value,
     has_private_batch_value,
     read_body,
 )
@@ -29,6 +32,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.execution.native_batch import BudgetExhausted, GeminiInvocationBudget
 from judgmentllm.gemini_batch_models import (
+    FixtureRoute,
     GeminiBatchCreateReceiptV1,
     GeminiBatchHTTPV1,
     Stage,
@@ -45,14 +49,32 @@ from judgmentllm.providers.protocol import ParsedResponse, ProviderResponse
 
 FIXTURE_ORIGIN = "https://gemini-batch.invalid"
 FIXTURE_KEY = "synthetic-batch-fixture"
+_DEVELOPER_ORIGIN = "https://generativelanguage.googleapis.com"
 MAX_RESPONSE_ADVANCES = 128
 UPLOAD_MIME = "application/jsonl"
 _SESSION = re.compile(
     re.escape(FIXTURE_ORIGIN + UPLOAD_SESSION_PATH) + r"[A-Za-z0-9_-]{1,80}"
 )
+_DEVELOPER_SESSION = re.compile(
+    re.escape(_DEVELOPER_ORIGIN + "/upload/v1beta/files?upload_id=")
+    + r"([A-Za-z0-9_-]{16,512})(?:&upload_protocol=resumable)?"
+)
 _REQUEST_ID = re.compile(r"req_[A-Za-z0-9_-]{1,80}")
 _FILE_NAME = re.compile(r"files/[A-Za-z0-9_-]{1,160}")
 _JOB_NAME = re.compile(r"batches/[A-Za-z0-9_-]{1,160}")
+_COOKIE_HEADERS = {"cookie", "cookie2", "set-cookie", "set-cookie2"}
+_COOKIE_TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_COOKIE_NAME = re.compile(_COOKIE_TOKEN)
+_COOKIE_VALUE = re.compile(rb"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")
+_FOLDED_COOKIE = re.compile(rb",\s*" + _COOKIE_TOKEN + rb"=")
+_COOKIE_LIMIT = 16_384
+_FRAMING_HEADERS = (
+    "content-length",
+    "content-range",
+    "content-type",
+    "content-encoding",
+    "transfer-encoding",
+)
 _HEADERS = frozenset(
     {
         "accept",
@@ -95,9 +117,15 @@ class _Exchange:
 
 
 class GeminiBatchAdapter:
-    """Require an injected MockTransport even for direct construction."""
+    """Direct construction continues to require a synthetic transport."""
 
-    def __init__(self, context: GeminiBatchExecutionContextV1, *, transport: object):
+    def __init__(
+        self,
+        context: GeminiBatchExecutionContextV1,
+        *,
+        transport: object,
+        developer_wire: bool = False,
+    ) -> None:
         from httpx2 import MockTransport
 
         if type(transport) is not MockTransport:
@@ -106,7 +134,12 @@ class GeminiBatchAdapter:
             canonical_bytes(context)
         )
         self.identity = self._context.service_id
-        self._fixture = transport
+        self._origin = _DEVELOPER_ORIGIN if developer_wire else FIXTURE_ORIGIN
+        self._route_label = "Developer fixture" if developer_wire else "fixture"
+        self._key = FIXTURE_KEY
+        self._transport = transport
+        self._session_id: str | None = None
+        self._cookie_values: tuple[bytes, ...] = ()
         self._client: Any = None
         self._http: Any = None
         self._sync: Any = None
@@ -116,6 +149,12 @@ class GeminiBatchAdapter:
 
     def context(self) -> GeminiBatchExecutionContextV1:
         return self._context
+
+    @property
+    def fixture_route(self) -> FixtureRoute:
+        if self._origin == _DEVELOPER_ORIGIN:
+            return "developer_wire_fixture"
+        return "fixture"
 
     def bind(
         self,
@@ -135,7 +174,9 @@ class GeminiBatchAdapter:
         except PackageNotFoundError:
             supported = False
         if not supported:
-            raise IntegrityError("Gemini Batch fixture runtime differs from its seal")
+            raise IntegrityError(
+                f"Gemini Batch {self._route_label} runtime differs from its seal"
+            )
 
         adapter = self
 
@@ -144,7 +185,7 @@ class GeminiBatchAdapter:
                 return await adapter._forward(http, request)
 
             async def aclose(self) -> None:
-                await adapter._fixture.aclose()
+                await adapter._transport.aclose()
 
         def deny_sync(_request: object) -> Any:
             raise IntegrityError("Gemini Batch synchronous transport is unavailable")
@@ -163,7 +204,7 @@ class GeminiBatchAdapter:
         from google.genai.client import DebugConfig
 
         self._client = sdk.Client(
-            api_key=FIXTURE_KEY,
+            api_key=self._key,
             vertexai=False,
             enterprise=False,
             debug_config=DebugConfig(
@@ -172,7 +213,7 @@ class GeminiBatchAdapter:
                 replay_id=None,
             ),
             http_options=sdk.types.HttpOptions(
-                base_url=FIXTURE_ORIGIN,
+                base_url=self._origin,
                 api_version="v1beta",
                 headers={"Accept-Encoding": "identity"},
                 httpx_client=self._sync,
@@ -184,10 +225,84 @@ class GeminiBatchAdapter:
         if (
             self._client.vertexai
             or api_client._credentials is not None
-            or api_client.api_key != FIXTURE_KEY
+            or api_client.api_key != self._key
             or api_client._use_aiohttp()
         ):
-            raise IntegrityError("Gemini Batch client differs from its fixture route")
+            raise IntegrityError(
+                f"Gemini Batch client differs from its {self._route_label} route"
+            )
+
+    def _unsafe(self, raw: bytes) -> bool:
+        return has_private_batch_value(
+            raw,
+            self._key,
+            developer=self._origin == _DEVELOPER_ORIGIN,
+            session_id=self._session_id,
+        ) or self._echoes_cookie(raw)
+
+    def _echoes_cookie(self, raw: bytes) -> bool:
+        return has_escaped_batch_value(raw, self._cookie_values)
+
+    def _strip_cookies(self, headers: Any) -> None:
+        fields = [
+            (name.lower(), value)
+            for name, value in headers.raw
+            if name.lower().decode("ascii") in _COOKIE_HEADERS
+        ]
+        for name in _COOKIE_HEADERS:
+            if name in headers:
+                del headers[name]
+        # With unclassified cookie values, this invocation cannot safely
+        # continue screening later exchanges.
+        if sum(len(value) for _, value in fields) > _COOKIE_LIMIT:
+            raise IntegrityError("Gemini Batch response cookies exceed admission")
+        private = set(self._cookie_values)
+        for name, header_value in fields:
+            if _FOLDED_COOKIE.search(header_value):
+                raise IntegrityError("Gemini Batch response cookie is invalid")
+            pairs = header_value.split(b";")
+            if name.startswith(b"set-"):
+                pairs = pairs[:1]
+            for pair in pairs:
+                key, equals, value = pair.strip().partition(b"=")
+                if value.startswith(b'"') and value.endswith(b'"'):
+                    value = value[1:-1]
+                if (
+                    not equals
+                    or not _COOKIE_NAME.fullmatch(key)
+                    or not _COOKIE_VALUE.fullmatch(value)
+                ):
+                    raise IntegrityError("Gemini Batch response cookie is invalid")
+                if value:
+                    private.update((value, unquote_to_bytes(value)))
+        if len(private) > 64 or sum(map(len, private)) > _COOKIE_LIMIT:
+            raise IntegrityError("Gemini Batch response cookies exceed admission")
+        self._cookie_values = tuple(private)
+
+    def _upload_session(self, url: str) -> bool:
+        if self._origin == FIXTURE_ORIGIN:
+            return _SESSION.fullmatch(url) is not None
+        match = _DEVELOPER_SESSION.fullmatch(url)
+        if match is None or self._key in url:
+            return False
+        self._session_id = match[1]
+        return True
+
+    @staticmethod
+    def _admit_socket_stream(http: Any, response: Any) -> None:
+        from httpx2._transports.default import AsyncResponseStream
+
+        stream = response.stream
+        if type(stream) is AsyncResponseStream:
+            # The pinned HTTPX stream delegates cancellable socket reads and close.
+            class SocketStream(http.AsyncByteStream, CancellationSafeStream):
+                def __aiter__(self) -> Any:
+                    return aiter(stream)
+
+                async def aclose(self) -> None:
+                    await stream.aclose()
+
+            response.stream = SocketStream()
 
     async def aclose(self) -> None:
         logging_scope = _SDK_LOGGING.set(True)
@@ -220,14 +335,17 @@ class GeminiBatchAdapter:
             != ("POST" if exchange.stage in ("start", "finalize", "create") else "GET")
             or request.content != exchange.body
             or set(request.headers) - _HEADERS
-            or request.headers.get_list("x-goog-api-key") != [FIXTURE_KEY]
+            or request.headers.get_list("host") != [http.URL(self._origin).host]
+            or request.headers.get_list("x-goog-api-key") != [self._key]
             or request.headers.get_list("accept-encoding") != ["identity"]
             or any(
                 request.headers.get_list(name) != [value]
                 for name, value in exchange.headers.items()
             )
         ):
-            raise BatchWireError("Gemini Batch fixture dispatch differs from admission")
+            raise BatchWireError(
+                f"Gemini Batch {self._route_label} dispatch differs from admission"
+            )
         budget.remaining()
         if exchange.before is not None:
             exchange.before()
@@ -237,6 +355,7 @@ class GeminiBatchAdapter:
         call_id = uuid.uuid4().hex
         headers = None
         header_sha = None
+        deferred_headers = None
         outcome: Literal[
             "observed",
             "pending",
@@ -246,18 +365,32 @@ class GeminiBatchAdapter:
             "interrupted",
             "cleanup",
         ] = "interrupted"
-        try:
-            response = await self._fixture.handle_async_request(request)
-            status = response.status_code
-            request_ids = response.headers.get_list("x-request-id")
-            request_id = (
-                request_ids[0]
-                if len(request_ids) == 1
-                and _REQUEST_ID.fullmatch(request_ids[0])
-                and FIXTURE_KEY not in request_ids[0]
-                else None
-            )
+
+        def write_diagnostic(value: GeminiBatchHTTPV1) -> str:
             try:
+                return record(value)
+            except Exception:
+                raise BatchWireError(
+                    "Gemini Batch HTTP diagnostic write failed"
+                ) from None
+
+        try:
+            response = await self._transport.handle_async_request(request)
+            if self._origin == _DEVELOPER_ORIGIN:
+                self._admit_socket_stream(http, response)
+            status = response.status_code
+            try:
+                self._strip_cookies(response.headers)
+                request_ids = response.headers.get_list("x-request-id")
+                session_urls = response.headers.get_list("x-goog-upload-url")
+                request_id = (
+                    request_ids[0]
+                    if len(request_ids) == 1
+                    and _REQUEST_ID.fullmatch(request_ids[0])
+                    and not self._unsafe(request_ids[0].encode())
+                    and not any(request_ids[0] in url for url in session_urls)
+                    else None
+                )
                 received = GeminiBatchHTTPV1(
                     call_id=call_id,
                     stage=exchange.stage,
@@ -266,8 +399,13 @@ class GeminiBatchAdapter:
                     status=status,
                     request_id=request_id,
                 )
-                header_sha = record(received)
-                headers = received
+                if status == 200 and exchange.stage in ("create", "finalize"):
+                    # The acknowledgment at EOF can establish a provider mutation
+                    # even when publishing its HTTP diagnostics fails.
+                    deferred_headers = received
+                else:
+                    header_sha = write_diagnostic(received)
+                    headers = received
                 # The pinned response accessor only returns already buffered
                 # bytes. It never advances the transport iterator.
                 buffered = 0
@@ -297,6 +435,12 @@ class GeminiBatchAdapter:
                     ):
                         raise BatchWirePending("Gemini Batch response is pending")
                     raise BatchWireError("Gemini Batch request was rejected")
+                if self._cookie_values and any(
+                    self._echoes_cookie(value.encode())
+                    for name in _FRAMING_HEADERS
+                    for value in response.headers.get_list(name)
+                ):
+                    raise BatchWireError("Gemini Batch response framing is unsafe")
             except BaseException:
                 await close_controlled(
                     response,
@@ -307,17 +451,23 @@ class GeminiBatchAdapter:
                 raise
 
             def at_eof(raw: bytes) -> None:
-                if exchange.stage != "media" and has_private_batch_value(
-                    raw, FIXTURE_KEY
+                if (
+                    self._echoes_cookie(raw)
+                    if exchange.stage == "media"
+                    else self._unsafe(raw)
                 ):
                     raise BatchWireError("Gemini Batch control evidence is unsafe")
                 if exchange.stage == "start":
-                    urls = response.headers.get_list("x-goog-upload-url")
-                    if not urls and not raw:
+                    if not session_urls and not raw:
                         raise BatchWirePending("Gemini Batch upload session is pending")
-                    if raw or len(urls) != 1 or not _SESSION.fullmatch(urls[0]):
+                    if (
+                        raw
+                        or len(session_urls) != 1
+                        or self._echoes_cookie(session_urls[0].encode())
+                        or not self._upload_session(session_urls[0])
+                    ):
                         raise BatchWireError("Gemini Batch upload session is invalid")
-                    exchange.session = urls[0]
+                    exchange.session = session_urls[0]
                 if exchange.stage == "finalize":
                     flags = response.headers.get_list("x-goog-upload-status")
                     if not flags:
@@ -328,7 +478,7 @@ class GeminiBatchAdapter:
                             digest=bytes.fromhex(bytes_digest(exchange.body)),
                         )
                         raise BatchWirePending("Gemini Batch finalize proof is pending")
-                    if flags != ["final"]:
+                    if flags != ["final"] or self._echoes_cookie(b"final"):
                         raise BatchWireError("Gemini Batch finalize status conflicts")
                 if exchange.eof is not None:
                     exchange.eof(raw)
@@ -379,18 +529,25 @@ class GeminiBatchAdapter:
             outcome = "pending"
             raise BatchWirePending("Gemini Batch transport proof is pending") from None
         finally:
-            record(
-                GeminiBatchHTTPV1(
-                    call_id=call_id,
-                    stage=exchange.stage,
-                    scope_id=exchange.scope_id,
-                    phase="completion",
-                    status=headers.status if headers is not None else None,
-                    request_id=headers.request_id if headers is not None else None,
-                    header_sha256=header_sha,
-                    outcome=outcome,
+            try:
+                if deferred_headers is not None:
+                    header_sha = write_diagnostic(deferred_headers)
+                    headers = deferred_headers
+                write_diagnostic(
+                    GeminiBatchHTTPV1(
+                        call_id=call_id,
+                        stage=exchange.stage,
+                        scope_id=exchange.scope_id,
+                        phase="completion",
+                        status=headers.status if headers is not None else None,
+                        request_id=headers.request_id if headers is not None else None,
+                        header_sha256=header_sha,
+                        outcome=outcome,
+                    )
                 )
-            )
+            except BatchWireError:
+                if not budget.cancellation_requested():
+                    raise
 
     async def _exchange(
         self,
@@ -399,7 +556,9 @@ class GeminiBatchAdapter:
     ) -> bytes:
         budget = self._budget
         if budget is None or self._active is not None:
-            raise IntegrityError("Gemini Batch fixture has no owned invocation")
+            raise IntegrityError(
+                f"Gemini Batch {self._route_label} has no owned invocation"
+            )
         logging_scope = _SDK_LOGGING.set(True)
         try:
             budget.read_ready()
@@ -408,7 +567,9 @@ class GeminiBatchAdapter:
             self._active = exchange
             await budget.uncharged(call)
             if exchange.raw is None:
-                raise IntegrityError("Gemini Batch SDK bypassed fixture transport")
+                raise IntegrityError(
+                    f"Gemini Batch SDK bypassed {self._route_label} transport"
+                )
             return exchange.raw
         except (
             BudgetExhausted,
@@ -432,8 +593,8 @@ class GeminiBatchAdapter:
         guard: Callable[[], None],
         acknowledge: Callable[[bytes], None],
     ) -> None:
-        # The SDK chunks at 8 MiB and retries internally. The fixture protocol
-        # admits one exact finalize for the whole sealed input instead.
+        # The SDK chunks at 8 MiB and retries internally. Admit one exact
+        # finalize for the whole sealed input.
         if (
             intent.kind != "upload"
             or not 0 < len(payload) <= self._context.limits.max_input_bytes
@@ -450,7 +611,7 @@ class GeminiBatchAdapter:
         start = _Exchange(
             "start",
             intent.instance_id,
-            FIXTURE_ORIGIN + "/upload/v1beta/files",
+            self._origin + "/upload/v1beta/files",
             json.dumps(
                 {"file": {"mimeType": UPLOAD_MIME, "sizeBytes": len(payload)}}
             ).encode(),
@@ -462,7 +623,7 @@ class GeminiBatchAdapter:
             return await self._http.post(
                 exchange.url,
                 content=exchange.body,
-                headers=exchange.headers | {"x-goog-api-key": FIXTURE_KEY},
+                headers=exchange.headers | {"x-goog-api-key": self._key},
             )
 
         await self._exchange(start, lambda: post(start))
@@ -504,7 +665,7 @@ class GeminiBatchAdapter:
             _Exchange(
                 "create",
                 intent.instance_id,
-                f"{FIXTURE_ORIGIN}/v1beta/{model}:batchGenerateContent",
+                f"{self._origin}/v1beta/{model}:batchGenerateContent",
                 body,
                 before=guard,
                 eof=acknowledge,
@@ -526,6 +687,8 @@ class GeminiBatchAdapter:
             raise IntegrityError("Gemini Batch read differs from its named route")
         if (stage == "media") != (size is not None):
             raise IntegrityError("Gemini Batch media requires a bound File size")
+        if stage == "media" and self._origin == _DEVELOPER_ORIGIN:
+            raise BatchWirePending("Gemini Batch generated File media is unverified")
         suffix = ":download?alt=media" if stage == "media" else ""
 
         async def fetch() -> object:
@@ -543,7 +706,7 @@ class GeminiBatchAdapter:
             _Exchange(
                 stage,
                 scope_id,
-                f"{FIXTURE_ORIGIN}/v1beta/{name}{suffix}",
+                f"{self._origin}/v1beta/{name}{suffix}",
                 size=size,
                 before=before,
                 eof=eof,
@@ -582,7 +745,7 @@ class GeminiBatchAdapter:
             or intent.sequence != 1
             or intent.service_id != self.identity
             or receipt.remote_id is None
-            or FIXTURE_KEY in receipt.remote_id
+            or self._unsafe(receipt.remote_id.encode())
             or intent.kind == "upload"
             and not _FILE_NAME.fullmatch(receipt.remote_id)
         ):

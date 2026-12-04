@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from judgmentllm._auth import _ResolvedCredentials
 from judgmentllm.config import RunSpecification, RunSpecV3, validate_run_spec_json
 from judgmentllm.execution import execute_run
 from judgmentllm.execution.exports import export_run
@@ -47,6 +48,25 @@ class CredentialBinding(NativeModel):
     account_evidence_sha256: str
     verified_on: datetime
     reviewed_by: str
+
+    def verify_resolved(self, resolved: _ResolvedCredentials) -> None:
+        if (
+            resolved.provider != self.provider
+            or resolved.source != self.credential_source
+            or bytes_digest(
+                canonical_bytes(
+                    [
+                        "study-account-binding-v1",
+                        self.account_scope,
+                        resolved._api_key(),
+                    ]
+                )
+            )
+            != self.credential_fingerprint_sha256
+        ):
+            raise ProviderIntegrityError(
+                "Resolved credential differs from the independently bound account"
+            )
 
 
 def _proof(root: Path, digest: str) -> bytes:
@@ -85,19 +105,7 @@ def _verify_proofs(case: Case, proofs: Path, *, credentials: bool) -> None:
     if credentials:
         from judgmentllm._auth import _resolve_credentials
 
-        resolved = _resolve_credentials(case.selection.provider)
-        fingerprint = bytes_digest(
-            canonical_bytes(
-                ["study-account-binding-v1", binding.account_scope, resolved._api_key()]
-            )
-        )
-        if (
-            resolved.source != binding.credential_source
-            or fingerprint != binding.credential_fingerprint_sha256
-        ):
-            raise ProviderIntegrityError(
-                "Resolved credential differs from the independently bound account"
-            )
+        binding.verify_resolved(_resolve_credentials(case.selection.provider))
 
 
 class _StudyGuard:

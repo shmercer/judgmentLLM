@@ -50,6 +50,7 @@ from judgmentllm.batch_models import (
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.gemini_batch_models import (
     GeminiBatchAdmissionV1,
+    GeminiBatchCarrierV1,
     GeminiBatchCreateReceiptV1,
     GeminiBatchEOFV1,
     GeminiBatchFailureV1,
@@ -280,6 +281,7 @@ class GeminiBatchControlProvenanceV1(BatchControlProvenanceV1):
         | GeminiBatchFileV1
         | GeminiBatchEOFV1
         | GeminiBatchAdmissionV1
+        | GeminiBatchCarrierV1
         | GeminiBatchFailureV1
         | GeminiBatchHTTPV1
         | GeminiBatchSelectionV1
@@ -336,6 +338,7 @@ _GEMINI_CURSORS = {
     model.model_fields["record_type"].default: model
     for model in (
         GeminiBatchAdmissionV1,
+        GeminiBatchCarrierV1,
         GeminiBatchEOFV1,
         GeminiBatchFailureV1,
         GeminiBatchFileV1,
@@ -454,6 +457,12 @@ def export_batch_audit(
             else BatchAuditManifestV1
         )
         store = ArtifactStore(inspection.run_directory(run_id), create=False)
+        if gemini:
+            from judgmentllm.execution.gemini_batch import (
+                reject_unbound_developer_scope,
+            )
+
+            reject_unbound_developer_scope(store)
         if bundle_id is not None:
             if gemini:
                 inspection.connection.execute("BEGIN")
@@ -1008,6 +1017,7 @@ def _verify_gemini_control(
 ) -> None:
     from judgmentllm.execution.gemini_batch import (
         ADMISSION,
+        CARRIER,
         EOF,
         FAILURE,
         FILE,
@@ -1059,8 +1069,25 @@ def _verify_gemini_control(
             raise IntegrityError("Gemini Batch audit lacks its accepted job")
         return receipt
 
+    def carrier_at_cut() -> str | None:
+        prior_carrier = repository.connection.execute(
+            "SELECT receipt_sha256 FROM batch_facts WHERE run_id=? AND kind='cursor' "
+            "AND entity_id=? AND fact_seq<? ORDER BY fact_seq DESC LIMIT 1",
+            (run_id, CARRIER, sequence),
+        ).fetchone()
+        return prior_carrier[0] if prior_carrier is not None else None
+
     expected_kind, expected_entity = kind, entity
-    if isinstance(record, GeminiBatchHTTPV1):
+    if isinstance(record, GeminiBatchCarrierV1):
+        if carrier_at_cut() is not None or (record.run_id, record.manifest_sha256) != (
+            run_id,
+            seal,
+        ):
+            raise IntegrityError("Gemini Batch audit carrier differs from the run")
+        expected_kind, expected_entity = "cursor", CARRIER
+    elif isinstance(record, GeminiBatchHTTPV1):
+        if record.carrier_sha256 != carrier_at_cut():
+            raise IntegrityError("Gemini Batch audit HTTP carrier differs from its cut")
         expected_kind, expected_entity = (
             "cursor",
             HTTP + record.call_id + ":" + record.phase,

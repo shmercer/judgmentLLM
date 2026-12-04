@@ -745,7 +745,8 @@ SDK's upload helper chunks at 8 MiB and internally retries, so the synthetic
 adapter uses explicit guarded HTTP for those two calls. Create and named
 reads still cross the SDK. Exact uploaded bytes, both canonical digest
 encodings and the verified original File bind create. A mutation receipt is
-published at verified raw EOF before conversion or awaited close. Missing
+published at verified raw EOF before conversion or awaited close. For HTTP 200
+create and finalize, receipt publication also precedes diagnostic writes. Missing
 acknowledgments stay unresolved. Only explicit submit starts an unregistered
 mutation. Resume repairs a retained receipt and reads the original job.
 
@@ -765,7 +766,10 @@ HTTP rejection leaves the intent unresolved. Named reads keep 404, 408, 410,
 status and applies success framing to HTTP 200 only. Rejected streams close
 unread, and already buffered bytes count against the invocation. Echoes of
 the private upload-session path are screened in control and result bodies,
-including decoded output and replay, before body hashing or retention.
+including decoded output and replay, before body hashing or retention. Response
+cookie headers are stripped. Values held in memory screen request IDs, proof
+headers and nested response bytes. Cookie headers and values have no durable
+evidence representation.
 
 Collection checks the raw Job, File, media, File and Job in that order under
 one invocation deadline. Truncation fails. Physically received bytes and raw
@@ -800,8 +804,38 @@ including across both resume passes, and at most one media admission is recorded
 Wait uses accepted jobs and preserves the original job through deadline and
 cancellation.
 
-Named audit V4 reopen verifies the controls, selected source marks and member
+An owned carrier fact binds new fixture controls to the run and its exact
+manifest. HTTP facts commit to that earlier fact, including when the fixture
+uses the Developer wire origin. Named audit V4 reopen checks the carrier and
+HTTP link at the original cut. Older controls without this link retain their
+original representation and carry no new carrier assertion. A legacy private
+Developer scope file cannot establish carrier provenance for execution or
+audit. Named audit V4 also verifies the selected source marks and member
 links at the original cut. Member receipts must match observations recorded
 by the event high-water mark, and retained rows must match the screened source
 commitment. Synthetic evidence establishes no serving compatibility or
 activation authority.
+
+### Developer wire fixture and live admission
+
+Public remote controls and the private live entry point are disabled. The
+synchronous study runner provides independent credential binding for its
+generation calls. Batch needs a trusted runner that independently binds the
+project and credential under run ownership before provider dispatch. A
+caller-supplied scope and fingerprint cannot supply that authority.
+
+The guarded Developer wire fixture uses the exact Developer API origin and
+v1beta route through the pinned SDK with a synthetic HTTPX transport, one SDK
+attempt and redirects disabled. Recovery projects a retained acceptance and
+reads the named job. A missing or contradictory create acknowledgment remains
+unresolved when it cannot establish the original job. Recovery never sends
+another create.
+
+The Developer wire fixture can observe the job and generated File metadata.
+It returns pending before media admission. The REST media route includes
+`/download/v1beta`, while google-genai 3.5.0 emits `/v1beta` for its named
+download. The authenticated route still needs evidence for the exact media URL
+and for binding immutable provider bytes to the generated File, including the
+availability and interpretation of its digest. Size and local EOF alone do
+not close that gap. The synthetic EOF, screened result and audit paths continue
+to use the fixture's wire contract. No live qualification has been performed.

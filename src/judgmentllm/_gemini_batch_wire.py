@@ -20,7 +20,10 @@ MEDIA_LIMIT = 65_536
 MAX_READS = 1_024
 UPLOAD_SESSION_PATH = "/upload-fixture/"
 _SESSION_DECODE_PASSES = 8
-_SESSION_ESCAPE = re.compile(rb'%[0-9a-fA-F]{2}|\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])')
+_SESSION_ESCAPE = re.compile(
+    rb"\\u[dD][89a-bA-B][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    rb'|%[0-9a-fA-F]{2}|\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])'
+)
 _JSON_SHORT_ESCAPES = {
     rb"\"": b'"',
     rb"\\": b"\\",
@@ -62,19 +65,42 @@ class BatchWireCleanupError(BatchWireError):
     """A controlled close failed after the primary work returned."""
 
 
-def has_private_batch_value(raw: bytes, credential: str) -> bool:
+def has_private_batch_value(
+    raw: bytes,
+    credential: str,
+    *,
+    developer: bool = False,
+    session_id: str | None = None,
+) -> bool:
     """Screen a size-bounded Batch body before deriving evidence."""
     if contains_credential(raw, credential):
         return True
-    namespace = UPLOAD_SESSION_PATH.encode("ascii")
+    private_values = (UPLOAD_SESSION_PATH.encode("ascii"),)
+    if developer:
+        private_values += (
+            b"/upload/v1beta/files",
+            b"upload_id=",
+            credential.encode(),
+        )
+    if session_id is not None:
+        private_values += (session_id.encode("ascii"),)
+    return has_escaped_batch_value(raw, private_values)
+
+
+def has_escaped_batch_value(raw: bytes, private_values: tuple[bytes, ...]) -> bool:
+    """Check raw and nested JSON/URL escapes against in-memory private values."""
+    if not private_values:
+        return False
     for _ in range(_SESSION_DECODE_PASSES):
-        if namespace in raw:
+        if any(value in raw for value in private_values):
             return True
         raw, replacements = _SESSION_ESCAPE.subn(_decode_session_escape, raw)
         if not replacements:
             return False
     # Each pass contracts the view. An escape left at the limit is unclassified.
-    return namespace in raw or _SESSION_ESCAPE.search(raw) is not None
+    return any(value in raw for value in private_values) or (
+        _SESSION_ESCAPE.search(raw) is not None
+    )
 
 
 def _decode_session_escape(match: re.Match[bytes]) -> bytes:
@@ -82,7 +108,12 @@ def _decode_session_escape(match: re.Match[bytes]) -> bytes:
     if escape.startswith(b"%"):
         return bytes((int(escape[1:], 16),))
     if escape.startswith(rb"\u"):
-        return chr(int(escape[2:], 16)).encode("utf-8", errors="surrogatepass")
+        codepoint = int(escape[2:6], 16)
+        if len(escape) == 12:
+            high = codepoint - 0xD800
+            low = int(escape[8:], 16) - 0xDC00
+            codepoint = 0x10000 + (high << 10) + low
+        return chr(codepoint).encode("utf-8", errors="surrogatepass")
     return _JSON_SHORT_ESCAPES[escape]
 
 

@@ -1,4 +1,4 @@
-"""Receipt-only recovery and single-File settlement for offline Gemini Batch."""
+"""Receipt-only recovery and single-File settlement for Gemini Batch."""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ from judgmentllm.execution.native_batch import (
 from judgmentllm.gemini_batch_models import (
     FailureCode,
     GeminiBatchAdmissionV1,
+    GeminiBatchCarrierV1,
     GeminiBatchCreateReceiptV1,
     GeminiBatchEOFV1,
     GeminiBatchFailureV1,
@@ -94,6 +95,14 @@ HTTP = "gemini-http:"
 SOURCE = "gemini-source:"
 SELECTION = "gemini-selection:"
 _Record = TypeVar("_Record", bound=EvidenceModel)
+CARRIER = "gemini-carrier"
+
+
+def reject_unbound_developer_scope(store: ArtifactStore) -> None:
+    if store.reference_path("batch/gemini-developer-scope.json").exists():
+        raise IntegrityError(
+            "Legacy Gemini Developer scope lacks owned carrier evidence"
+        )
 
 
 def collection_summary(repository: Repository, run_id: str) -> OpenAIBatchCollectionV1:
@@ -188,6 +197,7 @@ class GeminiBatchSession(BatchSession):
     ):
         self.transport = adapter
         self.io = budget
+        self._carrier_sha256: str | None = None
         # This session uses only the common receipt and interpretation methods
         # from the base adapter. It owns its submission and collection protocols.
         super().__init__(run_id, root, cast(BatchAdapter, adapter), budget, fault)
@@ -199,7 +209,7 @@ class GeminiBatchSession(BatchSession):
                 raise IntegrityError("Gemini Batch adapter differs from the seal")
             self.status_model = GeminiBatchJobV1
             self.model = model_path(adapter.context().model)
-            adapter.bind(budget, self._diagnostic)
+            reject_unbound_developer_scope(self.store)
         except BaseException:
             self.close()
             raise
@@ -232,6 +242,9 @@ class GeminiBatchSession(BatchSession):
         )
 
     def _diagnostic(self, record: GeminiBatchHTTPV1) -> str:
+        if self._carrier_sha256 is None:
+            raise IntegrityError("Gemini Batch carrier is unbound")
+        record = record.model_copy(update={"carrier_sha256": self._carrier_sha256})
         digest = self._fact(
             HTTP + record.call_id + ":" + record.phase, record, diagnostic=True
         )
@@ -253,6 +266,34 @@ class GeminiBatchSession(BatchSession):
         if self.prepared.manifest != self.manifest:
             raise IntegrityError("Gemini Batch seal changed during reopen")
         self.io.read_ready()
+
+    def bind_carrier(self) -> None:
+        current = GeminiBatchCarrierV1(
+            run_id=self.run_id,
+            manifest_sha256=self.manifest_sha256,
+            route=self.transport.fixture_route,
+        )
+        prior = self._load(CARRIER, GeminiBatchCarrierV1)
+        if (
+            prior is not None
+            and prior != current
+            or (
+                prior is None
+                and current.route != "fixture"
+                and self.repository.connection.execute(
+                    "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1",
+                    (self.run_id,),
+                ).fetchone()
+                is not None
+            )
+        ):
+            raise IntegrityError("Gemini Batch carrier differs from the run")
+        self._carrier_sha256 = (
+            self._fact(CARRIER, current)
+            if prior is None
+            else bytes_digest(canonical_bytes(prior))
+        )
+        self.transport.bind(self.io, self._diagnostic)
 
     def _intent(self, shard: BatchShardV1, kind: str) -> BatchOperationIntentV1 | None:
         records = self.repository.connection.execute(
@@ -356,6 +397,17 @@ class GeminiBatchSession(BatchSession):
                 if intent is None:
                     continue
                 receipt = self.operation_receipt(intent)
+                if receipt is None and self.io.waiting:
+                    # Explicit resume owns receipt recovery even when its
+                    # subsequent collection uses the waiter budget.
+                    receipt = read_reference(
+                        self.repository,
+                        self.run_id,
+                        self.receipt_reference(intent.instance_id),
+                        GeminiBatchCreateReceiptV1
+                        if kind == "create"
+                        else BatchOperationReceiptV1,
+                    )
                 if receipt is None:
                     self.block_mutations = True
                     continue

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
@@ -61,6 +62,7 @@ from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 if TYPE_CHECKING:
     from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
     from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+    from judgmentllm.study.execution import CredentialBinding
 
 
 def _admit_anthropic_fixture(context: AnthropicBatchContextV1) -> AnthropicBatchAdapter:
@@ -483,6 +485,35 @@ async def _control(
     return status.model_copy(update={"outcome": outcome})
 
 
+@dataclass(frozen=True)
+class _GeminiDeveloperBatchScope:
+    """Retired caller-provided scope, retained at the gated private boundary."""
+
+    source_commit: str
+    project: str
+    model: str
+    run_id: str
+    root: Path
+    manifest_sha256: str
+    options: BatchControlOptionsV1
+
+
+async def _control_gemini_developer(  # pyright: ignore[reportUnusedFunction]
+    action: Literal["submit", "resume"],
+    scope: _GeminiDeveloperBatchScope,
+    credential_binding: CredentialBinding,
+    *,
+    spec: RunSpecification | None = None,
+) -> BatchRunStatusV1:
+    """Keep live dispatch closed until a trusted runner owns Batch admission."""
+    # The study runner independently verifies one synchronous generation call.
+    # Caller-provided Batch scope and fingerprints do not carry that authority.
+    raise LifecycleError(
+        "unsupported_capability",
+        "Gemini Batch Developer requires a trusted Batch credential binding",
+    )
+
+
 async def _control_gemini(
     action: Literal["submit", "poll", "collect", "wait", "resume"],
     identifier: str,
@@ -501,6 +532,7 @@ async def _control_gemini(
     with session:
         try:
             session.open_sources(spec, False)
+            session.bind_carrier()
             if action in ("submit", "resume"):
                 await session.recover_operations()
             if action == "submit":

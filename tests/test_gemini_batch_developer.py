@@ -1,0 +1,515 @@
+"""Offline physical dispatch checks at the private Developer Batch boundary."""
+
+# pyright: reportPrivateUsage=false
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal
+
+import pytest
+from batch_clock import batch_clock
+from httpx2 import AsyncByteStream, MockTransport, ReadError, Request, Response
+from httpx2._transports.default import AsyncResponseStream
+from test_gemini_batch import facts
+
+from judgmentllm import _auth, native_batch
+from judgmentllm.batch_models import (
+    BatchControlOptionsV1,
+    BatchRunStatusV1,
+    GeminiBatchExecutionContextV1,
+)
+from judgmentllm.execution.batch_exports import export_batch_audit
+from judgmentllm.execution.gemini_batch import GeminiBatchSession
+from judgmentllm.gemini_batch_models import GeminiBatchHTTPV1
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.providers.gemini_batch import FIXTURE_KEY, GeminiBatchAdapter
+from judgmentllm.study.execution import CredentialBinding
+from scripts.gemini_batch_fixture import (
+    MODEL,
+    ORIGIN,
+    SESSION,
+    Parts,
+    Service,
+    write_case,
+)
+
+HOST = "https://generativelanguage.googleapis.com"
+SESSION_ID = "synthetic_private_upload_token"
+UPLOAD = f"{HOST}/upload/v1beta/files?upload_id={SESSION_ID}&upload_protocol=resumable"
+KEY = FIXTURE_KEY
+PROJECT = "synthetic-developer-project"
+
+
+@pytest.fixture
+def developer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service]:
+    root = tmp_path / "store"
+    config = write_case(tmp_path)
+    settings = json.loads(config.read_bytes())
+    settings["generation"] = {"max_output_tokens": 64}
+    config.write_bytes(canonical_bytes(settings))
+    native_batch.prepare_batch(config, store=root, run_id="001", enable_remote=True)
+    with ReadOnlyRepository(root) as repository:
+        manifest = repository.get_manifest("001").artifact.sha256
+    scope = native_batch._GeminiDeveloperBatchScope(
+        source_commit="a" * 40,
+        project=PROJECT,
+        model=MODEL.removeprefix("models/"),
+        run_id="001",
+        root=root,
+        manifest_sha256=manifest,
+        options=BatchControlOptionsV1(),
+    )
+    binding = CredentialBinding(
+        provider="gemini",
+        account_scope=PROJECT,
+        credential_source="GEMINI_API_KEY",
+        credential_fingerprint_sha256=bytes_digest(
+            canonical_bytes(["study-account-binding-v1", PROJECT, KEY])
+        ),
+        account_evidence_sha256="b" * 64,
+        verified_on=datetime(2026, 1, 1, tzinfo=UTC),
+        reviewed_by="synthetic-reviewer",
+    )
+    service = Service(tmp_path)
+
+    async def physical(request: Request) -> Response:
+        # The terminal fixture ledger counts each dispatch independently of
+        # the SDK, transport guard and registry.
+        url = str(request.url)
+        assert url.startswith(HOST + "/")
+        assert request.headers.get_list("x-goog-api-key") == [KEY]
+        assert "authorization" not in request.headers
+        assert request.headers.get_list("accept-encoding") == ["identity"]
+        assert "download" not in url
+        path = SESSION if url == UPLOAD else ORIGIN + url.removeprefix(HOST)
+        response = await service.request(
+            Request(
+                request.method, path, headers=request.headers, content=request.content
+            )
+        )
+        if response.headers.get("x-goog-upload-url") == SESSION:
+            response.headers["x-goog-upload-url"] = UPLOAD
+        assert isinstance(response.stream, AsyncByteStream)
+        response.stream = AsyncResponseStream(response.stream)
+        return response
+
+    def admit(context: GeminiBatchExecutionContextV1) -> GeminiBatchAdapter:
+        return GeminiBatchAdapter(
+            context, transport=MockTransport(physical), developer_wire=True
+        )
+
+    monkeypatch.setattr(native_batch, "_admit_gemini_fixture", admit)
+    return scope, binding, service
+
+
+async def invoke_fixture(
+    action: Literal["submit", "resume"],
+    scope: native_batch._GeminiDeveloperBatchScope,
+) -> BatchRunStatusV1:
+    return await native_batch._control(
+        action, scope.run_id, store=scope.root, options=scope.options
+    )
+
+
+def test_developer_guard_rejects_mismatched_scope_before_credentials_or_write(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope, binding, service = developer
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("scope rejection reached credentials or a writer")
+
+    # Publish a synthetic acceptance first, so resume really has a job.
+    assert asyncio.run(invoke_fixture("submit", scope)).batch.accepted_jobs == 1
+    calls = service.calls()
+    replacement = binding.model_copy(
+        update={
+            "credential_fingerprint_sha256": bytes_digest(
+                canonical_bytes(
+                    ["study-account-binding-v1", PROJECT, "synthetic-replacement-key"]
+                )
+            )
+        }
+    )
+    monkeypatch.setattr(_auth, "_resolve_credentials", forbidden)
+    monkeypatch.setattr(_auth, "_inspect_credentials", forbidden)
+    monkeypatch.setattr(Repository, "__init__", forbidden)
+    cases: tuple[
+        tuple[
+            Literal["submit", "resume"],
+            native_batch._GeminiDeveloperBatchScope,
+            CredentialBinding,
+        ],
+        ...,
+    ] = (
+        ("submit", replace(scope, project="different-project"), binding),
+        ("submit", scope, binding),
+        ("resume", scope, binding),
+        ("resume", scope, replacement),
+    )
+    for action, candidate, claim in cases:
+        with pytest.raises(
+            LifecycleError, match="requires a trusted Batch credential binding"
+        ):
+            asyncio.run(
+                native_batch._control_gemini_developer(action, candidate, claim)
+            )
+    assert service.calls() == calls
+
+
+def test_developer_acceptance_survives_wait_timeout_and_keeps_media_gated(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope, _, service = developer
+    assert asyncio.run(invoke_fixture("submit", scope)).batch.accepted_jobs == 1
+
+    async def timed_wait() -> BatchRunStatusV1:
+        with batch_clock(monkeypatch) as clock:
+
+            def expire(stage: str, _raw: bytes) -> None:
+                assert stage == "job"
+                clock.advance(scope.options.deadline_seconds)
+
+            service.override = expire
+            return await invoke_fixture("resume", scope)
+
+    timed = asyncio.run(timed_wait())
+    assert timed.outcome == "partial" and timed.batch.accepted_jobs == 1
+    service.override = None
+    resumed = asyncio.run(invoke_fixture("resume", scope))
+    assert resumed.outcome == "partial" and resumed.batch.accepted_jobs == 1
+    assert service.calls() == [
+        "start",
+        "finalize",
+        "input",
+        "create",
+        "job",
+        "job",
+        "job",
+        "file",
+    ]
+    assert facts(scope.root, "gemini-file:")
+    assert not facts(scope.root, "gemini-admission:")
+    assert not facts(scope.root, "gemini-eof:")
+    with ReadOnlyRepository(scope.root) as repository:
+        assert list(repository.iter_results(scope.run_id)) == []
+    cut = native_batch.export_batch_provenance(scope.run_id, store=scope.root)
+    (carrier,) = facts(scope.root, "gemini-carrier")
+    assert (carrier["carrier"], carrier["route"], carrier["manifest_sha256"]) == (
+        "synthetic_fixture",
+        "developer_wire_fixture",
+        scope.manifest_sha256,
+    )
+    assert {row["carrier_sha256"] for row in facts(scope.root, "gemini-http:")} == {
+        bytes_digest(canonical_bytes(carrier))
+    }
+    assert (
+        native_batch.export_batch_provenance(
+            scope.run_id, store=scope.root, bundle_id=cut.manifest.bundle_id
+        )
+        == cut
+    )
+
+
+def test_developer_resume_projects_create_receipt_after_end_of_stream_timeout(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope, _, service = developer
+
+    async def timed_submit() -> BatchRunStatusV1:
+        with batch_clock(monkeypatch) as clock:
+
+            async def expire() -> None:
+                clock.advance(scope.options.deadline_seconds)
+
+            def on_create(stage: str, raw: bytes) -> Response | None:
+                if stage == "create":
+                    return Response(200, stream=Parts(raw, on_close=expire))
+                return None
+
+            service.override = on_create
+            return await invoke_fixture("submit", scope)
+
+    timed = asyncio.run(timed_submit())
+    assert timed.outcome == "partial" and timed.batch.accepted_jobs == 0
+    assert timed.batch.unresolved_operations == 1
+    service.override = None
+    resumed = asyncio.run(invoke_fixture("resume", scope))
+    assert resumed.batch.accepted_jobs == 1
+    assert resumed.batch.unresolved_operations == 0
+    assert service.calls().count("create") == service.calls().count("finalize") == 1
+
+
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "session-host",
+        "finalize-status",
+        "finalize-echo",
+        "create-disconnect",
+        "create-conflict",
+    ],
+)
+def test_developer_ambiguity_has_one_physical_dispatch_and_never_resends(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    cut: str,
+) -> None:
+    scope, _, service = developer
+    failed_stage = "start" if cut == "session-host" else cut.split("-")[0]
+
+    def adversarial(stage: str, raw: bytes) -> Response | None:
+        if stage != failed_stage:
+            return None
+        if cut == "session-host":
+            return Response(
+                200,
+                headers={"x-goog-upload-url": UPLOAD.replace(HOST, HOST + ".invalid")},
+                stream=Parts(raw),
+            )
+        if cut == "finalize-status":
+            return Response(200, stream=Parts(raw))
+        if cut == "finalize-echo":
+            escaped = r"\u0073" + SESSION_ID[1:]
+            echo = raw.replace(b'"file"', f'"extra": "{escaped}", "file"'.encode())
+            return Response(
+                200, headers={"x-goog-upload-status": "final"}, stream=Parts(echo)
+            )
+        if cut == "create-disconnect":
+            raise ReadError(KEY)
+        contrary = json.loads(raw)
+        contrary["metadata"]["model"] = "models/wrong"
+        return Response(200, stream=Parts(json.dumps(contrary).encode()))
+
+    service.override = adversarial
+    if cut in ("session-host", "finalize-echo", "create-conflict"):
+        with pytest.raises(LifecycleError) as failure:
+            asyncio.run(invoke_fixture("submit", scope))
+        assert KEY not in str(failure.value) and SESSION_ID not in str(failure.value)
+    else:
+        assert asyncio.run(invoke_fixture("submit", scope)).outcome == "partial"
+    calls = service.calls()
+    assert (
+        calls
+        == ["start", "finalize", "input", "create"][
+            : ["start", "finalize", "input", "create"].index(failed_stage) + 1
+        ]
+    )
+    service.override = None
+    for action in ("resume", "submit"):
+        status = asyncio.run(invoke_fixture(action, scope))
+        assert (
+            status.batch.unresolved_operations == 1 and status.batch.accepted_jobs == 0
+        )
+    assert service.calls() == calls
+    for path in scope.root.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            assert all(
+                marker.encode() not in data for marker in (KEY, SESSION_ID, UPLOAD)
+            )
+
+
+@pytest.mark.parametrize("stage", ["create", "finalize"])
+@pytest.mark.parametrize("cut", ["headers", "receipt"])
+def test_developer_diagnostic_failure_preserves_only_durable_acceptance(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    cut: str,
+) -> None:
+    scope, _, service = developer
+    with monkeypatch.context() as fail:
+        if cut == "headers":
+            original = GeminiBatchSession._diagnostic
+
+            def diagnostics(
+                session: GeminiBatchSession, record: GeminiBatchHTTPV1
+            ) -> str:
+                if (record.stage, record.phase) == (stage, "headers"):
+                    path = session.store.reference_path(
+                        session.receipt_reference(record.scope_id)
+                    )
+                    assert path.is_file()
+                    raise OSError("synthetic diagnostic storage failure")
+                return original(session, record)
+
+            fail.setattr(GeminiBatchSession, "_diagnostic", diagnostics)
+            match = "HTTP diagnostic write failed"
+        else:
+            # Fail at the named reference, where the existing publication path
+            # converts storage errors into a fixed persistence diagnostic.
+            original_reference = ArtifactStore.publish_reference
+
+            def publish_reference(
+                store: ArtifactStore, identity: ArtifactIdentity, relative_path: str
+            ) -> Path:
+                if relative_path.startswith("batch/operations/") and service.calls()[
+                    -1:
+                ] == [stage]:
+                    raise OSError("synthetic receipt storage failure")
+                return original_reference(store, identity, relative_path)
+
+            fail.setattr(ArtifactStore, "publish_reference", publish_reference)
+            match = "durable run integrity or storage operation failed"
+        with pytest.raises(LifecycleError, match=match):
+            asyncio.run(invoke_fixture("submit", scope))
+
+    calls = service.calls()
+    assert calls.count(stage) == 1
+    resumed = asyncio.run(invoke_fixture("resume", scope))
+    assert resumed.batch.unresolved_operations == int(cut == "receipt")
+    assert resumed.batch.accepted_jobs == int(cut == "headers" and stage == "create")
+    resubmitted = asyncio.run(invoke_fixture("submit", scope))
+    assert resubmitted.batch.accepted_jobs == int(cut == "headers")
+    assert service.calls().count(stage) == 1
+
+
+@pytest.mark.parametrize(
+    "echo", ["header", "body", "unicode-body", "upload-url", "framing"]
+)
+def test_developer_strips_cookies_and_screens_echoes_before_evidence(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    echo: str,
+) -> None:
+    scope, _, service = developer
+    cookie = "req_private_cookie_value" if echo != "upload-url" else SESSION_ID
+    if echo == "unicode-body":
+        cookie += "%F0%9F%90%B6"
+    other = "second_private_cookie_value"
+    observed: list[Response] = []
+    unscreened: list[bytes] = []
+
+    def override(stage: str, raw: bytes) -> Response | None:
+        if stage == "start" and echo in ("body", "unicode-body", "upload-url"):
+            response = Response(
+                200,
+                headers=[
+                    ("x-goog-upload-url", UPLOAD),
+                    ("set-cookie", f"token={cookie}; Secure"),
+                ],
+                stream=Parts(raw),
+            )
+        elif stage == "create" and echo == "header":
+            response = Response(
+                200,
+                headers=[
+                    ("set-cookie", f'token="{cookie}"; Secure'),
+                    ("set-cookie", f"second={other}; HttpOnly"),
+                    ("x-request-id", cookie),
+                    ("cookie", f"other={other}"),
+                ],
+                stream=Parts(raw),
+            )
+        elif stage == "create" and echo in ("body", "unicode-body"):
+            value = json.loads(raw)
+            reflected = (
+                cookie.removesuffix("%F0%9F%90%B6") + "\U0001f436"
+                if echo == "unicode-body"
+                else "%72" + cookie[1:]
+            )
+            value["metadata"]["nested"] = [json.dumps({"echo": reflected})]
+            raw = canonical_bytes(value)
+            unscreened.append(raw)
+            response = Response(200, stream=Parts(raw))
+        elif stage == "finalize" and echo == "framing":
+            response = Response(
+                200,
+                headers={
+                    "set-cookie": 'token="final"; Secure',
+                    "x-goog-upload-status": "final",
+                },
+                stream=Parts(raw),
+            )
+        else:
+            return None
+        observed.append(response)
+        return response
+
+    service.override = override
+    if echo == "header":
+        assert asyncio.run(invoke_fixture("submit", scope)).batch.accepted_jobs == 1
+        headers = [
+            row for row in facts(scope.root, "gemini-http:") if row["stage"] == "create"
+        ]
+        assert [row["request_id"] for row in headers] == [None, None]
+    else:
+        with pytest.raises(LifecycleError):
+            asyncio.run(invoke_fixture("submit", scope))
+        assert (
+            native_batch.get_batch_status(
+                scope.run_id, store=scope.root
+            ).batch.accepted_jobs
+            == 0
+        )
+        calls = service.calls()
+        service.override = None
+        assert (
+            asyncio.run(invoke_fixture("resume", scope)).batch.unresolved_operations
+            == 1
+        )
+        assert service.calls() == calls
+    assert observed
+    assert all(
+        "set-cookie" not in response.headers and "cookie" not in response.headers
+        for response in observed
+    )
+    markers = (
+        cookie.encode(),
+        other.encode(),
+        bytes_digest(cookie.encode()).encode(),
+        *(bytes_digest(raw).encode() for raw in unscreened),
+    )
+    for path in scope.root.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            assert all(marker not in data for marker in markers)
+
+
+def test_unowned_legacy_developer_scope_is_rejected_before_audit_or_transport(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+) -> None:
+    scope, _, service = developer
+    early = export_batch_audit(scope.run_id, scope.root)
+    with ReadOnlyRepository(scope.root) as repository:
+        store = ArtifactStore(repository.run_directory(scope.run_id), create=False)
+    old_path = "batch/gemini-developer-scope.json"
+    store.publish_reference(
+        store.put(b'{"scope_sha256":"legacy"}', "application/json"), old_path
+    )
+    with pytest.raises(
+        IntegrityError,
+        match="Legacy Gemini Developer scope lacks owned carrier evidence",
+    ):
+        export_batch_audit(scope.run_id, scope.root)
+    with pytest.raises(IntegrityError, match="lacks owned carrier evidence"):
+        export_batch_audit(scope.run_id, scope.root, bundle_id=early.manifest.bundle_id)
+    with pytest.raises(LifecycleError):
+        asyncio.run(invoke_fixture("submit", scope))
+    assert service.calls() == []
