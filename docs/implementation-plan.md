@@ -940,3 +940,10 @@ Implementation remains offline and synthetic; account evidence, final merged
 proposals, independent billable/capture consent and operator initiation remain
 separate live gates. Run Standard verification and affected R, durability,
 resource, security and package checks. Include the paused SDK-export R fixture.
+
+
+## Study-specific M5-S / M6A handoff (planning update, 2026-12-04)
+
+For the upcoming ordinal rubric study, **M6A R-wrapper engineering may begin in parallel with remaining M5 provider work**, following R0 then R1 in the published rubricLLM authoring/parity specification. Gate A pins the exact reviewed merged backend wheel, its source commit SHA, and its supported public CLI and file contracts and schemas for offline R engineering. Gate B requires qualification with current models and presentation for single live and managed `bulk_live` across all six study routes and native Batch where required and supported. Complete the exact native backend previews and parity before the successful six-route pilot through the installed wheel and R package. Live calls require separate authorization. The first public Python/CLI alpha retains its separate [post-M5 go/no-go](alpha-release-readiness.md).
+
+The [handoff proposal pending review](rubricllm-study-handoff.md) and [tracking issue #112](https://github.com/shmercer/judgmentllm/issues/112) describe the study scope, acceptance matrix and conditional December–January estimates. The study work is part of M5 and M6. See [#113](https://github.com/shmercer/judgmentllm/issues/113), [#114](https://github.com/shmercer/judgmentllm/issues/114) and [#115](https://github.com/shmercer/judgmentllm/issues/115) for the implementation work.
