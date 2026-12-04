@@ -101,6 +101,7 @@ from judgmentllm.providers.anthropic_batch import (
     AcceptedJob,
     AnthropicBatchAdapter,
     SourceError,
+    _CredentialGrant,  # pyright: ignore[reportPrivateUsage]
     _FixtureWorkspace,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.providers.anthropic_batch_response import ScreenedAnthropicBatchRowV1
@@ -360,10 +361,19 @@ class AnthropicBatchSession(BatchSession):
         if isinstance(receipt, AnthropicBatchCreateReceiptV1) and self._job_is_shared(
             intent.shard_id, receipt.remote_id
         ):
+            self.adapter._finish_create_diagnostic(intent.instance_id)  # pyright: ignore[reportPrivateUsage]
             raise BatchEvidenceWithheld(
                 "Anthropic Batch job is already bound to another shard"
             )
         super().accept_receipt(intent, receipt)
+
+    def publish_receipt(
+        self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
+    ) -> ArtifactIdentity:
+        artifact = super().publish_receipt(intent, receipt)
+        if isinstance(receipt, AnthropicBatchCreateReceiptV1):
+            self.adapter._finish_create_diagnostic(intent.instance_id)  # pyright: ignore[reportPrivateUsage]
+        return artifact
 
     def build_member_receipt(
         self, response: ProviderResponse, **fields: Any
@@ -540,7 +550,7 @@ class AnthropicBatchSession(BatchSession):
             self.run_id,
             f"batch/anthropic-terminal/{submission_id}.json",
             AnthropicBatchReadyV1,
-            screen=self.adapter._screen_fixture_evidence,  # pyright: ignore[reportPrivateUsage]
+            screen=self.adapter._screen_control_evidence,  # pyright: ignore[reportPrivateUsage]
         )
         if ready is not None:
             if ready.status.submission_id != submission_id:
@@ -913,7 +923,7 @@ class AnthropicBatchSession(BatchSession):
                 self.run_id,
                 f"batch/members/{member.member_key}.json",
                 AnthropicBatchMemberReceiptV1,
-                screen=self.adapter._screen_fixture_evidence,  # pyright: ignore[reportPrivateUsage]
+                screen=self.adapter._screen_control_evidence,  # pyright: ignore[reportPrivateUsage]
             )
             if receipt is None:
                 continue
@@ -1166,6 +1176,14 @@ class _FixtureBinding(EvidenceModel):
     tag: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
 
+class _CredentialBinding(_FixtureBinding):
+    carrier: Literal["anthropic-credential"] = "anthropic-credential"
+
+
+# The issuer must bind the opaque tag to the run, seal and credential scope.
+_CredentialAdmission = Callable[[str, str], _CredentialGrant | None]
+
+
 class FixtureService(Protocol):
     def enrollment(
         self, run_id: str, manifest_sha256: str
@@ -1275,21 +1293,35 @@ class _FixtureOwnership(ExecutorOwnership):
         super().release()
 
 
-def _fixture_binding(
+def _carrier_binding(
     repository: ReadOnlyRepository,
     run_id: str,
-    grant: FixtureServiceGrant,
-) -> tuple[ExecutableRunManifestV14, _FixtureBinding, bool]:
+    grant: FixtureServiceGrant | _CredentialAdmission,
+) -> tuple[ExecutableRunManifestV14, _FixtureBinding, bool, _CredentialGrant | None]:
     require_storage(repository)
     preflight_run_write(repository, run_id)
     manifest = _load_manifest(repository, run_id, unsealed=False)
     if not isinstance(manifest, ExecutableRunManifestV14):
         raise IntegrityError("Anthropic fixture requires a sealed V14 run")
     digest = repository.get_manifest(run_id).artifact.sha256
-    tag = grant.enrollment(run_id, digest)
-    if tag is None:
-        raise IntegrityError("Anthropic fixture enrollment differs")
-    expected = _FixtureBinding(run_id=run_id, manifest_sha256=digest, tag=tag)
+    credential = None
+    if isinstance(grant, FixtureServiceGrant):
+        tag = grant.enrollment(run_id, digest)
+        if tag is None:
+            raise IntegrityError("Anthropic fixture enrollment differs")
+        expected = _FixtureBinding(run_id=run_id, manifest_sha256=digest, tag=tag)
+    else:
+        try:
+            credential = grant(run_id, digest)
+        except Exception:
+            raise IntegrityError(
+                "Anthropic Batch credential admission failed"
+            ) from None
+        if type(credential) is not _CredentialGrant:
+            raise IntegrityError("Anthropic Batch credential admission differs")
+        expected = _CredentialBinding(
+            run_id=run_id, manifest_sha256=digest, tag=credential.tag
+        )
     encoded = canonical_bytes(expected)
 
     def screen_binding(raw: bytes) -> None:
@@ -1297,9 +1329,9 @@ def _fixture_binding(
             raise IntegrityError("Anthropic fixture binding differs")
 
     retained = _read_screened_reference(
-        repository, run_id, _FIXTURE_BINDING, _FixtureBinding, screen=screen_binding
+        repository, run_id, _FIXTURE_BINDING, type(expected), screen=screen_binding
     )
-    return manifest, expected, retained is not None
+    return manifest, expected, retained is not None, credential
 
 
 def _fixture_shard(
@@ -1386,7 +1418,7 @@ def _fixture_create(
     (submission_row,) = submissions
     submission = repository.get_submission(run_id, submission_row["submission_id"])
     raw = operation["record_json"].encode()
-    adapter._screen_fixture_evidence(raw)  # pyright: ignore[reportPrivateUsage]
+    adapter._screen_control_evidence(raw)  # pyright: ignore[reportPrivateUsage]
     intent = BatchOperationIntentV1.model_validate_json(raw)
     digest = bytes_digest(raw)
     if (
@@ -1417,7 +1449,7 @@ def _fixture_create(
         run_id,
         reference,
         AnthropicBatchCreateReceiptV1,
-        screen=adapter._screen_fixture_evidence,  # pyright: ignore[reportPrivateUsage]
+        screen=adapter._screen_control_evidence,  # pyright: ignore[reportPrivateUsage]
     )
     if receipt is not None:
         adapter.decode_receipt(canonical_bytes(receipt), intent)
@@ -1482,14 +1514,26 @@ async def run_bound_fixture(
     fault: Fault | None = None,
 ) -> Literal["ok", "partial", "error"]:
     """Exercise one synthetic workspace's create or receipt-first private wait."""
-    from httpx2 import MockTransport
-
     if type(grant) is not FixtureServiceGrant or grant.workspace not in (
         "alpha",
         "beta",
     ):
         raise IntegrityError("Anthropic carrier requires a synthetic workspace grant")
-    workspace = grant.workspace
+    return await _run_bound_batch(
+        run_id, root, grant, options, waiting=waiting, fault=fault
+    )
+
+
+async def _run_bound_batch(
+    run_id: str,
+    root: Path,
+    grant: FixtureServiceGrant | _CredentialAdmission,
+    options: BatchControlOptionsV1,
+    *,
+    waiting: bool,
+    fault: Fault | None = None,
+) -> Literal["ok", "partial", "error"]:
+    """Only an admitted, sealed single-shard create or receipt-first wait."""
     budget = InvocationBudget(options, waiting=waiting)
     ownership: _FixtureOwnership | None = None
     try:
@@ -1497,25 +1541,35 @@ async def run_bound_fixture(
             root, preserve_files=True, allow_wal_appends=True
         )
         with inspection:
-            first = _fixture_binding(inspection, run_id, grant)
+            first = _carrier_binding(inspection, run_id, grant)
             ownership = _FixtureOwnership(inspection, run_id)
             ownership.reserve()
         inspection = ReadOnlyRepository(
             root, preserve_files=True, allow_wal_appends=True
         )
         with inspection:
-            locked = _fixture_binding(inspection, run_id, grant)
+            locked = _carrier_binding(inspection, run_id, grant)
             if locked != first:
                 raise IntegrityError(
-                    "Anthropic fixture binding changed under the run lock"
+                    "Anthropic Batch binding changed under the run lock"
                 )
-            manifest, binding, bound = locked
+            manifest, binding, bound, credential = locked
             shard, batch_remote_id = _fixture_shard(inspection, manifest)
-            adapter = AnthropicBatchAdapter(
-                manifest.batch_context,
-                fixture_transport=MockTransport(partial(grant.forward, binding.tag)),
-                fixture_workspace=workspace,
-            )
+            if isinstance(grant, FixtureServiceGrant):
+                from httpx2 import MockTransport
+
+                adapter = AnthropicBatchAdapter(
+                    manifest.batch_context,
+                    fixture_transport=MockTransport(
+                        partial(grant.forward, binding.tag)
+                    ),
+                    fixture_workspace=grant.workspace,
+                )
+            else:
+                assert credential is not None
+                adapter = AnthropicBatchAdapter(
+                    manifest.batch_context, _credential_grant=credential
+                )
             create = _fixture_create(
                 inspection,
                 binding,

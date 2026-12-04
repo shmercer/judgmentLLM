@@ -70,6 +70,7 @@ from judgmentllm.batch_models import (
 from judgmentllm.evidence.usage import ReportedUsageInput
 from judgmentllm.execution.anthropic_batch import (
     AnthropicBatchSession,
+    _run_bound_batch,  # pyright: ignore[reportPrivateUsage]
     run_bound_fixture,
 )
 from judgmentllm.execution.batch_exports import BatchAuditReportV3
@@ -101,6 +102,7 @@ from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.anthropic_batch import (
     AcceptedJob,
     AnthropicBatchAdapter,
+    _CredentialGrant,  # pyright: ignore[reportPrivateUsage]
     _FixtureWorkspace,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.providers.anthropic_batch_response import ScreenedAnthropicBatchRowV1
@@ -1006,6 +1008,46 @@ def test_prelude_diagnostic_publish_failure_closes_before_content(
     assert [event for event in service.events() if event[0] == "POST"] == [
         ("POST", BATCH_PATH)
     ]
+
+
+def test_streaming_result_drops_cookies_before_eof_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from httpx2 import Cookies, Response
+
+    service = ready(tmp_path)
+    service.set("fragment_bytes", 137)
+    service.set(
+        "result_headers",
+        {
+            "Set-Cookie": "synthetic_batch=1; Path=/v1/messages/batches",
+            "Set-Cookie2": "synthetic_batch2=1; Version=1; Path=/v1/messages/batches",
+        },
+    )
+    job = BATCH_PATH + "/msgbatch_1"
+    seen: list[tuple[bool, bool]] = []
+    extract = Cookies.extract_cookies
+
+    def observe(cookies: Cookies, response: Response) -> None:
+        if response.request.url.path == job + "/results":
+            seen.append(
+                ("set-cookie" in response.headers, "set-cookie2" in response.headers)
+            )
+        extract(cookies, response)
+
+    monkeypatch.setattr(Cookies, "extract_cookies", observe)
+    before = service.events()
+    with installed(service):
+        result = collect_batch("001", store=tmp_path / "store")
+    assert seen == [(False, False)]
+    assert result.outcome == "ok" and result.batch.missing_members == 0
+    assert service.events()[len(before) :] == [
+        ("GET", job),
+        ("GET", job + "/results"),
+        ("CLOSE", "/results"),
+        ("GET", job),
+    ]
+    assert records(tmp_path, _SOURCE_CURSORS)[-1]["exhausted"] is True
 
 
 @pytest.mark.parametrize("publication", ["cursor", "http-diagnostic"])
@@ -2972,6 +3014,50 @@ def test_remote_derivative_and_credential_echo_cannot_enter_the_store(
     assert_private(tmp_path, extra=(forged,))
 
 
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_no_workspace_withholds_escaped_key_in_assessment(
+    tmp_path: Path, capture: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    config = write_case(tmp_path, capture=capture, count=1)
+    spec = json.loads(config.read_text(encoding="utf-8"))
+    spec["execution"]["explanations"] = True
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    store = tmp_path / "store"
+    prepare_batch(config, store=store, run_id="001")
+    service = Service(tmp_path / "service.sqlite")
+    assessment = json.dumps(
+        {
+            "scores": [
+                {"trait_id": "01", "category_label": "middle", "explanation": SECRET},
+                {
+                    "trait_id": "02",
+                    "category_label": "middle",
+                    "explanation": "Synthetic",
+                },
+            ]
+        }
+    ).replace(SECRET, f"\\u{ord(SECRET[0]):04x}{SECRET[1:]}")
+    assert SECRET not in assessment
+    assert json.loads(assessment)["scores"][0]["explanation"] == SECRET
+    service.set("message_override", assessment)
+
+    with installed(service), caplog.at_level(logging.DEBUG):
+        assert submit_batch("001", store=store).outcome == "ok"
+        assert poll_batch("001", store=store).outcome == "ok"
+        result = collect_batch("001", store=store)
+    assert result.outcome == "partial" and result.batch.missing_members == 1
+    assert len(records(tmp_path, "kind='withheld'")) == 1
+    with ReadOnlyRepository(store) as repo:
+        assert not member_receipts(repo)
+        assert not list(repo.iter_results("001"))
+        assert not repo.connection.execute("SELECT 1 FROM observations").fetchone()
+    (row,) = service.result_rows(
+        1, json.loads(service.body())["requests"], canceled=False
+    )
+    assert SECRET not in caplog.text
+    assert_private(tmp_path, extra=(canonical_bytes(row), assessment.encode()))
+
+
 def child(root: Path, action: str, fault: str = "") -> subprocess.CompletedProcess[str]:
     repo = Path(__file__).resolve().parents[1]
     env = {
@@ -3002,7 +3088,7 @@ if action == 'status':
 def fault(stage, identity):
     if stage == selected:
         os._exit(77)
-if action == 'bound-submit':
+if action in ('bound-submit', 'bound-wait'):
     import asyncio
     from judgmentllm.batch_models import BatchControlOptionsV1
     from judgmentllm.execution.anthropic_batch import run_bound_fixture
@@ -3010,7 +3096,7 @@ if action == 'bound-submit':
     with installed(service):
         print(asyncio.run(run_bound_fixture(
             '001', root / 'store', service.grant('001', 'alpha'), BatchControlOptionsV1(),
-            waiting=False, fault=fault,
+            waiting=action == 'bound-wait', fault=fault,
         )))
     sys.exit(0)
 with installed(Service(root / 'service.sqlite')):
@@ -3148,6 +3234,325 @@ def _bound_fixture(
                 waiting=waiting,
             )
         )
+
+
+@pytest.mark.parametrize(
+    "phase,valid", [("completion", True), ("headers", True), ("headers", False)]
+)
+def test_create_diagnostic_failure_preserves_only_valid_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, valid: bool
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(
+        write_case(tmp_path, capture="full", count=1), store=store, run_id="001"
+    )
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    publish = AnthropicBatchSession.publish_diagnostic
+    failure = f"synthetic create {phase} publication failure"
+    attempted: list[Path] = []
+    metadata = service.metadata
+
+    def invalid_metadata(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return dict(metadata(*args, **kwargs), type="invalid_acknowledgment")
+
+    def fail_diagnostic(
+        session: AnthropicBatchSession,
+        fields: dict[str, object],
+        retained: bytes | None,
+    ) -> str:
+        if (fields["stage"], fields["phase"]) == ("create", phase):
+            identity = fields["intent_id"]
+            assert isinstance(identity, str)
+            reference = session.store.reference_path(
+                session.receipt_reference(identity)
+            )
+            assert reference.exists() is (phase == "completion")
+            attempted.append(reference)
+            raise PersistenceError(failure)
+        return publish(session, fields, retained)
+
+    with monkeypatch.context() as fault, pytest.raises(PersistenceError, match=failure):
+        fault.setattr(AnthropicBatchSession, "publish_diagnostic", fail_diagnostic)
+        if not valid:
+            fault.setattr(service, "metadata", invalid_metadata)
+        _bound_fixture(service, store, waiting=False)
+    (receipt_path,) = attempted
+    assert receipt_path.exists() is valid
+    assert not records(tmp_path, "kind='operation'")
+    assert [(row["stage"], row["phase"]) for row in records(tmp_path)] == (
+        [("create", "headers")] if phase == "completion" else []
+    )
+    assert service.events() == [("POST", BATCH_PATH)]
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert repo.get_submission("001", receipt_path.stem).certainty == "unknown"
+    if not valid:
+        assert _bound_fixture(service, store, waiting=True) == "partial"
+        with pytest.raises(IntegrityError, match="create requires an unused shard"):
+            _bound_fixture(service, store, waiting=False)
+        assert service.events() == [("POST", BATCH_PATH)]
+        return
+
+    raw = receipt_path.read_bytes()
+    receipt = AnthropicBatchCreateReceiptV1.model_validate_json(raw)
+    assert receipt.remote_id == "msgbatch_1"
+    recovered = child(tmp_path, "bound-wait")
+    assert recovered.returncode == 0, recovered.stderr
+    assert recovered.stdout.strip() == "ok"
+    assert receipt_path.read_bytes() == raw
+    assert records(tmp_path, "kind='operation'") == [json.loads(raw)]
+    assert records(tmp_path, _SOURCE_CURSORS)[-1]["exhausted"] is True
+    job = BATCH_PATH + "/msgbatch_1"
+    assert [event for event in service.events() if event[0] != "CLOSE"] == [
+        ("POST", BATCH_PATH),
+        ("GET", job),
+        ("GET", job),
+        ("GET", job + "/results"),
+        ("GET", job),
+    ]
+
+
+@pytest.mark.parametrize("echo", ["request-id", "receipt", "control-error"])
+def test_control_response_withholds_same_response_cookie_echoes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, echo: str
+) -> None:
+    from httpx2 import Cookies, Request, Response
+
+    config = write_case(tmp_path, capture="full", count=1)
+    store = tmp_path / "store"
+    prepare_batch(config, store=store, run_id="001")
+    service = Service(tmp_path / "service.sqlite")
+    cookie = "synthetic-first-cookie-value"
+    cookie2 = "synthetic-second-cookie-value"
+    request_id = "req_" + cookie
+    respond = service.request
+    captured: list[bytes] = []
+    seen: list[tuple[bool, bool]] = []
+
+    async def cookie_response(request: Request) -> Response:
+        response = await respond(request)
+        if echo == "control-error" and request.method == "POST":
+            return response
+        headers = {
+            "request-id": request_id,
+            "content-type": "application/json",
+            "set-cookie": f"first={cookie}; Path=/",
+            "set-cookie2": f'second="{cookie2}"; Version=1; Path=/',
+        }
+        status = 200
+        body = response.json()
+        await response.aclose()
+        if echo == "receipt":
+            body["id"] = "msgbatch_" + cookie2
+        elif echo == "control-error":
+            status = 400
+            body = {
+                "type": "error",
+                "request_id": request_id,
+                "error": {"type": "invalid_request_error", "message": cookie2},
+            }
+        raw = canonical_bytes(body)
+        captured.append(raw)
+        return Response(status, content=raw, headers=headers)
+
+    extract = Cookies.extract_cookies
+
+    def observe(cookies: Cookies, response: Response) -> None:
+        seen.append(
+            ("set-cookie" in response.headers, "set-cookie2" in response.headers)
+        )
+        extract(cookies, response)
+
+    monkeypatch.setattr(service, "request", cookie_response)
+    monkeypatch.setattr(Cookies, "extract_cookies", observe)
+    with installed(service):
+        created = submit_batch("001", store=store)
+        if echo == "control-error":
+            poll_batch("001", store=store)
+    assert created.outcome == ("partial" if echo == "receipt" else "ok")
+    assert seen == ([] if echo == "receipt" else [(False, False)])
+    header, completion = records(tmp_path)[-2:]
+    assert header["request_id"] is None and completion["request_id"] is None
+    assert completion["headers_sha256"] == bytes_digest(canonical_bytes(header))
+    if echo != "request-id":
+        assert completion["disposition"] == "withheld" and completion["body"] is None
+        if echo == "receipt":
+            assert created.batch.unresolved_operations == 1
+            assert not records(tmp_path, "kind='operation'")
+        assert_private(tmp_path, extra=tuple(captured))
+    assert_private(tmp_path, extra=(cookie.encode(), cookie2.encode()))
+
+
+@pytest.mark.parametrize("operation", ["collect", "disconnect", "cancel"])
+def test_credential_carrier_uses_locked_sdk_and_original_grant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    operation: str,
+) -> None:
+    import httpx2
+
+    from judgmentllm import native_batch
+
+    store = tmp_path / "store"
+    prepare_batch(write_case(tmp_path, capture="full"), store=store, run_id="001")
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    with ReadOnlyRepository(store) as repo:
+        manifest = repo.get_manifest("001").artifact.sha256
+        batch = repo.run_directory("001") / "batch"
+    enrollment = service.enrollment("001", manifest)
+    assert enrollment is not None
+    workspace, tag = enrollment
+    workspace_id = "wrkspc_SyntheticAnthropicAlpha"
+    grant = _CredentialGrant(tag, _BOUND_KEY, workspace_id)
+    service.set("request_id", "req_" + workspace_id)
+    options = BatchControlOptionsV1()
+    transports: list[dict[str, object]] = []
+
+    def admit(run_id: str, digest: str) -> _CredentialGrant | None:
+        return grant if (run_id, digest) == ("001", manifest) else None
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.url == httpx2.URL(BATCH_ORIGIN + request.url.path)
+        assert request.headers.get_list("anthropic-workspace-id") == [workspace_id]
+        assert request.headers.get_list("x-stainless-retry-count") == ["0"]
+        if request.method == "POST":
+            kind = "create" if request.url.path == BATCH_PATH else "cancel"
+            with ReadOnlyRepository(store, preserve_files=True) as repo:
+                (intent,) = repo.connection.execute(
+                    "SELECT record_json FROM batch_operations WHERE kind=?", (kind,)
+                )
+                assert (
+                    BatchOperationIntentV1.model_validate_json(intent[0]).kind == kind
+                )
+                assert json.loads((batch / "carrier-binding.json").read_bytes()) == {
+                    "schema_version": 1,
+                    "run_id": "001",
+                    "manifest_sha256": manifest,
+                    "tag": tag,
+                    "carrier": "anthropic-credential",
+                }
+        response = await service.request(request, grant=("001", workspace, tag))
+        if operation == "disconnect":
+            await response.aclose()
+            raise httpx2.ReadError("synthetic disconnect after accepting create")
+        return response
+
+    def transport(**kwargs: object) -> httpx2.MockTransport:
+        assert kwargs == {"trust_env": False, "retries": 0}
+        transports.append(kwargs)
+        return httpx2.MockTransport(respond)
+
+    class BeforeProjection(Exception):
+        pass
+
+    def interrupt(stage: str, _identity: str) -> None:
+        if stage == "after_batch_operation_receipt":
+            raise BeforeProjection
+
+    def run(*, waiting: bool, fault: Callable[[str, str], None] | None = None) -> str:
+        return asyncio.run(
+            _run_bound_batch("001", store, admit, options, waiting=waiting, fault=fault)
+        )
+
+    job = BATCH_PATH + "/msgbatch_1"
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", transport)
+    with installed(service), caplog.at_level(logging.DEBUG):
+        if operation == "disconnect":
+            assert run(waiting=False) == "partial"
+            assert run(waiting=True) == "partial"
+            with pytest.raises(IntegrityError, match="create requires an unused shard"):
+                run(waiting=False)
+            assert service.body()
+            assert not list((batch / "operations").glob("*.json"))
+            assert service.events() == [("POST", BATCH_PATH)]
+            assert len(transports) == 1
+        elif operation == "collect":
+            grants = iter((grant, _CredentialGrant(tag, _BOUND_KEY, None)))
+
+            def changed_grant(_run_id: str, _digest: str) -> _CredentialGrant:
+                return next(grants)
+
+            with pytest.raises(
+                IntegrityError, match="binding changed under the run lock"
+            ):
+                asyncio.run(
+                    _run_bound_batch(
+                        "001", store, changed_grant, options, waiting=False
+                    )
+                )
+            assert not transports and not service.events()
+            with pytest.raises(BeforeProjection):
+                run(waiting=False, fault=interrupt)
+            (receipt,) = (batch / "operations").glob("*.json")
+            raw = receipt.read_bytes()
+            with ReadOnlyRepository(store, preserve_files=True) as repo:
+                assert not repo.connection.execute(
+                    "SELECT 1 FROM batch_facts WHERE kind='operation'"
+                ).fetchone()
+            different = _CredentialGrant("f" * 32, _BOUND_KEY, workspace_id)
+
+            def different_grant(_run_id: str, _digest: str) -> _CredentialGrant:
+                return different
+
+            with pytest.raises(IntegrityError, match="binding differs"):
+                asyncio.run(
+                    _run_bound_batch(
+                        "001", store, different_grant, options, waiting=True
+                    )
+                )
+            assert service.events() == [("POST", BATCH_PATH)]
+            forward = AnthropicBatchAdapter._forward  # pyright: ignore[reportPrivateUsage]
+
+            async def duplicate_workspace(
+                adapter: AnthropicBatchAdapter,
+                http: Any,
+                delegate: Any,
+                request: httpx2.Request,
+            ) -> httpx2.Response:
+                calls = adapter._calls.get()  # pyright: ignore[reportPrivateUsage]
+                if calls and calls[0].stage == "results_prelude":
+                    request.headers = httpx2.Headers(
+                        [
+                            *request.headers.raw,
+                            (b"anthropic-workspace-id", workspace_id.encode()),
+                        ]
+                    )
+                return await forward(adapter, http, delegate, request)
+
+            with (
+                patch.object(AnthropicBatchAdapter, "_forward", duplicate_workspace),
+                pytest.raises(
+                    IntegrityError, match="SDK request differs from the admitted wire"
+                ),
+            ):
+                run(waiting=True)
+            assert service.events() == [("POST", BATCH_PATH), ("GET", job)]
+            assert run(waiting=True) == "ok"
+            assert receipt.read_bytes() == raw
+            assert [event for event in service.events() if event[0] != "CLOSE"] == [
+                ("POST", BATCH_PATH),
+                ("GET", job),
+                ("GET", job),
+                ("GET", job + "/results"),
+                ("GET", job),
+            ]
+            assert records(tmp_path, _SOURCE_CURSORS)[-1]["exhausted"] is True
+        else:
+            assert run(waiting=False) == "ok"
+
+            def adapter_for(context: AnthropicBatchContextV1) -> AnthropicBatchAdapter:
+                return AnthropicBatchAdapter(context, _credential_grant=grant)
+
+            # Use the existing cancellation session with the same credential carrier.
+            with patch.object(native_batch, "_admit_anthropic_fixture", adapter_for):
+                result = cancel_batch("001", store=store)
+            assert result.batch.cancel_all and result.batch.unresolved_operations == 0
+            assert service.events() == [("POST", BATCH_PATH), ("POST", job + "/cancel")]
+    assert all(record["request_id"] is None for record in records(tmp_path))
+    assert _BOUND_KEY not in caplog.text and workspace_id not in caplog.text
+    assert_private(tmp_path, extra=(_BOUND_KEY.encode(), workspace_id.encode()))
 
 
 @pytest.mark.parametrize(
