@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +87,7 @@ class BatchContinuationV1(TypedDict, total=False):
     options: BatchControlOptionsV1 | None
     _fault: Fault | None
     retry: RetrySelection | None
+    gemini_keyring_seal: str | None
 
 
 def prepare_batch(
@@ -254,10 +256,17 @@ async def _control(
     options: BatchControlOptionsV1 | None = None,
     _fault: Fault | None = None,
     retry: RetrySelection | None = None,
+    gemini_keyring_seal: str | None = None,
 ) -> BatchRunStatusV1:
     entered = asyncio.get_running_loop().time()
     waiting = action == "wait"
     with _errors():
+        if gemini_keyring_seal is not None and (
+            store is None or re.fullmatch(r"[0-9a-f]{64}", gemini_keyring_seal) is None
+        ):
+            raise ValueError(
+                "Gemini keyring Batch requires an explicit store and exact manifest SHA-256"
+            )
         budget = None
         if waiting:
             if retry is not None:
@@ -276,6 +285,14 @@ async def _control(
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
+        if gemini_keyring_seal is not None and (
+            not isinstance(manifest, ExecutableRunManifestV16)
+            or gemini_keyring_seal
+            != repository.get_manifest(identifier).artifact.sha256
+        ):
+            raise LifecycleError(
+                "validation", "Gemini keyring Batch requires the exact V16 seal"
+            )
     if isinstance(manifest, ExecutableRunManifestV16):
         with _errors(identifier, root):
             if action in ("cancel", "stop"):
@@ -287,7 +304,12 @@ async def _control(
                 raise ValueError(
                     "Gemini Batch requires original sources and its sealed settings"
                 )
-            adapter = _admit_gemini_fixture(manifest.batch_context)
+            if gemini_keyring_seal is None:
+                adapter = _admit_gemini_fixture(manifest.batch_context)
+            else:
+                from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+
+                adapter = GeminiBatchAdapter._developer_live(manifest.batch_context)  # pyright: ignore[reportPrivateUsage]
             return await _control_gemini(
                 action,
                 identifier,
@@ -300,6 +322,7 @@ async def _control(
                     entered=entered,
                 ),
                 _fault,
+                gemini_keyring_seal=gemini_keyring_seal,
             )
     anthropic_adapter = None
     if isinstance(manifest, ExecutableRunManifestV14):
@@ -526,6 +549,8 @@ async def _control_gemini(
     adapter: GeminiBatchAdapter,
     budget: GeminiInvocationBudget,
     fault: Fault | None,
+    *,
+    gemini_keyring_seal: str | None = None,
 ) -> BatchRunStatusV1:
     from judgmentllm._gemini_batch_wire import BatchWireError
     from judgmentllm.execution.gemini_batch import GeminiBatchSession
@@ -536,17 +561,24 @@ async def _control_gemini(
     with session:
         try:
             session.open_sources(spec, False)
-            session.bind_carrier()
-            if action in ("submit", "resume"):
-                await session.recover_operations()
-            if action == "submit":
-                await session.submit()
-            elif action == "poll":
-                await session.poll()
-            elif action in ("wait", "resume"):
-                await session.collect_pending()
+            if gemini_keyring_seal is None:
+                session.bind_carrier()
+                if action in ("submit", "resume"):
+                    await session.recover_operations()
+                admitted = True
             else:
-                await session.collect_ready()
+                admitted = await session.admit_keyring(
+                    gemini_keyring_seal, submitting=action == "submit"
+                )
+            if admitted:
+                if action == "submit":
+                    await session.submit()
+                elif action == "poll":
+                    await session.poll()
+                elif action in ("wait", "resume"):
+                    await session.collect_pending()
+                else:
+                    await session.collect_ready()
             budget.read_ready()
             session.finish()
         except (BudgetExhausted, OSError):

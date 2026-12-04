@@ -647,6 +647,20 @@ def export_batch_audit(
                         )
 
                 def members() -> Iterator[EvidenceModel]:
+                    fixture = True
+                    if gemini:
+                        carrier = connection.execute(
+                            "SELECT record_json FROM batch_facts WHERE run_id=? AND kind='cursor' "
+                            "AND entity_id='gemini-carrier' AND fact_seq<=? ORDER BY fact_seq DESC LIMIT 1",
+                            (run_id, cut.fact_high_water_mark),
+                        ).fetchone()
+                        fixture = (
+                            carrier is None
+                            or GeminiBatchCarrierV1.model_validate_json(
+                                carrier[0]
+                            ).carrier
+                            == "synthetic_fixture"
+                        )
                     for member in rows(
                         repository, "batch_prepared_members", run_id, BatchMemberV1
                     ):
@@ -672,7 +686,9 @@ def export_batch_audit(
                                 )
                             store.verify(repository.get_artifact(run_id, row[1]))
                             if gemini and evidence.retained.relative_path is not None:
-                                _read_gemini_audit_member(store, evidence)
+                                _read_gemini_audit_member(
+                                    store, evidence, fixture=fixture
+                                )
                             else:
                                 store.verify(evidence.retained)
                         result_ids = tuple(
@@ -1067,6 +1083,7 @@ def _verify_gemini_control(
             "accepted",
         ):
             raise IntegrityError("Gemini Batch audit lacks its accepted job")
+        verify_create_carrier(receipt)
         return receipt
 
     def carrier_at_cut() -> str | None:
@@ -1076,6 +1093,19 @@ def _verify_gemini_control(
             (run_id, CARRIER, sequence),
         ).fetchone()
         return prior_carrier[0] if prior_carrier is not None else None
+
+    def verify_create_carrier(receipt: GeminiBatchCreateReceiptV1) -> None:
+        carrier_sha = carrier_at_cut()
+        if (
+            carrier_sha is not None
+            and GeminiBatchCarrierV1.model_validate_json(
+                retained("cursor", CARRIER, carrier_sha)
+            ).route
+            != "developer_live"
+        ):
+            carrier_sha = None
+        if receipt.carrier_sha256 != carrier_sha:
+            raise IntegrityError("Gemini Batch audit create carrier differs")
 
     expected_kind, expected_entity = kind, entity
     if isinstance(record, GeminiBatchCarrierV1):
@@ -1113,6 +1143,7 @@ def _verify_gemini_control(
             ):
                 raise IntegrityError("Gemini Batch audit headers differ")
     elif isinstance(record, GeminiBatchCreateReceiptV1):
+        verify_create_carrier(record)
         expected_kind, expected_entity = "operation", record.instance_id
         upload = BatchOperationReceiptV1.model_validate_json(
             retained(
@@ -1169,7 +1200,7 @@ def _verify_gemini_control(
                 "USING(run_id,shard_id) WHERE o.run_id=? AND o.kind='create' AND o.instance_id=?",
                 (run_id, record.binding.submission_id),
             )
-            if carrier.route != "developer_wire_fixture" or {
+            if carrier.route not in ("developer_wire_fixture", "developer_live") or {
                 row[0] for row in members
             } != {
                 *(row.key for row in record.rows),
@@ -1377,13 +1408,13 @@ def _sealed_gemini_members(
 
 
 def _read_gemini_audit_member(
-    store: ArtifactStore, evidence: BatchMemberReceiptV1
+    store: ArtifactStore, evidence: BatchMemberReceiptV1, *, fixture: bool
 ) -> None:
     from judgmentllm.execution.gemini_batch import read_retained_member
 
     try:
-        _, (_, response, _, _, exact) = read_retained_member(
-            store, evidence.retained, evidence.member_key
+        _, (_, response, reported, _, exact) = read_retained_member(
+            store, evidence.retained, evidence.member_key, fixture=fixture
         )
     except BatchWireError:
         raise IntegrityError("Gemini Batch audit retained member is unsafe") from None
@@ -1394,6 +1425,11 @@ def _read_gemini_audit_member(
     ):
         raise IntegrityError(
             "Gemini Batch audit retained member differs from its receipt"
+        )
+    usage = reported.model_dump(exclude={"schema_version"})
+    if usage != evidence.usage.model_dump(include=set(usage)):
+        raise IntegrityError(
+            "Gemini Batch audit retained usage differs from its receipt"
         )
 
 
@@ -1559,7 +1595,9 @@ def _verify_gemini_member_at_cut(
     ):
         raise IntegrityError("Gemini Batch audit retained identity differs")
     if capture == "full":
-        _read_gemini_audit_member(store, evidence)
+        _read_gemini_audit_member(
+            store, evidence, fixture=receipt.carrier_sha256 is None
+        )
     return True
 
 

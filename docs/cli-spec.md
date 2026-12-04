@@ -710,5 +710,19 @@ again from the same store. Durable integrity or collection failures return exit
 V16 execution-intent preparation in a dedicated store. The option is offline.
 Without it, Gemini Batch preparation still writes V15. Local status,
 `runs cancel` for local stop, and result/provenance exports are available for
-sealed V16 runs. Public remote controls reject before writable setup.
+sealed V16 runs.
+
+The unqualified package entry requires a one-shard V16 run in an owner-only
+Linux store. Create the store with mode `0700` before preparation. First use is
+blocked pending a key-safe runner that verifies the approved Batch scope and
+selected credential. For an anchored grant, pass `--gemini-keyring-seal SHA256` and an
+explicit `--store` to `judgmentllm batch submit` and `judgmentllm batch collect
+--wait`. Use the SHA-256 of the manifest shown by local `batch status`. The
+Python entry points accept `gemini_keyring_seal`. Run the commands directly
+without the keyring launcher or a Gemini environment key. The trusted local
+GNOME keyring entry scopes the request. An authorized submit can bill for one shard.
+
+`status --refresh` followed by `collect` also works for a ready job. Resume
+uses the original receipt. An ambiguous create remains unresolved, and a
+second submit cannot repeat it. Remote cancel and task retry stay disabled.
 [V16 contract](native-batch.md#gemini-developer-batch-synthetic-lifecycle)

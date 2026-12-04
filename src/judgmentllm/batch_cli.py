@@ -97,6 +97,12 @@ def register_commands(app: typer.Typer) -> None:
         retry_task: Annotated[list[str] | None, typer.Option("--retry-task")] = None,
         retry_id: Annotated[str | None, typer.Option("--retry-id")] = None,
         allow_completed: Annotated[bool, typer.Option()] = False,
+        gemini_keyring_seal: Annotated[
+            str | None,
+            typer.Option(
+                help="Authorize this Gemini V16 manifest SHA-256 with the local keyring."
+            ),
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         name = ctx.command.name
@@ -142,6 +148,10 @@ def register_commands(app: typer.Typer) -> None:
 
             def local_status():
                 retry_selection()
+                if gemini_keyring_seal is not None:
+                    raise LifecycleError(
+                        "validation", "Gemini keyring Batch status requires --refresh"
+                    )
                 result = get_batch_status(run, store=store)
                 if _mock_supplied(ctx):
                     from judgmentllm.lifecycle import get_run
@@ -183,6 +193,7 @@ def register_commands(app: typer.Typer) -> None:
                 else None,
                 options=options,
                 retry=retry,
+                gemini_keyring_seal=gemini_keyring_seal,
             )
             if name == "collect":
                 return collect_batch(run, wait=wait, **arguments)

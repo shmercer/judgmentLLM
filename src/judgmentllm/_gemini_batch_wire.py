@@ -68,21 +68,22 @@ class BatchWireCleanupError(BatchWireError):
 
 def has_private_batch_value(
     raw: bytes,
-    credential: str,
+    credential: str | None,
     *,
     developer: bool = False,
     session_id: str | None = None,
 ) -> bool:
     """Screen a size-bounded Batch body before deriving evidence."""
-    if contains_credential(raw, credential):
+    if credential is not None and contains_credential(raw, credential):
         return True
     private_values = (UPLOAD_SESSION_PATH.encode("ascii"),)
     if developer:
         private_values += (
             b"/upload/v1beta/files",
             b"upload_id=",
-            credential.encode(),
         )
+        if credential is not None:
+            private_values += (credential.encode(),)
     if session_id is not None:
         private_values += (session_id.encode("ascii"),)
     return has_escaped_batch_value(raw, private_values)

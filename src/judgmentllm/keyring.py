@@ -170,6 +170,10 @@ def main(argv: list[str] | None = None) -> int:
         command = command[1:]
     if not command or any(a.startswith("--keyring-provider") for a in command):
         parser.error("Supply JudgmentLLM arguments or study arguments after --.")
+    if any(a.split("=", 1)[0] == "--gemini-keyring-seal" for a in command):
+        parser.error(
+            "Call judgmentllm batch directly for Gemini Batch keyring admission."
+        )
     try:
         if sys.platform != "linux":
             raise KeyringError(

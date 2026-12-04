@@ -11,6 +11,7 @@ import asyncio
 import importlib
 import logging
 import ssl
+import sys
 import time
 from collections import deque
 from collections.abc import Callable
@@ -192,6 +193,17 @@ def gemini_sdk_version() -> str:
         ) from None
 
 
+def _trusted_tls_context() -> ssl.SSLContext:
+    import certifi
+
+    # Construct directly so ambient SSLKEYLOGFILE cannot enable key logging.
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if sys.version_info >= (3, 13):
+        tls.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    tls.load_verify_locations(cafile=certifi.where())
+    return tls
+
+
 def _protected_client(
     sdk: Any, http: Any, *, key: str, http_client: Any, timeout_ms: int = 60_000
 ) -> Any:
@@ -201,7 +213,6 @@ def _protected_client(
     certificate paths, aiohttp and HTTP backend choices cannot redirect our I/O.
     Both injected HTTP clients remain owned here; the SDK does not close them.
     """
-    import certifi
     from google.genai.client import DebugConfig
 
     def deny_sync(request: Any) -> Any:
@@ -210,7 +221,7 @@ def _protected_client(
     sync_client = http.Client(
         transport=http.MockTransport(deny_sync), trust_env=False, follow_redirects=False
     )
-    tls = ssl.create_default_context(cafile=certifi.where())
+    tls = _trusted_tls_context()
     try:
         client = sdk.Client(
             api_key=key,
