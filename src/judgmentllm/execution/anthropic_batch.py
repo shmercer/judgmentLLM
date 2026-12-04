@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
+import socket
+import stat
+import sys
+import uuid
 from collections import Counter
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
+from functools import partial
+from itertools import islice
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, Protocol, TypeVar
+
+from pydantic import Field
 
 from judgmentllm.anthropic_batch_transport import (
     BATCH_ORIGIN,
     BATCH_PATH,
     batch_source_id,
+    require_sdk,
 )
 from judgmentllm.batch_models import (
     AnthropicBatchAdmissionV1,
@@ -23,11 +37,13 @@ from judgmentllm.batch_models import (
     AnthropicBatchSelectionV1,
     AnthropicBatchShardV1,
     AnthropicBatchStatusV1,
+    BatchControlOptionsV1,
     BatchCursorV1,
     BatchDiagnosticV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     BatchShardV1,
+    BatchStatusEvidenceV1,
     OpenAIBatchCollectionV1,
 )
 from judgmentllm.config import RunSpecification
@@ -38,40 +54,66 @@ from judgmentllm.execution.native_batch import (
     Fault,
     InvocationBudget,
 )
+from judgmentllm.models import ID
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
     semantic_digest,
 )
 from judgmentllm.persistence.models import (
+    SHA256,
+    ArtifactIdentity,
     IntegrityError,
+    OwnerInfo,
+    OwnershipError,
     PersistenceError,
     SubmissionRecord,
+    utc_now,
 )
 from judgmentllm.persistence.native_batch import (
+    detail,
     fact,
     latest,
     put,
-    read_reference,
     register,
+    require_storage,
+    restore_stops,
     rows,
 )
-from judgmentllm.persistence.repository import Repository
+from judgmentllm.persistence.ownership import (
+    ExecutorOwnership,
+    _lock,  # pyright: ignore[reportPrivateUsage]
+)
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.preparation import (
+    _load_manifest,  # pyright: ignore[reportPrivateUsage]
+    preflight_run_write,
+)
 from judgmentllm.preparation.batch import members_for
-from judgmentllm.preparation.manifest import ExecutableRunManifestV14
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV14,
+    NativeBatchManifest,
+)
 from judgmentllm.providers.anthropic_batch import (
     CHUNK_BYTES,
     CONTROL_BYTES,
     AcceptedJob,
     AnthropicBatchAdapter,
     SourceError,
+    _FixtureWorkspace,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.providers.anthropic_batch_response import ScreenedAnthropicBatchRowV1
 from judgmentllm.providers.batch_protocol import BatchAdapter, BatchEvidenceWithheld
-from judgmentllm.providers.protocol import ProviderAdapter, ProviderResponse
+from judgmentllm.providers.protocol import ProviderResponse
+
+if TYPE_CHECKING:
+    from httpx2 import Request, Response
 
 _READY = "anthropic-ready:"
 _ADMISSION = "anthropic-admission:"
+_FIXTURE_BINDING = "batch/carrier-binding.json"
+_Receipt = TypeVar("_Receipt", bound=EvidenceModel)
 _FAILED = {
     "collection_no_progress",
     "source_limit",
@@ -82,11 +124,50 @@ _FAILED = {
 }
 
 
+def _read_screened_reference(
+    repository: Repository,
+    run_id: str,
+    reference: str,
+    model: type[_Receipt],
+    *,
+    screen: Callable[[bytes], None],
+) -> _Receipt | None:
+    """Screen the exact named receipt bytes before hashing or decoding them."""
+    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    path = store.reference_path(reference)
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(4_194_305)
+    except FileNotFoundError:
+        return None
+    if len(raw) > 4_194_304:
+        raise IntegrityError("batch metadata receipt exceeds its bound")
+    screen(raw)
+    value = model.model_validate_json(raw)
+    if canonical_bytes(value) != raw:
+        raise IntegrityError("batch receipt encoding conflicts")
+    digest = bytes_digest(raw)
+    store.verify(
+        ArtifactIdentity(
+            sha256=digest,
+            byte_length=len(raw),
+            media_type="application/json",
+            relative_path=f"objects/{digest[:2]}/{digest}",
+        )
+    )
+    return value
+
+
 def _admission(
-    repository: Repository, run_id: str, source: str
+    repository: Repository, run_id: str, source: str, *, require_retained: bool = False
 ) -> AnthropicBatchAdmissionV1 | None:
     return latest(
-        repository, run_id, "cursor", _ADMISSION + source, AnthropicBatchAdmissionV1
+        repository,
+        run_id,
+        "cursor",
+        _ADMISSION + source,
+        AnthropicBatchAdmissionV1,
+        require_retained=require_retained,
     )
 
 
@@ -132,10 +213,17 @@ class AnthropicBatchSession(BatchSession):
         adapter: BatchAdapter,
         budget: InvocationBudget,
         fault: Fault | None = None,
+        *,
+        _reserved_ownership: _FixtureOwnership | None = None,
     ):
         if not isinstance(adapter, AnthropicBatchAdapter):
             raise IntegrityError("Anthropic Batch session requires its route adapter")
-        super().__init__(run_id, root, adapter, budget, fault)
+        if _reserved_ownership is None:
+            super().__init__(run_id, root, adapter, budget, fault)
+        else:
+            self._open_reserved_fixture(
+                run_id, root, adapter, budget, fault, _reserved_ownership
+            )
         try:
             if (
                 not isinstance(self.manifest, ExecutableRunManifestV14)
@@ -151,6 +239,64 @@ class AnthropicBatchSession(BatchSession):
         except BaseException:
             self.close()
             raise
+
+    def _open_reserved_fixture(
+        self,
+        run_id: str,
+        root: Path,
+        adapter: AnthropicBatchAdapter,
+        budget: InvocationBudget,
+        fault: Fault | None,
+        ownership: _FixtureOwnership,
+    ) -> None:
+        # Main's BatchSession acquires its own lock. The private fixture must
+        # keep the lock it already holds across admission and writer opening.
+        ownership.require_reservation(root, run_id)
+        self.repository = Repository(root)
+        self.ownership: ExecutorOwnership = ownership
+        self.prepared = None
+        self.run_id, self.root, self.budget, self.fault = run_id, root, budget, fault
+        self.block_mutations = False
+        self.blocked_logicals = set()
+        try:
+            require_storage(self.repository)
+            manifest = _load_manifest(self.repository, run_id, unsealed=False)
+            if not isinstance(manifest, ExecutableRunManifestV14):
+                raise IntegrityError(
+                    "Anthropic Batch session requires a sealed V14 run"
+                )
+            self.token = ownership.publish(self.repository).token
+            if not budget.waiting:
+                restore_stops(self.repository, run_id, self.token)
+            self.manifest: NativeBatchManifest = manifest
+            self.shard_model = AnthropicBatchShardV1
+            self.store = ArtifactStore(
+                self.repository.run_directory(run_id), create=False
+            )
+            self.manifest_sha256 = self.repository.get_manifest(run_id).artifact.sha256
+            self.adapter = adapter
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if not isinstance(self.ownership, _FixtureOwnership):
+            super().close()
+            return
+
+        pending = sys.exception()
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(self.repository.close)
+                cleanup.callback(self.ownership.release)
+                if self.prepared is not None:
+                    cleanup.callback(self.prepared.close)
+        except (Exception, asyncio.CancelledError):
+            if not (
+                isinstance(pending, asyncio.CancelledError)
+                and self.budget.external_cancelled()
+            ):
+                raise
 
     def write_fact(self, kind: str, entity: str, model: EvidenceModel) -> None:
         try:
@@ -338,10 +484,19 @@ class AnthropicBatchSession(BatchSession):
         )
 
     def _cursor(self, source: str) -> BatchCursorV1 | None:
-        return latest(self.repository, self.run_id, "cursor", source, BatchCursorV1)
+        return latest(
+            self.repository,
+            self.run_id,
+            "cursor",
+            source,
+            BatchCursorV1,
+            require_retained=self.budget.waiting,
+        )
 
     def _admission(self, source: str) -> AnthropicBatchAdmissionV1 | None:
-        return _admission(self.repository, self.run_id, source)
+        return _admission(
+            self.repository, self.run_id, source, require_retained=self.budget.waiting
+        )
 
     def _fail(self, source: str, code: Any) -> None:
         prior = self._admission(source)
@@ -359,22 +514,40 @@ class AnthropicBatchSession(BatchSession):
             ),
         )
 
+    def _ready_projection(self, submission_id: str) -> AnthropicBatchReadyV1 | None:
+        return latest(
+            self.repository,
+            self.run_id,
+            "cursor",
+            _READY + submission_id,
+            AnthropicBatchReadyV1,
+            require_retained=self.budget.waiting,
+        )
+
     def _project_ready(self, ready: AnthropicBatchReadyV1) -> None:
         with self.repository.execution_transaction(self.run_id, self.token):
             self.write_fact("status", ready.status.submission_id, ready.status)
             self.write_fact("cursor", _READY + ready.status.submission_id, ready)
 
-    def _recover_ready(self, submission_id: str) -> AnthropicBatchReadyV1 | None:
-        ready = read_reference(
+    def _recover_ready(
+        self,
+        submission_id: str,
+        *,
+        terminal_status: AnthropicBatchStatusV1 | None = None,
+    ) -> AnthropicBatchReadyV1 | None:
+        ready = _read_screened_reference(
             self.repository,
             self.run_id,
             f"batch/anthropic-terminal/{submission_id}.json",
             AnthropicBatchReadyV1,
+            screen=self.adapter._screen_fixture_evidence,  # pyright: ignore[reportPrivateUsage]
         )
         if ready is not None:
             if ready.status.submission_id != submission_id:
                 raise IntegrityError("Anthropic Batch ready reference differs")
-            self._verify_ready(ready)
+            self._verify_ready(ready, terminal_status=terminal_status)
+            if self.budget.waiting:
+                self.budget.read_ready()
             self._project_ready(ready)
         return ready
 
@@ -384,19 +557,15 @@ class AnthropicBatchSession(BatchSession):
         job: AcceptedJob,
         receipt_sha256: str,
         status: AnthropicBatchStatusV1,
-    ) -> None:
+    ) -> bool:
         source = batch_source_id(
             self.manifest_sha256, shard.shard_id, job.submission_id
         )
-        ready = latest(
-            self.repository,
-            self.run_id,
-            "cursor",
-            _READY + job.submission_id,
-            AnthropicBatchReadyV1,
-        )
+        ready = self._ready_projection(job.submission_id)
+        recovered_ready = False
         if ready is None:
             ready = self._recover_ready(job.submission_id)
+            recovered_ready = ready is not None
         previous = self._status(job)
         if previous is not None:
             if (previous.created_at, previous.expires_at) != (
@@ -413,19 +582,22 @@ class AnthropicBatchSession(BatchSession):
                     BatchDiagnosticV1(code="conflicting_terminal"),
                 )
                 self._fail(source, "source_conflict")
-                return
+                return True
             if previous.provider_state == "ended" and (
                 status.provider_state != "ended"
                 or ready is not None
                 and status.results_url is None
                 and status.archived_at is None
             ):
-                return
+                return recovered_ready
         if status.archived_at is not None:
             cursor = self._cursor(source)
-            if cursor is None or not cursor.exhausted:
+            unavailable = cursor is None or not cursor.exhausted
+            if unavailable:
                 self._fail(source, "source_unavailable")
             self.write_fact("status", job.submission_id, status)
+            if unavailable:
+                return True
         elif (
             status.provider_state == "ended"
             and status.results_url is not None
@@ -446,8 +618,13 @@ class AnthropicBatchSession(BatchSession):
             )
             self.checkpoint("after_anthropic_terminal_receipt", job.submission_id)
             self._project_ready(ready)
+            return True
         else:
             self.write_fact("status", job.submission_id, status)
+        return recovered_ready or (
+            status.state != "running"
+            and (previous is None or previous.state == "running")
+        )
 
     async def poll(self) -> None:
         for round_number in range(self.budget.options.max_polls):
@@ -458,34 +635,39 @@ class AnthropicBatchSession(BatchSession):
                 submission = self.accepted_submission(shard.shard_id)
                 if submission is None:
                     continue
-                job, receipt = self._job(shard, submission)
-                try:
-                    status = await self.budget.call(
-                        lambda job=job: self.adapter.retrieve(job)
-                    )
-                except SourceError as error:
-                    if error.code != "source_conflict":
-                        raise
-                    self.write_fact(
-                        "conflict",
-                        job.submission_id,
-                        BatchDiagnosticV1(code="conflicting_terminal"),
-                    )
-                    self._fail(
-                        batch_source_id(
-                            self.manifest_sha256, shard.shard_id, job.submission_id
-                        ),
-                        "source_conflict",
-                    )
-                    continue
-                self._observe_status(shard, job, receipt, status)
+                await self.poll_job(shard, submission)
             if round_number + 1 < self.budget.options.max_polls:
                 await self.budget.call(
                     lambda: asyncio.sleep(self.budget.options.poll_interval_seconds)
                 )
 
+    async def poll_job(self, shard: BatchShardV1, submission: SubmissionRecord) -> bool:
+        """Refresh a job and signal new terminal, ready, or conflicting evidence."""
+        job, receipt = self._job(shard, submission)
+        try:
+            status = await self.budget.call(lambda: self.adapter.retrieve(job))
+        except SourceError as error:
+            if error.code != "source_conflict":
+                raise
+            self.write_fact(
+                "conflict",
+                job.submission_id,
+                BatchDiagnosticV1(code="conflicting_terminal"),
+            )
+            self._fail(
+                batch_source_id(
+                    self.manifest_sha256, shard.shard_id, job.submission_id
+                ),
+                "source_conflict",
+            )
+            return True
+        return self._observe_status(shard, job, receipt, status)
+
     def _verify_ready(
-        self, ready: AnthropicBatchReadyV1
+        self,
+        ready: AnthropicBatchReadyV1,
+        *,
+        terminal_status: AnthropicBatchStatusV1 | None = None,
     ) -> tuple[BatchShardV1, SubmissionRecord, AcceptedJob]:
         shard = self._shard(ready.shard_id)
         submission = self.accepted_submission(shard.shard_id)
@@ -508,7 +690,90 @@ class AnthropicBatchSession(BatchSession):
             raise IntegrityError(
                 "Anthropic Batch ready source differs from the accepted job"
             )
+        if terminal_status is not None and (
+            _terminal(ready.status) != _terminal(terminal_status)
+            or terminal_status.results_url is not None
+            and terminal_status.results_url != ready.status.results_url
+        ):
+            raise IntegrityError("Anthropic Batch ready source differs from its status")
         return shard, submission, job
+
+    def wait_status(
+        self, submission: SubmissionRecord
+    ) -> AnthropicBatchStatusV1 | None:
+        shard_id = submission.batch_uid
+        if shard_id is None:
+            raise IntegrityError("Anthropic Batch wait requires an accepted shard")
+        submission_id = submission.submission_id
+        source = batch_source_id(self.manifest_sha256, shard_id, submission_id)
+        conflict = latest(
+            self.repository,
+            self.run_id,
+            "conflict",
+            submission_id,
+            BatchDiagnosticV1,
+            require_retained=True,
+        )
+        admission = self._admission(source)
+        if (
+            conflict is not None
+            and conflict.code == "conflicting_terminal"
+            or admission is not None
+            and admission.code == "source_conflict"
+        ):
+            raise IntegrityError("Anthropic Batch wait found a durable source conflict")
+
+        status = super().wait_status(submission)
+        assert status is None or isinstance(status, AnthropicBatchStatusV1)
+        terminal = status if status is not None and status.state != "running" else None
+        if admission is not None and admission.code in _FAILED:
+            if terminal is None:
+                raise IntegrityError(
+                    "Anthropic Batch wait found a durable source failure"
+                )
+            return terminal
+        if terminal is not None and (
+            terminal.archived_at is not None
+            or self._ready_projection(submission_id) is not None
+        ):
+            return terminal
+        ready = self._recover_ready(submission_id, terminal_status=terminal)
+        return ready.status if ready is not None else status
+
+    def wait_sources(
+        self,
+        shard: BatchShardV1,
+        submission: SubmissionRecord,
+        status: BatchStatusEvidenceV1,
+    ) -> Literal["ready", "pending", "settled", "failed"]:
+        assert isinstance(status, AnthropicBatchStatusV1)
+        source = batch_source_id(
+            self.manifest_sha256, shard.shard_id, submission.submission_id
+        )
+        admission = self._admission(source)
+        if admission is not None and admission.code in _FAILED:
+            return "failed"
+        ready = self._ready_projection(submission.submission_id)
+        if ready is None:
+            return "pending"
+        if ready.source_id != source:
+            raise IntegrityError("Anthropic Batch ready source differs from its status")
+        self._verify_ready(ready, terminal_status=status)
+        cursor = self._cursor(source)
+        if cursor is None:
+            return "ready"
+        if (cursor.run_id, cursor.submission_id, cursor.source_id) != (
+            self.run_id,
+            submission.submission_id,
+            source,
+        ):
+            raise IntegrityError("Anthropic Batch cursor differs from its source")
+        return "settled" if cursor.exhausted else "ready"
+
+    async def collect_wait_ready(
+        self, spec: RunSpecification | None, use_frozen_snapshot: bool
+    ) -> None:
+        await self.collect_ready(spec, use_frozen_snapshot)
 
     def _select(self) -> AnthropicBatchReadyV1 | None:
         selector = latest(
@@ -643,11 +908,12 @@ class AnthropicBatchSession(BatchSession):
         ahead: AnthropicBatchMemberReceiptV1 | None = None
         for member in by_key.values():
             self.budget.remaining()
-            receipt = read_reference(
+            receipt = _read_screened_reference(
                 self.repository,
                 self.run_id,
                 f"batch/members/{member.member_key}.json",
                 AnthropicBatchMemberReceiptV1,
+                screen=self.adapter._screen_fixture_evidence,  # pyright: ignore[reportPrivateUsage]
             )
             if receipt is None:
                 continue
@@ -869,9 +1135,7 @@ class AnthropicBatchSession(BatchSession):
             close_code = "cancelled"
             raise
         finally:
-            from judgmentllm.lifecycle import _close_adapter  # pyright: ignore[reportPrivateUsage]
-
-            await _close_adapter(cast(ProviderAdapter, stream))
+            await self.budget.close_reader(stream)
         if position < target or ahead is not None and target >= position:
             raise SourceError("source_conflict")
         await self.budget.call(
@@ -894,3 +1158,434 @@ class AnthropicBatchSession(BatchSession):
                 exhausted=True,
             ),
         )
+
+
+class _FixtureBinding(EvidenceModel):
+    run_id: ID
+    manifest_sha256: SHA256
+    tag: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
+class FixtureService(Protocol):
+    def enrollment(
+        self, run_id: str, manifest_sha256: str
+    ) -> tuple[_FixtureWorkspace, str] | None: ...
+
+    async def request(
+        self, request: Request, *, grant: tuple[str, _FixtureWorkspace, str]
+    ) -> Response: ...
+
+
+@dataclass(frozen=True, slots=True)
+class FixtureServiceGrant:
+    """Read admission and dispatch from the same synthetic service."""
+
+    service: FixtureService
+    run_id: str
+    workspace: _FixtureWorkspace
+
+    def enrollment(self, run_id: str, manifest_sha256: str) -> str | None:
+        if run_id != self.run_id:
+            return None
+        enrolled = self.service.enrollment(run_id, manifest_sha256)
+        if enrolled is None or enrolled[0] != self.workspace:
+            return None
+        return enrolled[1]
+
+    async def forward(self, tag: str, request: Request) -> Response:
+        return await self.service.request(
+            request, grant=(self.run_id, self.workspace, tag)
+        )
+
+
+class _FixtureOwnership(ExecutorOwnership):
+    """Hold the existing executor lock while the synthetic fixture is admitted."""
+
+    def __init__(self, inspection: ReadOnlyRepository, run_id: str) -> None:
+        super().__init__(inspection, run_id)
+        name = inspection.run_directory(run_id).relative_to(inspection.root)
+        store = ArtifactStore(inspection.root, create=False)
+        self._path = store.reference_path((name / "executor.lock").as_posix())
+        self._reserved: BinaryIO | None = None
+        self._reserving_pid = os.getpid()
+
+    def reserve(self) -> None:
+        try:
+            fd = os.open(self._path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                stream = os.fdopen(fd, "r+b", buffering=0)
+            except BaseException:
+                os.close(fd)
+                raise
+        except OSError:
+            raise OwnershipError("executor lock file is unavailable") from None
+        try:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+                raise OwnershipError("executor lock file is invalid or uninitialized")
+            try:
+                _lock(stream)
+            except OSError as error:
+                if error.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise OwnershipError("another executor owns this run") from None
+                raise OwnershipError("executor lock could not be acquired") from None
+        except BaseException:
+            stream.close()
+            raise
+        self._reserved = stream
+
+    def require_reservation(self, root: Path, run_id: str) -> BinaryIO:
+        stream = self._reserved
+        if (
+            stream is None
+            or self._reserving_pid != os.getpid()
+            or self.run_id != run_id
+            or self.repository.root != root.resolve()
+        ):
+            raise OwnershipError("executor lock reservation differs from the run")
+        try:
+            if self._path.resolve(strict=True) != self._path or not os.path.samestat(
+                self._path.stat(follow_symlinks=False), os.fstat(stream.fileno())
+            ):
+                raise OwnershipError("reserved executor lock file changed")
+        except OSError:
+            raise OwnershipError("reserved executor lock file is unavailable") from None
+        return stream
+
+    def publish(self, repository: Repository) -> OwnerInfo:
+        stream = self.require_reservation(repository.root, self.run_id)
+        now = utc_now()
+        owner = OwnerInfo(
+            token=uuid.uuid4().hex,
+            pid=self._reserving_pid,
+            host=socket.gethostname(),
+            acquired_at=now,
+            heartbeat_at=now,
+        )
+        repository.set_owner(self.run_id, owner)
+        self.repository, self.owner = repository, owner
+        self._file, self._pid = stream, owner.pid
+        self._reserved = None
+        return owner
+
+    def release(self) -> None:
+        reserved, self._reserved = self._reserved, None
+        if reserved is not None:
+            reserved.close()
+        super().release()
+
+
+def _fixture_binding(
+    repository: ReadOnlyRepository,
+    run_id: str,
+    grant: FixtureServiceGrant,
+) -> tuple[ExecutableRunManifestV14, _FixtureBinding, bool]:
+    require_storage(repository)
+    preflight_run_write(repository, run_id)
+    manifest = _load_manifest(repository, run_id, unsealed=False)
+    if not isinstance(manifest, ExecutableRunManifestV14):
+        raise IntegrityError("Anthropic fixture requires a sealed V14 run")
+    digest = repository.get_manifest(run_id).artifact.sha256
+    tag = grant.enrollment(run_id, digest)
+    if tag is None:
+        raise IntegrityError("Anthropic fixture enrollment differs")
+    expected = _FixtureBinding(run_id=run_id, manifest_sha256=digest, tag=tag)
+    encoded = canonical_bytes(expected)
+
+    def screen_binding(raw: bytes) -> None:
+        if raw != encoded:
+            raise IntegrityError("Anthropic fixture binding differs")
+
+    retained = _read_screened_reference(
+        repository, run_id, _FIXTURE_BINDING, _FixtureBinding, screen=screen_binding
+    )
+    return manifest, expected, retained is not None
+
+
+def _fixture_shard(
+    repository: ReadOnlyRepository, manifest: ExecutableRunManifestV14
+) -> tuple[AnthropicBatchShardV1, str | None]:
+    run_id = manifest.run_id
+    prepared = tuple(
+        islice(rows(repository, "batch_preparations", run_id, AnthropicBatchShardV1), 2)
+    )
+    batches = repository.connection.execute(
+        "SELECT b.batch_uid,b.provider,b.membership_sha256,b.remote_id,"
+        "p.shard_id,p.ordinal FROM batches b LEFT JOIN batch_preparations p "
+        "ON p.run_id=b.run_id AND p.shard_id=b.batch_uid WHERE b.run_id=? LIMIT 2",
+        (run_id,),
+    ).fetchall()
+    if manifest.batch_shard_count != 1 or len(prepared) != 1 or len(batches) != 1:
+        raise IntegrityError("Anthropic fixture requires exactly one sealed shard")
+    (shard,) = prepared
+    (batch,) = batches
+    if (batch["shard_id"], batch["ordinal"]) != (shard.shard_id, shard.ordinal):
+        raise IntegrityError("Anthropic fixture shard index differs from its receipt")
+    if (
+        (shard.run_id, shard.ordinal, shard.context, shard.member_count)
+        != (run_id, 0, manifest.batch_context, manifest.batch_member_count)
+        or tuple(batch[:3]) != (shard.shard_id, "anthropic", shard.membership_sha256)
+        or bytes_digest(
+            b"judgmentllm.batch-index.v1\n" + canonical_bytes(shard) + b"\n"
+        )
+        != manifest.batch_index_sha256
+    ):
+        raise IntegrityError("Anthropic fixture shard differs from the seal")
+    return shard, batch["remote_id"]
+
+
+@dataclass(frozen=True, slots=True)
+class _FixtureCreate:
+    intent: BatchOperationIntentV1
+    receipt: AnthropicBatchCreateReceiptV1 | None
+    projected: bool
+
+
+def _fixture_create(
+    repository: ReadOnlyRepository,
+    binding: _FixtureBinding,
+    shard: AnthropicBatchShardV1,
+    batch_remote_id: str | None,
+    adapter: AnthropicBatchAdapter,
+    *,
+    waiting: bool,
+    bound: bool,
+) -> _FixtureCreate | None:
+    run_id = binding.run_id
+    operations = repository.connection.execute(
+        "SELECT shard_id,kind,sequence,logical_id,instance_id,intent_sha256,record_json "
+        "FROM batch_operations WHERE run_id=? LIMIT 2",
+        (run_id,),
+    ).fetchall()
+    submissions = repository.connection.execute(
+        "SELECT submission_id FROM submissions WHERE run_id=? LIMIT 2", (run_id,)
+    ).fetchall()
+    facts = repository.connection.execute(
+        "SELECT entity_id,receipt_sha256,record_json FROM batch_facts "
+        "WHERE run_id=? AND kind='operation' LIMIT 2",
+        (run_id,),
+    ).fetchall()
+    logical = semantic_digest(
+        "batch-logical-operation-v1", [run_id, shard.shard_id, "create", None]
+    )
+    instance = semantic_digest("batch-operation-instance-v1", [logical, 1])
+    reference = AnthropicBatchSession.receipt_reference(instance)
+    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    if not waiting:
+        if operations or submissions or facts or batch_remote_id is not None:
+            raise IntegrityError("Anthropic fixture create requires an unused shard")
+        try:
+            store.reference_path(reference).stat()
+        except FileNotFoundError:
+            return None
+        raise IntegrityError("Anthropic fixture create already has a named receipt")
+    if not bound or len(operations) != 1 or len(submissions) != 1 or len(facts) > 1:
+        raise IntegrityError("Anthropic fixture requires one bound original create")
+
+    (operation,) = operations
+    (submission_row,) = submissions
+    submission = repository.get_submission(run_id, submission_row["submission_id"])
+    raw = operation["record_json"].encode()
+    adapter._screen_fixture_evidence(raw)  # pyright: ignore[reportPrivateUsage]
+    intent = BatchOperationIntentV1.model_validate_json(raw)
+    digest = bytes_digest(raw)
+    if (
+        (
+            intent.run_id,
+            intent.shard_id,
+            intent.kind,
+            intent.sequence,
+            intent.logical_id,
+            intent.instance_id,
+        )
+        != (run_id, shard.shard_id, "create", 1, logical, instance)
+        or tuple(operation[:6])
+        != (shard.shard_id, "create", 1, logical, instance, digest)
+        or intent.service_id != adapter.identity
+        or intent.manifest_sha256 != binding.manifest_sha256
+        or intent.remote_id is not None
+        or (submission.submission_id, submission.correlation_id, submission.batch_uid)
+        != (instance, instance, shard.shard_id)
+        or intent.payload_sha256 != submission.payload_sha256
+        or intent.payload_sha256 != shard.input.sha256
+        or canonical_bytes(intent) != raw
+        or store.read(repository.get_artifact(run_id, digest)) != raw
+    ):
+        raise IntegrityError("Anthropic fixture create differs from the sealed shard")
+    receipt = _read_screened_reference(
+        repository,
+        run_id,
+        reference,
+        AnthropicBatchCreateReceiptV1,
+        screen=adapter._screen_fixture_evidence,  # pyright: ignore[reportPrivateUsage]
+    )
+    if receipt is not None:
+        adapter.decode_receipt(canonical_bytes(receipt), intent)
+
+    if not facts:
+        if (
+            submission.state not in ("submitting", "uncertain")
+            or submission.certainty != "unknown"
+            or submission.remote_id is not None
+            or batch_remote_id is not None
+        ):
+            raise IntegrityError(
+                "Anthropic fixture has an incomplete create projection"
+            )
+        return _FixtureCreate(intent, receipt, projected=False)
+
+    if receipt is None:
+        raise IntegrityError("Anthropic fixture projection lacks its original receipt")
+    (fact_row,) = facts
+    encoded = canonical_bytes(receipt)
+    receipt_sha = bytes_digest(encoded)
+    if (
+        tuple(fact_row) != (instance, receipt_sha, encoded.decode())
+        or submission.certainty != "accepted"
+        or submission.remote_id != receipt.remote_id
+        or batch_remote_id != receipt.remote_id
+        or store.read(repository.get_artifact(run_id, receipt_sha)) != encoded
+    ):
+        raise IntegrityError(
+            "Anthropic fixture projection differs from the original receipt"
+        )
+    return _FixtureCreate(intent, receipt, projected=True)
+
+
+async def _close_fixture_adapter(session: AnthropicBatchSession) -> None:
+    budget = session.budget
+    pending = sys.exception()
+    failure: Exception | asyncio.CancelledError | None = None
+
+    async def close() -> None:
+        nonlocal failure
+        try:
+            await budget.close_reader(session.adapter)
+        except (Exception, asyncio.CancelledError) as error:
+            failure = error
+
+    # Keep an ordinary cleanup failure from masking cancellation in the owner.
+    await budget.drain_wait_close(close())
+    if failure is not None and not (
+        isinstance(pending, asyncio.CancelledError) and budget.external_cancelled()
+    ):
+        raise failure
+
+
+async def run_bound_fixture(
+    run_id: str,
+    root: Path,
+    grant: FixtureServiceGrant,
+    options: BatchControlOptionsV1,
+    *,
+    waiting: bool,
+    fault: Fault | None = None,
+) -> Literal["ok", "partial", "error"]:
+    """Exercise one synthetic workspace's create or receipt-first private wait."""
+    from httpx2 import MockTransport
+
+    if type(grant) is not FixtureServiceGrant or grant.workspace not in (
+        "alpha",
+        "beta",
+    ):
+        raise IntegrityError("Anthropic carrier requires a synthetic workspace grant")
+    workspace = grant.workspace
+    budget = InvocationBudget(options, waiting=waiting)
+    ownership: _FixtureOwnership | None = None
+    try:
+        inspection = ReadOnlyRepository(
+            root, preserve_files=True, allow_wal_appends=True
+        )
+        with inspection:
+            first = _fixture_binding(inspection, run_id, grant)
+            ownership = _FixtureOwnership(inspection, run_id)
+            ownership.reserve()
+        inspection = ReadOnlyRepository(
+            root, preserve_files=True, allow_wal_appends=True
+        )
+        with inspection:
+            locked = _fixture_binding(inspection, run_id, grant)
+            if locked != first:
+                raise IntegrityError(
+                    "Anthropic fixture binding changed under the run lock"
+                )
+            manifest, binding, bound = locked
+            shard, batch_remote_id = _fixture_shard(inspection, manifest)
+            adapter = AnthropicBatchAdapter(
+                manifest.batch_context,
+                fixture_transport=MockTransport(partial(grant.forward, binding.tag)),
+                fixture_workspace=workspace,
+            )
+            create = _fixture_create(
+                inspection,
+                binding,
+                shard,
+                batch_remote_id,
+                adapter,
+                waiting=waiting,
+                bound=bound,
+            )
+
+        if create is not None and create.receipt is None:
+            return "partial"
+        require_sdk()
+        budget.read_ready()
+        session = AnthropicBatchSession(
+            run_id, root, adapter, budget, fault, _reserved_ownership=ownership
+        )
+        with session:
+            try:
+                if create is None:
+                    if not bound:
+                        put(
+                            session.repository,
+                            run_id,
+                            binding,
+                            reference=_FIXTURE_BINDING,
+                        )
+                    session.open_sources(None, False)
+                    await session.submit()
+                    return (
+                        "ok"
+                        if session.accepted_submission(shard.shard_id)
+                        else "partial"
+                    )
+                receipt = create.receipt
+                assert receipt is not None
+                if not create.projected:
+                    budget.reconcile_step()
+                    session.accept_receipt(create.intent, receipt)
+                accepted = tuple(islice(session.accepted_jobs(), 2))
+                if (
+                    len(accepted) != 1
+                    or accepted[0][0] != shard
+                    or session.accepted_create(accepted[0][1])
+                    != (create.intent, receipt)
+                ):
+                    raise IntegrityError(
+                        "Anthropic fixture waiter requires the original accepted job"
+                    )
+                outcome = await session.wait_collect(None, False)
+                if (
+                    outcome == "ok"
+                    and detail(
+                        session.repository, run_id, manifest.batch_shard_count
+                    ).recovery_required
+                ):
+                    return "partial"
+                return outcome
+            except BatchEvidenceWithheld:
+                return "partial"
+            except asyncio.CancelledError as error:
+                if waiting:
+                    budget.latch_wait_cancellation(error)
+                elif budget.external_cancelled():
+                    session.stop(remote=False)
+                raise
+            finally:
+                await _close_fixture_adapter(session)
+    except (BudgetExhausted, TimeoutError):
+        return "partial"
+    finally:
+        if ownership is not None:
+            ownership.release()

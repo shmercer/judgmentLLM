@@ -65,9 +65,13 @@ from judgmentllm.batch_models import (
     BatchLimitsV1,
     BatchMemberV1,
     BatchOperationIntentV1,
+    BatchOperationReceiptV1,
 )
 from judgmentllm.evidence.usage import ReportedUsageInput
-from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
+from judgmentllm.execution.anthropic_batch import (
+    AnthropicBatchSession,
+    run_bound_fixture,
+)
 from judgmentllm.execution.batch_exports import BatchAuditReportV3
 from judgmentllm.execution.native_batch import InvocationBudget
 from judgmentllm.lifecycle_models import ExecutionPlan, LifecycleError
@@ -81,7 +85,7 @@ from judgmentllm.persistence.models import (
     RunRecord,
 )
 from judgmentllm.persistence.native_batch import fact, read_reference
-from judgmentllm.persistence.ownership import ExecutorOwnership
+from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
 from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
     RegistrySnapshotChanged,
@@ -93,9 +97,14 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     parse_executable_manifest,
 )
-from judgmentllm.providers.anthropic_batch import AcceptedJob, AnthropicBatchAdapter
+from judgmentllm.preparation.session import PreparedRun
+from judgmentllm.providers.anthropic_batch import (
+    AcceptedJob,
+    AnthropicBatchAdapter,
+    _FixtureWorkspace,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.providers.anthropic_batch_response import ScreenedAnthropicBatchRowV1
-from judgmentllm.providers.batch_protocol import BatchAdapter
+from judgmentllm.providers.batch_protocol import BatchAdapter, BatchEvidenceWithheld
 from judgmentllm.results import RubricResult
 from scripts.anthropic_batch_fixture import (
     PRIVATE,
@@ -108,6 +117,8 @@ from scripts.anthropic_batch_fixture import (
 )
 
 _SOURCE_CURSORS = "kind='cursor' AND json_extract(record_json,'$.position') IS NOT NULL"
+_BOUND_KEY = "synthetic-anthropic-carrier-alpha-key"
+_BOUND_SCOPE = "synthetic-anthropic-workspace-alpha"
 
 
 def records(
@@ -133,25 +144,57 @@ def member_receipts(repo: Repository) -> list[AnthropicBatchMemberReceiptV1]:
     ]
 
 
-def ready(root: Path, *, capture: str = "full", count: int = 2) -> Service:
+def ready(
+    root: Path, *, capture: str = "full", count: int = 2, poll: bool = True
+) -> Service:
     config = write_case(root, capture=capture, count=count)
     prepare_batch(config, store=root / "store", run_id="001")
     service = Service(root / "service.sqlite")
     with installed(service):
         assert submit_batch("001", store=root / "store").outcome == "ok"
-        assert poll_batch("001", store=root / "store").outcome == "ok"
+        if poll:
+            assert poll_batch("001", store=root / "store").outcome == "ok"
     return service
 
 
+async def _fixture_wait(
+    service: Service, store: Path, options: BatchControlOptionsV1
+) -> tuple[str, bool, bool]:
+    from judgmentllm import native_batch
+
+    budget = InvocationBudget(options, waiting=True)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        artifacts = ArtifactStore(repo.run_directory("001"), create=False)
+        manifest = parse_executable_manifest(
+            artifacts.read(repo.get_manifest("001").artifact)
+        )
+        assert isinstance(manifest, ExecutableRunManifestV14)
+    with installed(service):
+        adapter = native_batch._admit_anthropic_fixture(  # pyright: ignore[reportPrivateUsage]
+            manifest.batch_context
+        )
+        session = AnthropicBatchSession("001", store, adapter, budget)
+        with session:
+            try:
+                outcome = await session.wait_collect(
+                    spec=None, use_frozen_snapshot=False
+                )
+            finally:
+                await budget.close_reader(adapter)
+            return outcome, session.selection_pending, session.collection_budget_unfit
+
+
 @contextmanager
-def restore_batch_store(store: Path) -> Generator[None, None, None]:
+def restore_batch_store(
+    store: Path, *, damaged_name: str = "damaged-store"
+) -> Generator[None, None, None]:
     # The fixture is quiescent here, with all repository handles closed.
     backup = store.with_name("intact-store")
     shutil.copytree(store, backup)
     try:
         yield
     finally:
-        store.rename(store.with_name("damaged-store"))
+        store.rename(store.with_name(damaged_name))
         backup.rename(store)
 
 
@@ -2932,6 +2975,7 @@ def test_remote_derivative_and_credential_echo_cannot_enter_the_store(
 def child(root: Path, action: str, fault: str = "") -> subprocess.CompletedProcess[str]:
     repo = Path(__file__).resolve().parents[1]
     env = {
+        "HOME": str(root),
         "PATH": os.defpath,
         "PYTHONPATH": os.pathsep.join((str(repo), str(repo / "src"))),
         "TMPDIR": str(root),
@@ -2958,6 +3002,17 @@ if action == 'status':
 def fault(stage, identity):
     if stage == selected:
         os._exit(77)
+if action == 'bound-submit':
+    import asyncio
+    from judgmentllm.batch_models import BatchControlOptionsV1
+    from judgmentllm.execution.anthropic_batch import run_bound_fixture
+    service = Service(root / 'service.sqlite')
+    with installed(service):
+        print(asyncio.run(run_bound_fixture(
+            '001', root / 'store', service.grant('001', 'alpha'), BatchControlOptionsV1(),
+            waiting=False, fault=fault,
+        )))
+    sys.exit(0)
 with installed(Service(root / 'service.sqlite')):
     result = {'submit': submit_batch, 'collect': collect_batch, 'resume': resume_batch, 'cancel': cancel_batch, 'poll': poll_batch}[action]('001', store=root / 'store', _fault=fault)
     print(result.model_dump_json())
@@ -3072,6 +3127,481 @@ def test_named_receipt_survives_death_before_sql(
         if receipt_kind == "member":
             assert proof in receipts
     assert_private(tmp_path)
+
+
+def _bound_fixture(
+    service: Service,
+    store: Path,
+    *,
+    waiting: bool,
+    workspace: _FixtureWorkspace = "alpha",
+    run_id: str = "001",
+    options: BatchControlOptionsV1 | None = None,
+) -> str:
+    with installed(service):
+        return asyncio.run(
+            run_bound_fixture(
+                run_id,
+                store,
+                service.grant(run_id, workspace),
+                options if options is not None else BatchControlOptionsV1(),
+                waiting=waiting,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "fault", ["duplicate-bearer", "duplicate-version", "routing-header", "error-echo"]
+)
+def test_synthetic_carrier_guards_hidden_prelude_and_evidence(
+    tmp_path: Path,
+    fault: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from httpx2 import Headers, Request, Response
+
+    from scripts import anthropic_batch_fixture
+
+    store = tmp_path / "store"
+    prepare_batch(
+        write_case(tmp_path, capture="full", count=1), store=store, run_id="001"
+    )
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    service.set("request_id", "req_" + _BOUND_SCOPE)
+    echo = canonical_bytes(
+        {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": _BOUND_KEY + _BOUND_SCOPE,
+            },
+        }
+    )
+    with caplog.at_level(logging.DEBUG):
+        if fault == "error-echo":
+            service.set("reject", True)
+            monkeypatch.setattr(anthropic_batch_fixture, "REJECTION", echo)
+            assert _bound_fixture(service, store, waiting=False) == "partial"
+            assert _bound_fixture(service, store, waiting=True) == "partial"
+            assert service.events() == [("POST", BATCH_PATH), ("CLOSE", BATCH_PATH)]
+            header, completion = records(tmp_path)
+            assert header["request_id"] is None
+            assert (
+                completion["disposition"] == "withheld" and completion["body"] is None
+            )
+        else:
+            assert _bound_fixture(service, store, waiting=False) == "ok"
+            original = AnthropicBatchAdapter._forward  # pyright: ignore[reportPrivateUsage]
+            rejected = 0
+
+            async def inject(
+                adapter: AnthropicBatchAdapter,
+                http: Any,
+                delegate: Any,
+                request: Request,
+            ) -> Response:
+                nonlocal rejected
+                calls = adapter._calls.get()  # pyright: ignore[reportPrivateUsage]
+                assert calls
+                if calls[0].stage == "results_prelude":
+                    rejected += 1
+                    extra = {
+                        "duplicate-bearer": (
+                            b"authorization",
+                            ("Bearer " + _BOUND_KEY).encode(),
+                        ),
+                        "duplicate-version": (b"anthropic-version", b"2026-10-21"),
+                        "routing-header": (
+                            b"anthropic-workspace-id",
+                            _BOUND_SCOPE.encode(),
+                        ),
+                    }[fault]
+                    request.headers = Headers([*request.headers.raw, extra])
+                return await original(adapter, http, delegate, request)
+
+            monkeypatch.setattr(AnthropicBatchAdapter, "_forward", inject)
+            with pytest.raises(
+                IntegrityError, match="SDK request differs from the admitted wire"
+            ):
+                _bound_fixture(service, store, waiting=True)
+            assert rejected == 1
+            assert service.events() == [
+                ("POST", BATCH_PATH),
+                ("GET", BATCH_PATH + "/msgbatch_1"),
+            ]
+            assert all(record["request_id"] is None for record in records(tmp_path))
+    assert _BOUND_KEY not in caplog.text and _BOUND_SCOPE not in caplog.text
+    assert_private(tmp_path, extra=(_BOUND_KEY.encode(), _BOUND_SCOPE.encode(), echo))
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_synthetic_carrier_recovers_only_named_create_under_original_grant(
+    tmp_path: Path, capture: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(
+        write_case(tmp_path, capture=capture, count=1), store=store, run_id="001"
+    )
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    other_service = Service(tmp_path / "other-service.sqlite")
+    other_service.enroll(store, "001", "alpha")
+    stopped = child(tmp_path, "bound-submit", "after_batch_operation_receipt")
+    assert stopped.returncode == 77, stopped.stderr
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        batch = repo.run_directory("001") / "batch"
+        (path,) = (batch / "operations").glob("*.json")
+        named = path.read_bytes()
+        bound = (batch / "carrier-binding.json").read_bytes()
+        assert not repo.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE kind='operation'"
+        ).fetchone()
+    assert service.events() == [("POST", BATCH_PATH)]
+    before = {path: path.read_bytes() for path in store.rglob("*") if path.is_file()}
+
+    calls = 0
+    enrollment = service.enrollment
+
+    def deny_second(
+        run_id: str, manifest_sha: str
+    ) -> tuple[_FixtureWorkspace, str] | None:
+        nonlocal calls
+        calls += 1
+        with ReadOnlyRepository(store, preserve_files=True) as repo:
+            assert executor_is_active(repo, run_id) is (calls == 2)
+        return enrollment(run_id, manifest_sha) if calls == 1 else None
+
+    with patch(
+        "judgmentllm.execution.anthropic_batch.Repository",
+        side_effect=AssertionError("denied preflight opened the writer"),
+    ):
+        with pytest.raises(IntegrityError, match="fixture enrollment differs"):
+            _bound_fixture(service, store, waiting=True, workspace="beta")
+        with pytest.raises(IntegrityError, match="fixture binding differs"):
+            _bound_fixture(other_service, store, waiting=True)
+        assert other_service.events() == []
+        with (
+            patch.object(service, "enrollment", side_effect=deny_second),
+            pytest.raises(IntegrityError, match="fixture enrollment differs"),
+        ):
+            _bound_fixture(service, store, waiting=True)
+        assert calls == 2
+        assert {path: path.read_bytes() for path in before} == before
+
+        with restore_batch_store(store):
+            unsafe_receipt = canonical_bytes(
+                dict(json.loads(named), remote_id="msgbatch_" + _BOUND_SCOPE)
+            )
+            path.write_bytes(unsafe_receipt)
+
+            def screened_digest(raw: bytes) -> str:
+                assert raw != unsafe_receipt
+                return bytes_digest(raw)
+
+            with (
+                patch(
+                    "judgmentllm.execution.anthropic_batch.bytes_digest",
+                    screened_digest,
+                ),
+                pytest.raises(
+                    BatchEvidenceWithheld,
+                    match="unsafe Anthropic Batch fixture evidence",
+                ),
+            ):
+                _bound_fixture(service, store, waiting=True)
+
+        with restore_batch_store(store, damaged_name="extra-shard-store"):
+            with closing(sqlite3.connect(store / "registry.sqlite3")) as db, db:
+                db.execute(
+                    "INSERT INTO batches(run_id,batch_uid,provider,mode,membership_sha256,created_at) "
+                    "SELECT run_id,'extra-shard',provider,mode,membership_sha256,created_at "
+                    "FROM batches WHERE run_id='001'"
+                )
+            with pytest.raises(
+                IntegrityError, match="requires exactly one sealed shard"
+            ):
+                _bound_fixture(service, store, waiting=True)
+    assert service.events() == [("POST", BATCH_PATH)]
+    assert {path: path.read_bytes() for path in before} == before
+
+    original = AnthropicBatchSession.accept_receipt
+    projected: list[bytes] = []
+
+    def observe(
+        session: AnthropicBatchSession,
+        intent: BatchOperationIntentV1,
+        receipt: BatchOperationReceiptV1,
+    ) -> None:
+        assert executor_is_active(session.repository, "001") is True
+        projected.append(canonical_bytes(receipt))
+        original(session, intent, receipt)
+
+    monkeypatch.setattr(AnthropicBatchSession, "accept_receipt", observe)
+    assert _bound_fixture(service, store, waiting=True) == "ok"
+    settled = service.events()
+    assert _bound_fixture(service, store, waiting=True) == "ok"
+    assert service.events() == settled
+    assert projected == [named]
+    assert (
+        path.read_bytes() == named
+        and (batch / "carrier-binding.json").read_bytes() == bound
+    )
+    job = BATCH_PATH + "/msgbatch_1"
+    assert [event for event in settled if event[0] in ("POST", "GET")] == [
+        ("POST", BATCH_PATH),
+        ("GET", job),
+        ("GET", job),
+        ("GET", job + "/results"),
+        ("GET", job),
+    ]
+    with ReadOnlyRepository(store) as repo:
+        assert repo.summary("001").successful_results == 2
+        (receipt,) = member_receipts(repo)
+        assert (receipt.usage.input_tokens, receipt.usage.output_tokens) == (7, 3)
+    assert records(tmp_path, _SOURCE_CURSORS)[-1]["exhausted"] is True
+    assert_private(tmp_path, extra=(_BOUND_KEY.encode(), _BOUND_SCOPE.encode()))
+
+
+def test_synthetic_carrier_refuses_named_job_owned_by_another_grant(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    config = write_case(tmp_path, capture="full", count=1)
+    service = Service(tmp_path / "service.sqlite")
+    for run_id in ("001", "002"):
+        prepare_batch(config, store=store, run_id=run_id)
+        service.enroll(store, run_id, "alpha")
+    assert _bound_fixture(service, store, waiting=False) == "ok"
+    service.set("duplicate_create_id", 1)
+    assert _bound_fixture(service, store, waiting=False, run_id="002") == "ok"
+    job = BATCH_PATH + "/msgbatch_1"
+    assert (
+        _bound_fixture(
+            service,
+            store,
+            waiting=True,
+            run_id="002",
+            options=BatchControlOptionsV1(max_polls=1),
+        )
+        == "partial"
+    )
+    assert service.events() == [
+        ("POST", BATCH_PATH),
+        ("POST", BATCH_PATH),
+        ("GET", job),
+    ]
+    with ReadOnlyRepository(store) as repo:
+        assert repo.summary("002").results == 0
+        header = repo.connection.execute(
+            "SELECT json_extract(record_json, '$.http_status') FROM batch_facts "
+            "WHERE run_id='002' AND json_extract(record_json, '$.stage')='poll' "
+            "AND json_extract(record_json, '$.phase')='headers'"
+        ).fetchall()
+        assert [row[0] for row in header] == [404]
+    assert _bound_fixture(service, store, waiting=True) == "ok"
+    assert service.events().count(("GET", job + "/results")) == 1
+
+
+def test_synthetic_carrier_refuses_create_when_only_named_receipt_remains(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(
+        write_case(tmp_path, capture="minimal", count=1), store=store, run_id="001"
+    )
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    registry = store / "registry.sqlite3"
+    backup = tmp_path / "before-create.sqlite"
+    with (
+        closing(sqlite3.connect(registry)) as live,
+        closing(sqlite3.connect(backup)) as unused,
+    ):
+        live.backup(unused)
+    assert _bound_fixture(service, store, waiting=False) == "ok"
+    with (
+        closing(sqlite3.connect(registry)) as live,
+        closing(sqlite3.connect(backup)) as unused,
+    ):
+        unused.backup(live)
+
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert not repo.connection.execute("SELECT 1 FROM batch_operations").fetchone()
+        batch = repo.run_directory("001") / "batch"
+        (receipt_path,) = (batch / "operations").glob("*.json")
+        receipt = AnthropicBatchCreateReceiptV1.model_validate_json(
+            receipt_path.read_bytes()
+        )
+        assert receipt.outcome == "accepted" and receipt.remote_id == "msgbatch_1"
+    before = {path: path.read_bytes() for path in store.rglob("*") if path.is_file()}
+    with (
+        patch("judgmentllm.execution.anthropic_batch.Repository") as writer,
+        pytest.raises(IntegrityError, match="create already has a named receipt"),
+    ):
+        _bound_fixture(service, store, waiting=False)
+    writer.assert_not_called()
+    assert {path: path.read_bytes() for path in before} == before
+    assert service.events() == [("POST", BATCH_PATH)]
+
+
+def test_synthetic_carrier_clean_eof_keeps_missing_members_partial(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(
+        write_case(tmp_path, capture="minimal", count=2), store=store, run_id="001"
+    )
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    service.set("missing", True)
+    assert _bound_fixture(service, store, waiting=False) == "ok"
+    assert _bound_fixture(service, store, waiting=True) == "partial"
+    cursor = records(tmp_path, _SOURCE_CURSORS)[-1]
+    assert cursor["position"] == 1 and cursor["exhausted"]
+    detail = get_batch_status("001", store=store).batch
+    assert detail.recovery_required and detail.missing_members == 1
+    service = Service(service.path)
+    events = service.events()
+    assert _bound_fixture(service, store, waiting=True) == "partial"
+    assert service.events() == events
+    with ReadOnlyRepository(store) as repo:
+        (receipt,) = member_receipts(repo)
+        assert (receipt.usage.input_tokens, receipt.usage.output_tokens) == (7, 3)
+
+
+@pytest.mark.parametrize(
+    ("waiting", "cancel"),
+    [
+        pytest.param(True, False, id="wait-close-fails"),
+        pytest.param(True, True, id="wait-cancelled"),
+        pytest.param(False, True, id="create-cancelled"),
+    ],
+)
+def test_synthetic_carrier_attempts_every_cleanup_and_preserves_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waiting: bool, cancel: bool
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(
+        write_case(tmp_path, capture="full", count=1), store=store, run_id="001"
+    )
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    if waiting:
+        assert _bound_fixture(service, store, waiting=False) == "ok"
+
+    calls: list[str] = []
+    owner_repository: Repository | None = None
+    original_adapter = AnthropicBatchAdapter.aclose
+    original_prepared = PreparedRun.close
+    original_owner = Repository.clear_owner
+    original_repository = Repository.close
+
+    def close_sources(prepared: PreparedRun) -> None:
+        calls.append("sources")
+        original_prepared(prepared)
+        raise OSError("synthetic source cleanup failed")
+
+    def clear_owner(repository: Repository, run_id: str, token: str) -> None:
+        nonlocal owner_repository
+        owner_repository = repository
+        calls.append("ownership")
+        original_owner(repository, run_id, token)
+        raise OSError("synthetic ownership cleanup failed")
+
+    def close_repository(repository: Repository) -> None:
+        if repository is owner_repository:
+            calls.append("repository")
+        original_repository(repository)
+
+    async def run() -> None:
+        closing_adapter, release = asyncio.Event(), asyncio.Event()
+
+        async def close_adapter(adapter: AnthropicBatchAdapter) -> None:
+            calls.append("adapter")
+            await original_adapter(adapter)
+            closing_adapter.set()
+            if cancel:
+                await release.wait()
+            raise OSError("synthetic adapter cleanup failed")
+
+        monkeypatch.setattr(AnthropicBatchAdapter, "aclose", close_adapter)
+        invocation = run_bound_fixture(
+            "001",
+            store,
+            service.grant("001", "alpha"),
+            BatchControlOptionsV1(),
+            waiting=waiting,
+        )
+        if not cancel:
+            with pytest.raises(OSError, match="synthetic ownership cleanup failed"):
+                await invocation
+            return
+        task = asyncio.create_task(invocation)
+        try:
+            await asyncio.wait_for(closing_adapter.wait(), timeout=5)
+            assert task.cancel("caller cancelled the synthetic carrier")
+            await asyncio.sleep(0)
+            assert not task.done()
+            with ReadOnlyRepository(store, preserve_files=True) as repo:
+                assert executor_is_active(repo, "001") is True
+            release.set()
+            with pytest.raises(
+                asyncio.CancelledError, match="caller cancelled the synthetic carrier"
+            ):
+                await task
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    monkeypatch.setattr(PreparedRun, "close", close_sources)
+    monkeypatch.setattr(Repository, "clear_owner", clear_owner)
+    monkeypatch.setattr(Repository, "close", close_repository)
+    with installed(service):
+        asyncio.run(run())
+    assert calls == ["adapter", "sources", "ownership", "repository"]
+    with ReadOnlyRepository(store) as repo:
+        assert executor_is_active(repo, "001") is False
+        assert repo.get_owner("001") is None
+
+
+def test_synthetic_carrier_rejects_index_ordinal_drift_before_writer(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(
+        write_case(tmp_path, capture="minimal", count=1), store=store, run_id="001"
+    )
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    stopped = child(tmp_path, "bound-submit", "after_batch_operation_receipt")
+    assert stopped.returncode == 77, stopped.stderr
+    assert service.events() == [("POST", BATCH_PATH)]
+
+    corrupt_row(
+        store,
+        "batch_preparations",
+        "UPDATE batch_preparations SET ordinal=1 WHERE run_id=? AND ordinal=0",
+        ("001",),
+    )
+    before = {path: path.read_bytes() for path in store.rglob("*") if path.is_file()}
+    with (
+        patch("judgmentllm.execution.anthropic_batch.Repository") as writer,
+        patch.object(Repository, "set_owner") as publish_owner,
+        patch.object(AnthropicBatchSession, "accept_receipt") as project,
+        pytest.raises(IntegrityError, match="shard index differs from its receipt"),
+    ):
+        _bound_fixture(service, store, waiting=True)
+    writer.assert_not_called()
+    publish_owner.assert_not_called()
+    project.assert_not_called()
+    assert {
+        path: path.read_bytes() for path in store.rglob("*") if path.is_file()
+    } == before
+    assert service.events() == [("POST", BATCH_PATH)]
 
 
 def test_pending_member_receipt_withholds_misbound_replay_artifact(
@@ -6038,6 +6568,462 @@ def test_collection_reserve_boundary(
         fit
     )
     assert len(records(tmp_path, "entity_id LIKE 'anthropic-admission:%'")) == int(fit)
+
+
+@pytest.mark.parametrize("boundary", ["steps", "deadline"])
+def test_offline_wait_reuses_anthropic_ready_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    from batch_clock import batch_clock
+    from httpx2 import Request, Response
+
+    from judgmentllm.persistence.hashing import semantic_digest
+    from judgmentllm.persistence.native_batch import latest
+
+    service = ready(tmp_path, count=1, poll=False)
+    run_id, store = "001", tmp_path / "store"
+    assert service.events() == [("POST", BATCH_PATH)]
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        artifacts = ArtifactStore(repo.run_directory(run_id), create=False)
+        manifest_ref = repo.get_manifest(run_id).artifact
+        (row,) = repo.connection.execute(
+            "SELECT record_json FROM batch_prepared_members WHERE run_id=?", (run_id,)
+        ).fetchall()
+        member = BatchMemberV1.model_validate_json(row[0])
+        submission = repo.get_submission_for_attempt(run_id, member.attempt_id)
+        assert submission is not None and submission.certainty == "accepted"
+        assert submission.batch_uid == member.shard_id
+        submission_id = submission.submission_id
+        create_ref = AnthropicBatchSession.receipt_reference(submission_id)
+        create = read_reference(repo, run_id, create_ref, AnthropicBatchCreateReceiptV1)
+        assert create is not None
+        assert (create.instance_id, create.remote_id) == (submission_id, "msgbatch_1")
+        assert create.remote_id == submission.remote_id
+    create_bytes = canonical_bytes(create)
+    create_path = artifacts.reference_path(create_ref)
+    ready_ref = f"batch/anthropic-terminal/{submission_id}.json"
+    ready_key = (run_id, f"anthropic-ready:{submission_id}")
+    ready_path = artifacts.reference_path(ready_ref)
+    assert not ready_path.exists()
+    job_path = f"{BATCH_PATH}/{create.remote_id}"
+    options = BatchControlOptionsV1(
+        max_polls=1, max_io_steps=582 if boundary == "steps" else 1024
+    )
+
+    async def first_wait() -> tuple[str, bool, bool]:
+        if boundary == "steps":
+            # The buffered poll spends two steps. Selection, stream entry and
+            # the hidden prelude spend three more, leaving 577 of 578 required.
+            return await _fixture_wait(service, store, options)
+        original_request = service.request
+        job_reads = 0
+        with batch_clock(monkeypatch) as clock, monkeypatch.context() as timing:
+
+            async def expire_after_prelude(request: Request) -> Response:
+                nonlocal job_reads
+                response = await original_request(request)
+                if request.method == "GET" and request.url.path == job_path:
+                    assert response.is_stream_consumed
+                    job_reads += 1
+                    if job_reads == 2:
+                        clock.advance(6)
+                return response
+
+            timing.setattr(service, "request", expire_after_prelude)
+            result = await _fixture_wait(
+                service, store, options.model_copy(update={"deadline_seconds": 5})
+            )
+            (budget,) = clock.budgets
+            assert job_reads == 2 and budget.closed and clock.now >= budget.deadline
+            return result
+
+    assert asyncio.run(first_wait()) == ("partial", True, boundary == "steps")
+    partial_events = [("POST", BATCH_PATH), ("GET", job_path), ("GET", job_path)]
+    assert service.events() == partial_events
+    admission_where = "entity_id LIKE 'anthropic-admission:%'"
+    assert not records(tmp_path, admission_where)
+    assert not records(tmp_path, _SOURCE_CURSORS)
+    assert create_path.read_bytes() == create_bytes
+    ready_bytes = ready_path.read_bytes()
+    ready_query = (
+        "SELECT receipt_sha256,record_json FROM batch_facts "
+        "WHERE run_id=? AND kind='cursor' AND entity_id=?"
+    )
+    projection = (bytes_digest(ready_bytes), ready_bytes.decode())
+    source = batch_source_id(manifest_ref.sha256, member.shard_id, submission_id)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert repo.get_submission(run_id, submission_id) == submission
+        projected_create = latest(
+            repo,
+            run_id,
+            "operation",
+            submission_id,
+            AnthropicBatchCreateReceiptV1,
+            require_retained=True,
+        )
+        assert projected_create == create
+        pinned = read_reference(repo, run_id, ready_ref, AnthropicBatchReadyV1)
+        assert pinned is not None
+        assert [
+            tuple(row) for row in repo.connection.execute(ready_query, ready_key)
+        ] == [projection]
+        assert (pinned.receipt_sha256, pinned.manifest_sha256, pinned.shard_id) == (
+            bytes_digest(create_bytes),
+            manifest_ref.sha256,
+            member.shard_id,
+        )
+        assert pinned.source_id == source
+        assert (pinned.status.submission_id, pinned.status.remote_id) == (
+            submission_id,
+            create.remote_id,
+        )
+        assert (pinned.status.created_at, pinned.status.expires_at) == (
+            create.created_at,
+            create.expires_at,
+        )
+        assert pinned.status.provider_state == "ended"
+        assert pinned.status.counts.succeeded == 1
+        assert pinned.status.results_url == f"{BATCH_ORIGIN}{job_path}/results"
+        assert not member_receipts(repo) and repo.summary(run_id).results == 0
+        assert repo.connection.execute("SELECT 1 FROM observations").fetchone() is None
+
+    original_iter = Parts.__aiter__
+
+    async def observe_eof(stream: Parts) -> AsyncIterator[bytes]:
+        async for block in original_iter(stream):
+            yield block
+        if stream.path == "/results":
+            stream.service.record("EOF", stream.path)
+
+    with monkeypatch.context() as wire:
+        wire.setattr(Parts, "__aiter__", observe_eof)
+        complete = asyncio.run(_fixture_wait(Service(service.path), store, options))
+    assert complete == ("ok", False, False)
+    assert service.events() == partial_events + [
+        ("GET", job_path),
+        ("GET", job_path + "/results"),
+        ("EOF", "/results"),
+        ("CLOSE", "/results"),
+        ("GET", job_path),
+    ]
+    assert create_path.read_bytes() == create_bytes
+    assert ready_path.read_bytes() == ready_bytes
+    assert len(records(tmp_path, admission_where)) == 1
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert repo.get_submission(run_id, submission_id) == submission.model_copy(
+            update={"state": "resolved"}
+        )
+        assert [
+            tuple(row) for row in repo.connection.execute(ready_query, ready_key)
+        ] == [projection]
+        (receipt,) = member_receipts(repo)
+        named_receipt = read_reference(
+            repo,
+            run_id,
+            f"batch/members/{member.member_key}.json",
+            AnthropicBatchMemberReceiptV1,
+        )
+        assert named_receipt == receipt
+        assert (receipt.member_key, receipt.source_id, receipt.source_position) == (
+            member.member_key,
+            source,
+            0,
+        )
+        assert (
+            receipt.identity.run_id,
+            receipt.identity.submission_id,
+            receipt.identity.request_uid,
+            receipt.identity.attempt_id,
+        ) == (run_id, submission_id, member.request_uid, member.attempt_id)
+        (observation,) = repo.connection.execute(
+            "SELECT observation_id,submission_id,attempt_id,raw_sha256 "
+            "FROM observations WHERE run_id=?",
+            (run_id,),
+        ).fetchall()
+        row_digest = bytes_digest(artifacts.read(receipt.retained))
+        assert tuple(observation) == (
+            receipt.identity.observation_id,
+            submission_id,
+            member.attempt_id,
+            row_digest,
+        )
+        usage = receipt.usage
+        assert (usage.input_tokens, usage.output_tokens) == (7, 3)
+        assert usage.total_tokens is None and usage.reported_cost is None
+        cursor = BatchCursorV1(
+            run_id=run_id,
+            submission_id=submission_id,
+            source_id=source,
+            position=1,
+            prefix_sha256=semantic_digest(
+                "batch-result-prefix-step-v1",
+                [semantic_digest("anthropic-batch-prefix-v1", [source]), 0, row_digest],
+            ),
+            exhausted=True,
+        )
+        saved_cursor = latest(
+            repo, run_id, "cursor", source, BatchCursorV1, require_retained=True
+        )
+        assert saved_cursor == cursor
+        results = list(repo.iter_results(run_id))
+        assert len(results) == 2
+        assert {result.trait_id for result in results} == {"01", "02"}
+        assert {
+            (result.request_uid, result.attempt_id, result.status) for result in results
+        } == {(member.request_uid, member.attempt_id, "complete")}
+    frontier, exhausted = records(tmp_path, _SOURCE_CURSORS)
+    assert BatchCursorV1.model_validate(frontier) == cursor.model_copy(
+        update={"exhausted": False}
+    )
+    assert BatchCursorV1.model_validate(exhausted) == cursor
+
+
+def test_offline_wait_recovers_named_ready_before_poll(tmp_path: Path) -> None:
+    service, create_record = _pending_terminal_receipt(tmp_path)
+    store = tmp_path / "store"
+    create = AnthropicBatchCreateReceiptV1.model_validate(create_record)
+    reference = f"batch/anthropic-terminal/{create.instance_id}.json"
+    projection = "kind='cursor' AND entity_id LIKE 'anthropic-ready:%'"
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        pinned = read_reference(repo, "001", reference, AnthropicBatchReadyV1)
+        assert pinned is not None and pinned.status.remote_id == create.remote_id
+        assert pinned.receipt_sha256 == bytes_digest(canonical_bytes(create))
+        path = ArtifactStore(repo.run_directory("001"), create=False).reference_path(
+            reference
+        )
+        ready_bytes = path.read_bytes()
+    assert not records(tmp_path, projection)
+
+    before = service.events()
+    job_path = f"{BATCH_PATH}/{create.remote_id}"
+    assert before == [("POST", BATCH_PATH), ("GET", job_path)]
+    diagnostics = len(records(tmp_path))
+    reopened = Service(service.path)
+    outcome, _, _ = asyncio.run(
+        _fixture_wait(reopened, store, BatchControlOptionsV1(max_polls=1))
+    )
+    assert outcome == "ok"
+    assert reopened.events() == before + [
+        ("GET", job_path),
+        ("GET", job_path + "/results"),
+        ("CLOSE", "/results"),
+        ("GET", job_path),
+    ]
+    assert [
+        row["stage"]
+        for row in records(tmp_path)[diagnostics:]
+        if row["phase"] == "completion"
+    ] == ["results_prelude", "results_content", "results_confirmation"]
+    assert path.read_bytes() == ready_bytes
+    (projected,) = records(tmp_path, projection)
+    assert canonical_bytes(projected) == ready_bytes
+    assert records(tmp_path, "kind='operation'") == [create_record]
+
+
+def test_offline_wait_stops_on_durable_conflict(tmp_path: Path) -> None:
+    from judgmentllm.batch_models import AnthropicBatchAdmissionV1, BatchDiagnosticV1
+    from judgmentllm.persistence.native_batch import latest
+
+    service = ready(tmp_path, count=1, poll=False)
+    store = tmp_path / "store"
+    (record,) = records(tmp_path, "kind='operation'")
+    create = AnthropicBatchCreateReceiptV1.model_validate(record)
+    service.set("time_drift", "created_at")
+    options = BatchControlOptionsV1(max_polls=2)
+    error = "^Anthropic Batch wait found a durable source conflict$"
+    with pytest.raises(IntegrityError, match=error):
+        asyncio.run(_fixture_wait(service, store, options))
+
+    events = [("POST", BATCH_PATH), ("GET", f"{BATCH_PATH}/{create.remote_id}")]
+    assert service.events() == events
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        submission = repo.get_submission("001", create.instance_id)
+        assert submission.batch_uid is not None
+        source = batch_source_id(
+            repo.get_manifest("001").artifact.sha256,
+            submission.batch_uid,
+            submission.submission_id,
+        )
+        conflict = latest(
+            repo,
+            "001",
+            "conflict",
+            submission.submission_id,
+            BatchDiagnosticV1,
+            require_retained=True,
+        )
+        assert conflict is not None and conflict.code == "conflicting_terminal"
+        admission = latest(
+            repo,
+            "001",
+            "cursor",
+            f"anthropic-admission:{source}",
+            AnthropicBatchAdmissionV1,
+            require_retained=True,
+        )
+        assert admission is not None and admission.code == "source_conflict"
+        status = latest(
+            repo, "001", "status", submission.submission_id, AnthropicBatchStatusV1
+        )
+        assert status is None or status.state == "running"
+
+    reopened = Service(service.path)
+    reopened.set("time_drift", None)
+    with pytest.raises(IntegrityError, match=error):
+        asyncio.run(_fixture_wait(reopened, store, options))
+    assert reopened.events() == events
+    assert not records(tmp_path, "entity_id LIKE 'anthropic-ready:%'")
+    assert not records(tmp_path, _SOURCE_CURSORS)
+
+
+def test_offline_wait_stops_on_interrupted_archive_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.batch_models import AnthropicBatchAdmissionV1
+    from judgmentllm.evidence._base import EvidenceModel
+    from judgmentllm.persistence.native_batch import latest
+
+    class ArchiveCut(BaseException):
+        pass
+
+    service = ready(tmp_path, count=1, poll=False)
+    store = tmp_path / "store"
+    (record,) = records(tmp_path, "kind='operation'")
+    create = AnthropicBatchCreateReceiptV1.model_validate(record)
+    service.set("archived", True)
+    options = BatchControlOptionsV1(max_polls=2)
+    write_fact = AnthropicBatchSession.write_fact
+
+    def cut_before_status(
+        session: AnthropicBatchSession, kind: str, entity: str, model: EvidenceModel
+    ) -> None:
+        if (
+            kind == "status"
+            and isinstance(model, AnthropicBatchStatusV1)
+            and model.archived_at is not None
+        ):
+            assert entity == create.instance_id
+            raise ArchiveCut
+        write_fact(session, kind, entity, model)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(AnthropicBatchSession, "write_fact", cut_before_status)
+        with pytest.raises(ArchiveCut):
+            asyncio.run(_fixture_wait(service, store, options))
+
+    events = [("POST", BATCH_PATH), ("GET", f"{BATCH_PATH}/{create.remote_id}")]
+    assert service.events() == events
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        submission = repo.get_submission("001", create.instance_id)
+        assert submission.batch_uid is not None
+        source = batch_source_id(
+            repo.get_manifest("001").artifact.sha256,
+            submission.batch_uid,
+            submission.submission_id,
+        )
+        admission = latest(
+            repo,
+            "001",
+            "cursor",
+            f"anthropic-admission:{source}",
+            AnthropicBatchAdmissionV1,
+            require_retained=True,
+        )
+        assert admission is not None and admission.code == "source_unavailable"
+        assert (
+            latest(repo, "001", "status", create.instance_id, AnthropicBatchStatusV1)
+            is None
+        )
+
+    retained = records(tmp_path, "1=1")
+    reopened = Service(service.path)
+    reopened.set("archived", False)
+    with pytest.raises(
+        IntegrityError, match="^Anthropic Batch wait found a durable source failure$"
+    ):
+        asyncio.run(_fixture_wait(reopened, store, options))
+    assert reopened.events() == events
+    assert records(tmp_path, "1=1") == retained
+    assert not records(tmp_path, _SOURCE_CURSORS)
+
+
+def test_offline_wait_cancellation_wins_over_stream_close_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from anthropic import AsyncAPIResponse
+    from anthropic._response import AsyncResponseContextManager
+
+    from judgmentllm.persistence.ownership import executor_is_active
+
+    service = ready(tmp_path, count=1)
+    store = tmp_path / "store"
+    before = service.events()
+    job_path = f"{BATCH_PATH}/msgbatch_1"
+    context_type = cast(
+        type[AsyncResponseContextManager[AsyncAPIResponse[object]]],
+        AsyncResponseContextManager,
+    )
+    original_exit = context_type.__aexit__
+
+    async def cancel_during_close() -> None:
+        closing, release = asyncio.Event(), asyncio.Event()
+
+        async def fail_close(
+            context: AsyncResponseContextManager[AsyncAPIResponse[object]],
+            exc_type: type[BaseException] | None,
+            exc: BaseException | None,
+            traceback: TracebackType | None,
+        ) -> None:
+            await original_exit(context, exc_type, exc, traceback)
+            closing.set()
+            await release.wait()
+            raise OSError("synthetic SDK results-context close failure")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(context_type, "__aexit__", fail_close)
+            options = BatchControlOptionsV1(max_polls=1, max_result_rows=1)
+            task = asyncio.create_task(_fixture_wait(service, store, options))
+            try:
+                await asyncio.wait_for(closing.wait(), timeout=5)
+                assert task.cancel("caller cancelled the Anthropic wait")
+                await asyncio.sleep(0)
+                assert not task.done()
+                with ReadOnlyRepository(store, preserve_files=True) as repo:
+                    assert executor_is_active(repo, "001") is True
+                release.set()
+                done, _ = await asyncio.wait({task}, timeout=5)
+                assert task in done
+                with pytest.raises(
+                    asyncio.CancelledError,
+                    match="^caller cancelled the Anthropic wait$",
+                ):
+                    await task
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(cancel_during_close())
+    assert service.events() == before + [
+        ("GET", job_path),
+        ("GET", job_path + "/results"),
+        ("CLOSE", "/results"),
+    ]
+    assert [
+        row["interruption"]
+        for row in records(tmp_path)
+        if (row["stage"], row["phase"]) == ("results_content", "completion")
+    ] == ["cleanup_failed"]
+    assert not records(tmp_path, "kind IN ('stop','cancel_all')")
+    (cursor,) = records(tmp_path, _SOURCE_CURSORS)
+    assert cursor["position"] == 1 and not cursor.get("exhausted", False)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert executor_is_active(repo, "001") is False
+        (receipt,) = member_receipts(repo)
+        assert receipt.source_id == cursor["source_id"] and receipt.source_position == 0
+        assert (receipt.usage.input_tokens, receipt.usage.output_tokens) == (7, 3)
+        assert repo.summary("001").successful_results == 2
 
 
 @pytest.mark.serial

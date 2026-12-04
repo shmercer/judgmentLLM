@@ -46,15 +46,17 @@ CONTROL_FIELDS = (
 _ERROR_TYPES = frozenset(get_args(AnthropicBatchError))
 
 
-def unsafe(raw: bytes, key: str) -> bool:
-    return _contains_credential(raw, key) or _contains_credential(raw, "sk-ant-")
+def unsafe(raw: bytes, key: str, echoes: tuple[str, ...] = ()) -> bool:
+    return any(
+        _contains_credential(raw, marker) for marker in (key, "sk-ant-", *echoes)
+    )
 
 
-def safe_id(value: object, prefix: str, key: str) -> str:
+def safe_id(value: object, prefix: str, key: str, echoes: tuple[str, ...] = ()) -> str:
     if (
         type(value) is not str
         or not re.fullmatch(re.escape(prefix) + r"[A-Za-z0-9_-]{1,160}", value)
-        or unsafe(value.encode(), key)
+        or unsafe(value.encode(), key, echoes)
     ):
         raise BatchEvidenceWithheld("unsafe Anthropic Batch identifier")
     return value
@@ -67,12 +69,13 @@ def screen_job(
     submission_id: str,
     expected_job: str | None,
     expected_count: int,
+    echoes: tuple[str, ...] = (),
 ) -> tuple[AnthropicBatchStatusV1, bytes, bool]:
     try:
-        if unsafe(raw, key):
+        if unsafe(raw, key, echoes):
             raise ValueError("unsafe job response")
         value = _mapping(decode_assessment_output(raw.decode("utf-8")))
-        job = safe_id(value.get("id"), "msgbatch_", key)
+        job = safe_id(value.get("id"), "msgbatch_", key, echoes)
         state = value.get("processing_status")
         if (
             value.get("type") != "message_batch"
@@ -170,6 +173,7 @@ def screen_row(
     key: str,
     *,
     replay: bool = False,
+    echoes: tuple[str, ...] = (),
 ) -> tuple[str, ProviderResponse, ReportedUsageInput, bytes, bool] | None:
     try:
         decoded = decode_assessment_output(raw)
@@ -178,7 +182,7 @@ def screen_row(
             return None
         raise
     try:
-        if unsafe(raw, key):
+        if unsafe(raw, key, echoes):
             return None
         row = _mapping(decoded)
         member = row.get("custom_id")
@@ -199,8 +203,8 @@ def screen_row(
             kind, outcome = "provider_error", "provider_failure"
             if outer == "succeeded" and set(result) == {"type", "message"}:
                 body = _mapping(result.get("message"))
-                remote_id = safe_id(body.get("id"), "msg_", key)
-                model = safe_id(body.get("model"), "", key)
+                remote_id = safe_id(body.get("id"), "msg_", key, echoes)
+                model = safe_id(body.get("model"), "", key, echoes)
                 kind, text, outcome = _messages_output(body)
                 try:
                     usage = _usage("messages", body.get("usage")) or usage
@@ -237,6 +241,12 @@ def screen_row(
                     provider_outcome=outcome,
                 )
             )
+        if (
+            echoes
+            and saved.assessment_text is not None
+            and unsafe(saved.assessment_text.encode("utf-8"), key, echoes)
+        ):
+            return None
         normalized = canonical_bytes(saved)
         safe = canonical_bytes(row) if exact else normalized
         response = ProviderResponse(
