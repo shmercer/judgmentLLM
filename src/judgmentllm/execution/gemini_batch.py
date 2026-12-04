@@ -80,7 +80,10 @@ from judgmentllm.providers.gemini_batch import (
     GeminiBatchAdapter,
     create_body,
 )
-from judgmentllm.providers.gemini_batch_response import screen_row
+from judgmentllm.providers.gemini_batch_response import (
+    screen_row,
+    screened_error_diagnostic,
+)
 from judgmentllm.transport import _contract  # pyright: ignore[reportPrivateUsage]
 
 FILE = "gemini-file:"
@@ -1078,6 +1081,16 @@ class GeminiBatchSession(BatchSession):
                 prepared.spec, dependency.request, presentation_version=2
             )
             self._claim(submission.submission_id)
+            if self.manifest.capture == "full" and screened[1].kind == "provider_error":
+                diagnostic = screened_error_diagnostic(
+                    raw, row.key, credential=FIXTURE_KEY
+                )
+                if diagnostic is not None:
+                    self.io.read_ready()
+                    self.store.publish_reference(
+                        self.store.put(diagnostic, "application/json"),
+                        f"batch/gemini-row-diagnostics/{proof.binding.source_id}/{row.key}.json",
+                    )
             self.save_screened_member(
                 member,
                 submission,

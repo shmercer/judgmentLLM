@@ -784,8 +784,15 @@ three-admission failure before admitting further media.
 
 The single File commits its complete screened keyed sequence before import.
 Verified EOF with missing members stays pending. A proven keyed provider error
-settles its member with unknown usage. Full capture can repair a stored row
-at its original position. Minimal capture rechecks the same source. Each
+settles its member with unknown usage. In full capture, a screened RPC code 13
+row with the exact message `Internal error encountered.` can publish that
+message and member key in a private artifact reference under
+`batch/gemini-row-diagnostics/<source-id>/<member-key>.json`. Collection publishes
+the reference after verifying the source proof and before projecting that
+member. The source ID binds to the accepted job. The canonical row, EOF proof,
+member receipt, and exports use the code-only evidence. Minimal capture omits
+the private reference. Full capture can repair a stored row at its original
+position. Minimal capture rechecks the same source. Each
 invocation records its first eligible source before the prelude. The next
 invocation starts after that mark and wraps in sealed shard order. Pending
 or failed preludes can yield to ready siblings. One source claims collection,

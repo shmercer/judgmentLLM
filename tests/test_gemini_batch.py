@@ -21,6 +21,7 @@ from judgmentllm import lifecycle, native_batch
 from judgmentllm._gemini_batch_wire import BatchWireError
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
+    BatchMemberReceiptV1,
     BatchOperationIntentV1,
     GeminiBatchExecutionContextV1,
 )
@@ -38,7 +39,8 @@ from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
 from judgmentllm.persistence.models import IntegrityError, RunRecord
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
-from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+from judgmentllm.providers.gemini_batch import FIXTURE_KEY, GeminiBatchAdapter
+from judgmentllm.providers.gemini_batch_response import screen_row
 from judgmentllm.results import RubricResult
 from scripts.gemini_batch_fixture import (
     INPUT,
@@ -275,6 +277,105 @@ def _audit_rows(
         return [
             json.loads(line) for line in store.read(companion.artifact).splitlines()
         ]
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_gemini_retains_screened_keyed_error_for_private_debugging(
+    tmp_path: Path, capture: str
+) -> None:
+    root = tmp_path / "store"
+    native_batch.prepare_batch(
+        write_case(tmp_path, capture=capture),
+        store=root,
+        run_id="001",
+        enable_remote=True,
+    )
+    service = Service(tmp_path)
+    message = "Internal error encountered."
+    with installed(service):
+        accept(root)
+        success, raw_error = service.results().splitlines()
+        key: str = json.loads(raw_error)["key"]
+        _, _, _, code_only, _ = screen_row(raw_error, {key}, credential=FIXTURE_KEY)
+        raw_with_message = canonical_bytes(
+            {
+                "key": key,
+                "status": {
+                    "code": 13,
+                    "message": message,
+                    "details": [{"debug": PRIVATE}],
+                },
+            }
+        )
+        service.raw_result = b"\n".join((success, raw_with_message, b""))
+        partial = native_batch.collect_batch(
+            "001", store=root, options=BatchControlOptionsV1(max_result_rows=1)
+        )
+        assert (partial.outcome, partial.batch.missing_members) == ("partial", 1)
+        eof = facts(root, "gemini-eof:")
+        assert eof[0]["rows"][1] == {
+            "schema_version": 1,
+            "key": key,
+            "screened_sha256": sha256(code_only).hexdigest(),
+            "original_sha256": None,
+        }
+        assert native_batch.resume_batch("001", store=root).outcome == "ok"
+        assert service.calls().count("media") == 2
+        assert facts(root, "gemini-eof:") == eof
+
+    final = export_batch_audit("001", root)
+    report = export_batch_audit("001", root, bundle_id=final.manifest.bundle_id)
+    assert isinstance(report, BatchAuditReportV4)
+    evidence = BatchMemberReceiptV1.model_validate_json(
+        canonical_bytes(
+            next(
+                row["evidence"]
+                for row in _audit_rows(root, report, "members.jsonl")
+                if row["preparation"]["member_key"] == key
+            )
+        )
+    )
+    create = next(
+        row["receipt"]
+        for row in _audit_rows(root, report, "operations.jsonl")
+        if row["intent"]["kind"] == "create"
+    )
+    assert (create["instance_id"], create["remote_id"], evidence.member_key) == (
+        evidence.identity.submission_id,
+        JOB,
+        key,
+    )
+    assert evidence.original is None
+    assert evidence.retained.sha256 == sha256(code_only).hexdigest()
+    assert evidence.usage.input_tokens is evidence.usage.output_tokens is None
+    with ReadOnlyRepository(root, preserve_files=True) as repository:
+        store = ArtifactStore(repository.run_directory("001"), create=False)
+        diagnostic = store.reference_path(
+            f"batch/gemini-row-diagnostics/{evidence.source_id}/{key}.json"
+        )
+        if capture == "full":
+            assert store.read(evidence.retained) == code_only
+            assert json.loads(diagnostic.read_bytes()) == {
+                "key": key,
+                "status": {"code": 13, "message": message},
+            }
+        else:
+            assert evidence.retained.relative_path is None
+            assert not diagnostic.exists()
+        for companion in report.manifest.files:
+            assert message.encode() not in store.read(companion.artifact)
+    forbidden = (
+        FIXTURE_KEY.encode(),
+        b"private-session-marker",
+        PRIVATE.encode(),
+        sha256(raw_with_message).hexdigest().encode(),
+    )
+    if capture == "minimal":
+        forbidden += (message.encode(),)
+    for path in root.rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            assert all(value not in content for value in forbidden)
 
 
 def _forge_audit_companion(
@@ -2424,8 +2525,7 @@ def test_gemini_invalid_physical_result_cannot_publish_an_eof(
 def test_gemini_replay_and_interpreter_reject_incompatible_screened_evidence(
     batch: tuple[Path, Service], damage: str
 ) -> None:
-    from judgmentllm.providers.gemini_batch import FIXTURE_KEY
-    from judgmentllm.providers.gemini_batch_response import parse, screen_row
+    from judgmentllm.providers.gemini_batch_response import parse
 
     root, service = batch
     accept(root)

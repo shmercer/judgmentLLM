@@ -32,6 +32,7 @@ from judgmentllm.providers.protocol import ParsedResponse, ProviderResponse
 _ENDPOINT = "models.generate_content"
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 _ERROR = "Gemini Batch result row is invalid or unsafe"
+_INTERNAL_ERROR_MESSAGE = "Internal error encountered."
 
 
 class _ScreenedRow(EvidenceModel):
@@ -143,6 +144,20 @@ def screen_row(
         return key, response, saved.usage, safe, exact
     except (ValueError, TypeError, UnicodeError, RecursionError):
         raise BatchWireError(_ERROR) from None
+
+
+def screened_error_diagnostic(raw: bytes, key: str, *, credential: str) -> bytes | None:
+    """Derive a private diagnostic from an already screened provider error row."""
+    row = _mapping(decode_assessment_output(raw))
+    if set(row) != {"key", "status"} or row["key"] != key:
+        return None
+    status = _mapping(row["status"])
+    if rpc_code(status) != 13 or status.get("message") != _INTERNAL_ERROR_MESSAGE:
+        return None
+    diagnostic = canonical_bytes(
+        {"key": key, "status": {"code": 13, "message": _INTERNAL_ERROR_MESSAGE}}
+    )
+    return None if has_private_batch_value(diagnostic, credential) else diagnostic
 
 
 def parse(response: ProviderResponse) -> ParsedResponse:
