@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable, Set
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -40,6 +40,7 @@ _INVALID_RESULT_ROW = "Invalid Gemini Batch result row"
 _READ_TIMED_OUT = "Gemini Batch response read timed out"
 # Local path guard for opaque server IDs. Caller-chosen upload names have a different grammar.
 _SERVER_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,160}")
+_ROW_TOKEN = re.compile(r'"(?:[^"\\]|\\[\s\S])*"|[{}\[\],:"]|[^ \t\r\n{}\[\],:"]+')
 _BATCH_STATES = frozenset(
     {
         "BATCH_STATE_UNSPECIFIED",
@@ -144,6 +145,7 @@ class FileWire:
     source: str | None = None
     size: int | None = None
     uploaded_digest_matches: Literal[True] | None = None
+    provider_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -413,6 +415,58 @@ async def read_named_result(
             raise asyncio.CancelledError from None
 
 
+def unambiguous_result_key(raw: bytes) -> str | None:
+    """Read the top-level key for conflict detection, without parsing payloads."""
+    if not 0 < len(raw) <= MEDIA_LIMIT:
+        return None
+    text = raw.decode("utf-8", errors="surrogateescape")
+    tokens = (token[0] for token in _ROW_TOKEN.finditer(text))
+    if next(tokens, None) != "{":
+        return None
+    key = None
+    closing = {"{": "}", "[": "]"}
+    for name in tokens:
+        if len(name) < 2 or not name.startswith('"') or next(tokens, None) != ":":
+            return None
+        value = next(tokens, None)
+        try:
+            if decode_assessment_output(name) == "key":
+                if key is not None or value is None or not value.startswith('"'):
+                    return None
+                decoded = decode_assessment_output(value)
+                if not isinstance(decoded, str):
+                    return None
+                key = decoded
+        except ValueError:
+            return None
+        if value is None:
+            return key
+        if value in (",", ":", "}", "]", '"'):
+            return None
+        if value in closing:
+            # Skip nested syntax, but require unambiguous container boundaries.
+            stack = [closing[value]]
+            for token in tokens:
+                if token in closing:
+                    stack.append(closing[token])
+                elif token in ("}", "]"):
+                    if token != stack.pop():
+                        return None
+                    if not stack:
+                        break
+                elif token == '"':
+                    return None
+            if stack:
+                # The row ended while still nested. No later top-level key was read.
+                return key
+        separator = next(tokens, None)
+        if separator is None or separator == "}" and next(tokens, None) is None:
+            return key
+        if separator != ",":
+            return None
+    return key
+
+
 def project_result_row(
     raw: bytes, *, expected_keys: Set[str]
 ) -> tuple[str, dict[str, object]]:
@@ -604,6 +658,32 @@ def checked_file(
         projected.size,
         True if digest is not None else None,
     )
+
+
+def checked_generated_file(raw: bytes, name: str) -> FileWire:
+    body = _metadata(raw)
+    projected = _project_file({"name": name, **body}, name, "GENERATED", None)
+    if "source" in body and projected.source != "GENERATED":
+        raise BatchWireError("Gemini Batch generated File source conflicts")
+    if "name" not in body or projected.source is None:
+        raise BatchWirePending("Gemini Batch generated File identity is pending")
+    if projected.size is not None and projected.size > MEDIA_LIMIT:
+        raise BatchWireError("Gemini Batch File size exceeds the bound")
+    digest = _string(body, "sha256Hash")
+    if digest is not None:
+        try:
+            decoded = b64decode(digest, validate=True)
+        except ValueError:
+            raise BatchWireError("Gemini Batch File digest is invalid") from None
+        if b64encode(decoded).decode("ascii") != digest:
+            raise BatchWireError("Gemini Batch File digest is invalid")
+        if len(decoded) == 32:
+            digest = decoded.hex()
+        elif re.fullmatch(rb"[0-9a-f]{64}", decoded):
+            digest = decoded.decode("ascii")
+        else:
+            raise BatchWireError("Gemini Batch File digest is invalid")
+    return FileWire(name, projected.source, projected.size, provider_sha256=digest)
 
 
 def response_length(response: gemini_types.Response) -> int | None:

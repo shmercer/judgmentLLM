@@ -1160,6 +1160,26 @@ def _verify_gemini_control(
             "cursor", FILE + record.binding.submission_id
         ):
             raise IntegrityError("Gemini Batch audit EOF lacks its File")
+        if record.scan is not None:
+            carrier = GeminiBatchCarrierV1.model_validate_json(
+                retained("cursor", CARRIER)
+            )
+            members = repository.connection.execute(
+                "SELECT m.member_key FROM batch_prepared_members m JOIN batch_operations o "
+                "USING(run_id,shard_id) WHERE o.run_id=? AND o.kind='create' AND o.instance_id=?",
+                (run_id, record.binding.submission_id),
+            )
+            if carrier.route != "developer_wire_fixture" or {
+                row[0] for row in members
+            } != {
+                *(row.key for row in record.rows),
+                *record.scan.invalid_keys,
+                *record.scan.conflicting_keys,
+                *record.scan.missing_keys,
+            }:
+                raise IntegrityError(
+                    "Gemini Batch audit scan differs from its carrier or sealed members"
+                )
     elif isinstance(record, BatchCursorV1):
         expected_kind, expected_entity = "cursor", SOURCE + record.submission_id
         proof = GeminiBatchEOFV1.model_validate_json(

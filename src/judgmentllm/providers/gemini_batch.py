@@ -109,6 +109,7 @@ class _Exchange:
     body: bytes = field(default=b"", repr=False)
     headers: dict[str, str] = field(default_factory=dict[str, str])
     size: int | None = None
+    provider_sha256: str | None = None
     before: Callable[[], None] | None = None
     eof: Callable[[bytes], None] | None = None
     forwarded: bool = False
@@ -152,9 +153,13 @@ class GeminiBatchAdapter:
 
     @property
     def fixture_route(self) -> FixtureRoute:
-        if self._origin == _DEVELOPER_ORIGIN:
+        if self.developer_wire:
             return "developer_wire_fixture"
         return "fixture"
+
+    @property
+    def developer_wire(self) -> bool:
+        return self._origin == _DEVELOPER_ORIGIN
 
     def bind(
         self,
@@ -441,6 +446,18 @@ class GeminiBatchAdapter:
                     for value in response.headers.get_list(name)
                 ):
                     raise BatchWireError("Gemini Batch response framing is unsafe")
+                if (
+                    self.developer_wire
+                    and exchange.stage == "media"
+                    and exchange.size is None
+                    and exchange.provider_sha256 is None
+                    and "content-length" not in response.headers
+                    and "transfer-encoding" not in response.headers
+                    and response.http_version not in ("HTTP/2", "HTTP/3")
+                ):
+                    raise BatchWireError(
+                        "Gemini Batch media lacks verifiable response framing"
+                    )
             except BaseException:
                 await close_controlled(
                     response,
@@ -453,10 +470,17 @@ class GeminiBatchAdapter:
             def at_eof(raw: bytes) -> None:
                 if (
                     self._echoes_cookie(raw)
-                    if exchange.stage == "media"
+                    if exchange.stage == "media" and self._origin == FIXTURE_ORIGIN
                     else self._unsafe(raw)
                 ):
                     raise BatchWireError("Gemini Batch control evidence is unsafe")
+                if (
+                    exchange.provider_sha256 is not None
+                    and bytes_digest(raw) != exchange.provider_sha256
+                ):
+                    raise BatchWireError(
+                        "Gemini Batch media differs from the File checksum"
+                    )
                 if exchange.stage == "start":
                     if not session_urls and not raw:
                         raise BatchWirePending("Gemini Batch upload session is pending")
@@ -680,21 +704,30 @@ class GeminiBatchAdapter:
         name: str,
         *,
         size: int | None = None,
+        provider_sha256: str | None = None,
         before: Callable[[], None] | None = None,
         verify: Callable[[bytes], object] | None = None,
     ) -> bytes:
         if not (_JOB_NAME if stage == "job" else _FILE_NAME).fullmatch(name):
             raise IntegrityError("Gemini Batch read differs from its named route")
-        if (stage == "media") != (size is not None):
+        developer_media = stage == "media" and self.developer_wire
+        if not developer_media and (stage == "media") != (size is not None):
             raise IntegrityError("Gemini Batch media requires a bound File size")
-        if stage == "media" and self._origin == _DEVELOPER_ORIGIN:
-            raise BatchWirePending("Gemini Batch generated File media is unverified")
+        if provider_sha256 is not None and not developer_media:
+            raise IntegrityError("Gemini Batch checksum requires Developer media")
         suffix = ":download?alt=media" if stage == "media" else ""
+        prefix = "/download/v1beta/" if developer_media else "/v1beta/"
+        url = f"{self._origin}{prefix}{name}{suffix}"
 
         async def fetch() -> object:
             if stage == "job":
                 return await self._client.aio.batches.get(name=name)
             if stage == "media":
+                if developer_media:
+                    # The pinned SDK omits the REST download prefix.
+                    return await self._http.get(
+                        url, headers={"x-goog-api-key": self._key}
+                    )
                 return await self._client.aio.files.download(file=name)
             return await self._client.aio.files.get(name=name)
 
@@ -706,8 +739,9 @@ class GeminiBatchAdapter:
             _Exchange(
                 stage,
                 scope_id,
-                f"{self._origin}/v1beta/{name}{suffix}",
+                url,
                 size=size,
+                provider_sha256=provider_sha256,
                 before=before,
                 eof=eof,
             ),

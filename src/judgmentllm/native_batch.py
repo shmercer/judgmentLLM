@@ -228,6 +228,10 @@ def _batch_status(
             if not isinstance(manifest, ExecutableRunManifestV16)
             and collection is not None
             and (collection.failed_sources or collection.prelude_failed)
+            else "partial"
+            if isinstance(manifest, ExecutableRunManifestV16)
+            and collection is not None
+            and any(code.startswith("row_") for code in collection.codes)
             else "ok",
             batch=batch_detail,
             artifacts={
@@ -583,7 +587,11 @@ async def _control_gemini(
         or action == "submit"
         and detail.accepted_jobs != detail.jobs
         or action in ("wait", "collect", "resume")
-        and (detail.recovery_required or detail.accepted_jobs != detail.jobs)
+        and (
+            status.outcome == "partial"
+            or detail.recovery_required
+            or detail.accepted_jobs != detail.jobs
+        )
     ):
         outcome = "partial"
     if cleanup_failed and outcome == "ok":

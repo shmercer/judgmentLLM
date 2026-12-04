@@ -14,9 +14,12 @@ from judgmentllm._gemini_batch_wire import (
     BatchWireCleanupError,
     BatchWireError,
     BatchWirePending,
+    FileWire,
     acknowledged_resource,
     checked_file,
+    checked_generated_file,
     checked_job,
+    unambiguous_result_key,
 )
 from judgmentllm.batch_models import (
     BatchCursorV1,
@@ -42,6 +45,7 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchCreateReceiptV1,
     GeminiBatchEOFV1,
     GeminiBatchFailureV1,
+    GeminiBatchFileScanV1,
     GeminiBatchFileV1,
     GeminiBatchHTTPV1,
     GeminiBatchInputV1,
@@ -52,6 +56,7 @@ from judgmentllm.gemini_batch_models import (
 )
 from judgmentllm.gemini_batch_transport import compile_member
 from judgmentllm.gemini_transport import model_path
+from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -96,6 +101,7 @@ SOURCE = "gemini-source:"
 SELECTION = "gemini-selection:"
 _Record = TypeVar("_Record", bound=EvidenceModel)
 CARRIER = "gemini-carrier"
+_DEVELOPER_FILE_RECORD_LIMIT = 32
 
 
 def reject_unbound_developer_scope(store: ArtifactStore) -> None:
@@ -125,15 +131,53 @@ def collection_summary(repository: Repository, run_id: str) -> OpenAIBatchCollec
         "AND s.certainty='accepted')",
         (run_id,),
     ).fetchone()
+    codes = {row[0] for row in failures}
+    scans = repository.connection.execute(
+        "SELECT record_json FROM batch_facts WHERE run_id=? AND kind='cursor' "
+        "AND entity_id LIKE 'gemini-eof:%' AND json_type(record_json,'$.scan')='object'",
+        (run_id,),
+    )
+    has_scan = False
+    for (raw,) in scans:
+        proof = GeminiBatchEOFV1.model_validate_json(raw)
+        scan = proof.scan
+        assert scan is not None
+        has_scan = True
+        codes.update(
+            code
+            for code, present in (
+                ("file_size_omitted", proof.binding.size is None),
+                ("file_digest_omitted", not scan.provider_checksum_verified),
+                ("row_malformed", scan.malformed_rows),
+                ("row_missing_key", scan.missing_key_rows),
+                ("row_unknown_key", scan.unknown_key_rows),
+                ("row_invalid_envelope", scan.invalid_keys),
+                ("row_conflicting_key", scan.conflicting_keys),
+                ("row_missing_member", scan.missing_keys),
+            )
+            if present
+        )
+    if has_scan:
+        codes.update(
+            row[0]
+            for row in repository.connection.execute(
+                "SELECT DISTINCT CASE WHEN status='invalid' THEN 'row_invalid_output' "
+                "ELSE 'row_provider_error' END FROM results WHERE run_id=? AND "
+                "(status='invalid' OR json_extract(record_json,'$.error_kind')='provider_error')",
+                (run_id,),
+            )
+        )
     return OpenAIBatchCollectionV1(
         failed_sources=failed,
         pending_sources=pending,
-        codes=tuple(sorted(row[0] for row in failures)),
+        codes=tuple(sorted(codes)),
     )
 
 
 def file_binding(
-    status: GeminiBatchJobV1, receipt: GeminiBatchCreateReceiptV1, size: int
+    status: GeminiBatchJobV1,
+    receipt: GeminiBatchCreateReceiptV1,
+    size: int | None,
 ) -> GeminiBatchFileV1:
     created = bytes_digest(canonical_bytes(receipt))
     job = bytes_digest(canonical_bytes(status))
@@ -917,13 +961,18 @@ class GeminiBatchSession(BatchSession):
         if await self._read_job(receipt) != status:
             raise BatchWireError("Gemini Batch job binding changed")
         output_file = status.output_file
+        developer = self.transport.developer_wire
+
+        def project_file(raw: bytes) -> FileWire:
+            if developer:
+                return checked_generated_file(raw, output_file)
+            return checked_file(raw, name=output_file, source="GENERATED")
+
         file = await self.transport.metadata(
-            "file",
-            identity,
-            output_file,
-            lambda raw: checked_file(raw, name=output_file, source="GENERATED"),
+            "file", identity, output_file, project_file
         )
-        assert file.size is not None
+        # A provider checksum is an in-memory transfer check until the original
+        # is independently eligible. It is not part of the durable File identity.
         observed = file_binding(status, receipt, file.size)
         if binding is not None and binding != observed:
             raise BatchWireError("Gemini Batch File binding changed")
@@ -932,10 +981,14 @@ class GeminiBatchSession(BatchSession):
         control_bytes = self.transport.context().max_control_bytes
 
         def admit() -> None:
-            needed = 3 * (1 + MAX_RESPONSE_ADVANCES) + 1 + 2 * shard.member_count + 1
+            scan_steps = (
+                _DEVELOPER_FILE_RECORD_LIMIT if developer else 2 * shard.member_count
+            )
+            needed = 3 * (1 + MAX_RESPONSE_ADVANCES) + 1 + scan_steps + 1
             if (
                 self.io.options.max_io_steps - self.io.steps < needed
-                or self.io.byte_limit - self.io.bytes < file_size + 2 * control_bytes
+                or self.io.byte_limit - self.io.bytes
+                < reserved_bytes + 2 * control_bytes
             ):
                 self.collection_budget_unfit = True
                 raise BatchWirePending("Gemini Batch media reserve does not fit")
@@ -955,28 +1008,36 @@ class GeminiBatchSession(BatchSession):
             self._media_admitted = True
             self.checkpoint("after_gemini_batch_media_admission", identity)
 
-        file_size = observed.size
+        reserved_bytes = observed.size if observed.size is not None else MEDIA_LIMIT
         try:
             raw = await self.transport.read(
-                "media", identity, observed.name, size=file_size, before=admit
+                "media",
+                identity,
+                observed.name,
+                size=observed.size,
+                provider_sha256=file.provider_sha256,
+                before=admit,
             )
             if (
                 await self.transport.metadata(
                     "file",
                     identity,
                     observed.name,
-                    lambda raw: checked_file(
-                        raw,
-                        name=observed.name,
-                        source="GENERATED",
-                        size=file_size,
-                    ),
+                    project_file,
                 )
                 != file
                 or await self._read_job(receipt) != status
             ):
                 raise BatchWireError("Gemini Batch File or job confirmation changed")
-            screened, candidate = self._screen_file(raw, observed, members)
+            if developer:
+                screened, candidate = self._scan_developer_file(
+                    raw,
+                    observed,
+                    members,
+                    checksum_verified=file.provider_sha256 is not None,
+                )
+            else:
+                screened, candidate = self._screen_file(raw, observed, members)
             if proof is not None and proof != candidate:
                 raise BatchWireError("Gemini Batch screened source changed")
             self.io.read_ready()
@@ -1033,6 +1094,89 @@ class GeminiBatchSession(BatchSession):
             )
             result.append((line, projected))
         return result, GeminiBatchEOFV1(binding=binding, rows=tuple(rows_proved))
+
+    def _scan_developer_file(
+        self,
+        raw: bytes,
+        binding: GeminiBatchFileV1,
+        members: dict[str, BatchMemberV1],
+        *,
+        checksum_verified: bool,
+    ) -> tuple[list[tuple[bytes, ScreenedBatchRow]], GeminiBatchEOFV1]:
+        self.io.physical_step()
+        lines = raw.removesuffix(b"\n").split(b"\n") if raw else []
+        if len(lines) > _DEVELOPER_FILE_RECORD_LIMIT:
+            raise BatchWireError("Gemini Batch result has too many physical records")
+        candidates: dict[str, tuple[bytes, ScreenedBatchRow]] = {}
+        invalid: set[str] = set()
+        conflicts: set[str] = set()
+        malformed = missing_key = unknown = 0
+        for line in lines:
+            self.io.physical_step()
+            try:
+                body = decode_assessment_output(line)
+            except ValueError:
+                malformed += 1
+                key = unambiguous_result_key(line)
+                if key is not None and key in members:
+                    if key in candidates:
+                        conflicts.add(key)
+                    invalid.add(key)
+                continue
+            key = (
+                cast(dict[str, object], body).get("key")
+                if isinstance(body, dict)
+                else None
+            )
+            if not isinstance(key, str) or not key:
+                missing_key += 1
+                continue
+            if key not in members:
+                unknown += 1
+                continue
+            prior = candidates.get(key)
+            if prior is not None:
+                if prior[0] != line:
+                    conflicts.add(key)
+                continue
+            try:
+                projected = screen_row(line, members.keys(), credential=FIXTURE_KEY)
+            except BatchWireError:
+                invalid.add(key)
+                continue
+            if key in invalid:
+                conflicts.add(key)
+            candidates[key] = line, projected
+        self.io.read_ready()
+        selected = [value for key, value in candidates.items() if key not in conflicts]
+        exact_file = not (
+            malformed or missing_key or unknown or conflicts or invalid
+        ) and all(projected[4] for _, projected in selected)
+        verified_rows = tuple(
+            GeminiBatchRowV1(
+                key=projected[0],
+                screened_sha256=bytes_digest(projected[3]),
+                original_sha256=bytes_digest(line) if projected[4] else None,
+            )
+            for line, projected in selected
+        )
+        return selected, GeminiBatchEOFV1(
+            binding=binding,
+            rows=verified_rows,
+            scan=GeminiBatchFileScanV1(
+                local_sha256=bytes_digest(raw) if exact_file else None,
+                byte_length=len(raw) if exact_file else None,
+                provider_checksum_verified=True if checksum_verified else None,
+                malformed_rows=malformed,
+                missing_key_rows=missing_key,
+                unknown_key_rows=unknown,
+                invalid_keys=tuple(sorted(invalid - conflicts)),
+                conflicting_keys=tuple(sorted(conflicts)),
+                missing_keys=tuple(
+                    sorted(members.keys() - candidates.keys() - invalid)
+                ),
+            ),
+        )
 
     def _member_receipt(
         self,
