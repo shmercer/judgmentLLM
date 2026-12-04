@@ -43,6 +43,7 @@ from judgmentllm.providers.anthropic_batch_response import (
     screen_error,
     screen_job,
     screen_row,
+    unsafe,
 )
 from judgmentllm.providers.anthropic_response import _mapping
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
@@ -52,6 +53,18 @@ from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 CONTROL_BYTES = 1_048_576
 CHUNK_BYTES = 65_536
 _FIXTURE_KEY = "synthetic-anthropic-batch-key"
+_FixtureWorkspace = Literal["alpha", "beta"]
+_WORKSPACE_FIXTURE_KEYS: dict[_FixtureWorkspace, str] = {
+    "alpha": "synthetic-anthropic-carrier-alpha-key",
+    "beta": "synthetic-anthropic-carrier-beta-key",
+}
+_WORKSPACE_FIXTURE_ECHOES = (
+    _FIXTURE_KEY,
+    *_WORKSPACE_FIXTURE_KEYS.values(),
+    "synthetic-anthropic-workspace-alpha",
+    "synthetic-anthropic-workspace-beta",
+    "synthetic-anthropic-organization",
+)
 _HEADERS = {
     "accept",
     "accept-encoding",
@@ -119,9 +132,18 @@ class AnthropicBatchAdapter:
         context: AnthropicBatchContextV1,
         *,
         fixture_transport: object | None = None,
+        fixture_workspace: _FixtureWorkspace | None = None,
     ) -> None:
         self._context = context
         self._fixture_transport = fixture_transport
+        self._fixture_key = (
+            _FIXTURE_KEY
+            if fixture_workspace is None
+            else _WORKSPACE_FIXTURE_KEYS[fixture_workspace]
+        )
+        self._fixture_echoes = (
+            () if fixture_workspace is None else _WORKSPACE_FIXTURE_ECHOES
+        )
         self._client: Any = None
         self._calls: ContextVar[list[_Call] | None] = ContextVar(
             "anthropic-batch-calls", default=None
@@ -153,12 +175,26 @@ class AnthropicBatchAdapter:
 
     def screen_result(self, raw: bytes, expected_keys: Mapping[str, Any]):
         try:
-            return screen_row(raw, expected_keys, _FIXTURE_KEY)
+            return screen_row(
+                raw, expected_keys, self._fixture_key, echoes=self._fixture_echoes
+            )
         except ValueError:
             raise SourceError("source_framing") from None
 
     def screen_replay(self, raw: bytes, expected_keys: Mapping[str, Any]):
-        return screen_row(raw, expected_keys, _FIXTURE_KEY, replay=True)
+        return screen_row(
+            raw,
+            expected_keys,
+            self._fixture_key,
+            replay=True,
+            echoes=self._fixture_echoes,
+        )
+
+    def _screen_fixture_evidence(self, raw: bytes) -> None:
+        if self._fixture_echoes and unsafe(
+            raw, self._fixture_key, self._fixture_echoes
+        ):
+            raise BatchEvidenceWithheld("unsafe Anthropic Batch fixture evidence")
 
     @staticmethod
     def cancel_payload(
@@ -169,6 +205,7 @@ class AnthropicBatchAdapter:
     def decode_receipt(
         self, raw: bytes, intent: BatchOperationIntentV1
     ) -> BatchOperationReceiptV1:
+        self._screen_fixture_evidence(raw)
         model = operation_receipt_model(self._context, intent.kind)
         receipt = model.model_validate_json(raw)
         if (
@@ -183,7 +220,7 @@ class AnthropicBatchAdapter:
             raise IntegrityError(
                 "Anthropic Batch receipt differs from the original intent"
             )
-        safe_id(receipt.remote_id, "msgbatch_", _FIXTURE_KEY)
+        safe_id(receipt.remote_id, "msgbatch_", self._fixture_key, self._fixture_echoes)
         return receipt
 
     async def invoke(
@@ -385,7 +422,7 @@ class AnthropicBatchAdapter:
             try:
                 self._client = _protected_client(
                     sdk,
-                    api_key=_FIXTURE_KEY,
+                    api_key=self._fixture_key,
                     base_url=BATCH_ORIGIN,
                     max_retries=0,
                     timeout=http.Timeout(30),
@@ -413,8 +450,10 @@ class AnthropicBatchAdapter:
             if (
                 request.method != call.method
                 or request.url != http.URL(BATCH_ORIGIN + call.path)
-                or request.headers.get("authorization") != "Bearer " + _FIXTURE_KEY
-                or request.headers.get("anthropic-version") != self._context.api_version
+                or request.headers.get_list("authorization")
+                != ["Bearer " + self._fixture_key]
+                or request.headers.get_list("anthropic-version")
+                != [self._context.api_version]
                 or request.headers.get("accept-encoding") != "identity"
                 or set(request.headers) - _HEADERS
                 or await request.aread() != call.body
@@ -432,7 +471,9 @@ class AnthropicBatchAdapter:
             ids = response.headers.get_list("request-id")
             if len(ids) == 1:
                 try:
-                    call.request_id = safe_id(ids[0], "req_", _FIXTURE_KEY)
+                    call.request_id = safe_id(
+                        ids[0], "req_", self._fixture_key, self._fixture_echoes
+                    )
                 except BatchEvidenceWithheld:
                     pass
             call.headers_sha256 = self._diagnostic(call, headers=True)
@@ -474,6 +515,7 @@ class AnthropicBatchAdapter:
             self._bound_stream(http, response, CONTROL_BYTES, buffered)
             raw = await response.aread()
             if response.status_code != 200:
+                self._screen_fixture_evidence(raw)
                 error_type, retained = screen_error(raw, call.request_id)
                 if retained is not None:
                     disposition = "redacted"
@@ -482,10 +524,11 @@ class AnthropicBatchAdapter:
                 raise OSError("Anthropic Batch HTTP response was rejected")
             call.status, safe, exact = screen_job(
                 raw,
-                key=_FIXTURE_KEY,
+                key=self._fixture_key,
                 submission_id=call.job.submission_id,
                 expected_job=call.job.job_id or None,
                 expected_count=call.job.member_count,
+                echoes=self._fixture_echoes,
             )
             if (
                 call.job.timestamps is not None

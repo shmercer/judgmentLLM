@@ -15,13 +15,19 @@ from pathlib import Path
 from threading import local
 from typing import Any, NoReturn
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx2
 
 from judgmentllm import native_batch
 from judgmentllm.anthropic_batch_transport import BATCH_ORIGIN, BATCH_PATH
 from judgmentllm.batch_models import AnthropicBatchContextV1
-from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
+from judgmentllm.execution.anthropic_batch import FixtureServiceGrant
+from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.providers.anthropic_batch import (
+    AnthropicBatchAdapter,
+    _FixtureWorkspace,  # pyright: ignore[reportPrivateUsage]
+)
 
 PRIVATE = "synthetic-assessment-private-canary"
 SECRET = "synthetic-anthropic-batch-key"
@@ -71,7 +77,47 @@ class Service:
                 "CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY,body BLOB,canceled INTEGER DEFAULT 0);"
                 "CREATE TABLE IF NOT EXISTS events (method TEXT,path TEXT);"
                 "CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY,value TEXT);"
+                "CREATE TABLE IF NOT EXISTS enrollments ("
+                "run_id TEXT PRIMARY KEY,manifest_sha256 TEXT NOT NULL,"
+                "workspace TEXT NOT NULL,binding_tag TEXT NOT NULL UNIQUE);"
+                "CREATE TABLE IF NOT EXISTS job_grants ("
+                "job_id INTEGER PRIMARY KEY,binding_tag TEXT NOT NULL);"
             )
+
+    def enroll(self, store: Path, run_id: str, workspace: _FixtureWorkspace) -> None:
+        """Issue the fixture's one non-reassignable enrollment for a prepared run."""
+        with ReadOnlyRepository(
+            store, preserve_files=True, allow_wal_appends=True
+        ) as repo:
+            digest = repo.get_manifest(run_id).artifact.sha256
+            if repo.connection.execute(
+                "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1", (run_id,)
+            ).fetchone():
+                raise AssertionError("cannot enroll after a synthetic operation")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                "INSERT INTO enrollments VALUES (?,?,?,?)",
+                (run_id, digest, workspace, uuid4().hex),
+            )
+
+    def enrollment(
+        self, run_id: str, manifest_sha256: str
+    ) -> tuple[_FixtureWorkspace, str] | None:
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            row = db.execute(
+                "SELECT workspace,binding_tag FROM enrollments WHERE run_id=? AND manifest_sha256=?",
+                (run_id, manifest_sha256),
+            ).fetchone()
+        if row is None:
+            return None
+        workspace, tag = row
+        if workspace not in ("alpha", "beta") or not isinstance(tag, str):
+            raise AssertionError("invalid synthetic enrollment")
+        return workspace, tag
+
+    def grant(self, run_id: str, workspace: _FixtureWorkspace) -> FixtureServiceGrant:
+        return FixtureServiceGrant(self, run_id, workspace)
 
     def set(self, name: str, value: Any) -> None:
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -168,7 +214,27 @@ class Service:
             },
         }
 
-    async def request(self, request: httpx2.Request) -> httpx2.Response:
+    async def request(
+        self,
+        request: httpx2.Request,
+        *,
+        grant: tuple[str, _FixtureWorkspace, str] | None = None,
+    ) -> httpx2.Response:
+        tag = None
+        if grant is not None:
+            bearer = f"Bearer synthetic-anthropic-carrier-{grant[1]}-key"
+            if request.headers.get_list("authorization") != [bearer]:
+                raise AssertionError("synthetic service refused the workspace bearer")
+            with closing(sqlite3.connect(self.path)) as db:
+                if (
+                    db.execute(
+                        "SELECT 1 FROM enrollments WHERE run_id=? AND workspace=? AND binding_tag=?",
+                        grant,
+                    ).fetchone()
+                    is None
+                ):
+                    raise AssertionError("synthetic service refused the enrollment")
+            tag = grant[2]
         path = request.url.path
         self.record(request.method, path)
         headers = {
@@ -188,7 +254,9 @@ class Service:
                 ordinal = db.execute(
                     "INSERT INTO jobs(body) VALUES (?)", (request.content,)
                 ).lastrowid
-            assert ordinal is not None
+                assert ordinal is not None
+                if tag is not None:
+                    db.execute("INSERT INTO job_grants VALUES (?,?)", (ordinal, tag))
             requests = json.loads(request.content)["requests"]
             return httpx2.Response(
                 200,
@@ -206,9 +274,23 @@ class Service:
         ordinal = int(name.removeprefix("msgbatch_"))
         with closing(sqlite3.connect(self.path)) as db, db:
             row = db.execute(
-                "SELECT body,canceled FROM jobs WHERE id=?", (ordinal,)
+                "SELECT j.body,j.canceled FROM jobs j LEFT JOIN job_grants g "
+                "ON g.job_id=j.id WHERE j.id=? AND g.binding_tag IS ?",
+                (ordinal, tag),
             ).fetchone()
-            assert row is not None
+            if row is None:
+                assert tag is not None
+                return httpx2.Response(
+                    404,
+                    json={
+                        "type": "error",
+                        "error": {
+                            "type": "not_found_error",
+                            "message": "synthetic job unavailable",
+                        },
+                    },
+                    headers=headers,
+                )
             canceled = bool(row[1]) or suffix == "cancel"
             if suffix == "cancel":
                 db.execute("UPDATE jobs SET canceled=1 WHERE id=?", (ordinal,))
