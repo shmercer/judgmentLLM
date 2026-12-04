@@ -316,9 +316,10 @@ class Service:
                 0: self.get("first_wire_row"),
                 len(records) - 1: self.get("last_wire_row"),
             }
+            wire_overrides = self.get("wire_overrides", {})
             parts: list[bytes] = []
             for index, record in enumerate(records):
-                forged = overrides.get(index)
+                forged = wire_overrides.get(str(index), overrides.get(index))
                 encoded = (
                     forged.encode()
                     if forged is not None

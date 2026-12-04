@@ -5684,6 +5684,153 @@ def test_row_screening_withholds_unattributable_suffix(
     assert_private(tmp_path, extra=(wire.encode("ascii"),))
 
 
+@pytest.mark.parametrize("capture,quota", [("full", 1), ("minimal", 5)])
+def test_framed_bad_rows_and_duplicate_dispute_preserve_later_members(
+    tmp_path: Path, capture: str, quota: int
+) -> None:
+    store = tmp_path / "store"
+    service = Service(tmp_path / "service.sqlite")
+    service.set("first_result", "errored")
+    prepare_batch(
+        write_case(tmp_path, capture=capture, count=7), store=store, run_id="001"
+    )
+    with installed(service):
+        assert submit_batch("001", store=store).outcome == "ok"
+        assert poll_batch("001", store=store).outcome == "ok"
+    requests = json.loads(service.body())["requests"]
+    accepted, _, unknown, bad, _, later, errored = service.result_rows(
+        1, requests, canceled=False
+    )
+    accepted_key = accepted["custom_id"]
+    unknown["custom_id"] = bytes_digest(b"unattributable-row")
+    bad["result"]["unexpected"] = PRIVATE
+    conflicting = json.loads(canonical_bytes(accepted))
+    conflicting["result"]["message"]["usage"]["input_tokens"] = 88
+    rejected = {
+        "1": '{"secret":"' + SECRET + '"',
+        "2": canonical_bytes(unknown).decode(),
+        "3": canonical_bytes(bad).decode(),
+    }
+    service.set(
+        "wire_overrides", rejected | {"4": canonical_bytes(conflicting).decode()}
+    )
+
+    with installed(service):
+        initial = collect_batch(
+            "001", store=store, options=BatchControlOptionsV1(max_result_rows=quota)
+        )
+    assert initial.outcome == "partial" and initial.batch.missing_members == 6
+    assert initial.batch.conflicts == (quota == 5)
+    with ReadOnlyRepository(store) as repo:
+        (receipt,) = member_receipts(repo)
+        reference = (
+            repo.run_directory("001") / "batch" / "members" / f"{accepted_key}.json"
+        )
+        first_results = tuple(repo.iter_results("001"))
+    original = reference.read_bytes()
+
+    def controls_path(audit: BatchAuditReportV3) -> Path:
+        (controls,) = [
+            entry.artifact
+            for entry in audit.manifest.files
+            if entry.name == "controls.jsonl"
+        ]
+        assert controls.relative_path is not None
+        return Path(audit.manifest_path).parents[2] / controls.relative_path
+
+    before = export_batch_provenance("001", store=store)
+    assert isinstance(before, BatchAuditReportV3)
+    previous_controls = controls_path(before)
+    previous_bytes = previous_controls.read_bytes()
+
+    resumed = child(tmp_path, "resume")
+    assert resumed.returncode == 0, resumed.stderr
+    assert json.loads(resumed.stdout)["outcome"] == "partial"
+    status = get_batch_status("001", store=store)
+    assert status.batch.conflicts == 1 and status.batch.missing_members == 4
+    assert status.batch.recovery_required
+    assert status.collection is not None and status.collection.failed_sources == 0
+    cursor = records(tmp_path, _SOURCE_CURSORS)[-1]
+    assert cursor["exhausted"] is True and cursor["position"] == 7
+    assert len(records(tmp_path, "kind='withheld'")) == 3
+    assert reference.read_bytes() == original
+    with ReadOnlyRepository(store) as repo:
+        receipts = {entry.member_key: entry for entry in member_receipts(repo)}
+        assert set(receipts) == {accepted_key, later["custom_id"], errored["custom_id"]}
+        assert receipts[accepted_key] == receipt
+        sibling = receipts[later["custom_id"]]
+        failed = receipts[errored["custom_id"]]
+        assert (sibling.source_position, sibling.provider_result) == (5, "succeeded")
+        assert (failed.source_position, failed.provider_result) == (6, "errored")
+        assert (failed.usage.input_tokens, failed.usage.output_tokens) == (None, None)
+        assert (receipt.usage.input_tokens, sibling.usage.input_tokens) == (7, 7)
+        assert tuple(repo.iter_results("001"))[:2] == first_results
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 3
+        )
+
+    audit = export_batch_provenance("001", store=store)
+    assert isinstance(audit, BatchAuditReportV3)
+    controls = controls_path(audit)
+    (dispute,) = [
+        value
+        for line in controls.read_text().splitlines()
+        if (value := json.loads(line))["kind"] == "conflict"
+    ]
+    assert dispute["entity_id"] == accepted_key
+    assert dispute["record"]["code"] == "conflicting_member"
+    for published in (before, audit):
+        assert (
+            export_batch_provenance(
+                "001",
+                store=store,
+                bundle_id=published.manifest.bundle_id,
+            ).manifest
+            == published.manifest
+        )
+    assert previous_controls.read_bytes() == previous_bytes
+    assert_private(
+        tmp_path,
+        extra=(
+            *[row.encode() for row in rejected.values()],
+            canonical_bytes(conflicting),
+        ),
+    )
+
+    # The provider-local gate rejects dispatch even when the shared selector
+    # can still prepare an explicitly selected retry for this request.
+    with (
+        installed(service),
+        pytest.raises(
+            LifecycleError, match="durable run integrity or storage operation failed"
+        ) as blocked,
+    ):
+        resume_batch(
+            "001",
+            store=store,
+            retry=RetrySelection(
+                operation_id="disputed",
+                task_ids=(first_results[0].task_id,),
+                allow_completed=True,
+            ),
+        )
+    assert (
+        str(blocked.value.__context__)
+        == "Anthropic Batch retry would replace disputed evidence"
+    )
+    assert [event for event in service.events() if event[0] == "POST"] == [
+        ("POST", BATCH_PATH)
+    ]
+    with ReadOnlyRepository(store) as repo:
+        assert (
+            repo.connection.execute(
+                "SELECT count(*) FROM batch_operations WHERE kind='create'"
+            ).fetchone()[0]
+            == 1
+        )
+
+
 def test_pending_ready_repair_and_archive(tmp_path: Path) -> None:
     config = write_case(tmp_path, capture="full")
     store = tmp_path / "store"

@@ -344,6 +344,21 @@ class AnthropicBatchSession(BatchSession):
     async def submit_shard(
         self, shard: BatchShardV1, payload: bytes
     ) -> BatchOperationReceiptV1 | None:
+        disputed = self.repository.connection.execute(
+            "SELECT 1 FROM batch_prepared_members m "
+            "JOIN attempts a ON a.run_id=m.run_id AND a.attempt_id=m.attempt_id "
+            "JOIN attempts p ON p.run_id=a.run_id AND p.request_uid=a.request_uid "
+            "AND p.attempt_number<a.attempt_number "
+            "JOIN batch_prepared_members prior ON prior.run_id=p.run_id AND prior.attempt_id=p.attempt_id "
+            "JOIN batch_facts f ON f.run_id=prior.run_id AND f.entity_id=prior.member_key "
+            "AND f.kind='conflict' "
+            "WHERE m.run_id=? AND m.shard_id=? LIMIT 1",
+            (self.run_id, shard.shard_id),
+        ).fetchone()
+        if disputed is not None:
+            raise IntegrityError(
+                "Anthropic Batch retry would replace disputed evidence"
+            )
         return await self.mutate(shard, "create", payload)
 
     def _job_is_shared(self, shard_id: str, job_id: str) -> bool:
@@ -1019,12 +1034,20 @@ class AnthropicBatchSession(BatchSession):
             job, source, validate_status, admit, lambda: close_code
         )
 
-        def process(line: bytes) -> None:
+        def process(line: bytes, *, terminated: bool) -> None:
             nonlocal prefix, position
             self.budget.remaining()
-            screened = self.adapter.screen_result(line, by_key)
+            try:
+                screened = self.adapter.screen_result(line, by_key)
+            except SourceError as error:
+                # A newline isolates a malformed record. A malformed EOF tail
+                # can be a truncated source and must still fail.
+                if not terminated or error.code != "source_framing":
+                    raise
+                screened = None
             digest = semantic_digest("batch-withheld-v1", [source, position])
             first = False
+            disputed = False
             if screened is not None:
                 member, response, _, safe, _ = screened
                 outcome = ScreenedAnthropicBatchRowV1.model_validate_json(
@@ -1033,27 +1056,29 @@ class AnthropicBatchSession(BatchSession):
                 digest = bytes_digest(safe)
                 prior = receipts.get(member)
                 first = member not in seen
-                if (
-                    member in seen
-                    and seen[member] != (digest, outcome)
-                    or prior is not None
-                    and (
+                if first:
+                    if prior is not None and (
                         prior.retained.sha256 != digest
                         or prior.provider_result != outcome
-                        or (member not in seen and prior.source_position != position)
-                    )
-                ):
-                    self.write_fact(
-                        "conflict", member, BatchDiagnosticV1(code="conflicting_member")
-                    )
-                    raise SourceError("source_conflict")
-                if position < target and prior is None:
-                    raise SourceError("source_conflict")
-                if first:
+                        or prior.source_position != position
+                    ):
+                        self.write_fact(
+                            "conflict",
+                            member,
+                            BatchDiagnosticV1(code="conflicting_member"),
+                        )
+                        raise SourceError("source_conflict")
+                    if position < target and prior is None:
+                        raise SourceError("source_conflict")
                     counts[outcome] += 1
                     if counts[outcome] > getattr(ready.status.counts, outcome):
                         raise SourceError("source_conflict")
-                seen[member] = digest, outcome
+                    seen[member] = digest, outcome
+                elif seen[member] != (digest, outcome):
+                    disputed = True
+                    digest = semantic_digest(
+                        "anthropic-disputed-row-v1", [source, position, member]
+                    )
             if (
                 ahead is not None
                 and position == target
@@ -1068,6 +1093,20 @@ class AnthropicBatchSession(BatchSession):
                 "batch-result-prefix-step-v1", [prefix, position, digest]
             )
             if position < target:
+                if disputed:
+                    assert screened is not None
+                    conflict = latest(
+                        self.repository,
+                        self.run_id,
+                        "conflict",
+                        screened[0],
+                        BatchDiagnosticV1,
+                        require_retained=True,
+                    )
+                    if conflict is None or conflict.code != "conflicting_member":
+                        raise IntegrityError(
+                            "Anthropic Batch replay lacks its member dispute"
+                        )
                 if (
                     position + 1 == target
                     and saved is not None
@@ -1081,6 +1120,12 @@ class AnthropicBatchSession(BatchSession):
                         "withheld",
                         f"{source}:{position}",
                         BatchDiagnosticV1(code="unsafe_evidence"),
+                    )
+                elif disputed:
+                    self.write_fact(
+                        "conflict",
+                        screened[0],
+                        BatchDiagnosticV1(code="conflicting_member"),
                     )
                 elif first:
                     self.save_member(
@@ -1108,7 +1153,7 @@ class AnthropicBatchSession(BatchSession):
                     chunk = await self.budget.call(lambda: anext(stream))
                 except StopAsyncIteration:
                     if buffer:
-                        process(bytes(buffer))
+                        process(bytes(buffer), terminated=False)
                     break
                 for index, part in enumerate(chunk.split(b"\n")):
                     if index:
@@ -1117,7 +1162,7 @@ class AnthropicBatchSession(BatchSession):
                             >= self.manifest.batch_context.limits.max_record_bytes
                         ):
                             raise SourceError("source_framing")
-                        process(bytes(buffer))
+                        process(bytes(buffer), terminated=True)
                         buffer.clear()
                         if (
                             position >= target
