@@ -99,6 +99,14 @@ V3 `anthropic/messages` can prepare native Batch requests offline with cache
 disabled. Batch has its own serving, collection and privacy evidence boundary.
 See [the Anthropic Batch route](native-batch.md#anthropic-messages-batch-m5-pr4).
 
+The private Batch carrier screens decoded assessment text for credential
+echoes in both capture modes. It discards cookie-setting headers and screens
+control evidence for echoes of cookie values from the same response. After a
+screened create acknowledgment, it saves the named receipt before writing the
+completion diagnostic or reporting a header diagnostic failure. If either
+diagnostic fails, a subsequent authorized collection can recover the original
+job from the receipt.
+
 ## Credentials, capture and recovery
 
 Future execution resolves only `ANTHROPIC_API_KEY` through the shared environment

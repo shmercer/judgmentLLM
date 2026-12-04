@@ -241,10 +241,8 @@ def screen_row(
                     provider_outcome=outcome,
                 )
             )
-        if (
-            echoes
-            and saved.assessment_text is not None
-            and unsafe(saved.assessment_text.encode("utf-8"), key, echoes)
+        if saved.assessment_text is not None and unsafe(
+            saved.assessment_text.encode("utf-8"), key, echoes
         ):
             return None
         normalized = canonical_bytes(saved)

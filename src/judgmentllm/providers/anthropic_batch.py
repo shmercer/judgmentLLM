@@ -1,13 +1,16 @@
-"""Guarded SDK transport for the offline Anthropic Batch route."""
+"""Guarded SDK transport for Anthropic Message Batches."""
 
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypeVar, cast
+from functools import partial
+from http.cookiejar import split_header_words  # pyright: ignore[reportAttributeAccessIssue, reportUnknownVariableType]
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, SupportsIndex, TypeVar, cast
 
 from judgmentllm.anthropic_batch_transport import (
     BATCH_ORIGIN,
@@ -48,6 +51,9 @@ from judgmentllm.providers.anthropic_batch_response import (
 from judgmentllm.providers.anthropic_response import _mapping
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 
+if TYPE_CHECKING:
+    from httpx2 import Headers
+
 # pyright: reportPrivateUsage=false
 
 CONTROL_BYTES = 1_048_576
@@ -65,10 +71,12 @@ _WORKSPACE_FIXTURE_ECHOES = (
     "synthetic-anthropic-workspace-beta",
     "synthetic-anthropic-organization",
 )
+_WORKSPACE_HEADER = "anthropic-workspace-id"
 _HEADERS = {
     "accept",
     "accept-encoding",
     "anthropic-version",
+    _WORKSPACE_HEADER,
     "authorization",
     "connection",
     "content-length",
@@ -81,6 +89,49 @@ _HEADERS = {
     "x-stainless-timeout",
 }
 T = TypeVar("T")
+
+
+def _remove_response_cookies(headers: Headers) -> tuple[str, ...]:
+    values: list[str] = []
+    for name in ("set-cookie", "set-cookie2"):
+        if name in headers:
+            # The cookie jar parser handles quoted and comma-separated values.
+            groups = cast(
+                list[list[tuple[str, str | None]]],
+                split_header_words(headers.get_list(name)),
+            )
+            for pairs in groups:
+                value = pairs[0][1]
+                if value:
+                    values.append(value)
+            del headers[name]
+    return tuple(values)
+
+
+@dataclass(frozen=True, slots=True)
+class _CredentialGrant:
+    """Ephemeral credential and opaque binding issued together by admission."""
+
+    tag: str
+    api_key: str = field(repr=False)
+    workspace_id: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not re.fullmatch(r"[0-9a-f]{32}", self.tag)
+            or not re.fullmatch(r"[!-~]{1,512}", self.api_key)
+            or self.workspace_id is not None
+            and (
+                not re.fullmatch(r"wrkspc_[A-Za-z0-9_-]{1,160}", self.workspace_id)
+                or self.api_key in self.workspace_id
+            )
+        ):
+            raise IntegrityError("Anthropic Batch credential grant is invalid")
+        if self.api_key in self.tag:
+            raise IntegrityError("Anthropic Batch credential grant is invalid")
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
+        raise TypeError("Anthropic Batch credential material cannot be serialized")
 
 
 class SourceError(OSError):
@@ -133,21 +184,33 @@ class AnthropicBatchAdapter:
         *,
         fixture_transport: object | None = None,
         fixture_workspace: _FixtureWorkspace | None = None,
+        _credential_grant: _CredentialGrant | None = None,
     ) -> None:
+        if _credential_grant is not None and (
+            fixture_transport is not None or fixture_workspace is not None
+        ):
+            raise IntegrityError("Anthropic Batch transport authority differs")
         self._context = context
         self._fixture_transport = fixture_transport
-        self._fixture_key = (
+        self._credential_grant = _credential_grant
+        self._key = (
             _FIXTURE_KEY
             if fixture_workspace is None
             else _WORKSPACE_FIXTURE_KEYS[fixture_workspace]
         )
-        self._fixture_echoes = (
-            () if fixture_workspace is None else _WORKSPACE_FIXTURE_ECHOES
-        )
+        self._echoes = () if fixture_workspace is None else _WORKSPACE_FIXTURE_ECHOES
+        self._workspace_options: dict[str, str] = {}
+        if _credential_grant is not None:
+            self._key = _credential_grant.api_key
+            workspace = _credential_grant.workspace_id
+            if workspace is not None:
+                self._workspace_options = {"workspace_id": workspace}
+                self._echoes = (workspace,)
         self._client: Any = None
         self._calls: ContextVar[list[_Call] | None] = ContextVar(
             "anthropic-batch-calls", default=None
         )
+        self._create_completions: dict[str, Callable[[], str] | PersistenceError] = {}
         self.budget: InvocationBudget
         self.publish_diagnostic: Callable[[dict[str, object], bytes | None], str]
         self.cancel_job: Callable[[BatchOperationIntentV1], AcceptedJob]
@@ -175,9 +238,7 @@ class AnthropicBatchAdapter:
 
     def screen_result(self, raw: bytes, expected_keys: Mapping[str, Any]):
         try:
-            return screen_row(
-                raw, expected_keys, self._fixture_key, echoes=self._fixture_echoes
-            )
+            return screen_row(raw, expected_keys, self._key, echoes=self._echoes)
         except ValueError:
             raise SourceError("source_framing") from None
 
@@ -185,16 +246,17 @@ class AnthropicBatchAdapter:
         return screen_row(
             raw,
             expected_keys,
-            self._fixture_key,
+            self._key,
             replay=True,
-            echoes=self._fixture_echoes,
+            echoes=self._echoes,
         )
 
-    def _screen_fixture_evidence(self, raw: bytes) -> None:
-        if self._fixture_echoes and unsafe(
-            raw, self._fixture_key, self._fixture_echoes
+    def _screen_control_evidence(self, raw: bytes) -> None:
+        if (self._credential_grant is not None or self._echoes) and unsafe(
+            raw, self._key, self._echoes
         ):
-            raise BatchEvidenceWithheld("unsafe Anthropic Batch fixture evidence")
+            scope = "fixture" if self._credential_grant is None else "credential"
+            raise BatchEvidenceWithheld(f"unsafe Anthropic Batch {scope} evidence")
 
     @staticmethod
     def cancel_payload(
@@ -205,7 +267,7 @@ class AnthropicBatchAdapter:
     def decode_receipt(
         self, raw: bytes, intent: BatchOperationIntentV1
     ) -> BatchOperationReceiptV1:
-        self._screen_fixture_evidence(raw)
+        self._screen_control_evidence(raw)
         model = operation_receipt_model(self._context, intent.kind)
         receipt = model.model_validate_json(raw)
         if (
@@ -220,7 +282,7 @@ class AnthropicBatchAdapter:
             raise IntegrityError(
                 "Anthropic Batch receipt differs from the original intent"
             )
-        safe_id(receipt.remote_id, "msgbatch_", self._fixture_key, self._fixture_echoes)
+        safe_id(receipt.remote_id, "msgbatch_", self._key, self._echoes)
         return receipt
 
     async def invoke(
@@ -250,7 +312,10 @@ class AnthropicBatchAdapter:
             )
             client = await self._execution_client()
             await self._control(
-                call, lambda: client.messages.batches.create(requests=requests)
+                call,
+                lambda: client.messages.batches.create(
+                    requests=requests, **self._workspace_options
+                ),
             )
         elif intent.kind == "cancel" and not data:
             job = self.cancel_job(intent)
@@ -264,7 +329,10 @@ class AnthropicBatchAdapter:
             )
             client = await self._execution_client()
             await self._control(
-                call, lambda: client.messages.batches.cancel(job.job_id)
+                call,
+                lambda: client.messages.batches.cancel(
+                    job.job_id, **self._workspace_options
+                ),
             )
             if call.status is None or not (
                 call.status.provider_state == "canceling"
@@ -311,7 +379,12 @@ class AnthropicBatchAdapter:
             check_status=check,
         )
         client = await self._execution_client()
-        await self._control(call, lambda: client.messages.batches.retrieve(job.job_id))
+        await self._control(
+            call,
+            lambda: client.messages.batches.retrieve(
+                job.job_id, **self._workspace_options
+            ),
+        )
         assert call.status is not None
         return call.status
 
@@ -369,6 +442,13 @@ class AnthropicBatchAdapter:
             retained,
         )
 
+    def _finish_create_diagnostic(self, intent_id: str) -> None:
+        completion = self._create_completions.pop(intent_id, None)
+        if isinstance(completion, PersistenceError):
+            raise completion from None
+        if completion is not None:
+            completion()
+
     def _interruption(self, error: BaseException) -> AnthropicBatchInterruption:
         if isinstance(error, asyncio.CancelledError):
             return (
@@ -398,12 +478,16 @@ class AnthropicBatchAdapter:
         token = _SDK_LOGGING.set(True)
         try:
             sdk, http = _sdk()
-            if type(self._fixture_transport) is not http.MockTransport:
+            delegate: Any
+            if self._credential_grant is not None:
+                delegate = http.AsyncHTTPTransport(trust_env=False, retries=0)
+            elif type(self._fixture_transport) is http.MockTransport:
+                delegate = self._fixture_transport
+            else:
                 raise IntegrityError(
                     "Anthropic Batch requires the private offline transport"
                 )
             adapter = self
-            delegate: Any = self._fixture_transport
 
             class GuardedTransport(http.AsyncBaseTransport):
                 async def handle_async_request(self, request: Any) -> Any:
@@ -412,17 +496,22 @@ class AnthropicBatchAdapter:
                 async def aclose(self) -> None:
                     await delegate.aclose()
 
-            client = http.AsyncClient(
-                transport=GuardedTransport(),
-                trust_env=False,
-                follow_redirects=False,
-                timeout=http.Timeout(30),
-                headers={"Accept-Encoding": "identity"},
-            )
+            transport = GuardedTransport()
+            try:
+                client = http.AsyncClient(
+                    transport=transport,
+                    trust_env=False,
+                    follow_redirects=False,
+                    timeout=http.Timeout(30),
+                    headers={"Accept-Encoding": "identity"},
+                )
+            except BaseException:
+                await self._close(transport)
+                raise
             try:
                 self._client = _protected_client(
                     sdk,
-                    api_key=self._fixture_key,
+                    api_key=self._key,
                     base_url=BATCH_ORIGIN,
                     max_retries=0,
                     timeout=http.Timeout(30),
@@ -446,12 +535,16 @@ class AnthropicBatchAdapter:
         disposition = None
         error_type = None
         forwarded = False
+        header_failure: PersistenceError | None = None
+        workspace = self._workspace_options.get("workspace_id")
         try:
             if (
                 request.method != call.method
                 or request.url != http.URL(BATCH_ORIGIN + call.path)
-                or request.headers.get_list("authorization")
-                != ["Bearer " + self._fixture_key]
+                or request.headers.get_list("host") != [request.url.host]
+                or request.headers.get_list("authorization") != ["Bearer " + self._key]
+                or request.headers.get_list(_WORKSPACE_HEADER)
+                != ([workspace] if workspace is not None else [])
                 or request.headers.get_list("anthropic-version")
                 != [self._context.api_version]
                 or request.headers.get("accept-encoding") != "identity"
@@ -468,15 +561,27 @@ class AnthropicBatchAdapter:
             forwarded = True
             response = await delegate.handle_async_request(request)
             call.http_status = response.status_code
+            # Screen response echoes before persistence or SDK cookie extraction.
+            cookies = _remove_response_cookies(response.headers)
+            echoes = (*self._echoes, *cookies)
             ids = response.headers.get_list("request-id")
             if len(ids) == 1:
                 try:
-                    call.request_id = safe_id(
-                        ids[0], "req_", self._fixture_key, self._fixture_echoes
-                    )
+                    call.request_id = safe_id(ids[0], "req_", self._key, echoes)
                 except BatchEvidenceWithheld:
                     pass
-            call.headers_sha256 = self._diagnostic(call, headers=True)
+            try:
+                call.headers_sha256 = self._diagnostic(call, headers=True)
+            except Exception as error:
+                if call.stage != "create":
+                    raise
+                header_failure = (
+                    error
+                    if isinstance(error, PersistenceError)
+                    else PersistenceError(
+                        "Anthropic Batch HTTP header diagnostic failed"
+                    )
+                )
             buffered = len(response.content) if response.is_stream_consumed else None
             if buffered is not None:
                 self.budget.receive_bytes(buffered)
@@ -515,7 +620,9 @@ class AnthropicBatchAdapter:
             self._bound_stream(http, response, CONTROL_BYTES, buffered)
             raw = await response.aread()
             if response.status_code != 200:
-                self._screen_fixture_evidence(raw)
+                if cookies and unsafe(raw, self._key, cookies):
+                    raise BatchEvidenceWithheld("unsafe Anthropic Batch rejection")
+                self._screen_control_evidence(raw)
                 error_type, retained = screen_error(raw, call.request_id)
                 if retained is not None:
                     disposition = "redacted"
@@ -524,11 +631,11 @@ class AnthropicBatchAdapter:
                 raise OSError("Anthropic Batch HTTP response was rejected")
             call.status, safe, exact = screen_job(
                 raw,
-                key=self._fixture_key,
+                key=self._key,
                 submission_id=call.job.submission_id,
                 expected_job=call.job.job_id or None,
                 expected_count=call.job.member_count,
-                echoes=self._fixture_echoes,
+                echoes=echoes,
             )
             if (
                 call.job.timestamps is not None
@@ -546,7 +653,9 @@ class AnthropicBatchAdapter:
                 request=request,
             )
         except Exception as error:
-            if isinstance(
+            if header_failure is not None:
+                call.failure = header_failure
+            elif isinstance(
                 error,
                 (
                     BatchEvidenceWithheld,
@@ -578,7 +687,25 @@ class AnthropicBatchAdapter:
                     )
                     raise call.failure from None
                 finally:
-                    if call.http_status is None or call.headers_sha256 is not None:
+                    if (
+                        call.stage == "create"
+                        and retained is not None
+                        and call.failure is None
+                    ):
+                        # The session publishes the named receipt first.
+                        assert call.intent_id is not None
+                        self._create_completions[call.intent_id] = (
+                            header_failure
+                            if header_failure is not None
+                            else partial(
+                                self._diagnostic,
+                                call,
+                                retained=retained,
+                                disposition=disposition,
+                                error_type=error_type,
+                            )
+                        )
+                    elif call.http_status is None or call.headers_sha256 is not None:
                         try:
                             self._diagnostic(
                                 call,
@@ -668,7 +795,9 @@ class AnthropicBatchAdapter:
             before_send=admit,
         )
         client = await self._execution_client()
-        context = client.messages.batches.with_streaming_response.results(job.job_id)
+        context = client.messages.batches.with_streaming_response.results(
+            job.job_id, **self._workspace_options
+        )
         response = await self._execute([prelude, content], context.__aenter__)
         stream = response.http_response.aiter_raw()
         try:
@@ -715,6 +844,7 @@ class AnthropicBatchAdapter:
                     self._diagnostic(content)
 
     async def aclose(self) -> None:
+        self._create_completions.clear()
         if self._client is not None:
             client, self._client = self._client, None
             await self._quiet(client.close)
