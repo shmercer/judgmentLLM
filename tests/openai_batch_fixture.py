@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import importlib.util
 import json
+import ntpath
 import os
 import stat
 import subprocess
@@ -103,6 +104,7 @@ def child(
     }
     if sys.platform == "win32" and (system_root := os.environ.get("SystemRoot")):
         windows_root = PureWindowsPath(system_root)
+        is_reserved = getattr(ntpath, "isreserved", None)
         if (
             system_root.strip()
             and "\0" not in system_root
@@ -112,7 +114,13 @@ def child(
             in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
             and windows_root.drive[1] == ":"
             and not any(
-                part == ".." or ":" in part or PureWindowsPath(part).is_reserved()
+                part == ".."
+                or ":" in part
+                or (
+                    is_reserved(part)
+                    if is_reserved is not None
+                    else PureWindowsPath(part).is_reserved()
+                )
                 for part in windows_root.parts[1:]
             )
         ):

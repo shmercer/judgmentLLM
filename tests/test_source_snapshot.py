@@ -16,7 +16,7 @@ def repository(path: Path) -> str:
     subprocess.run(["git", "init", "--quiet", str(path)], check=True)
     (path / "scripts").mkdir(parents=True)
     for name in ("pyproject.toml", "uv.lock", "scripts/smoke_install.py"):
-        (path / name).write_text("committed synthetic fixture\n")
+        (path / name).write_bytes(b"committed synthetic fixture\n")
     subprocess.run(["git", "-C", str(path), "add", "."], check=True)
     subprocess.run(
         [
