@@ -146,9 +146,7 @@ def screen_row(
         raise BatchWireError(_ERROR) from None
 
 
-def screened_error_diagnostic(
-    raw: bytes, key: str, *, credential: str
-) -> bytes | None:
+def screened_error_diagnostic(raw: bytes, key: str, *, credential: str) -> bytes | None:
     """Derive a private diagnostic from an already screened provider error row."""
     row = _mapping(decode_assessment_output(raw))
     if set(row) != {"key", "status"} or row["key"] != key:
