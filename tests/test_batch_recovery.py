@@ -338,8 +338,9 @@ def test_every_mutation_death_boundary_keeps_one_forward_per_instance(
     expected_new = 1 if kind == "upload" and stage != "after_batch_intent" else 0
     assert service_counts(root)["forwards"] == before + expected_new
     import sqlite3
+    from contextlib import closing
 
-    with sqlite3.connect(root / "mock-batch-service.sqlite3") as connection:
+    with closing(sqlite3.connect(root / "mock-batch-service.sqlite3")) as connection:
         assert (
             connection.execute(
                 "SELECT coalesce(max(forwards),0) FROM operations"

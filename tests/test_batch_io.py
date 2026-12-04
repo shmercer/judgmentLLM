@@ -269,7 +269,7 @@ async def test_poll_counter_stops_without_spinning_or_sending(tmp_path: Path) ->
     assert result.outcome == "partial" and service_counts(root)["forwards"] == 2
     import sqlite3
 
-    with sqlite3.connect(root / "mock-batch-service.sqlite3") as connection:
+    with closing(sqlite3.connect(root / "mock-batch-service.sqlite3")) as connection:
         assert (
             connection.execute("SELECT sum(status_reads) FROM jobs").fetchone()[0] == 1
         )
