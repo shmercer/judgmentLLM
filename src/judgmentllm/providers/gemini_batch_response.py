@@ -54,11 +54,16 @@ def _safe_token(value: object) -> str | None:
 
 
 def screen_row(
-    raw: bytes, keys: Set[str], *, credential: str, replay: bool = False
+    raw: bytes,
+    keys: Set[str],
+    *,
+    credential: str | None,
+    replay: bool = False,
+    live: bool = False,
 ) -> ScreenedBatchRow:
     if not raw or len(raw) > MEDIA_LIMIT or b"\r" in raw or b"\n" in raw:
         raise BatchWireError(_ERROR)
-    if has_private_batch_value(raw, credential):
+    if has_private_batch_value(raw, credential, developer=live):
         raise BatchWireError(_ERROR)
     try:
         row = _mapping(decode_assessment_output(raw))
@@ -86,7 +91,9 @@ def screen_row(
         else:
             _, body = project_result_row(raw, expected_keys=keys)
             kind, text, outcome = _generate_content_output(body)
-            if text is not None and has_private_batch_value(text.encode(), credential):
+            if text is not None and has_private_batch_value(
+                text.encode(), credential, developer=live
+            ):
                 raise BatchWireError(_ERROR)
             _extract_assessment_component(body, _ENDPOINT)
             model = _safe_token(body.get("modelVersion"))
@@ -117,13 +124,14 @@ def screen_row(
                 )
             )
         if saved.assessment is not None and has_private_batch_value(
-            saved.assessment.encode(), credential
+            saved.assessment.encode(), credential, developer=live
         ):
             raise BatchWireError(_ERROR)
         normalized = canonical_bytes(saved)
         safe = canonical_bytes(row) if exact else normalized
         if len(safe) > MEDIA_LIMIT or any(
-            has_private_batch_value(body, credential) for body in (normalized, safe)
+            has_private_batch_value(body, credential, developer=live)
+            for body in (normalized, safe)
         ):
             raise BatchWireError(_ERROR)
         response = ProviderResponse(
@@ -134,7 +142,7 @@ def screen_row(
             kind=saved.kind,
             raw=normalized,
             evidence=ProviderEvidence(
-                provenance="synthetic_fixture",
+                provenance="provider_documented" if live else "synthetic_fixture",
                 safe_response=safe,
                 original_body_safe=exact,
                 usage=saved.usage,

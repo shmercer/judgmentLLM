@@ -42,7 +42,7 @@ native Decisions.
 | Anthropic / `messages` | `batch_native`, RunSpec V3 / manifest V14 | Offline preparation and audit with synthetic lifecycle verification |
 | Gemini Developer / `models.generate_content` | `live`, `bulk_live`, V3 | Implemented generative adapter; SDK/lifecycle fixtures |
 | Gemini Developer / `models.generate_content` | `batch_native`, RunSpec V3 / manifest V15 | Local preparation, status and verified read-only reopen |
-| Gemini Developer / `models.generate_content` | `batch_native`, RunSpec V3 / manifest V16 | Offline execution-intent preparation, local status and audit. Lifecycle transport is private and synthetic. |
+| Gemini Developer / `models.generate_content` | `batch_native`, RunSpec V3 / manifest V16 | Offline preparation, status and audit. One-shard Linux keyring entry tested offline. First-use credential approval and live qualification pending. |
 | Vertex AI Gemini / `models.generate_content` | `live`, `bulk_live`, V3 | Implemented generative adapter; separate ADC/API-key routing and SDK/lifecycle fixtures |
 | Together / `chat.completions` | Planned live runner | Offline schema-projection/private transport fixtures; no production run/resume adapter |
 | Local Ollama / `chat` | Planned live runner | Offline schema-projection/private transport fixtures; no production run/resume adapter |
@@ -56,7 +56,9 @@ currently fail offline validation. OpenAI generative native Batch has synthetic
 offline evidence. Anthropic V14 supports offline preparation and audit, with
 lifecycle verification in synthetic fixtures. Gemini Developer V15 supports
 local preparation and inspection. V16 adds a synthetic lifecycle and audit.
-Public remote Batch controls are disabled for these Anthropic and Gemini routes.
+Anthropic remote Batch controls remain disabled. Gemini V16 requires explicit
+keyring and seal authorization for remote controls. First use needs approval
+from a key-safe runner that verifies the original key selection.
 Generative JSON Schema (`structured_output:
 native`) and native Decisions score/choice APIs are different interfaces. New
 generative preparations use [presentation revision 2](docs/renderer-revision-2.md):

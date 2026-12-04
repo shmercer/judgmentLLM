@@ -4,34 +4,45 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 import shutil
+import ssl
 import subprocess
+import sys
 from base64 import b64encode
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
+import httpx2
 import pytest
 from batch_clock import batch_clock
 from httpx2 import AsyncByteStream, MockTransport, ReadError, Request, Response
 from httpx2._transports.default import AsyncResponseStream
 from test_gemini_batch import facts
+from typer.testing import CliRunner
 
-from judgmentllm import _auth, native_batch
+from judgmentllm import _auth, keyring, native_batch
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchRunStatusV1,
     GeminiBatchExecutionContextV1,
 )
+from judgmentllm.cli import app
+from judgmentllm.execution import gemini_batch as batch_execution
 from judgmentllm.execution.batch_exports import export_batch_audit
 from judgmentllm.execution.gemini_batch import GeminiBatchSession
-from judgmentllm.gemini_batch_models import GeminiBatchHTTPV1
+from judgmentllm.gemini_batch_models import GeminiBatchHTTPV1, GeminiBatchKeyringGrantV1
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError
+from judgmentllm.persistence.native_batch import read_reference
+from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.providers.gemini_batch import FIXTURE_KEY, GeminiBatchAdapter
 from judgmentllm.study.execution import CredentialBinding
@@ -51,6 +62,38 @@ UPLOAD = f"{HOST}/upload/v1beta/files?upload_id={SESSION_ID}&upload_protocol=res
 MEDIA = f"{HOST}/download/v1beta/{OUTPUT}:download?alt=media"
 KEY = FIXTURE_KEY
 PROJECT = "synthetic-developer-project"
+LIVE_KEY = "synthetic-keyring-developer-key-12345"
+
+
+async def developer_exchange(service: Service, key: str, request: Request) -> Response:
+    # The terminal fixture ledger counts physical dispatches independently.
+    url = str(request.url)
+    assert url.startswith(HOST + "/")
+    assert request.headers.get_list("x-goog-api-key") == [key]
+    assert "authorization" not in request.headers
+    assert request.headers.get_list("accept-encoding") == ["identity"]
+    assert not {"project", "workspace", "key"} & set(request.url.params)
+    assert not {"x-goog-user-project", "x-goog-project", "x-goog-workspace"} & set(
+        request.headers
+    )
+    path = SESSION if url == UPLOAD else ORIGIN + url.removeprefix(HOST)
+    if ":download" in url:
+        assert url == MEDIA
+        path = f"{ORIGIN}/v1beta/{OUTPUT}:download?alt=media"
+    response = await service.request(
+        Request(request.method, path, headers=request.headers, content=request.content)
+    )
+    if response.headers.get("x-goog-upload-url") == SESSION:
+        response.headers["x-goog-upload-url"] = UPLOAD
+    if (
+        url == MEDIA
+        and "content-length" not in response.headers
+        and "connection" not in response.headers
+    ):
+        response.headers["Transfer-Encoding"] = "chunked"
+    assert isinstance(response.stream, AsyncByteStream)
+    response.stream = AsyncResponseStream(response.stream)
+    return response
 
 
 @pytest.fixture
@@ -90,37 +133,7 @@ def developer(
     service = Service(tmp_path)
 
     async def physical(request: Request) -> Response:
-        # The terminal fixture ledger counts each dispatch independently of
-        # the SDK, transport guard and registry.
-        url = str(request.url)
-        assert url.startswith(HOST + "/")
-        assert request.headers.get_list("x-goog-api-key") == [KEY]
-        assert "authorization" not in request.headers
-        assert request.headers.get_list("accept-encoding") == ["identity"]
-        assert not {"project", "workspace", "key"} & set(request.url.params)
-        assert not {"x-goog-user-project", "x-goog-project", "x-goog-workspace"} & set(
-            request.headers
-        )
-        path = SESSION if url == UPLOAD else ORIGIN + url.removeprefix(HOST)
-        if ":download" in url:
-            assert url == MEDIA
-            path = f"{ORIGIN}/v1beta/{OUTPUT}:download?alt=media"
-        response = await service.request(
-            Request(
-                request.method, path, headers=request.headers, content=request.content
-            )
-        )
-        if response.headers.get("x-goog-upload-url") == SESSION:
-            response.headers["x-goog-upload-url"] = UPLOAD
-        if (
-            url == MEDIA
-            and "content-length" not in response.headers
-            and "connection" not in response.headers
-        ):
-            response.headers["Transfer-Encoding"] = "chunked"
-        assert isinstance(response.stream, AsyncByteStream)
-        response.stream = AsyncResponseStream(response.stream)
-        return response
+        return await developer_exchange(service, KEY, request)
 
     def admit(context: GeminiBatchExecutionContextV1) -> GeminiBatchAdapter:
         return GeminiBatchAdapter(
@@ -129,6 +142,487 @@ def developer(
 
     monkeypatch.setattr(native_batch, "_admit_gemini_fixture", admit)
     return scope, binding, service
+
+
+@dataclass
+class KeyringBatch:
+    scope: native_batch._GeminiDeveloperBatchScope
+    service: Service
+    key: str = LIVE_KEY
+    lookups: int = 0
+    transports: int = 0
+
+
+@pytest.fixture
+def keyring_batch(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> KeyringBatch:
+    if sys.platform != "linux":
+        pytest.skip("Gemini Batch keyring transport requires Linux")
+    scope, _, service = developer
+    scope.root.chmod(0o700)
+    test = KeyringBatch(scope, service)
+
+    def lookup(provider: str) -> str:
+        assert provider == "gemini"
+        assert "GOOGLE_API_KEY" not in os.environ and "GEMINI_API_KEY" not in os.environ
+        with ReadOnlyRepository(scope.root) as repository:
+            assert repository.get_owner(scope.run_id) is not None
+        test.lookups += 1
+        return test.key
+
+    async def physical(request: Request) -> Response:
+        with ReadOnlyRepository(scope.root) as repository:
+            directory = repository.run_directory(scope.run_id)
+            assert (directory / "batch/gemini-keyring-grant.json").is_file()
+            if request.url.path.endswith(":batchGenerateContent"):
+                assert (
+                    repository.connection.execute(
+                        "SELECT 1 FROM batch_operations WHERE run_id=? AND kind='create'",
+                        (scope.run_id,),
+                    ).fetchone()
+                    is not None
+                )
+        if str(request.url) == UPLOAD:
+            for line in request.content.splitlines():
+                payload = json.loads(line)["request"]
+                assert set(payload) == {"contents", "generationConfig"}
+                assert payload["generationConfig"] == {
+                    "candidateCount": 1,
+                    "maxOutputTokens": 64,
+                }
+        return await developer_exchange(service, LIVE_KEY, request)
+
+    def transport(
+        *, retries: int, trust_env: bool, verify: ssl.SSLContext
+    ) -> MockTransport:
+        assert retries == 0 and not trust_env
+        assert verify.check_hostname and verify.verify_mode == ssl.CERT_REQUIRED
+        assert (
+            verify.keylog_filename is None and verify.cert_store_stats()["x509_ca"] > 0
+        )
+        test.transports += 1
+        return MockTransport(physical)
+
+    monkeypatch.setattr(keyring, "_lookup", lookup)
+
+    def approved(session: GeminiBatchSession) -> str:
+        assert (
+            session.manifest_sha256 == scope.manifest_sha256
+            and session.root == scope.root
+        )
+        return lookup("gemini")
+
+    monkeypatch.setattr(GeminiBatchSession, "_approved_initial_keyring_key", approved)
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", transport)
+    return test
+
+
+@pytest.mark.parametrize(
+    "platform",
+    [
+        pytest.param(
+            "linux",
+            marks=pytest.mark.skipif(
+                sys.platform != "linux", reason="requires real Linux store permissions"
+            ),
+        ),
+        "win32",
+        "darwin",
+    ],
+)
+def test_keyring_first_use_without_approval_or_platform_fails_before_lookup(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    platform: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scope, _, service = developer
+    scope.root.chmod(0o700)
+
+    def forbidden(_provider: str) -> str:
+        pytest.fail("Unapproved or unsupported Gemini Batch reached key lookup")
+
+    monkeypatch.setattr(keyring, "_lookup", forbidden)
+    monkeypatch.setattr(batch_execution, "sys", SimpleNamespace(platform=platform))
+    with pytest.raises(
+        LifecycleError,
+        match="key-safe runner" if platform == "linux" else "requires Linux",
+    ):
+        native_batch.submit_batch(
+            scope.run_id, store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+        )
+    assert service.calls() == [] and not facts(scope.root, "gemini-carrier")
+
+
+def test_keyring_rejects_a_replaced_grant_and_matching_object(
+    keyring_batch: KeyringBatch,
+) -> None:
+    test = keyring_batch
+    scope = test.scope
+    args = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+    assert native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == 1
+    with ReadOnlyRepository(scope.root) as repository:
+        ref = "batch/gemini-keyring-grant.json"
+        grant = read_reference(repository, scope.run_id, ref, GeminiBatchKeyringGrantV1)
+        assert grant is not None
+        store = ArtifactStore(repository.run_directory(scope.run_id), create=False)
+        (anchor,) = facts(scope.root, "gemini-carrier")
+        assert anchor["grant_sha256"] == bytes_digest(canonical_bytes(grant))
+        test.key = "synthetic-substituted-keyring-key-24680"
+        mac = hmac.digest(
+            test.key.encode("ascii"),
+            canonical_bytes([grant.scope_sha256, grant.nonce]),
+            "sha256",
+        ).hex()
+        substitute = grant.model_copy(update={"key_mac": mac})
+        store.reference_path(ref).unlink()
+        store.publish_reference(
+            store.put(canonical_bytes(substitute), "application/json"), ref
+        )
+        assert (
+            read_reference(repository, scope.run_id, ref, GeminiBatchKeyringGrantV1)
+            == substitute
+        )
+    assert facts(scope.root, "gemini-carrier") == [anchor]
+    with pytest.raises(LifecycleError, match="differs from the original carrier"):
+        native_batch.resume_batch(scope.run_id, **args)
+    assert test.lookups == test.transports == 1
+    assert test.service.calls() == ["start", "finalize", "input", "create"]
+
+
+def test_keyring_media_withholds_echoes_and_audits_safe_sibling_without_a_key(
+    keyring_batch: KeyringBatch,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    test = keyring_batch
+    scope, service = test.scope, test.service
+    args = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+    poisoned_file = tmp_path / "poisoned-root.pem"
+    poisoned_file.write_text("synthetic invalid certificate", encoding="ascii")
+    poisoned_dir = tmp_path / "missing-cert-dir"
+    keylog = tmp_path / "ambient-tls.keys"
+    monkeypatch.setenv("SSL_CERT_FILE", str(poisoned_file))
+    monkeypatch.setenv("SSL_CERT_DIR", str(poisoned_dir))
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
+    initialize = GeminiBatchAdapter._initialize
+
+    def check_sdk_tls(adapter: GeminiBatchAdapter) -> None:
+        initialize(adapter)
+        tls = adapter._client._api_client._websocket_ssl_ctx["ssl"]
+        assert isinstance(tls, ssl.SSLContext)
+        assert tls.keylog_filename is None
+        assert tls.check_hostname and tls.verify_mode == ssl.CERT_REQUIRED
+        assert tls.cert_store_stats()["x509_ca"] > 0
+
+    monkeypatch.setattr(GeminiBatchAdapter, "_initialize", check_sdk_tls)
+    assert native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == 1
+    service.scenario = "success"
+    good, bad = [json.loads(line) for line in service.results().splitlines()]
+    good["response"]["modelVersion"] = FIXTURE_KEY
+
+    def media(detail: str) -> bytes:
+        bad["response"]["modelVersion"] = detail
+        return canonical_bytes(bad) + b"\n" + canonical_bytes(good) + b"\n"
+
+    transfers = (media(LIVE_KEY), media("%73" + LIVE_KEY[1:]))
+
+    def metadata(stage: str, _raw: bytes) -> Response | None:
+        if stage != "file":
+            return None
+        assert service.raw_result is not None
+        checksum = b64encode(bytes.fromhex(bytes_digest(service.raw_result))).decode(
+            "ascii"
+        )
+        return Response(
+            200,
+            stream=Parts(
+                canonical_bytes(
+                    {"name": OUTPUT, "source": "GENERATED", "sha256Hash": checksum}
+                )
+            ),
+        )
+
+    def interrupt(stage: str, _identity: str) -> None:
+        if stage == "after_gemini_batch_eof":
+            raise OSError("synthetic interruption before member persistence")
+
+    service.override = metadata
+    service.raw_result = transfers[0]
+    assert (
+        native_batch.resume_batch(
+            scope.run_id,
+            store=scope.root,
+            gemini_keyring_seal=scope.manifest_sha256,
+            _fault=interrupt,
+        ).outcome
+        == "partial"
+    )
+    (proof,) = facts(scope.root, "gemini-eof:")
+    assert proof["scan"]["withheld_rows"] == 1
+    assert proof["scan"]["invalid_keys"] == [bad["key"]]
+    assert proof["scan"]["provider_checksum_verified"] is True
+    assert "local_sha256" not in proof["scan"]
+    assert [row["key"] for row in proof["rows"]] == [good["key"]]
+    service.raw_result = transfers[1]
+    result = native_batch.resume_batch(scope.run_id, **args)
+    assert result.outcome == "partial" and result.collection is not None
+    assert "row_withheld" in result.collection.codes and facts(
+        scope.root, "gemini-eof:"
+    ) == [proof]
+    assert service.calls().count("media") == 2 and service.calls().count("create") == 1
+    with ReadOnlyRepository(scope.root) as repository:
+        assert [row.status for row in repository.iter_results(scope.run_id)] == [
+            "complete",
+            "complete",
+        ]
+
+    def no_lookup(_provider: str) -> str:
+        pytest.fail("Offline audit reached the keyring")
+
+    monkeypatch.setattr(keyring, "_lookup", no_lookup)
+    audit = native_batch.export_batch_provenance(scope.run_id, store=scope.root)
+    assert (
+        native_batch.export_batch_provenance(
+            scope.run_id, store=scope.root, bundle_id=audit.manifest.bundle_id
+        )
+        == audit
+    )
+    store = ArtifactStore(Path(audit.manifest_path).parents[2], create=False)
+    unreviewed = good | {
+        "response": good["response"] | {"debug": "synthetic unapproved metadata"}
+    }
+    identity = store.put(canonical_bytes(unreviewed), "application/json")
+    with pytest.raises(IntegrityError, match="retained member digest differs"):
+        batch_execution.read_retained_member(
+            store, identity, good["key"], fixture=False
+        )
+    forbidden = {LIVE_KEY.encode(), ("%73" + LIVE_KEY[1:]).encode()}
+    for transfer in transfers:
+        for content in (transfer, transfer.splitlines()[0]):
+            digest = bytes_digest(content)
+            forbidden.update((digest.encode(), b64encode(bytes.fromhex(digest))))
+    for path in scope.root.rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            assert all(
+                value not in content and value not in path.name.encode()
+                for value in forbidden
+            )
+    assert os.environ["SSL_CERT_FILE"] == str(poisoned_file) and os.environ[
+        "SSL_CERT_DIR"
+    ] == str(poisoned_dir)
+    assert os.environ["SSLKEYLOGFILE"] == str(keylog) and not keylog.exists()
+
+
+@pytest.mark.parametrize(
+    "scenario", ["success", "mixed", pytest.param("r", marks=pytest.mark.r_interop)]
+)
+def test_owned_keyring_batch_submit_and_collect(
+    keyring_batch: KeyringBatch, scenario: str
+) -> None:
+    test = keyring_batch
+    scope, service = test.scope, test.service
+    service.scenario = "mixed" if scenario == "mixed" else "success"
+    service.override = omit_media_metadata
+    command = [
+        "--run",
+        scope.run_id,
+        "--store",
+        str(scope.root),
+        "--gemini-keyring-seal",
+        scope.manifest_sha256,
+        "--json",
+    ]
+    submitted = CliRunner().invoke(app, ["batch", "submit", *command])
+    assert submitted.exit_code == 0, submitted.output
+    collected = CliRunner().invoke(app, ["batch", "collect", "--wait", *command])
+    assert collected.exit_code == (3 if scenario == "mixed" else 0), collected.output
+    assert service.calls() == [
+        "start",
+        "finalize",
+        "input",
+        "create",
+        "job",
+        "job",
+        "file",
+        "media",
+        "file",
+        "job",
+    ]
+    assert test.lookups == test.transports == 2
+    (carrier,) = facts(scope.root, "gemini-carrier")
+    assert (
+        carrier["route"] == "developer_live" and carrier["carrier"] == "local_keyring"
+    )
+    with ReadOnlyRepository(scope.root) as repository:
+        (create,) = repository.connection.execute(
+            "SELECT record_json FROM batch_facts WHERE run_id=? AND kind='operation' AND json_extract(record_json,'$.record_type')='gemini_batch_create_v1'",
+            (scope.run_id,),
+        ).fetchone()
+        assert json.loads(create)["carrier_sha256"] == bytes_digest(
+            canonical_bytes(carrier)
+        )
+        assert sorted(row.status for row in repository.iter_results(scope.run_id)) == (
+            ["complete"] * 2 + ["errored"] * 2
+            if scenario == "mixed"
+            else ["complete"] * 4
+        )
+    audit = native_batch.export_batch_provenance(scope.run_id, store=scope.root)
+    assert (
+        native_batch.export_batch_provenance(
+            scope.run_id, store=scope.root, bundle_id=audit.manifest.bundle_id
+        )
+        == audit
+    )
+    for path in scope.root.rglob("*"):
+        if path.is_file():
+            assert LIVE_KEY.encode() not in path.read_bytes()
+    run_directory = Path(audit.manifest_path).parents[2]
+    for file in audit.manifest.files:
+        assert file.artifact.relative_path is not None
+        assert (
+            b"key_mac" not in (run_directory / file.artifact.relative_path).read_bytes()
+        )
+    if scenario == "r":
+        rscript = shutil.which("Rscript")
+        assert rscript is not None
+        checked = subprocess.run(
+            [
+                rscript,
+                "--vanilla",
+                "-e",
+                """
+          path <- commandArgs(TRUE)[[1L]]
+          bundle <- jsonlite::fromJSON(path, simplifyVector=FALSE)
+          controls <- Filter(function(x) x$name == 'controls.jsonl', bundle$files)[[1L]]
+          rows <- lapply(readLines(file.path(dirname(dirname(dirname(path))),
+            controls$artifact$relative_path)), jsonlite::fromJSON, simplifyVector=FALSE)
+          carrier <- Filter(function(x) x$entity_id == 'gemini-carrier', rows)[[1L]]$record
+          stopifnot(carrier$run_id == '001', carrier$route == 'developer_live',
+            carrier$carrier == 'local_keyring', is.null(carrier$key_mac))
+        """,
+                audit.manifest_path,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert checked.returncode == 0, checked.stderr
+
+
+def test_keyring_batch_rejects_unscoped_or_substituted_authority(
+    keyring_batch: KeyringBatch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test = keyring_batch
+    scope = test.scope
+    args = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+    with pytest.raises(LifecycleError, match="exact V16 seal"):
+        native_batch.submit_batch(
+            scope.run_id, store=scope.root, gemini_keyring_seal="0" * 64
+        )
+    with pytest.raises(SystemExit) as rejected:
+        keyring.main(
+            [
+                "--provider",
+                "gemini",
+                "--",
+                "batch",
+                "submit",
+                f"--gemini-keyring-seal={scope.manifest_sha256}",
+            ]
+        )
+    assert rejected.value.code == 2
+    with (
+        Repository(scope.root) as repository,
+        ExecutorOwnership(repository, scope.run_id),
+    ):
+        with pytest.raises(LifecycleError, match="ownership"):
+            native_batch.submit_batch(scope.run_id, **args)
+    with monkeypatch.context() as patch:
+        patch.setenv("GOOGLE_API_KEY", "synthetic-ambient-key")
+        with pytest.raises(LifecycleError, match="no ambient Gemini key"):
+            native_batch.submit_batch(scope.run_id, **args)
+    scope.root.chmod(0o755)
+    with pytest.raises(LifecycleError, match="owner-only store"):
+        native_batch.submit_batch(scope.run_id, **args)
+    scope.root.chmod(0o700)
+    assert test.lookups == test.transports == 0
+    assert native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == 1
+
+    copied = shutil.copytree(scope.root, scope.root.with_name("copied-store"))
+    with pytest.raises(LifecycleError, match="differs from the owned scope"):
+        native_batch.resume_batch(
+            scope.run_id, store=copied, gemini_keyring_seal=scope.manifest_sha256
+        )
+    assert test.lookups == test.transports == 1
+    test.key = "synthetic-replacement-keyring-key-54321"
+    with pytest.raises(LifecycleError, match="differs from the original grant"):
+        native_batch.resume_batch(scope.run_id, **args)
+    assert test.lookups == 2 and test.transports == 1
+    test.key = LIVE_KEY
+    with ReadOnlyRepository(scope.root) as repository:
+        (operation,) = repository.connection.execute(
+            "SELECT instance_id FROM batch_operations WHERE run_id=? AND kind='create'",
+            (scope.run_id,),
+        ).fetchone()
+        receipt = repository.run_directory(
+            scope.run_id
+        ) / GeminiBatchSession.receipt_reference(operation)
+    receipt.unlink()
+    with pytest.raises(LifecycleError, match="original named create receipt"):
+        native_batch.resume_batch(scope.run_id, **args)
+    assert test.lookups == 2 and test.transports == 1
+    assert test.service.calls() == ["start", "finalize", "input", "create"]
+
+
+def test_keyring_batch_checks_the_sealed_source_before_lookup(
+    keyring_batch: KeyringBatch,
+) -> None:
+    test = keyring_batch
+    scope = test.scope
+    source = test.service.directory / "responses.jsonl"
+    source.write_bytes(source.read_bytes() + b"\n")
+    with pytest.raises(LifecycleError, match="integrity"):
+        native_batch.submit_batch(
+            scope.run_id, store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+        )
+    assert test.lookups == test.transports == 0 and test.service.calls() == []
+
+
+def test_keyring_batch_will_not_recreate_an_ambiguous_job(
+    keyring_batch: KeyringBatch,
+) -> None:
+    test = keyring_batch
+    scope, service = test.scope, test.service
+
+    def disconnect(stage: str, _raw: bytes) -> None:
+        if stage == "create":
+            raise ReadError("synthetic lost acknowledgment")
+
+    service.override = disconnect
+    args = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+    first = native_batch.submit_batch(scope.run_id, **args)
+    assert first.outcome == "partial" and first.batch.unresolved_operations == 1
+    assert native_batch.submit_batch(scope.run_id, **args).outcome == "partial"
+    assert native_batch.resume_batch(scope.run_id, **args).outcome == "partial"
+    assert test.lookups == test.transports == 1
+    assert service.calls() == ["start", "finalize", "input", "create"]
 
 
 async def invoke_fixture(

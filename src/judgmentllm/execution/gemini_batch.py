@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import os
+import re
+import secrets
+import stat
+import sys
 from collections.abc import Iterator
 from itertools import chain
 from pathlib import Path
@@ -50,12 +56,14 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchHTTPV1,
     GeminiBatchInputV1,
     GeminiBatchJobV1,
+    GeminiBatchKeyringGrantV1,
     GeminiBatchRowV1,
     GeminiBatchSelectionV1,
     ScreenedBatchRow,
 )
 from judgmentllm.gemini_batch_transport import compile_member
 from judgmentllm.gemini_transport import model_path
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
@@ -71,6 +79,7 @@ from judgmentllm.persistence.models import (
 from judgmentllm.persistence.native_batch import (
     fact,
     latest,
+    put,
     read_reference,
     rows,
     stopped,
@@ -88,7 +97,6 @@ from judgmentllm.providers.gemini_batch import (
 )
 from judgmentllm.providers.gemini_batch_response import (
     screen_row,
-    screened_error_diagnostic,
 )
 from judgmentllm.transport import _contract  # pyright: ignore[reportPrivateUsage]
 
@@ -102,6 +110,7 @@ SELECTION = "gemini-selection:"
 _Record = TypeVar("_Record", bound=EvidenceModel)
 CARRIER = "gemini-carrier"
 _DEVELOPER_FILE_RECORD_LIMIT = 32
+_KEYRING_GRANT = "batch/gemini-keyring-grant.json"
 
 
 def reject_unbound_developer_scope(store: ArtifactStore) -> None:
@@ -151,6 +160,7 @@ def collection_summary(repository: Repository, run_id: str) -> OpenAIBatchCollec
                 ("row_malformed", scan.malformed_rows),
                 ("row_missing_key", scan.missing_key_rows),
                 ("row_unknown_key", scan.unknown_key_rows),
+                ("row_withheld", scan.withheld_rows),
                 ("row_invalid_envelope", scan.invalid_keys),
                 ("row_conflicting_key", scan.conflicting_keys),
                 ("row_missing_member", scan.missing_keys),
@@ -210,7 +220,12 @@ def cursor_for(proof: GeminiBatchEOFV1, run_id: str, position: int) -> BatchCurs
 
 
 def read_retained_member(
-    store: ArtifactStore, identity: ArtifactIdentity, key: str
+    store: ArtifactStore,
+    identity: ArtifactIdentity,
+    key: str,
+    *,
+    transport: GeminiBatchAdapter | None = None,
+    fixture: bool = True,
 ) -> tuple[bytes, ScreenedBatchRow]:
     path = f"objects/{identity.sha256[:2]}/{identity.sha256}"
     if identity.relative_path != path or not 0 < identity.byte_length <= MEDIA_LIMIT:
@@ -222,7 +237,11 @@ def read_retained_member(
         raise IntegrityError("Gemini Batch retained member is unreadable") from None
     if len(raw) != identity.byte_length:
         raise IntegrityError("Gemini Batch retained member length differs")
-    screened = screen_row(raw, {key}, credential=FIXTURE_KEY, replay=True)
+    screened = (
+        screen_row(raw, {key}, credential=FIXTURE_KEY if fixture else None, replay=True)
+        if transport is None
+        else transport.screen_member(raw, {key}, replay=True)
+    )
     if screened[3] != raw or bytes_digest(raw) != identity.sha256:
         raise IntegrityError("Gemini Batch retained member digest differs")
     return raw, screened
@@ -311,11 +330,16 @@ class GeminiBatchSession(BatchSession):
             raise IntegrityError("Gemini Batch seal changed during reopen")
         self.io.read_ready()
 
-    def bind_carrier(self) -> None:
+    def bind_carrier(
+        self, *, store_sha256: str | None = None, grant_sha256: str | None = None
+    ) -> None:
         current = GeminiBatchCarrierV1(
             run_id=self.run_id,
             manifest_sha256=self.manifest_sha256,
-            route=self.transport.fixture_route,
+            route=self.transport.route,
+            carrier="local_keyring" if self.transport.live else "synthetic_fixture",
+            store_sha256=store_sha256,
+            grant_sha256=grant_sha256,
         )
         prior = self._load(CARRIER, GeminiBatchCarrierV1)
         if (
@@ -323,12 +347,14 @@ class GeminiBatchSession(BatchSession):
             and prior != current
             or (
                 prior is None
-                and current.route != "fixture"
-                and self.repository.connection.execute(
-                    "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1",
-                    (self.run_id,),
-                ).fetchone()
-                is not None
+                and (
+                    current.route != "fixture"
+                    and self.repository.connection.execute(
+                        "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1",
+                        (self.run_id,),
+                    ).fetchone()
+                    is not None
+                )
             )
         ):
             raise IntegrityError("Gemini Batch carrier differs from the run")
@@ -338,6 +364,175 @@ class GeminiBatchSession(BatchSession):
             else bytes_digest(canonical_bytes(prior))
         )
         self.transport.bind(self.io, self._diagnostic)
+
+    def _keyring_store_identity(self) -> str:
+        try:
+            root = self.root.lstat()
+            registry = (self.root / "registry.sqlite3").lstat()
+        except OSError:
+            raise LifecycleError(
+                "validation", "Gemini Batch keyring store is unavailable"
+            ) from None
+        if (
+            not stat.S_ISDIR(root.st_mode)
+            or not stat.S_ISREG(registry.st_mode)
+            or root.st_uid != os.geteuid()
+            or registry.st_uid != os.geteuid()
+            or root.st_mode & 0o077
+            or registry.st_mode & 0o022
+            or registry.st_nlink != 1
+        ):
+            raise LifecycleError(
+                "validation", "Gemini keyring Batch requires a private owner-only store"
+            )
+        return semantic_digest(
+            "gemini-batch-keyring-store-v1",
+            [
+                str(self.root),
+                root.st_dev,
+                root.st_ino,
+                registry.st_dev,
+                registry.st_ino,
+            ],
+        )
+
+    def _approved_initial_keyring_key(self) -> str:
+        # A unique Secret Service entry alone does not prove approved Batch scope.
+        raise LifecycleError(
+            "unsupported_capability",
+            "First Gemini Batch use requires the key-safe runner to verify the approved scope and selected credential",
+        )
+
+    async def admit_keyring(self, seal: str, *, submitting: bool) -> bool:
+        from judgmentllm.keyring import KeyringError, _lookup  # pyright: ignore[reportPrivateUsage]
+
+        if (
+            type(self.transport) is not GeminiBatchAdapter
+            or not self.transport.live
+            or sys.platform != "linux"
+            or seal != self.manifest_sha256
+            or self.manifest.batch_shard_count != 1
+            or "GOOGLE_API_KEY" in os.environ
+            or "GEMINI_API_KEY" in os.environ
+        ):
+            raise LifecycleError(
+                "validation",
+                "Gemini keyring Batch requires Linux, the exact seal, one shard and no ambient Gemini key",
+            )
+        store_identity = self._keyring_store_identity()
+
+        def check_owner() -> None:
+            self.ownership._require_owner()  # pyright: ignore[reportPrivateUsage]
+            self.repository.require_owner(self.run_id, self.token)
+            if self._keyring_store_identity() != store_identity:
+                raise IntegrityError("Gemini Batch keyring store identity changed")
+            self.io.read_ready()
+
+        check_owner()
+        (shard,) = self._shards()
+        upload, create = self._intent(shard, "upload"), self._intent(shard, "create")
+        anchors = self.repository.connection.execute(
+            "SELECT receipt_sha256 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? LIMIT 2",
+            (self.run_id, CARRIER),
+        ).fetchall()
+        if len(anchors) > 1:
+            raise IntegrityError("Gemini Batch has conflicting carrier anchors")
+        prior = self._load(CARRIER, GeminiBatchCarrierV1)
+        grant = read_reference(
+            self.repository, self.run_id, _KEYRING_GRANT, GeminiBatchKeyringGrantV1
+        )
+        scope = semantic_digest(
+            "gemini-batch-keyring-scope-v2",
+            [self.run_id, seal, store_identity, self.transport.route],
+        )
+
+        def validate_key(key: str) -> None:
+            check_owner()
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{20,512}", key) or key == FIXTURE_KEY:
+                raise LifecycleError(
+                    "validation", "Gemini keyring credential has invalid format"
+                )
+
+        def key_mac(key: str, nonce: str) -> str:
+            return hmac.digest(
+                key.encode("ascii"), canonical_bytes([scope, nonce]), "sha256"
+            ).hex()
+
+        key: str | None = None
+        if prior is None:
+            if (
+                grant is not None
+                or upload is not None
+                or create is not None
+                or not submitting
+            ):
+                raise LifecycleError(
+                    "validation", "Gemini Batch has no anchored original keyring grant"
+                )
+            if stopped(self.repository, self.run_id):
+                return False
+            key = self._approved_initial_keyring_key()
+            validate_key(key)
+            # The private nonce blinds the public ledger commitment to the grant.
+            nonce = secrets.token_hex(32)
+            grant = GeminiBatchKeyringGrantV1(
+                scope_sha256=scope, nonce=nonce, key_mac=key_mac(key, nonce)
+            )
+            put(self.repository, self.run_id, grant, reference=_KEYRING_GRANT)
+        if grant is None or grant.scope_sha256 != scope:
+            raise LifecycleError(
+                "validation", "Gemini Batch keyring grant differs from the owned scope"
+            )
+        commitment = bytes_digest(canonical_bytes(grant))
+        if prior is not None and prior.grant_sha256 != commitment:
+            raise LifecycleError(
+                "validation",
+                "Gemini Batch keyring grant differs from the original carrier",
+            )
+        self.bind_carrier(store_sha256=store_identity, grant_sha256=commitment)
+        await self.recover_operations()
+        submission = self.accepted_submission(shard.shard_id)
+        if submitting:
+            if (
+                create is not None
+                or self.block_mutations
+                or stopped(self.repository, self.run_id)
+            ):
+                return False
+        elif submission is None:
+            # An absent or ambiguous create acknowledgment grants no named reads.
+            return False
+        else:
+            receipt = self._accepted(shard, submission)
+            if (
+                read_reference(
+                    self.repository,
+                    self.run_id,
+                    self.receipt_reference(receipt.instance_id),
+                    GeminiBatchCreateReceiptV1,
+                )
+                != receipt
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Gemini Batch requires its original named create receipt",
+                )
+        if key is None:
+            check_owner()
+            try:
+                key = _lookup("gemini")
+            except KeyringError as error:
+                raise LifecycleError("validation", str(error)) from None
+        validate_key(key)
+        if not hmac.compare_digest(grant.key_mac, key_mac(key, grant.nonce)):
+            raise LifecycleError(
+                "validation",
+                "Gemini keyring credential differs from the original grant",
+            )
+        self.transport._bind_keyring(key, check_owner)  # pyright: ignore[reportPrivateUsage]
+        if submission is not None:
+            self._accepted(shard, submission)
+        return True
 
     def _intent(self, shard: BatchShardV1, kind: str) -> BatchOperationIntentV1 | None:
         records = self.repository.connection.execute(
@@ -414,6 +609,8 @@ class GeminiBatchSession(BatchSession):
             != uploaded
             or (receipt.input.file, receipt.model, receipt.member_count)
             != (intent.remote_id, self.model, shard.member_count)
+            or receipt.carrier_sha256
+            != (self._carrier_sha256 if self.transport.live else None)
             or receipt.input != self._upload_binding(shard, upload, uploaded)
         ):
             raise IntegrityError(
@@ -535,6 +732,9 @@ class GeminiBatchSession(BatchSession):
                             model=self.model,
                             input=binding,
                             member_count=shard.member_count,
+                            carrier_sha256=self._carrier_sha256
+                            if self.transport.live
+                            else None,
                         )
                     ),
                 )
@@ -1076,7 +1276,7 @@ class GeminiBatchSession(BatchSession):
         for line in lines:
             self.io.physical_step()
             try:
-                projected = screen_row(line, members.keys(), credential=FIXTURE_KEY)
+                projected = self.transport.screen_member(line, members.keys())
             finally:
                 self.io.read_ready()
             key, _, _, safe, exact = projected
@@ -1110,9 +1310,21 @@ class GeminiBatchSession(BatchSession):
         candidates: dict[str, tuple[bytes, ScreenedBatchRow]] = {}
         invalid: set[str] = set()
         conflicts: set[str] = set()
-        malformed = missing_key = unknown = 0
+        malformed = missing_key = unknown = withheld = 0
         for line in lines:
             self.io.physical_step()
+            if self.transport.unsafe_live_media(line):
+                withheld += 1
+                key = unambiguous_result_key(line)
+                if key is not None and key in members:
+                    if self.transport.unsafe_live_media(key.encode()):
+                        raise BatchWireError(
+                            "Gemini Batch media member identity is unsafe"
+                        )
+                    if key in candidates:
+                        conflicts.add(key)
+                    invalid.add(key)
+                continue
             try:
                 body = decode_assessment_output(line)
             except ValueError:
@@ -1140,7 +1352,7 @@ class GeminiBatchSession(BatchSession):
                     conflicts.add(key)
                 continue
             try:
-                projected = screen_row(line, members.keys(), credential=FIXTURE_KEY)
+                projected = self.transport.screen_member(line, members.keys())
             except BatchWireError:
                 invalid.add(key)
                 continue
@@ -1148,9 +1360,13 @@ class GeminiBatchSession(BatchSession):
                 conflicts.add(key)
             candidates[key] = line, projected
         self.io.read_ready()
+        if not withheld and self.transport.unsafe_live_media(raw):
+            raise BatchWireError(
+                "Gemini Batch media privacy boundaries are unclassifiable"
+            )
         selected = [value for key, value in candidates.items() if key not in conflicts]
         exact_file = not (
-            malformed or missing_key or unknown or conflicts or invalid
+            malformed or missing_key or unknown or withheld or conflicts or invalid
         ) and all(projected[4] for _, projected in selected)
         verified_rows = tuple(
             GeminiBatchRowV1(
@@ -1170,6 +1386,7 @@ class GeminiBatchSession(BatchSession):
                 malformed_rows=malformed,
                 missing_key_rows=missing_key,
                 unknown_key_rows=unknown,
+                withheld_rows=withheld,
                 invalid_keys=tuple(sorted(invalid - conflicts)),
                 conflicting_keys=tuple(sorted(conflicts)),
                 missing_keys=tuple(
@@ -1244,7 +1461,7 @@ class GeminiBatchSession(BatchSession):
                 break
             try:
                 raw, screened = read_retained_member(
-                    self.store, prior.retained, row.key
+                    self.store, prior.retained, row.key, transport=self.transport
                 )
             finally:
                 self.io.read_ready()
@@ -1278,9 +1495,7 @@ class GeminiBatchSession(BatchSession):
             )
             self._claim(submission.submission_id)
             if self.manifest.capture == "full" and screened[1].kind == "provider_error":
-                diagnostic = screened_error_diagnostic(
-                    raw, row.key, credential=FIXTURE_KEY
-                )
+                diagnostic = self.transport.member_diagnostic(raw, row.key)
                 if diagnostic is not None:
                     self.io.read_ready()
                     self.store.publish_reference(

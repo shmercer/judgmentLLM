@@ -16,7 +16,7 @@ JobName = Annotated[str, Field(pattern=r"^batches/[A-Za-z0-9_-]{1,160}$")]
 RPCCode = Annotated[int, Field(ge=1, le=16)]
 MemberCount = Annotated[int, Field(ge=1, le=16)]
 Stage = Literal["start", "finalize", "input", "create", "job", "file", "media"]
-FixtureRoute = Literal["fixture", "developer_wire_fixture"]
+BatchRoute = Literal["fixture", "developer_wire_fixture", "developer_live"]
 FailureCode = Literal["source_integrity", "collection_no_progress"]
 ScreenedBatchRow = tuple[str, ProviderResponse, ReportedUsageInput, bytes, bool]
 
@@ -35,6 +35,9 @@ class GeminiBatchCreateReceiptV1(BatchOperationReceiptV1):
     model: str
     input: GeminiBatchInputV1
     member_count: MemberCount
+    carrier_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class GeminiBatchJobV1(BatchStatusEvidenceV1):
@@ -98,6 +101,9 @@ class GeminiBatchFileScanV1(EvidenceModel):
     malformed_rows: int = Field(ge=0, le=32)
     missing_key_rows: int = Field(ge=0, le=32)
     unknown_key_rows: int = Field(ge=0, le=32)
+    withheld_rows: int = Field(
+        default=0, ge=0, le=32, exclude_if=lambda value: value == 0
+    )
     invalid_keys: tuple[SHA256, ...] = Field(max_length=16)
     conflicting_keys: tuple[SHA256, ...] = Field(max_length=16)
     missing_keys: tuple[SHA256, ...] = Field(max_length=16)
@@ -127,6 +133,7 @@ class GeminiBatchEOFV1(EvidenceModel):
                 scan.malformed_rows
                 or scan.missing_key_rows
                 or scan.unknown_key_rows
+                or scan.withheld_rows
                 or scan.invalid_keys
                 or scan.conflicting_keys
                 or any(row.original_sha256 is None for row in self.rows)
@@ -175,8 +182,33 @@ class GeminiBatchCarrierV1(EvidenceModel):
     record_type: Literal["gemini_batch_carrier_v1"] = "gemini_batch_carrier_v1"
     run_id: ID
     manifest_sha256: SHA256
-    carrier: Literal["synthetic_fixture"] = "synthetic_fixture"
-    route: FixtureRoute
+    carrier: Literal["synthetic_fixture", "local_keyring"] = "synthetic_fixture"
+    route: BatchRoute
+    store_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    grant_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def route_scope(self) -> Self:
+        live = self.route == "developer_live"
+        if (
+            live != (self.carrier == "local_keyring")
+            or live != (self.store_sha256 is not None)
+            or live != (self.grant_sha256 is not None)
+        ):
+            raise ValueError("Gemini Batch carrier has incompatible route authority")
+        return self
+
+
+class GeminiBatchKeyringGrantV1(EvidenceModel):
+    """Private reference, excluded from the registered audit controls."""
+
+    scope_sha256: SHA256
+    nonce: SHA256
+    key_mac: SHA256
 
 
 class GeminiBatchHTTPV1(EvidenceModel):

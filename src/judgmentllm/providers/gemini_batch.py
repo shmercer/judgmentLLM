@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Set
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, TypeVar
@@ -32,9 +32,10 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.execution.native_batch import BudgetExhausted, GeminiInvocationBudget
 from judgmentllm.gemini_batch_models import (
-    FixtureRoute,
+    BatchRoute,
     GeminiBatchCreateReceiptV1,
     GeminiBatchHTTPV1,
+    ScreenedBatchRow,
     Stage,
 )
 from judgmentllm.gemini_transport import model_path
@@ -43,8 +44,13 @@ from judgmentllm.persistence.models import IntegrityError, PersistenceError
 from judgmentllm.providers.gemini import (
     _SDK_LOGGING,  # pyright: ignore[reportPrivateUsage]
     _sdk,  # pyright: ignore[reportPrivateUsage]
+    _trusted_tls_context,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.providers.gemini_batch_response import parse as parse_row
+from judgmentllm.providers.gemini_batch_response import (
+    screen_row,
+    screened_error_diagnostic,
+)
 from judgmentllm.providers.protocol import ParsedResponse, ProviderResponse
 
 FIXTURE_ORIGIN = "https://gemini-batch.invalid"
@@ -131,13 +137,36 @@ class GeminiBatchAdapter:
 
         if type(transport) is not MockTransport:
             raise ValueError("Gemini Batch requires a private synthetic transport")
+        self._configure(
+            context,
+            "developer_wire_fixture" if developer_wire else "fixture",
+            transport,
+        )
+
+    @classmethod
+    def _developer_live(
+        cls, context: GeminiBatchExecutionContextV1
+    ) -> GeminiBatchAdapter:
+        adapter = cls.__new__(cls)
+        adapter._configure(context, "developer_live", None)
+        return adapter
+
+    def _configure(
+        self, context: GeminiBatchExecutionContextV1, route: BatchRoute, transport: Any
+    ) -> None:
         self._context = GeminiBatchExecutionContextV1.model_validate_json(
             canonical_bytes(context)
         )
         self.identity = self._context.service_id
-        self._origin = _DEVELOPER_ORIGIN if developer_wire else FIXTURE_ORIGIN
-        self._route_label = "Developer fixture" if developer_wire else "fixture"
-        self._key = FIXTURE_KEY
+        self._route: BatchRoute = route
+        self._origin = _DEVELOPER_ORIGIN if route != "fixture" else FIXTURE_ORIGIN
+        self._route_label = {
+            "developer_live": "Developer",
+            "developer_wire_fixture": "Developer fixture",
+            "fixture": "fixture",
+        }[route]
+        self._key: str | None = None if self.live else FIXTURE_KEY
+        self._live_owner: Callable[[], None] | None = None
         self._transport = transport
         self._session_id: str | None = None
         self._cookie_values: tuple[bytes, ...] = ()
@@ -152,10 +181,12 @@ class GeminiBatchAdapter:
         return self._context
 
     @property
-    def fixture_route(self) -> FixtureRoute:
-        if self.developer_wire:
-            return "developer_wire_fixture"
-        return "fixture"
+    def route(self) -> BatchRoute:
+        return self._route
+
+    @property
+    def live(self) -> bool:
+        return self._route == "developer_live"
 
     @property
     def developer_wire(self) -> bool:
@@ -169,7 +200,34 @@ class GeminiBatchAdapter:
         self._budget = budget
         self._diagnostic = diagnostic
 
+    def _bind_keyring(self, key: str, check_owner: Callable[[], None]) -> None:
+        if not self.live or self._key is not None or self._transport is not None:
+            raise IntegrityError("Gemini Batch cannot attach a key to this transport")
+        check_owner()
+        self._live_owner = check_owner
+        self._key = key
+
+    def _dispatch_key(self) -> str:
+        if self.live:
+            if self._live_owner is None:
+                raise IntegrityError("Gemini Batch has no owned keyring grant")
+            self._live_owner()
+        if self._key is None:
+            raise IntegrityError("Gemini Batch credential is unavailable")
+        return self._key
+
+    def screen_member(
+        self, raw: bytes, keys: Set[str], *, replay: bool = False
+    ) -> ScreenedBatchRow:
+        return screen_row(
+            raw, keys, credential=self._dispatch_key(), replay=replay, live=self.live
+        )
+
+    def member_diagnostic(self, raw: bytes, key: str) -> bytes | None:
+        return screened_error_diagnostic(raw, key, credential=self._dispatch_key())
+
     def _initialize(self) -> None:
+        key = self._dispatch_key()
         sdk, http = _sdk()
         try:
             supported = (
@@ -184,13 +242,21 @@ class GeminiBatchAdapter:
             )
 
         adapter = self
+        tls = _trusted_tls_context()
+        if self.live:
+            self._transport = http.AsyncHTTPTransport(
+                trust_env=False, retries=0, verify=tls
+            )
+        delegate = self._transport
+        if delegate is None:
+            raise IntegrityError("Gemini Batch has no admitted HTTP transport")
 
         class Guard(http.AsyncBaseTransport):
             async def handle_async_request(self, request: Any) -> Any:
                 return await adapter._forward(http, request)
 
             async def aclose(self) -> None:
-                await adapter._transport.aclose()
+                await delegate.aclose()
 
         def deny_sync(_request: object) -> Any:
             raise IntegrityError("Gemini Batch synchronous transport is unavailable")
@@ -209,7 +275,7 @@ class GeminiBatchAdapter:
         from google.genai.client import DebugConfig
 
         self._client = sdk.Client(
-            api_key=self._key,
+            api_key=key,
             vertexai=False,
             enterprise=False,
             debug_config=DebugConfig(
@@ -223,6 +289,8 @@ class GeminiBatchAdapter:
                 headers={"Accept-Encoding": "identity"},
                 httpx_client=self._sync,
                 httpx_async_client=self._http,
+                client_args={"verify": tls, "trust_env": False},
+                async_client_args={"verify": tls, "ssl": tls, "trust_env": False},
                 retry_options=sdk.types.HttpRetryOptions(attempts=1),
             ),
         )
@@ -230,20 +298,23 @@ class GeminiBatchAdapter:
         if (
             self._client.vertexai
             or api_client._credentials is not None
-            or api_client.api_key != self._key
+            or api_client.api_key != key
             or api_client._use_aiohttp()
         ):
             raise IntegrityError(
                 f"Gemini Batch client differs from its {self._route_label} route"
             )
 
-    def _unsafe(self, raw: bytes) -> bool:
+    def _unsafe(self, raw: bytes, *, include_key: bool = True) -> bool:
         return has_private_batch_value(
             raw,
-            self._key,
+            (self._key or FIXTURE_KEY) if include_key else None,
             developer=self._origin == _DEVELOPER_ORIGIN,
             session_id=self._session_id,
         ) or self._echoes_cookie(raw)
+
+    def unsafe_live_media(self, raw: bytes) -> bool:
+        return self.live and self._unsafe(raw)
 
     def _echoes_cookie(self, raw: bytes) -> bool:
         return has_escaped_batch_value(raw, self._cookie_values)
@@ -288,7 +359,7 @@ class GeminiBatchAdapter:
         if self._origin == FIXTURE_ORIGIN:
             return _SESSION.fullmatch(url) is not None
         match = _DEVELOPER_SESSION.fullmatch(url)
-        if match is None or self._key in url:
+        if match is None or self._dispatch_key() in url:
             return False
         self._session_id = match[1]
         return True
@@ -326,14 +397,20 @@ class GeminiBatchAdapter:
                     if self._sync is not None:
                         self._sync.close()
         finally:
+            if self.live:
+                self._key = self._live_owner = None
+                self._client = self._http = self._sync = self._transport = None
             _SDK_LOGGING.reset(logging_scope)
 
     async def _forward(self, http: Any, request: Any) -> Any:
+        key = self._dispatch_key()
         exchange, budget, record = self._active, self._budget, self._diagnostic
+        delegate = self._transport
         if (
             exchange is None
             or budget is None
             or record is None
+            or delegate is None
             or exchange.forwarded
             or str(request.url) != exchange.url
             or request.method
@@ -341,7 +418,7 @@ class GeminiBatchAdapter:
             or request.content != exchange.body
             or set(request.headers) - _HEADERS
             or request.headers.get_list("host") != [http.URL(self._origin).host]
-            or request.headers.get_list("x-goog-api-key") != [self._key]
+            or request.headers.get_list("x-goog-api-key") != [key]
             or request.headers.get_list("accept-encoding") != ["identity"]
             or any(
                 request.headers.get_list(name) != [value]
@@ -380,7 +457,7 @@ class GeminiBatchAdapter:
                 ) from None
 
         try:
-            response = await self._transport.handle_async_request(request)
+            response = await delegate.handle_async_request(request)
             if self._origin == _DEVELOPER_ORIGIN:
                 self._admit_socket_stream(http, response)
             status = response.status_code
@@ -471,7 +548,9 @@ class GeminiBatchAdapter:
                 if (
                     self._echoes_cookie(raw)
                     if exchange.stage == "media" and self._origin == FIXTURE_ORIGIN
-                    else self._unsafe(raw)
+                    else self._unsafe(
+                        raw, include_key=not (exchange.stage == "media" and self.live)
+                    )
                 ):
                     raise BatchWireError("Gemini Batch control evidence is unsafe")
                 if (
@@ -647,7 +726,7 @@ class GeminiBatchAdapter:
             return await self._http.post(
                 exchange.url,
                 content=exchange.body,
-                headers=exchange.headers | {"x-goog-api-key": self._key},
+                headers=exchange.headers | {"x-goog-api-key": self._dispatch_key()},
             )
 
         await self._exchange(start, lambda: post(start))
@@ -726,7 +805,7 @@ class GeminiBatchAdapter:
                 if developer_media:
                     # The pinned SDK omits the REST download prefix.
                     return await self._http.get(
-                        url, headers={"x-goog-api-key": self._key}
+                        url, headers={"x-goog-api-key": self._dispatch_key()}
                     )
                 return await self._client.aio.files.download(file=name)
             return await self._client.aio.files.get(name=name)

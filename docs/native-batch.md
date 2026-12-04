@@ -728,10 +728,10 @@ seal execution intent as V16 in a dedicated schema-4 store. V15 is the default.
 Keep V16 roots exclusive to V16-aware binaries and use a new run ID after
 interrupted preparation. Reopen verifies unchanged originals, the exact
 original spec for Python-origin minimal capture, and the sealed crosswalk.
-Public submit, refresh, collect, resume, and remote cancel reject before
-writable setup. Status, local stop, and local result and audit exports are
-available for sealed V16 runs. The lifecycle uses a private synthetic
-transport with google-genai 3.5.0 and httpx2 2.16.0.
+Without explicit keyring admission, public submit, refresh, collect and resume
+reject before writable setup. Remote cancel remains disabled. Status, local
+stop, and local result and audit exports are available for sealed V16 runs.
+The SDK and HTTPX pins are google-genai 3.5.0 and httpx2 2.16.0.
 
 V16 accepts non-strict text or `auto` with the Gemini JSON Schema selector.
 Both compile to text with `generationConfig.candidateCount: 1`. Use cache
@@ -818,13 +818,28 @@ activation authority.
 
 ### Developer wire fixture and live admission
 
-Public remote controls and the private live entry point are disabled. The
-synchronous study runner provides credential binding for its own generation
-calls. A live Batch carrier needs separate admission that resolves the approved
-Developer key under run ownership and binds it to the sealed run and accepted
-receipt before dispatch. The Developer key scopes the request. The wire
-contract has no separate project ID. Synthetic carrier evidence cannot
-authorize live access.
+The package has an explicit Linux keyring path for one V16 shard. The local
+operator authorizes the exact manifest SHA-256 in a private owner-only store.
+The runner acquires executor ownership, verifies the seal and original inputs,
+and checks any prior carrier and acceptance before looking up a pinned Gemini
+entry in GNOME Secret Service. First use stays blocked until a key-safe runner
+can verify approved Batch scope and the original selected credential. A seal
+and one matching keyring entry alone cannot establish that approval. The selected
+key stays in the executing process and scopes the request without a project ID.
+
+The first dispatch requires a carrier ledger record committing to the private
+grant with a random nonce kept in the grant. The create receipt names that
+carrier. With the original ledger intact, replacing both the named grant and
+its object cannot change the authorized key. This check assumes an intact
+registry and append-only ledger. Audit exports carry the blinded commitment
+and receipt link. They omit the nonce and key verifier.
+
+Only explicit submit can allocate a create. A missing acknowledgment leaves
+the create unresolved. Collection, refresh and resume can read only the job
+established by its original receipt. The package path is tested offline.
+The earlier private smoke observed credential-scoped create and the named
+REST media read. A reviewed end-to-end smoke through this package entry is
+still required for live qualification.
 
 The guarded Developer wire fixture uses the exact Developer API origin and
 v1beta route through the pinned SDK with a synthetic HTTPX transport, one SDK
@@ -832,6 +847,9 @@ attempt and redirects disabled. Recovery projects a retained acceptance and
 reads the named job. A missing or contradictory create acknowledgment remains
 unresolved when it cannot establish the original job. Recovery never sends
 another create.
+
+The SDK and live transport verify certificates and hostnames using the bundled
+CA roots. Ambient certificate paths and TLS key logging settings are ignored.
 
 Developer collection uses the exact `/download/v1beta/{name}:download?alt=media`
 REST route on `generativelanguage.googleapis.com`. The Job and generated File
@@ -852,6 +870,9 @@ top-level key can establish a conflict even when its nested payload is malformed
 Conflicting copies are excluded and identical copies settle once. Independently
 valid members after a bad line still settle. Keyed provider errors and invalid
 assessments use the existing member results and usage path. Missing members remain unresolved.
+Credential-echoing live rows are withheld before hashing or settlement. Other
+rows can settle after transfer and framing checks pass. An offline audit replays
+the committed, screened representation without loading a key.
 Row issues produce a partial outcome without automatic retry. The audit records
 sealed keys for attributable issues and counts for unattributable lines. It
 retains no raw rejected rows. Earlier Developer records with raw checksums in
