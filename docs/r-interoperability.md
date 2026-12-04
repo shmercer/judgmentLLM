@@ -582,7 +582,7 @@ uv run --offline --no-sync python scripts/cli_lifecycle_r_gate.py --output /tmp/
 
 Use a fresh output directory. The wrapper resolves the installed console beside
 its Python interpreter and passes explicit absolute paths to R. It gives the
-entire Rscript invocation 240 seconds. The equivalent R invocation takes the
+entire Rscript invocation 300 seconds. The equivalent R invocation takes the
 output directory, installed executable, fixture Python, and helper path:
 
 ```bash

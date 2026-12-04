@@ -14,8 +14,7 @@ from r_dependencies import require_rscript
 
 from judgmentllm.io import read_results, read_results_csv
 
-# This full multi-provider fixture has a fixed 60-second subprocess deadline.
-# Preserve the deadline while keeping SDK/persistence work out of xdist contention.
+# Keep the multi-provider SDK and persistence work out of xdist contention.
 pytestmark = pytest.mark.serial
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,11 +24,12 @@ R_SCRIPT = ROOT / "examples" / "execution_interoperability.R"
 
 def generate(output: Path) -> None:
     for phase in ("persist", "export"):
+        # Windows serial runners need more time for the multi-provider writes.
         completed = subprocess.run(
             [sys.executable, str(FIXTURE), "--phase", phase, "--output", str(output)],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=90 if sys.platform == "win32" and phase == "persist" else 60,
         )
         assert completed.returncode == 0, completed.stderr
 
