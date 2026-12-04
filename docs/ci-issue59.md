@@ -1,5 +1,8 @@
 # Issue #59: faster verification with targeted coverage and safe local concurrency
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 The [issue update](https://github.com/shmercer/judgmentllm/issues/59#issuecomment-6885679158)
 replaces the original issue's full-history Level 2 and sequential-local constraints.
 All changes belong to one PR. The [risk policy](ci-optimization.md) remains authoritative.

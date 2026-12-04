@@ -1,6 +1,4 @@
-"""Admission checks keep local CI tied to committed, safe, immutable input."""
-
-from __future__ import annotations
+"""Keep source snapshots committed, private and verifiable."""
 
 import hashlib
 import json
@@ -9,15 +7,15 @@ import tarfile
 from pathlib import Path
 
 import pytest
-from grid import asset
-from source import stage
+
+from scripts.source_snapshot import MANIFEST, stage, verify_source
 
 
 def repository(path: Path) -> str:
     path.mkdir()
     subprocess.run(["git", "init", "--quiet", str(path)], check=True)
-    (path / "ci/local").mkdir(parents=True)
-    for name in ("pyproject.toml", "uv.lock", "ci/local/gates.py"):
+    (path / "scripts").mkdir(parents=True)
+    for name in ("pyproject.toml", "uv.lock", "scripts/smoke_install.py"):
         (path / name).write_text("committed synthetic fixture\n")
     subprocess.run(["git", "-C", str(path), "add", "."], check=True)
     subprocess.run(
@@ -75,9 +73,44 @@ def test_ref_is_a_full_commit_before_any_output_is_created(tmp_path: Path) -> No
         assert not (tmp_path / "output").exists()
 
 
-def test_cached_prerequisites_are_never_overwritten_on_mismatch(tmp_path: Path) -> None:
-    cached = tmp_path / "uv.zip"
-    cached.write_bytes(b"existing bytes")
-    with pytest.raises(ValueError, match="refusing overwrite"):
-        asset(tmp_path, "uv.zip", "0" * 64, "https://invalid.example/unused")
-    assert cached.read_bytes() == b"existing bytes"
+@pytest.fixture
+def staged(tmp_path: Path) -> Path:
+    files = ("uv.lock", "pyproject.toml", "scripts/smoke_install.py")
+    payload = b"synthetic tracked source\n"
+    for relative in files:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    manifest = {
+        "format_version": 1,
+        "commit": "a" * 40,
+        "archive_sha256": "b" * 64,
+        "lockfile_sha256": digest,
+        "files": dict.fromkeys(files, digest),
+    }
+    (tmp_path / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["../escape", "/escape", "C:/escape", "dir\\escape", ".git/config", MANIFEST],
+)
+def test_manifest_rejects_unsafe_paths(staged: Path, path: str) -> None:
+    manifest_path = staged / MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"][path] = "c" * 64
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="manifest entry"):
+        verify_source(staged, "a" * 40, "b" * 64)
+
+
+def test_manifest_checks_commit_lockfile_and_same_length_mutation(staged: Path) -> None:
+    assert len(verify_source(staged, "a" * 40, "b" * 64)) == 3
+    with pytest.raises(ValueError, match="commit/archive"):
+        verify_source(staged, "c" * 40, "b" * 64)
+    lockfile = staged / "uv.lock"
+    lockfile.write_bytes(lockfile.read_bytes().replace(b"tracked", b"changed"))
+    with pytest.raises(ValueError, match="Tracked source bytes"):
+        verify_source(staged, "a" * 40, "b" * 64)

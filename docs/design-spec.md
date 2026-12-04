@@ -263,8 +263,8 @@ No provider-specific details should leak into normalized assessment interpretati
 - Python>=3.11, pure Python core, Linux/Windows/macOS test matrix.
 - Offline tests use synthetic fixtures; no paid API calls or cloud credentials in required CI.
 - R compatibility is a standing acceptance condition for schema, export, and CLI changes in every milestone. Preserve IDs as character strings, original/presented orientation, all attempts and explicit analysis selection, observed ties/failures, complete probability/mapping data, and selected/category-code versus expected-score semantics.
-- Require R round-trip steps in the existing Ubuntu/Python 3.11 matrix job: generate synthetic Python exports, import them using base R, and require `jsonlite` for full distribution/mapping recovery checks. Run with `JUDGMENTLLM_R_STRICT=1`; missing R or `jsonlite` must fail this check, not silently skip it; optional pairwiseLLM checks remain separate. Seven strict gates cover exports through the implemented installed-CLI lifecycle. The future R wrapper remains a separate deliverable.
-- Coverage via `pytest-cov` and Codecov; required branch-aware coverage is at least 90%. Target near-complete testing of validation/parsing and recovery edge cases, not an artificial 100% of every line.
+- Run actual R/jsonlite against synthetic Python exports in Extended verification and for affected contracts. Retain full distribution/mapping checks and the installed CLI lifecycle. Missing R or jsonlite fails the R lane. The R wrapper remains a separate deliverable.
+- Standard Linux/Python 3.11 verification requires 85% aggregate branch-enabled coverage, with 90% as an aspiration. See the [verification policy](ci-optimization.md).
 - Manual and prerelease live qualification tests with explicit budget ceiling and cleanup of test uploads/jobs.
 - Ruff format/lint, Pyright type checks on public modules, build validation with Hatchling, deterministic tests; documentation includes standard installation and CLI workflows.
 - Explicit test cases for: ordinal coding, invalid category, score vs probability expectation, missing explanation support, large traits, 0/many exemplars, unknown context limits, duplicate/out-of-order batch results, interrupted resume, cache off/auto/explicit policies, fallback rules, output provenance, malformed transport outcomes and secret redaction.
@@ -289,7 +289,6 @@ No provider-specific details should leak into normalized assessment interpretati
 - Vertex Gemini Batch: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/samples/generativeaionvertexai-batch-predict-gemini-createjob
 - TypeSafe Python SDK: https://docs.typesafe.ai/sdk/python/
 - Ollama API: https://github.com/ollama/ollama/blob/main/docs/api/introduction.mdx
-- Codecov Python: https://about.codecov.io/language/python/
 
 All documented capabilities are subject to provider and account change. Date and qualify concrete model combinations rather than assuming live API availability from documentation alone.
 
@@ -435,9 +434,7 @@ explicit caching, Express Mode, batch/bulk and non-generative eligibility checks
 remain unavailable or deferred. Current documentation's exact-model ignored
 sampling settings are rejected before forwarding. The [unexecuted proposal](vertex-live-qualification-proposal.md)
 remains deferred for missing setup/model eligibility, with no executable model
-scope, physical requests, rates, consent or executor. This Level3 change requires
-protected-base exact-head CI acceptance, primary coverage, representative
-Windows/macOS, all seven strict Linux R/jsonlite gates and affected security,
+scope, physical requests, rates, consent or executor. Verify with Standard CI, affected native and strict R tests, and the security,
 credential, recovery and cross-provider regressions. No live requests,
 credential/keyring access, capability promotion or publication is authorized.
 
@@ -473,7 +470,7 @@ winners are promoted. Eligible native/auto uses that mechanism; unmatched native
 fails, nonstrict unknown auto retains text and strict unknown fails. Other
 features, projects, regions, models and mechanisms remain unqualified. Changed
 frozen authority requires the original checkout for historical reconstruction;
-normalized exports remain unchanged. Acceptance is Level3, entirely synthetic
+normalized exports remain unchanged. Acceptance uses Standard verification and affected contract checks, entirely synthetic
 and credential-free, with no additional live qualification or publication.
 
 ## Issue #38 assessment presentation

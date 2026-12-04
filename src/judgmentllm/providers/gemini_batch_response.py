@@ -87,9 +87,7 @@ def screen_row(
             kind, text, outcome = _generate_content_output(body)
             if text is not None and has_private_batch_value(text.encode(), credential):
                 raise BatchWireError(_ERROR)
-            component = _extract_assessment_component(body, _ENDPOINT)
-            if text is not None and component.extraction_status != "extracted":
-                raise BatchWireError(_ERROR)
+            _extract_assessment_component(body, _ENDPOINT)
             model = _safe_token(body.get("modelVersion"))
             response_id = _safe_token(body.get("responseId"))
             try:

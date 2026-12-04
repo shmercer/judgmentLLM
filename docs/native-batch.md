@@ -260,26 +260,22 @@ wait recovers the same accepted source with adequate bounds.
 | Compatibility and exports | Genuine historical schemas; no migration; exact parent/task crosswalk; one-cut partial/full exports; immutable prior bundle and null unknown cost |
 | Separate processes and R | Source-process OS correctness separately from installed acceptance; actual R/jsonlite independently reads Python-generated files |
 
-The existing **seventh** strict local R gate remains R-driven: outside the
+The installed CLI acceptance test is R-driven. Outside the
 checkout, it launches installed separate CLI processes for prepare, submit,
 status, partial collect, resume, recovery and export. R checks process exits,
 single stdout envelopes, stderr diagnostics, artifacts, both retention modes,
 late cancellation and original/presented pair identities. The wrapper uses the
 [installed gate deadline](r-interoperability.md#subphase-5-installed-cli-lifecycle-acceptance).
-All seven gates and separate Windows/macOS process
-correctness remain mandatory; focused R export checks do not replace this gate.
+Run this test for affected Batch contracts and check process correctness on
+the relevant native OS.
 The installed driver reuses `check_batch_audit` from the standalone R consumer for
 actual canonical and R CSV contents, compares complete member/evidence records on
 replay, and requires unknown sibling usage to remain NULL, including output counts.
 
-This change is at least **Level 3**. After independent code review and a committed
-candidate freeze, record the protected-base automatic plan and require complete
-local Linux/Python 3.11 historical and change-aware coverage with the unchanged
-90% combined floor, all seven strict local R gates, affected resources/durability
-and package checks, and exact-source hosted Linux 3.11 plus extended affected
-Windows 3.12/macOS 3.11 ordinary and serial correctness. Preserve systemd ownership,
-locks, cleanup, memory/pressure gates and original fixture deadlines. No focused
-check or PR acceptance authorizes paid tests, registry promotion or publication.
+Run Standard verification, strict R and the affected native process, resource,
+durability and installed package tests. Preserve resource isolation, cleanup,
+memory bounds and fixture deadlines. Paid tests, registry promotion and
+publication require separate authorization.
 
 
 ## Anthropic Messages Batch (M5 PR4)
@@ -374,10 +370,9 @@ claiming to be local derivatives cannot acquire an unsafe retained hash.
 The protected SDK logging scope covers parsing, streaming and cleanup.
 The diagnostic records are independent of the operational receipts and cursor.
 
-The candidate requires protected Level 3 verification, including the locked
-SDK seams, fresh-process recovery, local historical and changed-branch
-coverage, all seven strict R gates and same-source hosted ordinary and serial
-correctness. The seventh R gate uses the current 240-second installed deadline.
+Run Standard verification and verify the locked SDK seams, fresh-process
+recovery and strict R for changed exports. The installed R gate uses the current
+240-second deadline.
 Independent review and qualification precede any separately authorized paid
 smoke. Its proposed scope is one synthetic Sonnet 4.6 Messages Batch job with
 omitted reasoning and one or two identifiable rows. Verify the designated
@@ -646,12 +641,11 @@ file/role changes. Both capture modes scan retained artifacts, WAL/staging and
 prohibited hashes. A slow or over-fragmented transport must surface bounded failure,
 not be mislabeled as a successful controlled fixture.
 
-Independent code review and exact-source Level 3 local/hosted qualification remain
-separate from focused implementation checks. Preserve all seven strict R gates,
-the [installed gate deadline](r-interoperability.md#subphase-5-installed-cli-lifecycle-acceptance), historical coverage/floor,
-resource/memory/cleanup bounds and Windows/macOS process correctness. A separate
-key-safe runner gate must attest writable roots, immutable Git/temp, disabled
-external networking for offline work and private scratch. **Live authorization is
+Run Standard verification, strict R including the
+[installed gate](r-interoperability.md#subphase-5-installed-cli-lifecycle-acceptance),
+and relevant native process and resource tests. Preserve memory and cleanup
+bounds. Use a key-safe runner with private scratch and disabled external
+networking for offline work. **Live authorization is
 another later gate**: exact reviewed source/plan, account, routes/models/cases,
 per-row output caps and cumulative jobs/tokens/spend/time/retention/cleanup must be
 approved before any credentials or provider calls. Earlier study consent does not

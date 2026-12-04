@@ -272,7 +272,7 @@ async def _control(
             raise ValueError("run has no native batch manifest")
     if isinstance(manifest, ExecutableRunManifestV16):
         with _errors(identifier, root):
-            if action == "cancel":
+            if action in ("cancel", "stop"):
                 raise LifecycleError(
                     "unsupported_capability",
                     "Gemini Batch remote cancellation is disabled",
@@ -484,7 +484,7 @@ async def _control(
 
 
 async def _control_gemini(
-    action: Literal["submit", "poll", "collect", "wait", "resume", "stop"],
+    action: Literal["submit", "poll", "collect", "wait", "resume"],
     identifier: str,
     root: Path,
     spec: RunSpecification | None,
@@ -500,23 +500,19 @@ async def _control_gemini(
     cleanup_failed = False
     with session:
         try:
-            if action == "stop":
-                session.stop(remote=False)
+            session.open_sources(spec, False)
+            if action in ("submit", "resume"):
+                await session.recover_operations()
+            if action == "submit":
+                await session.submit()
+            elif action == "poll":
+                await session.poll()
+            elif action in ("wait", "resume"):
+                await session.collect_pending()
             else:
-                session.open_sources(spec, False)
-                if action in ("submit", "resume"):
-                    await session.recover_operations()
-                if action == "submit":
-                    await session.submit()
-                elif action == "poll":
-                    await session.poll()
-                elif action in ("wait", "resume"):
-                    await session.collect_pending()
-                else:
-                    await session.collect_ready()
-                if outcome == "ok":
-                    budget.read_ready()
-                    session.finish()
+                await session.collect_ready()
+            budget.read_ready()
+            session.finish()
         except (BudgetExhausted, OSError):
             outcome = "partial"
         except BatchWireError as error:

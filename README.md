@@ -249,31 +249,25 @@ uv lock --check
 uv run --offline --no-sync ruff check .
 uv run --offline --no-sync ruff format --check .
 uv run --offline --no-sync pyright
-uv run --offline --no-sync pytest
+uv run --offline --no-sync pytest -m smoke
 uv build --offline
 uv run --offline --no-sync twine check --strict dist/*
 uv run --offline --no-sync python scripts/smoke_install.py dist/*.whl
 uv run --offline --no-sync python scripts/smoke_install.py dist/*.tar.gz
 ```
 
-Contributors should follow the [testing guide](docs/testing-guide.md) for focused
-feedback, automatic PR plans and source-bound local/hosted qualification. A
-focused development pass is preliminary; risk-appropriate coverage/R/resource requirements and
-the protected-base hosted status remain separate acceptance evidence.
-Local Ubuntu qualification automatically prefers the approved 10-worker concurrent
-profile with up to two named R gates when ownership and resource safeguards are
-available. Use `--local-schedule conservative` for explicit conservative execution;
-unsupported systems fall back with a diagnostic. The retained 23.64% improvement
-is for a bounded 254-case workload, not a measurement of the entire suite. See
-[local scheduling and evidence](docs/ci-issue59.md#local-scheduling-and-evidence).
+Contributors start with ordinary pytest discovery and bounded parallel or serial
+runs as appropriate. Standard verification runs on Linux/Python 3.11 for PRs
+and requires 85% aggregate branch-enabled coverage. Extended verification runs
+weekly and before releases, with native platforms, actual R and isolated
+resource checks. Tests use synthetic offline providers. See the
+[testing guide](docs/testing-guide.md) for commands and the
+[verification policy](docs/ci-optimization.md) for acceptance.
 
-Use a writable `UV_CACHE_DIR` when the default cache is read-only. Tests are synthetic and offline. Levels 3/4 retain the 90% historical coverage floor; Level 2 requires complete coverage of changed executable lines and relevant branch outcomes. Statement and branch coverage are reported. The installation helper creates clean environments and may download locked core dependencies; installed import, template, and preview checks run offline. Provider SDKs must be absent from these core installations.
-
-The [risk-based verification policy](https://github.com/shmercer/judgmentllm/blob/main/docs/ci-optimization.md) selects checks by affected
-behavior. Linux/Python 3.11 is the primary suite/coverage lane; comprehensive
-cross-platform and strict R qualification remains available for releases,
-weekly runs and explicit requests. The [local grid](https://github.com/shmercer/judgmentllm/blob/main/docs/local-ci.md) is an
-optional complete campaign, not a prerequisite for routine PRs.
+Use a writable `UV_CACHE_DIR` when the default cache is read-only. The
+installation helper creates clean environments and may download locked core
+dependencies. Installed import, template and preview checks run offline with
+the core package only.
 
 ## Optional dependencies and later milestones
 

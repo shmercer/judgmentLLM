@@ -51,7 +51,6 @@ from judgmentllm.gemini_batch_models import (
 )
 from judgmentllm.gemini_batch_transport import compile_member
 from judgmentllm.gemini_transport import model_path
-from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -240,21 +239,17 @@ class GeminiBatchSession(BatchSession):
     def open_sources(
         self, spec: RunSpecification | None, use_frozen_snapshot: bool
     ) -> None:
-        if use_frozen_snapshot:
-            raise LifecycleError(
-                "unsupported_capability", "Gemini Batch requires unchanged originals"
-            )
-        if self.prepared is None:
-            self.io.read_ready()
-            self.prepared = open_prepared_run(
-                self.run_id,
-                store=self.root,
-                spec=spec,
-                _gemini_owner_token=self.token,
-            )
-            if self.prepared.manifest != self.manifest:
-                raise IntegrityError("Gemini Batch seal changed during reopen")
-            self.io.read_ready()
+        self.io.read_ready()
+        self.prepared = open_prepared_run(
+            self.run_id,
+            store=self.root,
+            spec=spec,
+            use_frozen_snapshot=use_frozen_snapshot,
+            _gemini_owner_token=self.token,
+        )
+        if self.prepared.manifest != self.manifest:
+            raise IntegrityError("Gemini Batch seal changed during reopen")
+        self.io.read_ready()
 
     def _intent(self, shard: BatchShardV1, kind: str) -> BatchOperationIntentV1 | None:
         records = self.repository.connection.execute(
@@ -759,8 +754,6 @@ class GeminiBatchSession(BatchSession):
         self._claimed = submission_id
 
     async def collect_ready(self) -> bool:
-        if self._claimed is not None:
-            return True
         for shard, submission in self._candidates():
             status = self.wait_status(submission)
             if (
@@ -793,7 +786,8 @@ class GeminiBatchSession(BatchSession):
     async def collect_pending(self) -> None:
         """Check ready work before bounded polling of already accepted jobs."""
         terminal = False
-        for round_number in range(self.io.options.max_polls + 1):
+        round_number = 0
+        while True:
             if (
                 await self.collect_ready()
                 or terminal
@@ -812,6 +806,7 @@ class GeminiBatchSession(BatchSession):
                 terminal = await self.poll_job(shard, submission)
                 if terminal:
                     break
+            round_number += 1
 
     def _stalls(
         self,

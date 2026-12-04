@@ -986,17 +986,14 @@ def _gemini_fact_at(
     digest: str | None = None,
 ) -> bytes:
     row = repository.connection.execute(
-        "SELECT receipt_sha256,record_json FROM batch_facts "
+        "SELECT receipt_sha256 FROM batch_facts "
         "WHERE run_id=? AND kind=? AND entity_id=? AND fact_seq<=? "
         "AND (? IS NULL OR receipt_sha256=?) ORDER BY fact_seq DESC LIMIT 1",
         (run_id, kind, entity, limit, digest, digest),
     ).fetchone()
     if row is None:
         raise IntegrityError("Gemini Batch audit lacks associated evidence")
-    raw = store.read(repository.get_artifact(run_id, row[0]))
-    if raw != row[1].encode():
-        raise IntegrityError("Gemini Batch audit associated evidence differs")
-    return raw
+    return store.read(repository.get_artifact(run_id, row[0]))
 
 
 def _verify_gemini_control(

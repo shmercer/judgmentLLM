@@ -85,11 +85,7 @@ extraction and envelope retention are unchanged. Existing adapter callers and
 historical fixtures are unchanged. The added matrix/golden data are verification
 code and are not included in the production counts.
 
-This is Level 3 because refusal and reasoning/privacy safeguards are shared.
-The PR records the automatic `ci/check.py --profile pr --plan-only` selection,
-exact-source local primary coverage, all seven strict R/jsonlite gates, applicable
-security/compatibility/resource/package checks and protected-base hosted results.
-Passed, failed and deferred checks are reported separately in the PR; a focused
-development pass or hosted pass alone is not complete acceptance. No CI policy,
-coverage baseline, dependency, provider authority, schema or historical evidence
-is changed. See the [authoritative risk policy](ci-optimization.md).
+Current verification for a change to these boundaries is
+[Standard verification](ci-optimization.md), with affected SDK, compatibility,
+security, resource and strict R paths as applicable. The refactor above keeps
+provider authority, schema and historical evidence unchanged.

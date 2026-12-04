@@ -208,16 +208,12 @@ all credentials/accounts. Credentials and inaccessible provider internals were
 not inspected. Wider capability requires a separately authorized qualification
 and reviewed promotion.
 
-Ordinary Level 3 acceptance requires the exact-head protected-base **CI acceptance**:
-Linux/Python 3.11 complete required suite and primary change-aware coverage,
-representative Windows 3.12/macOS 3.11, all seven strict Linux R/jsonlite gates,
-and affected cross-provider security/recovery/history regressions. The PR records
-its automatic plan, exact-head hosted artifacts and separate passed/failed/deferred
-results. Fast development checks establish no full acceptance. Comprehensive and
-unaffected packaging checks remain deferred unless the protected plan requires
-them; deferred work is never reported as passed.
+Use [Standard verification](ci-optimization.md) and verify affected strict R,
+native platform, cross-provider security, recovery and historical regressions.
 
-### PR #36 resumption after CI repair PR #37
+### Historical PR #36 resumption after CI repair PR #37
+
+The temporary procedure below applied only to PR #36.
 
 PR #37 merged into main as `cf694805ceeeef69ccd75c27ada168e9eafcfa93`.
 PR #36 incorporates that main through a merge, retaining original promotion

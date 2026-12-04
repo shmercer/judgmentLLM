@@ -1,5 +1,8 @@
 # Milestone 2 Subphase 1 — implementation and verification
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 Date: 2026-11-02. Branch: `codex/milestone-2-persistence`.
 Base: `d1cb6e86a336bf0601de05a470185f6472f34b35`, verified against freshly
 fetched `origin/main` before branching. The working tree was initially clean.

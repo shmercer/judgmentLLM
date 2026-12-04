@@ -8,8 +8,8 @@ description: Review or change JudgmentLLM native Batch adapters, durable submiss
 Read the [native Batch contract](../../../docs/native-batch.md), its
 [contract-first acceptance matrix](../../../docs/native-batch.md#contract-first-acceptance),
 and [Milestone 5](../../../docs/implementation-plan.md#milestone-5---native-batches-managed-bulk-live-and-caching).
-Use the [validation skill](../judgmentllm-validate/SKILL.md) for the protected
-plan, runner proof and evidence. Reuse the shared Batch core, public entry
+Use the [validation skill](../judgmentllm-validate/SKILL.md) for Standard verification and the applicable R,
+native platform and resource checks. Reuse the shared Batch core, public entry
 points and synthetic fixtures. Keep provider wire details in the adapter.
 
 ## Establish the route contract
@@ -79,7 +79,7 @@ provider-document or synthetic protocol evidence.
   canonical JSONL, R CSV and audit companions. Verify leading-zero IDs,
   original/presented orientation, attempts, outcomes, complete mappings and
   probabilities where available, missing values, provenance and replay usage.
-  Keep required native process checks and all other plan-selected gates.
+  Run the native process and resource checks for the affected boundaries.
 
 Use deterministic offline transports and fixtures. This skill grants no
 authority for credentials, real provider calls, billing, capability promotion
