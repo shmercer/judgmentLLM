@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -56,7 +57,10 @@ def mock_fixture(directory: Path, **fields: object) -> BatchMockOptions:
 
 
 def service_counts(root: Path) -> dict[str, int]:
-    with sqlite3.connect(root / "mock-batch-service.sqlite3") as connection:
+    with (
+        closing(sqlite3.connect(root / "mock-batch-service.sqlite3")) as connection,
+        connection,
+    ):
         # Logical intent hashes remain separate from scientific attempts.
         return {
             "forwards": connection.execute(
