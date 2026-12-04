@@ -107,6 +107,16 @@ completion diagnostic or reporting a header diagnostic failure. If either
 diagnostic fails, a subsequent authorized collection can recover the original
 job from the receipt.
 
+Collection records individually framed malformed, unknown, and unsafe rows as
+withheld and continues to later rows. An invalid unterminated tail, a changed
+committed prefix, or a terminal-count contradiction still fails the source.
+At verified EOF, missing expected members remain unresolved. Conflicting
+screened duplicates produce a dispute in the audit controls keyed by the
+original member ID. The first receipt, normalized result, and usage remain
+immutable. Join the audit controls to the member evidence before using a
+disputed result. The Anthropic carrier blocks dispatch of retries for those
+requests.
+
 ## Credentials, capture and recovery
 
 Future execution resolves only `ANTHROPIC_API_KEY` through the shared environment
