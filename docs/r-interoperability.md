@@ -847,3 +847,8 @@ exports and checks stable IDs, original and presented order, mappings, missing
 values, once-per-member usage and the earlier immutable cut. Run this check for
 affected contracts through the [R verification lane](testing-guide.md#verify-affected-contracts).
 The installed lifecycle check retains its 240-second deadline.
+
+
+## RubricLLM M6A study handoff (proposed 2026-12-04)
+
+The study-specific M6A R-package workstream may begin **now** against installed CLI, JSON control, JSONL/CSV exports and the existing offline strict R tests; it need not wait for every native provider Batch to be live-qualified. For production research scoring, require Gate B provider/mode verification and an installed R package end-to-end pilot. Keep native asynchronous Batch and durable managed `bulk_live` distinct in R configuration, results and cost/provenance; missing probability vectors must remain missing. Details and milestone/PR order: [study-specific handoff](rubricllm-study-handoff.md), [#112](https://github.com/shmercer/judgmentllm/issues/112) and [R-package #115](https://github.com/shmercer/judgmentllm/issues/115). This does not supersede existing cross-language acceptance tests.
