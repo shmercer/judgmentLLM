@@ -18,9 +18,15 @@ For local commands, see the [testing guide](testing-guide.md).
 ## Extended verification
 
 **Extended CI** runs weekly and can be started manually for the revision under
-review. It runs the ordinary and serial Python regressions across Linux,
-Windows and macOS, covers the supported Python minor versions across the matrix,
-and runs actual R interoperability and isolated resource checks on Linux.
+review. Across ten OS/Python combinations on Linux, Windows and macOS, each
+combination runs two deterministic ordinary shards with two workers each and
+one single-process serial job. Each of the 30 jobs has its own 180-minute limit,
+replacing the shared 120-minute limit per combination and allowing more time
+for runner setup and tests. A job that hits the limit still fails.
+Extended CI supplements the required Standard check with native regressions,
+actual R interoperability and isolated resource checks on Linux. The lint,
+type and documentation checks and the aggregate coverage gate, including
+coverage collection and artifacts, run only in Standard.
 Run it before releases. Keep the separate
 [release-readiness](alpha-release-readiness.md),
 [installed version compatibility](version-compatibility-qualification.md) and
