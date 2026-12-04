@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import multiprocessing
+import os
+import subprocess
+import sys
 import threading
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Executor
@@ -24,6 +28,7 @@ import test_openai_lifecycle as openai_fixture
 import test_typesafe_decisions as jev_fixture
 import test_vertex_lifecycle as vertex_fixture
 import vertex_offline
+from durable_evidence_fixture import specification
 from test_decisions_lifecycle import native_spec
 
 from judgmentllm import _bulk_dispatch as clock
@@ -37,6 +42,7 @@ from judgmentllm.config import (
 )
 from judgmentllm.execution import execute_run, recover_run
 from judgmentllm.execution.session import ExecutionSession, ExecutionWork
+from judgmentllm.io import read_jsonl
 from judgmentllm.lifecycle import _offline_context
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.evidence import (
@@ -62,6 +68,7 @@ from judgmentllm.providers.protocol import (
 from judgmentllm.providers.typesafe_decisions import TypeSafeDecisionsAdapter
 from judgmentllm.providers.typesafe_decisions import decisions_context as jev_context
 from judgmentllm.providers.vertex import VertexAdapter
+from judgmentllm.results import RubricResult
 
 
 def probe_forked_permit(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -287,6 +294,201 @@ def _response(
         }[spec.provider]
         body = envelope(spec.endpoint, json.dumps({"scores": scores}))
     return httpx2.Response(200, json=body, request=request)
+
+
+def _console(
+    root: Path, *args: str, key_name: str | None = None, ok: bool = True
+) -> dict[str, Any]:
+    executable = Path(sys.executable).with_name(
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    tests = Path(__file__).resolve().parent
+    env = {
+        name: os.environ[name]
+        for name in (
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+        )
+        if name in os.environ
+    }
+    env.update(
+        HOME=str(root),
+        USERPROFILE=str(root),
+        PYTHONPATH=os.pathsep.join((str(tests / "fixtures/bulk_live_sdk"), str(tests))),
+        PYTHONDONTWRITEBYTECODE="1",
+        GOOGLE_GENAI_HTTP_CLIENT="httpx",
+    )
+    if key_name is not None:
+        env[key_name] = "synthetic-key-never-real"
+    result = subprocess.run(
+        [str(executable), *args, "--store", str(root / "store"), "--json"],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "Error in sitecustomize" not in result.stderr
+    assert (result.returncode == 0) is ok, (result.stdout, result.stderr)
+    assert "synthetic-key-never-real" not in result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize(
+    "provider,endpoint,model,key_name,wire_path",
+    [
+        ("openai", "responses", "gpt-6-luna", "OPENAI_API_KEY", "/v1/responses"),
+        (
+            "anthropic",
+            "messages",
+            "offline-unqualified-model",
+            "ANTHROPIC_API_KEY",
+            "/v1/messages",
+        ),
+        (
+            "gemini",
+            "models.generate_content",
+            "offline-unqualified-model",
+            "GOOGLE_API_KEY",
+            "/v1beta/models/offline-unqualified-model:generateContent",
+        ),
+    ],
+    ids=["openai-responses", "anthropic-messages", "gemini-developer"],
+)
+def test_installed_v3_grouped_bulk_live_parity(
+    tmp_path: Path,
+    provider: str,
+    endpoint: str,
+    model: str,
+    key_name: str,
+    wire_path: str,
+) -> None:
+    source = specification(tmp_path / "inputs", explanations=False)
+    config = json.loads(source.read_text(encoding="utf-8"))
+    config.update(schema_version=3, provider=provider, endpoint=endpoint, model=model)
+    config["prompt"]["structured_output"] = "text"
+    config["rubric"]["traits"][1]["levels"][0]["numeric_value"] = 3
+    task_ids: list[list[str]] = []
+    bodies: list[str] = []
+    for mode in ("live", "bulk_live"):
+        root = tmp_path / mode
+        root.mkdir()
+        config["execution"]["mode"] = mode
+        (root / "run.json").write_text(json.dumps(config), encoding="utf-8")
+        run = _console(root, "run", "--config", "run.json", key_name=key_name)
+        summary = run["data"]
+        assert run["status"] == "ok" and run["run_status"] == "completed"
+        assert summary["requests"] == summary["attempts"] == 1
+        assert summary["completed_tasks"] == summary["results"] == 2
+        manifest = json.loads(
+            Path(run["artifacts"]["manifest"]).read_text(encoding="utf-8")
+        )
+        assert manifest["template"]["presentation_version"] == 2
+        assert manifest["trait_groups"] == [["01", "02"]]
+
+        ref = ("--run", run["run_id"])
+        export = _console(root, "results", "export", *ref)
+        rows = list(read_jsonl(export["artifacts"]["export"], RubricResult))
+        assert export["data"]["row_count"] == len(rows) == 2
+        assert [(r.item_id, r.trait_id, r.primary_score) for r in rows] == [
+            ("001", "01", 1),
+            ("001", "02", 3),
+        ]
+        task_ids.append([row.task_id for row in rows])
+        assert len(set(task_ids[-1])) == 2
+        (attempt_id,) = {row.attempt_id for row in rows}
+        (request_uid,) = {row.request_uid for row in rows}
+        for row in rows:
+            assert (row.run_id, row.provider, row.endpoint, row.model, row.mode) == (
+                run["run_id"],
+                provider,
+                endpoint,
+                model,
+                mode,
+            )
+            assert row.status == "complete" and row.category_label == "low"
+            assert row.primary_score == row.numeric_category_value
+            assert row.primary_score_kind == "category_code"
+            assert (
+                row.probabilities
+                is row.expected_value
+                is row.modal_category_label
+                is None
+            )
+
+        export = _console(
+            root, "results", "export", *ref, "--format", "csv", "--view", "r"
+        )
+        with Path(export["artifacts"]["export"]).open(
+            encoding="utf-8", newline=""
+        ) as source_csv:
+            audit = list(csv.DictReader(source_csv))
+        assert len(audit) == len(rows)
+        for record, row in zip(audit, rows, strict=True):
+            assert record["response_id"] == record["item_id"] == row.item_id
+            assert record["trait_id"] == row.trait_id
+            assert (
+                record["task_id"] == row.task_id and record["attempt_id"] == attempt_id
+            )
+            assert record["request_uid"] == request_uid
+            assert float(record["primary_score"]) == row.primary_score
+            assert record["primary_score_kind"] == "category_code"
+            assert record["probabilities_json"] == record["expected_value"] == "NA"
+
+        if mode == "bulk_live":
+            report = _console(root, "results", "provenance", *ref)["data"]["manifest"]
+            assert report["usage_high_water_mark"] == 1
+            physical = next(f for f in report["files"] if f["name"] == "physical.jsonl")
+            path = (
+                Path(run["artifacts"]["run_directory"])
+                / physical["artifact"]["relative_path"]
+            )
+            (line,) = path.read_text(encoding="utf-8").splitlines()
+            record = json.loads(line)
+            assert (record["attempt_id"], record["request_uid"]) == (
+                attempt_id,
+                request_uid,
+            )
+            assert [member["task_id"] for member in record["members"]] == task_ids[-1]
+            usage = record["selected_usage"]
+            assert (
+                usage["attempt_id"] == attempt_id
+                and usage["request_uid"] == request_uid
+            )
+            assert usage["invocation_kind"] == "managed_bulk_live"
+            assert usage["input_tokens"] == 20
+
+        (forward,) = (root / "wire.jsonl").read_text(encoding="utf-8").splitlines()
+        wire = json.loads(forward)
+        assert wire["path"] == wire_path
+        assert (
+            wire["body"].count("## Rubric")
+            == wire["body"].count("## Output Format")
+            == 1
+        )
+        bodies.append(wire["body"])
+    assert bodies[0] == bodies[1]
+    assert task_ids[0] == task_ids[1]
+
+    if provider == "openai":
+        root = tmp_path / "unsupported-native"
+        root.mkdir()
+        config["execution"]["mode"] = "live"
+        config["prompt"].update(
+            structured_output="native", native_mechanism="openai.responses.text.format"
+        )
+        (root / "run.json").write_text(json.dumps(config), encoding="utf-8")
+        refused = _console(
+            root, "run", "--config", "run.json", key_name=key_name, ok=False
+        )
+        assert refused["status"] == "error"
+        assert not (root / "wire.jsonl").exists()
 
 
 @pytest.mark.asyncio
