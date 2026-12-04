@@ -77,9 +77,6 @@ class GeminiBatchFileV1(EvidenceModel):
     source_id: SHA256
     name: FileName
     size: int | None = Field(ge=0, le=65_536)
-    provider_sha256: SHA256 | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
 
 
 class GeminiBatchRowV1(EvidenceModel):
@@ -89,8 +86,15 @@ class GeminiBatchRowV1(EvidenceModel):
 
 
 class GeminiBatchFileScanV1(EvidenceModel):
-    local_sha256: SHA256
-    byte_length: int = Field(ge=0, le=65_536)
+    local_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    byte_length: int | None = Field(
+        default=None, ge=0, le=65_536, exclude_if=lambda value: value is None
+    )
+    provider_checksum_verified: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     malformed_rows: int = Field(ge=0, le=32)
     missing_key_rows: int = Field(ge=0, le=32)
     unknown_key_rows: int = Field(ge=0, le=32)
@@ -110,9 +114,7 @@ class GeminiBatchEOFV1(EvidenceModel):
     @model_validator(mode="after")
     def checked_scan(self) -> Self:
         scan = self.scan
-        if scan is None and (
-            self.binding.size is None or self.binding.provider_sha256 is not None
-        ):
+        if scan is None and self.binding.size is None:
             raise ValueError("Gemini Batch Developer File requires its scan")
         if scan is not None:
             keys = (
@@ -121,9 +123,20 @@ class GeminiBatchEOFV1(EvidenceModel):
                 + scan.conflicting_keys
                 + scan.missing_keys
             )
+            withheld = (
+                scan.malformed_rows
+                or scan.missing_key_rows
+                or scan.unknown_key_rows
+                or scan.invalid_keys
+                or scan.conflicting_keys
+                or any(row.original_sha256 is None for row in self.rows)
+            )
             if (
-                self.binding.size not in (None, scan.byte_length)
-                or self.binding.provider_sha256 not in (None, scan.local_sha256)
+                (scan.local_sha256 is None) != (scan.byte_length is None)
+                or scan.local_sha256 is not None
+                and withheld
+                or scan.byte_length is not None
+                and self.binding.size not in (None, scan.byte_length)
                 or len(set(keys)) != len(keys)
                 or len(keys) > 16
             ):

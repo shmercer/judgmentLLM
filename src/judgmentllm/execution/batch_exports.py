@@ -1152,9 +1152,7 @@ def _verify_gemini_control(
         status = GeminiBatchJobV1.model_validate_json(
             retained("status", record.submission_id, record.status_sha256)
         )
-        if record != file_binding(
-            status, accepted(record.submission_id), record.size, record.provider_sha256
-        ):
+        if record != file_binding(status, accepted(record.submission_id), record.size):
             raise IntegrityError("Gemini Batch audit File binding differs")
     elif isinstance(record, GeminiBatchEOFV1):
         expected_kind, expected_entity = "cursor", EOF + record.binding.submission_id

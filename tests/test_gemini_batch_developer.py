@@ -349,12 +349,8 @@ def test_developer_isolates_rows_and_replays_original_job(
     )
     assert first.outcome == "partial"
     (proof,) = facts(scope.root, "gemini-eof:")
-    raw = service.raw_result
-    assert raw is not None
     assert proof["scan"] == {
         "schema_version": 1,
-        "local_sha256": bytes_digest(raw),
-        "byte_length": len(raw),
         "malformed_rows": 1,
         "missing_key_rows": 1,
         "unknown_key_rows": 1,
@@ -413,6 +409,7 @@ def test_developer_replay_refuses_changed_bytes_before_settlement(
 ) -> None:
     scope, _, service = developer
     assert asyncio.run(invoke_fixture("submit", scope)).batch.accepted_jobs == 1
+    service.scenario = "success"
     service.override = omit_media_metadata
 
     def interrupted(stage: str, _identity: str) -> None:
@@ -434,6 +431,144 @@ def test_developer_replay_refuses_changed_bytes_before_settlement(
     assert service.calls().count("media") == 2 and service.calls().count("create") == 1
     with ReadOnlyRepository(scope.root) as repository:
         assert list(repository.iter_results(scope.run_id)) == []
+
+
+@pytest.mark.parametrize("kind", ["provider_error", "redacted_response"])
+def test_developer_replay_ignores_withheld_details_and_transfer_digests(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    kind: str,
+) -> None:
+    scope, _, service = developer
+    assert asyncio.run(invoke_fixture("submit", scope)).batch.accepted_jobs == 1
+    service.scenario = "success"
+    good, response = [json.loads(line) for line in service.results().splitlines()]
+
+    def result(detail: str) -> bytes:
+        if kind == "provider_error":
+            row = {
+                "key": response["key"],
+                "status": {"code": 13, "details": [{"debug": detail}]},
+            }
+        else:
+            row = response | {"response": response["response"] | {"debug": detail}}
+        return canonical_bytes(good) + b"\n" + canonical_bytes(row) + b"\n"
+
+    def checksum(stage: str, _raw: bytes) -> Response | None:
+        if stage != "file":
+            return None
+        assert service.raw_result is not None
+        return Response(
+            200,
+            stream=Parts(
+                canonical_bytes(
+                    {
+                        "name": OUTPUT,
+                        "source": "GENERATED",
+                        "sha256Hash": b64encode(
+                            bytes.fromhex(bytes_digest(service.raw_result))
+                        ).decode("ascii"),
+                    }
+                )
+            ),
+        )
+
+    def interrupted(stage: str, _identity: str) -> None:
+        if stage == "after_gemini_batch_eof":
+            raise OSError("synthetic interruption before settlement")
+
+    secrets = ("withheld-detail-first", "withheld-detail-second-and-longer")
+    transfers = tuple(result(detail) for detail in secrets)
+    service.override = checksum
+    service.raw_result = transfers[0]
+    first = asyncio.run(
+        native_batch._control(
+            "resume", scope.run_id, store=scope.root, _fault=interrupted
+        )
+    )
+    assert first.outcome == "partial"
+    (proof,) = facts(scope.root, "gemini-eof:")
+    assert proof["scan"]["provider_checksum_verified"] is True
+    assert not {"local_sha256", "byte_length"} & proof["scan"].keys()
+    assert "provider_sha256" not in proof["binding"]
+    by_key = {row["key"]: row for row in proof["rows"]}
+    assert by_key[good["key"]]["original_sha256"] == bytes_digest(canonical_bytes(good))
+    assert by_key[response["key"]]["original_sha256"] is None
+
+    service.raw_result = transfers[1]
+    resumed = asyncio.run(invoke_fixture("resume", scope))
+    assert resumed.outcome == ("partial" if kind == "provider_error" else "ok")
+    assert (
+        resumed.collection is not None
+        and "file_digest_omitted" not in resumed.collection.codes
+    )
+    assert facts(scope.root, "gemini-eof:") == [proof]
+    assert service.calls().count("media") == 2 and service.calls().count("create") == 1
+    with ReadOnlyRepository(scope.root) as repository:
+        statuses = [row.status for row in repository.iter_results(scope.run_id)]
+    assert (
+        sorted(statuses)
+        == ["complete"] * 2
+        + ["errored" if kind == "provider_error" else "complete"] * 2
+    )
+    cut = native_batch.export_batch_provenance(scope.run_id, store=scope.root)
+    assert (
+        native_batch.export_batch_provenance(
+            scope.run_id, store=scope.root, bundle_id=cut.manifest.bundle_id
+        )
+        == cut
+    )
+    forbidden = {detail.encode() for detail in secrets}
+    for transfer in transfers:
+        for content in (transfer, transfer.splitlines()[-1]):
+            digest = bytes_digest(content)
+            forbidden.update((digest.encode(), b64encode(bytes.fromhex(digest))))
+    for path in scope.root.rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            assert all(
+                secret not in content and secret not in path.name.encode()
+                for secret in forbidden
+            )
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+@pytest.mark.parametrize("envelope", ["nested", "unfinished", "ambiguous"])
+def test_developer_malformed_duplicate_requires_an_unambiguous_top_level_key(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    bad_first: bool,
+    envelope: str,
+) -> None:
+    scope, _, service = developer
+    assert asyncio.run(invoke_fixture("submit", scope)).batch.accepted_jobs == 1
+    service.scenario = "success"
+    good, disputed = service.results().splitlines()
+    good_key, disputed_key = [json.loads(line)["key"] for line in (good, disputed)]
+    ambiguous = envelope == "ambiguous"
+    if envelope == "unfinished":
+        malformed = f'{{"key":"{disputed_key}","response":{{"broken":'.encode()
+    elif ambiguous:
+        malformed = f'{{"key":"{disputed_key}","\\u006bey":"{good_key}","response":{{}}}}'.encode()
+    else:
+        malformed = f'{{"response":{{"broken":,"key":"{good_key}"}},"\\u006bey":"{disputed_key}"}}'.encode()
+    copies = (malformed, disputed) if bad_first else (disputed, malformed)
+    service.raw_result = b"\n".join((*copies, good)) + b"\n"
+    service.override = omit_media_metadata
+    assert asyncio.run(invoke_fixture("resume", scope)).outcome == "partial"
+    (proof,) = facts(scope.root, "gemini-eof:")
+    assert proof["scan"]["malformed_rows"] == 1
+    assert proof["scan"]["conflicting_keys"] == ([] if ambiguous else [disputed_key])
+    assert {row["key"] for row in proof["rows"]} == (
+        {good_key, disputed_key} if ambiguous else {good_key}
+    )
+    assert "local_sha256" not in proof["scan"]
+    with ReadOnlyRepository(scope.root) as repository:
+        assert len(list(repository.iter_results(scope.run_id))) == (
+            4 if ambiguous else 2
+        )
 
 
 @pytest.mark.parametrize(
@@ -459,6 +594,7 @@ def test_developer_rejects_file_integrity_before_settlement(
 ) -> None:
     scope, _, service = developer
     assert asyncio.run(invoke_fixture("submit", scope)).batch.accepted_jobs == 1
+    wrong_digest = bytes_digest(b"synthetic unapproved checksum")
 
     def evidence(stage: str, raw: bytes) -> Response | None:
         if stage == "job" and failure == "job" and "media" in service.calls():
@@ -475,7 +611,7 @@ def test_developer_rejects_file_integrity_before_settlement(
             elif failure == "size":
                 values["sizeBytes"] = "1"
             elif failure == "digest":
-                values["sha256Hash"] = b64encode(bytes(32)).decode()
+                values["sha256Hash"] = b64encode(bytes.fromhex(wrong_digest)).decode()
             elif failure == "changed" and service.calls().count("file") == 2:
                 del values["sizeBytes"]
             elif failure in {"truncated", "unframed"}:
@@ -502,6 +638,14 @@ def test_developer_rejects_file_integrity_before_settlement(
     assert result.outcome == "error"
     assert service.calls().count("media") == (0 if failure in {"name", "source"} else 1)
     assert not facts(scope.root, "gemini-eof:")
+    if failure == "digest":
+        (binding,) = facts(scope.root, "gemini-file:")
+        assert "provider_sha256" not in binding
+        for path in scope.root.rglob("*"):
+            if path.is_file():
+                content = path.read_bytes()
+                assert wrong_digest.encode() not in content
+                assert b64encode(bytes.fromhex(wrong_digest)) not in content
     with ReadOnlyRepository(scope.root) as repository:
         assert list(repository.iter_results(scope.run_id)) == []
 
@@ -531,6 +675,7 @@ def test_developer_resume_projects_create_receipt_after_end_of_stream_timeout(
     timed = asyncio.run(timed_submit())
     assert timed.outcome == "partial" and timed.batch.accepted_jobs == 0
     assert timed.batch.unresolved_operations == 1
+    service.scenario = "success"
 
     def with_checksum(stage: str, raw: bytes) -> Response | None:
         if stage != "file":
@@ -545,7 +690,9 @@ def test_developer_resume_projects_create_receipt_after_end_of_stream_timeout(
     assert resumed.batch.unresolved_operations == 0
     assert service.calls().count("create") == service.calls().count("finalize") == 1
     (proof,) = facts(scope.root, "gemini-eof:")
-    assert proof["binding"]["provider_sha256"] == proof["scan"]["local_sha256"]
+    assert "provider_sha256" not in proof["binding"]
+    assert proof["scan"]["provider_checksum_verified"] is True
+    assert proof["scan"]["local_sha256"] == bytes_digest(service.results())
 
 
 @pytest.mark.parametrize(

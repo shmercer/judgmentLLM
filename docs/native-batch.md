@@ -837,20 +837,23 @@ Developer collection uses the exact `/download/v1beta/{name}:download?alt=media`
 REST route on `generativelanguage.googleapis.com`. The Job and generated File
 must match before and after the bounded read through EOF. The File name and
 `GENERATED` source are required. Missing File size or SHA-256 yields a warning.
-Supplied size and SHA-256 must match the bytes. The EOF audit records the
-observed length and local digest separately from any provider checksum. When
-the provider omits both checks, media requires HTTP framing that distinguishes
-a complete message from a dropped connection. A subsequent read can check that the
-bytes still match that local digest. The Developer transport is exercised
-offline through the guarded wire fixture. Live result import is unqualified.
+Supplied size and SHA-256 must match the bytes. The checksum is compared in
+memory, and the EOF audit can record that the comparison passed. It records an
+observed length and local digest only when the entire original is eligible for
+exact capture. Otherwise replay compares the screened rows and typed diagnostics
+under the same Job and File binding. When the provider omits both checks, media
+requires HTTP framing that distinguishes a complete message from a dropped
+connection. Live result import is unqualified.
 
 The Developer scan permits up to 32 physical records per File. It screens the
 whole File before any member settles. Malformed lines, missing or unknown keys
-and invalid keyed envelopes become bounded diagnostics. Conflicting copies
-are excluded and identical copies settle once. Independently valid members
-after a bad line still settle. Keyed provider errors and invalid assessments use
-the existing member results and usage path. Missing members remain unresolved.
+and invalid keyed envelopes become bounded diagnostics. An unambiguous sealed
+top-level key can establish a conflict even when its nested payload is malformed.
+Conflicting copies are excluded and identical copies settle once. Independently
+valid members after a bad line still settle. Keyed provider errors and invalid
+assessments use the existing member results and usage path. Missing members remain unresolved.
 Row issues produce a partial outcome without automatic retry. The audit records
 sealed keys for attributable issues and counts for unattributable lines. It
-retains no raw rejected rows. Existing fixture evidence remains readable. The
-new Developer File and scan records require a reader that understands them.
+retains no raw rejected rows. Earlier Developer records with raw checksums in
+the File binding or raw digests on withheld scans fail validation. Existing
+non-Developer fixture evidence remains readable.

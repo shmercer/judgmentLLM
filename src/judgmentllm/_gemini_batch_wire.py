@@ -40,6 +40,7 @@ _INVALID_RESULT_ROW = "Invalid Gemini Batch result row"
 _READ_TIMED_OUT = "Gemini Batch response read timed out"
 # Local path guard for opaque server IDs. Caller-chosen upload names have a different grammar.
 _SERVER_SEGMENT = re.compile(r"[A-Za-z0-9_-]{1,160}")
+_ROW_TOKEN = re.compile(r'"(?:[^"\\]|\\[\s\S])*"|[{}\[\],:"]|[^ \t\r\n{}\[\],:"]+')
 _BATCH_STATES = frozenset(
     {
         "BATCH_STATE_UNSPECIFIED",
@@ -412,6 +413,58 @@ async def read_named_result(
         # cancellation still wins if an exception from cleanup masked it.
         if owner.cancelling() > cancellation_start:
             raise asyncio.CancelledError from None
+
+
+def unambiguous_result_key(raw: bytes) -> str | None:
+    """Read the top-level key for conflict detection, without parsing payloads."""
+    if not 0 < len(raw) <= MEDIA_LIMIT:
+        return None
+    text = raw.decode("utf-8", errors="surrogateescape")
+    tokens = (token[0] for token in _ROW_TOKEN.finditer(text))
+    if next(tokens, None) != "{":
+        return None
+    key = None
+    closing = {"{": "}", "[": "]"}
+    for name in tokens:
+        if len(name) < 2 or not name.startswith('"') or next(tokens, None) != ":":
+            return None
+        value = next(tokens, None)
+        try:
+            if decode_assessment_output(name) == "key":
+                if key is not None or value is None or not value.startswith('"'):
+                    return None
+                decoded = decode_assessment_output(value)
+                if not isinstance(decoded, str):
+                    return None
+                key = decoded
+        except ValueError:
+            return None
+        if value is None:
+            return key
+        if value in (",", ":", "}", "]", '"'):
+            return None
+        if value in closing:
+            # Skip nested syntax, but require unambiguous container boundaries.
+            stack = [closing[value]]
+            for token in tokens:
+                if token in closing:
+                    stack.append(closing[token])
+                elif token in ("}", "]"):
+                    if token != stack.pop():
+                        return None
+                    if not stack:
+                        break
+                elif token == '"':
+                    return None
+            if stack:
+                # The row ended while still nested. No later top-level key was read.
+                return key
+        separator = next(tokens, None)
+        if separator is None or separator == "}" and next(tokens, None) is None:
+            return key
+        if separator != ",":
+            return None
+    return key
 
 
 def project_result_row(

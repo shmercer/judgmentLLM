@@ -19,6 +19,7 @@ from judgmentllm._gemini_batch_wire import (
     checked_file,
     checked_generated_file,
     checked_job,
+    unambiguous_result_key,
 )
 from judgmentllm.batch_models import (
     BatchCursorV1,
@@ -146,7 +147,7 @@ def collection_summary(repository: Repository, run_id: str) -> OpenAIBatchCollec
             code
             for code, present in (
                 ("file_size_omitted", proof.binding.size is None),
-                ("file_digest_omitted", proof.binding.provider_sha256 is None),
+                ("file_digest_omitted", not scan.provider_checksum_verified),
                 ("row_malformed", scan.malformed_rows),
                 ("row_missing_key", scan.missing_key_rows),
                 ("row_unknown_key", scan.unknown_key_rows),
@@ -177,7 +178,6 @@ def file_binding(
     status: GeminiBatchJobV1,
     receipt: GeminiBatchCreateReceiptV1,
     size: int | None,
-    provider_sha256: str | None = None,
 ) -> GeminiBatchFileV1:
     created = bytes_digest(canonical_bytes(receipt))
     job = bytes_digest(canonical_bytes(status))
@@ -189,7 +189,6 @@ def file_binding(
             source_id=semantic_digest("gemini-batch-source-v1", [created, job, size]),
             name=status.output_file,
             size=size,
-            provider_sha256=provider_sha256,
         )
     )
 
@@ -738,8 +737,7 @@ class GeminiBatchSession(BatchSession):
         cursor = self._load(SOURCE + identity, BatchCursorV1)
         if (
             binding is not None
-            and binding
-            != file_binding(status, receipt, binding.size, binding.provider_sha256)
+            and binding != file_binding(status, receipt, binding.size)
             or proof is not None
             and proof.binding != binding
             or cursor is not None
@@ -973,7 +971,9 @@ class GeminiBatchSession(BatchSession):
         file = await self.transport.metadata(
             "file", identity, output_file, project_file
         )
-        observed = file_binding(status, receipt, file.size, file.provider_sha256)
+        # A provider checksum is an in-memory transfer check until the original
+        # is independently eligible. It is not part of the durable File identity.
+        observed = file_binding(status, receipt, file.size)
         if binding is not None and binding != observed:
             raise BatchWireError("Gemini Batch File binding changed")
         self.io.read_ready()
@@ -1015,7 +1015,7 @@ class GeminiBatchSession(BatchSession):
                 identity,
                 observed.name,
                 size=observed.size,
-                provider_sha256=observed.provider_sha256,
+                provider_sha256=file.provider_sha256,
                 before=admit,
             )
             if (
@@ -1030,7 +1030,12 @@ class GeminiBatchSession(BatchSession):
             ):
                 raise BatchWireError("Gemini Batch File or job confirmation changed")
             if developer:
-                screened, candidate = self._scan_developer_file(raw, observed, members)
+                screened, candidate = self._scan_developer_file(
+                    raw,
+                    observed,
+                    members,
+                    checksum_verified=file.provider_sha256 is not None,
+                )
             else:
                 screened, candidate = self._screen_file(raw, observed, members)
             if proof is not None and proof != candidate:
@@ -1095,9 +1100,10 @@ class GeminiBatchSession(BatchSession):
         raw: bytes,
         binding: GeminiBatchFileV1,
         members: dict[str, BatchMemberV1],
+        *,
+        checksum_verified: bool,
     ) -> tuple[list[tuple[bytes, ScreenedBatchRow]], GeminiBatchEOFV1]:
         self.io.physical_step()
-        digest = bytes_digest(raw)
         lines = raw.removesuffix(b"\n").split(b"\n") if raw else []
         if len(lines) > _DEVELOPER_FILE_RECORD_LIMIT:
             raise BatchWireError("Gemini Batch result has too many physical records")
@@ -1111,6 +1117,11 @@ class GeminiBatchSession(BatchSession):
                 body = decode_assessment_output(line)
             except ValueError:
                 malformed += 1
+                key = unambiguous_result_key(line)
+                if key is not None and key in members:
+                    if key in candidates:
+                        conflicts.add(key)
+                    invalid.add(key)
                 continue
             key = (
                 cast(dict[str, object], body).get("key")
@@ -1138,6 +1149,9 @@ class GeminiBatchSession(BatchSession):
             candidates[key] = line, projected
         self.io.read_ready()
         selected = [value for key, value in candidates.items() if key not in conflicts]
+        exact_file = not (
+            malformed or missing_key or unknown or conflicts or invalid
+        ) and all(projected[4] for _, projected in selected)
         verified_rows = tuple(
             GeminiBatchRowV1(
                 key=projected[0],
@@ -1150,8 +1164,9 @@ class GeminiBatchSession(BatchSession):
             binding=binding,
             rows=verified_rows,
             scan=GeminiBatchFileScanV1(
-                local_sha256=digest,
-                byte_length=len(raw),
+                local_sha256=bytes_digest(raw) if exact_file else None,
+                byte_length=len(raw) if exact_file else None,
+                provider_checksum_verified=True if checksum_verified else None,
                 malformed_rows=malformed,
                 missing_key_rows=missing_key,
                 unknown_key_rows=unknown,
