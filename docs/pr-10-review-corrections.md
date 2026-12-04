@@ -1,5 +1,8 @@
 # PR #10 review corrections
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 Review baseline: `8049bb1a9fb57e34e04d936e8794475706301b4a`, on
 `codex/milestone-2-subphase-5-cli-lifecycle`. The reviewed head passed all five
 hosted jobs in run `41934273214`. These corrections retain package/schema

@@ -1,0 +1,95 @@
+name: Extended CI
+
+on:
+  schedule:
+    - cron: '17 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: '3.11'}
+          - {os: ubuntu-24.04, python: '3.12'}
+          - {os: ubuntu-24.04, python: '3.13'}
+          - {os: ubuntu-24.04, python: '3.14'}
+          - {os: ubuntu-24.04, python: '3.15'}
+          - {os: windows-latest, python: '3.11'}
+          - {os: windows-latest, python: '3.12'}
+          - {os: macos-latest, python: '3.11'}
+          - {os: macos-latest, python: '3.12'}
+          - {os: macos-latest, python: '3.15'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Historical compatibility tests read committed Git objects.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - run: uv sync --locked --all-extras --group dev --python "${{ matrix.python }}"
+      - name: Use short Windows scratch paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $scratch = New-Item -ItemType Directory -Force -Path 'C:\jllm'
+          "TEMP=$($scratch.FullName)" >> $env:GITHUB_ENV
+          "TMP=$($scratch.FullName)" >> $env:GITHUB_ENV
+      - run: uv run --offline --no-sync python ci/verify.py python --workers 2
+
+  r:
+    name: R interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Historical compatibility tests read committed Git objects.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core r-cran-jsonlite
+      - run: uv sync --locked --all-extras --group dev --python 3.11
+      - run: uv run --offline --no-sync python ci/verify.py r
+
+  resources:
+    name: Isolated resources
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Historical compatibility tests read committed Git objects.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - run: uv sync --locked --all-extras --group dev --python 3.11
+      - run: uv run --offline --no-sync python ci/verify.py resources

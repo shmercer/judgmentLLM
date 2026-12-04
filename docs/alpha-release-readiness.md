@@ -19,14 +19,10 @@ M6's automated catalog/thin R package and M7's local FastAPI remain committed
 later deliverables; this change does not add them as prerequisites. Existing
 R-compatible exports and required interoperability tests remain alpha blockers.
 
-Development acceptance follows the [risk decision table](ci-optimization.md).
-Publication is Level 4: comprehensive supported-platform/Python verification,
-strict cross-platform R, primary coverage/regression assessment, isolated wheel
-and sdist installation, compatibility, required scale/resource evidence, and the
-independent live-capability and human artifact approval gates below. Routine
-low-risk acceptance never establishes release readiness. Deferred verification
-must be resolved or explicitly admitted under the existing release protocol;
-it must never be relabeled as passed.
+Before release, complete Standard and Extended verification under the
+[verification policy](ci-optimization.md). Retain strict R, isolated wheel and
+sdist installation, installed compatibility, required scale/resource evidence,
+and the independent live-capability and human artifact approval gates below.
 
 ## A. Definition of ready and supported scope
 

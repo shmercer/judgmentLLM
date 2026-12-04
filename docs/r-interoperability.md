@@ -33,7 +33,7 @@ See the [Jev contract](typesafe-decisions.md).
 Python/CLI lifecycle with official SDK 3.42.1 and offline synthetic acceptance.
 Production acceptance, privacy-filtered replay and physical provenance have
 additive versions; historical synthetic contracts remain exact. Normalized/R
-schema 1, SQLite3 and the seven strict local R gates remain unchanged. Live
+schema 1, SQLite3 and the existing R assertions remain unchanged. Live
 qualification, Jev/Gemini integration and release remain deferred.
 
 
@@ -79,16 +79,16 @@ submissions remain accountable; retries add their own physical fact and replay
 adds none. Never sum duplicated joined counters, infer missing costs as zero or
 silently allocate the complete shared-input usage to every criterion. The
 [fixture table](native-decisions-design.md#8-acceptance-fixture-specification-and-pr-ownership)
-specifies exact score/orientation/retry assertions. Existing seven local strict
-gates remain required when selected by the risk plan; actual R stays local and
-hosted deferral is not a local pass. These are future tests, not live qualification.
+specifies exact score/orientation/retry assertions. Run affected strict R tests
+against actual Python-generated outputs. Offline fixture results establish the
+tested export contract.
 
 Issue #56 extends the existing execution gate's four diagnostic observations with
 reported OpenAI cache-write counts under usage semantics 2: full capture reports
 zero and minimal reports seven. R consumes reopened SDK-produced evidence and
 checks those values, observation/attempt joins, parent counts and missing costs.
-The original six physical usage rows retain missing writes and semantics 1; all
-seven strict local gates and normalized JSONL/CSV/R schemas are unchanged.
+The original six physical usage rows retain missing writes and semantics 1.
+The normalized JSONL/CSV/R schemas are unchanged.
 
 JudgmentLLM is a standalone Python library and CLI. Its primary R integration
 uses the installed CLI, normally through `processx`, and exchanges canonical
@@ -101,20 +101,12 @@ Milestone 1 supplies provider-independent CSV views through
 neither R nor pandas in the Python installation. The functional thin `rubricLLM`
 R wrapper is a Milestone 6 deliverable. FastAPI remains committed for Milestone 7
 as an optional local service; ordinary R use does not require that server.
-Seven strict offline R/jsonlite gates run in required local validation and cover the implemented mock lifecycle,
-including independent installed-CLI processes. Subphase 6 adds a separate
-bounded-read checker for large rubric exports and is merged with retained
-qualification evidence for its final implementation head; see the
-[historical qualification scope](design-spec.md#milestone-2-implementation-boundary).
-Large exports are not added to every routine R gate.
-
-All actual R execution is local, including pytest cases marked `r_interop`.
-GitHub Actions runs Python export/recovery checks and serial correctness tests,
-with R consumers explicitly deferred. Required local Linux/Python 3.11 acceptance
-retains all applicable gates and fails on missing Rscript/jsonlite or failed
-assertions. Review local and hosted evidence at the same source before accepting
-a change; a hosted pass does not replace local R acceptance. See the authoritative
-[verification policy](ci-optimization.md).
+The strict R lane covers the implemented mock lifecycle through independent
+installed-CLI processes, plus synthetic provider exports. Run it for changed
+R-facing contracts and in Extended CI. Missing Rscript/jsonlite or failed
+assertions fail the lane. The separate Subphase 6 bounded-read checker remains
+part of [scale qualification](scale-qualification.md). See the
+[verification policy](ci-optimization.md) and [testing guide](testing-guide.md).
 
 The Python export example and its CSV assertions remain an unmarked hosted test.
 A separate `r_interop` test consumes the generated files in R; both readers use
@@ -146,9 +138,8 @@ outputs retain existing pairwise outcome semantics. Existing fixtures continue
 checking genuine probabilities, expected/modal scores and original-orientation
 probability mappings.
 
-This extends one of the seven strict gates; all seven local configurations still
-run all 49 gate executions. Missing R/jsonlite or failed assertions remain
-blocking in required acceptance. Phase 2 v2 rendering/preparation and mock execution now extend the existing
+This extends the strict R lane. Missing R/jsonlite or failed assertions fail
+that lane. Phase 2 v2 rendering/preparation and mock execution now extend the existing
 installed-CLI lifecycle gate described below. Real provider adapters and
 usage/reasoning/order-evidence sidecars remain later work.
 
@@ -171,9 +162,8 @@ every prior attempt and immutable old exports. Acceptance evidence verifies one
 accepted request per original group and no explanation-stage request.
 
 The gate covers full and minimal capture and uses the same strict jsonlite,
-installed-console and timeout requirements. All seven local configurations still
-run all seven gates (49 executions); missing dependencies or failed assertions
-remain blocking. No second R assessment engine, R wrapper package or HTTP server
+installed-console and timeout requirements. Missing dependencies or failed
+assertions fail the strict R lane. No second R assessment engine, R wrapper package or HTTP server
 is introduced. Runnable installed-package commands and a base-R importer are in
 [examples/v2](../examples/v2/README.md).
 
@@ -628,11 +618,8 @@ records. It does not perform lifecycle operations in place of the executable.
 Expensive fault-window matrices and scale tests remain Python regressions;
 the R gate does not wait out synthetic long delays or run scale qualification.
 Missing executable/Rscript/jsonlite or failed assertions fail required acceptance.
-Hosted Ubuntu/Python 3.11 and all seven current local OS/Python configurations
-require this gate: Linux Python 3.11/3.12/3.15 and Windows/macOS Python 3.11/3.12.
-Together the seven strict gates require 49 local executions. Historical Subphase 6
-qualification used six local Python 3.11/3.12 configurations and 42 executions;
-that retained evidence is not relabeled as the current seven-configuration grid.
+Run the installed CLI lifecycle with the strict R lane on Linux/Python 3.11
+and on affected platforms when the process contract changes.
 
 
 ## Proposed Milestone 3 usage and evidence joins (proposed, not implemented)
@@ -709,9 +696,8 @@ distributions, original/presented orientation, unsuccessful grouped siblings,
 explicit retry attempts, physical observations and durable diagnostic links.
 Known uncached/cache creation/read counters and missing usage remain distinct;
 totals stay null. Read-only reopened diagnostics retain their original identity
-and never expose assessment text in serialized metadata. The existing seven
-mandatory gates and49 local executions are preserved; no separate pipeline or
-Phase6 usage/reasoning export API is introduced. No real provider is contacted.
+and never expose assessment text in serialized metadata. The R checks use the
+existing pipeline and synthetic provider outputs.
 
 ## Phase 5C Gemini Developer adapter acceptance
 
@@ -723,9 +709,8 @@ null probabilities/expected values, original/presented order and observation
 joins. Usage preserves prompt/candidate/thinking/cache/total classes once per
 physical observation and missing counters as null. Diagnostic 3 keeps safe finish
 reasons and full versus hash-only assessment capture; thought text has no retained
-artifact. No result/export columns or Phase 6 APIs change. Applicable gate
-selection follows [the risk policy](ci-optimization.md); Level 3 requires the seven
-strict Linux R gates, without repeating a full local grid.
+artifact. No result/export columns or Phase 6 APIs change. Run the strict R
+lane for these exports.
 
 
 ## Phase 5D1 Vertex adapter acceptance
@@ -736,9 +721,8 @@ rubric/pairwise runs, grouped invalid siblings and authorized subset retries.
 R checks character IDs, mappings, every attempt, original/presented orientation,
 null probabilities/expected scores, once-per-observation Vertex usage and
 independent diagnostic4 identity/retention joins. No result/export column or
-Phase6 interface changes. All seven strict Linux R/jsonlite gates remain mandatory
-under Level3, including failures on missing dependencies. No live Google operation
-or real credential is used.
+Phase6 interface changes. Missing dependencies fail the strict R lane. The
+fixtures use synthetic credentials and offline transport.
 
 
 ## Phase 5D3 Vertex production promotion acceptance
@@ -752,8 +736,8 @@ call. R consumes reopened Python results, receipts, frozen transport and
 inspection metadata. It checks both original qualification-source/report
 identities, route separation, leading-zero IDs, nonuniform mappings, categorical
 score semantics, reversed presentation, null probabilities/usage and full/minimal
-retention without serialized assessment or reasoning text. Existing seven gates
-and historical fixtures remain required and unchanged in scope.
+retention without serialized assessment or reasoning text. Keep the historical
+fixtures in scope.
 
 ## Issue #38 positional CJ wire acceptance
 
@@ -764,8 +748,7 @@ original IDs, all three occurrence/attempt identities, forward/reversed presente
 orders, original winner `001`, winner position, explanation missingness and absent
 probabilities. No columns or score/probability semantics change. Historical
 original-ID wire contracts remain covered by the original fixtures and genuine
-pre-change recovery store. All seven strict gates remain required under Level 3;
-missing R/jsonlite fails. See [revision compatibility](renderer-revision-2.md).
+pre-change recovery store. Missing R/jsonlite fails the strict R lane. See [revision compatibility](renderer-revision-2.md).
 
 The execution gate also checks that historical Vertex promotion profiles retain
 their original 2.34.0 SDK scope, feature sets and qualification evidence. Newly
@@ -777,7 +760,7 @@ original SDK in its own compatibility checks.
 
 ## Issue #39 PR1 service-policy acceptance
 
-All seven strict local R gates remain mandatory. New provider fixture exports
+The strict R lane includes the new provider fixture exports, which
 retain requested `tier` and unchanged result/CSV schemas; companion service-tier
 observations remain once per physical response and preserve declared account,
 requested/wire/reported tier, unknowns and policy version. R consumes actual
@@ -792,12 +775,12 @@ V3 Python-generated records: omitted effort, explicit effort `none`, and `none`
 with `temperature: 0.2`. R/jsonlite checks sparse controls, unchanged output
 limits, distinct requested-setting/request identities and fixture-versus-live
 evidence. The six historical generation records and normalized CSV columns are
-unchanged. All seven strict local R gates remain required; no provider call or
+unchanged. The strict R fixtures make no live provider call or
 private reasoning text enters these fixtures.
 
 ## Issue #39 PR2-B original study
 
-The existing seven strict gates remain mandatory. The additional local, serial
+The serial
 `tests/test_study_r.py` check executes guarded synthetic requests through the
 actual pinned OpenAI SDK and shared engine, then consumes Python-generated
 JSONL, canonical CSV and R-compatible CSV in
@@ -808,8 +791,7 @@ Four physical receipts remain four usage records despite grouped trait rows.
 The generation gate retains explicit-control and omission provenance; the study
 fixture verifies omission of optional controls. Existing gates still cover
 leading-zero IDs, complete probabilities and mappings. No normalized/result/R
-column or schema version changes. Missing Rscript/jsonlite fails local acceptance;
-hosted execution explicitly defers R.
+column or schema version changes. Missing Rscript/jsonlite fails the strict R lane.
 
 ## Issue #39 PR2-C control acceptance
 
@@ -820,15 +802,13 @@ grouped results, exact category mappings, missing probabilities/expectations,
 attempt identity joins, full/minimal capture and both CJ orientations remain
 explicit. Requested controls and frozen reasoning policies stay safe provenance;
 grouped assessment rows do not multiply physical usage. The original study R
-checker and all seven strict gates, including leading-zero IDs and complete
-probability fixtures, remain unchanged. No normalized export column is added.
+checker retains the leading-zero IDs and complete probability fixtures. No normalized export column is added.
 
 The operational launch additionally executes a bounded synthetic SDK handoff,
 exports its paused run through the existing exporters and imports those actual
 files in strict R/jsonlite. The fixture checks 12 grouped trait rows against one
 physical reservation, original request/attempt identities, complete category
-mappings and absent fabricated probabilities. All seven standing strict gates
-remain required locally. No normalized CSV/JSONL/R schema changes.
+mappings and absent fabricated probabilities. No normalized CSV/JSONL/R schema changes.
 
 ## M5 PR2 native batch
 
@@ -840,8 +820,8 @@ missing values and exactly-once physical usage. The terminal two-row fixture
 proves a success with 7 input/3 output tokens and an explicitly cancelled sibling
 after late cancellation; missing sibling evidence stays unresolved. Full/minimal
 and error-only fixtures remain synthetic and offline. The wrapper deadline was
-180 seconds during PR2. All seven gates remain required, and source-process OS
-correctness and focused R export consumers do not replace installed acceptance.
+180 seconds during PR2. Run the installed lifecycle as part of the strict R
+lane and exercise source-process correctness on affected native platforms.
 [Native-batch contracts and qualification boundaries](native-batch.md)
 
 
@@ -855,6 +835,5 @@ The existing seventh installed gate also exercises a full-capture grouped
 rubric and a minimal-capture pair through separate offline Anthropic CLI
 processes. R reads partial and final audit 3 exports, verifies stable string
 IDs, outcome and usage provenance, capture differences and the immutable
-earlier cut. All seven strict gates remain required, including the installed
-gate under the current 240-second wrapper deadline. The independent R consumer also reads the same Python-generated
+earlier cut. The installed gate retains the current 240-second wrapper deadline. The independent R consumer also reads the same Python-generated
 exports in focused tests. [Anthropic acceptance contract](native-batch.md#anthropic-messages-batch-m5-pr4).

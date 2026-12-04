@@ -102,7 +102,7 @@ Reasoning syntax never upgrades an existing reviewed restriction.
 | Cost controls | Local validation always; optional plan/dry-run with estimated cost, request count and budget ceiling |
 | Runs | Immutable manifest after submit; new run ID when spec changes; resume without blind duplicate submission |
 | Models | Auto-generated reference catalog; distinguish discovered/implemented/qualified; omit primarily coding-only models from recommended catalog without blocking user-supplied IDs |
-| Dev stack | Python>=3.11, pure Python, uv, Hatchling, Pydantic 2, PyYAML, Jinja2, Typer, asyncio, official SDKs, SQLite, pytest, Ruff, Pyright, Codecov |
+| Dev stack | Python>=3.11, pure Python, uv, Hatchling, Pydantic 2, PyYAML, Jinja2, Typer, asyncio, official SDKs, SQLite, pytest, Ruff, Pyright |
 | Packaging | Standalone Python/CLI; optional provider dependencies plus `[all]`, PyPI and GitHub; functional CLI-first `rubricLLM` wrapper in Milestone 6 |
 | R integration | Canonical JSONL/R-compatible CSV file contracts; CLI-first through `processx`; `reticulate` optional secondary; statistics remain in R |
 | HTTP | FastAPI is a committed late-stage development milestone (Milestone 7) after core/CLI/providers/batch/R bridge. Installed only via optional `[api]` extra; local loopback-only and single-user without authentication. No remote or multi-user features in this scope. Early library/CLI prereleases may precede HTTP support. |
@@ -159,7 +159,7 @@ Reasoning syntax never upgrades an existing reviewed restriction.
 8. R-to-Python calls operate on whole runs/files or appropriately sized task groups/batches, not one Python process per judgment. The Python service owns request execution and durable identities.
 9. Statistical fitting, comparative-judgment analysis, and calibration remain in R; no statistical engine is added to the Python core.
 
-R interoperability is an acceptance condition throughout subsequent milestones, not work deferred entirely to Milestone 6. Required R round-trip steps in the existing Ubuntu/Python 3.11 CI matrix job generate synthetic Python exports and import them in R with `JUDGMENTLLM_R_STRICT=1` and required `jsonlite` distribution/mapping checks. Missing prerequisites fail that check; optional pairwiseLLM checks may report separately. Retain the existing Python matrix and 90% coverage gate. Current export, tie, attempt-selection, orientation, and provenance contracts remain unchanged. The functional wrapper, execution CLI, and HTTP service are future deliverables, not implemented by this documentation correction.
+R interoperability is an acceptance condition throughout subsequent milestones, not work deferred entirely to Milestone 6. Strict R round-trip tests generate synthetic Python exports and import them in R with `JUDGMENTLLM_R_STRICT=1` and required `jsonlite` distribution/mapping checks. Missing prerequisites fail that check; optional pairwiseLLM checks may report separately. Retain the existing Python matrix and 90% coverage gate. Current export, tie, attempt-selection, orientation, and provenance contracts remain unchanged. The functional wrapper, execution CLI, and HTTP service are future deliverables, not implemented by this documentation correction.
 
 ## Milestone 2 generation configuration foundation (2026-11-02)
 
@@ -476,9 +476,7 @@ explicit caching, Express Mode, batch/bulk and non-generative eligibility checks
 remain unavailable or deferred. Current documentation's exact-model ignored
 sampling settings are rejected before forwarding. The [unexecuted proposal](vertex-live-qualification-proposal.md)
 remains deferred for missing setup/model eligibility, with no executable model
-scope, physical requests, rates, consent or executor. This Level3 change requires
-protected-base exact-head CI acceptance, primary coverage, representative
-Windows/macOS, all seven strict Linux R/jsonlite gates and affected security,
+scope, physical requests, rates, consent or executor. Verify with Standard CI, affected native and strict R tests, and the security,
 credential, recovery and cross-provider regressions. No live requests,
 credential/keyring access, capability promotion or publication is authorized.
 
@@ -499,7 +497,7 @@ SDK HTTP through synthetic interception. Preserve the empty production registry,
 all historical harnesses/evidence and canonical result/R contracts. No executor
 or billable authority is added. Each plan reserves body-derived estimated input
 plus output including thinking, admits only a fitting proposed $0.02 ceiling and
-authorizes zero requests. Offline acceptance follows Level3 protected-base CI.
+authorizes zero requests. Offline acceptance uses Standard verification and affected contract checks.
 
 
 ## Phase 5D2b: source-bound Vertex one-shot execution
@@ -559,25 +557,11 @@ strict/native rejection remain explicit until separately qualified. See the
 [revision guide](renderer-revision-2.md). No issue #39 study package, provider
 call, qualification promotion or publication is included.
 
-## Resource measurements run locally only
+## CI verification and resource isolation
 
-Resource workload applicability remains risk-based, and workload sizes, memory
-ceilings and deadlines remain unchanged. Measurements execute locally, including
-comprehensive and release verification. Hosted lanes retain Python functional
-checks and cold SDK byte identity. Plans
-declare the resource execution location; receipts distinguish local from hosted
-execution, and local receipts cannot qualify hosted CI. The measured Issue #38
-run spent 13m14s on resource cases without adding covered production lines and
-reached the 50-minute limit in its final R gate. See the authoritative
-[CI policy](ci-optimization.md) for timing evidence and protected-base rollout.
-
-Coverage and all actual R checks also run locally only, including comprehensive
-verification. Keep the combined 90% floor, strict historical comparison, all
-applicable R/jsonlite assertions and missing-dependency failures locally. Hosted
-lanes retain serial correctness, Python export/recovery and SDK checks without
-coverage or R execution. Complete acceptance requires local evidence and hosted
-functional evidence at the same source; the GitHub status reports only its hosted
-scope. This user-requested split supersedes earlier hosted R/coverage requirements.
+Use [Standard verification](ci-optimization.md) for PRs. Extended CI runs the
+native Python matrix, strict R and isolated resources. Keep resource
+workloads, memory ceilings and deadlines unchanged.
 
 ## Issue #39 PR1: service policy and deferred study protocol
 

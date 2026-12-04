@@ -324,6 +324,6 @@ controls, denied combinations, cumulative/sub-cap consent and isolated durable
 execution/recovery. `check_control_exports.R` reads actual Python/SDK-generated
 exports, including omission/explicit effort/temperature, unsuccessful rows,
 attempt/receipt joins, complete category mappings, physical usage and CJ reversal.
-The original R checker and all seven strict local gates remain required.
+Run the original R checker and the affected strict R tests for study export changes.
 Production qualification or promotion needs separately reviewed exact-source live
 evidence and another unmerged PR. This workflow never writes a production registry.

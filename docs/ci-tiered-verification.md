@@ -1,5 +1,8 @@
 # Issue #54 implementation and verification record
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 This retains historical measurements and decisions. [Issue #59](ci-issue59.md)
 supersedes the earlier full-history Level 2 and sequential-local policies.
 

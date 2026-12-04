@@ -1,5 +1,8 @@
 # PR2-C bounded test-efficiency audit
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 This audit follows the [Issue #39 addendum](https://github.com/shmercer/judgmentllm/issues/39#issuecomment-6865503213).
 Functional source `e7a0813d3d981d576bbaddf9874a3913e1f560cf` was committed before
 the audit. No provider calls, credentials, spending or qualification are authorized.

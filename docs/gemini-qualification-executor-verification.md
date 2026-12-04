@@ -1,5 +1,8 @@
 # Gemini qualification executor: review and verification
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 This follow-up starts at merged PR #29 (`72520a2a97ec2d84cc86fafe5b1ee8dd785808ff`).
 It implements the repository-only executor; implementation and all verification
 are offline. No Gemini credentials, authentication checks, discovery, token

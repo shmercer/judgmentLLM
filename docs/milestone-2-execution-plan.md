@@ -351,7 +351,7 @@ Mock ledgers retain acceptance identity and nonsensitive recipes/references, not
 
 Retain the approved services:
 
-```python
+```text
 validate_inputs(spec_or_path, *, capabilities=None) -> InputValidationReport
 estimate_run(spec_or_path, *, capabilities=None) -> ExecutionPlan
 

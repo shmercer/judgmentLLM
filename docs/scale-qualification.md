@@ -71,7 +71,7 @@ roots preserve the same workload and all resource assertions.
 ```bash
 REF=$(git rev-parse HEAD)
 BENCH_ROOT=/mnt/VM_Fast/judgmentllm-subphase6/qualification/$REF
-python3 ci/local/source.py --repo . --ref "$REF" --output "$BENCH_ROOT/bundle"
+python3 scripts/source_snapshot.py --repo . --ref "$REF" --output "$BENCH_ROOT/bundle"
 mkdir "$BENCH_ROOT/source"
 tar -xf "$BENCH_ROOT/bundle/source.tar" -C "$BENCH_ROOT/source"
 cp "$BENCH_ROOT/bundle/manifest.json" "$BENCH_ROOT/source/.judgmentllm-source.json"
@@ -307,38 +307,13 @@ must target only owned disposable paths after evidence and hashes are saved.
 
 ## CI and qualification boundaries
 
-Keep the existing small deterministic memory regressions in required CI. The
-decision for Subphase 6 is to retain the full fixture as separate offline
-qualification; no routine scale job or expensive R gate is added. Later promotion requires
-measured complete-job timings on every affected hosted configuration, including
-setup, coverage, seven applicable R gates, build and artifacts, with at least
-three minutes remaining below the unchanged 20-minute timeout after accounting
-for observed variation. Do not add it to all R gates or run it under coverage by
-accident. Do not increase timeouts, reduce existing tests/coverage or relax limits.
+Run deterministic memory regressions in the isolated resource lane. Keep the
+full scale fixture as separate offline qualification. Use Standard and Extended
+verification before publication, along with applicable installed compatibility,
+strict Twine and clean wheel/source package checks under the
+[release-readiness plan](alpha-release-readiness.md).
 
-Baseline merged run `41951607071` passed all five jobs: Ubuntu 3.11 10:38,
-Ubuntu 3.15 7:16, macOS 3.11 6:05, macOS 3.15 7:34, Windows 3.12 16:10.
-The reviewed preceding PR run's Windows 18:38 leaves only 82 seconds; the faster
-merged sample does not erase that observed variability. Local Ubuntu benchmark
-results alone cannot establish hosted Windows headroom. Keep the full fixture
-offline unless the stronger promotion criterion is demonstrated.
-
-Final publication qualification still requires Ruff lint/format, strict Pyright,
-the full test suite and total coverage ≥90% with branch measurement enabled on
-Linux/3.11 only, all durability/privacy/recovery/resource regressions,
-all seven strict R/jsonlite gates, lock verification, offline distributions,
-strict Twine and clean wheel/source smokes. Commit the final proposed head and run:
-
-```bash
-python3 ci/local/grid.py --ref FULL_HEAD_SHA --mode check
-```
-
-The historical Subphase 6 qualification used six exact-commit local
-configurations. Current publication requires seven (Linux 3.11/3.12/3.15 and
-Windows/macOS 3.11/3.12), with coverage measured only on Linux/3.11 and disabled
-elsewhere, followed by the five hosted jobs on the exact PR head. Historical
-six-lane evidence remains valid for its stated scope; current local qualification
-does not replace hosted 3.15. Follow [local CI isolation and locks](local-ci.md); do not overlap
-ordinary performance collection with the grid, Docker operations or other heavy
-checks. No provider adapter, HTTP server, R wrapper or package release is part of
-these commands.
+Subphase 6 timings and native qualification are retained in the [historical
+record](milestone-2-subphase-6-verification.md). Keep workload sizes, thresholds
+and deadlines intact. See [local isolation](local-ci.md) and run scale
+measurements apart from other heavy checks.

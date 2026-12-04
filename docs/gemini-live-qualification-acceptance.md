@@ -155,10 +155,7 @@ excluded. Retained derivatives cannot prove anything about inaccessible provider
 internals. Independent re-verification requires access to the external sealed
 store; public CI uses offline synthetic fixtures, not those live artifacts.
 
-Production authority/recovery changes are **Level 3** under
-[the verification policy](ci-optimization.md). The PR must pass exact-head
-protected-base `CI acceptance`, including Linux primary coverage, representative
-Windows/macOS and seven strict Linux R gates. Development checks and deferred
-checks do not establish that acceptance. Broader features require separate,
+Verify production authority and recovery with Standard CI and the affected
+strict R, native platform and security regressions. Broader features require separate,
 explicitly authorized qualifications and reviewed promotion. No package
 publication or additional provider operation is authorized here.

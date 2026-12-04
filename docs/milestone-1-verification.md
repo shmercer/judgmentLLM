@@ -1,5 +1,8 @@
 # Milestone 1 implementation and verification
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 **Latest CLI-first architecture / mandatory R gate follow-up:** 428 tests passed; 99.79% statement and 99.13% branch coverage. Strict R/jsonlite checks passed locally, including optional-pairwiseLLM absence and negative regressions. GitHub CI for this follow-up remains pending; it has not been pushed. Earlier verification figures below are retained as historical records.
 
 Date: 2026-11-02. Version: `0.1.0a2`. Schema version: integer `1`.

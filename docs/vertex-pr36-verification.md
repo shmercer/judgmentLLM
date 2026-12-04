@@ -1,5 +1,8 @@
 # Phase 5D3 PR #36 verification and temporary Linux substitution
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 This record defines the final-source acceptance campaign for
 [PR #36](https://github.com/shmercer/judgmentllm/pull/36), resumed after
 [CI repair PR #37](https://github.com/shmercer/judgmentllm/pull/37) merged into main

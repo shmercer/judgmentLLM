@@ -1,5 +1,8 @@
 # Milestone 2 Subphase 6 qualification protocol and engineering evidence
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 Implementation starts from merge `4b4563102d1bf2dbb7ede8e40b87a7734f9437dd`
 on `codex/milestone-2-subphase-6-scale-qualification`, in an independent
 worktree. Remote main was fetched and matched that commit; PR #10 is merged.

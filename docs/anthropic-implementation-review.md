@@ -1,5 +1,8 @@
 # Phase 5B implementation and coverage review
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 The starting remote main is `27101b232932d59f6a89e96db651955f4dae64e8`
 (post PR #25). Work uses an independent clone and dedicated branch under
 `/mnt/VM_Fast/judgmentllm-m3p5b`; the primary checkout and historical evidence

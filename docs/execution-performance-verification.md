@@ -1,5 +1,8 @@
 # Execution performance verification
 
+> Historical record. Its verification procedures are inactive. See the
+> [current verification policy](ci-optimization.md).
+
 Current context (Subphase 5): this is a dated verification record. PR #8 and
 PR #9 are merged into main `01fa7e47b86f36370f8df017873cf41668b2f363`;
 its five hosted jobs passed in run `41909583052`. Current hosted CI is
