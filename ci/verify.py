@@ -141,6 +141,10 @@ def verify(
             elif lane == "python":
                 ordinary()
                 serial()
+            elif lane == "python-ordinary":
+                ordinary()
+            elif lane == "python-serial":
+                serial()
             elif lane in ("ordinary", "serial"):
                 partition = ordinary if lane == "ordinary" else serial
                 partition(*COVERAGE)
@@ -179,6 +183,8 @@ def main() -> int:
         choices=(
             "standard",
             "python",
+            "python-ordinary",
+            "python-serial",
             "r",
             "resources",
             "ordinary",
@@ -198,8 +204,8 @@ def main() -> int:
         "--shard", type=int, choices=(1, 2), help="Hosted ordinary shard."
     )
     args = parser.parse_args()
-    if args.shard is not None and args.lane != "ordinary":
-        parser.error("--shard requires the ordinary lane")
+    if args.shard is not None and args.lane not in ("ordinary", "python-ordinary"):
+        parser.error("--shard requires the ordinary or python-ordinary lane")
     coverage_count = {"ordinary": 1, "serial": 1, "report": 3}.get(args.lane, 0)
     coverage_files = [path.resolve() for path in args.coverage_file]
     if (

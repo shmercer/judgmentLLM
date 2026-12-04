@@ -48,6 +48,9 @@ returns a failing exit status before the final report.
 - On the affected native OS, run the relevant pytest modules. For the full
   native Python run without coverage, use
   `uv run --offline --no-sync python ci/verify.py python --workers 2`.
+  To reproduce an individual Extended CI partition, use `python-ordinary
+  --workers 2 --shard 1`, `python-ordinary --workers 2 --shard 2` or
+  `python-serial` in place of `python --workers 2`.
   Use a short temporary root on Windows for the deep case-directory paths.
 - Run changed resource tests with `-n 0 -m resource` in an isolated environment
   with the safeguards in [local verification](local-ci.md). Use the
