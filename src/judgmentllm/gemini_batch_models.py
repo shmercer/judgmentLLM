@@ -16,6 +16,7 @@ JobName = Annotated[str, Field(pattern=r"^batches/[A-Za-z0-9_-]{1,160}$")]
 RPCCode = Annotated[int, Field(ge=1, le=16)]
 MemberCount = Annotated[int, Field(ge=1, le=16)]
 Stage = Literal["start", "finalize", "input", "create", "job", "file", "media"]
+FixtureRoute = Literal["fixture", "developer_wire_fixture"]
 FailureCode = Literal["source_integrity", "collection_no_progress"]
 ScreenedBatchRow = tuple[str, ProviderResponse, ReportedUsageInput, bytes, bool]
 
@@ -115,6 +116,14 @@ class GeminiBatchFailureV1(EvidenceModel):
     code: FailureCode
 
 
+class GeminiBatchCarrierV1(EvidenceModel):
+    record_type: Literal["gemini_batch_carrier_v1"] = "gemini_batch_carrier_v1"
+    run_id: ID
+    manifest_sha256: SHA256
+    carrier: Literal["synthetic_fixture"] = "synthetic_fixture"
+    route: FixtureRoute
+
+
 class GeminiBatchHTTPV1(EvidenceModel):
     record_type: Literal["gemini_batch_http_v1"] = "gemini_batch_http_v1"
     call_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -123,6 +132,9 @@ class GeminiBatchHTTPV1(EvidenceModel):
     phase: Literal["headers", "completion"]
     status: int | None = Field(default=None, ge=100, le=599)
     request_id: str | None = Field(default=None, pattern=r"^req_[A-Za-z0-9_-]{1,80}$")
+    carrier_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     header_sha256: SHA256 | None = None
     outcome: (
         Literal[

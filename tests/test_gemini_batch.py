@@ -33,6 +33,7 @@ from judgmentllm.execution.batch_exports import (
     export_batch_audit,
 )
 from judgmentllm.execution.native_batch import GeminiInvocationBudget
+from judgmentllm.gemini_batch_models import GeminiBatchHTTPV1
 from judgmentllm.gemini_batch_transport import execution_context
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -1957,6 +1958,20 @@ def test_gemini_v16_rejects_changed_sealed_version_and_limits(
     ("selector", "field", "value", "reason"),
     [
         pytest.param(
+            {"record_type": "gemini_batch_carrier_v1"},
+            "manifest_sha256",
+            "0" * 64,
+            "carrier differs from the run",
+            id="carrier-seal",
+        ),
+        pytest.param(
+            {"record_type": "gemini_batch_http_v1", "phase": "headers"},
+            "carrier_sha256",
+            "0" * 64,
+            "HTTP carrier differs from its cut",
+            id="http-carrier",
+        ),
+        pytest.param(
             {"record_type": "gemini_batch_http_v1", "phase": "completion"},
             "request_id",
             "req_other",
@@ -2156,7 +2171,7 @@ def test_gemini_durable_evidence_cannot_invent_headers_or_terminal_output(
 ) -> None:
     from pydantic import ValidationError
 
-    from judgmentllm.gemini_batch_models import GeminiBatchHTTPV1, GeminiBatchJobV1
+    from judgmentllm.gemini_batch_models import GeminiBatchJobV1
 
     root, _ = batch
     accept(root)
@@ -2781,6 +2796,39 @@ def test_gemini_named_completed_header_evidence_must_exist_at_the_cut(
     with pytest.raises(IntegrityError, match="audit lacks associated evidence"):
         export_batch_audit("001", root, bundle_id=report.manifest.bundle_id)
     assert service.calls() == calls
+
+
+def test_gemini_legacy_fixture_cut_keeps_original_unattributed_http_facts(
+    batch: tuple[Path, Service], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, service = batch
+
+    def bind_legacy(session: gemini_batch.GeminiBatchSession) -> None:
+        def record(value: GeminiBatchHTTPV1) -> str:
+            return session._fact(  # pyright: ignore[reportPrivateUsage]
+                f"gemini-http:{value.call_id}:{value.phase}", value, diagnostic=True
+            )
+
+        session.transport.bind(session.io, record)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(gemini_batch.GeminiBatchSession, "bind_carrier", bind_legacy)
+        assert native_batch.submit_batch("001", store=root).batch.accepted_jobs == 1
+    early = native_batch.export_batch_provenance("001", store=root)
+    assert isinstance(early, BatchAuditReportV4)
+    prior_http = facts(root, "gemini-http:")
+    assert prior_http and all("carrier_sha256" not in row for row in prior_http)
+    assert not facts(root, "gemini-carrier")
+
+    assert native_batch.resume_batch("001", store=root).outcome == "ok"
+    (carrier,) = facts(root, "gemini-carrier")
+    assert carrier["carrier"] == "synthetic_fixture" and carrier["route"] == "fixture"
+    assert facts(root, "gemini-http:")[: len(prior_http)] == prior_http
+    reopened = native_batch.export_batch_provenance(
+        "001", store=root, bundle_id=early.manifest.bundle_id
+    )
+    assert reopened.manifest == early.manifest
+    assert service.calls().count("create") == 1
 
 
 def test_gemini_named_audit_requires_the_retained_member_identity(

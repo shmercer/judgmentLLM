@@ -82,8 +82,8 @@ def test_gemini_fresh_process_receipt_only_recovery(tmp_path: Path, stage: str) 
             assert service.calls() == ["start", "finalize"]
             assert native_batch.submit_batch("001", store=root).batch.accepted_jobs == 1
         elif stage == "create-headers":
-            assert native_batch.resume_batch("001", store=root).outcome == "partial"
-            assert native_batch.submit_batch("001", store=root).outcome == "partial"
+            assert native_batch.resume_batch("001", store=root).batch.accepted_jobs == 1
+            assert native_batch.submit_batch("001", store=root).batch.accepted_jobs == 1
             assert [
                 record["phase"]
                 for record in facts(root, "gemini-http:")
