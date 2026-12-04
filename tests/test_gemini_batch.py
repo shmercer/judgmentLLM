@@ -1136,15 +1136,23 @@ def test_gemini_late_row_screening_cannot_publish_failure(
 
     async def expire_during_screen() -> None:
         with batch_clock(monkeypatch) as clock:
-            original = gemini_batch.screen_row
+            original = GeminiBatchAdapter.screen_member
+            calls = 0
 
-            def screen(raw: bytes, *args: Any, **kwargs: Any) -> Any:
+            def screen(
+                adapter: GeminiBatchAdapter, raw: bytes, *args: Any, **kwargs: Any
+            ) -> Any:
+                nonlocal calls
+                calls += 1
                 clock.advance(31)
-                return original(b"invalid" if invalid else raw, *args, **kwargs)
+                return original(
+                    adapter, b"invalid" if invalid else raw, *args, **kwargs
+                )
 
             with monkeypatch.context() as patch:
-                patch.setattr(gemini_batch, "screen_row", screen)
+                patch.setattr(GeminiBatchAdapter, "screen_member", screen)
                 result = await native_batch.acollect_batch("001", store=root)
+            assert calls == 1
             assert result.outcome == "partial"
 
     asyncio.run(expire_during_screen())
