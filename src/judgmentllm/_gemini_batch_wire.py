@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable, Set
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -144,6 +144,7 @@ class FileWire:
     source: str | None = None
     size: int | None = None
     uploaded_digest_matches: Literal[True] | None = None
+    provider_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -604,6 +605,32 @@ def checked_file(
         projected.size,
         True if digest is not None else None,
     )
+
+
+def checked_generated_file(raw: bytes, name: str) -> FileWire:
+    body = _metadata(raw)
+    projected = _project_file({"name": name, **body}, name, "GENERATED", None)
+    if "source" in body and projected.source != "GENERATED":
+        raise BatchWireError("Gemini Batch generated File source conflicts")
+    if "name" not in body or projected.source is None:
+        raise BatchWirePending("Gemini Batch generated File identity is pending")
+    if projected.size is not None and projected.size > MEDIA_LIMIT:
+        raise BatchWireError("Gemini Batch File size exceeds the bound")
+    digest = _string(body, "sha256Hash")
+    if digest is not None:
+        try:
+            decoded = b64decode(digest, validate=True)
+        except ValueError:
+            raise BatchWireError("Gemini Batch File digest is invalid") from None
+        if b64encode(decoded).decode("ascii") != digest:
+            raise BatchWireError("Gemini Batch File digest is invalid")
+        if len(decoded) == 32:
+            digest = decoded.hex()
+        elif re.fullmatch(rb"[0-9a-f]{64}", decoded):
+            digest = decoded.decode("ascii")
+        else:
+            raise BatchWireError("Gemini Batch File digest is invalid")
+    return FileWire(name, projected.source, projected.size, provider_sha256=digest)
 
 
 def response_length(response: gemini_types.Response) -> int | None:

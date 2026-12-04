@@ -819,10 +819,12 @@ activation authority.
 ### Developer wire fixture and live admission
 
 Public remote controls and the private live entry point are disabled. The
-synchronous study runner provides independent credential binding for its
-generation calls. Batch needs a trusted runner that independently binds the
-project and credential under run ownership before provider dispatch. A
-caller-supplied scope and fingerprint cannot supply that authority.
+synchronous study runner provides credential binding for its own generation
+calls. A live Batch carrier needs separate admission that resolves the approved
+Developer key under run ownership and binds it to the sealed run and accepted
+receipt before dispatch. The Developer key scopes the request. The wire
+contract has no separate project ID. Synthetic carrier evidence cannot
+authorize live access.
 
 The guarded Developer wire fixture uses the exact Developer API origin and
 v1beta route through the pinned SDK with a synthetic HTTPX transport, one SDK
@@ -831,11 +833,24 @@ reads the named job. A missing or contradictory create acknowledgment remains
 unresolved when it cannot establish the original job. Recovery never sends
 another create.
 
-The Developer wire fixture can observe the job and generated File metadata.
-It returns pending before media admission. The REST media route includes
-`/download/v1beta`, while google-genai 3.5.0 emits `/v1beta` for its named
-download. The authenticated route still needs evidence for the exact media URL
-and for binding immutable provider bytes to the generated File, including the
-availability and interpretation of its digest. Size and local EOF alone do
-not close that gap. The synthetic EOF, screened result and audit paths continue
-to use the fixture's wire contract. No live qualification has been performed.
+Developer collection uses the exact `/download/v1beta/{name}:download?alt=media`
+REST route on `generativelanguage.googleapis.com`. The Job and generated File
+must match before and after the bounded read through EOF. The File name and
+`GENERATED` source are required. Missing File size or SHA-256 yields a warning.
+Supplied size and SHA-256 must match the bytes. The EOF audit records the
+observed length and local digest separately from any provider checksum. When
+the provider omits both checks, media requires HTTP framing that distinguishes
+a complete message from a dropped connection. A subsequent read can check that the
+bytes still match that local digest. The Developer transport is exercised
+offline through the guarded wire fixture. Live result import is unqualified.
+
+The Developer scan permits up to 32 physical records per File. It screens the
+whole File before any member settles. Malformed lines, missing or unknown keys
+and invalid keyed envelopes become bounded diagnostics. Conflicting copies
+are excluded and identical copies settle once. Independently valid members
+after a bad line still settle. Keyed provider errors and invalid assessments use
+the existing member results and usage path. Missing members remain unresolved.
+Row issues produce a partial outcome without automatic retry. The audit records
+sealed keys for attributable issues and counts for unattributable lines. It
+retains no raw rejected rows. Existing fixture evidence remains readable. The
+new Developer File and scan records require a reader that understands them.

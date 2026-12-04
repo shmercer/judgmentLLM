@@ -76,7 +76,10 @@ class GeminiBatchFileV1(EvidenceModel):
     status_sha256: SHA256
     source_id: SHA256
     name: FileName
-    size: int = Field(ge=0, le=65_536)
+    size: int | None = Field(ge=0, le=65_536)
+    provider_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class GeminiBatchRowV1(EvidenceModel):
@@ -85,10 +88,49 @@ class GeminiBatchRowV1(EvidenceModel):
     original_sha256: SHA256 | None
 
 
+class GeminiBatchFileScanV1(EvidenceModel):
+    local_sha256: SHA256
+    byte_length: int = Field(ge=0, le=65_536)
+    malformed_rows: int = Field(ge=0, le=32)
+    missing_key_rows: int = Field(ge=0, le=32)
+    unknown_key_rows: int = Field(ge=0, le=32)
+    invalid_keys: tuple[SHA256, ...] = Field(max_length=16)
+    conflicting_keys: tuple[SHA256, ...] = Field(max_length=16)
+    missing_keys: tuple[SHA256, ...] = Field(max_length=16)
+
+
 class GeminiBatchEOFV1(EvidenceModel):
     record_type: Literal["gemini_batch_eof_v1"] = "gemini_batch_eof_v1"
     binding: GeminiBatchFileV1
     rows: tuple[GeminiBatchRowV1, ...] = Field(max_length=32)
+    scan: GeminiBatchFileScanV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def checked_scan(self) -> Self:
+        scan = self.scan
+        if scan is None and (
+            self.binding.size is None or self.binding.provider_sha256 is not None
+        ):
+            raise ValueError("Gemini Batch Developer File requires its scan")
+        if scan is not None:
+            keys = (
+                tuple(row.key for row in self.rows)
+                + scan.invalid_keys
+                + scan.conflicting_keys
+                + scan.missing_keys
+            )
+            if (
+                self.binding.size not in (None, scan.byte_length)
+                or self.binding.provider_sha256 not in (None, scan.local_sha256)
+                or len(set(keys)) != len(keys)
+                or len(keys) > 16
+            ):
+                raise ValueError(
+                    "Gemini Batch scan disagrees with its File or member set"
+                )
+        return self
 
 
 class GeminiBatchAdmissionV1(EvidenceModel):
