@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable
 from typing import Literal
 
-from judgmentllm.batch_models import GeminiBatchContextV1
+from judgmentllm.batch_models import GeminiBatchContextV1, GeminiBatchExecutionContextV1
 from judgmentllm.config import RunSpecification, RunSpecV3, validate_run_spec
 from judgmentllm.gemini_prompts import RenderedGeminiPromptV1, render_gemini_request
 from judgmentllm.gemini_transport import (
@@ -75,6 +75,27 @@ def require_gemini_batch(
 
 def batch_context(spec: RunSpecification) -> GeminiBatchContextV1:
     return GeminiBatchContextV1(model=require_gemini_batch(spec).model)
+
+
+def execution_context(spec: RunSpecification) -> GeminiBatchExecutionContextV1:
+    checked = require_gemini_batch(spec)
+    if (
+        checked.prompt.native_mechanism
+        != (_JSON_SCHEMA if checked.prompt.structured_output == "auto" else None)
+        or checked.prompt.cache_breakpoints is not None
+        or checked.execution.bulk_limits is not None
+        or checked.execution.concurrency != 4
+        or checked.execution.grouping == "auto"
+        or checked.execution.explanations
+        or checked.allow_ties
+        or checked.generation is not None
+        and (
+            checked.generation.temperature is not None
+            or checked.generation.top_p is not None
+        )
+    ):
+        raise ValueError("Gemini Batch execution intent has unsupported settings")
+    return GeminiBatchExecutionContextV1(model=checked.model)
 
 
 def _render(

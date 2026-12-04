@@ -17,6 +17,10 @@ from pathlib import Path
 from typing import Literal, TypeVar, cast
 
 from judgmentllm import config as config_types
+from judgmentllm.batch_models import (
+    GEMINI_BATCH_EXECUTION,
+    GeminiBatchExecutionContextV1,
+)
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.io import Result, revalidate_result
 from judgmentllm.persistence import evidence as evidence_store
@@ -346,8 +350,33 @@ class Repository:
         self.get_run(run_id)
         return self.root / "runs" / bytes_digest(run_id.encode("utf-8"))
 
+    def require_preparation_root(self, *, gemini_execution: bool) -> None:
+        """Keep V16 runs, including incomplete preparations, in their own root."""
+        if self.connection.execute("PRAGMA user_version").fetchone()[0] != 4:
+            if gemini_execution:
+                raise IntegrityError("Gemini Batch execution requires a schema-4 store")
+            return
+        if gemini_execution:
+            incompatible = self.connection.execute(
+                "SELECT 1 FROM runs r LEFT JOIN batch_runs b USING(run_id) "
+                "WHERE json_extract(b.context_json,'$.protocol') IS NOT ? LIMIT 1",
+                (GEMINI_BATCH_EXECUTION,),
+            ).fetchone()
+        else:
+            incompatible = self.connection.execute(
+                "SELECT 1 FROM batch_runs "
+                "WHERE json_extract(context_json,'$.protocol')=? LIMIT 1",
+                (GEMINI_BATCH_EXECUTION,),
+            ).fetchone()
+        if incompatible is not None:
+            raise IntegrityError("Gemini Batch execution requires a dedicated store")
+
     def create_run(
-        self, record: RunRecord, *, decisions_version: int | None = None
+        self,
+        record: RunRecord,
+        *,
+        decisions_version: int | None = None,
+        _gemini_batch_execution: GeminiBatchExecutionContextV1 | None = None,
     ) -> None:
         record = _checked(record)
         if decisions_version is not None:
@@ -356,7 +385,24 @@ class Repository:
                 raise IntegrityError("unsupported Decisions marker")
         if record.state != "created" or record.manifest_sha256 is not None:
             raise IntegrityError("new runs must be unsealed and created")
+        if _gemini_batch_execution is not None:
+            _gemini_batch_execution = GeminiBatchExecutionContextV1.model_validate_json(
+                canonical_bytes(_gemini_batch_execution)
+            )
+            if decisions_version is not None or (
+                record.provider,
+                record.endpoint,
+                record.model,
+            ) != (
+                "gemini",
+                _gemini_batch_execution.endpoint,
+                _gemini_batch_execution.model,
+            ):
+                raise IntegrityError("Gemini Batch marker differs from its run")
         with self.transaction():
+            self.require_preparation_root(
+                gemini_execution=_gemini_batch_execution is not None
+            )
             if decisions_version is None:
                 self._insert("runs", record)
             else:
@@ -367,6 +413,11 @@ class Repository:
                 self.connection.execute(
                     f"INSERT INTO runs ({','.join(data)}) VALUES ({','.join('?' for _ in data)})",
                     tuple(data.values()),
+                )
+            if _gemini_batch_execution is not None:
+                self.connection.execute(
+                    "INSERT INTO batch_runs VALUES (?,?)",
+                    (record.run_id, canonical_bytes(_gemini_batch_execution).decode()),
                 )
             self._event(record.run_id, "created", "run", record.run_id)
 

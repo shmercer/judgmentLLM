@@ -102,7 +102,7 @@ def export_run(
             fault(stage)
 
     with ReadOnlyRepository(store) as inspection:
-        preflight_run_write(inspection, run_id)
+        preflight_run_write(inspection, run_id, gemini_execution=True)
     with Repository(store) as repository:
         run = repository.get_run(run_id)
         maximum = repository.connection.execute(

@@ -8,6 +8,7 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
+from judgmentllm._gemini_batch_wire import drain_controlled_close
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchCursorV1,
@@ -29,7 +30,9 @@ from judgmentllm.config import RunSpecification
 from judgmentllm.evidence._base import EvidenceIdentity
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.execution.processing import interpret
+from judgmentllm.gemini_batch_models import ScreenedBatchRow
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.output_contracts import AssessmentOutputContract
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -37,6 +40,7 @@ from judgmentllm.persistence.hashing import (
     semantic_digest,
 )
 from judgmentllm.persistence.models import (
+    ArtifactIdentity,
     IntegrityError,
     ObservationRecord,
     PersistenceError,
@@ -67,7 +71,11 @@ from judgmentllm.preparation.batch import (
     members_for,
     reconstruct,
 )
-from judgmentllm.preparation.manifest import NativeBatchManifest
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV16,
+    NativeBatchManifest,
+)
+from judgmentllm.preparation.session import PreparedRun, RequestDependency
 from judgmentllm.providers.batch_protocol import (
     BatchAdapter,
     BatchEvidenceWithheld,
@@ -102,7 +110,9 @@ class InvocationBudget:
         self.deadline = (
             asyncio.get_running_loop().time() if entered is None else entered
         ) + self.options.deadline_seconds
-        self.steps = self.result_rows = self.bytes = 0
+        self.steps: int = 0
+        self.result_rows: int = 0
+        self.bytes: int = 0
         self.closed = False
         invocation = asyncio.current_task()
         assert invocation is not None
@@ -285,7 +295,60 @@ class InvocationBudget:
             yield await self.call(block)
 
 
+class GeminiInvocationBudget(InvocationBudget):
+    """Physical-step accounting shared by every Gemini control verb."""
+
+    def __init__(
+        self, options: BatchControlOptionsV1, *, waiting: bool, entered: float
+    ) -> None:
+        super().__init__(options, waiting=waiting)
+        self.deadline = entered + self.options.deadline_seconds
+
+    def cancellation_requested(self) -> bool:
+        return self._invocation.cancelling() > self._initial_cancels
+
+    def read_ready(self) -> None:
+        if self.cancellation_requested():
+            self.closed = True
+            raise asyncio.CancelledError
+        if self.closed or asyncio.get_running_loop().time() >= self.deadline:
+            self.closed = True
+            raise BudgetExhausted
+
+    def physical_step(self) -> None:
+        self.remaining()
+        self.steps += 1
+
+    def remaining(self) -> float:
+        self.read_ready()
+        return super().remaining()
+
+    async def close_reader(self, reader: Any) -> None:
+        from judgmentllm.lifecycle import _close_adapter  # pyright: ignore[reportPrivateUsage]
+
+        await drain_controlled_close(
+            _close_adapter(reader), self.cancellation_requested
+        )
+
+    async def uncharged(self, function: Callable[[], Awaitable[T]]) -> T:
+        self.read_ready()
+        try:
+            async with asyncio.timeout_at(self.deadline):
+                result = await function()
+        except TimeoutError:
+            self.closed = True
+            raise BudgetExhausted from None
+        self.read_ready()
+        return result
+
+    async def call(self, function: Callable[[], Awaitable[T]]) -> T:
+        self.physical_step()
+        return await self.uncharged(function)
+
+
 class BatchSession(AbstractContextManager["BatchSession"]):
+    gemini_execution = False
+
     def __init__(
         self,
         run_id: str,
@@ -295,17 +358,22 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         fault: Fault | None = None,
     ):
         with ReadOnlyRepository(root) as inspection:
-            preflight_run_write(inspection, run_id)
+            if self.gemini_execution:
+                preflight_run_write(inspection, run_id, gemini_execution=True)
+            else:
+                preflight_run_write(inspection, run_id)
         self.repository = Repository(root)
         self.ownership = ExecutorOwnership(self.repository, run_id)
-        self.prepared = None
+        self.prepared: PreparedRun | None = None
         self.run_id, self.root, self.budget, self.fault = run_id, root, budget, fault
         self.block_mutations = False
         self.blocked_logicals: set[str] = set()
         try:
             require_storage(self.repository)
             manifest = _load_manifest(self.repository, run_id, unsealed=False)
-            if not isinstance(manifest, NativeBatchManifest):
+            if not isinstance(manifest, NativeBatchManifest) or (
+                isinstance(manifest, ExecutableRunManifestV16) != self.gemini_execution
+            ):
                 raise IntegrityError("run is not a native batch preparation")
             owner = self.ownership.acquire()
             self.token = owner.token
@@ -313,7 +381,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 restore_stops(self.repository, run_id, self.token)
             self.manifest = manifest
             self.shard_model = shard_model(manifest.batch_context)
-            self.status_model = BatchStatusEvidenceV1
+            self.status_model: type[BatchStatusEvidenceV1] = BatchStatusEvidenceV1
             self.store = ArtifactStore(
                 self.repository.run_directory(run_id), create=False
             )
@@ -451,6 +519,12 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             or receipt.fence.sender_token != intent.owner_token
         ):
             raise IntegrityError("nonacceptance fence differs from earlier sender")
+        artifact = self.publish_receipt(intent, receipt)
+        self.project_receipt(intent, receipt, artifact)
+
+    def publish_receipt(
+        self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
+    ) -> ArtifactIdentity:
         try:
             artifact = put(
                 self.repository,
@@ -463,6 +537,14 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 "batch receipt could not be durably published"
             ) from None
         self.checkpoint("after_batch_operation_receipt", intent.instance_id)
+        return artifact
+
+    def project_receipt(
+        self,
+        intent: BatchOperationIntentV1,
+        receipt: BatchOperationReceiptV1,
+        artifact: ArtifactIdentity,
+    ) -> None:
         with self.repository.execution_transaction(self.run_id, self.token):
             register(self.repository, self.run_id, artifact)
             if (
@@ -642,6 +724,41 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 bytes_digest(canonical_bytes(receipt)),
                 prior.sequence + 1,
             )
+        intent = self.register_intent(
+            shard, kind, payload, remote_id, logical, sequence, predecessor
+        )
+        instance = intent.instance_id
+
+        async def invoke_and_record() -> BatchOperationReceiptV1:
+            raw = await self.adapter.invoke(
+                intent,
+                self.budget.payload(payload),
+                lambda: self.forward_guard(intent),
+            )
+            self.checkpoint("after_batch_forward", instance)
+            receipt = self.adapter.decode_receipt(raw, intent)
+            self.accept_receipt(intent, receipt)
+            return receipt
+
+        try:
+            receipt = await self.budget.call(invoke_and_record)
+        except (TimeoutError, OSError):
+            self.block_mutations = True
+            return None
+        if receipt.outcome != "accepted":
+            self.block_mutations = True
+        return receipt
+
+    def register_intent(
+        self,
+        shard: BatchShardV1,
+        kind: str,
+        payload: bytes,
+        remote_id: str | None,
+        logical: str,
+        sequence: int,
+        predecessor: str | None,
+    ) -> BatchOperationIntentV1:
         instance = semantic_digest("batch-operation-instance-v1", [logical, sequence])
         intent = BatchOperationIntentV1(
             run_id=self.run_id,
@@ -695,26 +812,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                     "submission", self.run_id, instance, "submitting"
                 )
         self.checkpoint("after_batch_intent", instance)
-
-        async def invoke_and_record() -> BatchOperationReceiptV1:
-            raw = await self.adapter.invoke(
-                intent,
-                self.budget.payload(payload),
-                lambda: self.forward_guard(intent),
-            )
-            self.checkpoint("after_batch_forward", instance)
-            receipt = self.adapter.decode_receipt(raw, intent)
-            self.accept_receipt(intent, receipt)
-            return receipt
-
-        try:
-            receipt = await self.budget.call(invoke_and_record)
-        except (TimeoutError, OSError):
-            self.block_mutations = True
-            return None
-        if receipt.outcome != "accepted":
-            self.block_mutations = True
-        return receipt
+        return intent
 
     async def submit(self) -> None:
         if stopped(self.repository, self.run_id):
@@ -981,6 +1079,30 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 BatchDiagnosticV1(code="unsafe_evidence"),
             )
             return self._withheld_result_digest(source_id, position)
+        return self.save_screened_member(
+            member,
+            submission,
+            source_id,
+            position,
+            raw,
+            screened,
+            dependency,
+            wire.output_commitment.contract,
+        )
+
+    def save_screened_member(
+        self,
+        member: BatchMemberV1,
+        submission: SubmissionRecord,
+        source_id: str,
+        position: int,
+        raw: bytes,
+        screened: ScreenedBatchRow,
+        dependency: RequestDependency,
+        contract: AssessmentOutputContract,
+        settle: Callable[[], None] | None = None,
+    ) -> str:
+        assert self.prepared is not None
         _, response, reported, safe, exact = screened
         expected_key = semantic_digest(
             "batch-observation-v1",
@@ -1026,6 +1148,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             member_receipt_model(self.manifest.batch_context),
         )
         safe_sha = bytes_digest(safe)
+        if settle is not None:
+            settle()
         if prior is not None:
             if (
                 prior.retained.sha256 != safe_sha
@@ -1063,6 +1187,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 disposition="exact" if exact else "redacted",
                 usage=usage,
             )
+        if settle is not None:
+            settle()
         artifact = put(
             self.repository,
             self.run_id,
@@ -1070,7 +1196,11 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             reference=f"batch/members/{member.member_key}.json",
         )
         self.checkpoint("after_batch_member_receipt", member.member_key)
+        if settle is not None:
+            settle()
         with self.repository.execution_transaction(self.run_id, self.token):
+            if settle is not None:
+                settle()
             register(self.repository, self.run_id, receipt.retained)
             register(self.repository, self.run_id, artifact)
             existing = self.repository.connection.execute(
@@ -1080,6 +1210,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             if existing is not None and existing[0] != artifact.sha256:
                 raise IntegrityError("member receipt differs from its durable bridge")
             if existing is None:
+                if settle is not None:
+                    settle()
                 self.repository.connection.execute(
                     "INSERT INTO batch_member_receipts VALUES (?,?,?,?,?,?,?,?,?)",
                     (
@@ -1115,7 +1247,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             dependency,
             self.run_id,
             member.attempt_id,
-            contract=wire.output_commitment.contract,
+            contract=contract,
         )
         results = tuple(
             result.model_copy(
@@ -1128,7 +1260,11 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             )
             for result in interpreted.results
         )
+        if settle is not None:
+            settle()
         with self.repository.execution_transaction(self.run_id, self.token):
+            if settle is not None:
+                settle()
             self.repository.commit_results(
                 self.run_id,
                 member.attempt_id,
@@ -1138,6 +1274,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                     "during_batch_results", member.member_key
                 ),
             )
+            if settle is not None:
+                settle()
         self.checkpoint("after_batch_member_results", member.member_key)
         return safe_sha
 

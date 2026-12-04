@@ -249,6 +249,7 @@ class OpenAIBatchShardV1(BatchShardV1):
 
 
 GEMINI_BATCH_PREPARATION = "gemini-developer-batch-preparation-v1"
+GEMINI_BATCH_EXECUTION = "gemini-developer-batch-execution-v1"
 
 
 class GeminiBatchContextV1(EvidenceModel):
@@ -268,6 +269,30 @@ class GeminiBatchContextV1(EvidenceModel):
 class GeminiBatchShardV1(BatchShardV1):
     record_type: Literal["gemini_batch_shard_v1"] = "gemini_batch_shard_v1"
     context: GeminiBatchContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+class GeminiBatchExecutionContextV1(GeminiBatchContextV1):
+    """Sealed execution intent for the offline Developer Batch lifecycle."""
+
+    protocol: Literal["gemini-developer-batch-execution-v1"] = GEMINI_BATCH_EXECUTION  # pyright: ignore[reportIncompatibleVariableOverride]
+    service_id: Literal["gemini-developer-batch-v1beta"] = (
+        "gemini-developer-batch-v1beta"
+    )
+    limits: BatchLimitsV1 = BatchLimitsV1(max_members=16, max_record_bytes=65_536)
+    max_source_bytes: Literal[65_536] = 65_536
+    max_control_bytes: Literal[1_048_576] = 1_048_576
+
+    @model_validator(mode="after")
+    def execution_limits(self) -> Self:
+        if self.limits != BatchLimitsV1(max_members=16, max_record_bytes=65_536):
+            raise ValueError(
+                "Gemini Batch execution limits differ from the sealed policy"
+            )
+        return self
+
+
+class GeminiBatchExecutionShardV1(GeminiBatchShardV1):
+    context: GeminiBatchExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 OpenAIBatchRole = Literal["output", "error"]
@@ -598,7 +623,12 @@ class AnthropicBatchHTTPDiagnosticV1(EvidenceModel):
         return self
 
 
-BatchContext = BatchContextV1 | OpenAIBatchContextV1 | AnthropicBatchContextV1
+BatchContext = (
+    BatchContextV1
+    | OpenAIBatchContextV1
+    | AnthropicBatchContextV1
+    | GeminiBatchExecutionContextV1
+)
 
 BatchRunStatusV1.model_rebuild()
 
@@ -608,6 +638,8 @@ def shard_model(
 ) -> type[BatchShardV1]:
     if isinstance(context, AnthropicBatchContextV1):
         return AnthropicBatchShardV1
+    if isinstance(context, GeminiBatchExecutionContextV1):
+        return GeminiBatchExecutionShardV1
     if isinstance(context, GeminiBatchContextV1):
         return GeminiBatchShardV1
     if isinstance(context, OpenAIBatchContextV1):
@@ -626,6 +658,10 @@ def operation_receipt_model(
 ) -> type[BatchOperationReceiptV1]:
     if isinstance(context, AnthropicBatchContextV1) and kind == "create":
         return AnthropicBatchCreateReceiptV1
+    if isinstance(context, GeminiBatchExecutionContextV1) and kind == "create":
+        from judgmentllm.gemini_batch_models import GeminiBatchCreateReceiptV1
+
+        return GeminiBatchCreateReceiptV1
     return BatchOperationReceiptV1
 
 

@@ -161,6 +161,9 @@ def create(root: Path) -> None:
     from anthropic_batch_fixture import create as create_anthropic_batch
 
     create_anthropic_batch(root)
+    from gemini_batch_fixture import create as create_gemini_batch
+
+    create_gemini_batch(root)
     for name, original, version in (
         ("bulk-generative", "recovery-minimal", 2),
         ("bulk-decisions", "grouped-full", 4),

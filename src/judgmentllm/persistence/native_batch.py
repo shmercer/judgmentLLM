@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import TypeVar
 
 from judgmentllm.batch_models import (
+    GEMINI_BATCH_EXECUTION,
     GEMINI_BATCH_PREPARATION,
     BatchDetailV1,
     BatchStopV1,
@@ -93,9 +94,14 @@ def fact(
     model: EvidenceModel,
     *,
     reference: str | None = None,
+    settle: Callable[[], None] | None = None,
 ) -> str:
+    if settle is not None:
+        settle()
     artifact = put(repository, run_id, model, reference=reference)
     with repository.execution_transaction(run_id, token):
+        if settle is not None:
+            settle()
         register(repository, run_id, artifact)
         if (
             repository.connection.execute(
@@ -104,6 +110,8 @@ def fact(
             ).fetchone()
             is None
         ):
+            if settle is not None:
+                settle()
             repository.connection.execute(
                 "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) VALUES (?,?,?,?,?)",
                 (
@@ -160,6 +168,8 @@ def rows(
     model: type[T],
     *,
     accepted_only: bool = False,
+    after: int = -1,
+    through: int | None = None,
 ) -> Iterator[T]:
     # Callers choose a static table; keyset pages never retain the run product.
     columns = {"batch_preparations": "ordinal", "batch_prepared_members": "position"}
@@ -170,13 +180,13 @@ def rows(
         if accepted_only
         else ""
     )
-    after = -1
+    upper = f" AND p.{column}<=?" if through is not None else ""
     while True:
         page = repository.connection.execute(
             f"SELECT p.{column},p.record_json,p.receipt_sha256,p.shard_id "
-            f"FROM {table} p WHERE p.run_id=? AND p.{column}>?{accepted} "
+            f"FROM {table} p WHERE p.run_id=? AND p.{column}>?{upper}{accepted} "
             f"ORDER BY p.{column} LIMIT 128",
-            (run_id, after),
+            (run_id, after, through) if through is not None else (run_id, after),
         ).fetchall()
         if not page:
             return
@@ -301,6 +311,11 @@ def detail(repository: Repository, run_id: str, shard_count: int) -> BatchDetail
         unread_sources = ready_count < accepted or bool(
             collection.pending_sources or collection.failed_sources
         )
+    elif protocol == GEMINI_BATCH_EXECUTION:
+        from judgmentllm.execution.gemini_batch import collection_summary
+
+        collection = collection_summary(repository, run_id)
+        unread_sources = bool(collection.pending_sources or collection.failed_sources)
     return BatchDetailV1(
         local_stop=stopped(repository, run_id),
         cancel_all=stopped(repository, run_id, "cancel_all"),

@@ -39,6 +39,7 @@ from judgmentllm.persistence.native_batch import put, read_reference, register, 
 from judgmentllm.planning import plan_record, stable_id
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
+    ExecutableRunManifestV16,
     NativeBatchManifest,
 )
 from judgmentllm.preparation.native import _input_ids  # pyright: ignore[reportPrivateUsage]
@@ -367,9 +368,13 @@ def verify_batches(prepared: PreparedRun) -> None:
     gemini = isinstance(manifest, ExecutableRunManifestV15)
     limits = manifest.batch_context.limits
     if gemini:
-        from judgmentllm.gemini_batch_transport import batch_context
+        from judgmentllm.gemini_batch_transport import batch_context, execution_context
 
-        context = batch_context(prepared.spec)
+        context = (
+            execution_context(prepared.spec)
+            if isinstance(manifest, ExecutableRunManifestV16)
+            else batch_context(prepared.spec)
+        )
         marker = prepared.repository.connection.execute(
             "SELECT context_json FROM batch_runs WHERE run_id=?", (manifest.run_id,)
         ).fetchone()

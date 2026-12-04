@@ -382,8 +382,8 @@ def test_bounded_iteration_rejects_invalid_pages(
         list(repo.iter_evidence("r", page_size=page_size))
 
 
-def test_true_schema_one_store_is_never_migrated(tmp_path: Path) -> None:
-    database = tmp_path / "registry.sqlite3"
+def create_schema_one_store(root: Path) -> Path:
+    database = root / "registry.sqlite3"
     with closing(sqlite3.connect(database, isolation_level=None)) as connection:
         for statement in _LEGACY_STATEMENTS:
             connection.execute(statement)
@@ -392,6 +392,11 @@ def test_true_schema_one_store_is_never_migrated(tmp_path: Path) -> None:
             (LEGACY_SCHEMA_CHECKSUM, _schema_digest(connection), "2026-11-06"),
         )
         connection.execute("PRAGMA user_version=1")
+    return database
+
+
+def test_true_schema_one_store_is_never_migrated(tmp_path: Path) -> None:
+    database = create_schema_one_store(tmp_path)
     before = database.read_bytes()
     with ReadOnlyRepository(tmp_path) as reader:
         assert not reader.evidence_supported

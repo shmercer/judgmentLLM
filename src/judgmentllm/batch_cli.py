@@ -41,6 +41,12 @@ def register_commands(app: typer.Typer) -> None:
         mock_ledger: Annotated[Path | None, typer.Option()] = None,
         mock_fixture: Annotated[Path | None, typer.Option()] = None,
         mock_max_members: Annotated[int, typer.Option(min=1)] = 1000,
+        enable_remote: Annotated[
+            bool,
+            typer.Option(
+                "--enable-remote", help="Seal Gemini execution intent offline."
+            ),
+        ] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         perform(
@@ -48,6 +54,7 @@ def register_commands(app: typer.Typer) -> None:
                 config,
                 store=store,
                 run_id=run,
+                enable_remote=enable_remote,
                 mock=BatchMockOptions(
                     ledger_path=mock_ledger,
                     fixture_path=mock_fixture,

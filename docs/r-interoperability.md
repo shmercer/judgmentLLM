@@ -837,3 +837,13 @@ processes. R reads partial and final audit 3 exports, verifies stable string
 IDs, outcome and usage provenance, capture differences and the immutable
 earlier cut. The installed gate retains the current 240-second wrapper deadline. The independent R consumer also reads the same Python-generated
 exports in focused tests. [Anthropic acceptance contract](native-batch.md#anthropic-messages-batch-m5-pr4).
+
+## Gemini Developer Batch synthetic acceptance
+
+The installed CLI/R lifecycle check includes grouped full-capture and
+reversed-pair minimal-capture V16 cases. Separate installed-console processes
+exercise the private synthetic fixture. R reads partial and completed audit V4
+exports and checks stable IDs, original and presented order, mappings, missing
+values, once-per-member usage and the earlier immutable cut. Run this check for
+affected contracts through the [R verification lane](testing-guide.md#verify-affected-contracts).
+The installed lifecycle check retains its 240-second deadline.

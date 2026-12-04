@@ -703,3 +703,12 @@ new terminal job or source discovery, with up to 30 rounds. Use `--max-polls`
 to set a lower positive limit. Pending work returns exit 3 and can be collected
 again from the same store. Durable integrity or collection failures return exit
 1. [Wait and collection contract](native-batch.md#wait-for-accepted-jobs).
+
+## Gemini Developer Batch execution intent
+
+`batch prepare --enable-remote --config FILE --store STORE --run ID` seals a
+V16 execution-intent preparation in a dedicated store. The option is offline.
+Without it, Gemini Batch preparation still writes V15. Local status,
+`runs cancel` for local stop, and result/provenance exports are available for
+sealed V16 runs. Public remote controls reject before writable setup.
+[V16 contract](native-batch.md#gemini-developer-batch-synthetic-lifecycle)
