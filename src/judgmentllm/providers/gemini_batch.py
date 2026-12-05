@@ -39,6 +39,7 @@ from judgmentllm.gemini_batch_models import (
     Stage,
 )
 from judgmentllm.gemini_transport import model_path
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError, PersistenceError
 from judgmentllm.providers.gemini import (
@@ -51,7 +52,11 @@ from judgmentllm.providers.gemini_batch_response import (
     screen_row,
     screened_error_diagnostic,
 )
-from judgmentllm.providers.protocol import ParsedResponse, ProviderResponse
+from judgmentllm.providers.protocol import (
+    ParsedResponse,
+    ProviderError,
+    ProviderResponse,
+)
 
 FIXTURE_ORIGIN = "https://gemini-batch.invalid"
 FIXTURE_KEY = "synthetic-batch-fixture"
@@ -101,6 +106,10 @@ _HEADERS = frozenset(
     }
 )
 _Projected = TypeVar("_Projected")
+
+
+class _RuntimeMismatch(IntegrityError):
+    """The loaded Gemini SDK or HTTP client differs from the sealed route."""
 
 
 def create_body(input_file: str) -> bytes:
@@ -226,6 +235,27 @@ class GeminiBatchAdapter:
     def member_diagnostic(self, raw: bytes, key: str) -> bytes | None:
         return screened_error_diagnostic(raw, key, credential=self._dispatch_key())
 
+    def _prepare_upload(self) -> None:
+        """Initialize the local client before a sealed submit consumes approval."""
+        logging_scope = _SDK_LOGGING.set(True)
+        try:
+            self._initialize()
+        except (
+            AttributeError,
+            ImportError,
+            ProviderError,
+            TypeError,
+            _RuntimeMismatch,
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Gemini Batch requires compatible google-genai 3.5.0 and httpx2 2.16.0. "
+                "Install the reviewed wheel with the gemini-batch-keyring extra.",
+            ) from None
+        finally:
+            _SDK_LOGGING.reset(logging_scope)
+        self._dispatch_key()
+
     def _initialize(self) -> None:
         key = self._dispatch_key()
         sdk, http = _sdk()
@@ -237,7 +267,7 @@ class GeminiBatchAdapter:
         except PackageNotFoundError:
             supported = False
         if not supported:
-            raise IntegrityError(
+            raise _RuntimeMismatch(
                 f"Gemini Batch {self._route_label} runtime differs from its seal"
             )
 
@@ -301,7 +331,7 @@ class GeminiBatchAdapter:
             or api_client.api_key != key
             or api_client._use_aiohttp()
         ):
-            raise IntegrityError(
+            raise _RuntimeMismatch(
                 f"Gemini Batch client differs from its {self._route_label} route"
             )
 

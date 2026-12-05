@@ -6,9 +6,9 @@ typing markers and stubs, MIT license and README metadata. The sdist allowlist i
 `src/judgmentllm/study` subtree and generic `src/judgmentllm/keyring.py`
 launcher excluded from both artifacts. The only console is `judgmentllm`.
 The private Gemini Batch item reader ships as runtime code for the sealed
-V16 commands under that console. Only the opt-in `gemini-batch-keyring` extra
-declares the Linux SecretStorage, Jeepney and sealed HTTPX2 pins. No global
-text, JSON or YAML exclusion is used.
+V16 commands under that console. The opt-in `gemini-batch-keyring` extra
+declares the sealed Developer SDK and HTTPX2 pins alongside SecretStorage and
+Jeepney on Linux. No global text, JSON or YAML exclusion is used.
 Hatchling also requires the VCS exclusion file in its sdist build metadata;
 `.gitignore` is therefore explicitly retained and checked for reproducible rebuilds.
 

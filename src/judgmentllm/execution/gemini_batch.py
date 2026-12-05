@@ -865,6 +865,8 @@ class GeminiBatchSession(BatchSession):
                     shard.input.sha256,
                 ):
                     raise IntegrityError("Gemini Batch upload differs from its seal")
+                if self.transport.live:
+                    self.transport._prepare_upload()  # pyright: ignore[reportPrivateUsage]
                 upload = self._initial_intent(shard, "upload", payload)
                 uploaded = await self._send(shard, upload, payload)
             else:

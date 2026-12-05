@@ -884,7 +884,10 @@ The key scopes the Developer request without a project ID.
 Approval records a carrier ledger commitment to the grant. The private grant
 retains a random nonce and a keyed verifier. Submit reopens the original inputs
 under executor ownership and rechecks the current selected key against the grant
-and carrier before dispatch. The first durable upload intent consumes the grant
+and carrier before dispatch. First submit initializes the sealed SDK and HTTP
+client locally before recording the upload intent. A missing or incompatible
+runtime leaves the existing approval available for explicit submit after repair.
+The first durable upload intent consumes the grant
 for that invocation, including when the process exits before dispatch. An
 interruption between grant publication and carrier commitment leaves the run
 without usable approval. The create receipt names its carrier. These checks

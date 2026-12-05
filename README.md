@@ -57,7 +57,7 @@ offline evidence. Anthropic V14 supports offline preparation and audit, with
 lifecycle verification in synthetic fixtures. Gemini Developer V15 supports
 local preparation and inspection. V16 adds a synthetic lifecycle and audit.
 Anthropic remote Batch controls remain disabled. For Gemini V16, install
-the reviewed wheel with the `google` and `gemini-batch-keyring` extras to use
+the reviewed wheel with the `gemini-batch-keyring` extra to use
 sealed controls on Linux with an unlocked GNOME Secret Service session.
 The owner records first-use approval with `judgmentllm batch approve-gemini-submit`.
 Plain `batch status` needs no credentials or optional dependencies. Pin the

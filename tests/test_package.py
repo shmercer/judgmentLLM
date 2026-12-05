@@ -73,23 +73,23 @@ def test_distribution_exposes_requested_extras() -> None:
 def test_sealed_gemini_runtime_dependencies_are_linux_opt_in() -> None:
     requirements = metadata.requires("judgmentllm")
     assert requirements is not None
+    linux_extra = {"sys_platform": "linux", "extra": "gemini-batch-keyring"}
     runtime = {
         requirement.name.lower(): requirement
         for value in requirements
-        if (requirement := Requirement(value)).name.lower()
-        in {"httpx2", "jeepney", "secretstorage"}
+        if (requirement := Requirement(value)).marker is not None
+        and requirement.marker.evaluate(linux_extra)
     }
     assert {name: str(req.specifier) for name, req in runtime.items()} == {
+        "google-genai": "==3.5.0",
         "httpx2": "==2.16.0",
         "jeepney": "==0.9.0",
         "secretstorage": "==3.5.0",
     }
+    assert runtime["google-genai"].extras == {"httpx"}
     for requirement in runtime.values():
         marker = requirement.marker
         assert marker is not None
-        assert marker.evaluate(
-            {"sys_platform": "linux", "extra": "gemini-batch-keyring"}
-        )
         assert not marker.evaluate({"sys_platform": "linux", "extra": ""})
         assert not marker.evaluate({"sys_platform": "linux", "extra": "all"})
         for platform in ("darwin", "win32"):

@@ -723,10 +723,9 @@ off, non-strict capabilities and omitted reasoning, temperature and top-p.
 The installed CLI supports sealed controls for a one-shard V16 run in an
 owner-only Linux store, with access to the same unlocked GNOME Secret Service
 session as the original approval. Install the verified wheel with the
-`gemini-batch-keyring` extra for SecretStorage 3.5.0, Jeepney 0.9.0 and the
-sealed HTTPX2 2.16.0 runtime. Install the `google` extra for the pinned
-Developer SDK. Local preparation, plain status
-and local exports need neither extra. Pin the wheel by source commit and
+`gemini-batch-keyring` extra for google-genai 3.5.0, HTTPX2 2.16.0,
+SecretStorage 3.5.0 and Jeepney 0.9.0. Local preparation, plain status
+and local exports work with the core install. Pin the wheel by source commit and
 SHA-256 and verify the public command and V16 manifest against that artifact.
 
 Create the store with mode `0700` before preparation. The owner, with separate
@@ -758,7 +757,11 @@ Python control functions accept `gemini_keyring_seal`.
 
 `status --refresh` followed by `collect` also works for a ready job. Resume
 uses the original receipt in the original store. Keep the original keyring item,
-service owner and session bus. The upload intent consumes the approval. Interruption
+service owner and session bus. Submit checks the sealed SDK and HTTP runtime
+before recording the upload intent. An incompatible or missing runtime returns
+`unsupported_capability` with exit 2 and leaves the approval available for an
+explicit submit after the local runtime is corrected. The upload intent
+consumes the approval. Interruption
 after that intent and before an acknowledged create may leave the run without a
 recoverable job. Repeating approval is rejected, and repeating submit sends
 no new mutation. Remote cancel and task retry stay disabled.

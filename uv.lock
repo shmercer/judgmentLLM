@@ -1007,6 +1007,7 @@ api = [
     { name = "uvicorn" },
 ]
 gemini-batch-keyring = [
+    { name = "google-genai", extra = ["httpx"], marker = "sys_platform == 'linux'" },
     { name = "httpx2", marker = "sys_platform == 'linux'" },
     { name = "jeepney", marker = "sys_platform == 'linux'" },
     { name = "secretstorage", marker = "sys_platform == 'linux'" },
@@ -1058,6 +1059,7 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'all'", specifier = ">=0.162,<1" },
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.162,<1" },
     { name = "google-genai", extras = ["httpx"], marker = "extra == 'all'", specifier = "==3.5.0" },
+    { name = "google-genai", extras = ["httpx"], marker = "sys_platform == 'linux' and extra == 'gemini-batch-keyring'", specifier = "==3.5.0" },
     { name = "google-genai", extras = ["httpx"], marker = "extra == 'google'", specifier = "==3.5.0" },
     { name = "httpx2", marker = "sys_platform == 'linux' and extra == 'gemini-batch-keyring'", specifier = "==2.16.0" },
     { name = "jeepney", marker = "sys_platform == 'linux' and extra == 'gemini-batch-keyring'", specifier = "==0.9.0" },
