@@ -268,18 +268,30 @@ continues under the [general roadmap](implementation-plan.md).
 ## Study-critical work
 
 OpenAI has scoped offline Batch compilers for strict native output and explicit
-caching on the exact Responses study models. Anthropic V14's ordinary Batch path
-rejects native output and disables public remote controls. Gemini Developer admits
-native Batch output only in a private fixture, and the ordinary execution context
-rejects explanations. Offline compiler changes are needed before exact-model live
-qualification. The current Batch contexts bind a single model, so a mixed-model
-transport smoke does not qualify both frozen model contexts. The
-installed-CLI parity fixture added by #117 covers synthetic generative live
-and managed bulk-live with text output. These are implementation and fixture
+caching on the exact Responses study models. Anthropic V14 prepares native
+rubric output for `claude-haiku-5-5` and `claude-sonnet-5-5` and keeps public
+remote controls disabled. See the native Batch route notes for Gemini
+Developer. The current Batch contexts bind a single model. Each frozen model
+context needs its own qualification. The installed-CLI parity fixture added
+by #117 covers synthetic generative live and managed bulk-live with text
+output. These are implementation and fixture
 facts. Exact provider eligibility, current account access and the installed
 study-mode results still need qualification.
 [Native Batch route boundaries](native-batch.md) ·
 [Installed parity fixture](../tests/test_bulk_live_sdk.py)
+
+For Anthropic, the private carrier's synthetic tests exercise each exact model
+with a native rubric schema. A fresh process recovers the named receipt for the
+single create under the original grant. The pinned SDK omits the workspace
+header when the grant has no workspace ID. The collector retains valid rows
+and their usage across a withheld row and replay. A live handoff still needs a
+reviewed Batch-specific admission that binds the selected credential and
+workspace routing to the exact seal and original receipt. The account, output
+and spend bounds, retention and allowed operations need independent review and
+explicit authorization for the Batch scope. Omit the workspace header only
+when the approved credential's routing supports it.
+[Anthropic carrier tests](../tests/test_anthropic_batch.py) ·
+[Study credential review workflow](../examples/study-native/live-qualification.md#review-evidence-and-bind-the-account)
 
 | Track | Remaining work |
 | --- | --- |
