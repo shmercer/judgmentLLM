@@ -712,6 +712,14 @@ Without it, Gemini Batch preparation still writes V15. Local status,
 `runs cancel` for local stop, and result/provenance exports are available for
 sealed V16 runs.
 
+For offline native rubric output with `gemini-3.5-flash-lite` or
+`gemini-3.8-flash`, select `prompt.structured_output: native` and
+`prompt.native_mechanism: gemini.generate_content.response_json_schema`.
+Use explicit grouped or independent scoring and set `execution.explanations`
+as needed. Both V15 and V16 preparation accept this configuration with cache
+off, non-strict capabilities and omitted reasoning, temperature and top-p.
+[Native rubric contract](native-batch.md#explicit-native-rubric-output)
+
 The unqualified package entry requires a one-shard V16 run in an owner-only
 Linux store. Create the store with mode `0700` before preparation. First use is
 blocked pending a key-safe runner that verifies the approved Batch scope and

@@ -147,11 +147,12 @@ class Service:
 
     async def request(self, request: Request) -> Response:
         url = str(request.url)
+        model = self.get("model") or MODEL
         slots = range(self.get("shards") or 1)
         if url == ORIGIN + "/upload/v1beta/files":
             stage, slot = "start", self.calls().count("start")
             assert slot in slots
-        elif url == ORIGIN + "/v1beta/" + MODEL + ":batchGenerateContent":
+        elif url == ORIGIN + "/v1beta/" + model + ":batchGenerateContent":
             stage = "create"
             supplied_file = json.loads(request.content)["batch"]["inputConfig"][
                 "fileName"
@@ -238,7 +239,10 @@ class Service:
             assert self.calls(slot).count("create") == 1
             result = self.shard_results.get(slot, self.raw_result)
             if result is None:
-                result = self.results(slot)
+                stored = self.get("result", slot)
+                result = (
+                    stored.encode("utf-8") if stored is not None else self.results(slot)
+                )
             if stage == "job":
                 body = json.dumps(
                     {
@@ -246,7 +250,7 @@ class Service:
                         "done": True,
                         "response": {"responsesFile": output_name},
                         "metadata": {
-                            "model": MODEL,
+                            "model": model,
                             "state": "BATCH_STATE_SUCCEEDED",
                             "inputConfig": {"fileName": input_name},
                             "output": {"responsesFile": output_name},
