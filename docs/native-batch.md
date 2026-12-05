@@ -865,7 +865,8 @@ admission applies.
 
 ### Developer wire fixture and live admission
 
-The checkout runner has an explicit Linux keyring path for one V16 shard.
+The installed CLI has an explicit GNOME Keyring path on Linux for one V16
+shard. The keyring runtime is opt-in through the `gemini-batch-keyring` extra.
 The [local approval command](cli-spec.md#gemini-developer-batch-execution-intent)
 acquires executor ownership in a private owner-only store and verifies the
 exact manifest SHA-256, original inputs and absence of earlier grants or
@@ -883,7 +884,10 @@ The key scopes the Developer request without a project ID.
 Approval records a carrier ledger commitment to the grant. The private grant
 retains a random nonce and a keyed verifier. Submit reopens the original inputs
 under executor ownership and rechecks the current selected key against the grant
-and carrier before dispatch. The first durable upload intent consumes the grant
+and carrier before dispatch. First submit initializes the sealed SDK and HTTP
+client locally before recording the upload intent. A missing or incompatible
+runtime leaves the existing approval available for explicit submit after repair.
+The first durable upload intent consumes the grant
 for that invocation, including when the process exits before dispatch. An
 interruption between grant publication and carrier commitment leaves the run
 without usable approval. The create receipt names its carrier. These checks
@@ -893,9 +897,11 @@ blinded commitment and receipt link and omit the nonce and key verifier.
 Only the invocation that consumes the approval can allocate a create. A missing
 acknowledgment leaves the create unresolved. Collection, refresh and resume can
 read only the job established by its original receipt. A changed session bus
-or Secret Service owner blocks further credential retrieval. Earlier grants
-without a pinned item can project retained receipts locally. The checkout path
-is tested offline. The earlier private smoke observed credential-scoped create
+or Secret Service owner blocks further credential retrieval. A checkout grant
+with a pinned item can serve the installed CLI in the same store and session.
+Earlier grants without a pinned item can project retained receipts locally.
+Installed preparation, credential-free status and the sealed path have
+synthetic evidence. The earlier private smoke observed credential-scoped create
 and the named REST media read.
 An independently reviewed and separately authorized end-to-end smoke through
 this entry is still required for live qualification.

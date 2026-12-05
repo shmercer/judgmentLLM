@@ -3,8 +3,12 @@
 The wheel and sdist ship the Python library, ordinary CLI, runtime templates,
 typing markers and stubs, MIT license and README metadata. The sdist allowlist is
 `src`, `README.md`, `LICENSE` and `pyproject.toml`, with the repository-only
-`src/judgmentllm/study` subtree excluded from both artifacts. No global text,
-JSON or YAML exclusion is used. Public dependencies and entry points are unchanged.
+`src/judgmentllm/study` subtree and generic `src/judgmentllm/keyring.py`
+launcher excluded from both artifacts. The only console is `judgmentllm`.
+The private Gemini Batch item reader ships as runtime code for the sealed
+V16 commands under that console. The opt-in `gemini-batch-keyring` extra
+declares the sealed Developer SDK and HTTPX2 pins alongside SecretStorage and
+Jeepney on Linux. No global text, JSON or YAML exclusion is used.
 Hatchling also requires the VCS exclusion file in its sdist build metadata;
 `.gitignore` is therefore explicitly retained and checked for reproducible rebuilds.
 
@@ -26,7 +30,8 @@ member, checks metadata/license/templates/typing/entry points, and runs strict
 Twine checks. Existing installation smokes then exercise both artifacts in
 independent non-editable environments outside the checkout, with authentication
 removed and offline dependencies. They cover core rubric/CJ preview, lifecycle,
-durable exports and R-compatible views. Source code cannot mask missing assets.
+durable exports, R-compatible views, and V16 preparation and local status
+without keyring dependencies. Source code cannot mask missing assets.
 Each audit environment first synchronizes core dependencies from the committed
 lockfile's cached artifact URLs. Installing the local artifact then avoids a new
 registry resolution; `uv pip check` still verifies its declared dependencies.

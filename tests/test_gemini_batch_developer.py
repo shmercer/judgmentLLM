@@ -26,7 +26,7 @@ from httpx2 import MockTransport, ReadError, Request, Response
 from test_gemini_batch import facts
 from typer.testing import CliRunner
 
-from judgmentllm import _auth, keyring, native_batch
+from judgmentllm import _auth, _gemini_batch_keyring, keyring, native_batch
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchRunStatusV1,
@@ -49,7 +49,9 @@ from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError
 from judgmentllm.persistence.native_batch import read_reference
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.providers import gemini_batch as batch_adapter
 from judgmentllm.providers.gemini_batch import FIXTURE_KEY, GeminiBatchAdapter
+from judgmentllm.providers.protocol import ProviderError
 from judgmentllm.study.execution import CredentialBinding
 from scripts.gemini_batch_fixture import (
     HOST,
@@ -153,13 +155,21 @@ def test_gemini_keyring_fetches_only_the_recorded_object_path(
             )
             return b"inert-value"
 
-    monkeypatch.setattr(keyring, "_bounded_gemini_bus", Connection)
+    monkeypatch.setattr(_gemini_batch_keyring, "_bounded_gemini_bus", Connection)
     monkeypatch.setattr(storage, "Item", Item)
-    assert keyring._gemini_batch_key(None) == (KEYRING_ITEM, "inert-value")
-    assert keyring._gemini_batch_key(KEYRING_ITEM) == (KEYRING_ITEM, "inert-value")
+    assert _gemini_batch_keyring._gemini_batch_key(None) == (
+        KEYRING_ITEM,
+        "inert-value",
+    )
+    assert _gemini_batch_keyring._gemini_batch_key(KEYRING_ITEM) == (
+        KEYRING_ITEM,
+        "inert-value",
+    )
     bus_id = "b" * 32
-    with pytest.raises(keyring.KeyringError, match="service differs"):
-        keyring._gemini_batch_key(KEYRING_ITEM)
+    with pytest.raises(
+        _gemini_batch_keyring.GeminiBatchKeyringError, match="service differs"
+    ):
+        _gemini_batch_keyring._gemini_batch_key(KEYRING_ITEM)
     assert [call for call in calls if call[0] in ("SearchItems", "GetSecret")] == [
         ("SearchItems", KEYRING_ITEM.owner, "/org/freedesktop/secrets"),
         ("GetSecret", KEYRING_ITEM.owner, KEYRING_ITEM.path),
@@ -238,18 +248,23 @@ def test_gemini_keyring_bus_shares_one_deadline(
             closed.add("selector")
 
     clock = SimpleNamespace(monotonic=lambda: now)
-    monkeypatch.setattr(keyring, "time", clock)
+    monkeypatch.setattr(_gemini_batch_keyring, "time", clock)
     monkeypatch.setattr(blocking, "time", clock)
     monkeypatch.setattr(
-        keyring, "socket", SimpleNamespace(socket=Socket, AF_UNIX=1, SOCK_STREAM=1)
+        _gemini_batch_keyring,
+        "socket",
+        SimpleNamespace(socket=Socket, AF_UNIX=1, SOCK_STREAM=1),
     )
     monkeypatch.setattr(dbus, "find_session_bus", lambda: "inert-session-bus")
     monkeypatch.setattr(blocking, "DefaultSelector", Selector)
     if hello_timeout:
-        with pytest.raises(TimeoutError), keyring._bounded_gemini_bus(deadline):
+        with (
+            pytest.raises(TimeoutError),
+            _gemini_batch_keyring._bounded_gemini_bus(deadline),
+        ):
             pytest.fail("An expired Hello opened a connection")
     else:
-        with keyring._bounded_gemini_bus(deadline) as connection:
+        with _gemini_batch_keyring._bounded_gemini_bus(deadline) as connection:
             assert connection.unique_name == ":1.8"
             now = deadline
             with pytest.raises(TimeoutError):
@@ -365,6 +380,14 @@ def keyring_batch(
         with ReadOnlyRepository(scope.root) as repository:
             directory = repository.run_directory(scope.run_id)
             assert (directory / "batch/gemini-keyring-grant.json").is_file()
+            if request.headers.get("x-goog-upload-command") == "start":
+                assert (
+                    repository.connection.execute(
+                        "SELECT 1 FROM batch_operations WHERE run_id=? AND kind='upload'",
+                        (scope.run_id,),
+                    ).fetchone()
+                    is not None
+                )
             if request.url.path.endswith(":batchGenerateContent"):
                 assert (
                     repository.connection.execute(
@@ -394,7 +417,7 @@ def keyring_batch(
         test.transports += 1
         return MockTransport(physical)
 
-    monkeypatch.setattr(keyring, "_gemini_batch_key", lookup)
+    monkeypatch.setattr(_gemini_batch_keyring, "_gemini_batch_key", lookup)
     monkeypatch.setattr(httpx2, "AsyncHTTPTransport", transport)
     return test
 
@@ -425,7 +448,7 @@ def test_keyring_first_use_without_approval_or_platform_fails_before_lookup(
     def forbidden(_item: GeminiBatchKeyringItemV1 | None) -> None:
         pytest.fail("Unapproved or unsupported Gemini Batch reached key lookup")
 
-    monkeypatch.setattr(keyring, "_gemini_batch_key", forbidden)
+    monkeypatch.setattr(_gemini_batch_keyring, "_gemini_batch_key", forbidden)
     monkeypatch.setattr(batch_execution, "sys", SimpleNamespace(platform=platform))
     with pytest.raises(
         LifecycleError,
@@ -507,14 +530,35 @@ def test_keyring_approval_is_local_and_pins_the_selected_key(
     assert inspected.exit_code == 0, inspected.output
     manifest = Path(json.loads(inspected.stdout)["artifacts"]["manifest"])
     assert bytes_digest(manifest.read_bytes()) == scope.manifest_sha256
-    assert keyring.main(test.approval_args("provider=vertex")) == 2
-    rejected_message = capsys.readouterr().err
-    assert "requires provider=gemini" in rejected_message
-    assert "provider=vertex" not in rejected_message
+    rejected = CliRunner().invoke(
+        app,
+        [
+            "batch",
+            "approve-gemini-submit",
+            *test.approval_args("provider=vertex")[1:],
+            "--json",
+        ],
+    )
+    assert rejected.exit_code == 2
+    assert json.loads(rejected.stdout)["error"]["category"] == "validation"
+    assert "requires provider=gemini" in rejected.stderr
+    assert "provider=vertex" not in rejected.output
     assert test.lookups == test.transports == 0
-    capsys.readouterr()
-    assert keyring.main(test.approval_args()) == 0
-    assert capsys.readouterr().out == "Gemini Batch submit approved.\n"
+    approved = CliRunner().invoke(
+        app, ["batch", "approve-gemini-submit", *test.approval_args()[1:], "--json"]
+    )
+    assert approved.exit_code == 0, approved.output
+    assert json.loads(approved.stdout) == {
+        "schema_version": 1,
+        "command": "batch approve-gemini-submit",
+        "status": "ok",
+        "run_id": scope.run_id,
+        "run_status": None,
+        "artifacts": {},
+        "data": {"approved": True},
+        "error": None,
+    }
+    assert approved.stderr == ""
     assert not test.service.calls() and not facts(scope.root, "gemini-http:")
     with ReadOnlyRepository(scope.root) as repository:
         assert (
@@ -624,6 +668,73 @@ def test_keyring_approval_cancellation_does_not_stop_the_run(
         assert repository.get_owner(test.scope.run_id) is None
     assert not facts(test.scope.root, "gemini-carrier") and test.lookups == 0
     assert keyring.main(test.approval_args()) == 0
+
+
+@pytest.mark.parametrize("fault", ["missing-sdk", "http-version"])
+def test_keyring_submit_runtime_error_preserves_approval(
+    keyring_batch: KeyringBatch, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    test = keyring_batch
+    scope = test.scope
+    assert keyring.main(test.approval_args()) == 0
+    with ReadOnlyRepository(scope.root) as repository:
+        grant = (
+            repository.run_directory(scope.run_id) / "batch/gemini-keyring-grant.json"
+        )
+    original = grant.read_bytes()
+    carrier = facts(scope.root, "gemini-carrier")
+    command = [
+        "batch",
+        "submit",
+        "--run",
+        scope.run_id,
+        "--store",
+        str(scope.root),
+        "--gemini-keyring-seal",
+        scope.manifest_sha256,
+        "--json",
+    ]
+
+    def missing_sdk() -> None:
+        raise ProviderError("synthetic private runtime detail")
+
+    installed_version = batch_adapter.version
+
+    def incompatible_http_version(name: str) -> str:
+        return "0.0.0" if name == "httpx2" else installed_version(name)
+
+    with monkeypatch.context() as patch:
+        if fault == "missing-sdk":
+            patch.setattr(batch_adapter, "_sdk", missing_sdk)
+        else:
+            patch.setattr(batch_adapter, "version", incompatible_http_version)
+        denied = CliRunner().invoke(app, command)
+    assert denied.exit_code == 2, denied.output
+    error = json.loads(denied.stdout)["error"]
+    assert error["category"] == "unsupported_capability" and not error["retryable"]
+    assert "gemini-batch-keyring extra" in error["message"]
+    for marker in (LIVE_KEY, KEYRING_ITEM.path, "synthetic private runtime detail"):
+        assert marker not in denied.output
+    assert not test.service.calls() and test.transports == 0
+    assert (
+        grant.read_bytes() == original
+        and facts(scope.root, "gemini-carrier") == carrier
+    )
+    with ReadOnlyRepository(scope.root) as repository:
+        assert (
+            repository.connection.execute("SELECT 1 FROM batch_operations").fetchone()
+            is None
+        )
+    status = native_batch.get_batch_status(scope.run_id, store=scope.root)
+    assert status.batch.unresolved_operations == status.batch.accepted_jobs == 0
+
+    submitted = CliRunner().invoke(app, command)
+    assert submitted.exit_code == 0, submitted.output
+    assert test.service.calls() == ["start", "finalize", "input", "create"]
+    assert (
+        grant.read_bytes() == original
+        and facts(scope.root, "gemini-carrier") == carrier
+    )
 
 
 @pytest.mark.parametrize("cut", ["intent", "upload-receipt", "create-receipt"])

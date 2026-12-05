@@ -720,30 +720,48 @@ as needed. Both V15 and V16 preparation accept this configuration with cache
 off, non-strict capabilities and omitted reasoning, temperature and top-p.
 [Native rubric contract](native-batch.md#explicit-native-rubric-output)
 
-The checkout key-safe runner requires a one-shard V16 run in an owner-only
-Linux store. Create the store with mode `0700` before preparation. An operator
-with separate live authorization can record one local approval for the exact
-manifest and the matching GNOME keyring entry. Run
+The installed CLI supports sealed controls for a one-shard V16 run in an
+owner-only Linux store, with access to the same unlocked GNOME Secret Service
+session as the original approval. Install the verified wheel with the
+`gemini-batch-keyring` extra for google-genai 3.5.0, HTTPX2 2.16.0,
+SecretStorage 3.5.0 and Jeepney 0.9.0. Local preparation, plain status
+and local exports work with the core install. Pin the wheel by source commit and
+SHA-256 and verify the public command and V16 manifest against that artifact.
+
+Create the store with mode `0700` before preparation. The owner, with separate
+live authorization, can record one local approval for the exact manifest and
+a single unlocked `provider=gemini` item. Run
 `judgmentllm batch status --run ID --store STORE --json` and use the file path
 in `artifacts.manifest`. Compute `SHA256` with
 `sha256sum -- /path/to/manifest.json` and use the first field of the output.
 The approval command accesses the local keyring and performs zero provider calls.
 
 ```bash
-python -m judgmentllm.keyring approve-gemini-batch-submit \
+judgmentllm batch approve-gemini-submit \
   --run ID --store STORE --manifest-sha256 SHA256 --credential-selector provider=gemini
 ```
 
-Use `--config FILE` when reopening requires the original RunSpec. Run with
-`GOOGLE_API_KEY` and `GEMINI_API_KEY` unset. This checkout-only path uses the
-locked development environment's SecretStorage and Jeepney runtime on Linux.
+With `--json`, successful approval returns the version-1 control envelope with
+`command: "batch approve-gemini-submit"`, `status: "ok"`, the run ID,
+`data.approved: true`, null `run_status` and empty `artifacts`. Prerequisite
+failures use the standard error envelope and safe stderr diagnostics. Approval
+records the grant and carrier without advancing job state.
+
+Use `--config FILE` when reopening requires the original RunSpec. Run approval
+and sealed controls with `GOOGLE_API_KEY` and `GEMINI_API_KEY` unset. The
+checkout-only approval spelling uses the same service and grant format.
 After approval, run `judgmentllm batch submit` directly with the same `--run`,
 `--store` and `--gemini-keyring-seal SHA256`. This separate operation may bill for
 one shard. Use the same arguments for `judgmentllm batch collect --wait`. The
 Python control functions accept `gemini_keyring_seal`.
 
 `status --refresh` followed by `collect` also works for a ready job. Resume
-uses the original receipt. The upload intent consumes the approval. Interruption
+uses the original receipt in the original store. Keep the original keyring item,
+service owner and session bus. Submit checks the sealed SDK and HTTP runtime
+before recording the upload intent. An incompatible or missing runtime returns
+`unsupported_capability` with exit 2 and leaves the approval available for an
+explicit submit after the local runtime is corrected. The upload intent
+consumes the approval. Interruption
 after that intent and before an acknowledged create may leave the run without a
 recoverable job. Repeating approval is rejected, and repeating submit sends
 no new mutation. Remote cancel and task retry stay disabled.

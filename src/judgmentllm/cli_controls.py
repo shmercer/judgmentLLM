@@ -102,7 +102,16 @@ def _command_name(args: Sequence[str]) -> str:
     if (
         len(args) > 1
         and args[0] == "batch"
-        and args[1] in {"prepare", "submit", "status", "collect", "resume", "cancel"}
+        and args[1]
+        in {
+            "prepare",
+            "approve-gemini-submit",
+            "submit",
+            "status",
+            "collect",
+            "resume",
+            "cancel",
+        }
     ):
         return " ".join(args[:2])
     if list(args[:2]) == ["templates", "preview"]:

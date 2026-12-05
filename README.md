@@ -42,7 +42,7 @@ native Decisions.
 | Anthropic / `messages` | `batch_native`, RunSpec V3 / manifest V14 | Offline preparation and audit with synthetic lifecycle verification |
 | Gemini Developer / `models.generate_content` | `live`, `bulk_live`, V3 | Implemented generative adapter; SDK/lifecycle fixtures |
 | Gemini Developer / `models.generate_content` | `batch_native`, RunSpec V3 / manifest V15 | Local preparation, status and verified read-only reopen |
-| Gemini Developer / `models.generate_content` | `batch_native`, RunSpec V3 / manifest V16 | Offline preparation, status and audit. One-shard Linux keyring entry tested offline. First-use credential approval and live qualification pending. |
+| Gemini Developer / `models.generate_content` | `batch_native`, RunSpec V3 / manifest V16 | Installed offline preparation, status and audit. Optional sealed one-shard GNOME Keyring controls on Linux, verified with synthetic fixtures. Live qualification pending. |
 | Vertex AI Gemini / `models.generate_content` | `live`, `bulk_live`, V3 | Implemented generative adapter; separate ADC/API-key routing and SDK/lifecycle fixtures |
 | Together / `chat.completions` | Planned live runner | Offline schema-projection/private transport fixtures; no production run/resume adapter |
 | Local Ollama / `chat` | Planned live runner | Offline schema-projection/private transport fixtures; no production run/resume adapter |
@@ -56,9 +56,14 @@ currently fail offline validation. OpenAI generative native Batch has synthetic
 offline evidence. Anthropic V14 supports offline preparation and audit, with
 lifecycle verification in synthetic fixtures. Gemini Developer V15 supports
 local preparation and inspection. V16 adds a synthetic lifecycle and audit.
-Anthropic remote Batch controls remain disabled. Gemini V16 requires explicit
-keyring and seal authorization for remote controls. First use needs approval
-from a key-safe runner that verifies the original key selection.
+Anthropic remote Batch controls remain disabled. For Gemini V16, install
+the reviewed wheel with the `gemini-batch-keyring` extra to use
+sealed controls on Linux with an unlocked GNOME Secret Service session.
+The owner records first-use approval with `judgmentllm batch approve-gemini-submit`.
+Plain `batch status` needs no credentials or optional dependencies. Pin the
+wheel by source commit and SHA-256 and verify V16 support against that artifact.
+The package version alone does not identify this contract.
+See the [Gemini Batch CLI contract](docs/cli-spec.md#gemini-developer-batch-execution-intent).
 Generative JSON Schema (`structured_output:
 native`) and native Decisions score/choice APIs are different interfaces. New
 generative preparations use [presentation revision 2](docs/renderer-revision-2.md):

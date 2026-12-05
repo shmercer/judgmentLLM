@@ -41,6 +41,12 @@ openai = ["openai>=3.42.1,<4"]
 openai-cache = ["openai==3.42.1", "tiktoken==0.14.0"]
 anthropic = ["anthropic>=2.3,<3"]
 google = ["google-genai[httpx]==3.5.0"]
+gemini-batch-keyring = [
+    "google-genai[httpx]==3.5.0; sys_platform == 'linux'",
+    "httpx2==2.16.0; sys_platform == 'linux'",
+    "jeepney==0.9.0; sys_platform == 'linux'",
+    "SecretStorage==3.5.0; sys_platform == 'linux'",
+]
 together = ["together>=3,<4"]
 ollama = ["ollama>=0.6.3,<1"]
 typesafe = ["typesafe-sdk>=0.7.5,<1"]

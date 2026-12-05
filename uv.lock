@@ -1006,6 +1006,12 @@ api = [
     { name = "fastapi" },
     { name = "uvicorn" },
 ]
+gemini-batch-keyring = [
+    { name = "google-genai", extra = ["httpx"], marker = "sys_platform == 'linux'" },
+    { name = "httpx2", marker = "sys_platform == 'linux'" },
+    { name = "jeepney", marker = "sys_platform == 'linux'" },
+    { name = "secretstorage", marker = "sys_platform == 'linux'" },
+]
 google = [
     { name = "google-genai", extra = ["httpx"] },
 ]
@@ -1053,7 +1059,10 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'all'", specifier = ">=0.162,<1" },
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.162,<1" },
     { name = "google-genai", extras = ["httpx"], marker = "extra == 'all'", specifier = "==3.5.0" },
+    { name = "google-genai", extras = ["httpx"], marker = "sys_platform == 'linux' and extra == 'gemini-batch-keyring'", specifier = "==3.5.0" },
     { name = "google-genai", extras = ["httpx"], marker = "extra == 'google'", specifier = "==3.5.0" },
+    { name = "httpx2", marker = "sys_platform == 'linux' and extra == 'gemini-batch-keyring'", specifier = "==2.16.0" },
+    { name = "jeepney", marker = "sys_platform == 'linux' and extra == 'gemini-batch-keyring'", specifier = "==0.9.0" },
     { name = "jinja2", specifier = ">=3.1.6,<4" },
     { name = "ollama", marker = "extra == 'all'", specifier = ">=0.6.3,<1" },
     { name = "ollama", marker = "extra == 'ollama'", specifier = ">=0.6.3,<1" },
@@ -1064,6 +1073,7 @@ requires-dist = [
     { name = "pyarrow", marker = "extra == 'parquet'", specifier = ">=26,<27" },
     { name = "pydantic", specifier = ">=2.12,<3" },
     { name = "pyyaml", specifier = ">=6,<7" },
+    { name = "secretstorage", marker = "sys_platform == 'linux' and extra == 'gemini-batch-keyring'", specifier = "==3.5.0" },
     { name = "tiktoken", marker = "extra == 'openai-cache'", specifier = "==0.14.0" },
     { name = "together", marker = "extra == 'all'", specifier = ">=3,<4" },
     { name = "together", marker = "extra == 'together'", specifier = ">=3,<4" },
@@ -1073,7 +1083,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'all'", specifier = ">=0.54,<1" },
     { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.54,<1" },
 ]
-provides-extras = ["all", "anthropic", "api", "google", "ollama", "openai", "openai-cache", "parquet", "together", "typesafe"]
+provides-extras = ["all", "anthropic", "api", "gemini-batch-keyring", "google", "ollama", "openai", "openai-cache", "parquet", "together", "typesafe"]
 
 [package.metadata.requires-dev]
 dev = [
