@@ -16,7 +16,14 @@ from test_decisions_contracts import pair_spec
 from test_decisions_lifecycle import native_spec
 
 from judgmentllm import AutoRequestGroupingV1, RunSpecV4, export_run_results
+from judgmentllm.config import load_rubric
 from judgmentllm.decisions.provenance import export_decisions_provenance
+
+_ROUTES = [
+    ("openai", "decisions", "gpt-6-luna"),
+    ("typesafe", "systemone", "jev-1.14.0"),
+    ("gemini", "decisions", "gemini-decision-1"),
+]
 
 
 def _grouped(spec: RunSpecV4, maximum: int) -> RunSpecV4:
@@ -261,13 +268,7 @@ def _observe(
 
 
 @pytest.mark.parametrize(
-    "provider,endpoint,model",
-    [
-        ("openai", "decisions", "gpt-6-luna"),
-        ("typesafe", "systemone", "jev-1.14.0"),
-        ("gemini", "decisions", "gemini-decision-1"),
-    ],
-    ids=["openai", "typesafe", "gemini"],
+    "provider,endpoint,model", _ROUTES, ids=[r[0] for r in _ROUTES]
 )
 def test_installed_decisions_packing_parity(
     tmp_path: Path, provider: str, endpoint: str, model: str
@@ -312,3 +313,129 @@ def test_installed_decisions_packing_parity(
             )
             assert split == single
             assert split_bytes == grouped_bytes * 2
+
+
+@pytest.mark.parametrize(
+    "provider,endpoint,model", _ROUTES, ids=[r[0] for r in _ROUTES]
+)
+def test_original_study_decisions_scores(
+    tmp_path: Path, provider: str, endpoint: str, model: str
+) -> None:
+    source = (
+        Path(__file__).resolve().parents[1] / "examples/study-native/sources/rubric"
+    )
+    responses = source / "responses_demo.csv"
+    with responses.open(encoding="utf-8", newline="") as stream:
+        (essay,) = csv.DictReader(stream)
+    rubric = load_rubric(source / "rubric_12_traits.yaml")
+    original = (source / "prompts/one_trait_score_only.txt").read_text(encoding="utf-8")
+    context, _ = original.split("{{ rubric }}", 1)
+    # Each native question keeps the original assessment context. The SDK sends
+    # the essay separately and the Score primitive owns the response format.
+    prompt = tmp_path / "question.txt"
+    prompt.write_text(
+        context + "{{ rubric }}\n\n{{ output_instructions }}", encoding="utf-8"
+    )
+    spec = RunSpecV4.model_validate(
+        dict(
+            schema_version=4,
+            task_kind="rubric",
+            input=responses,
+            rubric=rubric,
+            prompt={"file": prompt},
+            provider=provider,
+            endpoint=endpoint,
+            model=model,
+            execution={"concurrency": 1},
+        )
+    )
+    url, shared_field = {
+        "openai": ("https://api.openai.com/v1/decisions", "input"),
+        "typesafe": ("https://api.typesafe.ai/v1/systemone", "state"),
+        "gemini": (
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+            "input",
+        ),
+    }[provider]
+    traits = [trait.trait_id for trait in rubric.traits]
+    assert len(traits) == 12 and essay["item_id"] == "essay_demo_001"
+    keyed_questions: list[list[str]] = []
+    for condition, config, sizes in (
+        ("single", spec, [1] * 12),
+        ("grouped", _grouped(spec, 12), [12]),
+    ):
+        root = tmp_path / condition
+        run_id, forwards = _run(config, root, console=True)
+        wire = _rows(root / "wire.jsonl")
+        assert len(wire) == forwards == len(sizes)
+        assert [len(row["keys"]) for row in wire] == sizes
+        keyed_questions.append([key for row in wire for key in row["keys"]])
+        assert len(set(keyed_questions[-1])) == len(traits)
+        sent: list[dict[str, Any]] = []
+        for row in wire:
+            body = row["body"]
+            assert row["url"] == url and body["model"] == model
+            assert body[shared_field] == essay["text"]
+            fields = {"model", shared_field, "questions"}
+            if provider == "openai":
+                fields.add("prompt_cache_options")
+                assert body["prompt_cache_options"] == {"mode": "explicit"}
+            assert set(body) == fields
+            questions = body["questions"]
+            sent.extend(questions if provider == "openai" else questions.values())
+        for question, trait in zip(sent, rubric.traits, strict=True):
+            assert question["type"] == "score"
+            instructions = question["instructions"]
+            assert instructions.startswith(context)
+            assert instructions.count("Trait ID:") == 1
+            assert f"Trait ID: `{trait.trait_id}`" in instructions
+            assert "Do not generate an explanation." in instructions
+            assert essay["text"] not in instructions
+            assert [level.label for level in trait.levels] == ["0", "1", "2"]
+            assert all(level.description in instructions for level in trait.levels)
+            levels = [
+                dict(label=level.label, description=level.description)
+                for level in trait.levels
+            ]
+            if provider == "gemini":
+                assert question["criteria"] == [
+                    f"{level['label']}: {level['description']}" for level in levels
+                ]
+            else:
+                assert (
+                    question["levels" if provider == "openai" else "criteria"] == levels
+                )
+
+        store = root / "store"
+        export = export_run_results(run_id, store=store)
+        results = _rows(Path(export.files[0].path))
+        assert [row["trait_id"] for row in results] == traits
+        assert len({row["request_uid"] for row in results}) == forwards
+        for row in results:
+            assert row["status"] == "complete" and row["item_id"] == essay["item_id"]
+            assert row["primary_score_kind"] == "expected"
+            assert row["provider_expected_index"] == 1.55
+            assert row["primary_score"] == row["expected_value"] == pytest.approx(1.55)
+            assert row["modal_category_label"] == "2"
+            assert row["modal_numeric_category_value"] == 2
+            assert row["resolved_levels"] == [
+                {"label": str(code), "numeric_value": code} for code in range(3)
+            ]
+            assert row["probabilities"] == [
+                {"level_label": str(code), "probability": probability}
+                for code, probability in enumerate((0.1, 0.25, 0.65))
+            ]
+            for field in (
+                "category_label",
+                "numeric_category_value",
+                "explanation",
+                "input_tokens",
+                "output_tokens",
+            ):
+                assert row[field] is None
+        bundle = export_decisions_provenance(run_id, store=store).manifest
+        assert (
+            bundle.totals.known_invocations == bundle.usage_high_water_mark == forwards
+        )
+        assert bundle.totals.input_tokens == 120 * forwards
+    assert keyed_questions[0] == keyed_questions[1]

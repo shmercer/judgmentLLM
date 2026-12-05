@@ -50,6 +50,8 @@ def respond_with_parity(request: httpx2.Request) -> httpx2.Response:
         log.write(
             json.dumps(
                 dict(
+                    url=str(request.url),
+                    body=body,
                     keys=list(questions),
                     distinct=distinct,
                     shared_input_bytes=len(shared.encode("utf-8")),
