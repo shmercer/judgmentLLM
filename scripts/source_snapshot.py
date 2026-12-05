@@ -29,8 +29,20 @@ def stage(repo: Path, ref: str, output: Path) -> dict[str, object]:
     output.mkdir(parents=True, exist_ok=False)
     archive = output / "source.tar"
     with archive.open("xb") as stream:
+        # Git archive applies checkout line endings unless overridden for this command.
         subprocess.run(
-            ["git", "-C", str(repository), "archive", "--format=tar", ref],
+            [
+                "git",
+                "-C",
+                str(repository),
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.eol=lf",
+                "archive",
+                "--format=tar",
+                ref,
+            ],
             stdout=stream,
             check=True,
         )
