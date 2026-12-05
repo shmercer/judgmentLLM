@@ -12,8 +12,9 @@ Production student writing stays out of qualification.
 
 Reuse the [Issue #39 package](../examples/study-native/README.md) as the
 authoritative record of rubric content and prompt design. Preserve the original
-12 traits in order, their ordered 0–2 categories and numeric coding, all score-1
-OR alternatives, the role and context for the intended learners, the archived
+12 traits in order, their ordered string category labels `"0"`, `"1"`, and
+`"2"` with separate numeric codes `0`, `1`, and `2`, all score-1 OR
+alternatives, the role and context for the intended learners, the archived
 15-minute Internet/travel writing task, and the one-sentence explanation
 instruction. Use the committed synthetic essay fixture for previews and pilot
 coverage. Use the archived native previews to check that the native projection
@@ -181,11 +182,19 @@ provider-specific limits and mechanisms, expiry, dated prices, and minimum
 repetition needed to recover write, storage and other cache costs. Record the
 intended policy, exact boundaries, observed reads/writes, applicable costs and
 unsupported combinations. Qualify caching where applicable and economically
-beneficial. Keep the application policy OFF for short, ineligible, unsupported
-or uneconomic prompts and document any provider-managed caching that still
-occurs under OFF. A documented OFF disposition can satisfy the caching review
-for an otherwise valid condition. The earlier Anthropic whole-prompt cache
-fixture does not verify a prefix that excludes the response.
+beneficial. Close an otherwise valid condition with an OFF disposition only
+when evidence for its exact model, endpoint, mode and prompt shows provider
+ineligibility, an insufficient eligible prefix, or insufficient savings at
+the planned repetition. Document any provider-managed caching under OFF.
+
+The ordinary OpenAI Responses, Anthropic Messages, and Gemini Developer
+GenerateContent Batch compilers currently require `execution.cache_policy: off`.
+Missing JudgmentLLM support is an implementation gap and leaves the cache
+qualification cell open unless independent route-specific evidence justifies
+OFF. The earlier Anthropic native Messages Batch wire fixture enabled
+five-minute explicit caching of the whole prompt for `claude-sonnet-4-6`,
+outside the study model matrix. A response-excluding prefix still needs
+qualification.
 [Cache policy and current implementation](prompt-caching.md)
 
 ## Qualification and installed R acceptance
@@ -201,7 +210,12 @@ fixture does not verify a prefix that excludes the response.
    `rubricLLM` artifacts with the CLI invoked by `processx` at run or task-group
    granularity. Use the original rubric for equivalent canonical round-trips
    through supported Markdown, YAML/JSON, CSV/TSV and optional Excel formats.
-   Check editable templates and full rendered previews for the four conditions.
+   Assert that all imports and exports preserve the ordered string labels
+   `"0"`, `"1"`, and `"2"` and separate numeric codes `0`, `1`, and `2`.
+   Check editable templates and full rendered native previews for the four
+   conditions. Verify the native preview schema and provider projection
+   against the ordered string labels, and verify the separate numeric mapping
+   in the rubric bound to the preview.
    Verify configuration, plan, submit, status, collect, recovery and export
    across the required modes. Use focused offline cases for file/job identity
    and integrity, keyed out-of-order and partial results, malformed, conflicting
@@ -223,8 +237,10 @@ fixture does not verify a prefix that excludes the response.
    original and presented order, run/item/trait/task/request/attempt IDs,
    repetitions, grouping, model/endpoint/mode/condition, logical and physical
    request counts, outcomes and errors, categorical and expected scores with
-   their score kinds, complete native
-   probabilities and mappings, explanations and missing values. Retain manifest,
+   their score kinds, complete native probabilities and mappings, explanations
+   and missing values. In R, assert that category labels remain character
+   values, the level and probability maps retain rubric order, and category
+   codes remain separate numeric values. Retain manifest,
    exact rendered prompt and response provenance subject to the documented capture
    policy. Keep all attempts in audit history with explicit analysis selection.
    Join usage, caching and cost once per physical observation. Keep unknown

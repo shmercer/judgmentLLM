@@ -130,12 +130,12 @@ separate facts. Legacy classification remains unchanged.
 
 ## PR2 handoff: configurations and bounded coverage
 
-This changes Issue #39's original Standard baseline to an explicitly selected
-Flex-first main study. General application defaults remain standard. PR2 will
-provide **30 main-study configurations**: six exact models times four rubric
-conditions plus one independent-CJ configuration. Four OpenAI/Gemini models use
-Flex; two Anthropic models use Standard. All six also have selectable Standard
-configurations.
+This section records the historical Issue #39 PR2 protocol. Current study
+acceptance follows [Gate B](study-qualification.md#qualification-and-installed-r-acceptance).
+PR2 selected Flex first for four OpenAI/Gemini models and Standard for two
+Anthropic models, with Standard selectable for all six. Its **30 main-study
+configurations** covered four rubric conditions and one independent-CJ
+configuration per model. General application defaults remain Standard.
 
 There are **50 total distinct Standard/Flex configurations**: 30 Standard
 configurations plus 20 Flex configurations for four models. The main selection

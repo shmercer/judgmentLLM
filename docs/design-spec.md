@@ -489,7 +489,8 @@ and wire tiers, exact account/tier native boundaries, and bounded SDK/HTTP/overa
 deadlines. Historical omission remains policy 1 without changed bytes or
 semantics. Companion served-tier metadata never replaces requested intent or
 changes normalized assessment schemas. See [service tiers](service-tiers.md)
-for mappings, failure handling, and the deferred Flex-first study handoff.
+for mappings, failure handling, and the historical Flex-first Issue #39 handoff.
+Current study acceptance follows [Gate B](study-qualification.md#qualification-and-installed-r-acceptance).
 
 ## Issue #39 PR2-A reasoning intent
 

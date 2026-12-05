@@ -872,14 +872,15 @@ study calls are added. Missing tier evidence preserves independently valid
 assessment results while a durable review gate stops later submissions across
 restarts; unexpected tier mismatches remain integrity failures.
 
-PR2 is deferred: 30 main-study configurations from 50 distinct Standard/Flex
-configurations, exact original study content, native previews, and separately
-authorized bounded pilot/smoke execution. The main protocol is Flex-first for
-OpenAI/Gemini and Standard for Anthropic, with all six Standard selections kept
-separately selectable. Pilot coverage may remain incomplete at a cumulative
-budget/deadline boundary; seal deterministic order and explicit per-scenario
-output caps within token reservations. The 24-call comparison tests feasibility,
-not scoring equivalence. Follow the [handoff contract](service-tiers.md).
+The historical Issue #39 PR2 protocol specified 30 main-study configurations from
+50 distinct Standard/Flex configurations, exact original study content, native
+previews, and separately authorized bounded pilot/smoke execution. It selected
+Flex first for OpenAI/Gemini and Standard for Anthropic, with Standard selectable
+for all six models. Its pilot could stop at the cumulative budget or deadline.
+The protocol required deterministic order and explicit per-scenario output caps
+within token reservations. The 24-call comparison was a feasibility test.
+See the [historical handoff](service-tiers.md#pr2-handoff-configurations-and-bounded-coverage)
+and the [current study Gate B](study-qualification.md#qualification-and-installed-r-acceptance).
 
 Each PR must pass high-risk source-bound offline/local/hosted acceptance, receive
 independent review, and remain unmerged. No credential access or live submission
