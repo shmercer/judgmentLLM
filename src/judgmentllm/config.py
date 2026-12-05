@@ -460,6 +460,18 @@ class RunSpecV3(_RunSpecFields[Literal[3], PromptSpecV3]):
                     "output and a simple template on Luna Responses Standard live "
                     "or Luna/Terra Responses rubric Batch with only after: output_instructions"
                 )
+            if batch:
+                assert self.rubric is not None
+                trait_ids = [trait.trait_id for trait in self.rubric.traits]
+                if (
+                    self.execution.grouping != "grouped"
+                    or len(trait_ids) != 12
+                    or self.execution.groups not in (None, [trait_ids])
+                ):
+                    raise ValueError(
+                        "OpenAI explicit-cache Batch requires execution.grouping: grouped "
+                        "with all 12 rubric traits in one group in rubric order"
+                    )
         if self.prompt.output_order != "together" and (
             self.task_kind == "pairwise" or not self.execution.explanations
         ):

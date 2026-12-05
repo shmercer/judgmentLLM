@@ -117,6 +117,45 @@ def records(path: Path) -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])
+def test_explicit_cache_batch_rejects_split_groups(tmp_path: Path, model: str) -> None:
+    slug = model.replace("-", "_").replace(".", "_")
+    source = PACKAGE / "sources/rubric/configs" / f"{slug}__all_12_score_only.yaml"
+    spec = load_run_spec(source)
+    assert spec.rubric is not None
+    trait_ids = [trait.trait_id for trait in spec.rubric.traits]
+    data = spec.model_dump(mode="json")
+    data["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
+    data["execution"].update(
+        mode="batch_native",
+        groups=[trait_ids[start : start + 2] for start in range(0, len(trait_ids), 2)],
+    )
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    preview = ("templates", "preview", "--config", str(config), "--item-id", ITEM)
+    service = Service(tmp_path / "service.sqlite")
+    off = cli(tmp_path, *preview, "--trait", TRAIT)
+    assert len(off["output_commitment"]["contract"]["traits"]) == 2
+
+    data["execution"]["cache_policy"] = "explicit"
+    data["prompt"]["cache_breakpoints"] = [{"after": "output_instructions"}]
+    config.write_text(json.dumps(data), encoding="utf-8")
+    cli(tmp_path, *preview, "--trait", TRAIT, exit_code=2)
+    store = tmp_path / "store"
+    cli(
+        tmp_path,
+        "batch",
+        "prepare",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        exit_code=2,
+    )
+    assert not store.exists()
+    assert service.events() == []
+
+
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])
 @pytest.mark.parametrize(
     "condition,cap,prefix_bytes",
     [("all_12_score_only", 4096, 7042), ("all_12_score_explanation", 8192, 7319)],

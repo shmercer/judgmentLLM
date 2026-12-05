@@ -96,8 +96,11 @@ RunSpec V3 supports offline explicit-cache rubric preparation on exact
 `gpt-6-luna` and `gpt-6.1-terra` Responses with the pinned OpenAI SDK 3.42.1.
 Use `execution.mode: batch_native`, `execution.cache_policy: explicit`,
 `prompt.structured_output: native`, and
-`prompt.native_mechanism: openai.responses.text.format`. Omit the requested
-tier and use a simple template with this single semantic breakpoint:
+`prompt.native_mechanism: openai.responses.text.format`. Set
+`execution.grouping: grouped` with all 12 rubric traits in one request.
+Omit `execution.groups` or specify one group listing all 12 traits in rubric
+order. Omit the requested tier and use a simple template with this single
+semantic breakpoint:
 
 ```yaml
 prompt:
