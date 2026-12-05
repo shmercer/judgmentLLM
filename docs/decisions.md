@@ -565,9 +565,10 @@ workloads, memory ceilings and deadlines unchanged.
 
 ## Issue #39 PR1: service policy and deferred study protocol
 
-- General processing defaults to explicit Standard for new requests. The approved
-  study protocol deliberately supersedes Issue #39's original Standard baseline
-  with Flex-first OpenAI/Gemini selections and separate Standard configurations.
+- General processing defaults to explicit Standard for new requests. The historical
+  Issue #39 protocol used Flex-first OpenAI/Gemini selections and separate
+  Standard configurations. Current study acceptance follows
+  [Gate B](study-qualification.md#qualification-and-installed-r-acceptance).
 - Commit service policy 2 additively; absent records retain legacy policy 1.
   Inherited requests retain original policy, payload, account scope and deadlines.
 - Native authority includes account/project scope and service class. Old Standard
@@ -584,7 +585,7 @@ workloads, memory ceilings and deadlines unchanged.
   or budget ledger is implemented in PR1. Both PRs remain unmerged for independent
   review; live operations require later explicit bounded authorization.
 
-The complete [service-tier contract and handoff](service-tiers.md) is normative.
+See the [service-tier contract and historical PR2 handoff](service-tiers.md).
 
 ## Issue #39 PR2-A: typed reasoning prerequisite
 

@@ -409,6 +409,8 @@ and release go/no-go evidence are in
 ## Milestone 5 - Native batches, managed bulk-live and caching
 
 Begin after PR F acceptance. Alpha remains a separate post-M5 decision.
+Study-specific native Batch and caching priorities follow the
+[study qualification specification](study-qualification.md).
 
 PR4 adds [Anthropic Messages Batch](native-batch.md#anthropic-messages-batch-m5-pr4)
 with direct sealed create, bounded single-source replay and durable private HTTP
@@ -475,7 +477,7 @@ See [alpha-release readiness](alpha-release-readiness.md).
 
 - Implement generated `models.json` and `docs/model-support.md` with dated sources/qualifications; GitHub Action opens reviewable PR for catalog changes.
 - Deliver a functional thin `rubricLLM` R package (provisional name) around the versioned CLI control contract using `processx`, with documented executable/virtual-environment discovery and configuration. Reuse Python services; do not implement a second scoring, normalization, or persistence engine in R.
-- Expose the implemented validation, planning, prompt preview, rubric scoring, pairwise judging, run/status/resume, batch submission/status/collection/cancellation, and result-export operations through that wrapper. Provide installation and first-run documentation with actual synthetic end-to-end examples and clear diagnostics for missing executables/environments.
+- Expose the implemented validation, planning, prompt preview, direct rubric scoring, run/status/resume, batch submission/status/collection/cancellation, and result-export operations through that wrapper. Provide installation and first-run documentation with actual synthetic end-to-end examples and clear diagnostics for missing executables/environments.
 - Expose implemented `auth status`/`auth verify`, output-order controls, usage exports, authorized reasoning evidence and scoped qualification information through the same CLI contracts. Do not introduce R-side credential storage, authentication resolution, assessment logic or provider execution. Offline diagnostics remain offline when invoked from R.
 - Supply generation controls through the same RunSpec used by Python and CLI. Test wrapper serialization of absent and explicit values, capability diagnostics and frozen-generation resume compatibility; do not add R-side provider defaults or arbitrary request bodies.
 - Verify the actual `pairwiseLLM` source/version in required R integration tests. Demonstrate explicit successful-attempt selection, binary winner preparation for `build_bt_data()`, supported `object1`/`object2`/numeric-`result` workflows including deliberate tie handling, and rubric/probability import. Keep JudgmentLLM's audit IDs/provenance authoritative when conversion helpers generate their own occurrence IDs or timestamps.
@@ -484,7 +486,7 @@ See [alpha-release readiness](alpha-release-readiness.md).
 - Extend recorded Milestone 3/4 single-run live qualification to new batch and R-facing features using authorized, limited-budget fixtures and an exact-scope verification record.
 - Maintain PyPI Trusted Publishing preparation, distribution checks, PEP 440 version/tag and release maintenance; publication remains a separate explicit post-M5 decision, not a side effect of this milestone.
 
-**Acceptance:** Users can install the thin `rubricLLM` package and complete documented first-run validation, preview, rubric, pairwise, status/resume, batch, and export workflows through `processx` against installed JudgmentLLM and offline mocks, without writing custom templates. Executable/environment discovery and documented control JSON/stdout/stderr/exit behavior are tested. Actual `pairwiseLLM` integration is installed, version-recorded, and exercised end to end in required R CI; ties, failures, repeated judgments, multiple attempts, leading-zero IDs, score kinds, full probabilities, and generated-versus-original provenance remain explicit. The published catalog distinguishes discovered/implemented/fixture-tested/live-qualified; Python, CLI and R workflows produce compatible normalized synthetic results; all CI passes; live qualifications remain separately opt-in and report exact version/date and costs.
+**Acceptance:** Users can install the thin `rubricLLM` package and complete documented first-run validation, preview, rubric, status/resume, batch, and export workflows through `processx` against installed JudgmentLLM and offline mocks, without writing custom templates. Executable/environment discovery and documented control JSON/stdout/stderr/exit behavior are tested. The separate JudgmentLLM-to-`pairwiseLLM` integration is installed, version-recorded, and exercised end to end in required R verification; ties, failures, repeated judgments, multiple attempts, leading-zero IDs, score kinds, full probabilities, and generated-versus-original provenance remain explicit. The published catalog distinguishes discovered/implemented/fixture-tested/live-qualified; Python, CLI and R workflows produce compatible normalized synthetic results; all CI passes; live qualifications remain separately opt-in and report exact version/date and costs.
 
 ## Milestone 7 - Local FastAPI interface (committed, late-stage)
 
@@ -870,14 +872,15 @@ study calls are added. Missing tier evidence preserves independently valid
 assessment results while a durable review gate stops later submissions across
 restarts; unexpected tier mismatches remain integrity failures.
 
-PR2 is deferred: 30 main-study configurations from 50 distinct Standard/Flex
-configurations, exact original study content, native previews, and separately
-authorized bounded pilot/smoke execution. The main protocol is Flex-first for
-OpenAI/Gemini and Standard for Anthropic, with all six Standard selections kept
-separately selectable. Pilot coverage may remain incomplete at a cumulative
-budget/deadline boundary; seal deterministic order and explicit per-scenario
-output caps within token reservations. The 24-call comparison tests feasibility,
-not scoring equivalence. Follow the [handoff contract](service-tiers.md).
+The historical Issue #39 PR2 protocol specified 30 main-study configurations from
+50 distinct Standard/Flex configurations, exact original study content, native
+previews, and separately authorized bounded pilot/smoke execution. It selected
+Flex first for OpenAI/Gemini and Standard for Anthropic, with Standard selectable
+for all six models. Its pilot could stop at the cumulative budget or deadline.
+The protocol required deterministic order and explicit per-scenario output caps
+within token reservations. The 24-call comparison was a feasibility test.
+See the [historical handoff](service-tiers.md#pr2-handoff-configurations-and-bounded-coverage)
+and the [current study Gate B](study-qualification.md#qualification-and-installed-r-acceptance).
 
 Each PR must pass high-risk source-bound offline/local/hosted acceptance, receive
 independent review, and remain unmerged. No credential access or live submission
@@ -942,8 +945,19 @@ separate live gates. Run Standard verification and affected R, durability,
 resource, security and package checks. Include the paused SDK-export R fixture.
 
 
-## Study-specific M5-S / M6A handoff (planning update, 2026-12-04)
+## Study-specific M5-S / M6A handoff (2026-12-04)
 
-For the upcoming ordinal rubric study, **M6A R-wrapper engineering may begin in parallel with remaining M5 provider work**, following R0 then R1 in the published rubricLLM authoring/parity specification. Gate A pins the exact reviewed merged backend wheel, its source commit SHA, and its supported public CLI and file contracts and schemas for offline R engineering. Gate B requires qualification with current models and presentation for single live and managed `bulk_live` across all six study routes and native Batch where required and supported. Complete the exact native backend previews and parity before the successful six-route pilot through the installed wheel and R package. Live calls require separate authorization. The first public Python/CLI alpha retains its separate [post-M5 go/no-go](alpha-release-readiness.md).
+The [study qualification specification](study-qualification.md) defines Gate B.
+It requires native Batch with native structured outputs on the six generative
+models, live rubric scoring on the three Decisions routes, documented cache
+dispositions, and an installed JudgmentLLM and `rubricLLM` synthetic pilot
+after exact native previews and applicable parity checks. Broader provider and
+mode parity remain part of M5/M6. The first public Python/CLI alpha retains its
+separate [post-M5 go/no-go](alpha-release-readiness.md).
 
-The [handoff proposal pending review](rubricllm-study-handoff.md) and [tracking issue #112](https://github.com/shmercer/judgmentllm/issues/112) describe the study scope, acceptance matrix and conditional December–January estimates. The study work is part of M5 and M6. See [#113](https://github.com/shmercer/judgmentllm/issues/113), [#114](https://github.com/shmercer/judgmentllm/issues/114) and [#115](https://github.com/shmercer/judgmentllm/issues/115) for the implementation work.
+M6A R-wrapper engineering can proceed alongside M5-S, following R0 then R1 in
+the published rubricLLM authoring/parity specification. Gate A pins the reviewed
+merged backend wheel, source commit, and public CLI/file contract and schema
+versions for offline R engineering.
+[Handoff and sequencing](rubricllm-study-handoff.md) ·
+[Study tracking #112](https://github.com/shmercer/judgmentllm/issues/112)
