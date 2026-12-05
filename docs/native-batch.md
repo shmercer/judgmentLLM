@@ -865,28 +865,40 @@ admission applies.
 
 ### Developer wire fixture and live admission
 
-The package has an explicit Linux keyring path for one V16 shard. The local
-operator authorizes the exact manifest SHA-256 in a private owner-only store.
-The runner acquires executor ownership, verifies the seal and original inputs,
-and checks any prior carrier and acceptance before looking up a pinned Gemini
-entry in GNOME Secret Service. First use stays blocked until a key-safe runner
-can verify approved Batch scope and the original selected credential. A seal
-and one matching keyring entry alone cannot establish that approval. The selected
-key stays in the executing process and scopes the request without a project ID.
+The checkout runner has an explicit Linux keyring path for one V16 shard.
+The [local approval command](cli-spec.md#gemini-developer-batch-execution-intent)
+acquires executor ownership in a private owner-only store and verifies the
+exact manifest SHA-256, original inputs and absence of earlier grants or
+operations before looking up the single unlocked `provider=gemini` entry in
+GNOME Secret Service. It records a private grant for `submit`, bound to the
+Developer route, run, seal, store identity, selector, keyring item identity and
+exact selected key. Approval selects the item once. Subsequent controls address
+that item by its original object path on the same session bus and service
+owner, with its creation timestamp checked before fetching. Secret retrieval
+uses an encrypted Secret Service session inside the runner process. One
+ten-second deadline covers connection, authentication, Hello and all bus I/O
+under the locked Jeepney 0.9.0 runtime. Approval performs zero provider calls.
+The key scopes the Developer request without a project ID.
 
-The first dispatch requires a carrier ledger record committing to the private
-grant with a random nonce kept in the grant. The create receipt names that
-carrier. With the original ledger intact, replacing both the named grant and
-its object cannot change the authorized key. This check assumes an intact
-registry and append-only ledger. Audit exports carry the blinded commitment
-and receipt link. They omit the nonce and key verifier.
+Approval records a carrier ledger commitment to the grant. The private grant
+retains a random nonce and a keyed verifier. Submit reopens the original inputs
+under executor ownership and rechecks the current selected key against the grant
+and carrier before dispatch. The first durable upload intent consumes the grant
+for that invocation, including when the process exits before dispatch. An
+interruption between grant publication and carrier commitment leaves the run
+without usable approval. The create receipt names its carrier. These checks
+assume an intact registry and append-only ledger. Audit exports carry the
+blinded commitment and receipt link and omit the nonce and key verifier.
 
-Only explicit submit can allocate a create. A missing acknowledgment leaves
-the create unresolved. Collection, refresh and resume can read only the job
-established by its original receipt. The package path is tested offline.
-The earlier private smoke observed credential-scoped create and the named
-REST media read. A reviewed end-to-end smoke through this package entry is
-still required for live qualification.
+Only the invocation that consumes the approval can allocate a create. A missing
+acknowledgment leaves the create unresolved. Collection, refresh and resume can
+read only the job established by its original receipt. A changed session bus
+or Secret Service owner blocks further credential retrieval. Earlier grants
+without a pinned item can project retained receipts locally. The checkout path
+is tested offline. The earlier private smoke observed credential-scoped create
+and the named REST media read.
+An independently reviewed and separately authorized end-to-end smoke through
+this entry is still required for live qualification.
 
 The guarded Developer wire fixture uses the exact Developer API origin and
 v1beta route through the pinned SDK with a synthetic HTTPX transport, one SDK

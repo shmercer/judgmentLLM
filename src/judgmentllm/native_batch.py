@@ -51,6 +51,7 @@ from judgmentllm.preparation import (
     prepare_run,
 )
 from judgmentllm.preparation.manifest import (
+    ExecutableRunManifest,
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
@@ -245,6 +246,22 @@ def _batch_status(
         )
 
 
+def _sealed_gemini_manifest(
+    repository: Repository,
+    identifier: str,
+    manifest: ExecutableRunManifest,
+    seal: str,
+) -> ExecutableRunManifestV16:
+    if (
+        not isinstance(manifest, ExecutableRunManifestV16)
+        or seal != repository.get_manifest(identifier).artifact.sha256
+    ):
+        raise LifecycleError(
+            "validation", "Gemini keyring Batch requires the exact V16 seal"
+        )
+    return manifest
+
+
 async def _control(
     action: Literal["submit", "poll", "collect", "wait", "resume", "cancel", "stop"],
     run_id: str | Path,
@@ -293,13 +310,9 @@ async def _control(
                 "unsupported_capability",
                 "OpenAI explicit-cache Batch remote controls require separate qualification",
             )
-        if gemini_keyring_seal is not None and (
-            not isinstance(manifest, ExecutableRunManifestV16)
-            or gemini_keyring_seal
-            != repository.get_manifest(identifier).artifact.sha256
-        ):
-            raise LifecycleError(
-                "validation", "Gemini keyring Batch requires the exact V16 seal"
+        if gemini_keyring_seal is not None:
+            _sealed_gemini_manifest(
+                repository, identifier, manifest, gemini_keyring_seal
             )
     if isinstance(manifest, ExecutableRunManifestV16):
         with _errors(identifier, root):
@@ -576,7 +589,8 @@ async def _control_gemini(
                 admitted = True
             else:
                 admitted = await session.admit_keyring(
-                    gemini_keyring_seal, submitting=action == "submit"
+                    gemini_keyring_seal,
+                    submitting=action == "submit",
                 )
             if admitted:
                 if action == "submit":
@@ -637,6 +651,60 @@ async def _control_gemini(
     if cleanup_failed and outcome == "ok":
         raise LifecycleError("execution", "Gemini Batch cleanup failed")
     return status.model_copy(update={"outcome": outcome, "collection": collection})
+
+
+def _approve_gemini_keyring_submit(  # pyright: ignore[reportUnusedFunction]
+    run_id: str, *, store: Path, seal: str, selector: str, config: Path | None = None
+) -> None:
+    """Record local owner approval through the checkout runner."""
+    from judgmentllm.execution.gemini_batch import GeminiBatchSession
+    from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+
+    _no_event_loop("Gemini Batch approval")
+    with _errors():
+        if re.fullmatch(r"[0-9a-f]{64}", seal) is None:
+            raise LifecycleError(
+                "validation", "Gemini keyring Batch requires the manifest SHA-256"
+            )
+        identifier, root, preserve = resolve_run(run_id, store)
+        spec = _checked_spec(config) if config is not None else None
+    with (
+        _errors(identifier, root),
+        ReadOnlyRepository(
+            root, preserve_files=preserve, allow_wal_appends=preserve
+        ) as repository,
+    ):
+        preflight_run_write(repository, identifier, gemini_execution=True)
+        manifest = _sealed_gemini_manifest(
+            repository,
+            identifier,
+            _load_manifest(repository, identifier, unsealed=False),
+            seal,
+        )
+
+    async def record() -> None:
+        budget = GeminiInvocationBudget(
+            BatchControlOptionsV1(),
+            waiting=False,
+            entered=asyncio.get_running_loop().time(),
+        )
+        adapter = GeminiBatchAdapter._developer_live(manifest.batch_context)  # pyright: ignore[reportPrivateUsage]
+        # Approval never binds or starts a provider transport, and cancellation
+        # only releases the owned local session.
+        session = GeminiBatchSession(identifier, root, adapter, budget, None)
+        with session:
+            session.open_sources(spec, False)
+            await session.admit_keyring(
+                seal, submitting=False, approval_selector=selector
+            )
+
+    with _errors(identifier, root):
+        try:
+            asyncio.run(record())
+        except (BudgetExhausted, OSError):
+            raise LifecycleError(
+                "execution", "Gemini Batch approval did not complete"
+            ) from None
 
 
 async def asubmit_batch(

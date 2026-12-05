@@ -45,6 +45,7 @@ from judgmentllm.execution.native_batch import (
     GeminiInvocationBudget,
 )
 from judgmentllm.gemini_batch_models import (
+    GEMINI_BATCH_CREDENTIAL_SELECTOR,
     FailureCode,
     GeminiBatchAdmissionV1,
     GeminiBatchCarrierV1,
@@ -57,6 +58,7 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchInputV1,
     GeminiBatchJobV1,
     GeminiBatchKeyringGrantV1,
+    GeminiBatchKeyringItemV1,
     GeminiBatchRowV1,
     GeminiBatchSelectionV1,
     ScreenedBatchRow,
@@ -333,14 +335,7 @@ class GeminiBatchSession(BatchSession):
     def bind_carrier(
         self, *, store_sha256: str | None = None, grant_sha256: str | None = None
     ) -> None:
-        current = GeminiBatchCarrierV1(
-            run_id=self.run_id,
-            manifest_sha256=self.manifest_sha256,
-            route=self.transport.route,
-            carrier="local_keyring" if self.transport.live else "synthetic_fixture",
-            store_sha256=store_sha256,
-            grant_sha256=grant_sha256,
-        )
+        current = self._carrier(store_sha256, grant_sha256)
         prior = self._load(CARRIER, GeminiBatchCarrierV1)
         if (
             prior is not None
@@ -364,6 +359,18 @@ class GeminiBatchSession(BatchSession):
             else bytes_digest(canonical_bytes(prior))
         )
         self.transport.bind(self.io, self._diagnostic)
+
+    def _carrier(
+        self, store_sha256: str | None, grant_sha256: str | None
+    ) -> GeminiBatchCarrierV1:
+        return GeminiBatchCarrierV1(
+            run_id=self.run_id,
+            manifest_sha256=self.manifest_sha256,
+            route=self.transport.route,
+            carrier="local_keyring" if self.transport.live else "synthetic_fixture",
+            store_sha256=store_sha256,
+            grant_sha256=grant_sha256,
+        )
 
     def _keyring_store_identity(self) -> str:
         try:
@@ -396,16 +403,9 @@ class GeminiBatchSession(BatchSession):
             ],
         )
 
-    def _approved_initial_keyring_key(self) -> str:
-        # A unique Secret Service entry alone does not prove approved Batch scope.
-        raise LifecycleError(
-            "unsupported_capability",
-            "First Gemini Batch use requires the key-safe runner to verify the approved scope and selected credential",
-        )
-
-    async def admit_keyring(self, seal: str, *, submitting: bool) -> bool:
-        from judgmentllm.keyring import KeyringError, _lookup  # pyright: ignore[reportPrivateUsage]
-
+    async def admit_keyring(
+        self, seal: str, *, submitting: bool, approval_selector: str | None = None
+    ) -> bool:
         if (
             type(self.transport) is not GeminiBatchAdapter
             or not self.transport.live
@@ -421,11 +421,14 @@ class GeminiBatchSession(BatchSession):
             )
         store_identity = self._keyring_store_identity()
 
-        def check_owner() -> None:
+        def require_owner() -> None:
             self.ownership._require_owner()  # pyright: ignore[reportPrivateUsage]
             self.repository.require_owner(self.run_id, self.token)
             if self._keyring_store_identity() != store_identity:
                 raise IntegrityError("Gemini Batch keyring store identity changed")
+
+        def check_owner() -> None:
+            require_owner()
             self.io.read_ready()
 
         check_owner()
@@ -441,50 +444,128 @@ class GeminiBatchSession(BatchSession):
         grant = read_reference(
             self.repository, self.run_id, _KEYRING_GRANT, GeminiBatchKeyringGrantV1
         )
-        scope = semantic_digest(
+        legacy_scope = semantic_digest(
             "gemini-batch-keyring-scope-v2",
             [self.run_id, seal, store_identity, self.transport.route],
         )
+        unpinned_scope = semantic_digest(
+            "gemini-batch-keyring-submit-v1",
+            [legacy_scope, "submit", GEMINI_BATCH_CREDENTIAL_SELECTOR],
+        )
 
-        def validate_key(key: str) -> None:
+        def submit_scope(item: GeminiBatchKeyringItemV1) -> str:
+            return semantic_digest(
+                "gemini-batch-keyring-submit-v2",
+                [legacy_scope, "submit", GEMINI_BATCH_CREDENTIAL_SELECTOR, item],
+            )
+
+        def lookup_key(
+            selected: GeminiBatchKeyringItemV1 | None,
+        ) -> tuple[GeminiBatchKeyringItemV1, str]:
+            check_owner()
+            try:
+                from judgmentllm.keyring import KeyringError, _gemini_batch_key  # pyright: ignore[reportPrivateUsage]
+            except ModuleNotFoundError as error:
+                if error.name != "judgmentllm.keyring":
+                    raise
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Gemini Batch requires the checkout key-safe runner",
+                ) from None
+            try:
+                item, key = _gemini_batch_key(selected)
+            except KeyringError as error:
+                raise LifecycleError("validation", str(error)) from None
             check_owner()
             if not re.fullmatch(r"[A-Za-z0-9_.-]{20,512}", key) or key == FIXTURE_KEY:
                 raise LifecycleError(
                     "validation", "Gemini keyring credential has invalid format"
                 )
+            if selected is not None and item != selected:
+                raise IntegrityError(
+                    "Gemini Batch keyring item differs from the original grant"
+                )
+            return item, key
 
-        def key_mac(key: str, nonce: str) -> str:
+        def key_mac(key: str, scope: str, nonce: str) -> str:
             return hmac.digest(
                 key.encode("ascii"), canonical_bytes([scope, nonce]), "sha256"
             ).hex()
 
-        key: str | None = None
-        if prior is None:
+        if approval_selector is not None:
+            if approval_selector != GEMINI_BATCH_CREDENTIAL_SELECTOR:
+                raise LifecycleError(
+                    "validation", "Gemini Batch approval requires provider=gemini"
+                )
             if (
-                grant is not None
-                or upload is not None
-                or create is not None
-                or not submitting
+                prior is not None
+                or grant is not None
+                or stopped(self.repository, self.run_id)
+                or self.repository.connection.execute(
+                    "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1",
+                    (self.run_id,),
+                ).fetchone()
+                is not None
             ):
                 raise LifecycleError(
-                    "validation", "Gemini Batch has no anchored original keyring grant"
+                    "validation",
+                    "Gemini Batch approval requires an active run with no prior grant or operation",
                 )
-            if stopped(self.repository, self.run_id):
-                return False
-            key = self._approved_initial_keyring_key()
-            validate_key(key)
             # The private nonce blinds the public ledger commitment to the grant.
             nonce = secrets.token_hex(32)
+            item, key = lookup_key(None)
+            scope = submit_scope(item)
             grant = GeminiBatchKeyringGrantV1(
-                scope_sha256=scope, nonce=nonce, key_mac=key_mac(key, nonce)
+                scope_sha256=scope,
+                nonce=nonce,
+                key_mac=key_mac(key, scope, nonce),
+                item=item,
             )
             put(self.repository, self.run_id, grant, reference=_KEYRING_GRANT)
-        if grant is None or grant.scope_sha256 != scope:
+            carrier = self._carrier(
+                store_identity, bytes_digest(canonical_bytes(grant))
+            )
+            self._fact(CARRIER, carrier)
+            # Once committed, the durable pair determines success. A subsequent
+            # deadline sample or unrelated status projection cannot undo it.
+            require_owner()
+            if (
+                self._load(CARRIER, GeminiBatchCarrierV1) != carrier
+                or read_reference(
+                    self.repository,
+                    self.run_id,
+                    _KEYRING_GRANT,
+                    GeminiBatchKeyringGrantV1,
+                )
+                != grant
+            ):
+                raise IntegrityError(
+                    "Gemini Batch approval requires its committed grant and carrier"
+                )
+            return False
+        if prior is None:
+            if (
+                submitting
+                and grant is None
+                and upload is None
+                and create is None
+                and stopped(self.repository, self.run_id)
+            ):
+                return False
+            raise LifecycleError(
+                "validation",
+                "Gemini Batch requires original approval from the key-safe runner",
+            )
+        if grant is None or grant.scope_sha256 not in (
+            (submit_scope(grant.item),)
+            if grant.item is not None
+            else (unpinned_scope, legacy_scope)
+        ):
             raise LifecycleError(
                 "validation", "Gemini Batch keyring grant differs from the owned scope"
             )
         commitment = bytes_digest(canonical_bytes(grant))
-        if prior is not None and prior.grant_sha256 != commitment:
+        if prior.grant_sha256 != commitment:
             raise LifecycleError(
                 "validation",
                 "Gemini Batch keyring grant differs from the original carrier",
@@ -494,7 +575,11 @@ class GeminiBatchSession(BatchSession):
         submission = self.accepted_submission(shard.shard_id)
         if submitting:
             if (
-                create is not None
+                # The durable upload intent consumes this approval, before any
+                # wire call. Only this invocation may proceed to create.
+                upload is not None
+                or create is not None
+                or grant.item is None
                 or self.block_mutations
                 or stopped(self.repository, self.run_id)
             ):
@@ -517,14 +602,14 @@ class GeminiBatchSession(BatchSession):
                     "validation",
                     "Gemini Batch requires its original named create receipt",
                 )
-        if key is None:
-            check_owner()
-            try:
-                key = _lookup("gemini")
-            except KeyringError as error:
-                raise LifecycleError("validation", str(error)) from None
-        validate_key(key)
-        if not hmac.compare_digest(grant.key_mac, key_mac(key, grant.nonce)):
+        if grant.item is None:
+            raise LifecycleError(
+                "validation", "Gemini Batch original grant has no pinned keyring item"
+            )
+        _, key = lookup_key(grant.item)
+        if not hmac.compare_digest(
+            grant.key_mac, key_mac(key, grant.scope_sha256, grant.nonce)
+        ):
             raise LifecycleError(
                 "validation",
                 "Gemini keyring credential differs from the original grant",

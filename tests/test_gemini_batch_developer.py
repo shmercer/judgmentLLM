@@ -12,11 +12,12 @@ import ssl
 import subprocess
 import sys
 from base64 import b64encode
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
+from unittest.mock import Mock
 
 import httpx2
 import pytest
@@ -32,10 +33,15 @@ from judgmentllm.batch_models import (
     GeminiBatchExecutionContextV1,
 )
 from judgmentllm.cli import app
+from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution import gemini_batch as batch_execution
 from judgmentllm.execution.batch_exports import export_batch_audit
 from judgmentllm.execution.gemini_batch import GeminiBatchSession
-from judgmentllm.gemini_batch_models import GeminiBatchHTTPV1, GeminiBatchKeyringGrantV1
+from judgmentllm.gemini_batch_models import (
+    GeminiBatchHTTPV1,
+    GeminiBatchKeyringGrantV1,
+    GeminiBatchKeyringItemV1,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
@@ -60,6 +66,200 @@ from scripts.gemini_batch_fixture import (
 KEY = FIXTURE_KEY
 PROJECT = "synthetic-developer-project"
 LIVE_KEY = "synthetic-keyring-developer-key-12345"
+KEYRING_ITEM = GeminiBatchKeyringItemV1(
+    bus_id="a" * 32,
+    owner=":1.123",
+    path="/org/freedesktop/secrets/collection/mock/123",
+    created=42,
+)
+
+
+def test_gemini_keyring_fetches_only_the_recorded_object_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dbus = pytest.importorskip("jeepney")
+    storage = pytest.importorskip("secretstorage")
+    calls: list[tuple[str, str, str]] = []
+    bus_id = KEYRING_ITEM.bus_id
+
+    def reply(message: Any, *, timeout: float) -> Any:
+        assert 0 < timeout <= 10
+        body: tuple[object, ...]
+        fields = message.header.fields
+        method = fields[dbus.HeaderFields.member]
+        destination = fields[dbus.HeaderFields.destination]
+        path = fields[dbus.HeaderFields.path]
+        calls.append((method, destination, path))
+        if method == "GetId":
+            body = (bus_id,)
+        elif method == "GetNameOwner":
+            body = (KEYRING_ITEM.owner,)
+        elif method == "SearchItems":
+            assert message.body == ({"provider": "gemini"},)
+            body = ([KEYRING_ITEM.path], [])
+        elif method == "OpenSession":
+            assert destination == KEYRING_ITEM.owner
+            body = ()
+        else:
+            assert method == "GetSecret"
+            body = ()
+        return SimpleNamespace(
+            body=body,
+            header=SimpleNamespace(
+                fields={dbus.HeaderFields.sender: destination},
+                message_type=dbus.MessageType.method_return,
+            ),
+        )
+
+    class Connection:
+        def __init__(self, _deadline: float) -> None:
+            pass
+
+        def __enter__(self) -> Mock:
+            return Mock(send_and_get_reply=reply)
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+    class Item:
+        def __init__(self, connection: Any, path: str) -> None:
+            self.connection = connection
+            self.address = dbus.DBusAddress(
+                path, "org.freedesktop.secrets", "org.freedesktop.Secret.Item"
+            )
+
+        def get_created(self) -> int:
+            return KEYRING_ITEM.created
+
+        def get_attributes(self) -> dict[str, str]:
+            return {"provider": "gemini"}
+
+        def get_secret(self) -> bytes:
+            service = dbus.DBusAddress(
+                "/org/freedesktop/secrets",
+                "org.freedesktop.secrets",
+                "org.freedesktop.Secret.Service",
+            )
+            self.connection.send_and_get_reply(
+                dbus.new_method_call(
+                    service,
+                    "OpenSession",
+                    "sv",
+                    ("dh-ietf1024-sha256-aes128-cbc-pkcs7", ("ay", b"inert")),
+                )
+            )
+            self.connection.send_and_get_reply(
+                dbus.new_method_call(self.address, "GetSecret", "o", ("/mock/session",))
+            )
+            return b"inert-value"
+
+    monkeypatch.setattr(keyring, "_bounded_gemini_bus", Connection)
+    monkeypatch.setattr(storage, "Item", Item)
+    assert keyring._gemini_batch_key(None) == (KEYRING_ITEM, "inert-value")
+    assert keyring._gemini_batch_key(KEYRING_ITEM) == (KEYRING_ITEM, "inert-value")
+    bus_id = "b" * 32
+    with pytest.raises(keyring.KeyringError, match="service differs"):
+        keyring._gemini_batch_key(KEYRING_ITEM)
+    assert [call for call in calls if call[0] in ("SearchItems", "GetSecret")] == [
+        ("SearchItems", KEYRING_ITEM.owner, "/org/freedesktop/secrets"),
+        ("GetSecret", KEYRING_ITEM.owner, KEYRING_ITEM.path),
+        ("GetSecret", KEYRING_ITEM.owner, KEYRING_ITEM.path),
+    ]
+
+
+@pytest.mark.parametrize("hello_timeout", [False, True])
+def test_gemini_keyring_bus_shares_one_deadline(
+    monkeypatch: pytest.MonkeyPatch, hello_timeout: bool
+) -> None:
+    dbus = pytest.importorskip("jeepney")
+    blocking = pytest.importorskip("jeepney.io.blocking")
+    now = 100.0
+    deadline = now + 10
+    socket_timeouts: list[float] = []
+    select_timeouts: list[float] = []
+    closed: set[str] = set()
+
+    def advance() -> None:
+        nonlocal now
+        now += 1
+
+    class Socket:
+        response = b"OK inert\r\n"
+
+        def __init__(self, _family: int, _kind: int) -> None:
+            pass
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.close()
+
+        def settimeout(self, timeout: float) -> None:
+            assert timeout == deadline - now and timeout > 0
+            socket_timeouts.append(timeout)
+
+        def connect(self, address: str) -> None:
+            assert address == "inert-session-bus"
+            advance()
+
+        def sendall(self, data: bytes, _flags: int) -> None:
+            if not data.startswith(b"\0AUTH ") and data != b"BEGIN\r\n":
+                parser = dbus.Parser()
+                parser.add_data(data)
+                hello = parser.get_next_message()
+                assert hello.header.fields[dbus.HeaderFields.member] == "Hello"
+                self.response = dbus.new_method_return(hello, "s", (":1.8",)).serialise(
+                    serial=1
+                )
+            advance()
+
+        def recv(self, _size: int, _flags: int) -> bytes:
+            advance()
+            return self.response
+
+        def close(self) -> None:
+            closed.add("socket")
+
+    class Selector:
+        def register(self, _socket: Socket, _event: int) -> str:
+            return "inert-socket"
+
+        def select(self, timeout: float) -> list[tuple[str, int]]:
+            nonlocal now
+            assert timeout == deadline - now and timeout > 0
+            select_timeouts.append(timeout)
+            if hello_timeout:
+                now = deadline
+                return []
+            return [("inert-socket", 1)]
+
+        def close(self) -> None:
+            closed.add("selector")
+
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(keyring, "time", clock)
+    monkeypatch.setattr(blocking, "time", clock)
+    monkeypatch.setattr(
+        keyring, "socket", SimpleNamespace(socket=Socket, AF_UNIX=1, SOCK_STREAM=1)
+    )
+    monkeypatch.setattr(dbus, "find_session_bus", lambda: "inert-session-bus")
+    monkeypatch.setattr(blocking, "DefaultSelector", Selector)
+    if hello_timeout:
+        with pytest.raises(TimeoutError), keyring._bounded_gemini_bus(deadline):
+            pytest.fail("An expired Hello opened a connection")
+    else:
+        with keyring._bounded_gemini_bus(deadline) as connection:
+            assert connection.unique_name == ":1.8"
+            now = deadline
+            with pytest.raises(TimeoutError):
+                connection.send(dbus.message_bus.GetId())
+
+    assert select_timeouts == [5]
+    assert socket_timeouts == (
+        [10, 9, 8, 7, 6] if hello_timeout else [10, 9, 8, 7, 6, 5]
+    )
+    assert closed == {"socket", "selector"}
 
 
 @pytest.fixture
@@ -115,8 +315,27 @@ class KeyringBatch:
     scope: native_batch._GeminiDeveloperBatchScope
     service: Service
     key: str = LIVE_KEY
-    lookups: int = 0
+    selections: list[GeminiBatchKeyringItemV1 | None] = field(
+        default_factory=list[GeminiBatchKeyringItemV1 | None]
+    )
     transports: int = 0
+
+    @property
+    def lookups(self) -> int:
+        return len(self.selections)
+
+    def approval_args(self, selector: str = "provider=gemini") -> list[str]:
+        return [
+            "approve-gemini-batch-submit",
+            "--run",
+            self.scope.run_id,
+            "--store",
+            str(self.scope.root),
+            "--manifest-sha256",
+            self.scope.manifest_sha256,
+            "--credential-selector",
+            selector,
+        ]
 
 
 @pytest.fixture
@@ -132,13 +351,15 @@ def keyring_batch(
     scope.root.chmod(0o700)
     test = KeyringBatch(scope, service)
 
-    def lookup(provider: str) -> str:
-        assert provider == "gemini"
+    def lookup(
+        item: GeminiBatchKeyringItemV1 | None,
+    ) -> tuple[GeminiBatchKeyringItemV1, str]:
+        assert item == (KEYRING_ITEM if test.selections else None)
         assert "GOOGLE_API_KEY" not in os.environ and "GEMINI_API_KEY" not in os.environ
         with ReadOnlyRepository(scope.root) as repository:
             assert repository.get_owner(scope.run_id) is not None
-        test.lookups += 1
-        return test.key
+        test.selections.append(item)
+        return KEYRING_ITEM, test.key
 
     async def physical(request: Request) -> Response:
         with ReadOnlyRepository(scope.root) as repository:
@@ -173,16 +394,7 @@ def keyring_batch(
         test.transports += 1
         return MockTransport(physical)
 
-    monkeypatch.setattr(keyring, "_lookup", lookup)
-
-    def approved(session: GeminiBatchSession) -> str:
-        assert (
-            session.manifest_sha256 == scope.manifest_sha256
-            and session.root == scope.root
-        )
-        return lookup("gemini")
-
-    monkeypatch.setattr(GeminiBatchSession, "_approved_initial_keyring_key", approved)
+    monkeypatch.setattr(keyring, "_gemini_batch_key", lookup)
     monkeypatch.setattr(httpx2, "AsyncHTTPTransport", transport)
     return test
 
@@ -210,10 +422,10 @@ def test_keyring_first_use_without_approval_or_platform_fails_before_lookup(
     scope, _, service = developer
     scope.root.chmod(0o700)
 
-    def forbidden(_provider: str) -> str:
+    def forbidden(_item: GeminiBatchKeyringItemV1 | None) -> None:
         pytest.fail("Unapproved or unsupported Gemini Batch reached key lookup")
 
-    monkeypatch.setattr(keyring, "_lookup", forbidden)
+    monkeypatch.setattr(keyring, "_gemini_batch_key", forbidden)
     monkeypatch.setattr(batch_execution, "sys", SimpleNamespace(platform=platform))
     with pytest.raises(
         LifecycleError,
@@ -225,15 +437,19 @@ def test_keyring_first_use_without_approval_or_platform_fails_before_lookup(
     assert service.calls() == [] and not facts(scope.root, "gemini-carrier")
 
 
+@pytest.mark.parametrize("submitted", [False, True])
 def test_keyring_rejects_a_replaced_grant_and_matching_object(
     keyring_batch: KeyringBatch,
+    submitted: bool,
 ) -> None:
     test = keyring_batch
     scope = test.scope
     args = native_batch.BatchContinuationV1(
         store=scope.root, gemini_keyring_seal=scope.manifest_sha256
     )
-    assert native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == 1
+    assert keyring.main(test.approval_args()) == 0
+    if submitted:
+        assert native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == 1
     with ReadOnlyRepository(scope.root) as repository:
         ref = "batch/gemini-keyring-grant.json"
         grant = read_reference(repository, scope.run_id, ref, GeminiBatchKeyringGrantV1)
@@ -258,9 +474,210 @@ def test_keyring_rejects_a_replaced_grant_and_matching_object(
         )
     assert facts(scope.root, "gemini-carrier") == [anchor]
     with pytest.raises(LifecycleError, match="differs from the original carrier"):
-        native_batch.resume_batch(scope.run_id, **args)
-    assert test.lookups == test.transports == 1
+        if submitted:
+            native_batch.resume_batch(scope.run_id, **args)
+        else:
+            native_batch.submit_batch(scope.run_id, **args)
+    assert test.lookups == 1 + submitted and test.transports == submitted
+    assert test.service.calls() == (
+        ["start", "finalize", "input", "create"] if submitted else []
+    )
+
+
+def test_keyring_approval_is_local_and_pins_the_selected_key(
+    keyring_batch: KeyringBatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    test = keyring_batch
+    scope = test.scope
+    args = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+    inspected = CliRunner().invoke(
+        app,
+        [
+            "batch",
+            "status",
+            "--run",
+            scope.run_id,
+            "--store",
+            str(scope.root),
+            "--json",
+        ],
+    )
+    assert inspected.exit_code == 0, inspected.output
+    manifest = Path(json.loads(inspected.stdout)["artifacts"]["manifest"])
+    assert bytes_digest(manifest.read_bytes()) == scope.manifest_sha256
+    assert keyring.main(test.approval_args("provider=vertex")) == 2
+    rejected_message = capsys.readouterr().err
+    assert "requires provider=gemini" in rejected_message
+    assert "provider=vertex" not in rejected_message
+    assert test.lookups == test.transports == 0
+    capsys.readouterr()
+    assert keyring.main(test.approval_args()) == 0
+    assert capsys.readouterr().out == "Gemini Batch submit approved.\n"
+    assert not test.service.calls() and not facts(scope.root, "gemini-http:")
+    with ReadOnlyRepository(scope.root) as repository:
+        assert (
+            repository.connection.execute("SELECT 1 FROM batch_operations").fetchone()
+            is None
+        )
+    assert native_batch.resume_batch(scope.run_id, **args).batch.accepted_jobs == 0
+    assert test.lookups == 1 and test.transports == 0
+    test.key = "synthetic-replacement-keyring-key-54321"
+    with pytest.raises(LifecycleError, match="differs from the original grant"):
+        native_batch.submit_batch(scope.run_id, **args)
+    assert keyring.main(test.approval_args()) == 2
+    rejected_message = capsys.readouterr().err
+    assert (
+        "no prior grant or operation" in rejected_message
+        and test.key not in rejected_message
+    )
+    assert test.lookups == 2 and test.transports == 0 and not test.service.calls()
+    test.key = LIVE_KEY
+    assert native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == 1
     assert test.service.calls() == ["start", "finalize", "input", "create"]
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_keyring_grant_without_carrier_cannot_authorize_submit(
+    keyring_batch: KeyringBatch, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    test = keyring_batch
+    scope = test.scope
+
+    def interrupt(
+        _session: GeminiBatchSession, entity: str, _record: EvidenceModel
+    ) -> str:
+        assert entity == "gemini-carrier"
+        if interrupted:
+            raise OSError("synthetic interruption before carrier commitment")
+        return "a" * 64
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GeminiBatchSession, "_fact", interrupt)
+        assert keyring.main(test.approval_args()) == 2
+    with ReadOnlyRepository(scope.root) as repository:
+        grant = read_reference(
+            repository,
+            scope.run_id,
+            "batch/gemini-keyring-grant.json",
+            GeminiBatchKeyringGrantV1,
+        )
+        assert grant is not None
+    assert not facts(scope.root, "gemini-carrier")
+    assert keyring.main(test.approval_args()) == 2
+    with pytest.raises(LifecycleError, match="original approval"):
+        native_batch.submit_batch(
+            scope.run_id, store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+        )
+    assert test.lookups == 1 and test.transports == 0 and not test.service.calls()
+
+
+def test_keyring_approval_success_uses_the_owned_commit(
+    keyring_batch: KeyringBatch,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    original = GeminiBatchSession._fact
+
+    def commit(session: GeminiBatchSession, entity: str, record: EvidenceModel) -> str:
+        assert entity == "gemini-carrier"
+        digest = original(session, entity, record)
+        session.io.closed = True
+        return digest
+
+    def unrelated_status(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Approval consulted a Batch status projection")
+
+    monkeypatch.setattr(GeminiBatchSession, "_fact", commit)
+    monkeypatch.setattr(native_batch, "get_batch_status", unrelated_status)
+    assert keyring.main(keyring_batch.approval_args()) == 0
+    assert capsys.readouterr().out == "Gemini Batch submit approved.\n"
+    assert facts(keyring_batch.scope.root, "gemini-carrier")
+    assert keyring_batch.transports == 0
+
+
+def test_keyring_approval_cancellation_does_not_stop_the_run(
+    keyring_batch: KeyringBatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test = keyring_batch
+    original = GeminiBatchSession.open_sources
+
+    def cancel(session: GeminiBatchSession, spec: object, frozen: bool) -> None:
+        assert spec is None
+        original(session, None, frozen)
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GeminiBatchSession, "open_sources", cancel)
+        with pytest.raises(asyncio.CancelledError):
+            keyring.main(test.approval_args())
+    with ReadOnlyRepository(test.scope.root) as repository:
+        assert (
+            repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE kind IN ('stop','remote_stop')"
+            ).fetchone()
+            is None
+        )
+        assert repository.get_owner(test.scope.run_id) is None
+    assert not facts(test.scope.root, "gemini-carrier") and test.lookups == 0
+    assert keyring.main(test.approval_args()) == 0
+
+
+@pytest.mark.parametrize("cut", ["intent", "upload-receipt", "create-receipt"])
+def test_keyring_submit_consumes_approval_and_recovers_only_original_job(
+    keyring_batch: KeyringBatch, cut: str
+) -> None:
+    test = keyring_batch
+    scope = test.scope
+    assert keyring.main(test.approval_args()) == 0
+    accepted = cut == "create-receipt"
+
+    def interrupt(stage: str, _identity: str) -> None:
+        if (
+            cut == "intent"
+            and stage == "after_batch_intent"
+            or stage == "after_batch_operation_receipt"
+            and test.service.calls()[-1] == ("create" if accepted else "finalize")
+        ):
+            raise OSError("synthetic interruption after durable intent or receipt")
+
+    args = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+    first = native_batch.submit_batch(
+        scope.run_id,
+        store=scope.root,
+        gemini_keyring_seal=scope.manifest_sha256,
+        _fault=interrupt,
+    )
+    assert first.outcome == "partial" and first.batch.accepted_jobs == 0
+    calls = test.service.calls()
+    assert (
+        calls
+        == {
+            "intent": [],
+            "upload-receipt": ["start", "finalize"],
+            "create-receipt": ["start", "finalize", "input", "create"],
+        }[cut]
+    )
+    assert keyring.main(test.approval_args()) == 2
+    assert (
+        native_batch.resume_batch(scope.run_id, **args).batch.accepted_jobs == accepted
+    )
+    assert (
+        native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == accepted
+    )
+    recovered_calls = test.service.calls()
+    assert recovered_calls[: len(calls)] == calls
+    reads = recovered_calls[len(calls) :]
+    if accepted:
+        assert reads[0] == "job" and set(reads) <= {"job", "file", "media"}
+    else:
+        assert reads == []
+    assert test.lookups == 2 + accepted
 
 
 def test_keyring_media_withholds_echoes_and_audits_safe_sibling_without_a_key(
@@ -291,6 +708,7 @@ def test_keyring_media_withholds_echoes_and_audits_safe_sibling_without_a_key(
         assert tls.cert_store_stats()["x509_ca"] > 0
 
     monkeypatch.setattr(GeminiBatchAdapter, "_initialize", check_sdk_tls)
+    assert keyring.main(test.approval_args()) == 0
     assert native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == 1
     service.scenario = "success"
     good, bad = [json.loads(line) for line in service.results().splitlines()]
@@ -409,6 +827,7 @@ def test_owned_keyring_batch_submit_and_collect(
         scope.manifest_sha256,
         "--json",
     ]
+    assert keyring.main(test.approval_args()) == 0
     submitted = CliRunner().invoke(app, ["batch", "submit", *command])
     assert submitted.exit_code == 0, submitted.output
     collected = CliRunner().invoke(app, ["batch", "collect", "--wait", *command])
@@ -425,7 +844,7 @@ def test_owned_keyring_batch_submit_and_collect(
         "file",
         "job",
     ]
-    assert test.lookups == test.transports == 2
+    assert test.lookups == 3 and test.transports == 2
     (carrier,) = facts(scope.root, "gemini-carrier")
     assert (
         carrier["route"] == "developer_live" and carrier["carrier"] == "local_keyring"
@@ -456,9 +875,8 @@ def test_owned_keyring_batch_submit_and_collect(
     run_directory = Path(audit.manifest_path).parents[2]
     for file in audit.manifest.files:
         assert file.artifact.relative_path is not None
-        assert (
-            b"key_mac" not in (run_directory / file.artifact.relative_path).read_bytes()
-        )
+        retained = (run_directory / file.artifact.relative_path).read_bytes()
+        assert b"key_mac" not in retained and KEYRING_ITEM.path.encode() not in retained
     if scenario == "r":
         rscript = shutil.which("Rscript")
         assert rscript is not None
@@ -490,12 +908,17 @@ def test_owned_keyring_batch_submit_and_collect(
 def test_keyring_batch_rejects_unscoped_or_substituted_authority(
     keyring_batch: KeyringBatch,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     test = keyring_batch
     scope = test.scope
     args = native_batch.BatchContinuationV1(
         store=scope.root, gemini_keyring_seal=scope.manifest_sha256
     )
+    invalid_approval = test.approval_args()
+    invalid_approval[invalid_approval.index("--manifest-sha256") + 1] = "0" * 64
+    assert keyring.main(invalid_approval) == 2
+    assert "exact V16 seal" in capsys.readouterr().err
     with pytest.raises(LifecycleError, match="exact V16 seal"):
         native_batch.submit_batch(
             scope.run_id, store=scope.root, gemini_keyring_seal="0" * 64
@@ -516,17 +939,24 @@ def test_keyring_batch_rejects_unscoped_or_substituted_authority(
         Repository(scope.root) as repository,
         ExecutorOwnership(repository, scope.run_id),
     ):
+        assert keyring.main(test.approval_args()) == 2
+        assert "ownership" in capsys.readouterr().err
         with pytest.raises(LifecycleError, match="ownership"):
             native_batch.submit_batch(scope.run_id, **args)
     with monkeypatch.context() as patch:
         patch.setenv("GOOGLE_API_KEY", "synthetic-ambient-key")
+        assert keyring.main(test.approval_args()) == 2
+        assert "no ambient Gemini key" in capsys.readouterr().err
         with pytest.raises(LifecycleError, match="no ambient Gemini key"):
             native_batch.submit_batch(scope.run_id, **args)
     scope.root.chmod(0o755)
+    assert keyring.main(test.approval_args()) == 2
+    assert "owner-only store" in capsys.readouterr().err
     with pytest.raises(LifecycleError, match="owner-only store"):
         native_batch.submit_batch(scope.run_id, **args)
     scope.root.chmod(0o700)
     assert test.lookups == test.transports == 0
+    assert keyring.main(test.approval_args()) == 0
     assert native_batch.submit_batch(scope.run_id, **args).batch.accepted_jobs == 1
 
     copied = shutil.copytree(scope.root, scope.root.with_name("copied-store"))
@@ -534,11 +964,11 @@ def test_keyring_batch_rejects_unscoped_or_substituted_authority(
         native_batch.resume_batch(
             scope.run_id, store=copied, gemini_keyring_seal=scope.manifest_sha256
         )
-    assert test.lookups == test.transports == 1
+    assert test.lookups == 2 and test.transports == 1
     test.key = "synthetic-replacement-keyring-key-54321"
     with pytest.raises(LifecycleError, match="differs from the original grant"):
         native_batch.resume_batch(scope.run_id, **args)
-    assert test.lookups == 2 and test.transports == 1
+    assert test.lookups == 3 and test.transports == 1
     test.key = LIVE_KEY
     with ReadOnlyRepository(scope.root) as repository:
         (operation,) = repository.connection.execute(
@@ -551,7 +981,7 @@ def test_keyring_batch_rejects_unscoped_or_substituted_authority(
     receipt.unlink()
     with pytest.raises(LifecycleError, match="original named create receipt"):
         native_batch.resume_batch(scope.run_id, **args)
-    assert test.lookups == 2 and test.transports == 1
+    assert test.lookups == 3 and test.transports == 1
     assert test.service.calls() == ["start", "finalize", "input", "create"]
 
 
@@ -562,6 +992,7 @@ def test_keyring_batch_checks_the_sealed_source_before_lookup(
     scope = test.scope
     source = test.service.directory / "responses.jsonl"
     source.write_bytes(source.read_bytes() + b"\n")
+    assert keyring.main(test.approval_args()) == 2
     with pytest.raises(LifecycleError, match="integrity"):
         native_batch.submit_batch(
             scope.run_id, store=scope.root, gemini_keyring_seal=scope.manifest_sha256
@@ -583,11 +1014,12 @@ def test_keyring_batch_will_not_recreate_an_ambiguous_job(
     args = native_batch.BatchContinuationV1(
         store=scope.root, gemini_keyring_seal=scope.manifest_sha256
     )
+    assert keyring.main(test.approval_args()) == 0
     first = native_batch.submit_batch(scope.run_id, **args)
     assert first.outcome == "partial" and first.batch.unresolved_operations == 1
     assert native_batch.submit_batch(scope.run_id, **args).outcome == "partial"
     assert native_batch.resume_batch(scope.run_id, **args).outcome == "partial"
-    assert test.lookups == test.transports == 1
+    assert test.lookups == 2 and test.transports == 1
     assert service.calls() == ["start", "finalize", "input", "create"]
 
 

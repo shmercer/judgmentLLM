@@ -100,7 +100,7 @@ def register_commands(app: typer.Typer) -> None:
         gemini_keyring_seal: Annotated[
             str | None,
             typer.Option(
-                help="Authorize this Gemini V16 manifest SHA-256 with the local keyring."
+                help="Match the Gemini V16 manifest SHA-256 to the local keyring approval."
             ),
         ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
