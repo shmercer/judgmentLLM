@@ -187,11 +187,16 @@ when evidence for its exact model, endpoint, mode and prompt shows provider
 ineligibility, an insufficient eligible prefix, or insufficient savings at
 the planned repetition. Document any provider-managed caching under OFF.
 
-The ordinary OpenAI Responses, Anthropic Messages, and Gemini Developer
-GenerateContent Batch compilers currently require `execution.cache_policy: off`.
-Missing JudgmentLLM support is an implementation gap and leaves the cache
-qualification cell open unless independent route-specific evidence justifies
-OFF. The earlier Anthropic native Messages Batch wire fixture enabled
+OpenAI Responses Batch preparation compiles the exact study models with the
+`after: output_instructions` marker.
+The grouped synthetic fixture verifies the shared prefix for scores only and
+scores with explanations. Remote execution and cache qualification remain open.
+[Explicit-cache preparation](prompt-caching.md#openai-responses-native-batch-preparation)
+
+The ordinary Anthropic Messages and Gemini Developer GenerateContent Batch
+compilers currently require `execution.cache_policy: off`. Missing support
+leaves the qualification cell open unless independent route-specific evidence
+justifies OFF. The earlier Anthropic native Messages Batch wire fixture enabled
 five-minute explicit caching of the whole prompt for `claude-sonnet-4-6`,
 outside the study model matrix. A response-excluding prefix still needs
 qualification.
@@ -262,11 +267,11 @@ continues under the [general roadmap](implementation-plan.md).
 
 ## Study-critical work
 
-At the inspected revision, OpenAI's ordinary Batch path rejects explicit native
-output and commits to text. Anthropic V14's ordinary Batch path rejects native
-output and disables public remote controls. Gemini Developer admits native Batch
-output only in a private fixture, and the ordinary execution context rejects
-explanations. Offline compiler changes are needed before exact-model live
+OpenAI has scoped offline Batch compilers for strict native output and explicit
+caching on the exact Responses study models. Anthropic V14's ordinary Batch path
+rejects native output and disables public remote controls. Gemini Developer admits
+native Batch output only in a private fixture, and the ordinary execution context
+rejects explanations. Offline compiler changes are needed before exact-model live
 qualification. The current Batch contexts bind a single model, so a mixed-model
 transport smoke does not qualify both frozen model contexts. The
 installed-CLI parity fixture added by #117 covers synthetic generative live

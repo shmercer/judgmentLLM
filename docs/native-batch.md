@@ -389,10 +389,10 @@ is planning evidence.
 ## OpenAI generative Batch (M5 PR3)
 
 Use the existing public batch services and CLI with V3 `openai/responses` or
-`openai/chat.completions`, `execution.mode=batch_native`, cache OFF, no requested
-tier and no bulk-live limits. Mock options are rejected even when explicitly set
-to their defaults. Local status, stop and immutable export require neither the
-SDK nor credentials. Preparation and wire reconstruction require **actual
+`openai/chat.completions`, `execution.mode=batch_native`, cache OFF by default,
+no requested tier and no bulk-live limits. Mock options are rejected even when
+explicitly set to their defaults. Local status, stop and immutable export
+require neither the SDK nor credentials. Preparation and wire reconstruction require **actual
 installed metadata and loaded OpenAI SDK version 3.42.1**, checked before any
 credential resolver or client. `uv.lock` remains unchanged.
 
@@ -405,6 +405,12 @@ and non-strict `auto` still selects locally validated text. The Responses
 compiler rejects unsupported native scopes or projections before submission.
 See the [OpenAI study slice](openai.md#responses-native-schema-study-slice) for
 the wire and fixture coverage.
+
+Explicit-cache preparation uses the same native projection for both exact
+Responses rubric models and seals policy revision 3 in manifest 13. Local Batch
+preparation and inspection are available. Remote controls reject these seals
+before SDK client setup.
+[Explicit-cache preparation](prompt-caching.md#openai-responses-native-batch-preparation)
 
 Manifest **13**, `openai-native-batch-v1` context/shard records and prepared request
 **10** are additive. They use the shared output commitment **4**, protected renderer
@@ -420,9 +426,10 @@ Each JSONL row binds the immutable member digest through `custom_id`, `POST`, th
 exact `/v1/responses` or `/v1/chat/completions` URL and exact shared body bytes.
 Grouping, numeric representation, requested controls and omission survive restart.
 Responses maps a requested cap to `max_output_tokens`; Chat maps it to
-`max_completion_tokens` and sends `n=1`. Both send `stream=false`, `store=false`,
-the existing default service representation and OFF cache representation without
-breakpoints. Responses sends `truncation=disabled`. An omitted output cap stays
+`max_completion_tokens` and sends `n=1`. Both send `stream=false`, `store=false`
+and the existing default service representation. With cache OFF, both endpoints
+use the existing cache representation without breakpoints. Responses sends
+`truncation=disabled`. An omitted output cap stays
 omitted; there is no default, clamp, provider fallback or body-field deletion.
 `store=false` is deliberately different from omission and does not remove Batch
 input/output Files. Any serving rejection of the exact body fails rather than

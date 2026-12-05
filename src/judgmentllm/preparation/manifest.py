@@ -13,7 +13,7 @@ from pydantic import (
     model_validator,
 )
 
-from judgmentllm.cache_policy import CachePolicyVersion
+from judgmentllm.cache_policy import OPENAI_EXPLICIT_BATCH_ROUTES, CachePolicyVersion
 from judgmentllm.config import (
     DecisionsExecutionSpecV1,
     ExecutionSpec,
@@ -165,9 +165,13 @@ class ExecutableRunManifest(ExecutionModel):
     @model_validator(mode="after")
     def complete(self) -> ExecutableRunManifest:
         if self.cache_policy_version == 3 and (
-            not isinstance(self, ExecutableRunManifestV4)
-            or self.execution.mode != "live"
-            or self.execution.cache_policy != "explicit"
+            self.execution.cache_policy != "explicit"
+            or not (
+                isinstance(self, ExecutableRunManifestV4)
+                and self.execution.mode == "live"
+                or isinstance(self, ExecutableRunManifestV13)
+                and self.execution.mode == "batch_native"
+            )
         ):
             raise ValueError("explicit cache manifest scope differs")
         if (self.configuration_origin == "file") != (
@@ -959,8 +963,22 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
             or self.generation.endpoint != self.batch_context.endpoint
             or self.generation.model != self.batch_context.model
             or self.execution.mode != "batch_native"
-            or self.execution.cache_policy != "off"
+            or self.execution.cache_policy
+            != ("explicit" if self.cache_policy_version == 3 else "off")
             or self.execution.tier is not None
+            or (
+                self.cache_policy_version == 3
+                and (
+                    self.task_kind != "rubric"
+                    or self.template.advanced
+                    or (
+                        self.generation.provider,
+                        self.batch_context.endpoint,
+                        self.batch_context.model,
+                    )
+                    not in OPENAI_EXPLICIT_BATCH_ROUTES
+                )
+            )
         ):
             raise ValueError("OpenAI Batch seal has incompatible scope")
         return self

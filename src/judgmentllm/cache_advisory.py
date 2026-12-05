@@ -302,7 +302,10 @@ def publish_retry_cache_advisory(
 
 
 def cache_advisory_report(prepared: PreparedRun) -> CacheAdvisoryReport | None:
-    if prepared.manifest.cache_policy_version != 3:
+    if (
+        prepared.manifest.cache_policy_version != 3
+        or prepared.manifest.execution.mode == "batch_native"
+    ):
         return None
     from judgmentllm.preparation.manifest import ExecutableRunManifestV4
 

@@ -285,6 +285,14 @@ async def _control(
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
+        if (
+            isinstance(manifest, ExecutableRunManifestV13)
+            and manifest.cache_policy_version == 3
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "OpenAI explicit-cache Batch remote controls require separate qualification",
+            )
         if gemini_keyring_seal is not None and (
             not isinstance(manifest, ExecutableRunManifestV16)
             or gemini_keyring_seal

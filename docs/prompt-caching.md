@@ -54,7 +54,7 @@ Use RunSpec V3 with exact OpenAI `gpt-6-luna`, Responses, installed
 `openai==3.42.1`, ordinary live mode, Standard service and native structured
 output. `validate`, `plan` and `templates preview` can compile this scope.
 Provider submission is blocked pending separately authorized qualification.
-Managed bulk-live (PR #69), native batch, Decisions, other tiers and other
+Managed bulk-live (PR #69), Decisions, other tiers and other
 providers are outside this scope.
 
 ```yaml
@@ -89,6 +89,40 @@ The candidate omits retention overrides and uses the documented 30-minute defaul
 minimum. The provider controls actual retention and eligibility. Confirm provider
 retention, account scope and permitted capture before any future live
 qualification. [OpenAI prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching)
+
+### OpenAI Responses native Batch preparation
+
+RunSpec V3 supports offline explicit-cache rubric preparation on exact
+`gpt-6-luna` and `gpt-6.1-terra` Responses with the pinned OpenAI SDK 3.42.1.
+Use `execution.mode: batch_native`, `execution.cache_policy: explicit`,
+`prompt.structured_output: native`, and
+`prompt.native_mechanism: openai.responses.text.format`. Set
+`execution.grouping: grouped` with all 12 rubric traits in one request.
+Omit `execution.groups` or specify one group listing all 12 traits in rubric
+order. Omit the requested tier and use a simple template with this single
+semantic breakpoint:
+
+```yaml
+prompt:
+  structured_output: native
+  native_mechanism: openai.responses.text.format
+  cache_breakpoints:
+    - after: output_instructions
+```
+
+`batch prepare` seals the full original prompt and the exact keyed JSONL
+with one marked prefix and an unmarked suffix containing the changing essay.
+The strict native output schema and the concatenated prompt match OFF, which
+remains the default. `templates preview` uses the ordinary Batch item/trait
+selection and shows the exact prompt and layout; the live advisory report
+applies to ordinary live only. Remote controls for revision-3 Batch seals
+require separate qualification.
+
+Across two synthetic essays per condition on both models, the grouped #39
+fixture shares a 7,042-byte marked prefix for scores only and a 7,319-byte
+marked prefix for scores and explanations. The fixture omits reasoning effort,
+temperature and top-p. These UTF-8 lengths establish the split. Batch token
+eligibility, cache activity and economics require separate evidence.
 
 ### Scoped transport report and offline verification
 

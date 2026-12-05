@@ -25,7 +25,9 @@ from pydantic import (
 from yaml.nodes import MappingNode
 
 from judgmentllm.cache_policy import (
+    OPENAI_BATCH_CACHE_BREAKPOINTS,
     OPENAI_CACHE_MECHANISM,
+    OPENAI_EXPLICIT_BATCH_ROUTES,
     OPENAI_EXPLICIT_ROUTE,
     CacheBreakpoint,
     CachePolicyVersion,
@@ -431,19 +433,45 @@ class RunSpecV3(_RunSpecFields[Literal[3], PromptSpecV3]):
 
     @model_validator(mode="after")
     def transport_settings(self) -> RunSpecV3:
-        if self.prompt.cache_breakpoints is not None and (
-            self.execution.cache_policy != "explicit"
-            or (self.provider, self.endpoint, self.model) != OPENAI_EXPLICIT_ROUTE
-            or self.execution.mode != "live"
-            or self.execution.tier not in (None, "default")
-            or self.prompt.structured_output != "native"
-            or self.prompt.native_mechanism != OPENAI_CACHE_MECHANISM
-            or self.prompt.advanced
-        ):
-            raise ValueError(
-                "prompt.cache_breakpoints requires explicit caching on Luna Responses "
-                "Standard live with native output and a simple template"
+        if self.prompt.cache_breakpoints is not None:
+            route = (self.provider, self.endpoint, self.model)
+            live = (
+                self.execution.mode == "live"
+                and route == OPENAI_EXPLICIT_ROUTE
+                and self.execution.tier in (None, "default")
             )
+            batch = (
+                self.execution.mode == "batch_native"
+                and route in OPENAI_EXPLICIT_BATCH_ROUTES
+                and self.task_kind == "rubric"
+                and self.execution.tier is None
+                and tuple(self.prompt.cache_breakpoints)
+                == OPENAI_BATCH_CACHE_BREAKPOINTS
+            )
+            if (
+                self.execution.cache_policy != "explicit"
+                or not (live or batch)
+                or self.prompt.structured_output != "native"
+                or self.prompt.native_mechanism != OPENAI_CACHE_MECHANISM
+                or self.prompt.advanced
+            ):
+                raise ValueError(
+                    "prompt.cache_breakpoints requires explicit caching with native "
+                    "output and a simple template on Luna Responses Standard live "
+                    "or Luna/Terra Responses rubric Batch with only after: output_instructions"
+                )
+            if batch:
+                assert self.rubric is not None
+                trait_ids = [trait.trait_id for trait in self.rubric.traits]
+                if (
+                    self.execution.grouping != "grouped"
+                    or len(trait_ids) != 12
+                    or self.execution.groups not in (None, [trait_ids])
+                ):
+                    raise ValueError(
+                        "OpenAI explicit-cache Batch requires execution.grouping: grouped "
+                        "with all 12 rubric traits in one group in rubric order"
+                    )
         if self.prompt.output_order != "together" and (
             self.task_kind == "pairwise" or not self.execution.explanations
         ):
