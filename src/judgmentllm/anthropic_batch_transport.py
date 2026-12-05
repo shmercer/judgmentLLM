@@ -51,6 +51,7 @@ from judgmentllm.transport import _contract
 
 BATCH_PATH = "/v1/messages/batches"
 BATCH_ORIGIN = "https://api.anthropic.com"
+_STUDY_MODELS = frozenset({"claude-haiku-5-5", "claude-sonnet-5-5"})
 
 
 def batch_source_id(manifest_sha256: str, shard_id: str, submission_id: str) -> str:
@@ -84,11 +85,19 @@ def require_anthropic_batch(spec: RunSpecification) -> RunSpecV3:
         or spec.execution.bulk_limits is not None
         or spec.prompt.cache_breakpoints is not None
         or spec.account_scope is not None
-        or spec.prompt.structured_output == "native"
         or spec.strict_capabilities
     ):
         raise ValueError(
-            "Anthropic Batch requires V3 non-strict Messages text, cache OFF, and no tier, account or bulk override"
+            "Anthropic Batch requires V3 non-strict Messages, cache OFF, and no tier, account or bulk override"
+        )
+    if spec.prompt.structured_output == "native" and (
+        spec.model not in _STUDY_MODELS
+        or spec.task_kind != "rubric"
+        or spec.prompt.output_order != "together"
+    ):
+        raise ValueError(
+            "Anthropic Batch native output preparation requires rubric output ordered together "
+            "on claude-haiku-5-5 or claude-sonnet-5-5"
         )
     if spec.generation is not None:
         if any(
@@ -139,18 +148,28 @@ def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
     contract = _contract(spec, request, presentation_version=2)
     raw = serialize_output_schema(contract)
     authority = semantic_digest("anthropic-batch-authority-v1", batch_context(spec))
+    scope = scope_for(spec.model)
+    projection = (
+        project_anthropic_schema(contract, scope=scope)
+        if spec.prompt.structured_output == "native"
+        else None
+    )
     limit = spec.generation.max_output_tokens if spec.generation else None
     return OutputCommitmentV5(
-        scope=scope_for(spec.model),
+        scope=scope,
         contract=contract,
         service_policy=service_policy(spec),
         selection=AnthropicSelectionV1(
-            kind="text",
+            kind="text" if projection is None else "qualification_probe",
             policy=spec.prompt.structured_output,
             requested_mechanism=spec.prompt.native_mechanism,
-            mechanism="text",
+            mechanism="text"
+            if projection is None
+            else "anthropic.messages.output_config.format",
             native_support="unknown",
-            authority_kind="unqualified",
+            authority_kind="unqualified"
+            if projection is None
+            else "qualification_probe",
             features=_features(contract),
             authority_sha256=authority,
         ),
@@ -167,7 +186,11 @@ def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
         neutral_semantic_sha256=semantic_digest(
             "neutral-schema-semantics-v1", generate_output_schema(contract)
         ),
-        repetition="canonical_neutral",
+        projection=projection,
+        sdk_config_fragment_text=None
+        if projection is None
+        else projection.format_fragment_text,
+        repetition="canonical_neutral" if projection is None else "omit",
         context_sha256=authority,
     )
 

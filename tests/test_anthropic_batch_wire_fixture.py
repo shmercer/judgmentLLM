@@ -137,7 +137,7 @@ async def test_native_format_and_effort_share_batch_output_config(
         "thinking": {"type": "adaptive"},
     }
     await _assert_sdk_post(wire)
-    with pytest.raises(ValueError, match="requires V3 non-strict Messages text"):
+    with pytest.raises(ValueError, match="no qualified sampling or explicit reasoning"):
         transport.batch_context(spec)
 
 

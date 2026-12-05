@@ -2570,6 +2570,8 @@ def test_read_only_repository_rejects_nonboolean_append_policy(tmp_path: Path) -
         "reasoning",
         "sampling",
         "native",
+        "native_pairwise",
+        "native_separate_explanations",
         "strict",
         "tokens",
         "sdk",
@@ -2578,7 +2580,7 @@ def test_read_only_repository_rejects_nonboolean_append_policy(tmp_path: Path) -
 def test_preparation_rejects_unqualified_controls_before_store_and_client(
     tmp_path: Path, selection: str
 ) -> None:
-    path = write_case(tmp_path, capture="full")
+    path = write_case(tmp_path, capture="full", pairwise=selection == "native_pairwise")
     config = json.loads(path.read_bytes())
     if selection in ("cache", "tier"):
         config["execution"].update(
@@ -2586,11 +2588,16 @@ def test_preparation_rejects_unqualified_controls_before_store_and_client(
             if selection == "cache"
             else {"tier": "standard_only"}
         )
-    elif selection == "native":
+    elif selection.startswith("native"):
         config["prompt"] = {
             "structured_output": "native",
             "native_mechanism": "anthropic.messages.output_config.format",
         }
+        if selection != "native":
+            config["model"] = "claude-haiku-5-5"
+        if selection == "native_separate_explanations":
+            config["execution"]["explanations"] = True
+            config["prompt"]["output_order"] = "scores_first"
     elif selection in ("reasoning", "sampling", "tokens"):
         config["generation"] = {
             "reasoning": {"reasoning": {"effort": "low", "mode": "adaptive"}},

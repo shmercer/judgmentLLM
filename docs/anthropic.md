@@ -95,9 +95,29 @@ Unknown cache accounting prevents a fabricated precise cost report.
 ## Native Message Batches
 
 V3 `anthropic/messages` can prepare native Batch requests offline with cache
-`off` and locally validated text output. Public remote controls remain
-disabled. Batch has its own serving, collection and privacy evidence boundary.
-See [the Anthropic Batch route](native-batch.md#anthropic-messages-batch-m5-pr4).
+`off`. The `text` and `auto` output policies use the locally validated text
+schema. Explicit native output preparation for [#114](https://github.com/shmercer/judgmentllm/issues/114)
+supports `claude-haiku-5-5` and `claude-sonnet-5-5` in separate frozen runs.
+It accepts grouped or independent rubric scoring with optional explanations
+and `prompt.output_order: together`.
+
+Use the original [#39 study rubric, templates and synthetic responses](../examples/study-native/README.md).
+For a Batch copy of a study configuration, set `execution.mode: batch_native`,
+`execution.cache_policy: off`, and `strict_capabilities: false`, and omit
+`execution.tier` and `account_scope`. Set `prompt.structured_output: native`
+and `prompt.native_mechanism: anthropic.messages.output_config.format`.
+Omit optional reasoning, temperature and top-p. `templates preview --json`
+shows the canonical schema and native projection. `batch prepare` freezes the
+prompt and exact Messages request for each keyed member, with
+`output_config.format.type: json_schema` and `service_tier: standard_only`.
+Projection errors fail preparation. Local assessment validation still checks
+membership, labels and required explanations when synthetic results are replayed.
+
+Public remote controls remain disabled. Serving eligibility and provider schema
+enforcement are unverified for these study scopes. Cache OFF isolates the
+offline preparation check. Study cache eligibility remains open under
+[#57](https://github.com/shmercer/judgmentllm/issues/57). See
+[the Anthropic Batch route](native-batch.md#anthropic-messages-batch-m5-pr4).
 
 The private Batch carrier screens decoded assessment text for credential
 echoes in both capture modes. It discards cookie-setting headers and screens
