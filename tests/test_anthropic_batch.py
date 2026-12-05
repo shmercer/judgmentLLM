@@ -2056,6 +2056,8 @@ def test_public_remote_controls_fail_before_writer(tmp_path: Path) -> None:
         ):
             with pytest.raises(LifecycleError, match="remote controls are disabled"):
                 operate("001", store=store)
+        with pytest.raises(LifecycleError, match="remote controls are disabled"):
+            collect_batch("001", store=store, wait=True)
     assert {p: p.read_bytes() for p in store.rglob("*") if p.is_file()} == before
 
 
@@ -3106,6 +3108,43 @@ if action in ('bound-submit', 'bound-wait'):
             waiting=action == 'bound-wait', fault=fault,
         )))
     sys.exit(0)
+if action in ('credential-submit', 'credential-wait', 'credential-wait-other'):
+    import asyncio
+    from unittest.mock import patch
+    import httpx2
+    from judgmentllm.batch_models import BatchControlOptionsV1
+    from judgmentllm.execution.anthropic_batch import _run_bound_batch
+    from judgmentllm.persistence.repository import ReadOnlyRepository
+    from judgmentllm.providers.anthropic_batch import _CredentialGrant
+
+    service = Service(root / 'service.sqlite')
+    issuer = Service(root / 'other-service.sqlite') if action == 'credential-wait-other' else service
+    with ReadOnlyRepository(root / 'store', preserve_files=True) as repository:
+        digest = repository.get_manifest('001').artifact.sha256
+    enrolled_workspace, enrolled_tag = service.enrollment('001', digest)
+
+    def admit(run_id, digest):
+        enrollment = issuer.enrollment(run_id, digest)
+        if enrollment is None:
+            return None
+        workspace, tag = enrollment
+        return _CredentialGrant(tag, f'synthetic-anthropic-carrier-{workspace}-key')
+
+    async def respond(request):
+        assert request.headers.get_list('anthropic-workspace-id') == []
+        return await service.request(request, grant=('001', enrolled_workspace, enrolled_tag))
+
+    def transport(**options):
+        assert action != 'credential-wait-other'
+        assert options == {'trust_env': False, 'retries': 0}
+        return httpx2.MockTransport(respond)
+
+    with installed(service), patch.object(httpx2, 'AsyncHTTPTransport', transport):
+        print(asyncio.run(_run_bound_batch(
+            '001', root / 'store', admit, BatchControlOptionsV1(),
+            waiting=action != 'credential-submit', fault=fault,
+        )))
+    sys.exit(0)
 with installed(Service(root / 'service.sqlite')):
     result = {'submit': submit_batch, 'collect': collect_batch, 'resume': resume_batch, 'cancel': cancel_batch, 'poll': poll_batch}[action]('001', store=root / 'store', _fault=fault)
     print(result.model_dump_json())
@@ -3814,6 +3853,93 @@ def test_synthetic_carrier_refuses_named_job_owned_by_another_grant(
         assert [row[0] for row in header] == [404]
     assert _bound_fixture(service, store, waiting=True) == "ok"
     assert service.events().count(("GET", job + "/results")) == 1
+
+
+@pytest.mark.parametrize(
+    ("model", "capture"),
+    [("claude-haiku-5-5", "full"), ("claude-sonnet-5-5", "minimal")],
+)
+def test_native_study_models_recover_with_original_credential_and_no_workspace_header(
+    tmp_path: Path, model: str, capture: str
+) -> None:
+    config = write_case(tmp_path, capture=capture, count=3)
+    spec = json.loads(config.read_bytes())
+    spec["model"] = model
+    spec["prompt"] = {
+        "structured_output": "native",
+        "native_mechanism": "anthropic.messages.output_config.format",
+        "output_order": "together",
+    }
+    config.write_bytes(canonical_bytes(spec))
+    store = tmp_path / "store"
+    prepare_batch(config, store=store, run_id="001")
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    Service(tmp_path / "other-service.sqlite").enroll(store, "001", "alpha")
+
+    interrupted = child(tmp_path, "credential-submit", "after_batch_operation_receipt")
+    assert interrupted.returncode == 77, interrupted.stderr
+    assert service.events() == [("POST", BATCH_PATH)]
+    requests = json.loads(service.body())["requests"]
+    assert len(requests) == 3
+    for request in requests:
+        params = request["params"]
+        assert params["model"] == model
+        assert params["output_config"]["format"]["type"] == "json_schema"
+        assert not {"temperature", "top_p", "thinking"}.intersection(params)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        batch = repo.run_directory("001") / "batch"
+        (receipt,) = (batch / "operations").glob("*.json")
+        binding = batch / "carrier-binding.json"
+        assert not repo.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE kind='operation'"
+        ).fetchone()
+    named, bound = receipt.read_bytes(), binding.read_bytes()
+    assert json.loads(named)["remote_id"] == "msgbatch_1"
+    assert json.loads(bound)["carrier"] == "anthropic-credential"
+
+    wrong = child(tmp_path, "credential-wait-other")
+    assert wrong.returncode == 1 and "binding differs" in wrong.stderr
+    assert service.events() == [("POST", BATCH_PATH)]
+    rejected = json.dumps({"private": _BOUND_KEY})
+    service.set("wire_overrides", {"1": rejected})
+    collected = child(tmp_path, "credential-wait")
+    assert collected.returncode == 0 and collected.stdout.strip() == "partial", (
+        collected.stdout,
+        collected.stderr,
+    )
+    job = BATCH_PATH + "/msgbatch_1"
+    events = service.events()
+    assert [event for event in events if event[0] in ("POST", "GET")] == [
+        ("POST", BATCH_PATH),
+        ("GET", job),
+        ("GET", job),
+        ("GET", job + "/results"),
+        ("GET", job),
+    ]
+    replay = child(tmp_path, "credential-wait")
+    assert replay.returncode == 0 and replay.stdout.strip() == "partial", replay.stderr
+    assert service.events() == events
+    assert receipt.read_bytes() == named and binding.read_bytes() == bound
+    assert len(records(tmp_path, "kind='withheld'")) == 1
+    cursor = records(tmp_path, _SOURCE_CURSORS)[-1]
+    assert cursor["exhausted"] is True and cursor["position"] == 3
+    assert get_batch_status("001", store=store).batch.missing_members == 1
+    expected = {requests[0]["custom_id"], requests[2]["custom_id"]}
+    with ReadOnlyRepository(store) as repo:
+        members = member_receipts(repo)
+        assert {member.member_key for member in members} == expected
+        for member in members:
+            assert (member.usage.input_tokens, member.usage.output_tokens) == (7, 3)
+        results = tuple(repo.iter_results("001"))
+        assert len(results) == 4
+        item_ids: set[str] = set()
+        for result in results:
+            assert isinstance(result, RubricResult)
+            assert result.model == model and result.status == "complete"
+            item_ids.add(result.item_id)
+        assert item_ids == {"001", "003"}
+    assert_private(tmp_path, extra=(_BOUND_KEY.encode(), rejected.encode()))
 
 
 def test_synthetic_carrier_refuses_create_when_only_named_receipt_remains(
