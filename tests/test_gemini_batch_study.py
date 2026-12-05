@@ -13,11 +13,11 @@ import pytest
 from test_cli_lifecycle import control
 
 from judgmentllm.gemini_prompts import RenderedGeminiPromptV1
-from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.preparation import open_prepared_run
 from judgmentllm.study.definitions import SCENARIOS, configuration
 from judgmentllm.study.sources import archive
-from scripts.gemini_batch_fixture import Service
+from scripts.gemini_batch_fixture import INPUT, JOB, OUTPUT, Service
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "examples" / "study-native"
@@ -98,7 +98,10 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
     store = directory / "store"
     selection = ("--run", "001", "--store", str(store))
     service = Service(directory)
+    mixed_developer_file = scenario == "independent_explanations"
     service.set("model", f"models/{model}")
+    if mixed_developer_file:
+        service.set("developer_wire", True)
     explanation = SCENARIOS[scenario][2]
     count = 1 if scenario.startswith("grouped") else 12
 
@@ -200,11 +203,18 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
                 },
             }
         )
-    service.set("result", "".join(json.dumps(row) + "\n" for row in reversed(rows)))
+    result = "".join(json.dumps(row) + "\n" for row in reversed(rows))
+    original_operations = None
+    if mixed_developer_file:
+        accepted = installed_cli(directory, "results", "provenance", *selection)["data"]
+        original_operations = audit_file(accepted, "operations.jsonl").read_bytes()
+        assert service.calls() == ["start", "finalize", "input", "create"]
+        result = '{broken\n{"key":"foreign","response":{}}\n' + result
+    service.set("result", result)
     installed_cli(directory, "batch", "status", *selection, "--refresh")
     partial_cut = None
     if count > 1:
-        installed_cli(
+        collected = installed_cli(
             directory,
             "batch",
             "collect",
@@ -217,8 +227,21 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
         previous_path = audit_file(earlier, "results.jsonl")
         partial_cut = (previous_path, previous_path.read_bytes())
         assert [row["trait_id"] for row in jsonl(previous_path)] == list(groups[-1])
+        if mixed_developer_file:
+            assert collected["data"]["collection"]["codes"] == [
+                "file_digest_omitted",
+                "row_malformed",
+                "row_unknown_key",
+            ]
+            assert service.calls()[4:] == ["job", "job", "file", "media", "file", "job"]
 
-    installed_cli(directory, "batch", "resume", *selection)
+    installed_cli(
+        directory,
+        "batch",
+        "resume",
+        *selection,
+        expected=3 if mixed_developer_file else 0,
+    )
     report = installed_cli(directory, "results", "provenance", *selection)["data"]
     assert service.calls().count("start") == service.calls().count("create") == 1
     if partial_cut is not None:
@@ -230,6 +253,48 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
     assert len(members) == count
     evidence = {m["evidence"]["identity"]["attempt_id"]: m["evidence"] for m in members}
     assert len(evidence) == count
+    if original_operations is not None:
+        operations = audit_file(report, "operations.jsonl")
+        assert operations.read_bytes() == original_operations
+        (create,) = (
+            operation["receipt"]
+            for operation in jsonl(operations)
+            if operation["intent"]["kind"] == "create"
+        )
+        assert (create["remote_id"], create["model"], create["input"]["file"]) == (
+            JOB,
+            f"models/{model}",
+            INPUT,
+        )
+        assert create["input"]["sha256"] == bytes_digest(upload)
+        (job,) = jsonl(audit_file(report, "jobs.jsonl"))
+        assert (job["remote_id"], job["submission_id"]) == (JOB, create["instance_id"])
+        controls = jsonl(audit_file(report, "controls.jsonl"))
+        (eof,) = (
+            fact["record"]
+            for fact in controls
+            if fact["record"].get("record_type") == "gemini_batch_eof_v1"
+        )
+        binding = eof["binding"]
+        assert binding["name"] == OUTPUT and binding["size"] == len(result.encode())
+        assert binding["create_sha256"] == bytes_digest(canonical_bytes(create))
+        assert binding["submission_id"] == create["instance_id"]
+        (status,) = (
+            fact["record"]
+            for fact in controls
+            if fact["kind"] == "status"
+            and fact["receipt_sha256"] == binding["status_sha256"]
+        )
+        assert (status["remote_id"], status["input_file"], status["output_file"]) == (
+            JOB,
+            INPUT,
+            OUTPUT,
+        )
+        assert [row["key"] for row in eof["rows"]] == list(reversed(keys))
+        assert {
+            (member["identity"]["submission_id"], member["source_id"])
+            for member in evidence.values()
+        } == {(create["instance_id"], binding["source_id"])}
     for row in results:
         label = labels[row["trait_id"]]
         assert row["item_id"] == "essay_demo_001" and row["run_id"] == "001"

@@ -20,11 +20,12 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from httpx2 import AsyncByteStream, MockTransport, Request, Response
+from httpx2._transports.default import AsyncResponseStream
 
 from judgmentllm import native_batch
 from judgmentllm._gemini_batch_wire import CancellationSafeStream
 from judgmentllm.batch_models import GeminiBatchExecutionContextV1
-from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+from judgmentllm.providers.gemini_batch import FIXTURE_KEY, GeminiBatchAdapter
 
 ORIGIN = "https://gemini-batch.invalid"
 INPUT = "files/Synthetic_Input"
@@ -33,6 +34,10 @@ JOB = "batches/Synthetic_Job"
 MODEL = "models/synthetic-batch"
 SESSION = ORIGIN + "/upload-fixture/private-session-marker"
 PRIVATE = "provider-error-private-sentinel"
+HOST = "https://generativelanguage.googleapis.com"
+SESSION_ID = "synthetic_private_upload_token"
+UPLOAD = f"{HOST}/upload/v1beta/files?upload_id={SESSION_ID}&upload_protocol=resumable"
+MEDIA = f"{HOST}/download/v1beta/{OUTPUT}:download?alt=media"
 
 
 class Parts(AsyncByteStream, CancellationSafeStream):
@@ -285,10 +290,47 @@ def shard_resource(name: str, slot: int) -> str:
     return name if slot == 0 else f"{name}_{slot}"
 
 
+async def developer_exchange(service: Service, key: str, request: Request) -> Response:
+    # The terminal fixture ledger counts physical dispatches independently.
+    url = str(request.url)
+    assert url.startswith(HOST + "/")
+    assert request.headers.get_list("x-goog-api-key") == [key]
+    assert "authorization" not in request.headers
+    assert request.headers.get_list("accept-encoding") == ["identity"]
+    assert not {"project", "workspace", "key"} & set(request.url.params)
+    assert not {"x-goog-user-project", "x-goog-project", "x-goog-workspace"} & set(
+        request.headers
+    )
+    path = SESSION if url == UPLOAD else ORIGIN + url.removeprefix(HOST)
+    if ":download" in url:
+        assert url == MEDIA
+        path = f"{ORIGIN}/v1beta/{OUTPUT}:download?alt=media"
+    response = await service.request(
+        Request(request.method, path, headers=request.headers, content=request.content)
+    )
+    if response.headers.get("x-goog-upload-url") == SESSION:
+        response.headers["x-goog-upload-url"] = UPLOAD
+    if (
+        url == MEDIA
+        and "content-length" not in response.headers
+        and "connection" not in response.headers
+    ):
+        response.headers["Transfer-Encoding"] = "chunked"
+    assert isinstance(response.stream, AsyncByteStream)
+    response.stream = AsyncResponseStream(response.stream)
+    return response
+
+
 @contextmanager
-def installed(service: Service) -> Generator[None]:
+def installed(service: Service, *, developer_wire: bool = False) -> Generator[None]:
+    async def developer_request(request: Request) -> Response:
+        return await developer_exchange(service, FIXTURE_KEY, request)
+
     def adapter(context: GeminiBatchExecutionContextV1) -> GeminiBatchAdapter:
-        return GeminiBatchAdapter(context, transport=MockTransport(service.request))
+        handler = developer_request if developer_wire else service.request
+        return GeminiBatchAdapter(
+            context, transport=MockTransport(handler), developer_wire=developer_wire
+        )
 
     def denied(*_args: object, **_kwargs: object) -> Any:
         raise AssertionError("Gemini Batch fixture attempted external I/O")
@@ -511,7 +553,7 @@ def main() -> None:
         verify_older_reader(root, Path(arguments[0]))
         return
     service = Service(root)
-    with installed(service):
+    with installed(service, developer_wire=service.get("developer_wire") is True):
         if command == "cli":
             console, *options = arguments
             sys.argv = [console, *options]
