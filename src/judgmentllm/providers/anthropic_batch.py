@@ -185,6 +185,7 @@ class AnthropicBatchAdapter:
         fixture_transport: object | None = None,
         fixture_workspace: _FixtureWorkspace | None = None,
         _credential_grant: _CredentialGrant | None = None,
+        _fixture_result_limits: tuple[int, int] | None = None,
     ) -> None:
         if _credential_grant is not None:
             if fixture_workspace is not None:
@@ -197,6 +198,10 @@ class AnthropicBatchAdapter:
                         "Anthropic Batch credential fixture requires MockTransport"
                     )
         self._context = context
+        self.max_record_bytes, self.max_source_bytes = _fixture_result_limits or (
+            context.limits.max_record_bytes,
+            context.max_source_bytes,
+        )
         self._fixture_transport = fixture_transport
         self._credential_grant = _credential_grant
         self._key = (
@@ -618,7 +623,7 @@ class AnthropicBatchAdapter:
                 )
             if call.stage == "results_content" and response.status_code == 200:
                 self._bound_stream(
-                    http, response, self._context.max_source_bytes, buffered
+                    http, response, self.max_source_bytes, buffered, require_stream=True
                 )
                 streaming = True
                 return response
@@ -724,7 +729,13 @@ class AnthropicBatchAdapter:
                             raise
 
     def _bound_stream(
-        self, http: Any, response: Any, limit: int, buffered: int | None
+        self,
+        http: Any,
+        response: Any,
+        limit: int,
+        buffered: int | None,
+        *,
+        require_stream: bool = False,
     ) -> None:
         length = response.headers.get_list("content-length")
         transfer = [
@@ -747,7 +758,7 @@ class AnthropicBatchAdapter:
                 raise SourceError("source_limit")
             if expected is not None and expected != buffered:
                 raise SourceError("source_framing")
-            if limit != CONTROL_BYTES:
+            if require_stream:
                 raise SourceError("source_framing")
             return
         if expected is not None and expected > limit:

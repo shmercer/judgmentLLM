@@ -395,7 +395,9 @@ class Service:
 
 
 @contextmanager
-def installed(service: Service) -> Generator[None, None, None]:
+def installed(
+    service: Service, *, admit_legacy: bool = True
+) -> Generator[None, None, None]:
     stdlib_socketpair = socket.socketpair
     original_connect = socket.socket.connect
     socketpair_code = (
@@ -463,7 +465,9 @@ def installed(service: Service) -> Generator[None, None, None]:
         else nullcontext()
     )
     with (
-        patch.object(native_batch, "_admit_anthropic_fixture", adapter),
+        patch.object(native_batch, "_admit_anthropic_fixture", adapter)
+        if admit_legacy
+        else nullcontext(),
         pair_patch,
         patch.object(socket, "getaddrinfo", no_network),
         patch.object(socket, "create_connection", no_network),

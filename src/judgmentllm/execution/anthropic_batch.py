@@ -1189,10 +1189,7 @@ class AnthropicBatchSession(BatchSession):
                     break
                 for index, part in enumerate(chunk.split(b"\n")):
                     if index:
-                        if (
-                            len(buffer)
-                            >= self.manifest.batch_context.limits.max_record_bytes
-                        ):
+                        if len(buffer) >= self.adapter.max_record_bytes:
                             raise SourceError("source_framing")
                         process(bytes(buffer), terminated=True)
                         buffer.clear()
@@ -1203,10 +1200,7 @@ class AnthropicBatchSession(BatchSession):
                         ):
                             close_code = "row_quota"
                             return
-                    if (
-                        len(buffer) + len(part)
-                        > self.manifest.batch_context.limits.max_record_bytes
-                    ):
+                    if len(buffer) + len(part) > self.adapter.max_record_bytes:
                         raise SourceError("source_framing")
                     buffer.extend(part)
         except SourceError:
@@ -1692,11 +1686,38 @@ async def _run_bound_batch(
     approving: bool = False,
     fault: Fault | None = None,
 ) -> Literal["ok", "partial", "error"]:
+    result = await _run_bound_control(
+        run_id,
+        root,
+        grant,
+        InvocationBudget(options, waiting=waiting),
+        approving=approving,
+        fault=fault,
+    )
+    return result.outcome
+
+
+@dataclass(frozen=True, slots=True)
+class BoundBatchOutcome:
+    outcome: Literal["ok", "partial", "error"]
+    selection_pending: bool = False
+    collection_budget_unfit: bool = False
+
+
+async def _run_bound_control(
+    run_id: str,
+    root: Path,
+    grant: FixtureServiceGrant | _CredentialAdmission | StudyBatchFixtureAdmission,
+    budget: InvocationBudget,
+    *,
+    approving: bool,
+    fault: Fault | None,
+) -> BoundBatchOutcome:
     """Only an admitted, sealed single-shard create or receipt-first wait."""
+    waiting = budget.waiting
     study = grant if isinstance(grant, StudyBatchFixtureAdmission) else None
     if approving and (study is None or waiting):
         raise IntegrityError("Anthropic Batch approval requires the study fixture")
-    budget = InvocationBudget(options, waiting=waiting)
     ownership: _FixtureOwnership | None = None
     approval: StudyBatchApprovalV1 | None = None
     try:
@@ -1718,7 +1739,9 @@ async def _run_bound_batch(
             if isinstance(grant, StudyBatchFixtureAdmission):
                 manifest = _carrier_manifest(inspection, run_id)
                 shard, batch_remote_id = _fixture_shard(inspection, manifest)
-                scope = grant.scope(inspection, manifest, verify_originals=not waiting)
+                scope = grant.scope(
+                    inspection, manifest, shard, verify_originals=not waiting
+                )
                 store = ArtifactStore(inspection.run_directory(run_id), create=False)
                 if approving and store.reference_path(_FIXTURE_BINDING).exists():
                     raise IntegrityError(
@@ -1747,7 +1770,7 @@ async def _run_bound_batch(
                 )
                 if create is not None:
                     if create.receipt is None:
-                        return "partial"
+                        return BoundBatchOutcome("partial")
                     assert retained is not None
                     expected = _StudyCreateBinding.for_create(
                         bytes_digest(canonical_bytes(retained)),
@@ -1773,12 +1796,15 @@ async def _run_bound_batch(
                             raise IntegrityError(
                                 "Anthropic study Batch approval requires an active run"
                             )
-                        return "partial"
+                        return BoundBatchOutcome("partial")
 
                 require_sdk()
                 budget.read_ready()
                 record, credential = grant.resolve_approval(scope, prior)
-                if grant.scope(inspection, manifest, verify_originals=False) != scope:
+                if (
+                    grant.scope(inspection, manifest, shard, verify_originals=False)
+                    != scope
+                ):
                     raise IntegrityError(
                         "Anthropic study Batch approval scope changed under the run lock"
                     )
@@ -1787,10 +1813,16 @@ async def _run_bound_batch(
                     binding = _study_binding(run_id, grant.seal, record)
                 else:
                     binding = retained
+                policy = grant.policy
                 adapter = AnthropicBatchAdapter(
                     manifest.batch_context,
                     fixture_transport=grant.transport,
                     _credential_grant=credential,
+                    _fixture_result_limits=(
+                        (policy.max_result_record_bytes, policy.max_result_source_bytes)
+                        if policy is not None
+                        else None
+                    ),
                 )
                 if create is not None:
                     assert create.receipt is not None
@@ -1834,7 +1866,7 @@ async def _run_bound_batch(
                 )
 
         if create is not None and create.receipt is None:
-            return "partial"
+            return BoundBatchOutcome("partial")
         if study is None:
             require_sdk()
         budget.read_ready()
@@ -1878,7 +1910,7 @@ async def _run_bound_batch(
                         run_id, session.token
                     ):
                         register(session.repository, run_id, anchor)
-                    return "ok"
+                    return BoundBatchOutcome("ok")
                 if create is None:
                     if not bound:
                         put(
@@ -1892,7 +1924,7 @@ async def _run_bound_batch(
                         # Runtime setup can fail without consuming the create.
                         await adapter._execution_client()  # pyright: ignore[reportPrivateUsage]
                     await session.submit()
-                    return (
+                    return BoundBatchOutcome(
                         "ok"
                         if session.accepted_submission(shard.shard_id)
                         else "partial"
@@ -1919,10 +1951,18 @@ async def _run_bound_batch(
                         session.repository, run_id, manifest.batch_shard_count
                     ).recovery_required
                 ):
-                    return "partial"
-                return outcome
+                    outcome = "partial"
+                if (
+                    study is not None
+                    and study.policy is not None
+                    and outcome != "partial"
+                ):
+                    session.finish()
+                return BoundBatchOutcome(
+                    outcome, session.selection_pending, session.collection_budget_unfit
+                )
             except BatchEvidenceWithheld:
-                return "partial"
+                return BoundBatchOutcome("partial")
             except asyncio.CancelledError as error:
                 if waiting:
                     budget.latch_wait_cancellation(error)
@@ -1932,7 +1972,7 @@ async def _run_bound_batch(
             finally:
                 await _close_fixture_adapter(session)
     except (BudgetExhausted, TimeoutError):
-        return "partial"
+        return BoundBatchOutcome("partial")
     finally:
         if ownership is not None:
             ownership.release()

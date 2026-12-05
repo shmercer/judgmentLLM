@@ -704,6 +704,41 @@ to set a lower positive limit. Pending work returns exit 3 and can be collected
 again from the same store. Durable integrity or collection failures return exit
 1. [Wait and collection contract](native-batch.md#wait-for-accepted-jobs).
 
+## Anthropic Messages Batch study admission
+
+The installed CLI exposes the following sequence to the synthetic admission
+harness. Ordinary installations reject study approval and sealed execution
+before credential lookup or provider transport. V14 preparation, local status
+and exports are available through the usual commands.
+
+```bash
+judgmentllm batch prepare --config FILE --run ID --store STORE --json
+judgmentllm batch approve-anthropic-submit --run ID --store STORE \
+  --manifest-sha256 SHA256 --credential-selector provider=anthropic --json
+judgmentllm batch submit --run ID --store STORE --anthropic-study-seal SHA256 --json
+judgmentllm batch collect --run ID --store STORE --anthropic-study-seal SHA256 --wait --json
+```
+
+The scope requires the exact SHA-256 of the V14 manifest in a private Linux
+store and an original native rubric configuration with an explicit
+`generation.max_output_tokens`. Approval returns the version-1 control envelope
+with `data.approved: true` and sends no request. The synthetic issuer supplies
+the exact job's bounds and selects only the original approved credential.
+Credential-scoped routing omits the workspace header. An independently
+approved workspace-header route supplies the exact ID in memory. Keep
+`ANTHROPIC_API_KEY` unset and invoke the console directly.
+
+`batch collect` without wait and `batch resume` perform at most one polling
+round and collect at most one source. They can repair projection from the
+original receipt. Unknown acceptance returns exit 3 without lookup, listing,
+or a new create. Submit after a durable intent is rejected. A pending collection
+returns exit 3 and may be reopened in a fresh process with the same seal.
+The wait deadline includes preflight, and settled collection updates the
+durable run status.
+Refresh, remote cancel, scientific retry, config and frozen-source overrides
+are outside this admission scope.
+[Anthropic Batch policy and production gate](native-batch.md#submission-cancellation-and-recovery)
+
 ## Gemini Developer Batch execution intent
 
 `batch prepare --enable-remote --config FILE --store STORE --run ID` seals a

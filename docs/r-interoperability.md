@@ -838,6 +838,11 @@ IDs, outcome and usage provenance, capture differences and the immutable
 earlier cut. The installed gate retains the current 240-second wrapper deadline. The independent R consumer also reads the same Python-generated
 exports in focused tests. [Anthropic acceptance contract](native-batch.md#anthropic-messages-batch-m5-pr4).
 
+The Anthropic study admission regression also feeds audit 3 exports from
+fresh installed CLI approval, submit and wait processes into this R consumer.
+It checks full-capture Haiku 5.5 and minimal-capture Sonnet 5.5 using the
+synthetic study policy and pinned SDK transport.
+
 ## Gemini Developer Batch synthetic acceptance
 
 The installed CLI/R lifecycle check includes grouped full-capture and

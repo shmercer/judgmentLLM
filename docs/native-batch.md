@@ -344,11 +344,33 @@ acceptance is still unknown, recovery returns partial without resolving a
 credential. A projected acceptance needs its named receipt to reopen for
 study collection.
 
-The fixture uses the locked SDK and exact mock transport. It omits the workspace
-header only when the fixture explicitly supplies credential-scoped routing. A
-workspace-header grant uses the exact approved workspace ID. Public remote
-controls remain fail-closed. Actual credential routing and the exact model's
-single-shard output, account and spend bounds still require independent review.
+The installed study CLI exercises this binding with the locked SDK and
+MockTransport. Its local fixture policy binds one job, exact provider,
+endpoint and model, routing, local capture, request count and body bytes,
+explicit per-member output tokens, result record and aggregate source bytes,
+and approved versus independently bounded spend and provider retention. The
+scope digest commits to this policy, so a changed policy cannot admit an
+existing approval. The byte limits also bound the actual framed result
+transfer and ingestion. The fixture omits the workspace header when the
+approved credential supplies scope. A workspace-header grant uses the exact
+approved workspace ID in memory. The create receipt authorizes bounded
+`collect`, `collect --wait`, and recovery-only `resume`.
+[Installed CLI contract](cli-spec.md#anthropic-messages-batch-study-admission)
+
+To verify a locally built wheel, set `JUDGMENTLLM_TEST_WHEEL_PYTHON` to the
+interpreter in its non-editable installation and run
+`tests/test_anthropic_study_batch_cli.py`. The fixture starts the installed
+console from fresh processes outside the checkout and uses a separate
+synthetic service ledger. The R cases require actual Rscript and jsonlite.
+
+Production dispatch remains closed. A production decision needs an independent
+Batch-specific issuer that can attest the exact selected item's account and
+routing, both models' eligibility for native output in Messages Batch, a price
+and input/output accounting basis for the approved single-job spend ceiling,
+and the framed output and provider retention bounds under that account.
+It must explicitly authorize the single create and receipt-backed reads.
+The study's synchronous pilot consent, a provider-only credential lookup,
+or a Batch processing expiry timestamp supplies none of this authority.
 
 An `ended` response with no URL can become ready. The immutable ready record
 pins the sealed shard, accepted create, job ID, creation/expiry/end timestamps,
