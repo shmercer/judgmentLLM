@@ -463,18 +463,14 @@ class GeminiBatchSession(BatchSession):
             selected: GeminiBatchKeyringItemV1 | None,
         ) -> tuple[GeminiBatchKeyringItemV1, str]:
             check_owner()
-            try:
-                from judgmentllm.keyring import KeyringError, _gemini_batch_key  # pyright: ignore[reportPrivateUsage]
-            except ModuleNotFoundError as error:
-                if error.name != "judgmentllm.keyring":
-                    raise
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "Gemini Batch requires the checkout key-safe runner",
-                ) from None
+            from judgmentllm._gemini_batch_keyring import (
+                GeminiBatchKeyringError,
+                _gemini_batch_key,  # pyright: ignore[reportPrivateUsage]
+            )
+
             try:
                 item, key = _gemini_batch_key(selected)
-            except KeyringError as error:
+            except GeminiBatchKeyringError as error:
                 raise LifecycleError("validation", str(error)) from None
             check_owner()
             if not re.fullmatch(r"[A-Za-z0-9_.-]{20,512}", key) or key == FIXTURE_KEY:

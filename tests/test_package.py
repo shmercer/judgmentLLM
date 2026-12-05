@@ -59,11 +59,43 @@ def test_core_dependencies_match_contract() -> None:
 
 def test_distribution_exposes_requested_extras() -> None:
     extras = metadata.metadata("judgmentllm").get_all("Provides-Extra")
-    assert set(extras or []) == set(FEATURE_DEPENDENCIES) | {"all", "openai-cache"}
+    assert set(extras or []) == set(FEATURE_DEPENDENCIES) | {
+        "all",
+        "openai-cache",
+        "gemini-batch-keyring",
+    }
     assert extra_requirements("openai-cache") == {
         ("openai", "==3.42.1"),
         ("tiktoken", "==0.14.0"),
     }
+
+
+def test_sealed_gemini_runtime_dependencies_are_linux_opt_in() -> None:
+    requirements = metadata.requires("judgmentllm")
+    assert requirements is not None
+    runtime = {
+        requirement.name.lower(): requirement
+        for value in requirements
+        if (requirement := Requirement(value)).name.lower()
+        in {"httpx2", "jeepney", "secretstorage"}
+    }
+    assert {name: str(req.specifier) for name, req in runtime.items()} == {
+        "httpx2": "==2.16.0",
+        "jeepney": "==0.9.0",
+        "secretstorage": "==3.5.0",
+    }
+    for requirement in runtime.values():
+        marker = requirement.marker
+        assert marker is not None
+        assert marker.evaluate(
+            {"sys_platform": "linux", "extra": "gemini-batch-keyring"}
+        )
+        assert not marker.evaluate({"sys_platform": "linux", "extra": ""})
+        assert not marker.evaluate({"sys_platform": "linux", "extra": "all"})
+        for platform in ("darwin", "win32"):
+            assert not marker.evaluate(
+                {"sys_platform": platform, "extra": "gemini-batch-keyring"}
+            )
 
 
 @pytest.mark.parametrize("extra", FEATURE_DEPENDENCIES)

@@ -240,9 +240,21 @@ assert any(path.name == "LICENSE" for path in distribution.files or [])
 entries = list(metadata.entry_points(group="console_scripts", name="judgmentllm"))
 assert len(entries) == 1 and callable(entries[0].load())
 assert "judgmentllm.keyring" not in sys.modules
+assert "judgmentllm._gemini_batch_keyring" not in sys.modules
+from judgmentllm.native_batch import get_batch_status, prepare_batch
+gemini_document = dict(json.loads(Path("run.json").read_text(encoding="utf-8")),
+    schema_version=3, provider="gemini", endpoint="models.generate_content",
+    model="synthetic-batch", prompt={"structured_output":"text"},
+    execution={"mode":"batch_native"})
+Path("gemini-batch.json").write_text(json.dumps(gemini_document), encoding="utf-8")
+prepare_batch("gemini-batch.json", store="gemini-registry", run_id="001", enable_remote=True)
+status = get_batch_status("001", store="gemini-registry")
+assert status.run_id == "001" and status.batch.accepted_jobs == 0
+assert json.loads(Path(status.artifacts["manifest"]).read_text(encoding="utf-8"))["schema_version"] == 16
+assert "judgmentllm._gemini_batch_keyring" not in sys.modules
 for name in (
     "openai", "anthropic", "google-genai", "together", "ollama",
-    "typesafe-sdk", "pyarrow", "fastapi", "uvicorn",
+    "typesafe-sdk", "pyarrow", "fastapi", "uvicorn", "httpx2", "jeepney", "secretstorage",
 ):
     try:
         metadata.distribution(name)

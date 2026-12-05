@@ -40,7 +40,17 @@ The first public Python/CLI alpha retains its separate
 
 ### Gate A: begin R package engineering
 
-Pin the exact reviewed wheel built from a merged backend revision. Record the full source commit SHA, wheel filename and SHA-256, and the supported public contract and schema versions used by the wrapper. Check the installed executable offline against that pin and the required typed RunSpec versions, CLI commands and JSON response shapes, and normalized JSONL/R-friendly CSV and relevant audit schemas. Use existing strict R/jsonlite interoperability evidence for the supported workflows, including durable status/resume. For example, reopening Gemini V16 runs requires a V16-aware binary. The package version and CLI envelope version alone cannot establish support for that contract. Gate A covers offline R engineering with synthetic data. See the [Gemini V16 compatibility boundary](native-batch.md#gemini-developer-batch-synthetic-lifecycle).
+Pin the exact reviewed wheel built from a merged backend revision. Record the full source commit SHA, wheel filename and SHA-256, and the supported public contract and schema versions used by the wrapper. Check the installed executable offline against that pin and the required typed RunSpec versions, CLI commands and JSON response shapes, and normalized JSONL/R-friendly CSV and relevant audit schemas. Use existing strict R/jsonlite interoperability evidence for the supported workflows, including durable status/resume. Reopening Gemini V16 runs requires a V16-aware binary. The package version and CLI envelope version alone cannot establish support for that contract. Gate A covers offline R engineering with synthetic data. See the [Gemini V16 compatibility boundary](native-batch.md#gemini-developer-batch-synthetic-lifecycle).
+
+For [#129](https://github.com/shmercer/judgmentLLM/issues/129) and
+[rubricLLM #35](https://github.com/shmercer/rubricLLM/issues/35), record two
+checks against the pinned wheel. Verify V16 preparation and plain `batch status`
+with credentials and optional runtimes absent. Verify sealed controls on Linux
+through the backend's opt-in GNOME Keyring path with synthetic fixtures. Under
+separate live authorization, the operator records the original approval in the
+backend. The R wrapper calls the documented sealed controls with the exact
+store, run and manifest SHA-256, and lets the backend resolve the originally
+selected item and receipt. See the [installed CLI contract](cli-spec.md#gemini-developer-batch-execution-intent).
 
 ### Gate B: approve production study scoring
 

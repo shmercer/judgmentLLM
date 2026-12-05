@@ -216,6 +216,7 @@ def test_invalid_selection_and_cli_arguments_never_lookup(
     for argv in (
         ["--provider", "openai"],
         ["--provider", "openai", "--", "study", "execute", "--keyring-provider=openai"],
+        ["--provider", "openai", "--", "judgmentllm", "batch", "approve-gemini-submit"],
     ):
         with pytest.raises(SystemExit) as stopped:
             keyring.main(argv)

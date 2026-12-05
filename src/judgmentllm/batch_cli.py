@@ -1,7 +1,7 @@
 """Thin native-batch commands; all orchestration lives in public Python services."""
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 
@@ -13,9 +13,12 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.cli_controls import LifecycleGroup, perform
 from judgmentllm.config import load_run_spec
+from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
+from judgmentllm.models import StrictModel
 from judgmentllm.native_batch import (
     BatchContinuationV1,
+    _approve_gemini_keyring_submit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
     get_batch_status,
@@ -24,6 +27,11 @@ from judgmentllm.native_batch import (
     resume_batch,
     submit_batch,
 )
+
+
+class _GeminiSubmitApproval(StrictModel):
+    run_id: str
+    approved: Literal[True] = True
 
 
 def register_commands(app: typer.Typer) -> None:
@@ -62,6 +70,32 @@ def register_commands(app: typer.Typer) -> None:
                 )
                 if _mock_supplied(ctx)
                 else None,
+            )
+        )
+
+    @group.command(
+        "approve-gemini-submit",
+        help="Record owner approval for one sealed Gemini V16 submit using Linux GNOME Keyring.",
+    )
+    def approve_gemini_submit(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option()],
+        manifest_sha256: Annotated[str, typer.Option()],
+        credential_selector: Annotated[
+            str, typer.Option(metavar=GEMINI_BATCH_CREDENTIAL_SELECTOR)
+        ],
+        config: Annotated[Path | None, typer.Option("--config")] = None,
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        perform(
+            lambda: _GeminiSubmitApproval(
+                run_id=_approve_gemini_keyring_submit(
+                    run,
+                    store=store,
+                    seal=manifest_sha256,
+                    selector=credential_selector,
+                    config=config,
+                )
             )
         )
 

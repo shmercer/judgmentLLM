@@ -655,8 +655,8 @@ async def _control_gemini(
 
 def _approve_gemini_keyring_submit(  # pyright: ignore[reportUnusedFunction]
     run_id: str, *, store: Path, seal: str, selector: str, config: Path | None = None
-) -> None:
-    """Record local owner approval through the checkout runner."""
+) -> str:
+    """Record local owner approval and return the approved run ID."""
     from judgmentllm.execution.gemini_batch import GeminiBatchSession
     from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
 
@@ -705,6 +705,7 @@ def _approve_gemini_keyring_submit(  # pyright: ignore[reportUnusedFunction]
             raise LifecycleError(
                 "execution", "Gemini Batch approval did not complete"
             ) from None
+    return identifier
 
 
 async def asubmit_batch(

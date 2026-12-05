@@ -198,6 +198,7 @@ def audit(source: Path, output: Path) -> dict[str, Any]:
     (entry,) = (n for n in first if n.endswith(".dist-info/entry_points.txt"))
     assert b"judgmentllm = judgmentllm.cli:app" in first[entry]
     assert b"judgmentllm-keyring" not in first[entry]
+    assert "judgmentllm/_gemini_batch_keyring.py" in first
     assert "judgmentllm/keyring.py" not in first
     assert "src/judgmentllm/keyring.py" not in source_files
     assert tomllib.loads(source_files["pyproject.toml"].decode())["project"][
