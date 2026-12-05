@@ -21,8 +21,7 @@ from typing import Literal
 import httpx2
 import pytest
 from batch_clock import batch_clock
-from httpx2 import AsyncByteStream, MockTransport, ReadError, Request, Response
-from httpx2._transports.default import AsyncResponseStream
+from httpx2 import MockTransport, ReadError, Request, Response
 from test_gemini_batch import facts
 from typer.testing import CliRunner
 
@@ -47,53 +46,20 @@ from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.providers.gemini_batch import FIXTURE_KEY, GeminiBatchAdapter
 from judgmentllm.study.execution import CredentialBinding
 from scripts.gemini_batch_fixture import (
+    HOST,
     MODEL,
-    ORIGIN,
     OUTPUT,
-    SESSION,
+    SESSION_ID,
+    UPLOAD,
     Parts,
     Service,
+    developer_exchange,
     write_case,
 )
 
-HOST = "https://generativelanguage.googleapis.com"
-SESSION_ID = "synthetic_private_upload_token"
-UPLOAD = f"{HOST}/upload/v1beta/files?upload_id={SESSION_ID}&upload_protocol=resumable"
-MEDIA = f"{HOST}/download/v1beta/{OUTPUT}:download?alt=media"
 KEY = FIXTURE_KEY
 PROJECT = "synthetic-developer-project"
 LIVE_KEY = "synthetic-keyring-developer-key-12345"
-
-
-async def developer_exchange(service: Service, key: str, request: Request) -> Response:
-    # The terminal fixture ledger counts physical dispatches independently.
-    url = str(request.url)
-    assert url.startswith(HOST + "/")
-    assert request.headers.get_list("x-goog-api-key") == [key]
-    assert "authorization" not in request.headers
-    assert request.headers.get_list("accept-encoding") == ["identity"]
-    assert not {"project", "workspace", "key"} & set(request.url.params)
-    assert not {"x-goog-user-project", "x-goog-project", "x-goog-workspace"} & set(
-        request.headers
-    )
-    path = SESSION if url == UPLOAD else ORIGIN + url.removeprefix(HOST)
-    if ":download" in url:
-        assert url == MEDIA
-        path = f"{ORIGIN}/v1beta/{OUTPUT}:download?alt=media"
-    response = await service.request(
-        Request(request.method, path, headers=request.headers, content=request.content)
-    )
-    if response.headers.get("x-goog-upload-url") == SESSION:
-        response.headers["x-goog-upload-url"] = UPLOAD
-    if (
-        url == MEDIA
-        and "content-length" not in response.headers
-        and "connection" not in response.headers
-    ):
-        response.headers["Transfer-Encoding"] = "chunked"
-    assert isinstance(response.stream, AsyncByteStream)
-    response.stream = AsyncResponseStream(response.stream)
-    return response
 
 
 @pytest.fixture
