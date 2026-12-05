@@ -257,7 +257,7 @@ qualification and served-tier evidence are documented in [service tiers](service
 
 ## Generative native Batch (M5 PR3)
 
-Responses and Chat Completions have separate native Batch adapter scopes. Use V3 `batch_native`, cache OFF, no tier and no bulk limits; native output authority remains unqualified. SDK 3.42.1 is checked before credentials/wire work. Exact per-row bodies include `store=false`; Batch Files still have provider retention and explicit 30-day expiry. [Limits, no-resubmission recovery, privacy and later live gates](native-batch.md#openai-generative-batch-m5-pr3).
+Responses and Chat Completions have separate native Batch adapter scopes. Use V3 `batch_native`, with cache OFF by default, no tier and no bulk limits. Native output authority remains unqualified. SDK 3.42.1 is checked before credentials/wire work. Exact per-row bodies include `store=false`. Batch Files still have provider retention and explicit 30-day expiry. [Limits, no-resubmission recovery, privacy and later live gates](native-batch.md#openai-generative-batch-m5-pr3).
 
 ### Responses native schema study slice
 
@@ -281,3 +281,8 @@ The installed synthetic lifecycle exercises the existing OpenAI Batch controls,
 including recovery of the original job after a lost create acknowledgment,
 keyed partial collection and one usage observation per physical request.
 Provider serving eligibility, enforcement, and live qualification remain open.
+
+Both exact Responses models also support offline explicit-cache preparation
+with the study breakpoint after the native output instructions. Revision-3
+Batch seals require separate qualification before remote control.
+[Explicit-cache preparation](prompt-caching.md#openai-responses-native-batch-preparation)

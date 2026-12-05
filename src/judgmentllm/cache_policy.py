@@ -22,6 +22,10 @@ def _version(value: object) -> object:
 CachePolicyVersion = Annotated[Literal[1, 2, 3], BeforeValidator(_version)]
 CacheAnchor = Literal["assessment", "exemplar", "output_instructions"]
 OPENAI_EXPLICIT_ROUTE = ("openai", "responses", "gpt-6-luna")
+OPENAI_RESPONSES_BATCH_NATIVE_MODELS = frozenset({"gpt-6-luna", "gpt-6.1-terra"})
+OPENAI_EXPLICIT_BATCH_ROUTES = frozenset(
+    ("openai", "responses", model) for model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+)
 OPENAI_CACHE_MECHANISM = "openai.responses.text.format"
 OPENAI_CACHE_TTL = "30m"
 
@@ -40,6 +44,9 @@ class CacheBreakpoint(StrictModel):
         if (self.after == "exemplar") != (self.exemplar_id is not None):
             raise ValueError("exactly exemplar breakpoints require exemplar_id")
         return self
+
+
+OPENAI_BATCH_CACHE_BREAKPOINTS = (CacheBreakpoint(after="output_instructions"),)
 
 
 # Exact documented scopes, independently exercised through the pinned SDK.
@@ -73,14 +80,19 @@ def validate_openai_off(scope: object) -> None:
         )
 
 
-def validate_openai_explicit_scope(scope: object) -> None:
+def validate_openai_explicit_scope(scope: object, *, batch: bool = False) -> None:
     """Offline compatibility only. This check supplies no serving authority."""
     from judgmentllm.native_schema import NativeProjectionScopeV1
 
+    routes = OPENAI_EXPLICIT_BATCH_ROUTES if batch else (OPENAI_EXPLICIT_ROUTE,)
     if not isinstance(scope, NativeProjectionScopeV1) or (
-        (scope.provider, scope.endpoint, scope.model) != OPENAI_EXPLICIT_ROUTE
+        (scope.provider, scope.endpoint, scope.model) not in routes
         or scope.model_scope != "exact"
         or (scope.sdk_package, scope.sdk_version, scope.api_version)
         != ("openai", "3.42.1", None)
     ):
+        if batch:
+            raise ValueError(
+                "explicit Batch caching requires exact Luna or Terra Responses SDK 3.42.1"
+            )
         raise ValueError("explicit caching requires exact Luna Responses SDK 3.42.1")

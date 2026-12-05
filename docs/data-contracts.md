@@ -940,6 +940,13 @@ layout and receipt from their parent. Same-attempt recovery verifies the origina
 versioned receipt and payload. Advisory diagnostics are optional companion data
 and carry their own estimator version. [Scoped explicit-cache contract](prompt-caching.md)
 
+OpenAI Responses native Batch also uses revision 3, output commitment 4 and
+manifest 13 for offline preparation.
+The exact marked payload and keyed row are bound by the existing Batch member
+and shard seals. Reconstruction checks the prompt, payload and row hashes.
+Remote controls require separate qualification.
+[Offline preparation scope](prompt-caching.md#openai-responses-native-batch-preparation)
+
 ## Issue #39 PR1 service intent and observation
 
 RunSpec V3 adds optional nonsecret `account_scope` (opaque ID); omission is

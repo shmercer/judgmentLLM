@@ -742,7 +742,10 @@ def prepare_run(
         if not isinstance(prepared.manifest, ExecutableRunManifestV15):
             prepared.verify_compatibility(capabilities=profile)
             prepared.verify_transport_index()
-        if prepared.manifest.cache_policy_version == 3:
+        if (
+            isinstance(prepared.manifest, ExecutableRunManifestV4)
+            and prepared.manifest.cache_policy_version == 3
+        ):
             from judgmentllm.cache_advisory import publish_initial_cache_advisories
 
             publish_initial_cache_advisories(prepared)

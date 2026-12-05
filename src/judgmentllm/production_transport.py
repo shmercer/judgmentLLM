@@ -17,8 +17,10 @@ from typing import Literal, cast
 from pydantic import Field, field_validator, model_validator
 
 from judgmentllm.cache_policy import (
+    OPENAI_BATCH_CACHE_BREAKPOINTS,
     OPENAI_CACHE_MECHANISM,
     OPENAI_CACHE_TTL,
+    OPENAI_EXPLICIT_BATCH_ROUTES,
     CacheAnchor,
     CacheBreakpoint,
     CachePolicyVersion,
@@ -513,7 +515,26 @@ class OutputCommitmentV4(_TransportModel):
         if self.cache_policy_version == 2:
             validate_openai_off(self.scope)
         if self.cache_policy_version == 3:
-            validate_openai_explicit_scope(self.scope)
+            batch = False
+            model = self.scope.model
+            if (
+                self.scope.provider,
+                self.scope.endpoint,
+                model,
+            ) in OPENAI_EXPLICIT_BATCH_ROUTES and model is not None:
+                from judgmentllm.batch_models import OpenAIBatchContextV1
+                from judgmentllm.openai_batch_transport import (
+                    native_responses_authority,
+                )
+
+                # Batch reuses this commitment without acquiring live authority.
+                authority = native_responses_authority(
+                    OpenAIBatchContextV1(endpoint="responses", model=model)
+                )
+                batch = (
+                    self.context_sha256 == self.selection.authority_sha256 == authority
+                )
+            validate_openai_explicit_scope(self.scope, batch=batch)
             if (
                 self.contract.presentation_version != 2
                 or self.selection.mechanism != OPENAI_CACHE_MECHANISM
@@ -521,6 +542,14 @@ class OutputCommitmentV4(_TransportModel):
                 or self.service_policy is None
                 or self.service_policy.wire_tier != "default"
                 or self.selection.authority_kind != "qualification_probe"
+                or (
+                    batch
+                    and (
+                        self.contract.task_kind != "rubric"
+                        or self.cache_breakpoints != OPENAI_BATCH_CACHE_BREAKPOINTS
+                        or self.service_policy.requested_tier is not None
+                    )
+                )
             ):
                 raise ValueError("explicit cache candidate scope differs")
         verify_policy_scope(

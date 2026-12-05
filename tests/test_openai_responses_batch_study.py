@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import gzip
 import json
 import os
@@ -15,10 +16,17 @@ from typing import Any
 import pytest
 from openai_batch_fixture import Service
 
+from judgmentllm import resume_batch, submit_batch
 from judgmentllm.batch_models import BatchMemberV1, OpenAIBatchShardV1
 from judgmentllm.config import load_run_spec
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.openai_batch_transport import PreparedOpenAIBatchRequest
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.preparation import open_prepared_run
+from judgmentllm.preparation.batch import reconstruct
+from judgmentllm.providers import openai_batch
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "examples/study-native"
@@ -106,6 +114,171 @@ def companion(report: dict[str, Any], name: str) -> Path:
 
 def records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])
+@pytest.mark.parametrize(
+    "condition,cap,prefix_bytes",
+    [("all_12_score_only", 4096, 7042), ("all_12_score_explanation", 8192, 7319)],
+)
+def test_explicit_cache_batch_preparation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    condition: str,
+    cap: int,
+    prefix_bytes: int,
+) -> None:
+    slug = model.replace("-", "_").replace(".", "_")
+    source = PACKAGE / "sources/rubric/configs" / f"{slug}__{condition}.yaml"
+    data = load_run_spec(source).model_dump(mode="json")
+    fixture = Path(data["input"]["path"])
+    with fixture.open(newline="", encoding="utf-8") as inputs:
+        (original,) = list(csv.DictReader(inputs))
+    second = {"item_id": "002", "text": "A café in another city is worth visiting."}
+    responses = tmp_path / "essays.jsonl"
+    responses.write_text(
+        "".join(json.dumps(essay) + "\n" for essay in (original, second)),
+        encoding="utf-8",
+    )
+    data["input"].update(path=str(responses), format="jsonl")
+    data["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
+    data["execution"].update(mode="batch_native")
+    data["execution"].pop("cache_policy")
+    data.update(capture="full", generation={"max_output_tokens": cap})
+    service = Service(tmp_path / "service.sqlite")
+    store = tmp_path / "store"
+    batch_rows: dict[str, list[tuple[bytes, dict[str, Any]]]] = {}
+    for policy, revision in (("off", 2), ("explicit", 3)):
+        config = tmp_path / f"{policy}.json"
+        if policy == "explicit":
+            data["execution"]["cache_policy"] = "explicit"
+            data["prompt"]["cache_breakpoints"] = [{"after": "output_instructions"}]
+        config.write_text(json.dumps(data), encoding="utf-8")
+        cli(
+            tmp_path,
+            "batch",
+            "prepare",
+            "--config",
+            str(config),
+            "--run",
+            policy,
+            "--store",
+            str(store),
+        )
+        with open_prepared_run(policy, store=store) as prepared:
+            repo = prepared.repository
+            manifest = json.loads(
+                prepared.store.read(repo.get_manifest(policy).artifact)
+            )
+            assert manifest["cache_policy_version"] == revision
+            (shard_raw,) = repo.connection.execute(
+                "SELECT record_json FROM batch_preparations WHERE run_id=?", (policy,)
+            )
+            shard = OpenAIBatchShardV1.model_validate_json(shard_raw[0])
+            assert (shard.context.endpoint, shard.context.model) == ("responses", model)
+            assert manifest["batch_context"] == shard.context.model_dump(mode="json")
+            assert manifest["batch_member_count"] == shard.member_count == 2
+            members = [
+                BatchMemberV1.model_validate_json(row[0])
+                for row in repo.connection.execute(
+                    "SELECT record_json FROM batch_prepared_members "
+                    "WHERE run_id=? ORDER BY position",
+                    (policy,),
+                )
+            ]
+            assert len({member.member_key for member in members}) == 2
+            assert len({member.request_uid for member in members}) == 2
+            assert len({member.attempt_id for member in members}) == 2
+            adapter = openai_batch.OpenAIBatchAdapter(shard.context)
+            batch_rows[policy] = []
+            for member, line in zip(
+                members,
+                prepared.store.read(shard.input).splitlines(keepends=True),
+                strict=True,
+            ):
+                row = json.loads(line)
+                dependency, wire = reconstruct(prepared, adapter, member)
+                assert isinstance(wire, PreparedOpenAIBatchRequest)
+                assert len(dependency.request.trait_ids) == len(wire.task_ids) == 12
+                assert wire.output_commitment.cache_policy_version == revision
+                assert row["custom_id"] == member.member_key
+                assert (row["method"], row["url"]) == ("POST", "/v1/responses")
+                assert bytes_digest(line) == member.row_sha256
+                assert line.endswith(b',"body":' + wire.payload + b"}\n")
+                prompt = prepared.store.read(member.prompt)
+                batch_rows[policy].append((prompt, row["body"]))
+
+    prefixes: list[bytes] = []
+    suffixes: list[bytes] = []
+    for (off_prompt, off_body), (prompt, body) in zip(
+        batch_rows["off"], batch_rows["explicit"], strict=True
+    ):
+        assert off_prompt == prompt
+        (message,) = body["input"]
+        assert message["role"] == "user"
+        prefix, suffix = message["content"]
+        assert prefix["prompt_cache_breakpoint"] == {"mode": "explicit"}
+        assert set(suffix) == {"type", "text"}
+        assert prefix["type"] == suffix["type"] == "input_text"
+        prefix_raw, suffix_raw = prefix["text"].encode(), suffix["text"].encode()
+        assert len(prefix_raw) == prefix_bytes
+        assert prefix_raw + suffix_raw == prompt
+        assert b"\n## Student Essay\n" in suffix_raw
+        for essay in (original, second):
+            assert essay["text"].strip().encode() not in prefix_raw
+        prefixes.append(prefix_raw)
+        suffixes.append(suffix_raw)
+        assert off_body["input"] == [
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": prompt.decode()}],
+            }
+        ]
+        assert body | {"input": off_body["input"]} == off_body
+        assert body["text"]["format"]["type"] == "json_schema"
+        assert body["text"]["format"]["strict"] is True
+        assert body["prompt_cache_options"] == {"mode": "explicit"}
+        assert set(body).isdisjoint({"reasoning", "temperature", "top_p"})
+    assert len(set(prefixes)) == 1
+    assert len(set(suffixes)) == 2
+    for essay in (original, second):
+        assert sum(essay["text"].strip().encode() in suffix for suffix in suffixes) == 1
+
+    explicit = str(tmp_path / "explicit.json")
+    validation = cli(tmp_path, "validate", "--config", explicit)
+    assert validation["valid"] and validation["response_count"] == 2
+    plan = cli(tmp_path, "plan", "--config", explicit)
+    assert (plan["response_count"], plan["logical_tasks"], plan["requests"]) == (
+        2,
+        24,
+        2,
+    )
+    assert plan["cache_policy"] == "explicit" and plan["cache_report"] == "unknown"
+    preview = cli(
+        tmp_path, "templates", "preview", "--config", explicit, "--item-id", ITEM
+    )
+    assert preview["text"].encode() == batch_rows["explicit"][0][0]
+    assert preview["explicit_cache"]["prefixes"] == [
+        {
+            "schema_version": 1,
+            "anchor": "output_instructions",
+            "prefix_bytes": prefix_bytes,
+            "prefix_sha256": bytes_digest(prefixes[0]),
+        }
+    ]
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("A remote control reached the OpenAI Batch adapter")
+
+    monkeypatch.setattr(openai_batch.OpenAIBatchAdapter, "__init__", forbidden)
+    for control in (submit_batch, resume_batch):
+        with pytest.raises(
+            LifecycleError, match="require separate qualification"
+        ) as error:
+            control("explicit", store=store)
+        assert error.value.category == "unsupported_capability"
+    assert service.events() == []
 
 
 @pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])

@@ -198,7 +198,7 @@ def preview_prompt(
         )
     if isinstance(spec, RunSpecV4):
         return _decisions_preview(spec, item_id, trait_id, pair_uid, capabilities)
-    if spec.cache_policy_version == 3:
+    if spec.cache_policy_version == 3 and spec.execution.mode != "batch_native":
         from judgmentllm.lifecycle import estimate_run
         from judgmentllm.lifecycle_models import ExecutionPlan
 

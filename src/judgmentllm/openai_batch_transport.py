@@ -9,7 +9,12 @@ from typing import Literal
 from pydantic import field_validator
 
 from judgmentllm.batch_models import OpenAIBatchContextV1
-from judgmentllm.cache_policy import validate_openai_off
+from judgmentllm.cache_policy import (
+    OPENAI_CACHE_MECHANISM,
+    OPENAI_RESPONSES_BATCH_NATIVE_MODELS,
+    validate_openai_explicit_scope,
+    validate_openai_off,
+)
 from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.native_schema import NativeProjectionScopeV1
@@ -39,8 +44,6 @@ from judgmentllm.transport import _contract
 
 SDK_VERSION = "3.42.1"
 ROUTES = {"responses": "/v1/responses", "chat.completions": "/v1/chat/completions"}
-_RESPONSES_SCHEMA = "openai.responses.text.format"
-_NATIVE_MODELS = frozenset({"gpt-6-luna", "gpt-6.1-terra"})
 
 
 def require_sdk() -> None:
@@ -63,19 +66,15 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
         or spec.provider != "openai"
         or spec.endpoint not in ROUTES
         or spec.execution.mode != "batch_native"
-        or spec.execution.cache_policy != "off"
         or spec.execution.tier is not None
         or spec.execution.bulk_limits is not None
-        or spec.prompt.cache_breakpoints is not None
     ):
-        raise ValueError(
-            "OpenAI Batch requires V3 generative, cache OFF and no tier/bulk limits"
-        )
+        raise ValueError("OpenAI Batch requires V3 generative and no tier/bulk limits")
     if spec.prompt.structured_output == "native" and (
         spec.endpoint != "responses"
-        or spec.model not in _NATIVE_MODELS
+        or spec.model not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
         or spec.task_kind != "rubric"
-        or spec.prompt.native_mechanism != _RESPONSES_SCHEMA
+        or spec.prompt.native_mechanism != OPENAI_CACHE_MECHANISM
     ):
         raise ValueError(
             "OpenAI Batch native output requires rubric scoring on exact "
@@ -85,7 +84,15 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
         raise ValueError(
             "OpenAI Batch strict auto requires serving capability evidence"
         )
-    validate_openai_off(scope_for(spec.endpoint, spec.model))
+    scope = scope_for(spec.endpoint, spec.model)
+    if spec.cache_policy_version == 3 and spec.execution.cache_policy == "explicit":
+        validate_openai_explicit_scope(scope, batch=True)
+    elif spec.execution.cache_policy == "off" and spec.prompt.cache_breakpoints is None:
+        validate_openai_off(scope)
+    else:
+        raise ValueError(
+            "OpenAI Batch requires cache OFF or the explicit study candidate"
+        )
     return spec
 
 
@@ -107,6 +114,10 @@ def batch_context(spec: RunSpecification) -> OpenAIBatchContextV1:
     )
 
 
+def native_responses_authority(context: OpenAIBatchContextV1) -> str:
+    return semantic_digest("openai-responses-batch-schema-v1", context)
+
+
 def build_output(spec: RunSpecification, request: PlannedRequest) -> OutputCommitmentV4:
     checked = require_openai_batch(spec)
     require_sdk()
@@ -116,12 +127,18 @@ def build_output(spec: RunSpecification, request: PlannedRequest) -> OutputCommi
     raw = serialize_output_schema(contract)
     native = checked.prompt.structured_output == "native"
     projection = project_openai_schema(contract, scope=scope) if native else None
-    authority = semantic_digest(
-        "openai-responses-batch-schema-v1" if native else "openai-batch-authority-v1",
-        context,
+    authority = (
+        native_responses_authority(context)
+        if native
+        else semantic_digest("openai-batch-authority-v1", context)
     )
     return OutputCommitmentV4(
         cache_policy_version=checked.cache_policy_version,
+        cache_breakpoints=(
+            tuple(checked.prompt.cache_breakpoints)
+            if checked.prompt.cache_breakpoints is not None
+            else None
+        ),
         reasoning_policy=build_reasoning_policy(checked, scope),
         service_policy=service_policy(checked),
         scope=scope,
@@ -130,7 +147,7 @@ def build_output(spec: RunSpecification, request: PlannedRequest) -> OutputCommi
             kind="qualification_probe" if native else "text",
             policy=checked.prompt.structured_output,
             requested_mechanism=checked.prompt.native_mechanism,
-            mechanism=_RESPONSES_SCHEMA if native else "text",
+            mechanism=OPENAI_CACHE_MECHANISM if native else "text",
             native_support="unknown",
             authority_kind="qualification_probe" if native else "unqualified",
             features=_features(contract),
@@ -191,6 +208,7 @@ def compile_request(
         prompt=rendered.text,
         output=output,
         generation=checked.generation,
+        cache=rendered.explicit_cache,
     )
     return PreparedOpenAIBatchRequest(
         request_uid=dependency.request.request_uid,
