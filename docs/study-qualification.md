@@ -281,16 +281,20 @@ study-mode results still need qualification.
 [Installed parity fixture](../tests/test_bulk_live_sdk.py)
 
 For Anthropic, the private carrier's synthetic tests exercise each exact model
-with a native rubric schema. A fresh process recovers the named receipt for the
-single create under the original grant. The pinned SDK omits the workspace
-header when the grant has no workspace ID. The collector retains valid rows
-and their usage across a withheld row and replay. A live handoff still needs a
-reviewed Batch-specific admission that binds the selected credential and
-workspace routing to the exact seal and original receipt. The account, output
-and spend bounds, retention and allowed operations need independent review and
-explicit authorization for the Batch scope. Omit the workspace header only
-when the approved credential's routing supports it.
+with a native rubric schema. The offline admission fixture binds one-time
+consent and the selected synthetic credential to the exact seal for one shard.
+The submitting owner commits the link from that approval to the exact create
+intent and acknowledgment. A fresh process checks the link before resolving the
+same item, key and routing. An unresolved create without a receipt stays
+partial without a credential lookup or another submit. The pinned
+SDK fixture covers credential-scoped header omission and an explicit workspace
+header. The collector retains valid rows and their usage across a withheld row
+and replay. Public Batch execution still requires review of the production
+credential selector and routing, provider eligibility, account and output
+bounds, spend, retention and allowed operations. Live qualification requires
+separate authorization for the exact Batch scope.
 [Anthropic carrier tests](../tests/test_anthropic_batch.py) ·
+[Native Batch admission fixture](native-batch.md#submission-cancellation-and-recovery) ·
 [Study credential review workflow](../examples/study-native/live-qualification.md#review-evidence-and-bind-the-account)
 
 | Track | Remaining work |

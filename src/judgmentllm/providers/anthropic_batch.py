@@ -186,10 +186,16 @@ class AnthropicBatchAdapter:
         fixture_workspace: _FixtureWorkspace | None = None,
         _credential_grant: _CredentialGrant | None = None,
     ) -> None:
-        if _credential_grant is not None and (
-            fixture_transport is not None or fixture_workspace is not None
-        ):
-            raise IntegrityError("Anthropic Batch transport authority differs")
+        if _credential_grant is not None:
+            if fixture_workspace is not None:
+                raise IntegrityError("Anthropic Batch transport authority differs")
+            if fixture_transport is not None:
+                from httpx2 import MockTransport
+
+                if type(fixture_transport) is not MockTransport:
+                    raise IntegrityError(
+                        "Anthropic Batch credential fixture requires MockTransport"
+                    )
         self._context = context
         self._fixture_transport = fixture_transport
         self._credential_grant = _credential_grant
@@ -479,10 +485,10 @@ class AnthropicBatchAdapter:
         try:
             sdk, http = _sdk()
             delegate: Any
-            if self._credential_grant is not None:
-                delegate = http.AsyncHTTPTransport(trust_env=False, retries=0)
-            elif type(self._fixture_transport) is http.MockTransport:
+            if type(self._fixture_transport) is http.MockTransport:
                 delegate = self._fixture_transport
+            elif self._fixture_transport is None and self._credential_grant is not None:
+                delegate = http.AsyncHTTPTransport(trust_env=False, retries=0)
             else:
                 raise IntegrityError(
                     "Anthropic Batch requires the private offline transport"
