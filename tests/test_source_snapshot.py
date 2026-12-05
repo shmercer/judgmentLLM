@@ -14,8 +14,6 @@ from scripts.source_snapshot import MANIFEST, stage, verify_source
 def repository(path: Path) -> str:
     path.mkdir()
     subprocess.run(["git", "init", "--quiet", str(path)], check=True)
-    # Keep the fixture bytes intact when Git adds or archives them.
-    (path / ".gitattributes").write_bytes(b"* -text\n")
     (path / "scripts").mkdir(parents=True)
     for name in ("pyproject.toml", "uv.lock", "scripts/smoke_install.py"):
         (path / name).write_bytes(b"committed synthetic fixture\n")
@@ -42,10 +40,15 @@ def repository(path: Path) -> str:
 
 
 def test_staging_uses_only_requested_commit_and_preserves_existing_output(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = tmp_path / "repo"
     commit = repository(repo)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", "core.eol")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", "crlf")
     committed_lockfile = subprocess.check_output(
         ["git", "-C", str(repo), "cat-file", "blob", f"{commit}:uv.lock"]
     )
