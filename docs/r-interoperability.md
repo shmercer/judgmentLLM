@@ -848,6 +848,12 @@ values, once-per-member usage and the earlier immutable cut. Run this check for
 affected contracts through the [R verification lane](testing-guide.md#verify-affected-contracts).
 The installed lifecycle check retains its 240-second deadline.
 
+The focused Issue #39 Gemini Batch test also reads actual native-schema
+grouped explanation exports from the installed console fixture. R/jsonlite
+checks ordered character labels, separate numeric codes, one physical usage
+record for twelve trait rows, attempt and request joins, and missing
+probabilities and expected scores.
+
 
 ## RubricLLM M6A study handoff (proposed 2026-12-04)
 

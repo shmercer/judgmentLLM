@@ -606,7 +606,7 @@ def test_batch_auto_keeps_text(tmp_path: Path) -> None:
                     native_mechanism="gemini.generate_content.response_json_schema",
                 )
             },
-            "private fixture",
+            "available offline for rubric scoring",
             id="native",
         ),
     ],

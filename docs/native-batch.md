@@ -656,7 +656,8 @@ authorizes paid use, publication or merge.
 
 RunSpec V3 with Gemini Developer `models.generate_content` and `batch_native`
 supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
-off and text or non-strict `auto`. Local model-path and sampling checks apply
+off and non-strict capabilities. Use `text`, `auto`, or the explicit native
+rubric scope below. Local model-path and sampling checks apply
 even to empty inputs. `plan` reports counts, and `templates preview` rejects this
 route. Preparation has no serving profile, token or price estimate. It accepts
 the existing full and minimal capture policies.
@@ -734,8 +735,9 @@ stop, and local result and audit exports are available for sealed V16 runs.
 The SDK and HTTPX pins are google-genai 3.5.0 and httpx2 2.16.0.
 
 V16 accepts non-strict text or `auto` with the Gemini JSON Schema selector.
-Both compile to text with `generationConfig.candidateCount: 1`. Use cache
-off and default concurrency. The seal commits whether `max_output_tokens`
+Both compile to text with `generationConfig.candidateCount: 1`. V16 also
+supports the explicit native rubric scope below. Use cache off and default
+concurrency. The seal commits whether `max_output_tokens`
 was supplied. The assessment scope is independent or explicitly grouped
 ordinal scoring and forced-choice pairwise judgment. Local bounds are 16 members and 16 MiB of
 input per shard, 1 MiB per control response, and 64 KiB per result File.
@@ -815,6 +817,34 @@ links at the original cut. Member receipts must match observations recorded
 by the event high-water mark, and retained rows must match the screened source
 commitment. Synthetic evidence establishes no serving compatibility or
 activation authority.
+
+### Explicit native rubric output
+
+V15 preparation and V16 execution-intent preparation accept RunSpec V3
+rubric scoring with the exact `gemini-3.5-flash-lite` and `gemini-3.8-flash`
+model IDs, `prompt.structured_output: native`, and
+`prompt.native_mechanism: gemini.generate_content.response_json_schema`.
+Use `output_order: together` and `grouping: independent` or `grouped`. Set
+`execution.explanations` to select scores with explanations. The original
+Issue #39 explanation templates request one sentence per trait. Use
+`execution.cache_policy: off` and omit reasoning, temperature, top-p, tier and
+account scope. Leave `strict_capabilities` false for offline preparation.
+
+The existing output commitment records unknown native support and a
+qualification probe for the exact model. Keyed upload rows carry
+`generationConfig.responseMimeType: application/json` and `responseJsonSchema`.
+The projection preserves ordered string labels. The rubric independently binds
+numeric codes. Canonical local result validation still applies. Explicit native
+mode fails on incompatible settings or projection errors without a text
+fallback. The seal and original inputs govern regeneration on reopen and
+submission, including the exact model and request bytes.
+
+The Issue #39 fixture covers one grouped request and twelve independent
+requests for each output condition and model. It compares prompts and canonical
+schemas with the archived previews and checks the synthetic upload and keyed
+result lifecycle. This is offline admission. Serving and cache disposition for
+these combined conditions remain unverified. The existing remote credential
+admission applies.
 
 ### Developer wire fixture and live admission
 

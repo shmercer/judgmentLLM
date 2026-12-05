@@ -31,6 +31,30 @@ from judgmentllm.transport import _contract  # pyright: ignore[reportPrivateUsag
 _JSON_SCHEMA: Literal["gemini.generate_content.response_json_schema"] = (
     "gemini.generate_content.response_json_schema"
 )
+_NATIVE_RUBRIC_MODELS = frozenset({"gemini-3.5-flash-lite", "gemini-3.8-flash"})
+
+
+def _validate_native_rubric(spec: RunSpecV3) -> None:
+    if spec.prompt.native_mechanism != _JSON_SCHEMA:
+        raise ValueError(
+            "Gemini Batch native output requires the JSON Schema mechanism"
+        )
+    if spec.task_kind != "rubric" or spec.model not in _NATIVE_RUBRIC_MODELS:
+        raise ValueError(
+            "Gemini Batch native output is available offline for rubric scoring with "
+            "gemini-3.5-flash-lite or gemini-3.8-flash"
+        )
+    if spec.execution.grouping == "auto" or spec.prompt.output_order != "together":
+        raise ValueError(
+            "Gemini Batch native rubric output requires explicit grouping and "
+            "output_order: together"
+        )
+    if spec.generation is not None and (
+        spec.generation.temperature is not None or spec.generation.top_p is not None
+    ):
+        raise ValueError(
+            "Gemini Batch native rubric output requires omitted temperature and top_p"
+        )
 
 
 def require_gemini_batch(
@@ -65,9 +89,7 @@ def require_gemini_batch(
                 "Gemini Batch native fixture requires the JSON Schema mechanism"
             )
     elif policy == "native":
-        raise ValueError(
-            "Gemini Batch native output requires private fixture admission"
-        )
+        _validate_native_rubric(checked)
     model_path(checked.model)
     validate_sampling(checked.generation)
     return checked
@@ -79,14 +101,15 @@ def batch_context(spec: RunSpecification) -> GeminiBatchContextV1:
 
 def execution_context(spec: RunSpecification) -> GeminiBatchExecutionContextV1:
     checked = require_gemini_batch(spec)
+    native = checked.prompt.structured_output == "native"
     if (
         checked.prompt.native_mechanism
-        != (_JSON_SCHEMA if checked.prompt.structured_output == "auto" else None)
+        != (None if checked.prompt.structured_output == "text" else _JSON_SCHEMA)
         or checked.prompt.cache_breakpoints is not None
         or checked.execution.bulk_limits is not None
         or checked.execution.concurrency != 4
         or checked.execution.grouping == "auto"
-        or checked.execution.explanations
+        or (checked.execution.explanations and not native)
         or checked.allow_ties
         or checked.generation is not None
         and (
@@ -103,7 +126,6 @@ def _render(
     template: str | None,
     request: PlannedRequest,
     lookup: Callable[[Literal["response", "pair"], str], ResponseItem | PairTask],
-    native_fixture: bool,
 ) -> RenderedGeminiPromptV1:
     # The existing projection profile and the Batch SDK runtime have separate identities.
     scope = NativeProjectionScopeV1(
@@ -120,21 +142,22 @@ def _render(
     )
     contract = _contract(checked, request, presentation_version=2)
     schema = serialize_output_schema(contract)
+    native = checked.prompt.structured_output == "native"
     projection = (
         project_gemini_schema(contract, scope=scope, mechanism=_JSON_SCHEMA)
-        if native_fixture
+        if native
         else None
     )
     output = OutputCommitmentV6(
         scope=scope,
         contract=contract,
         selection=GeminiSelectionV1(
-            kind="qualification_probe" if native_fixture else "text",
+            kind="qualification_probe" if native else "text",
             policy=checked.prompt.structured_output,
             requested_mechanism=checked.prompt.native_mechanism,
-            mechanism=_JSON_SCHEMA if native_fixture else "text",
+            mechanism=_JSON_SCHEMA if native else "text",
             native_support="unknown",
-            authority_kind="qualification_probe" if native_fixture else "unqualified",
+            authority_kind="qualification_probe" if native else "unqualified",
             features=_features(contract),
             authority_sha256=context,
         ),
@@ -148,7 +171,7 @@ def _render(
         sdk_config_fragment_text=(
             projection.sdk_config_fragment_text if projection else None
         ),
-        repetition="omit" if native_fixture else "canonical_neutral",
+        repetition="omit" if native else "canonical_neutral",
         context_sha256=context,
     )
     return render_gemini_request(checked, template, request, lookup, output)
@@ -160,7 +183,7 @@ def render_request(
     request: PlannedRequest,
     lookup: Callable[[Literal["response", "pair"], str], ResponseItem | PairTask],
 ) -> RenderedGeminiPromptV1:
-    return _render(require_gemini_batch(spec), template, request, lookup, False)
+    return _render(require_gemini_batch(spec), template, request, lookup)
 
 
 def compile_member(
@@ -176,7 +199,7 @@ def compile_member(
     checked = require_gemini_batch(spec, native_fixture=native_fixture)
     if re.fullmatch(r"[0-9a-f]{64}", member_key) is None:
         raise ValueError("Gemini Developer Batch requires a sealed member key")
-    rendered = _render(checked, template, request, lookup, native_fixture)
+    rendered = _render(checked, template, request, lookup)
     payload = build_gemini_request_body(
         endpoint=checked.endpoint,
         model=checked.model,
