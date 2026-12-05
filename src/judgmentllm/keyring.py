@@ -8,14 +8,20 @@ import ast
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
+import time
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from pathlib import Path
 from types import FrameType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from judgmentllm._auth import VertexAuthMode, _resolve_credentials
+
+if TYPE_CHECKING:
+    from judgmentllm.gemini_batch_models import GeminiBatchKeyringItemV1
 
 PROVIDERS = {
     "openai": "OPENAI_API_KEY",
@@ -108,6 +114,195 @@ def _lookup(provider: str) -> str:
         raise KeyringError("Required provider credential is not valid text.") from None
 
 
+def _remaining_bus_time(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return remaining
+
+
+@contextmanager
+def _bounded_gemini_bus(deadline: float) -> Generator[Any]:
+    from jeepney import Message, __version__, find_session_bus  # pyright: ignore[reportMissingTypeStubs]
+    from jeepney.auth import BEGIN, Authenticator  # pyright: ignore[reportMissingTypeStubs]
+    from jeepney.io import blocking  # pyright: ignore[reportMissingTypeStubs]
+
+    if __version__ != "0.9.0":
+        raise KeyringError("Gemini Batch keyring deadline requires Jeepney 0.9.0.")
+
+    class DeadlineSocket(socket.socket):
+        def sendall(self, data: Any, flags: int = 0, /) -> None:
+            self.settimeout(_remaining_bus_time(deadline))
+            super().sendall(data, flags)
+
+        def recv(self, bufsize: int, flags: int = 0, /) -> bytes:
+            self.settimeout(_remaining_bus_time(deadline))
+            return super().recv(bufsize, flags)
+
+    class DeadlineConnection(blocking.DBusConnection):
+        def __init__(self, sock: socket.socket) -> None:
+            try:
+                super().__init__(sock)
+            except BaseException:
+                # The public constructor says Hello before returning. Release
+                # its selector on failure, with the socket still owned below.
+                with suppress(AttributeError, OSError):
+                    self.close()
+                raise
+
+        def receive(self, *, timeout: float | None = None) -> Message:
+            remaining = _remaining_bus_time(deadline)
+            return super().receive(  # pyright: ignore[reportUnknownMemberType]
+                timeout=remaining if timeout is None else min(remaining, timeout)
+            )
+
+    # Use the documented Authenticator and socket-taking connection. The
+    # convenience opener switches to blocking I/O for its initial Hello.
+    with DeadlineSocket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        address = cast(str, find_session_bus())
+        sock.settimeout(_remaining_bus_time(deadline))
+        sock.connect(address)
+        auth = Authenticator()
+        for request in auth:
+            if request:
+                sock.sendall(request)
+            reply = sock.recv(1024)
+            if not reply:
+                raise EOFError
+            auth.feed(reply)
+        if not auth.authenticated:
+            raise KeyringError("Gemini Batch could not authenticate the session bus.")
+        sock.sendall(BEGIN)
+        connection = DeadlineConnection(sock)
+        with connection:
+            yield connection
+
+
+def _gemini_batch_key(  # pyright: ignore[reportUnusedFunction]
+    selected: GeminiBatchKeyringItemV1 | None,
+) -> tuple[GeminiBatchKeyringItemV1, str]:
+    """Select once for approval, or fetch the exact item already in the grant."""
+    try:
+        import jeepney  # pyright: ignore[reportMissingTypeStubs]
+        import secretstorage  # pyright: ignore[reportMissingTypeStubs]
+        from jeepney.io import blocking  # pyright: ignore[reportMissingTypeStubs]
+    except ImportError:
+        raise KeyringError(
+            "Gemini Batch requires the checkout's SecretStorage and Jeepney runtime."
+        ) from None
+
+    from judgmentllm.gemini_batch_models import GeminiBatchKeyringItemV1
+
+    dbus: Any = jeepney
+    client: Any = blocking
+    storage: Any = secretstorage
+    bus_name = "org.freedesktop.secrets"
+    service_path = "/org/freedesktop/secrets"
+    service_interface = "org.freedesktop.Secret.Service"
+    item_interface = "org.freedesktop.Secret.Item"
+    deadline = time.monotonic() + 10
+    try:
+        with _bounded_gemini_bus(deadline) as connection:
+            bus = client.Proxy(
+                dbus.message_bus, connection, timeout=_remaining_bus_time(deadline)
+            )
+            (bus_id,) = bus.GetId()
+            (owner,) = bus.GetNameOwner(
+                bus_name, _timeout=_remaining_bus_time(deadline)
+            )
+
+            def call(message: Any) -> Any:
+                reply = connection.send_and_get_reply(
+                    message, timeout=_remaining_bus_time(deadline)
+                )
+                if (
+                    reply.header.message_type == dbus.MessageType.method_return
+                    and reply.header.fields.get(dbus.HeaderFields.sender) != owner
+                ):
+                    raise KeyringError(
+                        "Gemini Batch keyring service differs from the original selection."
+                    )
+                return reply
+
+            if selected is None:
+                service = dbus.DBusAddress(service_path, owner, service_interface)
+                search = dbus.new_method_call(
+                    service, "SearchItems", "a{ss}", ({"provider": "gemini"},)
+                )
+                reply = call(search)
+                if reply.header.message_type != dbus.MessageType.method_return:
+                    raise KeyringError("Gemini Batch could not select a keyring item.")
+                unlocked, locked = reply.body
+                if len(unlocked) != 1 or locked:
+                    raise KeyringError(
+                        "Gemini Batch requires one unlocked provider=gemini keyring item."
+                    )
+                (path,) = unlocked
+            else:
+                if (bus_id, owner) != (selected.bus_id, selected.owner):
+                    raise KeyringError(
+                        "Gemini Batch keyring service differs from the original selection."
+                    )
+                path = selected.path
+
+            class ItemConnection:
+                # SecretStorage constructs calls to the well-known name. Pin them
+                # to its selected owner and forbid the library's plain fallback.
+                def send_and_get_reply(self, message: Any) -> Any:
+                    fields = message.header.fields
+                    target = (
+                        fields.get(dbus.HeaderFields.path),
+                        fields.get(dbus.HeaderFields.interface),
+                        fields.get(dbus.HeaderFields.member),
+                    )
+                    allowed = target in (
+                        (path, "org.freedesktop.DBus.Properties", "Get"),
+                        (path, item_interface, "GetSecret"),
+                    ) or (
+                        target == (service_path, service_interface, "OpenSession")
+                        and message.body[0] == "dh-ietf1024-sha256-aes128-cbc-pkcs7"
+                    )
+                    if (
+                        fields.get(dbus.HeaderFields.destination) != bus_name
+                        or not allowed
+                    ):
+                        raise KeyringError(
+                            "Gemini Batch requires an encrypted session for the selected item."
+                        )
+                    fields[dbus.HeaderFields.destination] = owner
+                    return call(message)
+
+            item = storage.Item(ItemConnection(), path)
+            identity = GeminiBatchKeyringItemV1(
+                bus_id=bus_id, owner=owner, path=path, created=item.get_created()
+            )
+            if (
+                selected is not None and identity != selected
+            ) or item.get_attributes().get("provider") != "gemini":
+                raise KeyringError(
+                    "Gemini Batch keyring item differs from the original selection."
+                )
+            raw = item.get_secret()
+            if identity.created != item.get_created():
+                raise KeyringError(
+                    "Gemini Batch keyring item changed during retrieval."
+                )
+            key = raw.decode("utf-8")
+        _remaining_bus_time(deadline)
+        return identity, key
+    except TimeoutError:
+        raise KeyringError(
+            "Gemini Batch keyring exchange exceeded its deadline."
+        ) from None
+    except KeyringError:
+        raise
+    except Exception:
+        # Never surface driver errors, message contents or keyring identities.
+        raise KeyringError(
+            "Gemini Batch selected keyring item is unavailable."
+        ) from None
+
+
 @contextmanager
 def credentials(
     providers: Sequence[str], *, vertex_auth_mode: VertexAuthMode = "api_key"
@@ -156,6 +351,9 @@ def credentials(
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["approve-gemini-batch-submit"]:
+        return _approve_gemini_batch_submit(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", action="append", choices=PROVIDERS, required=True)
     parser.add_argument(
@@ -212,6 +410,40 @@ def main(argv: list[str] | None = None) -> int:
             else "Unable to start JudgmentLLM.\n"
         )
         return 2
+    return 0
+
+
+def _approve_gemini_batch_submit(argv: list[str]) -> int:
+    from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
+    from judgmentllm.lifecycle_models import LifecycleError
+    from judgmentllm.native_batch import _approve_gemini_keyring_submit
+
+    parser = argparse.ArgumentParser(
+        prog="python -m judgmentllm.keyring approve-gemini-batch-submit",
+        description="Approve one sealed Gemini Developer Batch submit locally.",
+    )
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--store", type=Path, required=True)
+    parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument(
+        "--credential-selector",
+        metavar=GEMINI_BATCH_CREDENTIAL_SELECTOR,
+        required=True,
+    )
+    parser.add_argument("--config", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        _approve_gemini_keyring_submit(
+            args.run,
+            store=args.store,
+            seal=args.manifest_sha256,
+            selector=args.credential_selector,
+            config=args.config,
+        )
+    except LifecycleError as error:
+        sys.stderr.write(error.message + "\n")
+        return 2
+    sys.stdout.write("Gemini Batch submit approved.\n")
     return 0
 
 

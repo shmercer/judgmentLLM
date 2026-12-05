@@ -203,12 +203,31 @@ class GeminiBatchCarrierV1(EvidenceModel):
         return self
 
 
+GEMINI_BATCH_CREDENTIAL_SELECTOR = "provider=gemini"
+
+
+class GeminiBatchKeyringItemV1(EvidenceModel):
+    bus_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    owner: Annotated[str, Field(pattern=r"^:[0-9]+\.[0-9]+$", max_length=64)]
+    path: Annotated[
+        str,
+        Field(
+            pattern=r"^/org/freedesktop/secrets/collection/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+$",
+            max_length=512,
+        ),
+    ]
+    created: int = Field(gt=0, le=2**64 - 1)
+
+
 class GeminiBatchKeyringGrantV1(EvidenceModel):
     """Private reference, excluded from the registered audit controls."""
 
     scope_sha256: SHA256
     nonce: SHA256
     key_mac: SHA256
+    item: GeminiBatchKeyringItemV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class GeminiBatchHTTPV1(EvidenceModel):

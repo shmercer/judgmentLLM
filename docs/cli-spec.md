@@ -720,17 +720,31 @@ as needed. Both V15 and V16 preparation accept this configuration with cache
 off, non-strict capabilities and omitted reasoning, temperature and top-p.
 [Native rubric contract](native-batch.md#explicit-native-rubric-output)
 
-The unqualified package entry requires a one-shard V16 run in an owner-only
-Linux store. Create the store with mode `0700` before preparation. First use is
-blocked pending a key-safe runner that verifies the approved Batch scope and
-selected credential. For an anchored grant, pass `--gemini-keyring-seal SHA256` and an
-explicit `--store` to `judgmentllm batch submit` and `judgmentllm batch collect
---wait`. Use the SHA-256 of the manifest shown by local `batch status`. The
-Python entry points accept `gemini_keyring_seal`. Run the commands directly
-without the keyring launcher or a Gemini environment key. The trusted local
-GNOME keyring entry scopes the request. An authorized submit can bill for one shard.
+The checkout key-safe runner requires a one-shard V16 run in an owner-only
+Linux store. Create the store with mode `0700` before preparation. An operator
+with separate live authorization can record one local approval for the exact
+manifest and the matching GNOME keyring entry. Run
+`judgmentllm batch status --run ID --store STORE --json` and use the file path
+in `artifacts.manifest`. Compute `SHA256` with
+`sha256sum -- /path/to/manifest.json` and use the first field of the output.
+The approval command accesses the local keyring and performs zero provider calls.
+
+```bash
+python -m judgmentllm.keyring approve-gemini-batch-submit \
+  --run ID --store STORE --manifest-sha256 SHA256 --credential-selector provider=gemini
+```
+
+Use `--config FILE` when reopening requires the original RunSpec. Run with
+`GOOGLE_API_KEY` and `GEMINI_API_KEY` unset. This checkout-only path uses the
+locked development environment's SecretStorage and Jeepney runtime on Linux.
+After approval, run `judgmentllm batch submit` directly with the same `--run`,
+`--store` and `--gemini-keyring-seal SHA256`. This separate operation may bill for
+one shard. Use the same arguments for `judgmentllm batch collect --wait`. The
+Python control functions accept `gemini_keyring_seal`.
 
 `status --refresh` followed by `collect` also works for a ready job. Resume
-uses the original receipt. An ambiguous create remains unresolved, and a
-second submit cannot repeat it. Remote cancel and task retry stay disabled.
+uses the original receipt. The upload intent consumes the approval. Interruption
+after that intent and before an acknowledged create may leave the run without a
+recoverable job. Repeating approval is rejected, and repeating submit sends
+no new mutation. Remote cancel and task retry stay disabled.
 [V16 contract](native-batch.md#gemini-developer-batch-synthetic-lifecycle)
