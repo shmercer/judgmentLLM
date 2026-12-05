@@ -258,3 +258,26 @@ qualification and served-tier evidence are documented in [service tiers](service
 ## Generative native Batch (M5 PR3)
 
 Responses and Chat Completions have separate native Batch adapter scopes. Use V3 `batch_native`, cache OFF, no tier and no bulk limits; native output authority remains unqualified. SDK 3.42.1 is checked before credentials/wire work. Exact per-row bodies include `store=false`; Batch Files still have provider retention and explicit 30-day expiry. [Limits, no-resubmission recovery, privacy and later live gates](native-batch.md#openai-generative-batch-m5-pr3).
+
+### Responses native schema study slice
+
+For rubric scoring on exact `gpt-6-luna` or `gpt-6.1-terra`, set
+`prompt.structured_output: native` and
+`prompt.native_mechanism: openai.responses.text.format`. `templates preview`
+and `batch prepare` use the same strict Responses `text.format` JSON Schema
+projection. Unsupported projections fail without falling back to text.
+JudgmentLLM still checks complete trait membership, category strings, and
+required explanations locally.
+
+The offline fixture uses the original #39 rubric and synthetic essay for all
+12 traits grouped and independent, each with scores only or score plus a
+one-sentence explanation. It verifies 26 physical requests per model, with
+reasoning effort, temperature and top-p omitted. It compares the exact prompts,
+canonical schemas and native request projections to the archived previews and
+uses the existing OFF wire control for the synthetic run. OFF remains an open
+study qualification decision under [#57](https://github.com/shmercer/judgmentllm/issues/57).
+
+The installed synthetic lifecycle exercises the existing OpenAI Batch controls,
+including recovery of the original job after a lost create acknowledgment,
+keyed partial collection and one usage observation per physical request.
+Provider serving eligibility, enforcement, and live qualification remain open.

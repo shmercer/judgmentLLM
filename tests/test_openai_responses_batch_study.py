@@ -1,0 +1,441 @@
+"""Original #39 rubric conditions through the installed CLI and pinned OpenAI SDK."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from openai_batch_fixture import Service
+
+from judgmentllm.batch_models import BatchMemberV1, OpenAIBatchShardV1
+from judgmentllm.config import load_run_spec
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.repository import ReadOnlyRepository
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / "examples/study-native"
+ITEM = "essay_demo_001"
+TRAIT = "introductory_sentence"
+MECHANISM = "openai.responses.text.format"
+
+
+@pytest.fixture(scope="module")
+def archived_previews() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def load(name: str) -> list[dict[str, Any]]:
+        archive = PACKAGE / f"{name}-previews.jsonl.gz.base64"
+        return [
+            json.loads(line)
+            for line in gzip.decompress(
+                base64.b64decode(archive.read_bytes())
+            ).splitlines()
+        ]
+
+    return {row["name"]: row for row in load("original")}, load("native")
+
+
+def cli(directory: Path, *args: str, exit_code: int = 0) -> dict[str, Any]:
+    console = Path(sys.executable).with_name(
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    assert console.is_file()
+    environment = {
+        key: os.environ[key] for key in ("PATH", "SystemRoot") if key in os.environ
+    }
+    environment.update(
+        HOME=str(directory),
+        USERPROFILE=str(directory),
+        TMPDIR=str(directory),
+        TMP=str(directory),
+        TEMP=str(directory),
+        PYTHONUTF8="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    process = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/openai_batch_fixture.py"),
+            "cli",
+            str(directory),
+            str(console),
+            *args,
+            "--json",
+        ],
+        cwd=directory,
+        env=environment,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=35,
+    )
+    assert process.returncode == exit_code, (process.stdout, process.stderr)
+    assert len(process.stdout.splitlines()) == 1
+    envelope: dict[str, Any] = json.loads(process.stdout)
+    assert list(envelope) == [
+        "schema_version",
+        "command",
+        "status",
+        "run_id",
+        "run_status",
+        "artifacts",
+        "data",
+        "error",
+    ]
+    assert envelope["schema_version"] == 1
+    for line in process.stderr.splitlines():
+        diagnostic = json.loads(line)
+        assert diagnostic["schema_version"] == 1
+        assert diagnostic["event"] in {"progress", "diagnostic"}
+    assert "synthetic-batch-key" not in process.stdout + process.stderr
+    return envelope["data"]
+
+
+def companion(report: dict[str, Any], name: str) -> Path:
+    manifest = Path(report["manifest_path"])
+    (entry,) = [
+        row for row in json.loads(manifest.read_bytes())["files"] if row["name"] == name
+    ]
+    return manifest.parents[2] / entry["artifact"]["relative_path"]
+
+
+def records(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+@pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])
+@pytest.mark.parametrize(
+    "scenario,condition,cap",
+    [
+        ("grouped_scores", "all_12_score_only", 4096),
+        ("grouped_explanations", "all_12_score_explanation", 8192),
+        ("independent_scores", "one_trait_score_only", 2048),
+        ("independent_explanations", "one_trait_score_explanation", 4096),
+    ],
+)
+def test_study_conditions(
+    tmp_path: Path,
+    archived_previews: tuple[dict[str, Any], list[dict[str, Any]]],
+    model: str,
+    scenario: str,
+    condition: str,
+    cap: int,
+) -> None:
+    exercise_condition(tmp_path, archived_previews, model, scenario, condition, cap)
+
+
+def exercise_condition(
+    tmp_path: Path,
+    archived_previews: tuple[dict[str, Any], list[dict[str, Any]]],
+    model: str,
+    scenario: str,
+    condition: str,
+    cap: int,
+) -> dict[str, Any]:
+    original, native = archived_previews
+    slug = model.replace("-", "_").replace(".", "_")
+    source = PACKAGE / "sources/rubric/configs" / f"{slug}__{condition}.yaml"
+    spec_data = load_run_spec(source).model_dump(mode="json")
+    spec_data["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
+    spec_data["execution"]["mode"] = "batch_native"
+    spec_data["generation"] = {"max_output_tokens": cap}
+    spec_data["capture"] = "full"
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(spec_data), encoding="utf-8")
+    spec = load_run_spec(config)
+    assert spec.rubric is not None
+    independent = scenario.startswith("independent_")
+    expected_count = 12 if independent else 1
+    archives = {
+        row["prompt_sha256"]: row
+        for row in native
+        if (row["model"], row["scenario"], row["tier"]) == (model, scenario, "default")
+    }
+    assert len(archives) == expected_count
+
+    service = Service(tmp_path / "service.sqlite")
+    plan = cli(tmp_path, "plan", "--config", str(config))
+    assert (plan["response_count"], plan["logical_tasks"], plan["requests"]) == (
+        1,
+        12,
+        expected_count,
+    )
+    preview = cli(
+        tmp_path,
+        "templates",
+        "preview",
+        "--config",
+        str(config),
+        "--item-id",
+        ITEM,
+        "--trait",
+        TRAIT,
+    )
+    commitment = preview["output_commitment"]
+    assert commitment["selection"]["mechanism"] == MECHANISM
+    assert commitment["selection"]["native_support"] == "unknown"
+    assert commitment["selection"]["authority_kind"] == "qualification_probe"
+    assert commitment["scope"]["model"] == model
+    assert commitment["repetition"] == "omit"
+
+    store = tmp_path / "store"
+    selection = ("--run", "001", "--store", str(store))
+    cli(tmp_path, "batch", "prepare", "--config", str(config), *selection)
+    if scenario == "grouped_scores":
+        other = tmp_path / "other-model.json"
+        other_model = "gpt-6-luna" if model == "gpt-6.1-terra" else "gpt-6.1-terra"
+        other.write_text(
+            json.dumps(spec_data | {"model": other_model}), encoding="utf-8"
+        )
+        cli(
+            tmp_path, "batch", "submit", "--config", str(other), *selection, exit_code=1
+        )
+    assert service.events() == []
+    with ReadOnlyRepository(store) as repo:
+        artifacts = ArtifactStore(repo.run_directory("001"), create=False)
+        (shard_row,) = repo.connection.execute(
+            "SELECT record_json FROM batch_preparations"
+        )
+        shard = OpenAIBatchShardV1.model_validate_json(shard_row[0])
+        assert shard.member_count == expected_count
+        assert (shard.context.endpoint, shard.context.model) == ("responses", model)
+        manifest = json.loads(artifacts.read(repo.get_manifest("001").artifact))
+        assert manifest["batch_context"] == shard.context.model_dump(mode="json")
+        upload = artifacts.read(shard.input)
+        members = [
+            BatchMemberV1.model_validate_json(row[0])
+            for row in repo.connection.execute(
+                "SELECT record_json FROM batch_prepared_members ORDER BY position"
+            )
+        ]
+        assert {member.prompt.sha256 for member in members} == set(archives)
+        assert len({member.request_uid for member in members}) == expected_count
+        assert len({member.attempt_id for member in members}) == expected_count
+        task_ids: dict[str, list[str]] = {}
+        for member, row_raw in zip(members, upload.splitlines(), strict=True):
+            task_ids[member.attempt_id] = list(
+                repo.attempt_task_ids("001", member.attempt_id)
+            )
+            archive = archives[member.prompt.sha256]["files"]
+            payload = artifacts.read(member.payload)
+            body = json.loads(payload)
+            row = json.loads(row_raw)
+            assert row == dict(
+                custom_id=member.member_key,
+                method="POST",
+                url="/v1/responses",
+                body=body,
+            )
+            assert row_raw.endswith(b',"body":' + payload + b"}")
+            assert set(body).isdisjoint({"reasoning", "temperature", "top_p"})
+            assert body["prompt_cache_options"] == {"mode": "explicit"}
+            assert payload.replace(
+                b',"prompt_cache_options":{"mode":"explicit"}', b"", 1
+            ) == archive["00.payload.json"].encode("utf-8")
+            assert body["text"]["format"]["type"] == "json_schema"
+            assert body["text"]["format"]["strict"] is True
+            prompt = artifacts.read(member.prompt).decode("utf-8")
+            assert body["input"] == [
+                {"role": "user", "content": [{"type": "input_text", "text": prompt}]}
+            ]
+            assert prompt == archive["00.prompt.txt"]
+
+            schema = json.loads(archive["00.schema.json"])
+            variants = schema["properties"]["scores"]["items"]["oneOf"]
+            trait_ids = [
+                variant["properties"]["trait_id"]["const"] for variant in variants
+            ]
+            suffix = f"__{trait_ids[0]}" if independent else ""
+            historical = original[f"{slug}__{condition}{suffix}"]
+            assert schema == json.loads(historical["schema_text"])
+            for boundary, index in (
+                ("\n## Output Format\n", 0),
+                ("\n## Student Essay\n", 1),
+            ):
+                assert (
+                    prompt.split(boundary, 1)[index]
+                    == historical["text"].split(boundary, 1)[index]
+                )
+            assert "Required JSON schema:" not in prompt
+            if TRAIT in trait_ids:
+                assert preview["text"] == prompt
+                assert commitment["schema_text"] == archive["00.schema.json"]
+                assert commitment["projection"] == json.loads(
+                    archive["00.projection.json"]
+                )
+                projected = json.loads(commitment["sdk_config_fragment_text"])
+                assert projected == {"text": body["text"]}
+
+    service.configure(store, spec)
+    # Recover an accepted create whose acknowledgment was lost, via a new CLI process.
+    lose_ack = scenario == "independent_explanations"
+    service.set("lose_create_ack", lose_ack)
+    status = cli(
+        tmp_path, "batch", "submit", *selection, exit_code=3 if lose_ack else 0
+    )
+    assert status["batch"]["accepted_jobs"] == (0 if lose_ack else 1)
+    assert (
+        cli(tmp_path, "batch", "status", *selection, "--refresh")["batch"][
+            "accepted_jobs"
+        ]
+        == 1
+    )
+    with service.connect() as db:
+        (job,) = db.execute("SELECT id,body FROM jobs").fetchall()
+        (uploaded,) = db.execute(
+            "SELECT id,body FROM files WHERE purpose='batch'"
+        ).fetchall()
+    job_state = json.loads(job[1])
+    assert job[0] == "batch_1" and job_state["input_file_id"] == uploaded[0]
+    assert job_state["endpoint"] == "/v1/responses" and uploaded[1] == upload
+    if lose_ack:
+        assert ("GET", "/v1/batches") in service.events()
+
+    partial_path = None
+    partial_bytes = None
+    if independent:
+        cli(
+            tmp_path,
+            "batch",
+            "collect",
+            *selection,
+            "--max-result-rows",
+            "1",
+            exit_code=3,
+        )
+        partial = cli(tmp_path, "results", "provenance", *selection)
+        partial_path = companion(partial, "results.jsonl")
+        partial_bytes = partial_path.read_bytes()
+        assert [row["attempt_id"] for row in records(partial_path)] == [
+            members[-1].attempt_id
+        ]
+        cli(tmp_path, "batch", "resume", *selection, exit_code=3)
+    else:
+        cli(tmp_path, "batch", "collect", *selection, exit_code=3)
+    status = cli(tmp_path, "batch", "resume", *selection)
+    assert (
+        status["batch"]["accepted_jobs"] == 1
+        and not status["batch"]["recovery_required"]
+    )
+    final = cli(tmp_path, "results", "provenance", *selection)
+    results = records(companion(final, "results.jsonl"))
+    evidence = records(companion(final, "members.jsonl"))
+    by_attempt = {member["preparation"]["attempt_id"]: member for member in evidence}
+    assert len(evidence) == len(by_attempt) == expected_count
+    assert len(results) == 12
+    assert {row["trait_id"] for row in results} == {
+        trait.trait_id for trait in spec.rubric.traits
+    }
+    for row in results:
+        member = by_attempt[row["attempt_id"]]
+        assert row["request_uid"] == member["preparation"]["request_uid"]
+        assert row["task_id"] in task_ids[row["attempt_id"]]
+        assert (row["run_id"], row["item_id"], row["model"], row["status"]) == (
+            "001",
+            ITEM,
+            model,
+            "complete",
+        )
+        assert row["category_label"] == "0" and row["numeric_category_value"] == 0
+        assert row["probabilities"] is None
+        assert (row["explanation"] is not None) == spec.execution.explanations
+    assert {row["task_id"] for row in results} == {
+        task for ids in task_ids.values() for task in ids
+    }
+    assert {entry["preparation"]["member_key"] for entry in evidence} == {
+        member.member_key for member in members
+    }
+    for entry in evidence:
+        prepared = entry["preparation"]
+        receipt = entry["evidence"]
+        assert receipt["member_key"] == prepared["member_key"]
+        assert receipt["identity"]["request_uid"] == prepared["request_uid"]
+        assert receipt["identity"]["attempt_id"] == prepared["attempt_id"]
+        assert receipt["usage"]["invocation_kind"] == "native_batch"
+        assert receipt["usage"]["sdk_version"] == "3.42.1"
+        assert receipt["usage"]["reported_model"] == "synthetic-reported-model"
+    assert (
+        len({entry["evidence"]["identity"]["observation_id"] for entry in evidence})
+        == expected_count
+    )
+    assert (
+        sum(entry["evidence"]["usage"]["total_tokens"] for entry in evidence)
+        == 30 * expected_count
+    )
+    cli(tmp_path, "batch", "resume", *selection)
+    replay = cli(tmp_path, "results", "provenance", *selection)
+    assert records(companion(replay, "results.jsonl")) == results
+    assert records(companion(replay, "members.jsonl")) == evidence
+    assert [event for event in service.events() if event[0] == "POST"] == [
+        ("POST", "/v1/files"),
+        ("POST", "/v1/batches"),
+    ]
+    if partial_path is not None:
+        assert partial_path.read_bytes() == partial_bytes
+    return final
+
+
+@pytest.mark.r_interop
+def test_r_consumes_native_grouped_scores_and_explanations(
+    tmp_path: Path, archived_previews: tuple[dict[str, Any], list[dict[str, Any]]]
+) -> None:
+    rscript = shutil.which("Rscript")
+    assert rscript is not None, "Required local Rscript is unavailable"
+    report = exercise_condition(
+        tmp_path,
+        archived_previews,
+        "gpt-6.1-terra",
+        "grouped_explanations",
+        "all_12_score_explanation",
+        8192,
+    )
+    script = """
+args <- commandArgs(trailingOnly = TRUE)
+read_jsonl <- function(path) lapply(readLines(path, encoding = "UTF-8"),
+  jsonlite::fromJSON, simplifyVector = FALSE)
+results <- read_jsonl(args[[1L]])
+members <- read_jsonl(args[[2L]])
+csv <- read.csv(args[[3L]], colClasses = "character", na.strings = "NA",
+  check.names = FALSE, encoding = "UTF-8")
+stopifnot(length(results) == nrow(csv), nrow(csv) == 12L, length(members) == 1L,
+  all(csv$run_id == "001"), all(csv$category_label == "0"),
+  all(as.numeric(csv$numeric_category_value) == 0), all(is.na(csv$probabilities_json)),
+  all(csv$model == "gpt-6.1-terra"), all(csv$mode == "batch_native"))
+receipt <- members[[1L]]$evidence
+stopifnot(receipt$usage$total_tokens == 30L, is.null(receipt$usage$reported_cost))
+for (i in seq_along(results)) {
+  row <- results[[i]]
+  coding <- jsonlite::fromJSON(csv$resolved_levels_json[[i]])
+  stopifnot(identical(coding$label, c("0", "1", "2")),
+    identical(as.numeric(coding$numeric_value), c(0, 1, 2)),
+    identical(row$category_label, csv$category_label[[i]]), is.null(row$probabilities),
+    identical(row$task_id, csv$task_id[[i]]), identical(row$trait_id, csv$trait_id[[i]]),
+    identical(row$request_uid, receipt$identity$request_uid),
+    identical(row$request_uid, csv$request_uid[[i]]),
+    identical(row$attempt_id, receipt$identity$attempt_id),
+    identical(row$attempt_id, csv$attempt_id[[i]]),
+    identical(row$explanation, csv$explanation[[i]]), nzchar(row$explanation))
+}
+"""
+    process = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            "-e",
+            script,
+            *(
+                str(companion(report, name))
+                for name in ("results.jsonl", "members.jsonl", "results_r.csv")
+            ),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert process.returncode == 0, (process.stdout, process.stderr)

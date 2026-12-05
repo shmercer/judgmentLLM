@@ -28,6 +28,7 @@ from judgmentllm.production_transport import (
     ProductionSelectionV1,
     build_openai_request_body,
 )
+from judgmentllm.providers.openai_schema import project_openai_schema
 from judgmentllm.providers.protocol import PreparedRequest
 from judgmentllm.providers.reasoning import build_reasoning_policy
 from judgmentllm.service_tiers import service_policy
@@ -38,6 +39,8 @@ from judgmentllm.transport import _contract
 
 SDK_VERSION = "3.42.1"
 ROUTES = {"responses": "/v1/responses", "chat.completions": "/v1/chat/completions"}
+_RESPONSES_SCHEMA = "openai.responses.text.format"
+_NATIVE_MODELS = frozenset({"gpt-6-luna", "gpt-6.1-terra"})
 
 
 def require_sdk() -> None:
@@ -64,11 +67,23 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
         or spec.execution.tier is not None
         or spec.execution.bulk_limits is not None
         or spec.prompt.cache_breakpoints is not None
-        or spec.prompt.structured_output == "native"
-        or (spec.prompt.structured_output == "auto" and spec.strict_capabilities)
     ):
         raise ValueError(
-            "OpenAI Batch requires V3 generative, cache OFF, no tier/bulk limits and unqualified text output"
+            "OpenAI Batch requires V3 generative, cache OFF and no tier/bulk limits"
+        )
+    if spec.prompt.structured_output == "native" and (
+        spec.endpoint != "responses"
+        or spec.model not in _NATIVE_MODELS
+        or spec.task_kind != "rubric"
+        or spec.prompt.native_mechanism != _RESPONSES_SCHEMA
+    ):
+        raise ValueError(
+            "OpenAI Batch native output requires rubric scoring on exact "
+            "gpt-6-luna or gpt-6.1-terra Responses with openai.responses.text.format"
+        )
+    if spec.prompt.structured_output == "auto" and spec.strict_capabilities:
+        raise ValueError(
+            "OpenAI Batch strict auto requires serving capability evidence"
         )
     validate_openai_off(scope_for(spec.endpoint, spec.model))
     return spec
@@ -99,7 +114,12 @@ def build_output(spec: RunSpecification, request: PlannedRequest) -> OutputCommi
     scope = scope_for(checked.endpoint, checked.model)
     contract = _contract(checked, request, presentation_version=2)
     raw = serialize_output_schema(contract)
-    authority = semantic_digest("openai-batch-authority-v1", context)
+    native = checked.prompt.structured_output == "native"
+    projection = project_openai_schema(contract, scope=scope) if native else None
+    authority = semantic_digest(
+        "openai-responses-batch-schema-v1" if native else "openai-batch-authority-v1",
+        context,
+    )
     return OutputCommitmentV4(
         cache_policy_version=checked.cache_policy_version,
         reasoning_policy=build_reasoning_policy(checked, scope),
@@ -107,12 +127,12 @@ def build_output(spec: RunSpecification, request: PlannedRequest) -> OutputCommi
         scope=scope,
         contract=contract,
         selection=ProductionSelectionV1(
-            kind="text",
+            kind="qualification_probe" if native else "text",
             policy=checked.prompt.structured_output,
             requested_mechanism=checked.prompt.native_mechanism,
-            mechanism="text",
+            mechanism=_RESPONSES_SCHEMA if native else "text",
             native_support="unknown",
-            authority_kind="unqualified",
+            authority_kind="qualification_probe" if native else "unqualified",
             features=_features(contract),
             authority_sha256=authority,
         ),
@@ -121,7 +141,11 @@ def build_output(spec: RunSpecification, request: PlannedRequest) -> OutputCommi
         neutral_semantic_sha256=semantic_digest(
             "neutral-schema-semantics-v1", generate_output_schema(contract)
         ),
-        repetition="canonical_neutral",
+        projection=projection,
+        sdk_config_fragment_text=(
+            projection.format_fragment_text if projection is not None else None
+        ),
+        repetition="omit" if native else "canonical_neutral",
         context_sha256=authority,
     )
 

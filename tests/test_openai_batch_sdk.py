@@ -253,19 +253,58 @@ def test_generic_resume_provenance_and_local_cancel_dispatch_from_manifest13(
     assert service.events() == before
 
 
-@pytest.mark.parametrize("policy,strict", [("native", False), ("auto", True)])
+@pytest.mark.parametrize(
+    "endpoint,model,policy,strict",
+    [
+        ("chat.completions", "gpt-6-luna", "native", False),
+        ("responses", "gpt-6-luna-unreviewed", "native", False),
+        ("responses", "gpt-6-luna", "auto", True),
+    ],
+)
 def test_unqualified_batch_native_authority_cannot_inherit_live_registry(
-    tmp_path: Any, policy: str, strict: bool
+    tmp_path: Any, endpoint: str, model: str, policy: str, strict: bool
 ) -> None:
     from judgmentllm.lifecycle_models import LifecycleError
 
-    spec = specification(tmp_path)
+    spec = specification(tmp_path, endpoint=endpoint)
+    spec.model = model
     spec.prompt.structured_output = policy
+    spec.prompt.native_mechanism = (
+        "openai.responses.text.format"
+        if endpoint == "responses"
+        else "openai.chat.response_format"
+    )
     spec.strict_capabilities = strict
     with pytest.raises(LifecycleError) as error:
         prepare_batch(spec, store=tmp_path / "never")
     assert error.value.category == "validation"
     assert not (tmp_path / "never").exists()
+
+
+def test_explicit_responses_batch_schema_failure_has_no_text_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm import openai_batch_transport, preview_prompt
+    from judgmentllm.lifecycle_models import LifecycleError
+    from judgmentllm.native_schema import NativeProjectionError
+
+    spec = specification(tmp_path)
+    spec.prompt.structured_output = "native"
+    spec.prompt.native_mechanism = "openai.responses.text.format"
+    service = Service(tmp_path / "service.sqlite")
+    install(monkeypatch, service)
+
+    def reject_projection(*args: Any, **kwargs: Any) -> Any:
+        raise NativeProjectionError("unsupported_schema")
+
+    monkeypatch.setattr(
+        openai_batch_transport, "project_openai_schema", reject_projection
+    )
+    with pytest.raises(NativeProjectionError, match="unsupported_schema"):
+        preview_prompt(spec, item_id="000", trait_id="000")
+    with pytest.raises(LifecycleError):
+        prepare_batch(spec, store=tmp_path / "store", run_id="001")
+    assert service.events() == []
 
 
 def test_explicit_default_mock_cli_option_is_rejected_for_openai(
