@@ -733,6 +733,8 @@ round and collect at most one source. They can repair projection from the
 original receipt. Unknown acceptance returns exit 3 without lookup, listing,
 or a new create. Submit after a durable intent is rejected. A pending collection
 returns exit 3 and may be reopened in a fresh process with the same seal.
+The wait deadline includes preflight, and settled collection updates the
+durable run status.
 Refresh, remote cancel, scientific retry, config and frozen-source overrides
 are outside this admission scope.
 [Anthropic Batch policy and production gate](native-batch.md#submission-cancellation-and-recovery)

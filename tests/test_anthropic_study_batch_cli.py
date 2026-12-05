@@ -177,17 +177,36 @@ def test_installed_study_receipt_first_collection(
     assert denied["error"]["category"] == "execution"
     assert service.events() == before
     service.set("study_policy", policy)
+    elapsed = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        fault="elapsed_preflight",
+        code=3,
+    )
+    assert elapsed["data"]["batch"]["accepted_jobs"] == 0
+    assert service.events() == before
+    unfit = cli(
+        tmp_path, "batch", "collect", *scope, "--wait", "--max-io-steps", "100", code=3
+    )["data"]["collection"]
+    assert unfit["selection_pending"] and unfit["codes"] == ["collection_budget_unfit"]
+    assert ("GET", job + "/results") not in service.events()
     partial = cli(
         tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", code=3
     )
     assert partial["data"]["batch"]["accepted_jobs"] == 1
-    cli(tmp_path, "batch", "collect", *scope, "--wait", "--max-polls", "1")
+    completed = cli(tmp_path, "batch", "collect", *scope, "--wait", "--max-polls", "1")
+    assert completed["run_status"] == "completed"
     events = service.events()
     assert [path for method, path in events if method == "POST"] == [BATCH]
     assert [path for method, path in events if method == "GET"].count(
         job + "/results"
     ) == 2
     cli(tmp_path, "batch", "resume", *scope)
+    status = cli(tmp_path, "batch", "status", *scope[:-2], mode="closed")
+    assert status["run_status"] == "completed"
     assert [e for e in service.events() if e[0] in ("GET", "POST")] == [
         e for e in events if e[0] in ("GET", "POST")
     ]
@@ -236,6 +255,23 @@ def test_installed_study_unknown_acceptance_stays_unresolved(
     assert recovered["accepted_jobs"] == 0 and recovered["unresolved_operations"] == 1
     cli(tmp_path, "batch", "submit", *scope, code=1)
     assert (store_bytes(tmp_path), service.events()) == (snapshot, events)
+
+
+def test_installed_study_reports_result_conflict_as_error(tmp_path: Path) -> None:
+    service, scope, approval, _ = prepare(tmp_path)
+    cli(tmp_path, *approval)
+    cli(tmp_path, "batch", "submit", *scope)
+    requests = json.loads(service.body())["requests"]
+    duplicate = service.result_rows(1, requests, canceled=False)[-1]
+    content = duplicate["result"]["message"]["content"][0]
+    assessment = json.loads(content["text"])
+    assessment["scores"][0]["category_label"] = "top"
+    content["text"] = json.dumps(assessment)
+    service.set("duplicate", True)
+    service.set("last_wire_row", json.dumps(duplicate))
+    result = cli(tmp_path, "batch", "collect", *scope, "--wait", code=1)
+    assert result["data"]["batch"]["conflicts"] == 1
+    assert service.events().count(("POST", BATCH)) == 1
 
 
 def test_installed_study_denies_scope_and_budget_before_lookup(tmp_path: Path) -> None:

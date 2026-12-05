@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from judgmentllm.execution._anthropic_batch_admission import (
         StudyBatchFixtureAdmission,
     )
+    from judgmentllm.execution.anthropic_batch import BoundBatchOutcome
     from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
     from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
     from judgmentllm.study.execution import CredentialBinding
@@ -92,20 +93,19 @@ async def _run_anthropic_study(
     identifier: str,
     root: Path,
     seal: str,
-    options: BatchControlOptionsV1,
     *,
     selector: str,
-    recovering: bool,
+    budget: InvocationBudget | None = None,
     approving: bool = False,
     fault: Fault | None = None,
-) -> Literal["ok", "partial", "error"]:
+) -> BoundBatchOutcome:
     from judgmentllm.execution._anthropic_batch_admission import (
         STUDY_CREDENTIAL_SELECTOR,
         StudyBatchFixtureAdmission,
         StudyBatchFixturePolicyV1,
     )
     from judgmentllm.execution.anthropic_batch import (
-        _run_bound_batch,  # pyright: ignore[reportPrivateUsage]
+        _run_bound_control,  # pyright: ignore[reportPrivateUsage]
     )
 
     if selector != STUDY_CREDENTIAL_SELECTOR or "ANTHROPIC_API_KEY" in os.environ:
@@ -113,6 +113,7 @@ async def _run_anthropic_study(
             "validation",
             "Anthropic study Batch requires provider=anthropic and no ambient Anthropic key",
         )
+    budget = budget or InvocationBudget(BatchControlOptionsV1())
     grant = _admit_anthropic_study_fixture(identifier, root, seal, selector)
     if (
         type(grant) is not StudyBatchFixtureAdmission
@@ -122,12 +123,11 @@ async def _run_anthropic_study(
         raise LifecycleError(
             "validation", "Anthropic study Batch requires its exact sealed local policy"
         )
-    return await _run_bound_batch(
+    return await _run_bound_control(
         identifier,
         root,
         grant,
-        options,
-        waiting=recovering,
+        budget,
         approving=approving,
         fault=fault,
     )
@@ -378,7 +378,12 @@ async def _control(
                 "Gemini keyring Batch requires an explicit store and exact manifest SHA-256"
             )
         budget = None
-        if waiting:
+        if anthropic_study_seal is not None and action in ("collect", "resume"):
+            single_poll = (options or BatchControlOptionsV1()).model_copy(
+                update={"max_polls": 1}
+            )
+            budget = InvocationBudget(single_poll, waiting=True)
+        elif waiting:
             if retry is not None:
                 raise ValueError("batch wait cannot accept a retry selection")
             budget = InvocationBudget(options or BatchControlOptionsV1(), waiting=True)
@@ -417,20 +422,28 @@ async def _control(
         )
 
         with _errors(identifier, root):
-            study_options = options or BatchControlOptionsV1()
-            if action in ("collect", "resume"):
-                study_options = study_options.model_copy(update={"max_polls": 1})
-            outcome = await _run_anthropic_study(
+            result = await _run_anthropic_study(
                 identifier,
                 root,
                 anthropic_study_seal,
-                study_options,
                 selector=STUDY_CREDENTIAL_SELECTOR,
-                recovering=action != "submit",
+                budget=budget,
                 fault=_fault,
             )
-            return _batch_status(identifier, root, preserve_files=True).model_copy(
-                update={"outcome": outcome}
+            status = _batch_status(identifier, root, preserve_files=True)
+            outcome = result.outcome
+            if status.outcome == "error" or (budget.waiting and status.batch.conflicts):
+                outcome = "error"
+            collection = status.collection
+            if collection is not None and result.selection_pending:
+                codes = set(collection.codes)
+                if result.collection_budget_unfit:
+                    codes.add("collection_budget_unfit")
+                collection = collection.model_copy(
+                    update={"selection_pending": True, "codes": tuple(sorted(codes))}
+                )
+            return status.model_copy(
+                update={"outcome": outcome, "collection": collection}
             )
     if isinstance(manifest, ExecutableRunManifestV16):
         with _errors(identifier, root):
@@ -804,18 +817,16 @@ def _approve_anthropic_study_submit(  # pyright: ignore[reportUnusedFunction]
                 _load_manifest(repository, identifier, unsealed=False),
                 seal,
             )
-        outcome = asyncio.run(
+        result = asyncio.run(
             _run_anthropic_study(
                 identifier,
                 root,
                 seal,
-                BatchControlOptionsV1(),
                 selector=selector,
-                recovering=False,
                 approving=True,
             )
         )
-        if outcome != "ok":
+        if result.outcome != "ok":
             raise LifecycleError(
                 "execution", "Anthropic study Batch approval did not complete"
             )

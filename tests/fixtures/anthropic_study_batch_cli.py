@@ -1,5 +1,6 @@
 """Launch the installed console with only synthetic study policy and transport."""
 
+import asyncio
 import os
 import runpy
 import sys
@@ -80,6 +81,7 @@ def admit(
 
 
 checkpoint = AnthropicBatchSession.checkpoint
+resolve = native_batch.resolve_run
 
 
 def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None:
@@ -88,11 +90,25 @@ def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None
     checkpoint(session, stage, identity)
 
 
+def resolve_after_elapsed(
+    run_id: str | Path, store: str | Path | None
+) -> tuple[str, Path, bool]:
+    result = resolve(run_id, store)
+    loop = asyncio.get_running_loop()
+    original_time = loop.time
+    stack.enter_context(patch.object(loop, "time", lambda: original_time() + 60))
+    return result
+
+
 sys.addaudithook(audit)
 with ExitStack() as stack:
     stack.enter_context(fixture["installed"](service, admit_legacy=False))
     stack.enter_context(patch.object(httpx2, "AsyncHTTPTransport", forbidden))
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if fault == "elapsed_preflight":
+        stack.enter_context(
+            patch.object(native_batch, "resolve_run", resolve_after_elapsed)
+        )
     if mode != "closed":
         stack.enter_context(
             patch.object(native_batch, "_admit_anthropic_study_fixture", admit)
