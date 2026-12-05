@@ -327,6 +327,24 @@ has separate provenance from a POST acknowledgment and never assigns outcomes
 to individual members. Explicit scientific retry uses the existing selection
 and attempt cap after physical work is resolved.
 
+The private study fixture exercises one-time local approval for a single V14
+native rubric shard on `claude-haiku-5-5` or `claude-sonnet-5-5`. Under the
+executor lock in a private Linux store, approval checks the exact manifest
+SHA-256 and unchanged originals before selecting a synthetic credential using
+`provider=anthropic`. It records a private nonce and a keyed verifier for the
+selected item, key and routing. The immutable carrier and its registry
+registration commit to that approval. Both must be present before submit.
+The durable create intent consumes approval, including on interruption before
+forwarding. Fresh-process recovery needs the same credential scope and the
+original named create receipt. Without a receipt, recovery keeps the submission
+unresolved.
+
+The fixture uses the locked SDK and exact mock transport. It omits the workspace
+header only when the fixture explicitly supplies credential-scoped routing. A
+workspace-header grant uses the exact approved workspace ID. Public remote
+controls remain fail-closed. Actual credential routing and the exact model's
+single-shard output, account and spend bounds still require independent review.
+
 An `ended` response with no URL can become ready. The immutable ready record
 pins the sealed shard, accepted create, job ID, creation/expiry/end timestamps,
 terminal counts and the job's same-origin `/results` URL. Archive makes an

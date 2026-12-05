@@ -228,13 +228,15 @@ def _exercise(
 
     if condition == "grouped_scores":
         for action in (
-            ("submit",),
-            ("status", "--refresh"),
-            ("collect",),
-            ("resume",),
-            ("cancel",),
+            ("batch", "submit"),
+            ("batch", "status", "--refresh"),
+            ("batch", "collect"),
+            ("batch", "collect", "--wait"),
+            ("batch", "resume"),
+            ("runs", "resume"),
+            ("batch", "cancel"),
         ):
-            denied = _cli(directory, "batch", *action, *select, expected=2)
+            denied = _cli(directory, *action, *select, expected=2)
             assert denied["error"]["category"] == "unsupported_capability"
         assert not service.events()
     submitted = _cli(directory, "batch", "submit", *select, fixture=True)

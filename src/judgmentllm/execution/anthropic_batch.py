@@ -48,6 +48,11 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._anthropic_batch_admission import (
+    APPROVAL_REFERENCE,
+    StudyBatchApprovalV1,
+    StudyBatchFixtureAdmission,
+)
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
@@ -65,6 +70,7 @@ from judgmentllm.persistence.models import (
     SHA256,
     ArtifactIdentity,
     IntegrityError,
+    NotFoundError,
     OwnerInfo,
     OwnershipError,
     PersistenceError,
@@ -80,6 +86,7 @@ from judgmentllm.persistence.native_batch import (
     require_storage,
     restore_stops,
     rows,
+    stopped,
 )
 from judgmentllm.persistence.ownership import (
     ExecutorOwnership,
@@ -1225,6 +1232,11 @@ class _CredentialBinding(_FixtureBinding):
     carrier: Literal["anthropic-credential"] = "anthropic-credential"
 
 
+class _StudyCredentialBinding(_FixtureBinding):
+    carrier: Literal["anthropic-study-fixture"] = "anthropic-study-fixture"
+    tag: SHA256
+
+
 # The issuer must bind the opaque tag to the run, seal and credential scope.
 _CredentialAdmission = Callable[[str, str], _CredentialGrant | None]
 
@@ -1343,11 +1355,10 @@ def _carrier_binding(
     run_id: str,
     grant: FixtureServiceGrant | _CredentialAdmission,
 ) -> tuple[ExecutableRunManifestV14, _FixtureBinding, bool, _CredentialGrant | None]:
-    require_storage(repository)
-    preflight_run_write(repository, run_id)
-    manifest = _load_manifest(repository, run_id, unsealed=False)
-    if not isinstance(manifest, ExecutableRunManifestV14):
-        raise IntegrityError("Anthropic fixture requires a sealed V14 run")
+    manifest = _carrier_manifest(repository, run_id)
+    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    if store.reference_path(APPROVAL_REFERENCE).exists():
+        raise IntegrityError("Anthropic study Batch requires its approved carrier")
     digest = repository.get_manifest(run_id).artifact.sha256
     credential = None
     if isinstance(grant, FixtureServiceGrant):
@@ -1367,6 +1378,23 @@ def _carrier_binding(
         expected = _CredentialBinding(
             run_id=run_id, manifest_sha256=digest, tag=credential.tag
         )
+    return manifest, expected, _retained_binding(repository, expected), credential
+
+
+def _carrier_manifest(
+    repository: ReadOnlyRepository, run_id: str
+) -> ExecutableRunManifestV14:
+    require_storage(repository)
+    preflight_run_write(repository, run_id)
+    manifest = _load_manifest(repository, run_id, unsealed=False)
+    if not isinstance(manifest, ExecutableRunManifestV14):
+        raise IntegrityError("Anthropic fixture requires a sealed V14 run")
+    return manifest
+
+
+def _retained_binding(
+    repository: ReadOnlyRepository, expected: _FixtureBinding
+) -> bool:
     encoded = canonical_bytes(expected)
 
     def screen_binding(raw: bytes) -> None:
@@ -1374,9 +1402,58 @@ def _carrier_binding(
             raise IntegrityError("Anthropic fixture binding differs")
 
     retained = _read_screened_reference(
-        repository, run_id, _FIXTURE_BINDING, type(expected), screen=screen_binding
+        repository,
+        expected.run_id,
+        _FIXTURE_BINDING,
+        type(expected),
+        screen=screen_binding,
     )
-    return manifest, expected, retained is not None, credential
+    return retained is not None
+
+
+def _study_binding(
+    repository: ReadOnlyRepository,
+    manifest: ExecutableRunManifestV14,
+    admission: StudyBatchFixtureAdmission,
+    *,
+    approving: bool,
+    waiting: bool,
+) -> tuple[_StudyCredentialBinding, _CredentialGrant, StudyBatchApprovalV1 | None]:
+    run_id = manifest.run_id
+    scope = admission.scope(repository, manifest, verify_originals=not waiting)
+    if approving:
+        store = ArtifactStore(repository.run_directory(run_id), create=False)
+        if (
+            stopped(repository, run_id)
+            or store.reference_path(_FIXTURE_BINDING).exists()
+        ):
+            raise IntegrityError(
+                "Anthropic study Batch approval requires an unused carrier"
+            )
+    approval, credential = admission.approval(
+        repository, run_id, scope, approving=approving
+    )
+    if admission.scope(repository, manifest, verify_originals=False) != scope:
+        raise IntegrityError(
+            "Anthropic study Batch approval scope changed under the run lock"
+        )
+    # The immutable carrier pins the blinded approval before create.
+    binding = _StudyCredentialBinding(
+        run_id=run_id,
+        manifest_sha256=admission.seal,
+        tag=bytes_digest(canonical_bytes(approval)),
+    )
+    if approving:
+        return binding, credential, approval
+    if _retained_binding(repository, binding):
+        digest = bytes_digest(canonical_bytes(binding))
+        try:
+            repository.get_artifact(run_id, digest)
+        except NotFoundError:
+            pass
+        else:
+            return binding, credential, None
+    raise IntegrityError("Anthropic study Batch approval has no committed carrier")
 
 
 def _fixture_shard(
@@ -1572,49 +1649,71 @@ async def run_bound_fixture(
 async def _run_bound_batch(
     run_id: str,
     root: Path,
-    grant: FixtureServiceGrant | _CredentialAdmission,
+    grant: FixtureServiceGrant | _CredentialAdmission | StudyBatchFixtureAdmission,
     options: BatchControlOptionsV1,
     *,
     waiting: bool,
+    approving: bool = False,
     fault: Fault | None = None,
 ) -> Literal["ok", "partial", "error"]:
     """Only an admitted, sealed single-shard create or receipt-first wait."""
+    study = grant if isinstance(grant, StudyBatchFixtureAdmission) else None
+    if approving and (study is None or waiting):
+        raise IntegrityError("Anthropic Batch approval requires the study fixture")
     budget = InvocationBudget(options, waiting=waiting)
     ownership: _FixtureOwnership | None = None
+    approval: StudyBatchApprovalV1 | None = None
     try:
         inspection = ReadOnlyRepository(
             root, preserve_files=True, allow_wal_appends=True
         )
         with inspection:
-            first = _carrier_binding(inspection, run_id, grant)
+            first = (
+                None
+                if isinstance(grant, StudyBatchFixtureAdmission)
+                else _carrier_binding(inspection, run_id, grant)
+            )
             ownership = _FixtureOwnership(inspection, run_id)
             ownership.reserve()
         inspection = ReadOnlyRepository(
             root, preserve_files=True, allow_wal_appends=True
         )
         with inspection:
-            locked = _carrier_binding(inspection, run_id, grant)
-            if locked != first:
-                raise IntegrityError(
-                    "Anthropic Batch binding changed under the run lock"
+            if isinstance(grant, StudyBatchFixtureAdmission):
+                manifest = _carrier_manifest(inspection, run_id)
+                shard, batch_remote_id = _fixture_shard(inspection, manifest)
+                binding, credential, approval = _study_binding(
+                    inspection, manifest, grant, approving=approving, waiting=waiting
                 )
-            manifest, binding, bound, credential = locked
-            shard, batch_remote_id = _fixture_shard(inspection, manifest)
-            if isinstance(grant, FixtureServiceGrant):
-                from httpx2 import MockTransport
-
+                bound = not approving
                 adapter = AnthropicBatchAdapter(
                     manifest.batch_context,
-                    fixture_transport=MockTransport(
-                        partial(grant.forward, binding.tag)
-                    ),
-                    fixture_workspace=grant.workspace,
+                    fixture_transport=grant.transport,
+                    _credential_grant=credential,
                 )
             else:
-                assert credential is not None
-                adapter = AnthropicBatchAdapter(
-                    manifest.batch_context, _credential_grant=credential
-                )
+                locked = _carrier_binding(inspection, run_id, grant)
+                if locked != first:
+                    raise IntegrityError(
+                        "Anthropic Batch binding changed under the run lock"
+                    )
+                manifest, binding, bound, credential = locked
+                shard, batch_remote_id = _fixture_shard(inspection, manifest)
+                if isinstance(grant, FixtureServiceGrant):
+                    from httpx2 import MockTransport
+
+                    adapter = AnthropicBatchAdapter(
+                        manifest.batch_context,
+                        fixture_transport=MockTransport(
+                            partial(grant.forward, binding.tag)
+                        ),
+                        fixture_workspace=grant.workspace,
+                    )
+                else:
+                    assert credential is not None
+                    adapter = AnthropicBatchAdapter(
+                        manifest.batch_context, _credential_grant=credential
+                    )
             create = _fixture_create(
                 inspection,
                 binding,
@@ -1634,6 +1733,29 @@ async def _run_bound_batch(
         )
         with session:
             try:
+                if study is not None and session.manifest_sha256 != study.seal:
+                    raise IntegrityError(
+                        "Anthropic study Batch seal changed under the run lock"
+                    )
+                if approval is not None:
+                    if stopped(session.repository, run_id):
+                        raise IntegrityError(
+                            "Anthropic study Batch approval requires an active run"
+                        )
+                    put(
+                        session.repository,
+                        run_id,
+                        approval,
+                        reference=APPROVAL_REFERENCE,
+                    )
+                    anchor = put(
+                        session.repository, run_id, binding, reference=_FIXTURE_BINDING
+                    )
+                    with session.repository.execution_transaction(
+                        run_id, session.token
+                    ):
+                        register(session.repository, run_id, anchor)
+                    return "ok"
                 if create is None:
                     if not bound:
                         put(
@@ -1643,6 +1765,9 @@ async def _run_bound_batch(
                             reference=_FIXTURE_BINDING,
                         )
                     session.open_sources(None, False)
+                    if study is not None and not stopped(session.repository, run_id):
+                        # Runtime setup can fail without consuming the create.
+                        await adapter._execution_client()  # pyright: ignore[reportPrivateUsage]
                     await session.submit()
                     return (
                         "ok"
