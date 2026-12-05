@@ -396,11 +396,15 @@ SDK nor credentials. Preparation and wire reconstruction require **actual
 installed metadata and loaded OpenAI SDK version 3.42.1**, checked before any
 credential resolver or client. `uv.lock` remains unchanged.
 
-These are independently scoped generative routes. Native output serving authority
-for Batch starts empty: `native` and strict unknown `auto` fail before submission;
-non-strict `auto` selects locally validated text. Live qualification does not
-activate native Batch output. Unknown capabilities remain unknown. Neither
-Decisions nor an explicit-cache candidate can enter this transport.
+Responses and Chat Completions are independently scoped. The Responses rubric
+compiler accepts `prompt.structured_output: native` with
+`prompt.native_mechanism: openai.responses.text.format` for exact `gpt-6-luna`
+and `gpt-6.1-terra`. Each model has its own sealed Batch context. This selection
+records a qualification probe with unknown serving support. Strict `auto` fails,
+and non-strict `auto` still selects locally validated text. The Responses
+compiler rejects unsupported native scopes or projections before submission.
+See the [OpenAI study slice](openai.md#responses-native-schema-study-slice) for
+the wire and fixture coverage.
 
 Manifest **13**, `openai-native-batch-v1` context/shard records and prepared request
 **10** are additive. They use the shared output commitment **4**, protected renderer
