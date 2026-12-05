@@ -16,7 +16,15 @@ from test_decisions_contracts import pair_spec
 from test_decisions_lifecycle import native_spec
 
 from judgmentllm import AutoRequestGroupingV1, RunSpecV4, export_run_results
+from judgmentllm.config import load_rubric
 from judgmentllm.decisions.provenance import export_decisions_provenance
+
+_FIXTURE = Path(__file__).resolve().parent / "fixtures/decisions_parity"
+_ROUTES = [
+    ("openai", "decisions", "gpt-6-luna"),
+    ("typesafe", "systemone", "jev-1.14.0"),
+    ("gemini", "decisions", "gemini-decision-1"),
+]
 
 
 def _grouped(spec: RunSpecV4, maximum: int) -> RunSpecV4:
@@ -33,12 +41,14 @@ def _grouped(spec: RunSpecV4, maximum: int) -> RunSpecV4:
     )
 
 
-def _run(spec: RunSpecV4, root: Path, *, console: bool) -> tuple[str, int]:
-    root.mkdir()
-    config = root / "run.json"
-    config.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")
-    store = root / "store"
-    env = {
+def _launch_offline(
+    root: Path,
+    command: list[str],
+    env: dict[str, str],
+    *,
+    bootstrap: Path = _FIXTURE / "bootstrap.py",
+) -> subprocess.CompletedProcess[str]:
+    safe_env = {
         key: os.environ[key]
         for key in (
             "PATH",
@@ -52,12 +62,68 @@ def _run(spec: RunSpecV4, root: Path, *, console: bool) -> tuple[str, int]:
         )
         if key in os.environ
     }
-    env.update(
-        HOME=str(root),
-        PYTHONPATH=str(Path(__file__).parent / "fixtures/decisions_parity"),
-        DECISIONS_PARITY_PROVIDER=spec.provider,
-        PYTHONDONTWRITEBYTECODE="1",
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(_FIXTURE / "run_offline.py"),
+            str(bootstrap),
+            *command,
+        ],
+        cwd=root,
+        env=safe_env | {"HOME": str(root)} | env,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
+
+
+@pytest.mark.parametrize(
+    "source,error",
+    [
+        (None, "FileNotFoundError"),
+        ("raise RuntimeError('synthetic bootstrap failure')\n", "RuntimeError"),
+        (
+            "import socket\n"
+            "def forbidden(*args, **kwargs):\n"
+            "    raise AssertionError('synthetic socket guard')\n"
+            "socket.getaddrinfo = socket.create_connection = forbidden\n",
+            "RuntimeError",
+        ),
+    ],
+    ids=["missing", "failed", "missing-transport"],
+)
+def test_offline_launcher_refuses_unready_bootstrap(
+    tmp_path: Path, source: str | None, error: str
+) -> None:
+    bootstrap = tmp_path / "bootstrap.py"
+    if source is not None:
+        bootstrap.write_text(source, encoding="utf-8")
+    target = tmp_path / "console.py"
+    target.write_text(
+        "from pathlib import Path\nPath('entered-cli').touch()\n", encoding="utf-8"
+    )
+    result = _launch_offline(tmp_path, [str(target)], {}, bootstrap=bootstrap)
+    assert result.returncode == 1
+    assert result.stderr.strip() == f"Decisions offline bootstrap failed ({error})"
+    assert not (tmp_path / "entered-cli").exists()
+
+
+def _run(
+    spec: RunSpecV4,
+    root: Path,
+    *,
+    console: bool,
+    study_probabilities: dict[str, list[float]] | None = None,
+) -> tuple[str, int]:
+    root.mkdir()
+    config = root / "run.json"
+    config.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")
+    store = root / "store"
+    env = {"DECISIONS_PARITY_PROVIDER": spec.provider}
+    if study_probabilities is not None:
+        env["DECISIONS_PARITY_STUDY_PROBABILITIES"] = json.dumps(study_probabilities)
     if spec.provider == "openai":
         env.update(
             OPENAI_API_KEY="synthetic-decisions-key", DECISIONS_FIXTURE_ROOT=str(root)
@@ -95,18 +161,8 @@ def _run(spec: RunSpecV4, root: Path, *, console: bool) -> tuple[str, int]:
             "--json",
         ]
     else:
-        command = [
-            sys.executable,
-            "-c",
-            "import sys; from judgmentllm import run_live; "
-            "print(run_live(sys.argv[1], store=sys.argv[2]).model_dump_json())",
-            str(config),
-            str(store),
-        ]
-    result = subprocess.run(
-        command, cwd=root, env=env, capture_output=True, text=True, timeout=30
-    )
-    assert "Error in sitecustomize" not in result.stderr
+        command = ["--python", str(config), str(store)]
+    result = _launch_offline(root, command, env)
     assert result.returncode == 0, (result.stdout, result.stderr)
     return str(json.loads(result.stdout)["run_id"]), len(
         forward_log.read_text().splitlines()
@@ -261,13 +317,7 @@ def _observe(
 
 
 @pytest.mark.parametrize(
-    "provider,endpoint,model",
-    [
-        ("openai", "decisions", "gpt-6-luna"),
-        ("typesafe", "systemone", "jev-1.14.0"),
-        ("gemini", "decisions", "gemini-decision-1"),
-    ],
-    ids=["openai", "typesafe", "gemini"],
+    "provider,endpoint,model", _ROUTES, ids=[r[0] for r in _ROUTES]
 )
 def test_installed_decisions_packing_parity(
     tmp_path: Path, provider: str, endpoint: str, model: str
@@ -312,3 +362,168 @@ def test_installed_decisions_packing_parity(
             )
             assert split == single
             assert split_bytes == grouped_bytes * 2
+
+
+@pytest.mark.parametrize(
+    "provider,endpoint,model", _ROUTES, ids=[r[0] for r in _ROUTES]
+)
+def test_original_study_decisions_scores(
+    tmp_path: Path, provider: str, endpoint: str, model: str
+) -> None:
+    source = (
+        Path(__file__).resolve().parents[1] / "examples/study-native/sources/rubric"
+    )
+    responses = source / "responses_demo.csv"
+    with responses.open(encoding="utf-8", newline="") as stream:
+        (essay,) = csv.DictReader(stream)
+    rubric = load_rubric(source / "rubric_12_traits.yaml")
+    original = (source / "prompts/one_trait_score_only.txt").read_text(encoding="utf-8")
+    context, _ = original.split("{{ rubric }}", 1)
+    # Each native question keeps the original assessment context. The SDK sends
+    # the essay separately and the Score primitive owns the response format.
+    prompt = tmp_path / "question.txt"
+    prompt.write_text(
+        context + "{{ rubric }}\n\n{{ output_instructions }}", encoding="utf-8"
+    )
+    spec = RunSpecV4.model_validate(
+        dict(
+            schema_version=4,
+            task_kind="rubric",
+            input=responses,
+            rubric=rubric,
+            prompt={"file": prompt},
+            provider=provider,
+            endpoint=endpoint,
+            model=model,
+            execution={"concurrency": 1},
+        )
+    )
+    url, shared_field = {
+        "openai": ("https://api.openai.com/v1/decisions", "input"),
+        "typesafe": ("https://api.typesafe.ai/v1/systemone", "state"),
+        "gemini": (
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+            "input",
+        ),
+    }[provider]
+    traits = [trait.trait_id for trait in rubric.traits]
+    assert len(traits) == 12 and essay["item_id"] == "essay_demo_001"
+    study_probabilities = {
+        trait: [low / 100, 0.2, (80 - low) / 100]
+        for trait, low in zip(traits, range(10, 82, 6), strict=True)
+    }
+    assert len({tuple(values) for values in study_probabilities.values()}) == len(
+        traits
+    )
+    keyed_questions: list[list[str]] = []
+    for condition, config, sizes in (
+        ("single", spec, [1] * 12),
+        ("grouped", _grouped(spec, 12), [12]),
+    ):
+        root = tmp_path / condition
+        run_id, forwards = _run(
+            config, root, console=True, study_probabilities=study_probabilities
+        )
+        wire = _rows(root / "wire.jsonl")
+        assert len(wire) == forwards == len(sizes)
+        assert [len(row["keys"]) for row in wire] == sizes
+        keyed_questions.append([key for row in wire for key in row["keys"]])
+        assert len(set(keyed_questions[-1])) == len(traits)
+        sent: list[dict[str, Any]] = []
+        for row in wire:
+            body = row["body"]
+            assert row["url"] == url and body["model"] == model
+            assert body[shared_field] == essay["text"]
+            fields = {"model", shared_field, "questions"}
+            if provider == "openai":
+                fields.add("prompt_cache_options")
+                assert body["prompt_cache_options"] == {"mode": "explicit"}
+            assert set(body) == fields
+            questions = body["questions"]
+            sent.extend(questions if provider == "openai" else questions.values())
+        trait_by_key: dict[str, str] = {}
+        for key, question, trait in zip(
+            keyed_questions[-1], sent, rubric.traits, strict=True
+        ):
+            trait_by_key[key] = trait.trait_id
+            assert question["type"] == "score"
+            instructions = question["instructions"]
+            assert instructions.startswith(context)
+            assert instructions.count("Trait ID:") == 1
+            assert f"Trait ID: `{trait.trait_id}`" in instructions
+            assert "Do not generate an explanation." in instructions
+            assert essay["text"] not in instructions
+            assert [level.label for level in trait.levels] == ["0", "1", "2"]
+            assert all(level.description in instructions for level in trait.levels)
+            levels = [
+                dict(label=level.label, description=level.description)
+                for level in trait.levels
+            ]
+            if provider == "gemini":
+                assert question["criteria"] == [
+                    f"{level['label']}: {level['description']}" for level in levels
+                ]
+            else:
+                assert (
+                    question["levels" if provider == "openai" else "criteria"] == levels
+                )
+
+        store = root / "store"
+        export = export_run_results(run_id, store=store)
+        results = _rows(Path(export.files[0].path))
+        assert [row["trait_id"] for row in results] == traits
+        assert len({row["request_uid"] for row in results}) == forwards
+        by_task = {row["task_id"]: row for row in results}
+        bundle = export_decisions_provenance(run_id, store=store).manifest
+        (run_root,) = (store / "runs").iterdir()
+        (question_file,) = (
+            file for file in bundle.files if file.name == "questions.jsonl"
+        )
+        assert question_file.artifact.relative_path is not None
+        members = _rows(run_root / question_file.artifact.relative_path)
+        assert len(members) == len(traits)
+        for member in members:
+            question = member["question"]
+            key = question["key"]
+            trait = trait_by_key.pop(key)
+            row = by_task.pop(question["task_id"])
+            assert member["answer"]["key"] == key
+            assert row["trait_id"] == question["trait_id"] == trait
+            assert row["attempt_id"] == member["identity"]["attempt_id"]
+            assert row["request_uid"] == member["identity"]["request_uid"]
+
+            probabilities = study_probabilities[trait]
+            expected = sum(
+                code * probability for code, probability in enumerate(probabilities)
+            )
+            modal = probabilities.index(max(probabilities))
+            assert row["status"] == "complete" and row["item_id"] == essay["item_id"]
+            assert row["primary_score_kind"] == "expected"
+            assert row["provider_expected_index"] == pytest.approx(expected)
+            assert (
+                row["primary_score"] == row["expected_value"] == pytest.approx(expected)
+            )
+            assert row["modal_category_label"] == str(modal)
+            assert row["modal_numeric_category_value"] == modal
+            assert row["confidence"] == probabilities[modal]
+            assert row["resolved_levels"] == [
+                {"label": str(code), "numeric_value": code} for code in range(3)
+            ]
+            assert row["probabilities"] == [
+                {"level_label": str(code), "probability": probability}
+                for code, probability in enumerate(probabilities)
+            ]
+            for field in (
+                "category_label",
+                "numeric_category_value",
+                "explanation",
+                "input_tokens",
+                "output_tokens",
+            ):
+                assert row[field] is None
+        assert not trait_by_key and not by_task
+        assert (
+            bundle.totals.known_invocations == bundle.usage_high_water_mark == forwards
+        )
+        assert bundle.totals.input_tokens == 120 * forwards
+    assert keyed_questions[0] == keyed_questions[1]
