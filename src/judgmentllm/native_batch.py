@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -62,6 +63,9 @@ from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batc
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 
 if TYPE_CHECKING:
+    from judgmentllm.execution._anthropic_batch_admission import (
+        StudyBatchFixtureAdmission,
+    )
     from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
     from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
     from judgmentllm.study.execution import CredentialBinding
@@ -71,6 +75,61 @@ def _admit_anthropic_fixture(context: AnthropicBatchContextV1) -> AnthropicBatch
     """Only the private offline test harness supplies a transport here."""
     raise LifecycleError(
         "unsupported_capability", "Anthropic Batch remote controls are disabled"
+    )
+
+
+def _admit_anthropic_study_fixture(
+    run_id: str, root: Path, seal: str, selector: str
+) -> StudyBatchFixtureAdmission:
+    """Private installed-test seam. No production policy issuer is admitted."""
+    raise LifecycleError(
+        "unsupported_capability",
+        "Anthropic study Batch requires independently reviewed production admission",
+    )
+
+
+async def _run_anthropic_study(
+    identifier: str,
+    root: Path,
+    seal: str,
+    options: BatchControlOptionsV1,
+    *,
+    selector: str,
+    recovering: bool,
+    approving: bool = False,
+    fault: Fault | None = None,
+) -> Literal["ok", "partial", "error"]:
+    from judgmentllm.execution._anthropic_batch_admission import (
+        STUDY_CREDENTIAL_SELECTOR,
+        StudyBatchFixtureAdmission,
+        StudyBatchFixturePolicyV1,
+    )
+    from judgmentllm.execution.anthropic_batch import (
+        _run_bound_batch,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    if selector != STUDY_CREDENTIAL_SELECTOR or "ANTHROPIC_API_KEY" in os.environ:
+        raise LifecycleError(
+            "validation",
+            "Anthropic study Batch requires provider=anthropic and no ambient Anthropic key",
+        )
+    grant = _admit_anthropic_study_fixture(identifier, root, seal, selector)
+    if (
+        type(grant) is not StudyBatchFixtureAdmission
+        or type(grant.policy) is not StudyBatchFixturePolicyV1
+        or (grant.seal, grant.selector) != (seal, selector)
+    ):
+        raise LifecycleError(
+            "validation", "Anthropic study Batch requires its exact sealed local policy"
+        )
+    return await _run_bound_batch(
+        identifier,
+        root,
+        grant,
+        options,
+        waiting=recovering,
+        approving=approving,
+        fault=fault,
     )
 
 
@@ -89,6 +148,7 @@ class BatchContinuationV1(TypedDict, total=False):
     _fault: Fault | None
     retry: RetrySelection | None
     gemini_keyring_seal: str | None
+    anthropic_study_seal: str | None
 
 
 def prepare_batch(
@@ -188,9 +248,18 @@ def get_batch_status(
 
 
 def _batch_status(
-    identifier: str, root: Path, *, allow_v12_posix_read: bool = False
+    identifier: str,
+    root: Path,
+    *,
+    allow_v12_posix_read: bool = False,
+    preserve_files: bool = False,
 ) -> BatchRunStatusV1:
-    with _errors(identifier, root), ReadOnlyRepository(root) as repository:
+    with (
+        _errors(identifier, root),
+        ReadOnlyRepository(
+            root, preserve_files=preserve_files, allow_wal_appends=preserve_files
+        ) as repository,
+    ):
         repository.connection.execute("BEGIN")
         try:
             if not allow_v12_posix_read:
@@ -274,10 +343,34 @@ async def _control(
     _fault: Fault | None = None,
     retry: RetrySelection | None = None,
     gemini_keyring_seal: str | None = None,
+    anthropic_study_seal: str | None = None,
 ) -> BatchRunStatusV1:
     entered = asyncio.get_running_loop().time()
     waiting = action == "wait"
     with _errors():
+        if anthropic_study_seal is not None:
+            if (
+                store is None
+                or re.fullmatch(r"[0-9a-f]{64}", anthropic_study_seal) is None
+            ):
+                raise ValueError(
+                    "Anthropic study Batch requires an explicit store and seal"
+                )
+            if (
+                any(
+                    value is not None
+                    for value in (spec, mock, retry, gemini_keyring_seal)
+                )
+                or use_frozen_snapshot
+            ):
+                raise ValueError(
+                    "Anthropic study Batch requires its original sealed settings"
+                )
+            if action not in ("submit", "collect", "wait", "resume"):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Anthropic study Batch admits only submit and receipt-backed collection",
+                )
         if gemini_keyring_seal is not None and (
             store is None or re.fullmatch(r"[0-9a-f]{64}", gemini_keyring_seal) is None
         ):
@@ -313,6 +406,31 @@ async def _control(
         if gemini_keyring_seal is not None:
             _sealed_gemini_manifest(
                 repository, identifier, manifest, gemini_keyring_seal
+            )
+        if anthropic_study_seal is not None:
+            _require_anthropic_study_seal(
+                repository, identifier, manifest, anthropic_study_seal
+            )
+    if anthropic_study_seal is not None:
+        from judgmentllm.execution._anthropic_batch_admission import (
+            STUDY_CREDENTIAL_SELECTOR,
+        )
+
+        with _errors(identifier, root):
+            study_options = options or BatchControlOptionsV1()
+            if action in ("collect", "resume"):
+                study_options = study_options.model_copy(update={"max_polls": 1})
+            outcome = await _run_anthropic_study(
+                identifier,
+                root,
+                anthropic_study_seal,
+                study_options,
+                selector=STUDY_CREDENTIAL_SELECTOR,
+                recovering=action != "submit",
+                fault=_fault,
+            )
+            return _batch_status(identifier, root, preserve_files=True).model_copy(
+                update={"outcome": outcome}
             )
     if isinstance(manifest, ExecutableRunManifestV16):
         with _errors(identifier, root):
@@ -651,6 +769,57 @@ async def _control_gemini(
     if cleanup_failed and outcome == "ok":
         raise LifecycleError("execution", "Gemini Batch cleanup failed")
     return status.model_copy(update={"outcome": outcome, "collection": collection})
+
+
+def _require_anthropic_study_seal(
+    repository: Repository, identifier: str, manifest: ExecutableRunManifest, seal: str
+) -> None:
+    if (
+        not isinstance(manifest, ExecutableRunManifestV14)
+        or seal != repository.get_manifest(identifier).artifact.sha256
+    ):
+        raise LifecycleError(
+            "validation", "Anthropic study Batch requires the exact V14 seal"
+        )
+
+
+def _approve_anthropic_study_submit(  # pyright: ignore[reportUnusedFunction]
+    run_id: str, *, store: Path, seal: str, selector: str
+) -> str:
+    _no_event_loop("Anthropic study Batch approval")
+    with _errors():
+        if re.fullmatch(r"[0-9a-f]{64}", seal) is None:
+            raise ValueError(
+                "Anthropic study Batch requires the exact manifest SHA-256"
+            )
+        identifier, root, preserve = resolve_run(run_id, store)
+    with _errors(identifier, root):
+        with ReadOnlyRepository(
+            root, preserve_files=preserve, allow_wal_appends=preserve
+        ) as repository:
+            preflight_run_write(repository, identifier)
+            _require_anthropic_study_seal(
+                repository,
+                identifier,
+                _load_manifest(repository, identifier, unsealed=False),
+                seal,
+            )
+        outcome = asyncio.run(
+            _run_anthropic_study(
+                identifier,
+                root,
+                seal,
+                BatchControlOptionsV1(),
+                selector=selector,
+                recovering=False,
+                approving=True,
+            )
+        )
+        if outcome != "ok":
+            raise LifecycleError(
+                "execution", "Anthropic study Batch approval did not complete"
+            )
+    return identifier
 
 
 def _approve_gemini_keyring_submit(  # pyright: ignore[reportUnusedFunction]

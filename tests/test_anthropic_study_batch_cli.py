@@ -1,0 +1,346 @@
+"""Fresh console processes exercise the sealed study route without external I/O."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from scripts.anthropic_batch_fixture import Service, write_case
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Private Linux store")
+ROOT = Path(__file__).resolve().parents[1]
+BOOTSTRAP = ROOT / "tests/fixtures/anthropic_study_batch_cli.py"
+BATCH = "/v1/messages/batches"
+HAIKU = "claude-haiku-5-5"
+SONNET = "claude-sonnet-5-5"
+WORKSPACE = "wrkspc_SyntheticStudyCLI"
+
+
+def cli(
+    root: Path, *args: str, mode: str = "fixture", fault: str = "", code: int = 0
+) -> dict[str, Any]:
+    wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
+    python = Path(wheel or sys.executable)
+    command = [
+        str(python),
+        "-I",
+        "-B",
+        str(BOOTSTRAP),
+        str(python.with_name("judgmentllm")),
+        "wheel" if wheel else "development",
+        mode,
+        fault,
+        *args,
+        "--json",
+    ]
+    env = {"HOME": str(root), "TMPDIR": str(root), "PATH": os.defpath}
+    if mode == "ambient":
+        env["ANTHROPIC_API_KEY"] = "synthetic-anthropic-ambient"
+    result = subprocess.run(
+        command, cwd=root, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert not (root / "forbidden-io").exists()
+    for marker in (
+        "synthetic-anthropic-carrier",
+        "synthetic-anthropic-replaced",
+        "synthetic-anthropic-ambient",
+        WORKSPACE,
+    ):
+        assert marker not in result.stdout + result.stderr
+    assert result.returncode == code, (result.stdout, result.stderr)
+    if code == 77:
+        assert not result.stdout
+        return {}
+    envelope = json.loads(result.stdout)
+    assert envelope["command"] == " ".join(args[:2])
+    assert envelope["status"] == {0: "ok", 1: "error", 2: "error", 3: "partial"}[code]
+    for line in result.stderr.splitlines():
+        assert json.loads(line)["event"] in {"diagnostic", "progress"}
+    return envelope
+
+
+def prepare(
+    root: Path,
+    model: str = HAIKU,
+    capture: str = "full",
+    workspace: str | None = None,
+    tokens: int | None = 4096,
+) -> tuple[Service, tuple[str, ...], tuple[str, ...], str]:
+    config = write_case(root, capture=capture)
+    spec = json.loads(config.read_bytes())
+    spec["model"] = model
+    spec["prompt"] = {
+        "structured_output": "native",
+        "native_mechanism": "anthropic.messages.output_config.format",
+        "output_order": "together",
+    }
+    if tokens is not None:
+        spec["generation"] = {"max_output_tokens": tokens}
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    store = root / "store"
+    store.mkdir(mode=0o700)
+    scope = ("--run", "001", "--store", str(store))
+    ready = cli(
+        root, "batch", "prepare", *scope, "--config", str(config), mode="closed"
+    )
+    manifest = Path(ready["artifacts"]["manifest"])
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    service = Service(root / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    service.set("study_workspace", workspace)
+    service.set(
+        "study_policy",
+        {
+            "provider": "anthropic",
+            "endpoint": "messages",
+            "model": model,
+            "jobs": 1,
+            "routing": "workspace_header" if workspace else "credential_scoped",
+            "capture": capture,
+            "max_members": 2,
+            "max_request_bytes": 100_000,
+            "max_output_tokens_per_member": 4096,
+            "max_result_record_bytes": 65_536,
+            "max_result_source_bytes": 1_048_576,
+            "approved_spend_microusd": 100_000,
+            "bounded_spend_microusd": 80_000,
+            "approved_retention_days": 30,
+            "bounded_retention_days": 29,
+        },
+    )
+    approval = (
+        "batch",
+        "approve-anthropic-submit",
+        *scope,
+        "--credential-selector",
+        "provider=anthropic",
+        "--manifest-sha256",
+        seal,
+    )
+    return (
+        service,
+        (*scope, "--anthropic-study-seal", seal),
+        approval,
+        str(manifest.parent),
+    )
+
+
+def store_bytes(root: Path) -> dict[Path, bytes]:
+    return {p: p.read_bytes() for p in (root / "store").rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize(
+    ("model", "capture", "workspace"),
+    [(HAIKU, "full", None), (SONNET, "minimal", WORKSPACE)],
+)
+def test_installed_study_receipt_first_collection(
+    tmp_path: Path, model: str, capture: str, workspace: str | None
+) -> None:
+    service, scope, approval, run = prepare(tmp_path, model, capture, workspace)
+    cli(tmp_path, *approval, mode="closed", code=2)
+    cli(tmp_path, "batch", "submit", *scope, mode="closed", code=2)
+    cli(tmp_path, "batch", "submit", *scope[:-2], code=2)
+    cli(tmp_path, "batch", "submit", *scope, code=1)
+    assert service.events() == []
+    assert cli(tmp_path, *approval)["data"]["approved"] is True
+    assert service.events() == [("LOOKUP", "initial")]
+    cli(tmp_path, "batch", "submit", *scope, mode="wrong-key", code=1)
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="after_batch_operation_receipt",
+        code=77,
+    )
+    (receipt,) = (Path(run) / "batch/operations").glob("*.json")
+    original = receipt.read_bytes()
+    job = BATCH + "/" + json.loads(original)["remote_id"]
+    wire = json.loads(service.body())["requests"]
+    assert len(wire) == 2
+    for row in wire:
+        params = row["params"]
+        assert params["model"] == model and params["max_tokens"] == 4096
+        assert params["output_config"]["format"]["type"] == "json_schema"
+        assert not {"thinking", "temperature", "top_p"} & params.keys()
+    before = service.events()
+    policy = service.get("study_policy")
+    service.set("study_policy", policy | {"approved_retention_days": 31})
+    cli(tmp_path, "batch", "collect", *scope, "--wait", code=1)
+    denied = cli(tmp_path, "batch", "submit", *scope, code=1)
+    assert denied["error"]["category"] == "execution"
+    assert service.events() == before
+    service.set("study_policy", policy)
+    partial = cli(
+        tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", code=3
+    )
+    assert partial["data"]["batch"]["accepted_jobs"] == 1
+    cli(tmp_path, "batch", "collect", *scope, "--wait", "--max-polls", "1")
+    events = service.events()
+    assert [path for method, path in events if method == "POST"] == [BATCH]
+    assert [path for method, path in events if method == "GET"].count(
+        job + "/results"
+    ) == 2
+    cli(tmp_path, "batch", "resume", *scope)
+    assert [e for e in service.events() if e[0] in ("GET", "POST")] == [
+        e for e in events if e[0] in ("GET", "POST")
+    ]
+    assert receipt.read_bytes() == original
+    report = cli(tmp_path, "results", "provenance", *scope[:-2])
+    manifest = Path(report["data"]["manifest_path"])
+    approval_record = json.loads(
+        (Path(run) / "batch/anthropic-study-approval.json").read_bytes()
+    )
+    private = [b"synthetic-anthropic-carrier-alpha-key", WORKSPACE.encode()]
+    for data in store_bytes(tmp_path).values():
+        for needle in private:
+            assert (
+                needle not in data
+                and hashlib.sha256(needle).hexdigest().encode() not in data
+            )
+    for exported in [
+        manifest,
+        *(
+            Path(run) / f["artifact"]["relative_path"]
+            for f in json.loads(manifest.read_bytes())["files"]
+        ),
+    ]:
+        data = exported.read_bytes()
+        assert approval_record["key_mac"].encode() not in data
+        assert approval_record["nonce"].encode() not in data
+
+
+@pytest.mark.parametrize("fault", ["after_batch_intent", "lost_ack"])
+def test_installed_study_unknown_acceptance_stays_unresolved(
+    tmp_path: Path, fault: str
+) -> None:
+    service, scope, approval, _ = prepare(tmp_path)
+    cli(tmp_path, *approval)
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault=fault,
+        code=77 if fault == "after_batch_intent" else 3,
+    )
+    snapshot, events = store_bytes(tmp_path), service.events()
+    assert events.count(("POST", BATCH)) == (fault == "lost_ack")
+    recovered = cli(tmp_path, "batch", "resume", *scope, code=3)["data"]["batch"]
+    assert recovered["accepted_jobs"] == 0 and recovered["unresolved_operations"] == 1
+    cli(tmp_path, "batch", "submit", *scope, code=1)
+    assert (store_bytes(tmp_path), service.events()) == (snapshot, events)
+
+
+def test_installed_study_denies_scope_and_budget_before_lookup(tmp_path: Path) -> None:
+    service, scope, approval, _ = prepare(tmp_path)
+    snapshot = store_bytes(tmp_path)
+    cli(tmp_path, *approval, mode="ambient", code=2)
+    cli(tmp_path, *approval[:-3], "provider=gemini", *approval[-2:], code=2)
+    cli(tmp_path, "batch", "submit", *scope[:-1], "0" * 64, code=2)
+    cli(tmp_path, "batch", "cancel", *scope, code=2)
+    cli(tmp_path, "batch", "status", *scope, "--refresh", code=2)
+    cli(
+        tmp_path,
+        "batch",
+        "resume",
+        *scope,
+        "--retry-task",
+        "001",
+        "--retry-id",
+        "001",
+        code=2,
+    )
+    policy = service.get("study_policy")
+    for override in (
+        {"model": SONNET},
+        {"endpoint": "chat"},
+        {"jobs": 2},
+        {"capture": "minimal"},
+        {"max_members": 1},
+        {"max_request_bytes": 1},
+        {"max_output_tokens_per_member": 4095},
+        {"max_result_record_bytes": 8_388_608},
+        {"bounded_spend_microusd": 100_001},
+        {"bounded_retention_days": 31},
+    ):
+        service.set("study_policy", policy | override)
+        cli(
+            tmp_path,
+            *approval,
+            code=1
+            if override.keys()
+            & {
+                "model",
+                "capture",
+                "max_members",
+                "max_request_bytes",
+                "max_output_tokens_per_member",
+            }
+            else 2,
+        )
+    assert service.events() == []
+    assert store_bytes(tmp_path) == snapshot
+
+
+def test_installed_study_requires_an_explicit_output_limit(tmp_path: Path) -> None:
+    service, _, approval, _ = prepare(tmp_path, tokens=None)
+    cli(tmp_path, *approval, code=1)
+    assert service.events() == []
+
+
+@pytest.mark.parametrize(
+    "record_limit, source_limit, failure",
+    [(32, 65_536, "source_framing"), (64, 64, "source_limit")],
+)
+def test_installed_study_enforces_result_byte_limits(
+    tmp_path: Path, record_limit: int, source_limit: int, failure: str
+) -> None:
+    service, scope, approval, _ = prepare(tmp_path)
+    service.set(
+        "study_policy",
+        service.get("study_policy")
+        | {
+            "max_result_record_bytes": record_limit,
+            "max_result_source_bytes": source_limit,
+        },
+    )
+    cli(tmp_path, *approval)
+    cli(tmp_path, "batch", "submit", *scope)
+    result = cli(tmp_path, "batch", "collect", *scope, "--wait", code=1)
+    assert result["data"]["batch"]["missing_members"] == 2
+    assert result["data"]["collection"]["failed_sources"] == 1
+    assert result["data"]["collection"]["codes"] == [failure]
+
+
+@pytest.mark.r_interop
+@pytest.mark.parametrize(("model", "capture"), [(HAIKU, "full"), (SONNET, "minimal")])
+def test_installed_study_exports_in_r(tmp_path: Path, model: str, capture: str) -> None:
+    _, scope, approval, _ = prepare(tmp_path, model, capture)
+    cli(tmp_path, *approval)
+    cli(tmp_path, "batch", "submit", *scope)
+    cli(tmp_path, "batch", "collect", *scope, "--wait")
+    report = cli(tmp_path, "results", "provenance", *scope[:-2])
+    rscript = shutil.which("Rscript")
+    assert rscript is not None, "Required local Rscript is unavailable"
+    result = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            str(ROOT / "examples/anthropic_batch_interoperability.R"),
+            report["data"]["manifest_path"],
+            capture,
+            "rubric",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr

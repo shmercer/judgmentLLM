@@ -1189,10 +1189,7 @@ class AnthropicBatchSession(BatchSession):
                     break
                 for index, part in enumerate(chunk.split(b"\n")):
                     if index:
-                        if (
-                            len(buffer)
-                            >= self.manifest.batch_context.limits.max_record_bytes
-                        ):
+                        if len(buffer) >= self.adapter.max_record_bytes:
                             raise SourceError("source_framing")
                         process(bytes(buffer), terminated=True)
                         buffer.clear()
@@ -1203,10 +1200,7 @@ class AnthropicBatchSession(BatchSession):
                         ):
                             close_code = "row_quota"
                             return
-                    if (
-                        len(buffer) + len(part)
-                        > self.manifest.batch_context.limits.max_record_bytes
-                    ):
+                    if len(buffer) + len(part) > self.adapter.max_record_bytes:
                         raise SourceError("source_framing")
                     buffer.extend(part)
         except SourceError:
@@ -1718,7 +1712,9 @@ async def _run_bound_batch(
             if isinstance(grant, StudyBatchFixtureAdmission):
                 manifest = _carrier_manifest(inspection, run_id)
                 shard, batch_remote_id = _fixture_shard(inspection, manifest)
-                scope = grant.scope(inspection, manifest, verify_originals=not waiting)
+                scope = grant.scope(
+                    inspection, manifest, shard, verify_originals=not waiting
+                )
                 store = ArtifactStore(inspection.run_directory(run_id), create=False)
                 if approving and store.reference_path(_FIXTURE_BINDING).exists():
                     raise IntegrityError(
@@ -1778,7 +1774,10 @@ async def _run_bound_batch(
                 require_sdk()
                 budget.read_ready()
                 record, credential = grant.resolve_approval(scope, prior)
-                if grant.scope(inspection, manifest, verify_originals=False) != scope:
+                if (
+                    grant.scope(inspection, manifest, shard, verify_originals=False)
+                    != scope
+                ):
                     raise IntegrityError(
                         "Anthropic study Batch approval scope changed under the run lock"
                     )
@@ -1787,10 +1786,16 @@ async def _run_bound_batch(
                     binding = _study_binding(run_id, grant.seal, record)
                 else:
                     binding = retained
+                policy = grant.policy
                 adapter = AnthropicBatchAdapter(
                     manifest.batch_context,
                     fixture_transport=grant.transport,
                     _credential_grant=credential,
+                    _fixture_result_limits=(
+                        (policy.max_result_record_bytes, policy.max_result_source_bytes)
+                        if policy is not None
+                        else None
+                    ),
                 )
                 if create is not None:
                     assert create.receipt is not None

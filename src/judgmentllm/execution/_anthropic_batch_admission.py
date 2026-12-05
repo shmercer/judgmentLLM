@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from judgmentllm.anthropic_batch_transport import _STUDY_MODELS, require_anthropic_batch
 from judgmentllm.evidence._base import EvidenceModel
@@ -27,27 +27,60 @@ from judgmentllm.providers.anthropic_batch import _CredentialGrant
 from judgmentllm.providers.anthropic_batch_response import unsafe
 
 if TYPE_CHECKING:
+    from typing import Self
+
     from httpx2 import MockTransport
 
+    from judgmentllm.batch_models import AnthropicBatchShardV1
     from judgmentllm.persistence.repository import ReadOnlyRepository
     from judgmentllm.preparation.manifest import ExecutableRunManifestV14
 
 # pyright: reportPrivateUsage=false
 
 APPROVAL_REFERENCE = "batch/anthropic-study-approval.json"
-_SELECTOR = "provider=anthropic"
+STUDY_CREDENTIAL_SELECTOR = "provider=anthropic"
 _Tag = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 _Routing = Literal["credential_scoped", "workspace_header"]
 
 
 class StudyBatchApprovalV1(EvidenceModel):
-    selector: Literal["provider=anthropic"] = _SELECTOR
+    selector: Literal["provider=anthropic"] = STUDY_CREDENTIAL_SELECTOR
     operation: Literal["submit"] = "submit"
     scope_sha256: SHA256
     item_tag: _Tag
     routing: _Routing
     nonce: SHA256 = Field(repr=False)
     key_mac: SHA256 = Field(repr=False)
+
+
+class StudyBatchFixturePolicyV1(EvidenceModel):
+    """Independently supplied limits and service envelope for one synthetic job."""
+
+    provider: Literal["anthropic"]
+    endpoint: Literal["messages"]
+    model: Literal["claude-haiku-5-5", "claude-sonnet-5-5"]
+    jobs: int = Field(ge=1, le=1)
+    routing: _Routing
+    capture: Literal["full", "minimal"]
+    max_members: int = Field(gt=0, le=1000)
+    max_request_bytes: int = Field(gt=0, le=16_777_216)
+    max_output_tokens_per_member: int = Field(gt=0)
+    max_result_record_bytes: int = Field(gt=0, le=1_048_576)
+    max_result_source_bytes: int = Field(gt=0, le=8_388_608)
+    approved_spend_microusd: int = Field(gt=0)
+    bounded_spend_microusd: int = Field(gt=0)
+    approved_retention_days: int = Field(gt=0)
+    bounded_retention_days: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def within_approval(self) -> Self:
+        if (
+            self.bounded_spend_microusd > self.approved_spend_microusd
+            or self.bounded_retention_days > self.approved_retention_days
+            or self.max_result_record_bytes > self.max_result_source_bytes
+        ):
+            raise ValueError("Anthropic study Batch policy exceeds its approval")
+        return self
 
 
 def prior_approval(
@@ -102,11 +135,13 @@ class StudyBatchFixtureAdmission:
     selector: str
     resolve: Callable[[str, str | None], tuple[_CredentialGrant, _Routing]]
     transport: MockTransport
+    policy: StudyBatchFixturePolicyV1 | None = None
 
     def scope(
         self,
         repository: ReadOnlyRepository,
         manifest: ExecutableRunManifestV14,
+        shard: AnthropicBatchShardV1,
         *,
         verify_originals: bool,
     ) -> str:
@@ -114,7 +149,7 @@ class StudyBatchFixtureAdmission:
 
         run_id = manifest.run_id
         if (
-            self.selector != _SELECTOR
+            self.selector != STUDY_CREDENTIAL_SELECTOR
             or type(self.transport) is not MockTransport
             or repository.get_manifest(run_id).artifact.sha256 != self.seal
             or manifest.batch_context.model not in _STUDY_MODELS
@@ -123,6 +158,25 @@ class StudyBatchFixtureAdmission:
             raise IntegrityError(
                 "Anthropic study Batch requires the exact sealed study route and selector"
             )
+        policy = (
+            None
+            if self.policy is None
+            else StudyBatchFixturePolicyV1.model_validate(self.policy)
+        )
+        if policy is not None and (
+            (policy.provider, policy.endpoint, policy.model, policy.capture)
+            != (
+                manifest.generation.provider,
+                manifest.batch_context.endpoint,
+                manifest.batch_context.model,
+                manifest.capture,
+            )
+            or shard.member_count > policy.max_members
+            or shard.input.byte_length > policy.max_request_bytes
+        ):
+            raise IntegrityError(
+                "Anthropic study Batch shard exceeds its approved scope"
+            )
         if verify_originals:
             _verify_metadata(repository, manifest)
             if _source_discrepancies(manifest):
@@ -130,10 +184,19 @@ class StudyBatchFixtureAdmission:
                     "Anthropic study Batch originals differ from the seal"
                 )
             spec, _ = _restore_context(repository, manifest, None)
-            if require_anthropic_batch(spec).prompt.structured_output != "native":
+            checked = require_anthropic_batch(spec)
+            if checked.prompt.structured_output != "native":
                 raise IntegrityError(
                     "Anthropic study Batch requires native rubric output"
                 )
+            if policy is not None:
+                tokens = (
+                    checked.generation.max_output_tokens if checked.generation else None
+                )
+                if tokens is None or tokens > policy.max_output_tokens_per_member:
+                    raise IntegrityError(
+                        "Anthropic study Batch requires an explicit approved output token limit"
+                    )
         return semantic_digest(
             "anthropic-study-batch-submit-v1",
             [
@@ -143,6 +206,7 @@ class StudyBatchFixtureAdmission:
                 manifest.batch_context,
                 "submit",
                 self.selector,
+                *([policy] if policy is not None else []),
             ],
         )
 
@@ -162,6 +226,7 @@ class StudyBatchFixtureAdmission:
         if (
             type(credential) is not _CredentialGrant
             or not credential.api_key.startswith("synthetic-anthropic-")
+            or (self.policy is not None and routing != self.policy.routing)
             or (
                 routing
                 != (

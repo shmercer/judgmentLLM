@@ -18,6 +18,7 @@ from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
 from judgmentllm.models import StrictModel
 from judgmentllm.native_batch import (
     BatchContinuationV1,
+    _approve_anthropic_study_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_gemini_keyring_submit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
@@ -29,7 +30,7 @@ from judgmentllm.native_batch import (
 )
 
 
-class _GeminiSubmitApproval(StrictModel):
+class _SubmitApproval(StrictModel):
     run_id: str
     approved: Literal[True] = True
 
@@ -88,13 +89,32 @@ def register_commands(app: typer.Typer) -> None:
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         perform(
-            lambda: _GeminiSubmitApproval(
+            lambda: _SubmitApproval(
                 run_id=_approve_gemini_keyring_submit(
                     run,
                     store=store,
                     seal=manifest_sha256,
                     selector=credential_selector,
                     config=config,
+                )
+            )
+        )
+
+    @group.command(
+        "approve-anthropic-submit",
+        help="Approve one sealed Anthropic study job under local policy (synthetic qualification only).",
+    )
+    def approve_anthropic_submit(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option()],
+        manifest_sha256: Annotated[str, typer.Option()],
+        credential_selector: Annotated[str, typer.Option(metavar="provider=anthropic")],
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        perform(
+            lambda: _SubmitApproval(
+                run_id=_approve_anthropic_study_submit(
+                    run, store=store, seal=manifest_sha256, selector=credential_selector
                 )
             )
         )
@@ -135,6 +155,12 @@ def register_commands(app: typer.Typer) -> None:
             str | None,
             typer.Option(
                 help="Match the Gemini V16 manifest SHA-256 to the local keyring approval."
+            ),
+        ] = None,
+        anthropic_study_seal: Annotated[
+            str | None,
+            typer.Option(
+                help="Match the Anthropic V14 study approval's manifest SHA-256."
             ),
         ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
@@ -182,6 +208,11 @@ def register_commands(app: typer.Typer) -> None:
 
             def local_status():
                 retry_selection()
+                if anthropic_study_seal is not None:
+                    raise LifecycleError(
+                        "validation",
+                        "Local Batch status does not accept an Anthropic study approval",
+                    )
                 if gemini_keyring_seal is not None:
                     raise LifecycleError(
                         "validation", "Gemini keyring Batch status requires --refresh"
@@ -228,6 +259,7 @@ def register_commands(app: typer.Typer) -> None:
                 options=options,
                 retry=retry,
                 gemini_keyring_seal=gemini_keyring_seal,
+                anthropic_study_seal=anthropic_study_seal,
             )
             if name == "collect":
                 return collect_batch(run, wait=wait, **arguments)

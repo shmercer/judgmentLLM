@@ -1,0 +1,101 @@
+"""Launch the installed console with only synthetic study policy and transport."""
+
+import os
+import runpy
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx2
+
+import judgmentllm
+from judgmentllm import native_batch
+from judgmentllm.execution._anthropic_batch_admission import (
+    StudyBatchFixtureAdmission,
+    StudyBatchFixturePolicyV1,
+)
+from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.providers.anthropic_batch import _CredentialGrant  # pyright: ignore[reportPrivateUsage]
+
+fixture = runpy.run_path(
+    str(Path(__file__).resolve().parents[2] / "scripts/anthropic_batch_fixture.py")
+)
+service = fixture["Service"](Path("service.sqlite"))
+console, installation, mode, fault, *arguments = sys.argv[1:]
+if installation == "wheel":
+    assert judgmentllm.__file__ is not None
+    assert (
+        Path(judgmentllm.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+    )
+
+
+def forbidden(*args: object, **kwargs: object) -> None:
+    Path("forbidden-io").touch()
+    raise AssertionError("unexpected external I/O")
+
+
+def audit(event: str, args: tuple[object, ...]) -> None:
+    if event in {"socket.connect", "socket.getaddrinfo", "subprocess.Popen", "os.exec"}:
+        forbidden()
+
+
+def admit(
+    run_id: str, root: Path, seal: str, selector: str
+) -> StudyBatchFixtureAdmission:
+    enrollment = service.enrollment(run_id, seal)
+    if root != Path("store").resolve() or enrollment is None:
+        raise LifecycleError(
+            "validation", "Synthetic study policy has no matching seal"
+        )
+    workspace, tag = enrollment
+    workspace_id = service.get("study_workspace")
+    policy = StudyBatchFixturePolicyV1.model_validate(service.get("study_policy"))
+    key = f"synthetic-anthropic-carrier-{workspace}-key"
+
+    def resolve(selected: str, item: str | None):
+        service.record("LOOKUP", "initial" if item is None else "original")
+        assert selected == "provider=anthropic"
+        assert item == (None if arguments[1] == "approve-anthropic-submit" else tag)
+        resolved_key = (
+            "synthetic-anthropic-replaced-key" if mode == "wrong-key" else key
+        )
+        return _CredentialGrant(tag, resolved_key, workspace_id), policy.routing
+
+    async def forward(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers.get_list("anthropic-workspace-id") == (
+            [] if workspace_id is None else [workspace_id]
+        )
+        response = await service.request(request, grant=(run_id, workspace, tag))
+        if fault == "lost_ack":
+            assert request.method == "POST"
+            await response.aclose()
+            raise httpx2.ReadError("synthetic lost acceptance")
+        return response
+
+    return StudyBatchFixtureAdmission(
+        seal, selector, resolve, httpx2.MockTransport(forward), policy
+    )
+
+
+checkpoint = AnthropicBatchSession.checkpoint
+
+
+def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None:
+    if stage == fault:
+        os._exit(77)
+    checkpoint(session, stage, identity)
+
+
+sys.addaudithook(audit)
+with ExitStack() as stack:
+    stack.enter_context(fixture["installed"](service, admit_legacy=False))
+    stack.enter_context(patch.object(httpx2, "AsyncHTTPTransport", forbidden))
+    stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if mode != "closed":
+        stack.enter_context(
+            patch.object(native_batch, "_admit_anthropic_study_fixture", admit)
+        )
+    sys.argv = [console, *arguments]
+    runpy.run_path(console, run_name="__main__")

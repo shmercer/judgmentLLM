@@ -280,7 +280,7 @@ study-mode results still need qualification.
 [Native Batch route boundaries](native-batch.md) ·
 [Installed parity fixture](../tests/test_bulk_live_sdk.py)
 
-For Anthropic, the private carrier's synthetic tests exercise each exact model
+For Anthropic, the private carrier and installed CLI synthetic tests exercise each exact model
 with a native rubric schema. The offline admission fixture binds one-time
 consent and the selected synthetic credential to the exact seal for one shard.
 The submitting owner commits the link from that approval to the exact create
@@ -289,11 +289,12 @@ same item, key and routing. An unresolved create without a receipt stays
 partial without a credential lookup or another submit. The pinned
 SDK fixture covers credential-scoped header omission and an explicit workspace
 header. The collector retains valid rows and their usage across a withheld row
-and replay. Public Batch execution still requires review of the production
-credential selector and routing, provider eligibility, account and output
-bounds, spend, retention and allowed operations. Live qualification requires
-separate authorization for the exact Batch scope.
-[Anthropic carrier tests](../tests/test_anthropic_batch.py) ·
+and replay. The installed bridge binds a synthetic one-job policy including
+explicit spend, output and retention bounds. Its production policy issuer
+requires separate approval of the exact credential, scope and permitted
+operations. Live qualification requires separate authorization for the exact
+Batch scope.
+[Installed Anthropic CLI tests](../tests/test_anthropic_study_batch_cli.py) ·
 [Native Batch admission fixture](native-batch.md#submission-cancellation-and-recovery) ·
 [Study credential review workflow](../examples/study-native/live-qualification.md#review-evidence-and-bind-the-account)
 

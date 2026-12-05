@@ -201,6 +201,12 @@ def test_subprocess_failure_output_is_sanitized(
 def test_invalid_selection_and_cli_arguments_never_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    def unexpected_lookup(_argv: list[str]) -> bytes:
+        pytest.fail(
+            "The environment launcher must reject sealed Batch commands before lookup"
+        )
+
+    monkeypatch.setattr(keyring, "_run", unexpected_lookup)
     for providers, mode in [
         ((), "api_key"),
         (("OPENAI",), "api_key"),
@@ -217,6 +223,15 @@ def test_invalid_selection_and_cli_arguments_never_lookup(
         ["--provider", "openai"],
         ["--provider", "openai", "--", "study", "execute", "--keyring-provider=openai"],
         ["--provider", "openai", "--", "judgmentllm", "batch", "approve-gemini-submit"],
+        ["--provider", "anthropic", "--", "batch", "approve-anthropic-submit"],
+        [
+            "--provider",
+            "anthropic",
+            "--",
+            "batch",
+            "submit",
+            "--anthropic-study-seal=fixture",
+        ],
     ):
         with pytest.raises(SystemExit) as stopped:
             keyring.main(argv)
