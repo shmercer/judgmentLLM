@@ -1260,11 +1260,15 @@ def test_default_fresh_process_pressure_and_early_poll_fairness(
     child(tmp_path, "poll", small_shards=192)
     service.set("stall_poll", "batch_1")
     start = len(service.events())
-    first = child(tmp_path, "resume", small_shards=192)
+    # Exercise the default row and I/O limits without requiring 128 durable
+    # writes to fit the default deadline on every runner.
+    resume_options = {"deadline_seconds": 120}
+    first = child(tmp_path, "resume", small_shards=192, options=resume_options)
     assert first["batch"]["missing_members"] == 256
     assert first["outcome"] == "partial"
-    child(tmp_path, "resume", small_shards=192)  # Independent error source, real EOF.
-    third = child(tmp_path, "resume", small_shards=192)
+    # Independent error source, real EOF.
+    child(tmp_path, "resume", small_shards=192, options=resume_options)
+    third = child(tmp_path, "resume", small_shards=192, options=resume_options)
     assert third["batch"]["missing_members"] == 192
     events = service.events()[start:]
     assert ("GET", "/v1/batches/batch_1") not in events
@@ -1291,7 +1295,13 @@ def test_exact_eight_mib_multiple_bounded_rows_and_overrun(
     original = service.file("file-output_1")[0].splitlines()[0]
     row = b" " * (1_048_576 - len(original) - 1) + original + b"\n"
     service.file("file-output_1", body=row * 8, declared=8_388_608)
-    result = collect_batch("001", store=store, spec=spec)
+    # The assertion is about exact bytes and EOF, independent of runner speed.
+    result = collect_batch(
+        "001",
+        store=store,
+        spec=spec,
+        options=BatchControlOptionsV1(deadline_seconds=120),
+    )
     assert result.collection is not None
     assert result.collection.failed_sources == 0
     with ReadOnlyRepository(store) as repo:
