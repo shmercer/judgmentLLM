@@ -14,6 +14,8 @@ from scripts.source_snapshot import MANIFEST, stage, verify_source
 def repository(path: Path) -> str:
     path.mkdir()
     subprocess.run(["git", "init", "--quiet", str(path)], check=True)
+    # Keep the fixture bytes intact when Git adds or archives them.
+    (path / ".gitattributes").write_bytes(b"* -text\n")
     (path / "scripts").mkdir(parents=True)
     for name in ("pyproject.toml", "uv.lock", "scripts/smoke_install.py"):
         (path / name).write_bytes(b"committed synthetic fixture\n")
@@ -44,20 +46,21 @@ def test_staging_uses_only_requested_commit_and_preserves_existing_output(
 ) -> None:
     repo = tmp_path / "repo"
     commit = repository(repo)
+    committed_lockfile = subprocess.check_output(
+        ["git", "-C", str(repo), "cat-file", "blob", f"{commit}:uv.lock"]
+    )
+    assert committed_lockfile == b"committed synthetic fixture\n"
     (repo / "uv.lock").write_text("uncommitted replacement")
     (repo / ".env").write_text("SYNTHETIC_UNTRACKED_PRIVATE_SENTINEL")
     output = tmp_path / "bundle"
     manifest = stage(repo, commit, output)
     assert manifest["commit"] == commit
-    assert (
-        manifest["lockfile_sha256"]
-        == hashlib.sha256(b"committed synthetic fixture\n").hexdigest()
-    )
+    assert manifest["lockfile_sha256"] == hashlib.sha256(committed_lockfile).hexdigest()
     assert json.loads((output / "manifest.json").read_text()) == manifest
     with tarfile.open(output / "source.tar") as archive:
         assert ".env" not in archive.getnames()
         member = archive.extractfile("uv.lock")
-        assert member is not None and member.read() == b"committed synthetic fixture\n"
+        assert member is not None and member.read() == committed_lockfile
     before = (output / "source.tar").read_bytes()
     with pytest.raises(FileExistsError):
         stage(repo, commit, output)
