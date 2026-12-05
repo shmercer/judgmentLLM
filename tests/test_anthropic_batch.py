@@ -82,6 +82,7 @@ from judgmentllm.persistence.models import (
     ArtifactIdentity,
     ArtifactIntegrityError,
     IntegrityError,
+    NotFoundError,
     PersistenceError,
     RunRecord,
 )
@@ -3161,6 +3162,7 @@ if action in ('credential-submit', 'credential-wait', 'credential-wait-other') o
             assert item == (None if approving else enrolled_tag)
             key = f'synthetic-anthropic-carrier-{enrolled_workspace}-key'
             if variant in ('wrong-selector', 'wrong-seal', 'unexpected-lookup'):
+                print("unexpected study resolver call", file=sys.stderr)
                 raise AssertionError("unexpected credential lookup")
             if variant == 'wrong-key':
                 key = 'synthetic-anthropic-other-key'
@@ -4017,6 +4019,7 @@ def test_sealed_study_batch_approval_recovers_original_create(
         events = service.events()
         denied = child(tmp_path, action)
         assert denied.returncode == 1 and diagnostic in denied.stderr, denied.stderr
+        assert "unexpected study resolver call" not in denied.stderr
         assert service.events() == events
         assert {p: p.read_bytes() for p in store.rglob("*") if p.is_file()} == before
 
@@ -4030,7 +4033,7 @@ def test_sealed_study_batch_approval_recovers_original_create(
     approved = child(tmp_path, "study-approve")
     assert approved.returncode == 0 and approved.stdout.strip() == "ok", approved.stderr
     assert not service.events()
-    denies("study-approve", "requires an unused carrier")
+    denies("study-approve:unexpected-lookup", "requires an unused carrier")
     denies("study-submit:wrong-key", "credential differs from its approval")
     with ReadOnlyRepository(store, preserve_files=True) as repo:
         batch = repo.run_directory("001") / "batch"
@@ -4042,10 +4045,9 @@ def test_sealed_study_batch_approval_recovers_original_create(
     assert approval_record["selector"] == "provider=anthropic"
     assert json.loads(carrier)["tag"] == bytes_digest(approval)
     assert not list((batch / "operations").glob("*.json"))
-    denies("credential-submit", "requires its approved carrier")
     uncommitted = batch / "carrier-binding.unavailable"
     (batch / "carrier-binding.json").rename(uncommitted)
-    denies("study-submit", "approval has no committed carrier")
+    denies("study-submit:unexpected-lookup", "approval has no committed carrier")
     uncommitted.rename(batch / "carrier-binding.json")
 
     interrupted = child(tmp_path, "study-submit", "after_batch_operation_receipt")
@@ -4055,6 +4057,29 @@ def test_sealed_study_batch_approval_recovers_original_create(
     assert json.loads(named)["remote_id"] == "msgbatch_1"
     assert service.events() == [("POST", BATCH_PATH)]
     assert not records(tmp_path, "kind='operation'")
+    proof = batch / "anthropic-study-create.json"
+    proof_bytes = proof.read_bytes()
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        ((intent_sha, intent_raw),) = repo.connection.execute(
+            "SELECT intent_sha256,record_json FROM batch_operations WHERE kind='create'"
+        )
+        assert intent_sha == bytes_digest(intent_raw.encode())
+        assert json.loads(named)["intent_sha256"] == intent_sha
+        assert json.loads(proof_bytes) == {
+            "schema_version": 1,
+            "carrier_sha256": bytes_digest(carrier),
+            "intent_sha256": intent_sha,
+            "receipt_sha256": bytes_digest(named),
+        }
+        artifacts = ArtifactStore(repo.run_directory("001"), create=False)
+        assert (
+            artifacts.read(repo.get_artifact("001", bytes_digest(proof_bytes)))
+            == proof_bytes
+        )
+    unavailable = proof.with_suffix(".unavailable")
+    proof.rename(unavailable)
+    denies("study-wait:unexpected-lookup", "receipt lacks its committed create binding")
+    unavailable.rename(proof)
     for variant, diagnostic in (
         ("wrong-key", "credential differs from its approval"),
         ("wrong-item", "credential routing or item differs"),
@@ -4066,7 +4091,7 @@ def test_sealed_study_batch_approval_recovers_original_create(
         ),
     ):
         denies("study-wait:" + variant, diagnostic)
-    denies("study-submit", "create requires an unused shard")
+    denies("study-submit:unexpected-lookup", "create requires an unused shard")
 
     requests = json.loads(service.body())["requests"]
     for request in requests:
@@ -4101,6 +4126,7 @@ def test_sealed_study_batch_approval_recovers_original_create(
     assert (batch / "anthropic-study-approval.json").read_bytes() == approval
     assert (batch / "carrier-binding.json").read_bytes() == carrier
     assert receipt.read_bytes() == named
+    assert proof.read_bytes() == proof_bytes
     with ReadOnlyRepository(store) as repo:
         members = member_receipts(repo)
         assert {member.member_key for member in members} == {
@@ -4110,6 +4136,10 @@ def test_sealed_study_batch_approval_recovers_original_create(
             (member.usage.input_tokens, member.usage.output_tokens)
             for member in members
         ] == [(7, 3)] * 3
+    unavailable = receipt.with_suffix(".unavailable")
+    receipt.rename(unavailable)
+    denies("study-wait:unexpected-lookup", "projection lacks its original receipt")
+    unavailable.rename(receipt)
     report = export_batch_provenance("001", store=store)
     manifest_path = Path(report.manifest_path)
     export_store = ArtifactStore(manifest_path.parents[2], create=False)
@@ -4143,18 +4173,62 @@ def test_sealed_study_batch_uncertainty_cannot_resubmit(
         assert submitted.returncode == 77, submitted.stderr
         assert not service.events()
     events = service.events()
-    partial = child(tmp_path, "study-wait")
+    before = {p: p.read_bytes() for p in store.rglob("*") if p.is_file()}
+    partial = child(tmp_path, "study-wait:unexpected-lookup")
     assert partial.returncode == 0 and partial.stdout.strip() == "partial", (
         partial.stderr
     )
-    rejected = child(tmp_path, "study-submit")
+    rejected = child(tmp_path, "study-submit:unexpected-lookup")
     assert (
         rejected.returncode == 1
         and "create requires an unused shard" in rejected.stderr
     )
+    assert "unexpected study resolver call" not in (partial.stderr + rejected.stderr)
     assert service.events() == events
+    assert {p: p.read_bytes() for p in store.rglob("*") if p.is_file()} == before
     status = get_batch_status("001", store=store)
     assert status.batch.accepted_jobs == 0 and status.batch.unresolved_operations == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="private Linux study store")
+@pytest.mark.parametrize("interruption", ["unregistered_carrier", "stopped"])
+def test_sealed_study_batch_local_denial_never_resolves(
+    tmp_path: Path, interruption: str
+) -> None:
+    store = _prepare_native_study_fixture(tmp_path, "claude-haiku-5-5", "full")
+    service = Service(tmp_path / "service.sqlite")
+    service.enroll(store, "001", "alpha")
+    if interruption == "unregistered_carrier":
+        approved = child(
+            tmp_path, "study-approve", "after_anthropic_study_carrier_reference"
+        )
+        assert approved.returncode == 77, approved.stderr
+        with ReadOnlyRepository(store, preserve_files=True) as repo:
+            carrier = (
+                repo.run_directory("001") / "batch/carrier-binding.json"
+            ).read_bytes()
+            with pytest.raises(NotFoundError):
+                repo.get_artifact("001", bytes_digest(carrier))
+    else:
+        approved = child(tmp_path, "study-approve")
+        assert approved.returncode == 0 and approved.stdout.strip() == "ok", (
+            approved.stderr
+        )
+        stop_batch("001", store=store)
+    before = {p: p.read_bytes() for p in store.rglob("*") if p.is_file()}
+    denied = child(tmp_path, "study-submit:unexpected-lookup")
+    if interruption == "unregistered_carrier":
+        assert (
+            denied.returncode == 1
+            and "approval has no committed carrier" in denied.stderr
+        )
+    else:
+        assert denied.returncode == 0 and denied.stdout.strip() == "partial", (
+            denied.stderr
+        )
+    assert "unexpected study resolver call" not in denied.stderr
+    assert not service.events()
+    assert {p: p.read_bytes() for p in store.rglob("*") if p.is_file()} == before
 
 
 def test_synthetic_carrier_refuses_create_when_only_named_receipt_remains(

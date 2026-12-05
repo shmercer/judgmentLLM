@@ -283,8 +283,10 @@ study-mode results still need qualification.
 For Anthropic, the private carrier's synthetic tests exercise each exact model
 with a native rubric schema. The offline admission fixture binds one-time
 consent and the selected synthetic credential to the exact seal for one shard.
-A fresh process can recover the original named receipt under the same item, key
-and routing. It cannot submit again when acceptance stays unknown. The pinned
+The submitting owner commits the link from that approval to the exact create
+intent and acknowledgment. A fresh process checks the link before resolving the
+same item, key and routing. An unresolved create without a receipt stays
+partial without a credential lookup or another submit. The pinned
 SDK fixture covers credential-scoped header omission and an explicit workspace
 header. The collector retains valid rows and their usage across a withheld row
 and replay. Public Batch execution still requires review of the production

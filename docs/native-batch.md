@@ -335,9 +335,14 @@ SHA-256 and unchanged originals before selecting a synthetic credential using
 selected item, key and routing. The immutable carrier and its registry
 registration commit to that approval. Both must be present before submit.
 The durable create intent consumes approval, including on interruption before
-forwarding. Fresh-process recovery needs the same credential scope and the
-original named create receipt. Without a receipt, recovery keeps the submission
-unresolved.
+forwarding. The submitting owner commits a private binding of the carrier, exact
+intent and screened acknowledgment before publishing the named receipt.
+Fresh-process recovery checks that committed binding and the original named
+receipt before resolving the original credential. A consumed submit or stopped
+run needs no credential lookup. If the original create has no receipt and
+acceptance is still unknown, recovery returns partial without resolving a
+credential. A projected acceptance needs its named receipt to reopen for
+study collection.
 
 The fixture uses the locked SDK and exact mock transport. It omits the workspace
 header only when the fixture explicitly supplies credential-scoped routing. A

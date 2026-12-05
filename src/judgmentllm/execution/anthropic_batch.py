@@ -44,6 +44,7 @@ from judgmentllm.batch_models import (
     BatchOperationReceiptV1,
     BatchShardV1,
     BatchStatusEvidenceV1,
+    BatchStopV1,
     OpenAIBatchCollectionV1,
 )
 from judgmentllm.config import RunSpecification
@@ -52,6 +53,7 @@ from judgmentllm.execution._anthropic_batch_admission import (
     APPROVAL_REFERENCE,
     StudyBatchApprovalV1,
     StudyBatchFixtureAdmission,
+    prior_approval,
 )
 from judgmentllm.execution.native_batch import (
     BatchSession,
@@ -82,6 +84,7 @@ from judgmentllm.persistence.native_batch import (
     fact,
     latest,
     put,
+    read_reference,
     register,
     require_storage,
     restore_stops,
@@ -121,6 +124,7 @@ if TYPE_CHECKING:
 _READY = "anthropic-ready:"
 _ADMISSION = "anthropic-admission:"
 _FIXTURE_BINDING = "batch/carrier-binding.json"
+_STUDY_CREATE_BINDING = "batch/anthropic-study-create.json"
 _Receipt = TypeVar("_Receipt", bound=EvidenceModel)
 _FAILED = {
     "collection_no_progress",
@@ -223,6 +227,7 @@ class AnthropicBatchSession(BatchSession):
         fault: Fault | None = None,
         *,
         _reserved_ownership: _FixtureOwnership | None = None,
+        _study_submit_carrier: str | None = None,
     ):
         if not isinstance(adapter, AnthropicBatchAdapter):
             raise IntegrityError("Anthropic Batch session requires its route adapter")
@@ -242,6 +247,7 @@ class AnthropicBatchSession(BatchSession):
             self.adapter.budget = budget
             self.adapter.publish_diagnostic = self.publish_diagnostic
             self.adapter.cancel_job = self.cancel_job
+            self._study_submit_carrier = _study_submit_carrier
             self.selection_pending = False
             self.collection_budget_unfit = False
         except BaseException:
@@ -392,6 +398,25 @@ class AnthropicBatchSession(BatchSession):
     def publish_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
     ) -> ArtifactIdentity:
+        if self._study_submit_carrier is not None:
+            if (
+                not isinstance(receipt, AnthropicBatchCreateReceiptV1)
+                or intent.kind != "create"
+                or intent.owner_token != self.token
+            ):
+                raise IntegrityError(
+                    "Anthropic study Batch requires its owned create acknowledgment"
+                )
+            # Commit the acknowledgment's carrier before the ordinary named
+            # receipt can become recoverable. Waiters never issue this proof.
+            proof = _StudyCreateBinding.for_create(
+                self._study_submit_carrier, intent, receipt
+            )
+            with self.repository.execution_transaction(self.run_id, self.token):
+                artifact = put(
+                    self.repository, self.run_id, proof, reference=_STUDY_CREATE_BINDING
+                )
+                register(self.repository, self.run_id, artifact)
         artifact = super().publish_receipt(intent, receipt)
         if isinstance(receipt, AnthropicBatchCreateReceiptV1):
             self.adapter._finish_create_diagnostic(intent.instance_id)  # pyright: ignore[reportPrivateUsage]
@@ -1237,6 +1262,25 @@ class _StudyCredentialBinding(_FixtureBinding):
     tag: SHA256
 
 
+class _StudyCreateBinding(EvidenceModel):
+    carrier_sha256: SHA256
+    intent_sha256: SHA256
+    receipt_sha256: SHA256
+
+    @classmethod
+    def for_create(
+        cls,
+        carrier_sha256: str,
+        intent: BatchOperationIntentV1,
+        receipt: AnthropicBatchCreateReceiptV1,
+    ) -> _StudyCreateBinding:
+        return cls(
+            carrier_sha256=carrier_sha256,
+            intent_sha256=bytes_digest(canonical_bytes(intent)),
+            receipt_sha256=bytes_digest(canonical_bytes(receipt)),
+        )
+
+
 # The issuer must bind the opaque tag to the run, seal and credential scope.
 _CredentialAdmission = Callable[[str, str], _CredentialGrant | None]
 
@@ -1412,48 +1456,40 @@ def _retained_binding(
 
 
 def _study_binding(
-    repository: ReadOnlyRepository,
-    manifest: ExecutableRunManifestV14,
-    admission: StudyBatchFixtureAdmission,
-    *,
-    approving: bool,
-    waiting: bool,
-) -> tuple[_StudyCredentialBinding, _CredentialGrant, StudyBatchApprovalV1 | None]:
-    run_id = manifest.run_id
-    scope = admission.scope(repository, manifest, verify_originals=not waiting)
-    if approving:
-        store = ArtifactStore(repository.run_directory(run_id), create=False)
-        if (
-            stopped(repository, run_id)
-            or store.reference_path(_FIXTURE_BINDING).exists()
-        ):
-            raise IntegrityError(
-                "Anthropic study Batch approval requires an unused carrier"
-            )
-    approval, credential = admission.approval(
-        repository, run_id, scope, approving=approving
-    )
-    if admission.scope(repository, manifest, verify_originals=False) != scope:
-        raise IntegrityError(
-            "Anthropic study Batch approval scope changed under the run lock"
-        )
-    # The immutable carrier pins the blinded approval before create.
-    binding = _StudyCredentialBinding(
+    run_id: str, seal: str, approval: StudyBatchApprovalV1
+) -> _StudyCredentialBinding:
+    return _StudyCredentialBinding(
         run_id=run_id,
-        manifest_sha256=admission.seal,
+        manifest_sha256=seal,
         tag=bytes_digest(canonical_bytes(approval)),
     )
-    if approving:
-        return binding, credential, approval
-    if _retained_binding(repository, binding):
-        digest = bytes_digest(canonical_bytes(binding))
-        try:
-            repository.get_artifact(run_id, digest)
-        except NotFoundError:
-            pass
-        else:
-            return binding, credential, None
-    raise IntegrityError("Anthropic study Batch approval has no committed carrier")
+
+
+def _registered_study_evidence(
+    repository: ReadOnlyRepository, run_id: str, model: EvidenceModel
+) -> bool:
+    raw = canonical_bytes(model)
+    try:
+        artifact = repository.get_artifact(run_id, bytes_digest(raw))
+    except NotFoundError:
+        return False
+    return (
+        ArtifactStore(repository.run_directory(run_id), create=False).read(artifact)
+        == raw
+    )
+
+
+def _study_stopped(repository: ReadOnlyRepository, run_id: str) -> bool:
+    if stopped(repository, run_id):
+        return True
+    # A durable stop can precede its registry projection.
+    for kind in ("cancel_all", "stop"):
+        command = read_reference(repository, run_id, f"batch/{kind}.json", BatchStopV1)
+        if command is not None:
+            if (command.run_id, command.kind) != (run_id, kind):
+                raise IntegrityError("batch stop reference conflicts with its run")
+            return True
+    return False
 
 
 def _fixture_shard(
@@ -1497,7 +1533,7 @@ class _FixtureCreate:
 
 def _fixture_create(
     repository: ReadOnlyRepository,
-    binding: _FixtureBinding,
+    manifest_sha256: str,
     shard: AnthropicBatchShardV1,
     batch_remote_id: str | None,
     adapter: AnthropicBatchAdapter,
@@ -1505,7 +1541,7 @@ def _fixture_create(
     waiting: bool,
     bound: bool,
 ) -> _FixtureCreate | None:
-    run_id = binding.run_id
+    run_id = shard.run_id
     operations = repository.connection.execute(
         "SELECT shard_id,kind,sequence,logical_id,instance_id,intent_sha256,record_json "
         "FROM batch_operations WHERE run_id=? LIMIT 2",
@@ -1556,7 +1592,7 @@ def _fixture_create(
         or tuple(operation[:6])
         != (shard.shard_id, "create", 1, logical, instance, digest)
         or intent.service_id != adapter.identity
-        or intent.manifest_sha256 != binding.manifest_sha256
+        or intent.manifest_sha256 != manifest_sha256
         or intent.remote_id is not None
         or (submission.submission_id, submission.correlation_id, submission.batch_uid)
         != (instance, instance, shard.shard_id)
@@ -1682,15 +1718,88 @@ async def _run_bound_batch(
             if isinstance(grant, StudyBatchFixtureAdmission):
                 manifest = _carrier_manifest(inspection, run_id)
                 shard, batch_remote_id = _fixture_shard(inspection, manifest)
-                binding, credential, approval = _study_binding(
-                    inspection, manifest, grant, approving=approving, waiting=waiting
+                scope = grant.scope(inspection, manifest, verify_originals=not waiting)
+                store = ArtifactStore(inspection.run_directory(run_id), create=False)
+                if approving and store.reference_path(_FIXTURE_BINDING).exists():
+                    raise IntegrityError(
+                        "Anthropic study Batch approval requires an unused carrier"
+                    )
+                prior = prior_approval(inspection, run_id, scope, approving=approving)
+                retained = (
+                    None if prior is None else _study_binding(run_id, grant.seal, prior)
                 )
-                bound = not approving
+                if retained is not None and (
+                    not _retained_binding(inspection, retained)
+                    or not _registered_study_evidence(inspection, run_id, retained)
+                ):
+                    raise IntegrityError(
+                        "Anthropic study Batch approval has no committed carrier"
+                    )
+                bound = retained is not None
+                create = _fixture_create(
+                    inspection,
+                    grant.seal,
+                    shard,
+                    batch_remote_id,
+                    AnthropicBatchAdapter(manifest.batch_context),
+                    waiting=waiting,
+                    bound=bound,
+                )
+                if create is not None:
+                    if create.receipt is None:
+                        return "partial"
+                    assert retained is not None
+                    expected = _StudyCreateBinding.for_create(
+                        bytes_digest(canonical_bytes(retained)),
+                        create.intent,
+                        create.receipt,
+                    )
+                    proof = read_reference(
+                        inspection, run_id, _STUDY_CREATE_BINDING, _StudyCreateBinding
+                    )
+                    if proof != expected or not _registered_study_evidence(
+                        inspection, run_id, expected
+                    ):
+                        raise IntegrityError(
+                            "Anthropic study Batch receipt lacks its committed create binding"
+                        )
+                else:
+                    if store.reference_path(_STUDY_CREATE_BINDING).exists():
+                        raise IntegrityError(
+                            "Anthropic study Batch create already has a binding"
+                        )
+                    if _study_stopped(inspection, run_id):
+                        if approving:
+                            raise IntegrityError(
+                                "Anthropic study Batch approval requires an active run"
+                            )
+                        return "partial"
+
+                require_sdk()
+                budget.read_ready()
+                record, credential = grant.resolve_approval(scope, prior)
+                if grant.scope(inspection, manifest, verify_originals=False) != scope:
+                    raise IntegrityError(
+                        "Anthropic study Batch approval scope changed under the run lock"
+                    )
+                if retained is None:
+                    approval = record
+                    binding = _study_binding(run_id, grant.seal, record)
+                else:
+                    binding = retained
                 adapter = AnthropicBatchAdapter(
                     manifest.batch_context,
                     fixture_transport=grant.transport,
                     _credential_grant=credential,
                 )
+                if create is not None:
+                    assert create.receipt is not None
+                    # Screen the exact canonical evidence with the selected
+                    # credential before opening a writer or reading the job.
+                    adapter._screen_control_evidence(canonical_bytes(create.intent))  # pyright: ignore[reportPrivateUsage]
+                    adapter.decode_receipt(
+                        canonical_bytes(create.receipt), create.intent
+                    )
             else:
                 locked = _carrier_binding(inspection, run_id, grant)
                 if locked != first:
@@ -1714,22 +1823,33 @@ async def _run_bound_batch(
                     adapter = AnthropicBatchAdapter(
                         manifest.batch_context, _credential_grant=credential
                     )
-            create = _fixture_create(
-                inspection,
-                binding,
-                shard,
-                batch_remote_id,
-                adapter,
-                waiting=waiting,
-                bound=bound,
-            )
+                create = _fixture_create(
+                    inspection,
+                    binding.manifest_sha256,
+                    shard,
+                    batch_remote_id,
+                    adapter,
+                    waiting=waiting,
+                    bound=bound,
+                )
 
         if create is not None and create.receipt is None:
             return "partial"
-        require_sdk()
+        if study is None:
+            require_sdk()
         budget.read_ready()
         session = AnthropicBatchSession(
-            run_id, root, adapter, budget, fault, _reserved_ownership=ownership
+            run_id,
+            root,
+            adapter,
+            budget,
+            fault,
+            _reserved_ownership=ownership,
+            _study_submit_carrier=(
+                bytes_digest(canonical_bytes(binding))
+                if study is not None and not approving and not waiting
+                else None
+            ),
         )
         with session:
             try:
@@ -1750,6 +1870,9 @@ async def _run_bound_batch(
                     )
                     anchor = put(
                         session.repository, run_id, binding, reference=_FIXTURE_BINDING
+                    )
+                    session.checkpoint(
+                        "after_anthropic_study_carrier_reference", run_id
                     )
                     with session.repository.execution_transaction(
                         run_id, session.token

@@ -50,6 +50,20 @@ class StudyBatchApprovalV1(EvidenceModel):
     key_mac: SHA256 = Field(repr=False)
 
 
+def prior_approval(
+    repository: ReadOnlyRepository, run_id: str, scope: str, *, approving: bool
+) -> StudyBatchApprovalV1 | None:
+    prior = read_reference(repository, run_id, APPROVAL_REFERENCE, StudyBatchApprovalV1)
+    if approving:
+        if prior is not None:
+            raise IntegrityError("Anthropic study Batch approval already exists")
+    elif prior is None or prior.scope_sha256 != scope:
+        raise IntegrityError(
+            "Anthropic study Batch requires its original sealed approval"
+        )
+    return prior
+
+
 def _store_identity(repository: ReadOnlyRepository) -> str:
     root = repository.root
     try:
@@ -132,25 +146,11 @@ class StudyBatchFixtureAdmission:
             ],
         )
 
-    def approval(
+    def resolve_approval(
         self,
-        repository: ReadOnlyRepository,
-        run_id: str,
         scope: str,
-        *,
-        approving: bool,
+        prior: StudyBatchApprovalV1 | None,
     ) -> tuple[StudyBatchApprovalV1, _CredentialGrant]:
-        prior = read_reference(
-            repository, run_id, APPROVAL_REFERENCE, StudyBatchApprovalV1
-        )
-        if approving:
-            if prior is not None:
-                raise IntegrityError("Anthropic study Batch approval already exists")
-        elif prior is None or prior.scope_sha256 != scope:
-            raise IntegrityError(
-                "Anthropic study Batch requires its original sealed approval"
-            )
-
         try:
             credential, routing = self.resolve(
                 self.selector, prior.item_tag if prior else None
