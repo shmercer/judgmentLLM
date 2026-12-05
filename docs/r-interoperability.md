@@ -849,6 +849,18 @@ affected contracts through the [R verification lane](testing-guide.md#verify-aff
 The installed lifecycle check retains its 240-second deadline.
 
 
-## RubricLLM M6A study handoff (proposed 2026-12-04)
+## RubricLLM M6A study handoff (2026-12-04)
 
-The proposed M6A workstream follows R0 then R1 in the published rubricLLM authoring/parity specification and can proceed alongside native Batch qualification. Gate A pins the exact reviewed merged wheel, its source commit SHA, and its supported public CLI, JSON control and export contracts and schema versions. Use the existing offline strict R tests for the applicable contracts. Gate B requires exact native backend previews and parity before a successful six-route pilot through the installed wheel and R package. Qualify single live and managed `bulk_live` across the six routes and native Batch where required and supported. Keep native asynchronous Batch and managed `bulk_live` distinct in R configuration, results and cost/provenance. Preserve missing probability vectors as missing and continue to apply the existing cross-language acceptance tests. See the [study-specific handoff](rubricllm-study-handoff.md), [#112](https://github.com/shmercer/judgmentllm/issues/112) and [R-package #115](https://github.com/shmercer/judgmentllm/issues/115).
+Offline R0 then R1 in the rubricLLM authoring/parity specification can proceed
+alongside backend qualification. Gate A pins the reviewed merged wheel, source
+commit, and supported CLI, JSON control, export and schema versions.
+The [study qualification specification](study-qualification.md) defines Gate B,
+including exact native previews, applicable parity and a bounded synthetic
+pilot using the installed wheel and R package. The pilot exercises native
+Batch with native structured outputs for the six generative models and live
+Decisions scoring in both grouping forms, including managed `bulk_live` where
+supported. Preserve mode, grouping, missing probability vectors and physical
+usage and cost provenance. Continue applying the standing cross-language
+acceptance tests and broader parity roadmap.
+[Study handoff](rubricllm-study-handoff.md) ·
+[R-package #115](https://github.com/shmercer/judgmentllm/issues/115)

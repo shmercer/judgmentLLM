@@ -4,6 +4,11 @@ New rubric and comparative-judgment runs default to `execution.cache_policy: off
 The explicit option has an offline candidate for semantic breakpoints.
 [Issue #57](https://github.com/shmercer/judgmentllm/issues/57)
 
+The [study qualification specification](study-qualification.md#prompt-caching-qualification)
+requires assessing caching for the exact study modes and prompts, then
+qualifying eligible, economically beneficial combinations or documenting
+their OFF disposition.
+
 ```yaml
 execution:
   cache_policy: "off"
