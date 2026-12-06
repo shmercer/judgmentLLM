@@ -21,6 +21,7 @@ from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import open_prepared_run
+from judgmentllm.preparation.decisions import DecisionsPreparedRun
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
 
 HOOK = Path(__file__).parent / "fixtures/openai_decisions"
@@ -180,12 +181,9 @@ def test_installed_legacy_retry_refusal_preserves_partial_run(
     ):
         assert owned.owner is not None
         token = owned.owner.token
-        with open_prepared_run(
-            run_id,
-            store=store,
-            owner_token=token,
-            transport_context=adapter.transport_context,
-        ) as prepared:
+        with open_prepared_run(run_id, store=store, owner_token=token) as prepared:
+            assert isinstance(prepared, DecisionsPreparedRun)
+            assert prepared.context() == adapter.transport_context
             rows = tuple(repository.iter_results(run_id))
             assert [row.status for row in rows] == ["complete", "invalid", "complete"]
             failed = rows[1]
