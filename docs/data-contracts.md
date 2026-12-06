@@ -20,6 +20,43 @@ preparation order, with committed retry members after the originals.
 This is a new read-only output. Manifest, registry, normalized result and audit
 formats retain their existing versions.
 
+## Comparative live occurrence crosswalk
+
+For V3 comparative managed bulk-live and ordinary live, `results provenance`
+adds `occurrences.jsonl` when the sealed executable manifest has a verified
+initial generative transport index (manifest versions 3–7). Each version-1
+row contains `task_id`, `request_uid`, and a `pair` object with `pair_uid`,
+`pair_id`, `trait_id`, original left and right item IDs, `original_order`,
+`presented_order`, `source_pair_uid`, `repetition_index`, `is_reversal` and
+`reversal_group`. IDs are opaque strings. The file contains one row per
+planned occurrence in sealed schedule order, including unsubmitted work.
+
+The immutable provenance manifest commits to the companion's SHA-256, byte
+length and row count along with the physical companions, `run_id`,
+`source_manifest_sha256`, and the event, result and usage high-water marks
+from the same local snapshot. Join each physical member to its occurrence by
+`request_uid` and `task_id` within that bundle. A retry shares those identities
+and has its own `attempt_id`, `attempt_number` and disposition in the physical
+file. An intentional repeat or reversal has its own `pair_uid`, including
+repeats with identical item orders. A member with null `result_seq` and
+`result_sha256` still identifies the scheduled occurrence.
+
+For members with results, use the bundle's result high-water mark to export
+canonical JSONL. Join by run, request, attempt and task IDs. The member digest
+is SHA-256 over the canonical UTF-8 JSON envelope `[1, "normalized-result", record]`
+with sorted keys, compact separators and no trailing newline. The sequence is
+a registry cursor, so consumers should use the IDs for joins. Usage is
+recorded once per physical attempt. Ordinary live reports `generative_live`,
+preserves the stored usage (including `unknown` invocation kind where
+recorded), and has null reservations. Bulk-live retains its physical records
+and `generative_bulk_live` kind. Its occurrence-enabled bundle uses a new
+ID domain so previously published two-file bundles retain their identities.
+
+The crosswalk requires the committed source and transport indexes, and can
+be exported after the original inputs have been removed. Historical or
+synthetic preparations without the required transport index retain their
+existing provenance availability and carry no occurrence crosswalk.
+
 ## Historical full-snapshot path identity
 
 Sealed storage-schema-3 preparations using executable manifest 2 and RunSpec 2

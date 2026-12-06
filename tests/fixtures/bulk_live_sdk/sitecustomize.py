@@ -33,6 +33,16 @@ def respond(request: httpx2.Request) -> httpx2.Response:
     assert request.method == "POST"
     spec = load_run_spec(Path("run.json"))
     assert isinstance(spec, RunSpecV3)
+    if spec.task_kind == "pairwise":
+        from test_openai_lifecycle import envelope
+
+        assert request.url.path == "/v1/responses"
+        call = len(Path("wire.jsonl").read_text(encoding="utf-8").splitlines())
+        if call in (3, 4):
+            raise httpx2.ReadTimeout("Synthetic acceptance is unknown", request=request)
+        winner = {2: "essay_02", 5: "invalid"}.get(call, "essay_01")
+        body = envelope(spec.endpoint, json.dumps({"winner_id": winner}))
+        return httpx2.Response(200, json=body, request=request)
     return _response(spec, request, partial=False)
 
 

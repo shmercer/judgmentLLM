@@ -10,6 +10,17 @@ Read the companion CSV columns as characters and decode each cell with
 `jsonlite::fromJSON`. Reservations identify local debits. Usage belongs to
 the physical attempt even when several assessment rows share it.
 
+For V3 comparative runs with an occurrence-enabled provenance bundle, read
+the verified `occurrences.jsonl` and `physical.jsonl` paths from that manifest.
+`jsonlite::fromJSON(line, simplifyVector = FALSE)` retains the opaque IDs as
+character strings. Join each physical member using the enclosing
+`request_uid` and the member's `task_id`, within the same bundle. Keep
+`attempt_id` when joining to canonical results exported at the bundle's
+result high-water mark. A null result link still carries an exact occurrence
+and physical disposition. Preserve both orders and the occurrence's lineage
+when joining back to the design. The same contract applies to ordinary live
+with a sealed initial transport index. [Occurrence and cut fields](data-contracts.md#comparative-live-occurrence-crosswalk)
+
 ## PR E Gemini Decisions
 
 The strict local Gemini test reads installed CLI JSONL, lossless CSV,

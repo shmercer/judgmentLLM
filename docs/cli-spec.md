@@ -33,6 +33,14 @@ when the snapshot includes both the debit and its registered receipt. CSV
 companion cells contain JSON. Reservations are local scheduling evidence,
 separate from reported usage and cost.
 
+For sealed V3 comparative runs with an initial transport commitment, the same
+command includes [`occurrences.jsonl`](data-contracts.md#comparative-live-occurrence-crosswalk)
+in the provenance bundle. This also enables provenance for ordinary live runs
+with those commitments. Use the bundle's `result_high_water_mark` with
+`results export --run RUN --high-water-mark N --format jsonl` to read the
+matching normalized results. The bundle retains the physical attempt and
+occurrence evidence even when the result export is empty.
+
 `results provenance --run RUN --store STORE --bundle-id BUNDLE_ID --json`
 reopens a named native Batch audit through the original run store.
 [OpenAI V2 verification](native-batch.md#verify-a-saved-openai-batch-audit)
