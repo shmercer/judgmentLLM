@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ BATCH = "/v1/messages/batches"
 HAIKU = "claude-haiku-5-5"
 SONNET = "claude-sonnet-5-5"
 WORKSPACE = "wrkspc_SyntheticStudyCLI"
+STUDY_NOW = datetime(2030, 1, 1, tzinfo=UTC)
+STUDY_EXPIRY = STUDY_NOW + timedelta(minutes=5)
 
 
 def cli(
@@ -94,6 +97,8 @@ def prepare(
     service = Service(root / "service.sqlite")
     service.enroll(store, "001", "alpha")
     service.set("study_workspace", workspace)
+    service.set("study_now", STUDY_NOW.isoformat())
+    service.set("study_expires_at", STUDY_EXPIRY.isoformat())
     service.set(
         "study_policy",
         {
@@ -177,6 +182,115 @@ def test_installed_extended_wait_reopens_the_original_receipt(tmp_path: Path) ->
         ("WAIT", "30"),
         ("GET", job + "/results"),
     ]
+
+
+def test_installed_study_rejects_stale_or_changed_expiry_before_lookup(
+    tmp_path: Path,
+) -> None:
+    service, scope, approval, run = prepare(tmp_path)
+    snapshot = store_bytes(tmp_path)
+    service.set("study_now", STUDY_EXPIRY.isoformat())
+    error = cli(tmp_path, *approval, code=2)["error"]
+    assert "approval has expired" in error["message"]
+    assert service.events() == []
+    assert store_bytes(tmp_path) == snapshot
+
+    service.set("study_now", STUDY_NOW.isoformat())
+    cli(tmp_path, *approval)
+    approved = json.loads(
+        (Path(run) / "batch/anthropic-study-approval.json").read_bytes()
+    )
+    assert datetime.fromisoformat(approved["expires_at"]) == STUDY_EXPIRY
+    snapshot = store_bytes(tmp_path)
+    service.set("study_expires_at", (STUDY_EXPIRY + timedelta(minutes=1)).isoformat())
+    cli(tmp_path, "batch", "submit", *scope, code=1)
+    service.set("study_expires_at", STUDY_EXPIRY.isoformat())
+    service.set("study_now", STUDY_EXPIRY.isoformat())
+    cli(tmp_path, "batch", "submit", *scope, code=2)
+    assert service.events() == [("LOOKUP", "initial")]
+    assert store_bytes(tmp_path) == snapshot
+
+    service.set("study_now", STUDY_NOW.isoformat())
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="after_batch_operation_receipt",
+        code=77,
+    )
+    snapshot = store_bytes(tmp_path)
+    events = service.events()
+    service.set("study_now", STUDY_EXPIRY.isoformat())
+    for action in (("collect",), ("collect", "--wait"), ("resume",)):
+        error = cli(tmp_path, "batch", *action, *scope, code=2)["error"]
+        assert "approval has expired" in error["message"]
+    assert service.events() == events
+    assert store_bytes(tmp_path) == snapshot
+
+
+def test_installed_study_expiry_after_intent_blocks_forward(tmp_path: Path) -> None:
+    service, scope, approval, run = prepare(tmp_path)
+    cli(tmp_path, *approval)
+    error = cli(
+        tmp_path, "batch", "submit", *scope, fault="expire_before_forward", code=2
+    )["error"]
+    assert "approval has expired" in error["message"]
+    assert service.events() == [("LOOKUP", "initial"), ("LOOKUP", "original")]
+    assert not list((Path(run) / "batch/operations").glob("*.json"))
+    cli(tmp_path, "batch", "submit", *scope, code=1)
+    unresolved = cli(tmp_path, "batch", "resume", *scope, code=3)["data"]["batch"]
+    assert unresolved["unresolved_operations"] == 1
+    assert service.events() == [("LOOKUP", "initial"), ("LOOKUP", "original")]
+
+
+@pytest.mark.parametrize(
+    ("fault", "code", "idle"),
+    [("advance_wait_clock", 2, "15"), ("drift_wait_receipt", 1, "30")],
+)
+def test_installed_extended_wait_denies_expiry_or_a_changed_receipt_pin(
+    tmp_path: Path,
+    fault: str,
+    code: int,
+    idle: str,
+) -> None:
+    service, scope, approval, run = prepare(tmp_path)
+    cli(tmp_path, *approval)
+    cli(tmp_path, "batch", "submit", *scope)
+    (receipt,) = (Path(run) / "batch/operations").glob("*.json")
+    original = receipt.read_bytes()
+    job = BATCH + "/" + json.loads(original)["remote_id"]
+    if code == 2:
+        service.set("study_now", (STUDY_EXPIRY - timedelta(seconds=15)).isoformat())
+    before = service.events()
+    error = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--wait-seconds",
+        "120",
+        "--max-result-rows",
+        "1",
+        fault=fault,
+        code=code,
+    )["error"]
+    assert error["category"] == ("validation" if code == 2 else "execution")
+    if code == 2:
+        assert "approval has expired" in error["message"]
+    after = service.events()[len(before) :]
+    assert [event for event in after if event[0] == "LOOKUP"] == [
+        ("LOOKUP", "original")
+    ]
+    assert [event for event in after if event[0] in ("GET", "WAIT")] == [
+        ("GET", job),
+        ("GET", job),
+        ("GET", job + "/results"),
+        ("WAIT", idle),
+    ]
+    assert not [event for event in after if event[0] == "POST"]
+    assert receipt.read_bytes() == original
 
 
 @pytest.mark.parametrize(

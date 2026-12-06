@@ -3150,6 +3150,7 @@ if action in ('credential-submit', 'credential-wait', 'credential-wait-other') o
     waiting = action != 'credential-submit'
     approving = False
     if action.startswith('study-'):
+        from datetime import UTC, datetime
         from judgmentllm.execution._anthropic_batch_admission import StudyBatchFixtureAdmission
         operation, _, variant = action.partition(':')
         approved_workspace = service.get('study_workspace')
@@ -3185,6 +3186,7 @@ if action in ('credential-submit', 'credential-wait', 'credential-wait-other') o
             'provider=gemini' if variant == 'wrong-selector' else 'provider=anthropic',
             select_item,
             httpx2.MockTransport(wire),
+            datetime(2500, 1, 1, tzinfo=UTC),
         )
         transport = forbidden_transport
 
