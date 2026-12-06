@@ -238,11 +238,19 @@ if __name__ == "__main__":
             if stage == fault:
                 os._exit(73)
 
-        result = getattr(native_batch, action + "_batch")(
+        options = json.loads(options)
+        continuation = (
+            {"wait": True, "wait_seconds": options.pop("wait_seconds")}
+            if action == "wait"
+            else {}
+        )
+        control = "collect" if action == "wait" else action
+        result = getattr(native_batch, control + "_batch")(
             "001",
             store=root / "store",
             spec=spec,
-            options=BatchControlOptionsV1(**json.loads(options)),
+            options=BatchControlOptionsV1(**options),
             _fault=checkpoint,
+            **continuation,
         )
     print(result.model_dump_json())

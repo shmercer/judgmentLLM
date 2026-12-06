@@ -10,6 +10,7 @@ from sqlite3 import Connection, Row
 from typing import Any
 
 import pytest
+from batch_clock import batch_clock
 from openai_batch_fixture import (
     Service,
     child,
@@ -17,14 +18,21 @@ from openai_batch_fixture import (
     install,
     specification,
 )
+from test_cli_lifecycle import control
 
 from judgmentllm import (
     BatchControlOptionsV1,
+    BatchRunStatusV1,
+    acollect_batch,
     collect_batch,
+    get_batch_status,
+    native_batch,
     poll_batch,
     prepare_batch,
     submit_batch,
 )
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.ownership import executor_is_active
 from judgmentllm.persistence.repository import ReadOnlyRepository
 
 
@@ -36,8 +44,10 @@ def setup(
     capture: Any = "full",
     responses: Any = 2,
     ready: bool = True,
+    initial_status: str = "completed",
 ) -> Any:
     service = Service(tmp_path / "service.sqlite")
+    service.set("initial_status", initial_status)
     install(monkeypatch, service)
     spec = specification(
         tmp_path, endpoint=endpoint, capture=capture, responses=responses
@@ -56,6 +66,233 @@ def accepted_wait_job(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Any, Any, Any]:
     return setup(tmp_path, monkeypatch, responses=1, ready=False)
+
+
+def update_wait_job(service: Service, **fields: object) -> None:
+    with service.connect() as db:
+        job = json.loads(
+            db.execute("SELECT body FROM jobs WHERE id='batch_1'").fetchone()[0]
+        )
+        job.update(fields)
+        db.execute("UPDATE jobs SET body=? WHERE id='batch_1'", (json.dumps(job),))
+
+
+@pytest.mark.parametrize("evidence", ["verified", "absent", "conflicting"])
+def test_extended_openai_wait_projects_only_the_verified_create_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
+) -> None:
+    service = Service(tmp_path / "service.sqlite")
+    service.set("initial_status", "in_progress")
+    install(monkeypatch, service)
+    spec = specification(tmp_path, responses=1)
+    store = tmp_path / "store"
+    prepare_batch(spec, store=store, run_id="001")
+    service.configure(store, spec)
+    receipts: list[str] = []
+
+    def crash(stage: str, instance: str) -> None:
+        if stage == "after_batch_operation_receipt":
+            receipts.append(instance)
+            if len(receipts) == 2:
+                raise OSError("synthetic crash before projection")
+
+    assert (
+        submit_batch("001", store=store, spec=spec, _fault=crash).outcome == "partial"
+    )
+    assert get_batch_status("001", store=store).batch.accepted_jobs == 0
+    with ReadOnlyRepository(store) as repo:
+        operations = repo.run_directory("001") / "batch/operations"
+    upload, create = (operations / f"{instance}.json" for instance in receipts)
+    if evidence == "absent":
+        create.unlink()
+    elif evidence == "conflicting":
+        create.unlink()
+        create.write_bytes(upload.read_bytes())
+    update_wait_job(service, status="completed", error_file_id=None)
+    before = service.events()
+    assert [event[0] for event in before] == ["POST", "POST"]
+    if evidence == "conflicting":
+        with pytest.raises(LifecycleError, match="provider evidence"):
+            collect_batch("001", store=store, spec=spec, wait=True, wait_seconds=12)
+    else:
+        result = collect_batch(
+            "001", store=store, spec=spec, wait=True, wait_seconds=12
+        )
+        assert result.outcome == ("ok" if evidence == "verified" else "partial")
+    status = get_batch_status("001", store=store).batch
+    assert status.accepted_jobs == int(evidence == "verified")
+    assert status.unresolved_operations == int(evidence != "verified")
+    if evidence == "verified":
+        assert service.events()[len(before) :] == [
+            ("GET", "/v1/batches/batch_1"),
+            ("GET", "/v1/files/file-output_1"),
+            ("GET", "/v1/files/file-output_1/content"),
+            ("GET", "/v1/files/file-output_1"),
+        ]
+    else:
+        assert service.events() == before
+
+
+def test_extended_chat_wait_resolves_an_unknown_source_at_custom_cadence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx2
+
+    service, _, store = setup(
+        tmp_path,
+        monkeypatch,
+        endpoint="chat.completions",
+        responses=1,
+        ready=False,
+        initial_status="in_progress",
+    )
+    update_wait_job(service, status="completed", error_file_id=None)
+    before = service.events()
+    request = service.request
+    polls: list[float] = []
+    sleeps: list[float] = []
+
+    async def timed_collect(run_id: str | Path, **kwargs: Any) -> BatchRunStatusV1:
+        with batch_clock(monkeypatch) as clock:
+
+            def omit_output_once(message: httpx2.Request) -> httpx2.Response:
+                response = request(message)
+                if message.url.path == "/v1/batches/batch_1":
+                    polls.append(clock.time())
+                    if len(polls) == 1:
+                        job = json.loads(response.read())
+                        response.close()
+                        del job["output_file_id"]
+                        return httpx2.Response(200, json=job)
+                return response
+
+            async def idle(seconds: float) -> None:
+                assert not sleeps
+                sleeps.append(seconds)
+                with ReadOnlyRepository(store) as repo:
+                    assert not executor_is_active(repo, "001")
+                    assert repo.summary("001").results == 0
+                clock.advance(seconds)
+
+            monkeypatch.setattr(service, "request", omit_output_once)
+            monkeypatch.setattr(native_batch, "sleep", idle)
+            result = await acollect_batch(run_id, **kwargs)
+            # Compare absolute readings so subtracting the origin cannot add rounding error.
+            assert [b.deadline for b in clock.budgets] == [
+                clock.start + 20,
+                clock.start + 49,
+            ]
+            assert polls == [clock.start, clock.start + 37]
+            return result
+
+    monkeypatch.setattr(native_batch, "acollect_batch", timed_collect)
+    envelope, _ = control(
+        [
+            "batch",
+            "collect",
+            "--run",
+            "001",
+            "--store",
+            str(store),
+            "--wait",
+            "--wait-seconds",
+            "49",
+            "--poll-interval-seconds",
+            "37",
+            "--deadline-seconds",
+            "20",
+        ]
+    )
+    assert sleeps == [37]
+    assert not envelope["data"]["batch"]["recovery_required"]
+    assert envelope["data"]["collection"]["pending_sources"] == 0
+    with ReadOnlyRepository(store) as repo:
+        assert (
+            repo.connection.execute(
+                "SELECT count(*) FROM batch_facts WHERE kind='cursor' "
+                "AND json_extract(record_json,'$.exhausted')=1"
+            ).fetchone()[0]
+            == 1
+        )
+    assert service.events()[len(before) :] == [
+        ("GET", "/v1/batches/batch_1"),
+        ("GET", "/v1/batches/batch_1"),
+        ("GET", "/v1/files/file-output_1"),
+        ("GET", "/v1/files/file-output_1/content"),
+        ("GET", "/v1/files/file-output_1"),
+    ]
+
+
+def test_extended_openai_wait_reopens_in_a_fresh_process_after_member_receipt(
+    tmp_path: Path,
+) -> None:
+    spec = specification(tmp_path, responses=1)
+    (tmp_path / "spec.json").write_text(spec.model_dump_json(), encoding="utf-8")
+    service = Service(tmp_path / "service.sqlite")
+    service.set("initial_status", "in_progress")
+    store = tmp_path / "store"
+    child(tmp_path, "prepare")
+    service.configure(store, spec)
+    child(tmp_path, "submit")
+    update_wait_job(service, status="completed", error_file_id=None)
+    before = accepted_chain_snapshot(store, include_executor_lock=False)
+    options = {"wait_seconds": 12, "poll_interval_seconds": 37}
+    child(tmp_path, "wait", options=options, fault="after_batch_member_receipt")
+    assert get_batch_status("001", store=store).batch.missing_members == 1
+    reads = service.events()
+    result = child(tmp_path, "wait", options=options)
+    assert result["outcome"] == "ok" and result["batch"]["missing_members"] == 0
+    assert service.events()[len(reads) :] == [
+        ("GET", "/v1/files/file-output_1"),
+        ("GET", "/v1/files/file-output_1/content"),
+        ("GET", "/v1/files/file-output_1"),
+    ]
+    after = accepted_chain_snapshot(store, include_executor_lock=False)
+    for key in ("batch_operations", "operation_facts"):
+        assert after["projections"][key] == before["projections"][key]
+    with ReadOnlyRepository(store) as repo:
+        assert repo.summary("001").attempts == repo.summary("001").results == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["terminal", "interrupted", "integrity"])
+async def test_extended_openai_wait_stops_on_failed_or_interrupted_status(
+    accepted_wait_job: tuple[Service, Any, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    service, spec, store = accepted_wait_job
+    original = service.events()
+    if failure in ("terminal", "integrity"):
+        if failure == "terminal":
+            update_wait_job(
+                service, status="failed", output_file_id=None, error_file_id=None
+            )
+        else:
+            update_wait_job(service, input_file_id="file-unrelated")
+    else:
+        service.set("stall_poll", "batch_1")
+
+    async def unexpected_idle(_seconds: float) -> None:
+        pytest.fail("a failed or interrupted status scheduled another pass")
+
+    with batch_clock(monkeypatch):
+        monkeypatch.setattr(native_batch, "sleep", unexpected_idle)
+        result = await acollect_batch(
+            "001", store=store, spec=spec, wait=True, wait_seconds=3600
+        )
+    assert result.outcome == ("error" if failure == "integrity" else "partial")
+    assert result.batch.missing_members == 1
+    assert service.events() == [*original, ("GET", "/v1/batches/batch_1")]
+    if failure == "interrupted":
+        service.set("stall_poll", False)
+        first = await acollect_batch("001", store=store, spec=spec, wait=True)
+        assert first.outcome == "partial"
+        recovered = await acollect_batch("001", store=store, spec=spec, wait=True)
+        assert recovered.outcome == "ok" and not recovered.batch.recovery_required
 
 
 def test_wait_openai_byte_limit_retry_and_row_cap(

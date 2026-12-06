@@ -18,6 +18,7 @@ from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
 from judgmentllm.models import StrictModel
 from judgmentllm.native_batch import (
+    MAX_COLLECT_WAIT_SECONDS,
     BatchContinuationV1,
     _approve_anthropic_study_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_gemini_keyring_submit,  # pyright: ignore[reportPrivateUsage]
@@ -192,13 +193,28 @@ def register_commands(app: typer.Typer) -> None:
         wait: Annotated[
             bool,
             typer.Option(
-                "--wait", help="Wait for accepted jobs and collect one source."
+                "--wait", help="Wait for accepted jobs and collect one source per pass."
             ),
         ] = False,
-        deadline_seconds: Annotated[float, typer.Option(min=0)] = 30,
+        wait_seconds: Annotated[
+            float | None,
+            typer.Option(
+                help=f"Positive overall wait in seconds (up to {MAX_COLLECT_WAIT_SECONDS}; "
+                "requires collect --wait).",
+            ),
+        ] = None,
+        deadline_seconds: Annotated[
+            float,
+            typer.Option(
+                min=0, help="Timeout in seconds per invocation or collection pass."
+            ),
+        ] = 30,
         poll_interval_seconds: Annotated[
             float,
-            typer.Option(min=0, help="Positive interval between wait polling rounds."),
+            typer.Option(
+                min=0,
+                help="Positive interval between wait polls. Extended wait uses at least 30 seconds.",
+            ),
         ] = 1,
         max_polls: Annotated[
             int | None,
@@ -234,6 +250,10 @@ def register_commands(app: typer.Typer) -> None:
         def retry_selection() -> RetrySelection | None:
             if wait and name != "collect":
                 raise LifecycleError("validation", "--wait requires batch collect")
+            if wait_seconds is not None and (name != "collect" or not wait):
+                raise LifecycleError(
+                    "validation", "--wait-seconds requires batch collect --wait"
+                )
             interval_source = ctx.get_parameter_source("poll_interval_seconds")
             if (
                 not wait
@@ -332,7 +352,9 @@ def register_commands(app: typer.Typer) -> None:
                 openai_study_seal=openai_study_seal,
             )
             if name == "collect":
-                return collect_batch(run, wait=wait, **arguments)
+                return collect_batch(
+                    run, wait=wait, wait_seconds=wait_seconds, **arguments
+                )
             function = {
                 "submit": submit_batch,
                 "status": poll_batch,

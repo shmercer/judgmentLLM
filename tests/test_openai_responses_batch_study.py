@@ -16,12 +16,15 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from batch_clock import batch_clock
 from openai_batch_fixture import Service, diagnostic_records, install, specification
 
 from judgmentllm import (
+    acollect_batch,
     collect_batch,
     export_batch_provenance,
     get_batch_status,
+    native_batch,
     poll_batch,
     resume_batch,
     submit_batch,
@@ -705,6 +708,43 @@ class StudyClock:
 
     def expire(self) -> None:
         self.current = self.expiry
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+@pytest.mark.asyncio
+async def test_extended_study_wait_stops_at_original_approval_expiry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approved_study: tuple[Service, tuple[str, ...], str, datetime],
+) -> None:
+    service, sealed, seal, expiry = approved_study
+    service.set("initial_status", "in_progress")
+    cli(tmp_path, "batch", "submit", *sealed, study=True)
+    before = service.events()
+    wall = StudyClock(expiry)
+    sleeps: list[float] = []
+    with batch_clock(monkeypatch) as clock:
+
+        async def idle(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock.advance(seconds)
+            wall.current += timedelta(seconds=seconds)
+
+        monkeypatch.setattr(_openai_batch_admission, "datetime", wall)
+        monkeypatch.setattr(native_batch, "sleep", idle)
+        with pytest.raises(LifecycleError, match="approval has expired"):
+            await acollect_batch(
+                "001",
+                store=tmp_path / "store",
+                openai_study_seal=seal,
+                wait=True,
+                wait_seconds=86_400,
+            )
+        assert clock.budgets[0].deadline == clock.start + 1
+    assert sleeps == [1]
+    assert service.events()[len(before) :] == [("GET", "/v1/batches/batch_1")]
+    status = get_batch_status("001", store=tmp_path / "store")
+    assert status.batch.accepted_jobs == 1 and status.batch.recovery_required
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
