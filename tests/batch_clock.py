@@ -15,9 +15,9 @@ T = TypeVar("T")
 
 
 class BatchClock:
-    def __init__(self, loop: asyncio.AbstractEventLoop):
+    def __init__(self, loop: asyncio.AbstractEventLoop, *, origin: float | None = None):
         self.loop = loop
-        self.start = self.now = loop.time()
+        self.start = self.now = loop.time() if origin is None else origin
         self.budgets: list[InvocationBudget] = []
 
     def time(self) -> float:
@@ -77,9 +77,12 @@ class BatchClock:
 
 @contextmanager
 def batch_clock(
-    monkeypatch: pytest.MonkeyPatch, *, expire_before_entry: bool = False
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    expire_before_entry: bool = False,
+    origin: float | None = None,
 ) -> Generator[BatchClock]:
-    clock = BatchClock(asyncio.get_running_loop())
+    clock = BatchClock(asyncio.get_running_loop(), origin=origin)
     original = InvocationBudget.__init__
 
     def capture(

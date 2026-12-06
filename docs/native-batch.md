@@ -257,7 +257,7 @@ waiter drains and closes owned reads before releasing the lock, so cleanup may
 outlast the deadline. Caller cancellation propagates after cleanup, including
 when closing the reader raises an I/O error.
 
-Wait uses only verified, already projected job acceptance and the existing
+The short waiter uses verified, already projected job acceptance and the existing
 status and source readers. It rejects scientific retry arguments. It skips
 operation reconciliation, interrupted stop replay, submission, cancellation and
 retry recovery. The durable writes are read evidence and its local projections.
@@ -289,6 +289,54 @@ When the reviewed Anthropic adapter from #84 is available on the integration
 base, add its reserve regression with poll steps consumed before collection.
 Prove that an unfit read remains pending before content admission and a fresh
 wait recovers the same accepted source with adequate bounds.
+
+### Extended collection wait
+
+`batch collect --wait --wait-seconds 86400` (Python `collect_batch(...,
+wait=True, wait_seconds=86400)` or `acollect_batch`) repeats the existing
+accepted-job wait in bounded passes. The optional overall duration is positive
+and at most 24 hours, measured by a monotonic clock from service entry.
+`--deadline-seconds` remains the timeout for one pass (default and extended
+maximum 30 seconds). The overall deadline can shorten the final pass. Extended
+wait uses a single polling round and at most one present source in each pass
+and keeps the native 30-round validation ceiling. A round may poll multiple
+eligible jobs. Each pass closes its readers and releases ownership before the
+next idle interval of at least 30 seconds.
+Use a larger `--poll-interval-seconds` for a slower cadence.
+
+The first owned pass fixes the job scope to the original run and the eligible
+verified create receipts. On mock and OpenAI, a saved create acknowledgment
+can project acceptance locally before that scope is fixed. A missing receipt
+leaves its operation unresolved with no provider request for that job.
+Conflicting evidence fails before a provider call. Each later pass reopens
+the same run and checks the original receipts. A retry or other job accepted
+while the waiter is idle needs a separate invocation. Source identities,
+cursors, row and I/O limits, and durable no-progress accounting apply on
+every pass.
+
+| Route | Extended wait and offline evidence |
+| --- | --- |
+| Mock synthetic (V12) | Public synthetic route. Tests cover receipt-only recovery, fixed scope across an idle retry, row progress, lock release, interruption and the 24-hour ceiling with a virtual clock. |
+| OpenAI Responses, cache OFF (V13) | Public waiter uses the original job and Files bindings. Synthetic tests cover retained, missing and conflicting create receipts, status failures and fresh-process recovery after interruption during collection. |
+| OpenAI Chat Completions, cache OFF (V13) | Public waiter uses Chat's own job and Files bindings. A synthetic test sets both timing controls and resolves an initially unknown source role through verified EOF. |
+| Sealed OpenAI Responses study (V13) | Requires the original Linux owner approval, exact seal and approved bearer. Each pass retains the 30-second, 30-round, 1,024-step and 128-row caps. Approval expiry also caps the overall wait and is checked before every forward. Synthetic evidence covers the earlier expiry cutoff. |
+| Anthropic Messages (V14) | Public remote collection is gated. The private installed Linux study harness projects its original retained create receipt and collects across passes. Its synthetic ledger records one create. |
+| Gemini Developer `generateContent` (V16) | The Linux pinned-key route rechecks the original grant and named create receipt each pass. Secret Service lookup is bounded by the remaining pass and overall time, with a ten-second ceiling. Synthetic tests cover pending-to-complete collection, the lookup deadline, row-limited progress and EOF with an unresolved member. Unadmitted V16 controls remain gated. |
+| Gemini Developer (V15) | Offline preparation and inspection only. |
+| OpenAI Responses explicit cache (V13, cache policy 3) | Offline preparation and inspection only. Remote controls remain gated. |
+| Vertex, Together and Decisions endpoints | No native collector in this revision. |
+
+The Gemini and Anthropic grants have no wall-clock expiry field.
+
+The scheduler stops on settlement, missing actionable accepted work, a
+terminal job failure or cancellation, an interrupted read, an unfit collection
+budget, or the overall deadline. Durable collection failures and invalid
+approvals keep their existing diagnostics. Exhausting the last source with
+missing members returns partial immediately. A row-limited pass may idle
+when a subsequent pass can advance its cursor. Proven evidence survives a
+partial or interrupted invocation. The owner lock stays with an active pass
+through reader cleanup, which may finish after a deadline.
+[CLI flags and exit codes](cli-spec.md#extended-native-batch-collection)
 
 ## Contract-first acceptance
 

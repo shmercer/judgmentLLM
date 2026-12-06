@@ -70,6 +70,20 @@ def test_batch_wait_collects_only_after_acceptance(tmp_path: Path) -> None:
             ["collect", "--wait", "--poll-interval-seconds", "0"], id="zero-interval"
         ),
         pytest.param(["collect", "--wait", "--max-polls", "31"], id="round-limit"),
+        pytest.param(["collect", "--wait-seconds", "60"], id="overall-alone"),
+        pytest.param(["resume", "--wait-seconds", "60"], id="overall-on-resume"),
+        pytest.param(["collect", "--wait", "--wait-seconds", "0"], id="overall-zero"),
+        pytest.param(
+            ["collect", "--wait", "--wait-seconds", "nan"], id="overall-nonfinite"
+        ),
+        pytest.param(
+            ["collect", "--wait", "--wait-seconds", "60", "--deadline-seconds", "31"],
+            id="long-pass-limit",
+        ),
+        pytest.param(
+            ["collect", "--wait", "--wait-seconds", "60", "--max-polls", "31"],
+            id="long-poll-limit",
+        ),
     ],
 )
 def test_batch_wait_cannot_enter_other_controls(

@@ -928,6 +928,8 @@ class AnthropicBatchSession(BatchSession):
             self._fail(ready.source_id, "unsafe_metadata")
         except (BudgetExhausted, TimeoutError, OSError):
             self.selection_pending = True
+            if self.budget.scheduled is not None:
+                self.budget.scheduled.interrupted = True
             admission = self._admission(ready.source_id)
             cursor = self._cursor(ready.source_id)
             if (
@@ -1972,6 +1974,8 @@ async def _run_bound_control(
             finally:
                 await _close_fixture_adapter(session)
     except (BudgetExhausted, TimeoutError):
+        if budget.scheduled is not None:
+            budget.scheduled.interrupted = True
         return BoundBatchOutcome("partial")
     finally:
         if ownership is not None:
