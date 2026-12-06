@@ -192,6 +192,45 @@ def test_batch_crosswalk_rejects_changed_sealed_pair_index(tmp_path: Path) -> No
         get_batch_crosswalk("001", store=store)
 
 
+@pytest.mark.parametrize("field", ["shard_id", "ordinal"])
+def test_batch_crosswalk_rejects_mismatched_shard_registration(
+    tmp_path: Path, field: str
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    original = get_batch_crosswalk("001", store=store)
+    assert len(original.rows) == len(UIDS)
+    shard_id = original.rows[0].shard_id
+    with Repository(store) as repository, repository.transaction():
+        connection = repository.connection
+        trigger = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name='batch_preparations_immutable_update'"
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER batch_preparations_immutable_update")
+        # Change only the registration fields. The receipt and seal stay intact.
+        if field == "shard_id":
+            connection.execute(
+                "INSERT INTO batches(run_id,batch_uid,provider,mode,membership_sha256,created_at) "
+                "SELECT run_id,'other-shard',provider,mode,membership_sha256,created_at "
+                "FROM batches WHERE run_id='001' AND batch_uid=?",
+                (shard_id,),
+            )
+            connection.execute(
+                "UPDATE batch_preparations SET shard_id='other-shard' "
+                "WHERE run_id='001' AND shard_id=?",
+                (shard_id,),
+            )
+        else:
+            connection.execute(
+                "UPDATE batch_preparations SET ordinal=ordinal+1 "
+                "WHERE run_id='001' AND shard_id=?",
+                (shard_id,),
+            )
+        connection.execute(trigger)
+    with pytest.raises(LifecycleError, match="integrity"):
+        get_batch_crosswalk("001", store=store)
+
+
 @pytest.mark.r_interop
 def test_installed_batch_crosswalk_at_zero_results(tmp_path: Path) -> None:
     config = configuration(tmp_path)
