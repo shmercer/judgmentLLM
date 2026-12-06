@@ -100,6 +100,14 @@ def resolve_after_elapsed(
     return result
 
 
+async def advance_wait_clock(seconds: float) -> None:
+    loop = asyncio.get_running_loop()
+    previous = loop.time
+    assert seconds == 30
+    service.record("WAIT", str(int(seconds)))
+    stack.enter_context(patch.object(loop, "time", lambda: previous() + seconds))
+
+
 sys.addaudithook(audit)
 with ExitStack() as stack:
     stack.enter_context(fixture["installed"](service, admit_legacy=False))
@@ -109,6 +117,8 @@ with ExitStack() as stack:
         stack.enter_context(
             patch.object(native_batch, "resolve_run", resolve_after_elapsed)
         )
+    if fault == "advance_wait_clock":
+        stack.enter_context(patch.object(native_batch, "sleep", advance_wait_clock))
     if mode != "closed":
         stack.enter_context(
             patch.object(native_batch, "_admit_anthropic_study_fixture", admit)

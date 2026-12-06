@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
@@ -92,6 +94,23 @@ class BudgetExhausted(Exception):
     """Invocation admission ended; accepted or ambiguous work remains recoverable."""
 
 
+@dataclass(frozen=True)
+class CollectWaitScope:
+    manifest_sha256: str
+    receipts: dict[str, str]
+
+
+@dataclass
+class CollectWaitPass:
+    """Scheduling feedback from one owned pass of an explicitly extended wait."""
+
+    deadline: float
+    scope: CollectWaitScope | None = None
+    approval_expires_at: datetime | None = None
+    pending: bool = False
+    interrupted: bool = False
+
+
 class InvocationBudget:
     def __init__(self, options: BatchControlOptionsV1, *, waiting: bool = False):
         entered = asyncio.get_running_loop().time() if waiting else None
@@ -107,6 +126,7 @@ class InvocationBudget:
             options.model_dump_json()
         )
         self.waiting = waiting
+        self.scheduled: CollectWaitPass | None = None
         self.deadline = (
             asyncio.get_running_loop().time() if entered is None else entered
         ) + self.options.deadline_seconds
@@ -120,6 +140,10 @@ class InvocationBudget:
         self._initial_cancels = invocation.cancelling()
         self._external_cancel = False
         self._wait_cancellation: asyncio.CancelledError | None = None
+
+    def schedule_pass(self, scheduled: CollectWaitPass) -> None:
+        self.scheduled = scheduled
+        self.deadline = min(self.deadline, scheduled.deadline)
 
     def latch_wait_cancellation(self, error: asyncio.CancelledError) -> None:
         if (
@@ -475,9 +499,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             self.adapter.decode_receipt(canonical_bytes(receipt), intent)
         return receipt
 
-    def accepted_create(
-        self, submission: SubmissionRecord
-    ) -> tuple[BatchOperationIntentV1, BatchOperationReceiptV1]:
+    def create_intent(self, submission: SubmissionRecord) -> BatchOperationIntentV1:
         row = self.repository.connection.execute(
             "SELECT record_json,intent_sha256 FROM batch_operations "
             "WHERE run_id=? AND instance_id=? AND kind='create'",
@@ -497,6 +519,12 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             != (self.manifest_sha256, self.manifest.batch_context.service_id)
         ):
             raise IntegrityError("accepted job create intent differs")
+        return intent
+
+    def accepted_create(
+        self, submission: SubmissionRecord
+    ) -> tuple[BatchOperationIntentV1, BatchOperationReceiptV1]:
+        intent = self.create_intent(submission)
         receipt = self.operation_receipt(intent)
         if (
             receipt is None
@@ -505,6 +533,62 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         ):
             raise IntegrityError("accepted job lacks its original receipt")
         return intent, receipt
+
+    def verify_create_binding(self, intent: BatchOperationIntentV1) -> None:
+        """Verify any route-specific prerequisites to an accepted create."""
+
+    def recover_wait_creates(self) -> None:
+        """Project saved create acknowledgments locally before the first pass."""
+        for row in self.repository.connection.execute(
+            "SELECT s.submission_id FROM submissions s JOIN batch_operations o "
+            "ON o.run_id=s.run_id AND o.instance_id=s.submission_id "
+            "WHERE s.run_id=? AND o.kind='create' AND s.state IN ('submitting','uncertain') "
+            "ORDER BY o.rowid",
+            (self.run_id,),
+        ):
+            self.budget.read_ready()
+            submission = self.repository.get_submission(self.run_id, row[0])
+            intent = self.create_intent(submission)
+            receipt = read_reference(
+                self.repository,
+                self.run_id,
+                self.receipt_reference(intent.instance_id),
+                operation_receipt_model(self.manifest.batch_context, intent.kind),
+            )
+            if receipt is None:
+                continue
+            receipt = self.adapter.decode_receipt(canonical_bytes(receipt), intent)
+            if receipt.outcome != "accepted":
+                continue
+            if (
+                self.operation_receipt(intent) is not None
+                or (submission.correlation_id, submission.payload_sha256)
+                != (intent.instance_id, intent.payload_sha256)
+                or (
+                    submission.remote_id is not None
+                    and submission.remote_id != receipt.remote_id
+                )
+                or self.repository.connection.execute(
+                    "SELECT 1 FROM batches WHERE run_id=? AND remote_id IS NOT NULL AND "
+                    "((batch_uid=? AND remote_id<>?) OR (batch_uid<>? AND remote_id=?))",
+                    (
+                        self.run_id,
+                        intent.shard_id,
+                        receipt.remote_id,
+                        intent.shard_id,
+                        receipt.remote_id,
+                    ),
+                ).fetchone()
+                is not None
+                or self.accepted_submission(intent.shard_id) is not None
+            ):
+                raise IntegrityError(
+                    "saved create receipt conflicts with durable job evidence"
+                )
+            self.verify_create_binding(intent)
+            self.budget.reconcile_step()
+            artifact = put(self.repository, self.run_id, receipt)
+            self.project_receipt(intent, receipt, artifact)
 
     def accept_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
@@ -914,8 +998,39 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             accepted_only=self.budget.waiting,
         ):
             submission = self.accepted_submission(shard.shard_id)
-            if submission is not None:
+            if submission is not None and self.includes_wait_job(
+                submission.submission_id
+            ):
                 yield shard, submission
+
+    def includes_wait_job(self, submission_id: str) -> bool:
+        scheduled = self.budget.scheduled
+        return (
+            scheduled is None
+            or scheduled.scope is None
+            or submission_id in scheduled.scope.receipts
+        )
+
+    def wait_create_receipt(
+        self, shard: BatchShardV1, submission: SubmissionRecord
+    ) -> BatchOperationReceiptV1:
+        intent, receipt = self.accepted_create(submission)
+        self.verify_create_binding(intent)
+        return receipt
+
+    def freeze_wait_jobs(self) -> None:
+        scheduled = self.budget.scheduled
+        if scheduled is None:
+            return
+        receipts: dict[str, str] = {}
+        for shard, submission in self.accepted_jobs():
+            self.budget.read_ready()
+            receipt = self.wait_create_receipt(shard, submission)
+            receipts[submission.submission_id] = bytes_digest(canonical_bytes(receipt))
+        scope = CollectWaitScope(self.manifest_sha256, receipts)
+        if scheduled.scope is not None and scheduled.scope != scope:
+            raise IntegrityError("extended wait acceptance scope changed")
+        scheduled.scope = scope
 
     async def poll(self) -> None:
         for poll_number in range(self.budget.options.max_polls):
@@ -1013,6 +1128,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
     async def wait_collect(
         self, spec: RunSpecification | None, use_frozen_snapshot: bool
     ) -> Literal["ok", "partial", "error"]:
+        self.freeze_wait_jobs()
         rounds = 0
         collected = terminal_progress = False
         self.budget.read_ready()
@@ -1025,6 +1141,11 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 if status is None or status.state == "running":
                     poll.append((shard, submission))
                 else:
+                    if self.budget.scheduled is not None and status.state in (
+                        "failed",
+                        "cancelled",
+                    ):
+                        self.budget.scheduled.interrupted = True
                     sources = self.wait_sources(shard, submission, status)
                     if sources == "pending":
                         poll.append((shard, submission))
@@ -1044,6 +1165,10 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 or terminal_progress
                 or rounds == self.budget.options.max_polls
             ):
+                if self.budget.scheduled is not None:
+                    self.budget.scheduled.pending = True
+                return "partial"
+            if self.budget.scheduled is not None and self.budget.scheduled.interrupted:
                 return "partial"
             if rounds:
                 await self.budget.call(
@@ -1054,7 +1179,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 try:
                     terminal_progress = await self.poll_job(shard, submission)
                 except OSError:
-                    if self.budget.closed:
+                    if self.budget.closed or self.budget.scheduled is not None:
                         raise
                 if terminal_progress:
                     break
@@ -1460,6 +1585,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                         "withheld", source_id, BatchDiagnosticV1(code="unsafe_evidence")
                     )
                     if self.budget.waiting:
+                        if self.budget.scheduled is not None:
+                            self.budget.scheduled.interrupted = True
                         return
                     continue
                 prefix = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
@@ -1546,6 +1673,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                                 self.budget.result_rows
                                 >= self.budget.options.max_result_rows
                             ):
+                                if self.budget.scheduled is not None:
+                                    return
                                 raise BudgetExhausted
                             self.budget.result_rows += 1
                             raw, _, rest = buffer.partition(b"\n")
@@ -1626,6 +1755,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                                 self.budget.result_rows
                                 >= self.budget.options.max_result_rows
                             ):
+                                if self.budget.scheduled is not None:
+                                    return
                                 raise BudgetExhausted
                 finally:
                     if self.budget.waiting:

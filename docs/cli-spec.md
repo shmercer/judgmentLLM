@@ -1,5 +1,46 @@
 # Command-line interface
 
+## Offline prepared-request preview
+
+```console
+judgmentllm templates preview --config FILE --item-id 001 --trait 02 --json
+judgmentllm templates preview --config FILE --item-id 001 --trait 02 --prepared --json
+judgmentllm templates preview --config FILE --pair-uid PRESENTED_UID --prepared --json
+```
+
+The first command returns the rendered display. For supported Decisions routes,
+`--prepared` returns the [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
+through the existing JSON control envelope. It prepares locally in a temporary
+store, reads the committed initial artifacts, and removes the store when done.
+It performs no credential lookup or provider operation.
+
+For rubric scoring, select an item. A trait selects its whole physical request.
+Omit the trait to inspect all initial partitions for that item in preparation
+order. For comparison, select the exact presented `pair_uid`. A V4 Decisions
+occurrence can include other criterion members in the same partition. A source
+or unscheduled pair ID does not resolve to a presentation. A missing selection
+returns `not_found` and an unsupported route returns `unsupported_capability`,
+both with exit 2.
+
+Prepared Decisions inspection has a cumulative 16 MiB budget for the report
+phase, including selected prompt and body reads and a conservative estimate of
+JSON output. The command checks this budget after local preparation and before
+reading the selected artifacts for the report. An over-budget selection returns
+`validation` with exit 2. Use `--trait` to select a single partition. If that
+partition exceeds the budget, use a smaller request group or input. OpenAI
+Decisions also returns exit 2 with the incompatible setting for local rejections
+of `strict_capabilities`, `execution.tier`, or score levels outside the
+supported range.
+
+The Gemini Developer Batch rendered view uses its Batch renderer, with
+`gemini_batch_preview_version: 1`, `availability` and `text` in JSON. The
+rendered `exact` status refers to the local Batch prompt. Rendered Gemini
+Batch preview requires the supported V3 Developer route. Gemini Developer Batch
+`--prepared` returns `unsupported_capability` with exit 2 and empty data before
+loading referenced files or starting preparation. Local Batch preparation
+verifies the full Batch and its retained artifacts without a preview read
+bound. Use the rendered view to inspect the prompt.
+
 ## Prepared Batch occurrence crosswalk
 
 ```console
@@ -740,6 +781,33 @@ new terminal job or source discovery, with up to 30 rounds. Use `--max-polls`
 to set a lower positive limit. Pending work returns exit 3 and can be collected
 again from the same store. Durable integrity or collection failures return exit
 1. [Wait and collection contract](native-batch.md#wait-for-accepted-jobs).
+
+### Extended native Batch collection
+
+```console
+judgmentllm batch collect --run ID --store STORE --wait --wait-seconds 86400 --json
+```
+
+`--wait-seconds` sets the overall wait, including preflight, collection and
+time between passes. It requires `batch collect --wait` and accepts positive
+values up to 86,400 seconds. Omitting it keeps the existing short wait.
+`--deadline-seconds` caps each pass and defaults to 30 seconds. Extended
+wait accepts pass deadlines up to 30 seconds. The native wait ceiling of 30
+polling rounds per pass stays in effect. Extended wait uses at most one round
+and collects at most one present source per pass. A round can poll multiple
+jobs in the initial verified scope. When that scope still has actionable
+work, the waiter releases ownership and idles for 30 seconds or the longer
+requested `--poll-interval-seconds`. A nearer overall deadline or approval
+expiry ends the idle wait early.
+
+The standard JSON envelope and exit codes apply. Exit 0 means collection
+settled. Exit 3 means pending or incomplete evidence, including a reached
+deadline, an interrupted provider read, or a pass whose limits could not admit
+the next read. Durable integrity and collection failures return exit 1. An
+expired OpenAI study approval is a validation error (exit 2). Ctrl-C returns
+exit 130 after owned read cleanup. A fresh invocation can use the existing
+receipts and durable collection evidence while the original approval permits it.
+[Accepted-job contract and route limits](native-batch.md#extended-collection-wait)
 
 ### OpenAI Responses study admission
 

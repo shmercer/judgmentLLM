@@ -122,8 +122,14 @@ def _store_identity(repository: Repository) -> str:
 
 
 def require_current(expires_at: datetime) -> None:
-    if datetime.now(UTC) >= expires_at:
+    study_seconds_remaining(expires_at)
+
+
+def study_seconds_remaining(expires_at: datetime) -> float:
+    remaining = (expires_at - datetime.now(UTC)).total_seconds()
+    if remaining <= 0:
         raise LifecycleError("validation", "OpenAI study Batch approval has expired")
+    return remaining
 
 
 def admit_study(

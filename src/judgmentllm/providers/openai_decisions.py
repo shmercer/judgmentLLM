@@ -7,7 +7,7 @@ import asyncio
 from collections import deque
 from collections.abc import Sequence
 from contextvars import ContextVar
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from judgmentllm._auth import _resolve_credentials
 from judgmentllm._bulk_dispatch import scoring_forward
@@ -61,6 +61,20 @@ _ACTIVE: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 
 
+class OpenAIDecisionsConfigurationError(ProviderError):
+    """Fixed diagnostics for local Decisions limits."""
+
+    def __init__(
+        self, field: Literal["rubric.traits.levels", "strict_capabilities"]
+    ) -> None:
+        super().__init__(
+            {
+                "rubric.traits.levels": "OpenAI Decisions requires 2–10 ordered levels per trait (rubric.traits.levels).",
+                "strict_capabilities": "OpenAI Decisions cannot verify its context ceiling with strict_capabilities enabled.",
+            }[field]
+        )
+
+
 def decisions_context(spec: RunSpecification) -> OpenAIDecisionsContextV1:
     checked = validate_run_spec(spec)
     if not isinstance(checked, RunSpecV4) or (checked.provider, checked.endpoint) != (
@@ -73,11 +87,9 @@ def decisions_context(spec: RunSpecification) -> OpenAIDecisionsContextV1:
     if checked.rubric is not None and any(
         not 2 <= len(t.levels) <= 10 for t in checked.rubric.traits
     ):
-        raise ProviderError("OpenAI Decisions requires 2–10 ordered levels per trait")
+        raise OpenAIDecisionsConfigurationError("rubric.traits.levels")
     if checked.strict_capabilities:
-        raise ProviderError(
-            "Decisions context ceiling is unknown under strict capabilities"
-        )
+        raise OpenAIDecisionsConfigurationError("strict_capabilities")
     return OpenAIDecisionsContextV1(
         account_scope=checked.account_scope,
         precision_policy_version=1

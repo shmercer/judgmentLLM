@@ -86,8 +86,11 @@ def _bounded_gemini_bus(deadline: float) -> Generator[Any]:
 
 def _gemini_batch_key(  # pyright: ignore[reportUnusedFunction]
     selected: GeminiBatchKeyringItemV1 | None,
+    *,
+    timeout_seconds: float = 10,
 ) -> tuple[GeminiBatchKeyringItemV1, str]:
     """Select once for approval, or fetch the exact item already in the grant."""
+    deadline = time.monotonic() + min(10, timeout_seconds)
     try:
         import jeepney  # pyright: ignore[reportMissingTypeStubs]
         import secretstorage  # pyright: ignore[reportMissingTypeStubs]
@@ -106,7 +109,6 @@ def _gemini_batch_key(  # pyright: ignore[reportUnusedFunction]
     service_path = "/org/freedesktop/secrets"
     service_interface = "org.freedesktop.Secret.Service"
     item_interface = "org.freedesktop.Secret.Item"
-    deadline = time.monotonic() + 10
     try:
         with _bounded_gemini_bus(deadline) as connection:
             bus = client.Proxy(
