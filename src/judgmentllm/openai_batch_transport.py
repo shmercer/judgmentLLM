@@ -60,6 +60,14 @@ def require_sdk() -> None:
         raise OpenAIReadinessError("sdk_scope_mismatch")
 
 
+def is_native_comparative(spec: RunSpecification) -> bool:
+    return (
+        isinstance(spec, RunSpecV3)
+        and spec.task_kind == "pairwise"
+        and spec.prompt.structured_output == "native"
+    )
+
+
 def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
     if (
         not isinstance(spec, RunSpecV3)
@@ -73,12 +81,25 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
     if spec.prompt.structured_output == "native" and (
         spec.endpoint != "responses"
         or spec.model not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
-        or spec.task_kind != "rubric"
         or spec.prompt.native_mechanism != OPENAI_CACHE_MECHANISM
     ):
         raise ValueError(
-            "OpenAI Batch native output requires rubric scoring on exact "
+            "OpenAI Batch native output requires exact "
             "gpt-6-luna or gpt-6.1-terra Responses with openai.responses.text.format"
+        )
+    if is_native_comparative(spec) and (
+        spec.allow_ties
+        or spec.execution.explanations
+        or spec.execution.grouping != "independent"
+        or spec.execution.cache_policy != "off"
+        or (
+            spec.generation is not None
+            and spec.generation.model_dump().keys() - {"max_output_tokens"}
+        )
+    ):
+        raise ValueError(
+            "OpenAI native comparative Batch requires independent forced choices, "
+            "cache OFF, no explanations and default generation controls"
         )
     if spec.prompt.structured_output == "auto" and spec.strict_capabilities:
         raise ValueError(

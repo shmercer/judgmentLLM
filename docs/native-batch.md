@@ -810,6 +810,35 @@ approved before any credentials or provider calls. Earlier study consent does no
 transfer. No implementation, offline fixture, qualification command or SDK match
 authorizes paid use, publication or merge.
 
+### OpenAI Responses native comparative preparation
+
+Issue #155 adds offline V3 preparation on the exact `gpt-6-luna` and
+`gpt-6.1-terra` Responses Batch routes. Starting with the
+[#39 comparative configs](../examples/study-native/sources/cj/README.md),
+select `execution.mode: batch_native`, `prompt.structured_output: native`
+and `prompt.native_mechanism: openai.responses.text.format`. Keep independent
+grouping, cache OFF, ties and explanations disabled, and leave effort,
+temperature, top-p and tier unspecified. Use the archived 2,048 output cap
+to reproduce the study wire. `batch prepare` seals the keyed JSONL, and
+`batch crosswalk` exposes the original and presented orders and committed
+attempts before collection. Each scheduled comparison, reversal and
+intentional repeat has its own request.
+
+The strict projection requires one `winner_id` from `essay_01` and
+`essay_02`. The existing position mapping resolves the winner in the
+occurrence's presented order. The #39 Responses schema supplies no
+probability or confidence observations, so these normalized fields remain null.
+An extra field invalidates the assessment under the closed contract. Safe
+original evidence remains available in full capture.
+
+Manifest 13 records `native_comparative: true` for this scope. The field
+is absent for historical, text and rubric runs. Native comparative remote
+controls return `unsupported_capability` before credential lookup. The
+[installed synthetic fixture](../tests/test_openai_comparative_batch_cli.py)
+exercises the existing keyring study lifecycle with the original create receipt
+and pinned SDK transport. Serving eligibility and production admission require
+separate evidence.
+
 ### OpenAI Responses study approval
 
 For [#134](https://github.com/shmercer/judgmentLLM/issues/134), native rubric
