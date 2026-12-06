@@ -235,6 +235,14 @@ def test_invalid_selection_and_cli_arguments_never_lookup(
         ],
         [
             "--provider",
+            "openai",
+            "--",
+            "batch",
+            "submit",
+            "--openai-keyring-seal=fixture",
+        ],
+        [
+            "--provider",
             "anthropic",
             "--",
             "batch",

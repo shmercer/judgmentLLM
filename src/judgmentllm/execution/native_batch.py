@@ -537,6 +537,25 @@ class BatchSession(AbstractContextManager["BatchSession"]):
     def verify_create_binding(self, intent: BatchOperationIntentV1) -> None:
         """Verify any route-specific prerequisites to an accepted create."""
 
+    def assert_create_projection_consistent(
+        self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
+    ) -> None:
+        conflict = self.repository.connection.execute(
+            "SELECT 1 FROM batches WHERE run_id=? AND remote_id IS NOT NULL AND "
+            "((batch_uid=? AND remote_id<>?) OR (batch_uid<>? AND remote_id=?))",
+            (
+                self.run_id,
+                intent.shard_id,
+                receipt.remote_id,
+                intent.shard_id,
+                receipt.remote_id,
+            ),
+        ).fetchone()
+        if conflict is not None:
+            raise IntegrityError(
+                "saved create receipt conflicts with durable job evidence"
+            )
+
     def recover_wait_creates(self) -> None:
         """Project saved create acknowledgments locally before the first pass."""
         for row in self.repository.connection.execute(
@@ -568,23 +587,12 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                     submission.remote_id is not None
                     and submission.remote_id != receipt.remote_id
                 )
-                or self.repository.connection.execute(
-                    "SELECT 1 FROM batches WHERE run_id=? AND remote_id IS NOT NULL AND "
-                    "((batch_uid=? AND remote_id<>?) OR (batch_uid<>? AND remote_id=?))",
-                    (
-                        self.run_id,
-                        intent.shard_id,
-                        receipt.remote_id,
-                        intent.shard_id,
-                        receipt.remote_id,
-                    ),
-                ).fetchone()
-                is not None
                 or self.accepted_submission(intent.shard_id) is not None
             ):
                 raise IntegrityError(
                     "saved create receipt conflicts with durable job evidence"
                 )
+            self.assert_create_projection_consistent(intent, receipt)
             self.verify_create_binding(intent)
             self.budget.reconcile_step()
             artifact = put(self.repository, self.run_id, receipt)

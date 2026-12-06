@@ -41,6 +41,21 @@ class BatchControlOptionsV1(EvidenceModel):
     max_result_rows: int = Field(default=128, gt=0)
 
 
+class SecretServiceItemV1(EvidenceModel):
+    """Private identity of one item in the original Secret Service session."""
+
+    bus_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+    owner: Annotated[str, Field(pattern=r"^:[0-9]+\.[0-9]+$", max_length=64)]
+    path: Annotated[
+        str,
+        Field(
+            pattern=r"^/org/freedesktop/secrets/collection/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+$",
+            max_length=512,
+        ),
+    ]
+    created: int = Field(gt=0, le=2**64 - 1)
+
+
 class BatchMockOptions(ExecutionModel):
     """Caller-owned offline fixture and original independent service ledger."""
 

@@ -10,10 +10,15 @@ import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, model_validator
 
 from judgmentllm._auth import _resolve_credentials
-from judgmentllm.batch_models import BatchOperationIntentV1, OpenAIBatchShardV1
+from judgmentllm.batch_models import (
+    BatchOperationIntentV1,
+    BatchOperationReceiptV1,
+    OpenAIBatchShardV1,
+    SecretServiceItemV1,
+)
 from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
 from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.evidence._base import EvidenceModel
@@ -45,6 +50,7 @@ APPROVAL = "openai-study-approval"
 SENDER = "openai-study-sender"
 REFERENCE = "batch/openai-study-approval.json"
 SELECTOR = "OPENAI_API_KEY"
+KEYRING_SELECTOR = "provider=openai"
 
 
 class StudyLimits(EvidenceModel):
@@ -55,11 +61,22 @@ class StudyLimits(EvidenceModel):
 
 
 class StudyApproval(EvidenceModel):
-    selector: Literal["OPENAI_API_KEY"] = SELECTOR
+    selector: Literal["OPENAI_API_KEY", "provider=openai"] = SELECTOR
     limits: StudyLimits
     scope_sha256: SHA256
     nonce: SHA256 = Field(repr=False)
     key_mac: SHA256 = Field(repr=False)
+    item: SecretServiceItemV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None, repr=False
+    )
+
+    @model_validator(mode="after")
+    def selected_item(self) -> StudyApproval:
+        if (self.selector == KEYRING_SELECTOR) != (self.item is not None):
+            raise ValueError(
+                "OpenAI study Batch approval has an incompatible credential source"
+            )
+        return self
 
 
 class StudyAnchor(EvidenceModel):
@@ -132,12 +149,85 @@ def study_seconds_remaining(expires_at: datetime) -> float:
     return remaining
 
 
+def _require_original_receipts(
+    session: OpenAIBatchSession,
+    shard: OpenAIBatchShardV1,
+    intents: list[BatchOperationIntentV1],
+) -> None:
+    repository, run_id = session.repository, session.run_id
+
+    def retained(
+        intent: BatchOperationIntentV1, *, projected_required: bool
+    ) -> BatchOperationReceiptV1:
+        receipt = read_reference(
+            repository,
+            run_id,
+            session.receipt_reference(intent.instance_id),
+            BatchOperationReceiptV1,
+        )
+        if receipt is None:
+            raise LifecycleError(
+                "validation", "OpenAI keyring Batch acceptance is unresolved"
+            )
+        session.adapter.decode_receipt(canonical_bytes(receipt), intent)
+        projected = latest(
+            repository,
+            run_id,
+            "operation",
+            intent.instance_id,
+            BatchOperationReceiptV1,
+            require_retained=True,
+        )
+        if (projected_required or projected is not None) and projected != receipt:
+            raise IntegrityError(
+                "OpenAI keyring Batch receipt differs from its projection"
+            )
+        return receipt
+
+    if len(intents) != 2:
+        raise LifecycleError(
+            "validation", "OpenAI keyring Batch requires its original create receipt"
+        )
+    upload, create = intents
+    submission = repository.get_submission(run_id, create.instance_id)
+    uploaded = retained(upload, projected_required=True)
+    created = retained(create, projected_required=submission.certainty == "accepted")
+    if (
+        upload.payload_sha256 != shard.input.sha256
+        or create.remote_id != uploaded.remote_id
+        or create.payload_sha256
+        != bytes_digest(
+            session.adapter.create_payload(session.manifest_sha256, shard, uploaded)
+        )
+        or (submission.batch_uid, submission.correlation_id, submission.payload_sha256)
+        != (shard.shard_id, create.instance_id, create.payload_sha256)
+        or (
+            submission.remote_id is not None
+            and submission.remote_id != created.remote_id
+        )
+        or (submission.certainty == "accepted" and submission.remote_id is None)
+    ):
+        raise IntegrityError(
+            "OpenAI keyring Batch job differs from its original receipts"
+        )
+    session.assert_create_projection_consistent(create, created)
+    projection = repository.connection.execute(
+        "SELECT remote_id FROM batches WHERE run_id=? AND batch_uid=?",
+        (run_id, shard.shard_id),
+    ).fetchone()
+    if projection is None or (
+        submission.certainty == "accepted" and projection[0] is None
+    ):
+        raise IntegrityError("OpenAI keyring Batch job lacks its batch projection")
+
+
 def admit_study(
     session: OpenAIBatchSession,
     seal: str,
     *,
     submitting: bool = False,
     approving: StudyLimits | None = None,
+    keyring: bool = False,
 ) -> None:
     repository, run_id = session.repository, session.run_id
     manifest = session.manifest
@@ -155,6 +245,7 @@ def admit_study(
             "OpenAI study Batch requires its exact one-shard Responses seal",
         )
     identity = _store_identity(repository)
+    selector = KEYRING_SELECTOR if keyring else SELECTOR
 
     # Read the durable approval and original sender before touching credentials.
     def anchor(entity: str) -> None:
@@ -191,6 +282,11 @@ def admit_study(
                 "validation",
                 "OpenAI study Batch requires its original committed approval",
             )
+        if prior.selector != selector:
+            raise LifecycleError(
+                "validation",
+                "OpenAI study Batch requires its original credential source",
+            )
         if sender is None:
             if operations or not submitting or stopped(repository, run_id):
                 raise LifecycleError(
@@ -199,6 +295,10 @@ def admit_study(
                 )
         elif sender.approval_sha256 != committed.approval_sha256:
             raise IntegrityError("OpenAI study Batch sender differs from its approval")
+        elif keyring and submitting:
+            raise LifecycleError(
+                "validation", "OpenAI keyring Batch submit has already been consumed"
+            )
         elif not operations:
             raise LifecycleError(
                 "validation", "OpenAI study Batch sender has no recoverable operation"
@@ -258,21 +358,26 @@ def admit_study(
                 "OpenAI study Batch operation differs from its durable intent"
             )
         session.store.verify(repository.get_artifact(run_id, digest))
-    scope = semantic_digest(
-        "openai-study-batch-approval-v1",
-        [
-            identity,
-            run_id,
-            seal,
-            manifest.batch_context,
-            shard,
-            limits,
-            "submit",
-            SELECTOR,
-            "credential_scoped",
-        ],
-    )
-    if prior is not None and prior.scope_sha256 != scope:
+
+    def scope_for(item: SecretServiceItemV1 | None) -> str:
+        return semantic_digest(
+            "openai-study-batch-approval-v1",
+            [
+                identity,
+                run_id,
+                seal,
+                manifest.batch_context,
+                shard,
+                limits,
+                "submit",
+                selector,
+                "credential_scoped",
+                *([item] if item is not None else []),
+            ],
+        )
+
+    item = prior.item if prior is not None else None
+    if prior is not None and prior.scope_sha256 != scope_for(item):
         raise LifecycleError(
             "validation", "OpenAI study Batch approval differs from its sealed scope"
         )
@@ -288,12 +393,41 @@ def admit_study(
         )
     session.budget.remaining()
     repository.require_owner(run_id, session.token)
-    key = _resolve_credentials("openai")._api_key()
+    if keyring:
+        if SELECTOR in os.environ:
+            raise LifecycleError(
+                "validation", "OpenAI keyring Batch requires no ambient OpenAI API key"
+            )
+        if sender is not None:
+            _require_original_receipts(session, shard, intents)
+        from judgmentllm._gemini_batch_keyring import (
+            GeminiBatchKeyringError,
+            openai_batch_key,
+        )
+
+        try:
+            item, key = openai_batch_key(
+                item,
+                timeout_seconds=min(
+                    session.budget.remaining(),
+                    study_seconds_remaining(limits.expires_at),
+                ),
+            )
+        except GeminiBatchKeyringError as error:
+            require_current(limits.expires_at)
+            raise LifecycleError("validation", str(error)) from None
+        if not key or not key.isascii() or not key.isprintable() or " " in key:
+            raise LifecycleError(
+                "validation", "OpenAI keyring Batch credential is malformed"
+            )
+    else:
+        key = _resolve_credentials("openai")._api_key()
     require_current(limits.expires_at)
     session.budget.remaining()
     repository.require_owner(run_id, session.token)
     if _store_identity(repository) != identity:
         raise IntegrityError("OpenAI study Batch approval store changed")
+    scope = scope_for(item)
     nonce = prior.nonce if prior else secrets.token_hex(32)
     verifier = hmac.digest(
         key.encode("utf-8"), canonical_bytes([scope, nonce]), "sha256"
@@ -304,7 +438,12 @@ def admit_study(
         )
     if approving is not None:
         grant = StudyApproval(
-            limits=limits, scope_sha256=scope, nonce=nonce, key_mac=verifier
+            selector=selector,
+            limits=limits,
+            scope_sha256=scope,
+            nonce=nonce,
+            key_mac=verifier,
+            item=item,
         )
         artifact = put(repository, run_id, grant, reference=REFERENCE)
         fact(

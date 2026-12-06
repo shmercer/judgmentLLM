@@ -140,7 +140,9 @@ def register_commands(app: typer.Typer) -> None:
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option()],
         manifest_sha256: Annotated[str, typer.Option()],
-        credential_selector: Annotated[str, typer.Option(metavar="OPENAI_API_KEY")],
+        credential_selector: Annotated[
+            str, typer.Option(metavar="OPENAI_API_KEY|provider=openai")
+        ],
         expires_at: Annotated[
             str, typer.Option(help="ISO 8601 deadline with UTC offset.")
         ],
@@ -243,6 +245,12 @@ def register_commands(app: typer.Typer) -> None:
                 help="Match the OpenAI V13 study approval's manifest SHA-256."
             ),
         ] = None,
+        openai_keyring_seal: Annotated[
+            str | None,
+            typer.Option(
+                help="Match the OpenAI V13 manifest SHA-256 to the local keyring approval."
+            ),
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         name = ctx.command.name
@@ -292,7 +300,7 @@ def register_commands(app: typer.Typer) -> None:
 
             def local_status():
                 retry_selection()
-                if openai_study_seal is not None:
+                if openai_study_seal is not None or openai_keyring_seal is not None:
                     raise LifecycleError(
                         "validation",
                         "OpenAI study Batch status requires --refresh when given a seal",
@@ -350,6 +358,7 @@ def register_commands(app: typer.Typer) -> None:
                 gemini_keyring_seal=gemini_keyring_seal,
                 anthropic_study_seal=anthropic_study_seal,
                 openai_study_seal=openai_study_seal,
+                openai_keyring_seal=openai_keyring_seal,
             )
             if name == "collect":
                 return collect_batch(
