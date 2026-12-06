@@ -421,7 +421,7 @@ The private study fixture exercises one-time local approval for a single V14
 native rubric shard on `claude-haiku-5-5` or `claude-sonnet-5-5`. Under the
 executor lock in a private Linux store, approval checks the exact manifest
 SHA-256 and unchanged originals before selecting a synthetic credential using
-`provider=anthropic`. It records the issuer's absolute expiry with a UTC offset,
+`provider=anthropic`. It records the issuer's absolute expiry normalized to UTC,
 a private nonce and a keyed verifier for the selected item, key and routing.
 The immutable carrier and its registry registration commit to that approval.
 Both must be present before submit.

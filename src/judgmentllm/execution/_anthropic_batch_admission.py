@@ -100,19 +100,28 @@ def prior_approval(
     if approving:
         if prior is not None:
             raise IntegrityError("Anthropic study Batch approval already exists")
-    elif prior is None or (prior.scope_sha256, prior.expires_at) != (scope, expires_at):
+    elif (
+        prior is None
+        or prior.scope_sha256 != scope
+        or prior.expires_at is None
+        or _utc_expiry(prior.expires_at) != _utc_expiry(expires_at)
+    ):
         raise IntegrityError(
             "Anthropic study Batch requires its original sealed approval"
         )
     return prior
 
 
-def study_seconds_remaining(expires_at: datetime) -> float:
+def _utc_expiry(expires_at: datetime) -> datetime:
     if expires_at.utcoffset() is None:
         raise LifecycleError(
             "validation", "Anthropic study Batch expiry requires a UTC offset"
         )
-    remaining = (expires_at - datetime.now(UTC)).total_seconds()
+    return expires_at.astimezone(UTC)
+
+
+def study_seconds_remaining(expires_at: datetime) -> float:
+    remaining = (_utc_expiry(expires_at) - datetime.now(UTC)).total_seconds()
     if remaining <= 0:
         raise LifecycleError("validation", "Anthropic study Batch approval has expired")
     return remaining
@@ -287,7 +296,8 @@ class StudyBatchFixtureAdmission:
             return prior, credential
         approved = StudyBatchApprovalV1(
             scope_sha256=scope,
-            expires_at=self.expires_at,
+            # JSON datetime offsets have minute precision. Seal the instant in UTC.
+            expires_at=_utc_expiry(self.expires_at),
             item_tag=credential.tag,
             routing=routing,
             nonce=nonce,

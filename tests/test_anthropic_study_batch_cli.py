@@ -244,6 +244,41 @@ def test_installed_study_expiry_after_intent_blocks_forward(tmp_path: Path) -> N
     assert service.events() == [("LOOKUP", "initial"), ("LOOKUP", "original")]
 
 
+def test_installed_study_preserves_an_expiry_with_offset_seconds(
+    tmp_path: Path,
+) -> None:
+    service, scope, approval, run = prepare(tmp_path)
+    issued = "2030-01-01T00:05:00+00:00:30"
+    cutoff = datetime(2030, 1, 1, 0, 4, 30, tzinfo=UTC)
+    service.set("study_expires_at", issued)
+    cli(tmp_path, *approval)
+    approved = json.loads(
+        (Path(run) / "batch/anthropic-study-approval.json").read_bytes()
+    )
+    assert approved["expires_at"] == "2030-01-01T00:04:30Z"
+    # The original offset still identifies the committed UTC instant.
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="after_batch_operation_receipt",
+        code=77,
+    )
+    snapshot = store_bytes(tmp_path)
+    events = service.events()
+    service.set("study_expires_at", approved["expires_at"])
+    service.set("study_now", cutoff.isoformat())
+    error = cli(tmp_path, "batch", "collect", *scope, "--wait", code=2)["error"]
+    assert "approval has expired" in error["message"]
+
+    # A later grant using the rounded timestamp must fail the scope check.
+    service.set("study_expires_at", STUDY_EXPIRY.isoformat())
+    cli(tmp_path, "batch", "collect", *scope, "--wait", code=1)
+    assert service.events() == events
+    assert store_bytes(tmp_path) == snapshot
+
+
 @pytest.mark.parametrize(
     ("fault", "code", "idle"),
     [("advance_wait_clock", 2, "15"), ("drift_wait_receipt", 1, "30")],
