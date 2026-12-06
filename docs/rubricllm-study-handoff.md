@@ -61,6 +61,15 @@ scientific retry unavailable in the wrapper pending a public account-binding
 contract and explicit new-upload authority.
 [Installed CLI contract](cli-spec.md#openai-responses-study-admission)
 
+For [#144](https://github.com/shmercer/judgmentllm/issues/144) and
+[rubricLLM #30](https://github.com/shmercer/rubricLLM/issues/30), read the
+ordinary live OpenAI Decisions retry disposition from the installed CLI.
+Exit 2 with `error.category: retry_account_unverified` and
+`error.retryable: false` means the backend withheld the retry because the
+original account could not be verified. The wrapper can surface that disposition
+and continue to inspect and export the original attempts.
+[Installed CLI retry contract](cli-spec.md#explicit-subset-retries)
+
 ### Gate B: approve production study scoring
 
 Apply the [qualification and installed R acceptance criteria](study-qualification.md#qualification-and-installed-r-acceptance).

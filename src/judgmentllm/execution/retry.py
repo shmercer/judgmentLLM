@@ -11,11 +11,12 @@ import math
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, TypeGuard, cast
 
 from pydantic import Field
 
 from judgmentllm.config import RunSpecification
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -38,6 +39,7 @@ from judgmentllm.preparation import (
     open_prepared_run,
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
+from judgmentllm.preparation.manifest import ExecutableManifest, ExecutableRunManifestV9
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import ProviderAdapter
 from judgmentllm.providers.batch_protocol import BatchAdapter
@@ -103,6 +105,24 @@ def automatic_retry_id(attempt: AttemptRecord) -> str:
 
 
 DEFAULT_RETRY_POLICY = RetryPolicy()
+
+
+def explicit_retry_account_unverified(
+    manifest: ExecutableManifest,
+) -> TypeGuard[ExecutableRunManifestV9]:
+    """Identify the sealed route without authoritative explicit retry account proof."""
+    return (
+        type(manifest) is ExecutableRunManifestV9 and manifest.execution.mode == "live"
+    )
+
+
+def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
+    """Enforce the ordinary OpenAI Decisions account-proof boundary."""
+    if explicit_retry_account_unverified(manifest):
+        raise LifecycleError(
+            "retry_account_unverified",
+            "The original OpenAI Decisions account cannot be verified for explicit live retry.",
+        )
 
 
 def _no_checkpoint(_stage: str, _request: str) -> None:
@@ -710,6 +730,7 @@ def authorize_subset_retry(
             owner_token=owner_token,
             transport_context=getattr(adapter, "transport_context", None),
         ) as prepared:
+            require_explicit_retry_account(prepared.manifest)
             request_uid: str | None = None
             for task_id in selected:
                 rows = prepared.repository.connection.execute(

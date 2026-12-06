@@ -53,6 +53,12 @@ or JSON-valued CSV cell. Its two probabilities follow `question.pair.presented_o
 Join by physical attempt and task ID to the canonical result, which remains
 invalid. See the [OpenAI Decisions contract](openai-decisions.md#production-evidence-and-privacy-filtered-recovery).
 
+The OpenAI Decisions fixture also decodes the installed CLI's
+`retry_account_unverified` rejection after a change of synthetic credential
+selection in a fresh process. R checks the rejected retry against the exported
+original attempts for full and minimal capture, with physical usage counted
+once per original submission. [CLI retry contract](cli-spec.md#explicit-subset-retries)
+
 
 ## PR B implementation
 
