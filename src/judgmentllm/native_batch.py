@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from judgmentllm.execution._anthropic_batch_admission import (
         StudyBatchFixtureAdmission,
     )
+    from judgmentllm.execution._openai_batch_admission import StudyLimits
     from judgmentllm.execution.anthropic_batch import BoundBatchOutcome
     from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
     from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
@@ -149,6 +150,7 @@ class BatchContinuationV1(TypedDict, total=False):
     retry: RetrySelection | None
     gemini_keyring_seal: str | None
     anthropic_study_seal: str | None
+    openai_study_seal: str | None
 
 
 def prepare_batch(
@@ -344,10 +346,29 @@ async def _control(
     retry: RetrySelection | None = None,
     gemini_keyring_seal: str | None = None,
     anthropic_study_seal: str | None = None,
+    openai_study_seal: str | None = None,
 ) -> BatchRunStatusV1:
+    from judgmentllm.execution._openai_batch_admission import (
+        admit_study,
+        has_study_approval,
+    )
+
     entered = asyncio.get_running_loop().time()
     waiting = action == "wait"
     with _errors():
+        if openai_study_seal is not None and (
+            store is None
+            or re.fullmatch(r"[0-9a-f]{64}", openai_study_seal) is None
+            or any(
+                value is not None
+                for value in (mock, gemini_keyring_seal, anthropic_study_seal)
+            )
+            or use_frozen_snapshot
+        ):
+            raise LifecycleError(
+                "validation",
+                "OpenAI study Batch requires the exact seal, explicit store and original settings",
+            )
         if anthropic_study_seal is not None:
             if (
                 store is None
@@ -400,6 +421,34 @@ async def _control(
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
+        if isinstance(manifest, ExecutableRunManifestV13):
+            if retry is not None:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "OpenAI Batch retry requires a verified original account and new upload authority",
+                )
+            if (
+                action != "stop"
+                and openai_study_seal is None
+                and has_study_approval(repository, identifier)
+            ):
+                raise LifecycleError(
+                    "validation", "OpenAI study Batch requires its original seal"
+                )
+        if openai_study_seal is not None:
+            if (
+                not isinstance(manifest, ExecutableRunManifestV13)
+                or openai_study_seal
+                != repository.get_manifest(identifier).artifact.sha256
+            ):
+                raise LifecycleError(
+                    "validation", "OpenAI study Batch requires its exact V13 seal"
+                )
+            if action not in ("submit", "poll", "collect", "wait", "resume"):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "OpenAI study Batch supports only submit and read recovery",
+                )
         if (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.cache_policy_version == 3
@@ -495,6 +544,12 @@ async def _control(
         with _errors(identifier, root), Repository(root) as repository:
             with ExecutorOwnership(repository, identifier) as ownership:
                 assert ownership.owner is not None
+                if isinstance(
+                    manifest, ExecutableRunManifestV13
+                ) and has_study_approval(repository, identifier):
+                    raise LifecycleError(
+                        "validation", "OpenAI study Batch requires its original seal"
+                    )
                 record_stop(repository, identifier, ownership.owner.token, remote=True)
     openai = isinstance(manifest, ExecutableRunManifestV13)
     from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
@@ -528,6 +583,18 @@ async def _control(
         session_type(identifier, root, adapter, budget, _fault) as session,
     ):
         try:
+            if openai_study_seal is not None:
+                assert isinstance(session, OpenAIBatchSession)
+                session.open_sources(spec, False)
+                admit_study(session, openai_study_seal, submitting=action == "submit")
+            elif (
+                isinstance(session, OpenAIBatchSession)
+                and action != "stop"
+                and has_study_approval(session.repository, identifier)
+            ):
+                raise LifecycleError(
+                    "validation", "OpenAI study Batch requires its original seal"
+                )
             if waiting:
                 wait_outcome = await session.wait_collect(spec, use_frozen_snapshot)
             else:
@@ -544,15 +611,20 @@ async def _control(
                     if selected and retry is not None:
                         exhausted = True  # The caller's retry is deferred.
                 if action != "stop" and not selected:
-                    if (openai or anthropic_adapter is not None) and action in (
-                        "submit",
-                        "resume",
-                        "collect",
+                    if (
+                        (openai or anthropic_adapter is not None)
+                        and action
+                        in (
+                            "submit",
+                            "resume",
+                            "collect",
+                        )
+                        and session.prepared is None
                     ):
                         session.open_sources(spec, use_frozen_snapshot)
                     await session.recover_operations()
-                    if action in ("submit", "collect", "resume"):
-                        if not openai and anthropic_adapter is None:
+                    if not openai and action in ("submit", "collect", "resume"):
+                        if anthropic_adapter is None:
                             session.open_sources(spec, use_frozen_snapshot)
                         from judgmentllm.preparation.batch_retry import (
                             recover_retry_preparations,
@@ -830,6 +902,64 @@ def _approve_anthropic_study_submit(  # pyright: ignore[reportUnusedFunction]
             raise LifecycleError(
                 "execution", "Anthropic study Batch approval did not complete"
             )
+    return identifier
+
+
+def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
+    run_id: str,
+    *,
+    store: Path,
+    seal: str,
+    selector: str,
+    limits: StudyLimits,
+    config: Path | None = None,
+) -> str:
+    from judgmentllm.execution._openai_batch_admission import SELECTOR, admit_study
+    from judgmentllm.execution.openai_batch import OpenAIBatchSession
+    from judgmentllm.openai_batch_transport import require_sdk
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+    _no_event_loop("OpenAI Batch approval")
+    with _errors():
+        if re.fullmatch(r"[0-9a-f]{64}", seal) is None or selector != SELECTOR:
+            raise LifecycleError(
+                "validation",
+                "OpenAI study Batch approval requires the exact seal and OPENAI_API_KEY selector",
+            )
+        identifier, root, preserve = resolve_run(run_id, store)
+        spec = _checked_spec(config) if config is not None else None
+    with (
+        _errors(identifier, root),
+        ReadOnlyRepository(
+            root, preserve_files=preserve, allow_wal_appends=preserve
+        ) as repository,
+    ):
+        preflight_run_write(repository, identifier)
+        manifest = _load_manifest(repository, identifier, unsealed=False)
+        if (
+            not isinstance(manifest, ExecutableRunManifestV13)
+            or seal != repository.get_manifest(identifier).artifact.sha256
+        ):
+            raise LifecycleError(
+                "validation", "OpenAI study Batch requires its exact V13 seal"
+            )
+
+    async def record() -> None:
+        require_sdk()
+        budget = InvocationBudget(BatchControlOptionsV1())
+        adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
+        session = OpenAIBatchSession(identifier, root, adapter, budget)
+        with session:
+            session.open_sources(spec, False)
+            admit_study(session, seal, approving=limits)
+
+    with _errors(identifier, root):
+        try:
+            asyncio.run(record())
+        except BudgetExhausted:
+            raise LifecycleError(
+                "execution", "OpenAI study Batch approval exceeded its deadline"
+            ) from None
     return identifier
 
 

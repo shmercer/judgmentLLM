@@ -48,6 +48,12 @@ from judgmentllm.batch_models import (
     shard_model,
 )
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._openai_batch_admission import (
+    APPROVAL,
+    SENDER,
+    StudyAnchor,
+    StudySender,
+)
 from judgmentllm.gemini_batch_models import (
     GeminiBatchAdmissionV1,
     GeminiBatchCarrierV1,
@@ -771,9 +777,17 @@ def export_batch_audit(
                                 raise IntegrityError("batch cursor record is invalid")
                             raise IntegrityError("batch control record is invalid")
                         fields = cast(dict[str, object], fields)
-                        record = _read_namespaced_control(
-                            manifest, kind, entity, fields, raw
+                        private_study = (
+                            openai and kind == "cursor" and entity in (APPROVAL, SENDER)
                         )
+                        if private_study:
+                            record = (
+                                StudyAnchor if entity == APPROVAL else StudySender
+                            ).model_validate_json(raw)
+                        else:
+                            record = _read_namespaced_control(
+                                manifest, kind, entity, fields, raw
+                            )
                         if record is None:
                             model = models[kind]
                             tag = fields.get("record_type")
@@ -810,6 +824,8 @@ def export_batch_audit(
                                 "batch control evidence encoding conflicts"
                             )
                         store.verify(repository.get_artifact(run_id, digest))
+                        if private_study:
+                            continue
                         if isinstance(record, AnthropicBatchHTTPDiagnosticV1):
                             _verify_http_diagnostic(
                                 repository,

@@ -704,6 +704,39 @@ to set a lower positive limit. Pending work returns exit 3 and can be collected
 again from the same store. Durable integrity or collection failures return exit
 1. [Wait and collection contract](native-batch.md#wait-for-accepted-jobs).
 
+### OpenAI Responses study admission
+
+For a cache-OFF V13 native rubric run on an exact study model, the store owner
+records one approval in an owner-only Linux store. Prepare and inspect the run
+offline, then use the SHA-256 of its existing `manifest.json`. Supply the
+approved credential through `OPENAI_API_KEY` in the operator's environment.
+`--credential-selector` names that source. It never takes a key value. The
+owner must verify that the credential selects the intended project on its own.
+
+```bash
+judgmentllm batch approve-openai-submit --run ID --store STORE \
+  --manifest-sha256 SHA256 --credential-selector OPENAI_API_KEY \
+  --expires-at EXPIRY_WITH_UTC_OFFSET --max-members N \
+  --max-input-bytes N --max-output-tokens N --json
+judgmentllm batch submit --run ID --store STORE --openai-study-seal SHA256 --json
+judgmentllm batch status --run ID --store STORE --openai-study-seal SHA256 --refresh --json
+judgmentllm batch collect --run ID --store STORE --openai-study-seal SHA256 --wait --json
+```
+
+Approval performs local verification and credential selection with zero provider
+calls. Use the original sources and the same credential for sealed controls.
+`--config` can supply the original config where required. Plain `batch status`
+and export remain offline. `batch resume` with the seal can recover the original
+job. Use `status --refresh` or `resume` first if a create receipt was retained
+before it could be projected. `collect --wait` works with an already projected
+job. An earlier upload alone cannot authorize a new create. Each new sealed
+remote request requires current approval, including reads during collection.
+
+The public backend rejects OpenAI Batch scientific retry, including for
+historical generic runs. The approval allows only the original study job.
+Existing accepted receipts can still be recovered through the ordinary controls
+or the original sealed controls where applicable. [Admission and account evidence](native-batch.md#openai-responses-study-approval)
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission

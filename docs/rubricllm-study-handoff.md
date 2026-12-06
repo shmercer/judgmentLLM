@@ -52,6 +52,15 @@ backend. The R wrapper calls the documented sealed controls with the exact
 store, run and manifest SHA-256, and lets the backend resolve the originally
 selected item and receipt. See the [installed CLI contract](cli-spec.md#gemini-developer-batch-execution-intent).
 
+For [#134](https://github.com/shmercer/judgmentLLM/issues/134) and
+[rubricLLM #13](https://github.com/shmercer/rubricLLM/issues/13), use the exact
+approved seal for OpenAI Responses study submit and receipt recovery. The
+wrapper can pass the original store, run ID and seal. The store owner supplies
+the credential and records approval through the backend. Keep OpenAI Batch
+scientific retry unavailable in the wrapper pending a public account-binding
+contract and explicit new-upload authority.
+[Installed CLI contract](cli-spec.md#openai-responses-study-admission)
+
 ### Gate B: approve production study scoring
 
 Apply the [qualification and installed R acceptance criteria](study-qualification.md#qualification-and-installed-r-acceptance).

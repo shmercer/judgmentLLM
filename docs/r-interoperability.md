@@ -829,6 +829,12 @@ lane and exercise source-process correctness on affected native platforms.
 
 OpenAI audit/report 2 preserves normalized JSONL/CSV/R schema 1, original/presented IDs, nonuniform ordinal mappings, null unreported probabilities/costs and usage once per physical member. PR3 extended the seventh installed R-driven CLI gate with small Responses/full/grouped-rubric and Chat/minimal/reversed-pair cases, retaining all seven gates, PR2 probability fixtures and the then-current 180-second wrapper deadline. Heavy restart/pressure campaigns remain Python tests. [Acceptance contract](native-batch.md#acceptance-and-later-gates).
 
+The Responses study regression uses the installed CLI approval and receipt-backed
+controls with synthetic transport. The same R consumer reads the resulting
+grouped scores and explanations. The private approval and sender records stay
+in the store, and the audit and normalized export schemas retain their existing
+versions. [Installed CLI contract](cli-spec.md#openai-responses-study-admission)
+
 ## M5 PR4 Anthropic Batch acceptance
 
 The existing seventh installed gate also exercises a full-capture grouped

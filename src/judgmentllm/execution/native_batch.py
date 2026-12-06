@@ -827,27 +827,31 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             ).fetchone()
             if accepted:
                 continue
-            if shard.context != self.adapter.context():
-                raise IntegrityError("unfinished shard requires its original fixture")
-            payload, media = frame_shard(
-                self.manifest.batch_context,
-                (
-                    encode_row(
-                        member.member_key,
-                        reconstruct(self.prepared, self.adapter, member)[1],
-                    )
-                    for member in members_for(self.prepared, shard.shard_id)
-                ),
-            )
-            if (bytes_digest(payload), len(payload), media) != (
-                shard.input.sha256,
-                shard.input.byte_length,
-                shard.input.media_type,
-            ):
-                raise IntegrityError("batch shard bytes differ from seal")
-            created = await self.submit_shard(shard, payload)
+            created = await self.submit_shard(shard, self.shard_payload(shard))
             if created is None or created.outcome != "accepted":
                 return
+
+    def shard_payload(self, shard: BatchShardV1) -> bytes:
+        assert self.prepared is not None
+        if shard.context != self.adapter.context():
+            raise IntegrityError("unfinished shard requires its original fixture")
+        payload, media = frame_shard(
+            self.manifest.batch_context,
+            (
+                encode_row(
+                    member.member_key,
+                    reconstruct(self.prepared, self.adapter, member)[1],
+                )
+                for member in members_for(self.prepared, shard.shard_id)
+            ),
+        )
+        if (bytes_digest(payload), len(payload), media) != (
+            shard.input.sha256,
+            shard.input.byte_length,
+            shard.input.media_type,
+        ):
+            raise IntegrityError("batch shard bytes differ from seal")
+        return payload
 
     async def submit_shard(
         self, shard: BatchShardV1, payload: bytes

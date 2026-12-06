@@ -16,6 +16,7 @@ import sqlite3
 import sys
 from collections.abc import AsyncIterator, Generator
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, tzinfo
 from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
@@ -167,6 +168,12 @@ class Service:
 
     def request(self, request: Any) -> Any:
         path = request.url.path
+        if os.environ.get("JUDGMENTLLM_TEST_OPENAI_STUDY") == "1":
+            assert request.headers.get_list("openai-project") == []
+            assert request.headers.get_list("openai-organization") == []
+            assert request.headers.get_list("authorization") == [
+                "Bearer synthetic-batch-key"
+            ]
         with self.connect() as db:
             db.execute(
                 "INSERT INTO events(method,path) VALUES (?,?)", (request.method, path)
@@ -481,6 +488,7 @@ def main() -> None:
         )
     elif command == "cli":
         console, *options = arguments
+        service = Service(root / "service.sqlite")
 
         # This dedicated child never forwards ambient auth to the SDK.
         class Patches:
@@ -495,7 +503,72 @@ def main() -> None:
                 os.environ[name] = value
 
         with ExitStack() as stack:
-            install(Patches(stack), Service(root / "service.sqlite"))
+            install(Patches(stack), service)
+            if os.environ.get("JUDGMENTLLM_TEST_OPENAI_STUDY") == "1":
+                from judgmentllm import _auth
+                from judgmentllm.execution import _openai_batch_admission
+                from judgmentllm.execution.openai_batch import OpenAIBatchSession
+                from judgmentllm.providers import openai_batch
+
+                def lookup(provider: str) -> Any:
+                    with service.connect() as db:
+                        db.execute(
+                            "INSERT INTO events(method,path) VALUES ('LOOKUP',?)",
+                            (provider,),
+                        )
+                    return _auth._resolve_credentials(provider)  # pyright: ignore[reportPrivateUsage]
+
+                def forbidden(*args: Any, **kwargs: Any) -> Any:
+                    (root / "forbidden-io").touch()
+                    raise AssertionError("unexpected external I/O")
+
+                def audit(event: str, args: tuple[object, ...]) -> None:
+                    if event in {
+                        "socket.connect",
+                        "socket.getaddrinfo",
+                        "subprocess.Popen",
+                        "os.exec",
+                    }:
+                        forbidden()
+
+                checkpoint = OpenAIBatchSession.checkpoint
+
+                def interrupt(
+                    session: OpenAIBatchSession, stage: str, identity: str
+                ) -> None:
+                    cut = os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT", "")
+                    if stage == cut or (
+                        cut == "create_receipt"
+                        and stage == "after_batch_operation_receipt"
+                        and ("POST", "/v1/batches") in service.events()
+                    ):
+                        os._exit(77)
+                    checkpoint(session, stage, identity)
+
+                stack.enter_context(
+                    patch.object(
+                        _openai_batch_admission, "_resolve_credentials", lookup
+                    )
+                )
+                stack.enter_context(
+                    patch.object(openai_batch, "_resolve_credentials", lookup)
+                )
+                stack.enter_context(
+                    patch.object(httpx2, "AsyncHTTPTransport", forbidden)
+                )
+                stack.enter_context(
+                    patch.object(OpenAIBatchSession, "checkpoint", interrupt)
+                )
+                if os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT") == "expired":
+
+                    def future(tz: tzinfo) -> datetime:
+                        return datetime(2500, 1, 1, tzinfo=tz)
+
+                    clock = SimpleNamespace(now=future)
+                    stack.enter_context(
+                        patch.object(_openai_batch_admission, "datetime", clock)
+                    )
+                sys.addaudithook(audit)
             sys.argv = [console, *options]
             runpy.run_path(console, run_name="__main__")
     else:

@@ -500,8 +500,9 @@ rejects outbound `Cookie` headers.
 
 Lost upload acknowledgment requires a unique bounded Files-list match by opaque
 operation filename **and exact reconstructed authorized input bytes**. Lost create
-acknowledgment requires positive original operation metadata/input/route matching
-and exact job retrieval. Incomplete or multiple matches, absence, 404/503, timeouts
+acknowledgment requires both the unique list match and direct job retrieval to
+match the original operation metadata, input file and route. Incomplete or
+conflicting evidence, multiple matches, absence, 404/503, timeouts
 and failed lookups remain unresolved. OpenAI supplies no old-sender fence in this
 implementation: it never receives an automatic successor or ambiguous resend.
 A finalizing accepted job remains accepted through a transient poll failure and
@@ -713,6 +714,49 @@ per-row output caps and cumulative jobs/tokens/spend/time/retention/cleanup must
 approved before any credentials or provider calls. Earlier study consent does not
 transfer. No implementation, offline fixture, qualification command or SDK match
 authorizes paid use, publication or merge.
+
+### OpenAI Responses study approval
+
+For [#134](https://github.com/shmercer/judgmentLLM/issues/134), native rubric
+submission on the two exact Responses study models requires the original
+[owner approval and manifest seal](cli-spec.md#openai-responses-study-admission).
+The installed CLI reconstructs the frozen request before credential lookup and
+checks the private Linux store, one original shard, expiry, request count, upload
+bytes and explicit output-token limit per member. The exact route, model, inputs,
+capture and collection limits come from the seal. The existing collection caps
+are 8 MiB per source, 1 MiB per record and 128 rows per invocation, with a
+30-second invocation deadline, up to 30 wait polls and 1,024 I/O steps. These
+are request and collection bounds. Spend, provider-side retention and cleanup
+require separate operational approval and evidence.
+
+The approval binds the exact selected `OPENAI_API_KEY` through a nonce and
+keyed verifier in the private store. The SDK sends the verified bearer on the
+fixed public origin with no project or organization header. The approval's
+opaque commitment and the original sender token bind the existing upload/create
+intents and their receipts. Only the first explicit, authorized submit can
+allocate those operations. Later invocations can recover positive evidence for
+the original operations using the approved bearer. Every remote request checks
+approval expiry before forwarding, including reconciliation listings, job polls,
+Files metadata and content. Local verification and publication of evidence from
+an already-forwarded request can continue under the invocation's existing bounds.
+Uncertainty leaves work unresolved. A missing acknowledgment, an upload-only
+receipt or a consumed sender cannot authorize a fresh upload or create. The
+checks rely on an intact registry and store controlled by its owner.
+
+The public Files and Batch APIs provide access and operation identity. A
+retrieved job can verify its ID, input file, endpoint and operation metadata.
+These fields provide no authoritative identity for the credential's current
+billing account or project. The local verifier proves equality to the selected
+bearer. An `account_scope` label, a successful GET and matching metadata do not
+prove account equivalence for an earlier or replacement credential. OpenAI
+documents an organization response header for the current request. That header
+carries no project identity and the Batch adapter retains no original account
+binding from it. Project key metadata is a separate Admin API operation. The
+public backend leaves scientific retry uploads disabled, including for
+previously prepared retry shards. Existing receipts retain their recovery semantics.
+[Retrieve batch](https://developers.openai.com/api/reference/python/resources/batches/methods/retrieve) ·
+[Response headers](https://developers.openai.com/api/reference/overview/#debugging-requests) ·
+[Project key metadata](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/projects/subresources/api_keys/methods/retrieve/)
 
 ## Gemini Developer Batch offline preparation (M5 PR5)
 

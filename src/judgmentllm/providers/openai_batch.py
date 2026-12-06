@@ -274,6 +274,11 @@ class OpenAIBatchAdapter:
     ) -> bytes:
         return b""
 
+    def bind_study_key(self, key: str) -> None:
+        if self._key is not None or self._client is not None:
+            raise ProviderIntegrityError("OpenAI Batch credential is already bound")
+        self._key = key
+
     async def client(self) -> Any:
         require_sdk()
         if self.budget is None:
@@ -282,7 +287,11 @@ class OpenAIBatchAdapter:
             return self._client
         sdk, http = _sdk()
         # This is deliberately after the actual-runtime guard and local validation.
-        key = _resolve_credentials("openai")._api_key()
+        key = (
+            self._key
+            if self._key is not None
+            else _resolve_credentials("openai")._api_key()
+        )
         self._key = key
         adapter = self
         delegate = self._http_transport or http.AsyncHTTPTransport(retries=0)
@@ -435,9 +444,9 @@ class OpenAIBatchAdapter:
                     raise ProviderIntegrityError(
                         "OpenAI Batch wait requires a job/result read"
                     )
-                adapter.before_forward()
                 adapter.budget.read_ready()
                 guard()
+                adapter.before_forward()
                 forwarded["sent"] = True
                 if call is not None:
                     call.forwarded = True
@@ -770,14 +779,16 @@ class OpenAIBatchAdapter:
         except (ValueError, TypeError, KeyError):
             raise BatchEvidenceWithheld("unsafe job evidence") from None
 
-    async def status(self, submission_id: Any, remote_id: Any) -> OpenAIBatchStatusV1:
+    async def status(
+        self, submission_id: Any, remote_id: Any, *, intent: Any = None
+    ) -> OpenAIBatchStatusV1:
         remote_id = self.provider_id(remote_id, "batch_")
         body = await self._json(
             "GET",
             "/v1/batches/" + remote_id,
             lambda c: c.batches.with_raw_response.retrieve(remote_id),
         )
-        status = self._screen_job(body, submission_id)
+        status = self._screen_job(body, submission_id, intent=intent)
         if status.remote_id != remote_id:
             raise BatchEvidenceWithheld("job identity differs")
         call = _DIAGNOSTIC.get()
@@ -918,7 +929,10 @@ class OpenAIBatchAdapter:
             assert status is not None
             # A positive match still requires the exact identified job retrieval.
             with self.diagnose("create_get", intent.instance_id) as call:
-                if await self.status(intent.instance_id, status.remote_id) != status:
+                retrieved = await self.status(
+                    intent.instance_id, status.remote_id, intent=intent
+                )
+                if retrieved != status:
                     call.reason = "binding"
                     return None
                 self.diagnose_job(call, status)
