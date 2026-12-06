@@ -1,5 +1,17 @@
 # Command-line interface
 
+## Prepared Batch occurrence crosswalk
+
+```console
+judgmentllm batch crosswalk --run RUN --store STORE --json
+```
+
+The command reads sealed pairwise Batch preparations locally, including minimal
+capture before submission. On success, the version-1 CLI envelope puts the
+run ID in `run_id` and the versioned [crosswalk fields](data-contracts.md#prepared-batch-occurrence-crosswalk)
+in `data`. A saved retry attempt appears there once its member is committed.
+The command accepts a run ID or a run directory, just like local Batch status.
+
 ## Managed bulk-live
 
 `judgmentllm run --config FILE` selects `live` or `bulk_live` from the

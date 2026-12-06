@@ -7,12 +7,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, Field, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, model_validator
 
 from judgmentllm.evidence._base import EvidenceIdentity, EvidenceModel
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.google_sdk import GOOGLE_WIRE_RUNTIME, GoogleWireRuntime
-from judgmentllm.models import ID
+from judgmentllm.models import ID, StrictModel
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -20,6 +20,7 @@ from judgmentllm.persistence.models import (
     ExecutionModel,
     RunState,
 )
+from judgmentllm.presentation import PresentationVersion
 
 
 class BatchLimitsV1(EvidenceModel):
@@ -71,6 +72,34 @@ class BatchMemberV1(EvidenceModel):
     row_sha256: SHA256
     row_bytes: int = Field(gt=0)
     parent_receipt_sha256: SHA256 | None = None
+
+
+class BatchOccurrenceLink(StrictModel):
+    """One prepared comparative task/attempt with a committed Batch member."""
+
+    model_config = ConfigDict(frozen=True)
+
+    pair_uid: ID
+    pair_id: ID
+    trait_id: ID
+    original_order: tuple[ID, ID]
+    presented_order: tuple[ID, ID]
+    task_id: ID
+    request_uid: ID
+    attempt_id: ID
+    attempt_number: int = Field(ge=1)
+    shard_id: ID
+    member_key: SHA256
+
+
+class BatchOccurrenceCrosswalkV1(ExecutionModel):
+    """One registry snapshot of comparative identities tied to the run seal."""
+
+    crosswalk_version: Literal[1] = 1
+    run_id: ID
+    source_manifest_sha256: SHA256
+    presentation_version: PresentationVersion
+    rows: tuple[BatchOccurrenceLink, ...]
 
 
 class BatchShardV1(EvidenceModel):

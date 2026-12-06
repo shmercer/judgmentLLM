@@ -195,6 +195,23 @@ rewrites that cut. The current run can independently require recovery. Read CSV
 companion columns as characters and decode every cell with jsonlite; this
 preserves nulls, nested vectors and leading-zero IDs.
 
+### Prepared comparative occurrence crosswalk
+
+`judgmentllm batch crosswalk --run RUN --store STORE --json` and
+`get_batch_crosswalk(RUN, store=STORE)` read the version-1 [occurrence
+crosswalk](data-contracts.md#prepared-batch-occurrence-crosswalk) from one local
+registry snapshot. The reader verifies the run seal, the indexed occurrence
+order and the prepared Batch membership. Each registered shard ID and ordinal
+must match its preparation receipt. A mismatch fails with an integrity error.
+The crosswalk supports sealed pairwise Batch preparations, including Gemini's
+offline preparation format. It works at zero results in either capture mode and
+needs only the store. It opens neither original inputs nor a provider client.
+
+A retry contributes a row when its child shard and member are registered. If
+an interruption leaves only a saved attempt, the crosswalk still returns the
+original member rows. Recovery that commits the child adds one row for that
+attempt, with the same occurrence, task, request and presentation.
+
 ### Wait for accepted jobs
 
 `batch collect --wait` and `collect_batch(..., wait=True)` (also

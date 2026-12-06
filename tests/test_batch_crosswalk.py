@@ -1,0 +1,336 @@
+"""Prepared comparative identities through synthetic Batch, the console and R."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from test_native_batch import mock_fixture, service_counts
+
+from judgmentllm import RetrySelection, get_batch_crosswalk, prepare_batch, resume_batch
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.results import PairwiseResult
+
+ORDERS = (("001", "002"), ("002", "001"), ("001", "002"))
+UIDS = ("01", "02", "03")
+
+
+def configuration(directory: Path) -> Path:
+    def jsonl(name: str, rows: list[dict[str, object]]) -> str:
+        path = directory / name
+        path.write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+        )
+        return str(path)
+
+    config = directory / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "task_kind": "pairwise",
+                "provider": "mock",
+                "endpoint": "synthetic",
+                "model": "batch-synthetic",
+                "capture": "minimal",
+                "execution": {"mode": "batch_native", "cache_policy": "off"},
+                "criteria": [
+                    {
+                        "trait_id": "01",
+                        "name": "Quality",
+                        "description": "Compare quality.",
+                    }
+                ],
+                "input": jsonl(
+                    "responses.jsonl",
+                    [
+                        {"item_id": uid, "text": f"SYNTHETIC_TEXT_{uid}"}
+                        for uid in ORDERS[0]
+                    ],
+                ),
+                "pairs": jsonl(
+                    "pairs.jsonl",
+                    [
+                        {
+                            "pair_uid": uid,
+                            "pair_id": "001",
+                            "trait_id": "01",
+                            "left_item_id": "001",
+                            "right_item_id": "002",
+                            "presented_order": order,
+                            "repetition_index": 1 if uid == "03" else 0,
+                        }
+                        for uid, order in zip(UIDS, ORDERS, strict=True)
+                    ],
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    return config
+
+
+def test_batch_crosswalk_correlates_reordered_results_and_committed_retry(
+    tmp_path: Path,
+) -> None:
+    config = configuration(tmp_path)
+    store = tmp_path / "store"
+    mock = mock_fixture(
+        tmp_path,
+        reverse_results=True,
+        rows=[{"winner": "first"}, {"winner": "first"}, {"outcome": "invalid"}],
+    )
+    prepare_batch(config, store=store, run_id="001", mock=mock)
+    original = get_batch_crosswalk("001", store=store)
+    assert original.presentation_version == 2
+    assert [row.pair_uid for row in original.rows] == list(UIDS)
+    assert tuple(row.presented_order for row in original.rows) == ORDERS
+    assert all(
+        (row.pair_id, row.trait_id, row.original_order, row.attempt_number)
+        == ("001", "01", ORDERS[0], 1)
+        for row in original.rows
+    )
+    with ReadOnlyRepository(store) as repository:
+        assert (
+            original.source_manifest_sha256
+            == repository.get_manifest("001").artifact.sha256
+        )
+        assert tuple(repository.iter_results("001")) == ()
+    assert service_counts(store)["forwards"] == 0
+
+    resume_batch("001", store=store, mock=mock)
+    with ReadOnlyRepository(store) as repository:
+        results = tuple(repository.iter_results("001"))
+        member_by_attempt = dict(
+            repository.connection.execute(
+                "SELECT attempt_id,member_key FROM batch_member_receipts WHERE run_id='001'"
+            )
+        )
+    assert (
+        tuple(
+            result.pair_uid for result in results if isinstance(result, PairwiseResult)
+        )
+        == UIDS[::-1]
+    )
+    by_key = {row.member_key: row for row in original.rows}
+    assert len(by_key) == len({row.task_id for row in original.rows}) == 3
+    assert (
+        len({row.request_uid for row in original.rows})
+        == len({row.attempt_id for row in original.rows})
+        == 3
+    )
+    winners = {}
+    for result in results:
+        assert isinstance(result, PairwiseResult)
+        link = by_key[member_by_attempt[result.attempt_id]]
+        assert (result.task_id, result.request_uid, result.pair_uid) == (
+            link.task_id,
+            link.request_uid,
+            link.pair_uid,
+        )
+        if result.status == "complete":
+            # Both mock successes chose essay_01. The order selects the item.
+            assert result.winner_id == link.presented_order[0]
+            winners[link.pair_uid] = result.winner_id
+        else:
+            assert result.status == "invalid" and link.pair_uid == "03"
+    assert winners == {"01": "001", "02": "002"}
+    assert get_batch_crosswalk("001", store=store) == original
+
+    repeated = original.rows[-1]
+    retry = RetrySelection(task_ids=(repeated.task_id,), operation_id="synthetic-retry")
+
+    def interrupt(stage: str, _: str) -> None:
+        if stage == "after_batch_retry_attempt":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        resume_batch("001", store=store, mock=mock, retry=retry, _fault=interrupt)
+    with ReadOnlyRepository(store) as repository:
+        pending = repository.get_attempt_for_request(
+            "001", repeated.request_uid, attempt_number=2
+        )
+        assert pending is not None and pending.authorization_id == retry.operation_id
+    assert service_counts(store)["jobs"] == 1
+    assert get_batch_crosswalk("001", store=store) == original
+
+    resume_batch("001", store=store, mock=mock)
+    recovered = get_batch_crosswalk("001", store=store)
+    assert recovered.source_manifest_sha256 == original.source_manifest_sha256
+    assert recovered.rows[:-1] == original.rows
+    child = recovered.rows[-1]
+    assert (child.attempt_id, child.attempt_number) == (pending.attempt_id, 2)
+    assert child.member_key not in by_key and child.shard_id != repeated.shard_id
+    assert child.model_dump(
+        exclude={"attempt_id", "attempt_number", "member_key", "shard_id"}
+    ) == repeated.model_dump(
+        exclude={"attempt_id", "attempt_number", "member_key", "shard_id"}
+    )
+    resume_batch("001", store=store, mock=mock)
+    assert service_counts(store)["jobs"] == 2
+    assert get_batch_crosswalk("001", store=store) == recovered
+
+
+def test_batch_crosswalk_rejects_changed_sealed_pair_index(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    with Repository(store) as repository:
+        trigger = repository.connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name='input_records_no_update'"
+        ).fetchone()[0]
+        repository.connection.execute("DROP TRIGGER input_records_no_update")
+        repository.connection.execute(
+            "UPDATE input_records SET structural_json=json_set(structural_json, '$.presented_order', json('[\"002\",\"001\"]')) "
+            "WHERE run_id='001' AND record_kind='pair' AND record_id='01'"
+        )
+        repository.connection.execute(trigger)
+    with pytest.raises(LifecycleError, match="integrity"):
+        get_batch_crosswalk("001", store=store)
+
+
+@pytest.mark.parametrize("field", ["shard_id", "ordinal"])
+def test_batch_crosswalk_rejects_mismatched_shard_registration(
+    tmp_path: Path, field: str
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    original = get_batch_crosswalk("001", store=store)
+    assert len(original.rows) == len(UIDS)
+    shard_id = original.rows[0].shard_id
+    with Repository(store) as repository, repository.transaction():
+        connection = repository.connection
+        trigger = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE name='batch_preparations_immutable_update'"
+        ).fetchone()[0]
+        connection.execute("DROP TRIGGER batch_preparations_immutable_update")
+        # Change only the registration fields. The receipt and seal stay intact.
+        if field == "shard_id":
+            connection.execute(
+                "INSERT INTO batches(run_id,batch_uid,provider,mode,membership_sha256,created_at) "
+                "SELECT run_id,'other-shard',provider,mode,membership_sha256,created_at "
+                "FROM batches WHERE run_id='001' AND batch_uid=?",
+                (shard_id,),
+            )
+            connection.execute(
+                "UPDATE batch_preparations SET shard_id='other-shard' "
+                "WHERE run_id='001' AND shard_id=?",
+                (shard_id,),
+            )
+        else:
+            connection.execute(
+                "UPDATE batch_preparations SET ordinal=ordinal+1 "
+                "WHERE run_id='001' AND shard_id=?",
+                (shard_id,),
+            )
+        connection.execute(trigger)
+    with pytest.raises(LifecycleError, match="integrity"):
+        get_batch_crosswalk("001", store=store)
+
+
+@pytest.mark.r_interop
+def test_installed_batch_crosswalk_at_zero_results(tmp_path: Path) -> None:
+    config = configuration(tmp_path)
+    store = tmp_path / "store"
+    console = Path(sys.executable).with_name(
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    rscript = shutil.which("Rscript")
+    assert console.is_file() and rscript is not None
+    env = {
+        key: os.environ[key]
+        for key in (
+            "PATH",
+            "SYSTEMROOT",
+            "LANG",
+            "LC_ALL",
+            "R_LIBS",
+            "R_LIBS_USER",
+            "R_LIBS_SITE",
+        )
+        if key in os.environ
+    }
+    env.update(
+        HOME=str(tmp_path), USERPROFILE=str(tmp_path), PYTHONDONTWRITEBYTECODE="1"
+    )
+
+    def cli(*args: str) -> bytes:
+        completed = subprocess.run(
+            [
+                str(console),
+                "batch",
+                *args,
+                "--run",
+                "001",
+                "--store",
+                str(store),
+                "--json",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+        assert completed.stderr == b"" and len(completed.stdout.splitlines()) == 1
+        return completed.stdout
+
+    cli("prepare", "--config", str(config))
+    for name in (
+        "config.json",
+        "responses.jsonl",
+        "pairs.jsonl",
+        "mock-batch-service.sqlite3",
+    ):
+        (
+            tmp_path / name if name != "mock-batch-service.sqlite3" else store / name
+        ).unlink()
+    stdout = cli("crosswalk")
+    assert b"SYNTHETIC_TEXT" not in stdout
+    output = tmp_path / "crosswalk.json"
+    output.write_bytes(stdout)
+    with ReadOnlyRepository(store) as repository:
+        seal = repository.get_manifest("001").artifact.sha256
+        assert tuple(repository.iter_results("001")) == ()
+        assert (
+            repository.connection.execute(
+                "SELECT count(*) FROM submissions"
+            ).fetchone()[0]
+            == 0
+        )
+    completed = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            "-e",
+            """
+            args <- commandArgs(trailingOnly = TRUE)
+            report <- jsonlite::fromJSON(args[[1]])
+            d <- report$data
+            x <- d$rows
+            stopifnot(report$schema_version == 1, report$command == "batch crosswalk",
+                report$status == "ok", identical(report$run_id, "001"),
+                d$crosswalk_version == 1, d$presentation_version == 2,
+                identical(d$source_manifest_sha256, args[[2]]),
+                identical(x$pair_uid, c("01", "02", "03")),
+                identical(x$trait_id, rep("01", 3)),
+                identical(x$original_order, rep(list(c("001", "002")), 3)),
+                identical(vapply(x$presented_order, `[[`, "", 1L), c("001", "002", "001")),
+                all(x$attempt_number == 1), anyDuplicated(x$task_id) == 0,
+                anyDuplicated(x$request_uid) == 0, anyDuplicated(x$attempt_id) == 0,
+                anyDuplicated(x$member_key) == 0)
+        """,
+            str(output),
+            seal,
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr.decode(errors="replace")

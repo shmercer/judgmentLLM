@@ -9,8 +9,8 @@ from judgmentllm.batch_models import (
     GEMINI_BATCH_EXECUTION,
     GEMINI_BATCH_PREPARATION,
     BatchDetailV1,
+    BatchShardV1,
     BatchStopV1,
-    GeminiBatchShardV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -194,13 +194,11 @@ def rows(
             result = model.model_validate_json(row[1])
             if bytes_digest(canonical_bytes(result)) != row[2]:
                 raise IntegrityError("batch preparation receipt conflicts")
-            if isinstance(result, GeminiBatchShardV1) and (
+            if isinstance(result, BatchShardV1) and (
                 result.shard_id,
                 result.ordinal,
             ) != (row["shard_id"], row["ordinal"]):
-                raise IntegrityError(
-                    "Gemini Batch shard index differs from its receipt"
-                )
+                raise IntegrityError("Batch shard index differs from its receipt")
             ArtifactStore(repository.run_directory(run_id), create=False).verify(
                 repository.get_artifact(run_id, row[2])
             )

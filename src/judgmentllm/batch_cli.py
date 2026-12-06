@@ -24,6 +24,7 @@ from judgmentllm.native_batch import (
     _approve_openai_study_submit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
+    get_batch_crosswalk,
     get_batch_status,
     poll_batch,
     prepare_batch,
@@ -42,6 +43,15 @@ def register_commands(app: typer.Typer) -> None:
         cls=LifecycleGroup, help="Offline native batch preparation and durable control."
     )
     app.add_typer(group, name="batch")
+
+    @group.command("crosswalk")
+    def crosswalk(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path | None, typer.Option()] = None,
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Read sealed comparative occurrence and Batch member identities offline."""
+        perform(lambda: get_batch_crosswalk(run, store=store))
 
     @group.command("prepare")
     def prepare(
