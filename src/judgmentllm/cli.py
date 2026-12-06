@@ -19,7 +19,7 @@ from judgmentllm.cli_controls import (
     present_auth_status,
     progress,
 )
-from judgmentllm.config import RunSpecV2, RunSpecV3, load_run_spec
+from judgmentllm.config import RunSpecV2, RunSpecV3, RunSpecV4, load_run_spec
 from judgmentllm.lifecycle import (
     LifecycleError,
     MockExecutionOptions,
@@ -171,11 +171,17 @@ def templates_preview(
         else:
             typer.echo(rendered.text)
     except LifecycleError as error:
-        message = (
-            "Explicit cache preview could not be prepared."
-            if spec is not None and spec.cache_policy_version == 3
-            else error.message
-        )
+        if spec is None:
+            raise
+        if spec.cache_policy_version == 3:
+            message = "Explicit cache preview could not be prepared."
+        elif isinstance(spec, RunSpecV4) or (spec.provider, spec.execution.mode) == (
+            "gemini",
+            "batch_native",
+        ):
+            message = error.message
+        else:
+            raise
         typer.echo(f"Error: {message}", err=True)
         raise typer.Exit(2) from None
     except (ValueError, OSError) as error:
