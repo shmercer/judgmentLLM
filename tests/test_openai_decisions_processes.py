@@ -6,20 +6,29 @@ import json
 import os
 import subprocess
 import sys
+from csv import DictReader
 from pathlib import Path
 from typing import Any
 
 import pytest
+from test_decisions_contracts import pair_spec
 from test_openai_decisions_sdk import spec_for
 
 import judgmentllm
+from judgmentllm.config import RunSpecV4
+from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.repository import Repository
 
 HOOK = Path(__file__).parent / "fixtures/openai_decisions"
 
 
 def cli(
-    root: Path, *args: str, crash: str = "", filtered: bool = True
+    root: Path,
+    *args: str,
+    crash: str = "",
+    crash_on_occurrence: int = 1,
+    filtered: bool = True,
+    choice_confidence: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     root.mkdir(parents=True, exist_ok=True)
     env = {
@@ -39,11 +48,15 @@ def cli(
     env.update(
         PYTHONPATH=str(HOOK),
         PYTHONDONTWRITEBYTECODE="1",
-        OPENAI_API_KEY="synthetic-decisions-key",
         DECISIONS_FIXTURE_ROOT=str(root),
         DECISIONS_FIXTURE_FILTER="1" if filtered else "0",
         DECISIONS_FIXTURE_CRASH=crash,
+        DECISIONS_FIXTURE_CRASH_ON_OCCURRENCE=str(crash_on_occurrence),
     )
+    if choice_confidence:
+        env["DECISIONS_FIXTURE_CHOICE_CONFIDENCE"] = "1"
+    else:
+        env["OPENAI_API_KEY"] = "synthetic-decisions-key"
     console = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
@@ -63,6 +76,155 @@ def control(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     data = json.loads(result.stdout)
     assert data["schema_version"] == 1
     return data
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_missing_choice_confidence_keeps_question_evidence(
+    tmp_path: Path, capture: str
+) -> None:
+    base = pair_spec(tmp_path / "inputs", criteria=6)
+    spec = RunSpecV4.model_validate(
+        base.model_dump()
+        | {"provider": "openai", "endpoint": "decisions", "model": "gpt-6-luna"}
+        | {
+            "capture": capture,
+            "execution": base.execution.model_dump() | {"concurrency": 1},
+        }
+    )
+    config = tmp_path / "run.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    store = tmp_path / "store"
+
+    def command(*args: str, crash: str = "") -> subprocess.CompletedProcess[str]:
+        return cli(
+            tmp_path,
+            *args,
+            "--store",
+            str(store),
+            filtered=False,
+            choice_confidence=True,
+            crash=crash,
+            crash_on_occurrence=4,
+        )
+
+    run = command(
+        "run",
+        "--config",
+        str(config),
+        crash="after_receipt" if capture == "full" else "",
+    )
+    if capture == "full":
+        assert run.returncode == 79, run.stderr
+        with Repository(store) as repo:
+            run_id = repo.connection.execute("SELECT run_id FROM runs").fetchone()[0]
+        run = command("resume", "--run", run_id)
+    assert run.returncode == 3, (run.stdout, run.stderr)
+    run_id = control(run)["run_id"]
+    args = ("--run", run_id)
+    manifest = control(command("results", "provenance", *args))["data"]["manifest"]
+    export = control(
+        command(
+            "results",
+            "export",
+            *args,
+            "--format",
+            "jsonl",
+            "--view",
+            "canonical",
+            "--high-water-mark",
+            str(manifest["result_high_water_mark"]),
+        )
+    )
+    run_root = Path(export["artifacts"]["run_directory"])
+
+    def companion(name: str) -> Path:
+        artifact = next(f["artifact"] for f in manifest["files"] if f["name"] == name)
+        path = run_root / artifact["relative_path"]
+        assert bytes_digest(path.read_bytes()) == artifact["sha256"]
+        return path
+
+    physicals = {
+        p["identity"]["attempt_id"]: p
+        for p in map(json.loads, companion("physical.jsonl").read_text().splitlines())
+    }
+    questions = list(
+        map(json.loads, companion("questions.jsonl").read_text().splitlines())
+    )
+    with companion("questions.csv").open(newline="") as stream:
+        assert [
+            {k: json.loads(v) for k, v in row.items()} for row in DictReader(stream)
+        ] == questions
+    results = {
+        r["task_id"]: r
+        for r in map(
+            json.loads, Path(export["artifacts"]["export"]).read_text().splitlines()
+        )
+    }
+    assert (
+        len(physicals)
+        == len((tmp_path / "forwarding.jsonl").read_text().splitlines())
+        == 4
+    )
+    assert len(questions) == len(results) == 24
+    orientations: set[tuple[str, ...]] = set()
+    for member in questions:
+        identity = member["identity"]
+        physical = physicals[identity["attempt_id"]]
+        assert identity == physical["identity"]
+        assert member["observation_id"] == physical["observation_id"] is not None
+        assert physical["retained_kind"] == "filtered_replay"
+        assert (physical["retained_response"]["relative_path"] is None) == (
+            capture == "minimal"
+        )
+        assert physical["raw_response"] is None
+        assert "choice_evidence" not in json.dumps(physical["validation"])
+        question = member["question"]
+        result = results.pop(question["task_id"])
+        assert result["attempt_id"] == identity["attempt_id"]
+        assert result["request_uid"] == identity["request_uid"]
+        pair = question["pair"]
+        assert result["original_order"] == pair["original_order"] == ["001", "002"]
+        assert result["presented_order"] == pair["presented_order"]
+        assert result["pair_uid"] == pair["pair_uid"]
+        trait = question["trait_id"]
+        assert (
+            result["source_pair_uid"] == pair["source_pair_uid"] == f"criterion-{trait}"
+        )
+        presented = tuple(pair["presented_order"])
+        orientations.add(presented)
+        answer = member["answer"]
+        assert answer["key"] == question["key"]
+        assert answer["answer_type"] == "choice"
+        assert answer["answer_ordinals"] == [int(trait) - 1]
+        assert result["status"] == member["status"]
+        values = tuple(
+            result[k] for k in ("winner_id", "p_left", "p_right", "confidence")
+        )
+        if trait == "03":
+            assert result["status"] == "complete"
+            assert values == ("001", 0.2, 0.8, 0.7)
+        else:
+            assert (
+                result["status"] == "invalid"
+                and result["error_kind"] == "invalid_output"
+            )
+            assert values == (None, None, None, None)
+        if trait in {"01", "02"}:
+            assert answer["choice_evidence"] == {
+                "schema_version": 1,
+                "choice_evidence_version": 1,
+                "winner_id": "001",
+                "probabilities": [0.2, 0.8] if presented[0] == "001" else [0.8, 0.2],
+                "confidence": None,
+                "confidence_state": "omitted" if trait == "01" else "null",
+            }
+        else:
+            assert "choice_evidence" not in answer
+    assert not results and orientations == {("001", "002"), ("002", "001")}
+    assert (
+        Path((tmp_path / "import-origin.txt").read_text())
+        == Path(judgmentllm.__file__).resolve()
+    )
 
 
 @pytest.mark.parametrize(

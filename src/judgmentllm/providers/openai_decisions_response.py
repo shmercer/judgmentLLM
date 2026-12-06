@@ -9,6 +9,7 @@ from pydantic import JsonValue
 
 from judgmentllm.decisions.interpretation import ChoiceAnswerV1, ScoreAnswerV1
 from judgmentllm.decisions.replay import (
+    ChoiceEvidenceV1,
     DecisionsReplayMetadataV1,
     OpenAIDecisionsReplayV1,
     ReplayMemberV1,
@@ -22,13 +23,14 @@ from judgmentllm.planning import stable_id
 from judgmentllm.providers.protocol import ProviderIntegrityError
 
 
-def canonical_answer(
+def decode_answer(
     entry: dict[str, Any],
     question: dict[str, Any],
     tolerance: float,
     *,
     score_tolerance: float,
-) -> dict[str, JsonValue]:
+) -> ScoreAnswerV1 | ChoiceAnswerV1:
+    """Validate wire values, leaving missing Choice confidence to admission."""
     if question["type"] == "score":
         if (
             set(entry) != {"name", "type", "score", "probabilities", "confidence"}
@@ -80,9 +82,11 @@ def canonical_answer(
             > score_tolerance
         ):
             raise ValueError("score conflicts with distribution")
+        if checked.confidence is None:
+            raise ValueError("missing score confidence")
     else:
         if (
-            set(entry) != {"name", "type", "choice", "probabilities", "confidence"}
+            set(entry) - {"confidence"} != {"name", "type", "choice", "probabilities"}
             or entry["type"] != "choice"
         ):
             raise ValueError("invalid choice shape")
@@ -106,19 +110,16 @@ def canonical_answer(
                 name=entry["name"],
                 type="choice",
                 selection=entry["choice"],
-                confidence=entry["confidence"],
+                confidence=entry.get("confidence"),
                 probabilities=[
                     dict(option=k, probability=by_value[k])
                     for k in ("essay_01", "essay_02")
                 ],
             )
         )
-    if (
-        checked.confidence is None
-        or abs(math.fsum(p.probability for p in checked.probabilities) - 1) > tolerance
-    ):
-        raise ValueError("invalid distribution or confidence")
-    return cast(dict[str, JsonValue], checked.model_dump(mode="json"))
+    if abs(math.fsum(p.probability for p in checked.probabilities) - 1) > tolerance:
+        raise ValueError("invalid distribution")
+    return checked
 
 
 def analyze(
@@ -171,8 +172,11 @@ def analyze(
             findings.append("answer_order")
     members: list[ReplayMemberV1] = []
     answers: list[dict[str, JsonValue] | None] = []
+    choice_evidence: dict[str, ChoiceEvidenceV1] = {}
     safe_original = recognizable and not findings and not extras and not unattributed
-    for question in questions:
+    for question, commitment in zip(
+        questions, wire.transport_commitment.questions, strict=True
+    ):
         entries = buckets.get(question["name"], [])
         failure = (
             "invalid_output"
@@ -191,7 +195,7 @@ def analyze(
                 failure = "provider_refusal"
             else:
                 try:
-                    canonical = canonical_answer(
+                    checked = decode_answer(
                         entry,
                         question,
                         wire.transport_commitment.probability_sum_tolerance,
@@ -201,7 +205,29 @@ def analyze(
                     )
                 except (ValueError, TypeError, KeyError, OverflowError):
                     failure = "invalid_output"
-                    safe_original = False
+                else:
+                    if (
+                        isinstance(checked, ChoiceAnswerV1)
+                        and checked.confidence is None
+                    ):
+                        assert commitment.pair is not None
+                        choice_evidence[commitment.key] = ChoiceEvidenceV1(
+                            winner_id=commitment.pair.presented_order[
+                                0 if checked.selection == "essay_01" else 1
+                            ],
+                            probabilities=(
+                                checked.probabilities[0].probability,
+                                checked.probabilities[1].probability,
+                            ),
+                            confidence_state="null"
+                            if "confidence" in entry
+                            else "omitted",
+                        )
+                        failure = "invalid_output"
+                    else:
+                        canonical = cast(
+                            dict[str, JsonValue], checked.model_dump(mode="json")
+                        )
         if failure in {"duplicate_output", "invalid_output"}:
             safe_original = False
         members.append(
@@ -243,7 +269,7 @@ def analyze(
         members=tuple(members),
     )
     return OpenAIDecisionsReplayV1(
-        metadata=metadata, answers=tuple(answers)
+        metadata=metadata, answers=tuple(answers), choice_evidence=choice_evidence
     ), safe_original
 
 
@@ -281,12 +307,28 @@ def verify_replay(
         raise ProviderIntegrityError(
             "Decisions replay differs from committed invocation"
         )
+    if replay.choice_evidence.keys() - {m.key for m in metadata.members}:
+        raise ProviderIntegrityError("Decisions Choice evidence has unknown member")
     for question, member, answer in zip(
         wire.transport_commitment.questions,
         metadata.members,
         replay.answers,
         strict=True,
     ):
+        choice = replay.choice_evidence.get(member.key)
+        if choice is not None and (
+            not metadata.recognizable
+            or member.failure != "invalid_output"
+            or member.answer_type != "choice"
+            or len(member.answer_ordinals) != 1
+            or question.pair is None
+            or choice.winner_id not in question.pair.presented_order
+            or abs(math.fsum(choice.probabilities) - 1)
+            > wire.transport_commitment.probability_sum_tolerance
+        ):
+            raise ProviderIntegrityError(
+                "Decisions Choice evidence differs from member"
+            )
         if answer is not None:
             checked = (
                 ScoreAnswerV1.model_validate(answer)

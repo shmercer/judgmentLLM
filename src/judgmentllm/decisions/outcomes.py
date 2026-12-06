@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import Field
 
 from judgmentllm.decisions._base import DecisionsModel
+from judgmentllm.decisions.replay import ChoiceEvidenceV1
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
@@ -22,6 +23,9 @@ class AnswerAttributionV1(DecisionsModel):
     key: str
     answer_ordinals: tuple[int, ...]
     answer_type: Literal["score", "choice", "refusal", "invalid", "unavailable"]
+    choice_evidence: ChoiceEvidenceV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class DecisionsOutcomeVectorV1(DecisionsModel):

@@ -36,6 +36,12 @@ additive versions; historical synthetic contracts remain exact. Normalized/R
 schema 1, SQLite3 and the existing R assertions remain unchanged. Live
 qualification, Jev/Gemini integration and release remain deferred.
 
+For OpenAI comparative Choices with omitted or null confidence, read
+`answer.choice_evidence` in the question companion after decoding the JSONL row
+or JSON-valued CSV cell. Its two probabilities follow `question.pair.presented_order`.
+Join by physical attempt and task ID to the canonical result, which remains
+invalid. See the [OpenAI Decisions contract](openai-decisions.md#production-evidence-and-privacy-filtered-recovery).
+
 
 ## PR B implementation
 

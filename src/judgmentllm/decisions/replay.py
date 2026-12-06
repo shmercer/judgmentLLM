@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, field_validator, model_validator
 
 from judgmentllm.decisions._base import DecisionsModel
 from judgmentllm.evidence._base import EvidenceIdentity
+from judgmentllm.models import ID
 from judgmentllm.persistence.models import SHA256
+
+
+class ChoiceEvidenceV1(DecisionsModel):
+    """Supplied Choice values with probabilities in committed presentation order."""
+
+    choice_evidence_version: Literal[1] = 1
+    winner_id: ID
+    probabilities: tuple[
+        Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)],
+        Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)],
+    ]
+    confidence: None = None
+    confidence_state: Literal["omitted", "null"]
 
 
 class ReplayMemberV1(DecisionsModel):
@@ -59,6 +73,9 @@ class OpenAIDecisionsReplayV1(DecisionsModel):
     replay_version: Literal[1] = 1
     metadata: DecisionsReplayMetadataV1
     answers: tuple[dict[str, JsonValue] | None, ...] = Field(repr=False)
+    choice_evidence: dict[str, ChoiceEvidenceV1] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
     @field_validator("replay_version", mode="before")
     @classmethod

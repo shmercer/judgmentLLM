@@ -14,6 +14,7 @@ class DecisionsModel(ExecutionModel):
         "pair_presentation_version",
         "presentation_membership_version",
         "outcome_vector_version",
+        "choice_evidence_version",
         "decisions_response_version",
         "question_provenance_version",
         "physical_provenance_version",
