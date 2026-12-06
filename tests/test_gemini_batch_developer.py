@@ -968,12 +968,11 @@ def test_extended_keyring_wait_rechecks_the_original_gemini_grant(
     assert test.selections == [None, KEYRING_ITEM, KEYRING_ITEM, KEYRING_ITEM]
 
 
-@pytest.mark.parametrize(("overall", "expected"), [(37, 2), (60, 5)])
+@pytest.mark.parametrize("overall", [37, 60])
 def test_extended_keyring_lookup_uses_remaining_budget(
     keyring_batch: KeyringBatch,
     monkeypatch: pytest.MonkeyPatch,
     overall: int,
-    expected: int,
 ) -> None:
     test = keyring_batch
     scope, service = test.scope, test.service
@@ -989,14 +988,16 @@ def test_extended_keyring_lookup_uses_remaining_budget(
     before = service.calls()
 
     async def wait() -> BatchRunStatusV1:
-        with batch_clock(monkeypatch) as clock:
+        # The first pass crosses a floating-point precision boundary.
+        with batch_clock(monkeypatch, origin=1_020.0000000000001) as clock:
+            second_pass = clock.start + 35
+            deadline = min(clock.start + overall, second_pass + 5)
 
             def lookup(
                 item: GeminiBatchKeyringItemV1 | None, *, timeout_seconds: float
             ):
                 offered.append(timeout_seconds)
                 if len(offered) == 2:
-                    assert timeout_seconds == expected
                     clock.advance(timeout_seconds)
                     raise _gemini_batch_keyring.GeminiBatchKeyringError(
                         "synthetic lookup exhausted the offered time"
@@ -1019,11 +1020,14 @@ def test_extended_keyring_lookup_uses_remaining_budget(
                     deadline_seconds=5, poll_interval_seconds=35
                 ),
             )
-            assert clock.time() - clock.start == 35 + expected
+            assert offered == [
+                (clock.start + 5) - clock.start,
+                deadline - second_pass,
+            ]
+            assert clock.time() == deadline
             return result
 
     result = asyncio.run(wait())
-    assert offered == [5, expected]
     assert result.outcome == "partial" and result.batch.missing_members == 2
     assert service.calls() == [*before, "job"]
     with ReadOnlyRepository(scope.root) as repo:

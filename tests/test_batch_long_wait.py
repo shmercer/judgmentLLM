@@ -141,14 +141,17 @@ async def test_long_wait_rejects_more_than_24_hours_before_opening(
 async def test_long_wait_stops_at_24_hours(
     accepted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    duration, interval = 86_400, 25_200
     reads: list[float] = []
     sleeps: list[float] = []
-    with batch_clock(monkeypatch) as clock:
+    # This origin rounds both elapsed poll offsets and the final clipped sleep.
+    with batch_clock(monkeypatch, origin=6_000.000000000008) as clock:
+        deadline = clock.start + duration
 
         async def running(
             adapter: MockBatchAdapter, submission_id: str, remote_id: str
         ) -> BatchStatusEvidenceV1:
-            reads.append(clock.time() - clock.start)
+            reads.append(clock.time())
             return BatchStatusEvidenceV1(
                 submission_id=submission_id, remote_id=remote_id, state="running"
             )
@@ -165,17 +168,19 @@ async def test_long_wait_stops_at_24_hours(
             "001",
             store=accepted,
             wait=True,
-            wait_seconds=86_400,
+            wait_seconds=duration,
             options=BatchControlOptionsV1(
-                deadline_seconds=20, max_polls=30, poll_interval_seconds=25_200
+                deadline_seconds=20, max_polls=30, poll_interval_seconds=interval
             ),
         )
+        assert len(reads) == 4 and reads[0] == clock.start
+        assert reads[1:] == [previous + interval for previous in reads[:-1]]
+        assert sleeps == [interval, interval, interval, deadline - reads[-1]]
+        assert clock.time() == deadline
         assert all(
             budget.options.deadline_seconds == 20 and budget.options.max_polls == 1
             for budget in clock.budgets
         )
-    assert reads == [0, 25_200, 50_400, 75_600]
-    assert sleeps == [25_200, 25_200, 25_200, 10_800]
     assert pending.outcome == "partial" and pending.batch.accepted_jobs == 1
     assert service_counts(accepted) == {"forwards": 2, "jobs": 1, "cancelled": 0}
 
