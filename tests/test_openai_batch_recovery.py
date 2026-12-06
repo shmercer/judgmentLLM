@@ -161,7 +161,7 @@ def test_extended_chat_wait_resolves_an_unknown_source_at_custom_cadence(
             def omit_output_once(message: httpx2.Request) -> httpx2.Response:
                 response = request(message)
                 if message.url.path == "/v1/batches/batch_1":
-                    polls.append(clock.time() - clock.start)
+                    polls.append(clock.time())
                     if len(polls) == 1:
                         job = json.loads(response.read())
                         response.close()
@@ -180,7 +180,12 @@ def test_extended_chat_wait_resolves_an_unknown_source_at_custom_cadence(
             monkeypatch.setattr(service, "request", omit_output_once)
             monkeypatch.setattr(native_batch, "sleep", idle)
             result = await acollect_batch(run_id, **kwargs)
-            assert [b.deadline - clock.start for b in clock.budgets] == [20, 49]
+            # Compare absolute readings so subtracting the origin cannot add rounding error.
+            assert [b.deadline for b in clock.budgets] == [
+                clock.start + 20,
+                clock.start + 49,
+            ]
+            assert polls == [clock.start, clock.start + 37]
             return result
 
     monkeypatch.setattr(native_batch, "acollect_batch", timed_collect)
@@ -201,7 +206,7 @@ def test_extended_chat_wait_resolves_an_unknown_source_at_custom_cadence(
             "20",
         ]
     )
-    assert polls == [0, 37] and sleeps == [37]
+    assert sleeps == [37]
     assert not envelope["data"]["batch"]["recovery_required"]
     assert envelope["data"]["collection"]["pending_sources"] == 0
     with ReadOnlyRepository(store) as repo:
