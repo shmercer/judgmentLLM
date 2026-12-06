@@ -164,6 +164,18 @@ smokes cover bounded earlier cases. Verify applicability to the original
 [Prior Decisions evidence](../README.md#native-decisions) ·
 [Normalization contracts](data-contracts.md#rubric-results)
 
+The [#123 fixture](https://github.com/shmercer/judgmentllm/pull/123) covers the
+original rubric and synthetic essay in independent and grouped Decisions live
+runs with intercepted SDK transports. The [#149 preview fixture](https://github.com/shmercer/judgmentllm/pull/149)
+checks prepared request commitments on the three routes with a smaller rubric.
+The [installed CLI and R regression](../tests/test_decisions_installed_parity.py)
+uses the original rubric in managed bulk-live on all three routes. R/jsonlite
+joins canonical scores to the saved question and physical provenance, verifies
+the same question commitments across twelve independent requests and one
+grouped request, and checks native score mappings and usage per request.
+These synthetic partitions provide offline evidence. The final grouping and
+exact live qualification remain open.
+
 ## Prompt caching qualification
 
 Assess caching for each exact model, endpoint and execution mode in the study.
