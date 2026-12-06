@@ -20,6 +20,7 @@ from openai_batch_fixture import Service, diagnostic_records, install, specifica
 
 from judgmentllm import (
     collect_batch,
+    export_batch_provenance,
     get_batch_status,
     poll_batch,
     resume_batch,
@@ -36,7 +37,12 @@ from judgmentllm.execution import _openai_batch_admission
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.openai_batch_transport import PreparedOpenAIBatchRequest
 from judgmentllm.persistence.artifacts import ArtifactStore
-from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import fact, register
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
@@ -390,6 +396,126 @@ def test_installed_named_audit_verifies_original_cut(
     # Ordinary status/results remain available after the named proof fails.
     assert cli(tmp_path, "batch", "status", *scope)["batch"]["accepted_jobs"] == 1
     assert cli(tmp_path, "results", "export", *scope)["row_count"] == 4
+    assert service.events() == before
+
+
+def test_named_audit_rejects_mixed_watermarks_with_shared_conflict_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_openai_batch_recovery import (
+        _setup_terminal_sibling,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    from judgmentllm.execution import batch_exports
+
+    service, _, store, accepted, directory = _setup_terminal_sibling(
+        tmp_path, monkeypatch
+    )
+    scope = ("--run", "001", "--store", str(store))
+
+    def publish() -> dict[str, Any]:
+        return cli(tmp_path, "results", "provenance", *scope)
+
+    def reopen(bundle: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return cli(
+            tmp_path,
+            "results",
+            "provenance",
+            *scope,
+            "--bundle-id",
+            bundle["bundle_id"],
+            study=True,
+            key="",
+            **kwargs,
+        )
+
+    def conflicts(report: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in records(companion(report, "controls.jsonl"))
+            if row["record"].get("code") == "conflicting_terminal"
+        ]
+
+    with Repository(store) as repository, ExecutorOwnership(repository, "001") as owned:
+        assert owned.owner is not None
+        token = owned.owner.token
+        diagnostic = BatchDiagnosticV1(code="conflicting_terminal")
+        first = fact(repository, "001", token, "conflict", accepted[0][0], diagnostic)
+        earlier = publish()
+        event_before_second = repository.connection.execute(
+            "SELECT max(event_seq) FROM events WHERE run_id='001'"
+        ).fetchone()[0]
+        prior_audits = set(directory.glob("batch/audits/*.json"))
+        write_results = batch_exports.write_audit_results
+
+        def write_results_during_conflict(*args: Any) -> int:
+            if args[-1].name == "results.jsonl":
+                second = fact(
+                    repository, "001", token, "conflict", accepted[1][0], diagnostic
+                )
+                assert first == second
+            return write_results(*args)
+
+        # Commit the second fact after the reader freezes its cut and before
+        # the publisher opens its write transaction. This adds no event.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                batch_exports, "write_audit_results", write_results_during_conflict
+            )
+            with pytest.raises(LifecycleError) as error:
+                export_batch_provenance("001", store=store)
+        assert error.value.category == "execution"
+        cause = error.value.__context__
+        assert isinstance(cause, IntegrityError)
+        assert str(cause) == "OpenAI Batch audit cut advanced during publication"
+        assert set(directory.glob("batch/audits/*.json")) == prior_audits
+        assert (
+            repository.connection.execute(
+                "SELECT max(event_seq) FROM events WHERE run_id='001'"
+            ).fetchone()[0]
+            == event_before_second
+        )
+        later = publish()
+
+    (first_conflict,) = conflicts(earlier)
+    assert [row["entity_id"] for row in conflicts(later)] == [
+        job[0] for job in accepted
+    ]
+    assert conflicts(later)[0] == first_conflict
+    before = service.events()
+    early, late = earlier["manifest"], later["manifest"]
+    assert early["schema_version"] == late["schema_version"] == 2
+    assert reopen(early)["manifest"] == early
+    assert reopen(late)["manifest"] == late
+    assert early["cut"]["fact_high_water_mark"] < late["cut"]["fact_high_water_mark"]
+
+    def register_cut(source: dict[str, Any], event_high: int) -> dict[str, Any]:
+        cut = {**source["cut"], "event_high_water_mark": event_high}
+        bundle_id = semantic_digest("native-batch-audit-v1", ["001", cut])
+        bundle = {**source, "cut": cut, "bundle_id": bundle_id}
+        with Repository(store) as repository:
+            artifacts = ArtifactStore(directory, create=False)
+            identity = artifacts.put(canonical_bytes(bundle), "application/json")
+            register(repository, "001", identity)
+            artifacts.publish_reference(identity, f"batch/audits/{bundle_id}.json")
+        return bundle
+
+    # The later controls already have canonical, registered JSONL and CSV bytes.
+    # Pair their later fact watermark with the genuine earlier event watermark.
+    mixed = register_cut(late, early["cut"]["event_high_water_mark"])
+    reopen(mixed, exit_code=1, error_category="execution")
+
+    # This pair really was current before registration, but the legacy publisher
+    # left only a generic artifact registration, which cannot attest the cut.
+    with ReadOnlyRepository(store) as repository:
+        current_event, current_fact = repository.connection.execute(
+            "SELECT (SELECT max(event_seq) FROM events WHERE run_id='001'), "
+            "(SELECT max(fact_seq) FROM batch_facts WHERE run_id='001')"
+        ).fetchone()
+    assert current_fact == late["cut"]["fact_high_water_mark"]
+    legacy = register_cut(late, current_event)
+    reopen(legacy, exit_code=1, error_category="execution")
+    assert cli(tmp_path, "results", "export", *scope)["row_count"] == 0
     assert service.events() == before
 
 

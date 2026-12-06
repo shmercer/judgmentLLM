@@ -203,10 +203,18 @@ saved V2 cut in the original sealed run store. Use the `bundle_id` from the
 published audit manifest. The reader verifies the seal and registered
 companions, links every member to its original shard, request and attempt, and
 checks the corresponding submission, observation and result IDs at the cut.
+The bundle's immutable registration event attests that its event and fact
+watermarks came from the same snapshot. Each watermark is rechecked under the
+registry write lock before publication. If the registry advances during export,
+retry the export to publish a fresh cut.
 A terminal-conflict fact must belong to a submission with accepted create
 evidence before that fact. Unresolved members keep null evidence, and work
 committed after the cut stays outside it. A successful reopen returns the
 existing V2 shape. An identity mismatch fails the command.
+
+Earlier V2 publications lack this snapshot attestation and fail named
+verification. Publish a fresh audit for the current snapshot. Shared diagnostic
+bytes provide no evidence of an individual conflict's timing.
 
 Use `results export` for ordinary result access, and omit `--bundle-id` to
 publish a new provenance cut. Verification is read-only and offline. Keep

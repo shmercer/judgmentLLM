@@ -442,7 +442,9 @@ class Repository:
         with self.transaction():
             self._register_artifact(run_id, identity)
 
-    def _register_artifact(self, run_id: str, identity: ArtifactIdentity) -> None:
+    def _register_artifact(
+        self, run_id: str, identity: ArtifactIdentity, *, event_state: str | None = None
+    ) -> None:
         """Register an already verified identity, without filesystem operations."""
         row = self.connection.execute(
             "SELECT sha256,byte_length,media_type,relative_path FROM artifacts WHERE run_id=? AND sha256=?",
@@ -453,6 +455,8 @@ class Repository:
                 raise IntegrityError(
                     "artifact identity is already registered differently"
                 )
+            if event_state is not None:
+                raise IntegrityError("artifact registration event already exists")
             return
         self.connection.execute(
             "INSERT INTO artifacts(run_id,sha256,byte_length,media_type,relative_path) VALUES (?,?,?,?,?)",
@@ -464,7 +468,13 @@ class Repository:
                 identity.relative_path,
             ),
         )
-        self._event(run_id, "artifact_registered", "artifact", identity.sha256)
+        self._event(
+            run_id,
+            "artifact_registered",
+            "artifact",
+            identity.sha256,
+            target=event_state,
+        )
 
     def seal_run(
         self,

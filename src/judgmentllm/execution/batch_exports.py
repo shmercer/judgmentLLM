@@ -459,6 +459,10 @@ def write_audit_results(
     )
 
 
+def _openai_audit_cut_state(cut: BatchAuditCutV1) -> str:
+    return f"openai-batch-audit-cut-v1:{cut.event_high_water_mark}:{cut.fact_high_water_mark}"
+
+
 def export_batch_audit(
     run_id: str, root: Path, *, bundle_id: str | None = None
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
@@ -522,8 +526,19 @@ def export_batch_audit(
                     != bundle_id
                 ):
                     raise IntegrityError("batch audit cut differs from the bundle ID")
-                raw = canonical_bytes(bundle)
-                store.read(inspection.get_artifact(run_id, bytes_digest(raw)))
+                digest = bytes_digest(canonical_bytes(bundle))
+                store.read(inspection.get_artifact(run_id, digest))
+                if (
+                    openai
+                    and not inspection.connection.execute(
+                        "SELECT 1 FROM events WHERE run_id=? AND kind='artifact_registered' "
+                        "AND entity_kind='artifact' AND entity_id=? AND new_state=?",
+                        (run_id, digest, _openai_audit_cut_state(bundle.cut)),
+                    ).fetchone()
+                ):
+                    raise IntegrityError(
+                        "OpenAI Batch audit lacks a verified publication cut"
+                    )
                 if (
                     len(bundle.files) != len(_V1_COMPANIONS)
                     or {file.name for file in bundle.files} != _V1_COMPANIONS
@@ -602,17 +617,17 @@ def export_batch_audit(
     )
     with Repository(root) as repository:
         connection = repository.connection
+
+        def high(table: str, column: str) -> int:
+            return int(
+                connection.execute(
+                    f"SELECT coalesce(max({column}),0) FROM {table} WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()[0]
+            )
+
         connection.execute("BEGIN")
         try:
-
-            def high(table: str, column: str) -> int:
-                return int(
-                    connection.execute(
-                        f"SELECT coalesce(max({column}),0) FROM {table} WHERE run_id=?",
-                        (run_id,),
-                    ).fetchone()[0]
-                )
-
             cut = BatchAuditCutV1(
                 source_manifest_sha256=repository.get_manifest(run_id).artifact.sha256,
                 event_high_water_mark=high("events", "event_seq"),
@@ -930,8 +945,24 @@ def export_batch_audit(
             connection.execute("ROLLBACK")
         identity = store.put(canonical_bytes(bundle), "application/json")
         with repository.transaction():
-            for artifact in (*(file.artifact for file in bundle.files), identity):
-                register(repository, run_id, artifact)
+            if openai:
+                # A shared fact receipt can be reused without creating an event.
+                # Recheck both append-only boundaries under the writer lock before
+                # the bundle's registration event attests the snapshot.
+                if (high("events", "event_seq"), high("batch_facts", "fact_seq")) != (
+                    cut.event_high_water_mark,
+                    cut.fact_high_water_mark,
+                ):
+                    raise IntegrityError(
+                        "OpenAI Batch audit cut advanced during publication"
+                    )
+                repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
+                    run_id, identity, event_state=_openai_audit_cut_state(cut)
+                )
+            for file in bundle.files:
+                register(repository, run_id, file.artifact)
+            if not openai:
+                register(repository, run_id, identity)
         store.publish_reference(identity, f"batch/audits/{identifier}.json")
         return report(repository, store, bundle)
 
