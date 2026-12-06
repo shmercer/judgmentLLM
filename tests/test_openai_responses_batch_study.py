@@ -10,16 +10,28 @@ import os
 import shutil
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from openai_batch_fixture import Service, specification
+from openai_batch_fixture import Service, diagnostic_records, install, specification
 
-from judgmentllm import resume_batch, submit_batch
-from judgmentllm.batch_models import BatchMemberV1, OpenAIBatchShardV1
+from judgmentllm import (
+    collect_batch,
+    get_batch_status,
+    poll_batch,
+    resume_batch,
+    submit_batch,
+)
+from judgmentllm.batch_models import (
+    BatchControlOptionsV1,
+    BatchMemberV1,
+    OpenAIBatchShardV1,
+)
 from judgmentllm.config import load_run_spec
+from judgmentllm.execution import _openai_batch_admission
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.openai_batch_transport import PreparedOpenAIBatchRequest
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -316,6 +328,235 @@ def test_installed_study_receipt_recovery_uses_original_bearer(
         posts.append(("POST", "/v1/batches"))
         assert ("GET", "/v1/batches/batch_1") in service.events()
     assert [event for event in service.events() if event[0] == "POST"] == posts
+
+
+@pytest.fixture
+def approved_study(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Service, tuple[str, ...], str, datetime]:
+    service, scope, seal = small_study(tmp_path)
+    expiry = datetime.now(UTC) + timedelta(hours=1)
+    cli(
+        tmp_path,
+        "batch",
+        "approve-openai-submit",
+        *scope,
+        *approval(seal, expires_at=expiry),
+        study=True,
+    )
+    install(monkeypatch, service)
+    monkeypatch.setenv("JUDGMENTLLM_TEST_OPENAI_STUDY", "1")
+
+    def credentials(_provider: str) -> SimpleNamespace:
+        return SimpleNamespace(_api_key=lambda: "synthetic-batch-key")
+
+    monkeypatch.setattr(_openai_batch_admission, "_resolve_credentials", credentials)
+    return service, (*scope, "--openai-study-seal", seal), seal, expiry
+
+
+class StudyClock:
+    def __init__(self, expiry: datetime) -> None:
+        self.current = expiry - timedelta(seconds=1)
+        self.expiry = expiry
+
+    def now(self, _tz: tzinfo) -> datetime:
+        return self.current
+
+    def expire(self) -> None:
+        self.current = self.expiry
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+def test_study_lost_create_requires_matching_direct_job_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approved_study: tuple[Service, tuple[str, ...], str, datetime],
+) -> None:
+    import httpx2
+
+    service, sealed, seal, _ = approved_study
+    store = tmp_path / "store"
+    service.set("lose_create_ack", True)
+    cli(tmp_path, "batch", "submit", *sealed, study=True, exit_code=3)
+    original = service.request
+    field: str | None = None
+
+    def request(req: Any) -> Any:
+        response = original(req)
+        if field is not None and req.url.path == "/v1/batches/batch_1":
+            body = json.loads(response.read())
+            body["metadata"][field] = "0" * 64
+            return httpx2.Response(200, json=body)
+        return response
+
+    monkeypatch.setattr(service, "request", request)
+    before = service.events()
+    for field in ("judgmentllm_operation", "judgmentllm_manifest", "judgmentllm_shard"):
+        result = resume_batch("001", store=store, openai_study_seal=seal)
+        assert (
+            result.outcome,
+            result.batch.accepted_jobs,
+            result.batch.unresolved_operations,
+        ) == (
+            "partial",
+            0,
+            1,
+        ), field
+    assert (
+        service.events()[len(before) :]
+        == [
+            ("GET", "/v1/batches"),
+            ("GET", "/v1/batches/batch_1"),
+        ]
+        * 3
+    )
+    assert [
+        row["reason"]
+        for row in diagnostic_records(store, "create_get")
+        if row["outcome"] == "withheld"
+    ] == ["binding"] * 3
+    with ReadOnlyRepository(store) as repo:
+        assert (
+            len(list((repo.run_directory("001") / "batch/operations").glob("*.json")))
+            == 1
+        )
+
+    field = None
+    recovered = resume_batch("001", store=store, openai_study_seal=seal)
+    assert (recovered.batch.accepted_jobs, recovered.batch.unresolved_operations) == (
+        1,
+        0,
+    )
+    assert [event for event in service.events() if event[0] == "POST"] == [
+        ("POST", "/v1/files"),
+        ("POST", "/v1/batches"),
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+@pytest.mark.parametrize(
+    ("boundary", "allowed_reads"),
+    [
+        ("poll", 0),
+        ("list", 0),
+        ("reconcile-get", 1),
+        ("metadata", 1),
+        ("content", 2),
+        ("final-metadata", 3),
+    ],
+)
+def test_study_approval_expires_before_each_new_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approved_study: tuple[Service, tuple[str, ...], str, datetime],
+    boundary: str,
+    allowed_reads: int,
+) -> None:
+    service, sealed, seal, expiry = approved_study
+    store = tmp_path / "store"
+    uncertain = boundary in ("list", "reconcile-get")
+    if uncertain:
+        service.set("lose_create_ack", True)
+        cli(tmp_path, "batch", "submit", *sealed, study=True, exit_code=3)
+        paths = ["/v1/batches", "/v1/batches/batch_1"]
+    elif boundary == "poll":
+        cli(
+            tmp_path,
+            "batch",
+            "submit",
+            *sealed,
+            study=True,
+            cut="create_receipt",
+            exit_code=77,
+        )
+        assert not get_batch_status("001", store=store).batch.accepted_jobs
+        paths = ["/v1/batches/batch_1"]
+    else:
+        cli(tmp_path, "batch", "submit", *sealed, study=True)
+        paths = [
+            "/v1/batches/batch_1",
+            "/v1/files/file-output_1",
+            "/v1/files/file-output_1/content",
+            "/v1/files/file-output_1",
+        ]
+
+    clock = StudyClock(expiry)
+    monkeypatch.setattr(_openai_batch_admission, "datetime", clock)
+    before = service.events()
+    original_request = service.request
+    original_client = openai_batch.OpenAIBatchAdapter.client
+
+    def request(req: Any) -> Any:
+        response = original_request(req)
+        if len(service.events()) - len(before) == allowed_reads:
+            clock.expire()
+        return response
+
+    async def client(adapter: openai_batch.OpenAIBatchAdapter) -> Any:
+        if allowed_reads == 0:
+            clock.expire()
+        return await original_client(adapter)
+
+    monkeypatch.setattr(service, "request", request)
+    monkeypatch.setattr(openai_batch.OpenAIBatchAdapter, "client", client)
+    polling = uncertain or boundary == "poll"
+    if polling:
+        result = poll_batch("001", store=store, openai_study_seal=seal)
+    else:
+        result = collect_batch(
+            "001",
+            store=store,
+            openai_study_seal=seal,
+            wait=True,
+            options=BatchControlOptionsV1(max_polls=1),
+        )
+    assert get_batch_status("001", store=store).batch == result.batch
+    assert service.events() == [
+        *before,
+        *(("GET", path) for path in paths[:allowed_reads]),
+    ]
+    assert result.outcome == "partial"
+    assert result.batch.accepted_jobs == int(not uncertain)
+    assert result.batch.unresolved_operations == int(uncertain)
+    if not polling:
+        assert result.collection is not None
+        assert result.collection.failed_sources == 0
+        assert result.collection.pending_sources == 2
+        with ReadOnlyRepository(store) as repo:
+            assert repo.connection.execute(
+                "SELECT count(*) FROM batch_member_receipts"
+            ).fetchone()[0] == int(boundary == "final-metadata")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+def test_study_expiry_before_create_preserves_upload_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    approved_study: tuple[Service, tuple[str, ...], str, datetime],
+) -> None:
+    service, _, seal, expiry = approved_study
+    store = tmp_path / "store"
+    clock = StudyClock(expiry)
+    monkeypatch.setattr(_openai_batch_admission, "datetime", clock)
+
+    def expire_before_create(stage: str, _identity: str) -> None:
+        if (
+            stage == "before_batch_forward"
+            and ("POST", "/v1/files") in service.events()
+        ):
+            clock.expire()
+
+    result = submit_batch(
+        "001", store=store, openai_study_seal=seal, _fault=expire_before_create
+    )
+    assert result.outcome == "partial"
+    assert result.batch.accepted_jobs == 0
+    assert result.batch.unresolved_operations == 1
+    assert service.events() == [("LOOKUP", "openai"), ("POST", "/v1/files")]
+    with ReadOnlyRepository(store) as repo:
+        (receipt,) = (repo.run_directory("001") / "batch/operations").glob("*.json")
+        assert json.loads(receipt.read_bytes())["remote_id"] == "file-input_1"
 
 
 @pytest.mark.parametrize("native", [False, True])

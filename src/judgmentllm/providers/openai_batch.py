@@ -444,9 +444,9 @@ class OpenAIBatchAdapter:
                     raise ProviderIntegrityError(
                         "OpenAI Batch wait requires a job/result read"
                     )
-                adapter.before_forward()
                 adapter.budget.read_ready()
                 guard()
+                adapter.before_forward()
                 forwarded["sent"] = True
                 if call is not None:
                     call.forwarded = True
@@ -929,7 +929,10 @@ class OpenAIBatchAdapter:
             assert status is not None
             # A positive match still requires the exact identified job retrieval.
             with self.diagnose("create_get", intent.instance_id) as call:
-                if await self.status(intent.instance_id, status.remote_id) != status:
+                retrieved = await self.status(
+                    intent.instance_id, status.remote_id, intent=intent
+                )
+                if retrieved != status:
                     call.reason = "binding"
                     return None
                 self.diagnose_job(call, status)

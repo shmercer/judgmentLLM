@@ -500,8 +500,9 @@ rejects outbound `Cookie` headers.
 
 Lost upload acknowledgment requires a unique bounded Files-list match by opaque
 operation filename **and exact reconstructed authorized input bytes**. Lost create
-acknowledgment requires positive original operation metadata/input/route matching
-and exact job retrieval. Incomplete or multiple matches, absence, 404/503, timeouts
+acknowledgment requires both the unique list match and direct job retrieval to
+match the original operation metadata, input file and route. Incomplete or
+conflicting evidence, multiple matches, absence, 404/503, timeouts
 and failed lookups remain unresolved. OpenAI supplies no old-sender fence in this
 implementation: it never receives an automatic successor or ambiguous resend.
 A finalizing accepted job remains accepted through a transient poll failure and
@@ -734,10 +735,13 @@ fixed public origin with no project or organization header. The approval's
 opaque commitment and the original sender token bind the existing upload/create
 intents and their receipts. Only the first explicit, authorized submit can
 allocate those operations. Later invocations can recover positive evidence for
-the original operations using the approved bearer. Uncertainty leaves work
-unresolved. A missing acknowledgment, an upload-only receipt or a consumed
-sender cannot authorize a fresh upload or create. The checks rely on an intact
-registry and store controlled by its owner.
+the original operations using the approved bearer. Every remote request checks
+approval expiry before forwarding, including reconciliation listings, job polls,
+Files metadata and content. Local verification and publication of evidence from
+an already-forwarded request can continue under the invocation's existing bounds.
+Uncertainty leaves work unresolved. A missing acknowledgment, an upload-only
+receipt or a consumed sender cannot authorize a fresh upload or create. The
+checks rely on an intact registry and store controlled by its owner.
 
 The public Files and Batch APIs provide access and operation identity. A
 retrieved job can verify its ID, input file, endpoint and operation metadata.

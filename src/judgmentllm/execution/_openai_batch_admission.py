@@ -323,5 +323,5 @@ def admit_study(
                 approval_sha256=committed.approval_sha256, owner_token=session.token
             ),
         )
-        session.study_send_until = limits.expires_at
-    session.study_bound = True
+        session.study_can_send = True
+    session.study_expires_at = limits.expires_at

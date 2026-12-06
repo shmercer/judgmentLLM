@@ -214,14 +214,14 @@ class OpenAIBatchSession(BatchSession):
             if not self.budget.waiting:
                 self.adapter.upload_resolver = self.upload_bytes
             self.adapter.publish_diagnostic = self.publish_diagnostic
-            self.adapter.before_forward = self.check_diagnostic_storage
+            self.adapter.before_forward = self.check_forward
             self.adapter.capture_ack = self.manifest.capture == "full"
             self.diagnostic_storage_failed = False
             self.selection_pending = False
             self.selection_progress = False
             self.collection_budget_unfit = False
-            self.study_bound = False
-            self.study_send_until: datetime | None = None
+            self.study_can_send = False
+            self.study_expires_at: datetime | None = None
         except BaseException:
             self.close()
             raise
@@ -247,6 +247,11 @@ class OpenAIBatchSession(BatchSession):
                 "OpenAI Batch diagnostic evidence could not be published"
             ) from None
 
+    def check_forward(self) -> None:
+        self.check_diagnostic_storage()
+        if self.study_expires_at is not None:
+            require_current(self.study_expires_at)
+
     @contextmanager
     def diagnostic_boundary(self) -> Generator[None]:
         from judgmentllm.lifecycle import LifecycleError
@@ -266,17 +271,12 @@ class OpenAIBatchSession(BatchSession):
         payload: bytes,
         remote_id: str | None = None,
     ) -> BatchOperationReceiptV1 | None:
-        if self.study_bound:
-            if self.study_send_until is None or kind not in ("upload", "create"):
+        if self.study_expires_at is not None:
+            if not self.study_can_send or kind not in ("upload", "create"):
                 return None
-            require_current(self.study_send_until)
+            require_current(self.study_expires_at)
         with self.diagnostic_boundary():
             return await super().mutate(shard, kind, payload, remote_id)
-
-    def forward_guard(self, intent: BatchOperationIntentV1) -> None:
-        super().forward_guard(intent)
-        if self.study_send_until is not None:
-            require_current(self.study_send_until)
 
     async def submit_shard(
         self, shard: BatchShardV1, payload: bytes
@@ -287,7 +287,7 @@ class OpenAIBatchSession(BatchSession):
                 "unsupported_capability",
                 "OpenAI Batch retry requires a verified original account and new upload authority",
             )
-        if not self.study_bound and requires_study_approval(
+        if self.study_expires_at is None and requires_study_approval(
             self.manifest, self.prepared.spec
         ):
             raise LifecycleError(
@@ -498,7 +498,7 @@ class OpenAIBatchSession(BatchSession):
             self.adapter.diagnose("job_get", submission.submission_id) as call,
         ):
             try:
-                if self.study_bound:
+                if self.study_expires_at is not None:
                     status = await self.budget.call(
                         lambda: self.adapter.status(
                             submission.submission_id,

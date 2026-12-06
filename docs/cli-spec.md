@@ -729,8 +729,8 @@ calls. Use the original sources and the same credential for sealed controls.
 and export remain offline. `batch resume` with the seal can recover the original
 job. Use `status --refresh` or `resume` first if a create receipt was retained
 before it could be projected. `collect --wait` works with an already projected
-job. An earlier upload alone cannot authorize a new create. The expiry applies
-to sealed remote controls, including collection.
+job. An earlier upload alone cannot authorize a new create. Each new sealed
+remote request requires current approval, including reads during collection.
 
 The public backend rejects OpenAI Batch scientific retry, including for
 historical generic runs. The approval allows only the original study job.
