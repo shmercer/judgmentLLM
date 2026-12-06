@@ -22,7 +22,7 @@ from judgmentllm.decisions.records import (
     TypeSafeDecisionsLimitsV3,
 )
 from judgmentllm.decisions.replay import DecisionsReplayMetadataV1
-from judgmentllm.decisions.transport import DecisionsCommitmentV1
+from judgmentllm.decisions.transport import DecisionsCommitmentV1, decisions_request_uid
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.lifecycle_models import DecisionsRejectionDiagnostic, DecisionsStatusV1
 from judgmentllm.models import ID
@@ -70,8 +70,14 @@ from judgmentllm.persistence.receipts import (
     read_acknowledgment,
 )
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.sources import PairStructure
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
+from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation.decisions import (
+    iter_initial_decisions_commitments,
+    iter_sealed_presentations,
+)
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
@@ -157,6 +163,30 @@ class CompanionFileV1(DecisionsModel):
     rows: int = Field(ge=0)
 
 
+class DecisionsOccurrenceV1(DecisionsModel):
+    occurrence_version: Literal[1] = 1
+    identity: PhysicalRequestIdentityV1
+    task_id: ID
+    question_key: str
+    source_presentation_id: ID
+    presentation_id: ID
+    pair: PairStructure
+
+
+class OccurrenceFileV1(DecisionsModel):
+    name: Literal["occurrences.jsonl"] = "occurrences.jsonl"
+    artifact: ArtifactIdentity
+    rows: int = Field(ge=0)
+
+
+_COMPANION_NAMES = (
+    "questions.jsonl",
+    "questions.csv",
+    "physical.jsonl",
+    "physical.csv",
+)
+
+
 class DecisionsProvenanceManifestV1(DecisionsModel):
     provenance_manifest_version: Literal[1] = 1
     run_id: ID
@@ -217,6 +247,23 @@ class DecisionsProvenanceReportV4(DecisionsProvenanceReportV2):
     manifest: DecisionsProvenanceManifestV4  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+class DecisionsProvenanceManifestV5(DecisionsProvenanceManifestV2):
+    provenance_manifest_version: Literal[5] = 5  # pyright: ignore[reportIncompatibleVariableOverride]
+    physical_row_version: Literal[1, 2, 3, 4] = Field()  # pyright: ignore[reportIncompatibleVariableOverride]
+    files: tuple[  # pyright: ignore[reportIncompatibleVariableOverride]
+        CompanionFileV1,
+        CompanionFileV1,
+        CompanionFileV1,
+        CompanionFileV1,
+        OccurrenceFileV1,
+    ]
+
+
+class DecisionsProvenanceReportV5(DecisionsProvenanceReportV2):
+    provenance_report_version: Literal[5] = 5  # pyright: ignore[reportIncompatibleVariableOverride]
+    manifest: DecisionsProvenanceManifestV5  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
 def _parse_manifest(raw: bytes) -> DecisionsProvenanceManifestV1:
     from judgmentllm.config import parse_json
 
@@ -227,7 +274,9 @@ def _parse_manifest(raw: bytes) -> DecisionsProvenanceManifestV1:
         else None
     )
     model = (
-        DecisionsProvenanceManifestV4
+        DecisionsProvenanceManifestV5
+        if type(version) is int and version == 5
+        else DecisionsProvenanceManifestV4
         if type(version) is int and version == 4
         else DecisionsProvenanceManifestV3
         if type(version) is int and version == 3
@@ -700,7 +749,7 @@ def decisions_status(
         )
     detail = totals.detail(manifest)
     directory = artifacts.root / "decisions-provenance"
-    latest: tuple[int, int, int, str] | None = None
+    latest: tuple[int, int, int, int, str] | None = None
     if directory.is_dir():
         with os.scandir(directory) as entries:
             for entry in entries:
@@ -733,6 +782,7 @@ def decisions_status(
                     bundle.result_high_water_mark,
                     bundle.usage_high_water_mark,
                     bundle.event_high_water_mark,
+                    bundle.provenance_manifest_version,
                     entry.path,
                 )
                 latest = key if latest is None or key > latest else latest
@@ -813,6 +863,83 @@ def _reference(bundle_id: str) -> str:
     return f"decisions-provenance/{bundle_id}.json"
 
 
+def _occurrence_rows(
+    repository: Repository, manifest: ExecutableRunManifestV8, artifacts: ArtifactStore
+) -> Iterator[DecisionsOccurrenceV1]:
+    receipts = iter_initial_decisions_commitments(repository, manifest, artifacts)
+    ordinal = presentation_count = 0
+    for presentation in iter_sealed_presentations(repository, manifest):
+        presentation_count += 1
+        source_hash = semantic_digest("decisions-source-v1", presentation)
+        offset = 0
+        # Keep the original physical splits within each canonical presentation.
+        while offset < len(presentation.members):
+            receipt = next(receipts, None)
+            if receipt is None:
+                raise IntegrityError("Decisions presentation lacks original receipts")
+            end = offset + len(receipt.questions)
+            if (
+                end > len(presentation.members)
+                or receipt.source_presentation_id != presentation.source_presentation_id
+                or receipt.source_record_id != presentation.source_presentation_id
+                or receipt.presentation_id != presentation.presentation_id
+                or receipt.configuration_sha256 != manifest.configuration_sha256
+                or receipt.identity.request_uid
+                != decisions_request_uid(
+                    manifest.configuration_sha256,
+                    presentation.source_presentation_id,
+                    presentation.presentation_id,
+                    source_hash,
+                    receipt.shared_input_sha256,
+                    [question.task_id for question in receipt.questions],
+                )
+                or receipt.identity.attempt_id
+                != stable_id(
+                    "attempt", manifest.run_id, receipt.identity.request_uid, 1
+                )
+            ):
+                raise IntegrityError(
+                    "Decisions receipt differs from sealed presentation"
+                )
+            for question, pair in zip(
+                receipt.questions, presentation.members[offset:end], strict=True
+            ):
+                task = repository.get_task(manifest.run_id, question.task_id)
+                if (
+                    question.pair != pair
+                    or question.trait_id != pair.trait_id
+                    or question.task_id
+                    != stable_id("task", "pairwise", pair.pair_uid, pair.trait_id)
+                    or (
+                        task.pair_uid,
+                        task.pair_id,
+                        task.trait_id,
+                        task.scheduling_ordinal,
+                    )
+                    != (pair.pair_uid, pair.pair_id, pair.trait_id, ordinal)
+                ):
+                    raise IntegrityError(
+                        "Decisions occurrence differs from sealed membership"
+                    )
+                yield DecisionsOccurrenceV1(
+                    identity=receipt.identity,
+                    task_id=question.task_id,
+                    question_key=question.key,
+                    source_presentation_id=presentation.source_presentation_id,
+                    presentation_id=presentation.presentation_id,
+                    pair=pair,
+                )
+                ordinal += 1
+            offset = end
+    if (
+        next(receipts, None) is not None
+        or presentation_count != manifest.presentation_count
+    ):
+        raise IntegrityError(
+            "Decisions original receipts differ from the presentation schedule"
+        )
+
+
 def read_decisions_provenance(
     repository: Repository, run_id: str, bundle_id: str
 ) -> DecisionsProvenanceReportV1 | DecisionsProvenanceReportV2 | None:
@@ -826,23 +953,21 @@ def read_decisions_provenance(
     except FileNotFoundError:
         return None
     manifest = _parse_manifest(raw)
+    names = _COMPANION_NAMES
+    if isinstance(manifest, DecisionsProvenanceManifestV5):
+        names += ("occurrences.jsonl",)
+        if manifest.files[-1].rows != manifest.totals.logical_tasks:
+            raise IntegrityError("Decisions occurrence count differs from the manifest")
     if (
         len(raw) > 1_048_576
         or canonical_bytes(manifest) != raw
         or manifest.run_id != run_id
         or manifest.bundle_id != bundle_id
-        or [f.name for f in manifest.files]
-        != ["questions.jsonl", "questions.csv", "physical.jsonl", "physical.csv"]
+        or tuple(f.name for f in manifest.files) != names
     ):
         raise IntegrityError("Decisions provenance manifest is inconsistent")
     expected = semantic_digest(
-        "decisions-provenance-v4"
-        if isinstance(manifest, DecisionsProvenanceManifestV4)
-        else "decisions-provenance-v3"
-        if isinstance(manifest, DecisionsProvenanceManifestV3)
-        else "decisions-provenance-v2"
-        if isinstance(manifest, DecisionsProvenanceManifestV2)
-        else "decisions-provenance-v1",
+        f"decisions-provenance-v{manifest.provenance_manifest_version}",
         [
             run_id,
             manifest.source_manifest_sha256,
@@ -871,7 +996,9 @@ def read_decisions_provenance(
             raise IntegrityError("Decisions companion publication metadata differs")
         artifacts.verify(file.artifact)
     report_type = (
-        DecisionsProvenanceReportV4
+        DecisionsProvenanceReportV5
+        if isinstance(manifest, DecisionsProvenanceManifestV5)
+        else DecisionsProvenanceReportV4
         if isinstance(manifest, DecisionsProvenanceManifestV4)
         else DecisionsProvenanceReportV3
         if isinstance(manifest, DecisionsProvenanceManifestV3)
@@ -890,9 +1017,13 @@ def read_decisions_provenance(
 
 
 def export_decisions_provenance(
-    run_id: str, *, store: str | Path, fault: Callable[[str], None] | None = None
+    run_id: str,
+    *,
+    store: str | Path,
+    include_occurrences: bool = False,
+    fault: Callable[[str], None] | None = None,
 ) -> DecisionsProvenanceReportV1 | DecisionsProvenanceReportV2:
-    """Publish four complete companions, then their immutable manifest reference."""
+    """Publish the companions and their immutable reference from one read cut."""
 
     def checkpoint(stage: str) -> None:
         if fault is not None:
@@ -904,6 +1035,24 @@ def export_decisions_provenance(
         manifest = _load_manifest(repository, run_id, unsealed=False)
         if not isinstance(manifest, ExecutableRunManifestV8):
             raise ValueError("Decisions provenance requires a frozen V4 run")
+        if include_occurrences and manifest.pair_presentations is None:
+            raise ValueError(
+                "Decisions occurrences require a sealed pair presentation source"
+            )
+        physical_version, physical_type, legacy_manifest_type = (
+            (4, PhysicalProvenanceV4, DecisionsProvenanceManifestV4)
+            if isinstance(manifest, ExecutableRunManifestV11)
+            else (3, PhysicalProvenanceV3, DecisionsProvenanceManifestV3)
+            if isinstance(manifest, ExecutableRunManifestV10)
+            else (2, PhysicalProvenanceV2, DecisionsProvenanceManifestV2)
+            if isinstance(manifest, ExecutableRunManifestV9)
+            else (1, PhysicalProvenanceV1, DecisionsProvenanceManifestV1)
+        )
+        manifest_type = (
+            DecisionsProvenanceManifestV5
+            if include_occurrences
+            else legacy_manifest_type
+        )
         artifacts = ArtifactStore(repository.run_directory(run_id), create=False)
         repository.connection.execute("PRAGMA query_only=ON")
         repository.connection.execute("BEGIN")
@@ -918,13 +1067,7 @@ def export_decisions_provenance(
                 (run_id,),
             ).fetchone()[0]
             bundle_id = semantic_digest(
-                "decisions-provenance-v4"
-                if isinstance(manifest, ExecutableRunManifestV11)
-                else "decisions-provenance-v3"
-                if isinstance(manifest, ExecutableRunManifestV10)
-                else "decisions-provenance-v2"
-                if isinstance(manifest, ExecutableRunManifestV9)
-                else "decisions-provenance-v1",
+                f"decisions-provenance-v{5 if include_occurrences else physical_version}",
                 [
                     run_id,
                     repository.get_run(run_id).manifest_sha256,
@@ -938,21 +1081,16 @@ def export_decisions_provenance(
                 with ReadOnlyRepository(repository.root) as registry:
                     existing = read_decisions_provenance(registry, run_id, bundle_id)
                 if existing is not None:
+                    if include_occurrences:
+                        for _ in _occurrence_rows(repository, manifest, artifacts):
+                            pass
                     return existing
             totals = _Totals()
             with tempfile.TemporaryDirectory(
                 prefix=".decisions-export-", dir=artifacts.root
             ) as temporary:
                 root = Path(temporary)
-                paths = [
-                    root / n
-                    for n in (
-                        "questions.jsonl",
-                        "questions.csv",
-                        "physical.jsonl",
-                        "physical.csv",
-                    )
-                ]
+                paths = [root / name for name in _COMPANION_NAMES]
                 counts = [0, 0]
                 with (
                     paths[0].open("wb") as questions,
@@ -965,15 +1103,6 @@ def export_decisions_provenance(
                         csv.writer(physicals_csv),
                     )
                     question_writer.writerow(QuestionProvenanceV1.model_fields)
-                    physical_type = (
-                        PhysicalProvenanceV4
-                        if isinstance(manifest, ExecutableRunManifestV11)
-                        else PhysicalProvenanceV3
-                        if isinstance(manifest, ExecutableRunManifestV10)
-                        else PhysicalProvenanceV2
-                        if isinstance(manifest, ExecutableRunManifestV9)
-                        else PhysicalProvenanceV1
-                    )
                     physical_columns = tuple(
                         name
                         for name in physical_type.model_fields
@@ -1004,9 +1133,21 @@ def export_decisions_provenance(
                     for stream in (questions, questions_csv, physicals, physicals_csv):
                         stream.flush()
                         os.fsync(stream.fileno())
+                row_counts = [counts[0], counts[0], counts[1], counts[1]]
+                if include_occurrences:
+                    path = root / "occurrences.jsonl"
+                    count = 0
+                    with path.open("wb") as lines:
+                        for occurrence in _occurrence_rows(
+                            repository, manifest, artifacts
+                        ):
+                            lines.write(canonical_bytes(occurrence) + b"\n")
+                            count += 1
+                    paths.append(path)
+                    row_counts.append(count)
                 checkpoint("after_provenance_serialization")
-                files: list[CompanionFileV1] = []
-                for index, path in enumerate(paths):
+                files: list[CompanionFileV1 | OccurrenceFileV1] = []
+                for path, count in zip(paths, row_counts, strict=True):
 
                     def chunks(selected_path: Path = path) -> Iterator[bytes]:
                         with selected_path.open("rb") as stream:
@@ -1019,37 +1160,36 @@ def export_decisions_provenance(
                         if path.suffix == ".jsonl"
                         else "text/csv",
                     )
+                    file_type = (
+                        OccurrenceFileV1
+                        if path.name == "occurrences.jsonl"
+                        else CompanionFileV1
+                    )
                     files.append(
-                        CompanionFileV1.model_validate(
-                            dict(
-                                name=path.name,
-                                artifact=artifact,
-                                rows=counts[index // 2],
-                            )
+                        file_type.model_validate(
+                            dict(name=path.name, artifact=artifact, rows=count)
                         )
                     )
                     checkpoint("after_provenance_artifact")
         finally:
             repository.connection.execute("ROLLBACK")
             repository.connection.execute("PRAGMA query_only=OFF")
-        manifest_type = (
-            DecisionsProvenanceManifestV4
-            if isinstance(manifest, ExecutableRunManifestV11)
-            else DecisionsProvenanceManifestV3
-            if isinstance(manifest, ExecutableRunManifestV10)
-            else DecisionsProvenanceManifestV2
-            if isinstance(manifest, ExecutableRunManifestV9)
-            else DecisionsProvenanceManifestV1
-        )
-        bundle = manifest_type(
-            run_id=run_id,
-            bundle_id=bundle_id,
-            source_manifest_sha256=bytes_digest(canonical_bytes(manifest)),
-            result_high_water_mark=result_high,
-            usage_high_water_mark=usage_high,
-            event_high_water_mark=event_high,
-            totals=totals.detail(manifest),
-            files=tuple(files),
+        bundle = manifest_type.model_validate(
+            dict(
+                run_id=run_id,
+                bundle_id=bundle_id,
+                source_manifest_sha256=bytes_digest(canonical_bytes(manifest)),
+                result_high_water_mark=result_high,
+                usage_high_water_mark=usage_high,
+                event_high_water_mark=event_high,
+                totals=totals.detail(manifest),
+                files=tuple(files),
+                **(
+                    {"physical_row_version": physical_version}
+                    if include_occurrences
+                    else {}
+                ),
+            )
         )
         identity = artifacts.put(canonical_bytes(bundle), "application/json")
         with repository.transaction():

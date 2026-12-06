@@ -1455,7 +1455,10 @@ def resume_run(
 
 
 def export_run_provenance(
-    run_id: str | Path, *, store: str | Path | None = None
+    run_id: str | Path,
+    *,
+    store: str | Path | None = None,
+    include_occurrences: bool = False,
 ) -> (
     DecisionsProvenanceReportV1
     | BulkProvenanceReport
@@ -1472,12 +1475,18 @@ def export_run_provenance(
         with ReadOnlyRepository(root) as repository:
             preflight_run_write(repository, identifier, gemini_execution=True)
             manifest = _load_manifest(repository, identifier, unsealed=False)
+        if include_occurrences and not isinstance(manifest, ExecutableRunManifestV8):
+            raise ValueError(
+                "explicit occurrence export requires a frozen V4 Decisions run"
+            )
         if manifest.schema_version in (12, 13, 14, 16):
             from judgmentllm.native_batch import export_batch_provenance
 
             return export_batch_provenance(identifier, store=root)
         if isinstance(manifest, ExecutableRunManifestV8):
-            return export_decisions_provenance(identifier, store=root)
+            return export_decisions_provenance(
+                identifier, store=root, include_occurrences=include_occurrences
+            )
         return export_bulk_provenance(identifier, root=root)
 
 

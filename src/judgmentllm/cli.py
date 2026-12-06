@@ -15,6 +15,7 @@ from judgmentllm.cli_controls import (
     LifecycleGroup,
     _AuthStatusReport,  # pyright: ignore[reportPrivateUsage]
     diagnostic,
+    fail,
     perform,
     present_auth_status,
     progress,
@@ -479,12 +480,24 @@ def results_provenance(
             help="Verify a saved native Batch audit in its original run store."
         ),
     ] = None,
+    include_occurrences: Annotated[
+        bool,
+        typer.Option(
+            help="Include the original sealed V4 Decisions pair presentation schedule."
+        ),
+    ] = False,
     json_output: JsonOption = False,
 ) -> None:
     """Publish run provenance or reopen a named native Batch audit offline."""
     if bundle_id is None:
-        perform(lambda: export_run_provenance(run, store=store))
+        perform(
+            lambda: export_run_provenance(
+                run, store=store, include_occurrences=include_occurrences
+            )
+        )
     else:
+        if include_occurrences:
+            fail("validation", "--include-occurrences cannot be used with --bundle-id")
         perform(lambda: export_batch_provenance(run, store=store, bundle_id=bundle_id))
 
 

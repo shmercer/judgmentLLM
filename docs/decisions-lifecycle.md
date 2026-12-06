@@ -234,8 +234,12 @@ rows carry selected usage once, nullable real remote IDs and separate local keys
 Costs are not allocated to questions. Mapped mean 5.15, native expected index
 1.55, provider-selected category, modal category and confidence remain distinct.
 
-The bundle manifest commits source/result/usage/event high-water marks and four
-complete artifacts. All files and the manifest are registered before the
+For a saved run with explicit pair presentations, pass `--include-occurrences`
+to include the [sealed original schedule](data-contracts.md#grouped-decisions-occurrence-crosswalk)
+as a fifth artifact, including at a zero-result cut. The default four-file
+bundle and the occurrence-enabled bundle use separate manifest versions.
+The bundle manifest commits the source seal, result/usage/event high-water marks
+and complete artifacts. All files and the manifest are registered before the
 discoverable immutable `decisions-provenance/BUNDLE_ID.json` reference is
 published. Repeated export of the same snapshot converges, including process
 death before/after reference publication. No bundle is stored as a legacy

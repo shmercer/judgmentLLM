@@ -178,6 +178,92 @@ def presentation_index_digest(repository: Repository, run_id: str) -> tuple[str,
     return digest.hexdigest(), count
 
 
+def iter_sealed_presentations(
+    repository: Repository, manifest: ExecutableRunManifestV8
+) -> Iterator[PreparedPairPresentationV1]:
+    """Project the canonical presentation index from the saved registry binding."""
+    from judgmentllm.preparation import _verify_source_metadata  # pyright: ignore[reportPrivateUsage]
+
+    commitment = next(s for s in manifest.sources if s.role == "pair_presentations")
+    try:
+        registered = repository.get_source(manifest.run_id, commitment.source_id)
+    except NotFoundError:
+        raise PreparationError(
+            "presentation source is missing from the registry"
+        ) from None
+    _verify_source_metadata(registered, commitment)
+    for ordinal, index in enumerate(iter_presentations(repository, manifest.run_id)):
+        source = PairPresentationInputV1.model_validate_json(index.structure_json)
+        if (
+            index.source_id != commitment.source_id
+            or index.ordinal != ordinal
+            or index.byte_offset + index.byte_length > commitment.byte_length
+            or index.source_presentation_id != source.source_presentation_id
+            or index.structure_json != canonical_bytes(source).decode("utf-8")
+            or index.record_sha256 != semantic_digest("presentation-input-v1", source)
+        ):
+            raise PreparationError("presentation index differs from sealed source")
+        yield from project_presentation(source)
+
+
+def read_decisions_attempt_commitment(
+    repository: Repository, store: ArtifactStore, attempt: AttemptRecord
+) -> DecisionsCommitmentV1:
+    receipt = read_transport_commitment(store, attempt.attempt_id)
+    if not isinstance(receipt, DecisionsCommitmentV1):
+        raise PreparationError("Decisions commitment is unavailable")
+    if receipt.identity != physical_identity(
+        attempt.run_id, attempt.request_uid, attempt.attempt_id
+    ) or (
+        receipt.prompt_sha256,
+        receipt.payload_sha256,
+        receipt.membership_sha256,
+    ) != (attempt.prompt_sha256, attempt.payload_sha256, attempt.membership_sha256):
+        raise PreparationError("Decisions attempt differs from commitment")
+    raw = canonical_bytes(receipt)
+    artifact = repository.get_artifact(attempt.run_id, bytes_digest(raw))
+    if store.read(artifact) != raw:
+        raise PreparationError("Decisions receipt is not retained exactly")
+    return receipt
+
+
+def iter_initial_decisions_commitments(
+    repository: Repository, manifest: ExecutableRunManifestV8, store: ArtifactStore
+) -> Iterator[DecisionsCommitmentV1]:
+    """Verify the complete initial transport index on exhaustion, in sealed order."""
+    run_id = manifest.run_id
+    digest = InitialTransportDigest()
+    tasks = 0
+    for request in repository.iter_requests(run_id):
+        first = repository.get_attempt_for_request(
+            run_id, request.request_uid, attempt_number=1
+        )
+        if first is None or first.authorization_id is not None:
+            raise PreparationError("Decisions request lacks its initial attempt")
+        receipt = read_decisions_attempt_commitment(repository, store, first)
+        expected = tuple(q.task_id for q in receipt.questions)
+        if (
+            repository.request_task_ids(run_id, request.request_uid) != expected
+            or repository.attempt_task_ids(run_id, first.attempt_id) != expected
+            or receipt.parent_commitment_sha256 is not None
+        ):
+            raise PreparationError("Decisions initial membership changed")
+        digest.add(digest.count, request, first, bytes_digest(canonical_bytes(receipt)))
+        tasks += len(expected)
+        yield receipt
+    if (digest.count, digest.hexdigest(), tasks) != (
+        manifest.initial_transport_count,
+        manifest.initial_transport_sha256,
+        manifest.logical_task_count,
+    ):
+        raise PreparationError("Decisions initial index differs from manifest")
+    for source in manifest.sources:
+        if source.role == "pair_presentations" and presentation_index_digest(
+            repository, run_id
+        ) != (source.index_sha256, source.record_count):
+            raise PreparationError("presentation index differs from manifest")
+
+
 def index_presentations(builder: SourceBuilder, spec: RunSpecV4) -> None:
     reference = spec.pair_presentations
     assert reference is not None
@@ -491,24 +577,8 @@ class DecisionsPreparedRun(PreparedRun):
         raise PreparationError("Decisions request is absent from original membership")
 
     def transport_for_attempt(self, attempt_id: str) -> DecisionsCommitmentV1:
-        receipt = read_transport_commitment(self.store, attempt_id)
-        if not isinstance(receipt, DecisionsCommitmentV1):
-            raise PreparationError("Decisions commitment is unavailable")
         attempt = self.repository.get_attempt(self.manifest.run_id, attempt_id)
-        if receipt.identity != physical_identity(
-            self.manifest.run_id, attempt.request_uid, attempt_id
-        ) or (
-            receipt.prompt_sha256,
-            receipt.payload_sha256,
-            receipt.membership_sha256,
-        ) != (attempt.prompt_sha256, attempt.payload_sha256, attempt.membership_sha256):
-            raise PreparationError("Decisions attempt differs from commitment")
-        artifact = self.repository.get_artifact(
-            self.manifest.run_id, bytes_digest(canonical_bytes(receipt))
-        )
-        if self.store.read(artifact) != canonical_bytes(receipt):
-            raise PreparationError("Decisions receipt is not retained exactly")
-        return receipt
+        return read_decisions_attempt_commitment(self.repository, self.store, attempt)
 
     def prepare_transport_attempt(
         self,
@@ -576,44 +646,10 @@ class DecisionsPreparedRun(PreparedRun):
 
     def verify_transport_index(self) -> None:
         assert isinstance(self.manifest, ExecutableRunManifestV8)
-        digest = InitialTransportDigest()
-        tasks = 0
-        # Native membership is already indexed; no corpus-sized map is retained.
-        for request in self.repository.iter_requests(self.manifest.run_id):
-            first = self.repository.get_attempt_for_request(
-                self.manifest.run_id, request.request_uid, attempt_number=1
-            )
-            if first is None:
-                raise PreparationError("Decisions request lacks its initial attempt")
-            receipt = self.transport_for_attempt(first.attempt_id)
-            expected = tuple(q.task_id for q in receipt.questions)
-            if (
-                self.repository.request_task_ids(
-                    self.manifest.run_id, request.request_uid
-                )
-                != expected
-                or self.repository.attempt_task_ids(
-                    self.manifest.run_id, first.attempt_id
-                )
-                != expected
-                or receipt.parent_commitment_sha256 is not None
-            ):
-                raise PreparationError("Decisions initial membership changed")
-            digest.add(
-                digest.count, request, first, bytes_digest(canonical_bytes(receipt))
-            )
-            tasks += len(expected)
-        if (digest.count, digest.hexdigest(), tasks) != (
-            self.manifest.initial_transport_count,
-            self.manifest.initial_transport_sha256,
-            self.manifest.logical_task_count,
+        for _ in iter_initial_decisions_commitments(
+            self.repository, self.manifest, self.store
         ):
-            raise PreparationError("Decisions initial index differs from manifest")
-        for source in self.manifest.sources:
-            if source.role == "pair_presentations" and presentation_index_digest(
-                self.repository, self.manifest.run_id
-            ) != (source.index_sha256, source.record_count):
-                raise PreparationError("presentation index differs from manifest")
+            pass
 
 
 def prepare_decisions_run(

@@ -57,6 +57,7 @@ from judgmentllm.persistence.models import (
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.persistence.schema import _CHECKSUMS  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.persistence.sources import SourceRecord
 from judgmentllm.planning import CapabilityProfile, ValidationIssue, plan_run
 from judgmentllm.preparation.capture import SourceBuilder as _Builder  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import (
@@ -90,6 +91,7 @@ from judgmentllm.preparation.manifest import (
     ExemplarCommitment,
     FrozenSnapshotAuthorization,
     NativeBatchManifest,
+    SourceCommitment,
     SourceDiscrepancy,
     TemplateCommitment,
     TemplateCommitmentV2,
@@ -959,26 +961,29 @@ def preflight_run_write(
         )
 
 
+def _verify_source_metadata(row: SourceRecord, source: SourceCommitment) -> None:
+    expected_generation = source.generation.model_dump(exclude={"schema_version"})
+    if (
+        row.source_id != source.source_id
+        or row.ordinal != source.ordinal
+        or row.role != source.role
+        or row.original_location != source.original_location
+        or row.raw_sha256 != source.raw_sha256
+        or row.byte_length != source.byte_length
+        or row.canonical_sha256 != source.canonical_sha256
+        or row.format != source.format
+        or row.snapshot_sha256 != (source.snapshot.sha256 if source.snapshot else None)
+        or json.loads(row.generation_json or "null") != expected_generation
+    ):
+        raise PreparationError("source metadata differs from manifest")
+
+
 def _verify_metadata(repository: Repository, manifest: ExecutableManifest) -> None:
     rows = tuple(repository.iter_sources(manifest.run_id))
     if len(rows) != len(manifest.sources):
         raise PreparationError("source set differs from manifest")
     for row, source in zip(rows, manifest.sources, strict=True):
-        expected_generation = source.generation.model_dump(exclude={"schema_version"})
-        if (
-            row.source_id != source.source_id
-            or row.ordinal != source.ordinal
-            or row.role != source.role
-            or row.original_location != source.original_location
-            or row.raw_sha256 != source.raw_sha256
-            or row.byte_length != source.byte_length
-            or row.canonical_sha256 != source.canonical_sha256
-            or row.format != source.format
-            or row.snapshot_sha256
-            != (source.snapshot.sha256 if source.snapshot else None)
-            or json.loads(row.generation_json or "null") != expected_generation
-        ):
-            raise PreparationError("source metadata differs from manifest")
+        _verify_source_metadata(row, source)
         if source.role in ("response", "pair"):
             kind = source.role
             digest, count = index_digest(

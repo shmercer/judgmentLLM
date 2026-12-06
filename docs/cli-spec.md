@@ -82,6 +82,12 @@ with those commitments. Use the bundle's `result_high_water_mark` with
 matching normalized results. The bundle retains the physical attempt and
 occurrence evidence even when the result export is empty.
 
+For V4 Decisions runs with explicit sealed pair presentations, add
+`--include-occurrences` to publish the
+[original grouped schedule](data-contracts.md#grouped-decisions-occurrence-crosswalk)
+in the same bundle as question and physical evidence. The option requires
+verified original membership, including for saved runs with no results.
+
 `results provenance --run RUN --store STORE --bundle-id BUNDLE_ID --json`
 reopens a named native Batch audit through the original run store.
 [OpenAI V2 verification](native-batch.md#verify-a-saved-openai-batch-audit)

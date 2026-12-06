@@ -322,6 +322,25 @@ def fits(
     )
 
 
+def decisions_request_uid(
+    configuration_sha256: str,
+    source_id: str,
+    presentation_id: str | None,
+    source_sha256: str,
+    shared_input_sha256: str,
+    task_ids: list[str],
+) -> str:
+    return stable_id(
+        "decisions-request-v1",
+        configuration_sha256,
+        source_id,
+        presentation_id,
+        source_sha256,
+        shared_input_sha256,
+        task_ids,
+    )
+
+
 def plan_source(
     spec: RunSpecV4,
     record: ResponseItem | PairTask | PreparedPairPresentationV1,
@@ -393,8 +412,7 @@ def plan_source(
             )
             for q in questions
         )
-        uid = stable_id(
-            "decisions-request-v1",
+        uid = decisions_request_uid(
             semantic_digest("run-configuration", checked),
             source_id,
             presentation_id,
