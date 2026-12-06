@@ -50,6 +50,7 @@ from judgmentllm.providers.batch_protocol import BatchPreparedRequest
 from judgmentllm.providers.protocol import PreparedRequestV2
 
 if TYPE_CHECKING:
+    from judgmentllm.persistence.repository import Repository
     from judgmentllm.preparation.capture import SourceBuilder
     from judgmentllm.preparation.session import PreparedRun, RequestDependency
     from judgmentllm.providers.batch_protocol import BatchAdapter
@@ -359,6 +360,91 @@ def _verify_gemini_artifact(
     ) or (identity.relative_path is not None) != (prepared.manifest.capture == "full"):
         raise IntegrityError("Gemini Batch bytes or capture differ from the seal")
     prepared.store.verify(identity)
+
+
+def iter_verified_batch_shards(
+    repository: Repository,
+    manifest: NativeBatchManifest | ExecutableRunManifestV15,
+    *,
+    through: int | None = None,
+) -> Iterator[tuple[BatchShardV1, tuple[BatchMemberV1, ...]]]:
+    """Read the sealed shard index and its committed member registrations."""
+    run_id = manifest.run_id
+    member_end = (
+        None
+        if through is None
+        else manifest.batch_member_count
+        + max(0, through + 1 - manifest.batch_shard_count)
+        - 1
+    )
+    members = rows(
+        repository, "batch_prepared_members", run_id, BatchMemberV1, through=member_end
+    )
+    index = sha256(b"judgmentllm.batch-index.v1\n")
+    initial_shards = initial_members = position = 0
+    for ordinal, shard in enumerate(
+        rows(
+            repository,
+            "batch_preparations",
+            run_id,
+            shard_model(manifest.batch_context),
+            through=through,
+        )
+    ):
+        initial = ordinal < manifest.batch_shard_count
+        if (shard.run_id, shard.ordinal) != (
+            run_id,
+            ordinal,
+        ) or shard.member_count > manifest.batch_context.limits.max_members:
+            raise IntegrityError("Batch shard differs from preparation")
+        if initial:
+            if shard.shard_id != stable_id("native-batch-shard", run_id, ordinal) or (
+                shard.context != manifest.batch_context
+            ):
+                raise IntegrityError("Batch shard differs from the seal")
+            index.update(canonical_bytes(shard) + b"\n")
+            initial_shards += 1
+            initial_members += shard.member_count
+        elif isinstance(manifest, ExecutableRunManifestV15) or shard.member_count != 1:
+            raise IntegrityError("Batch contains an unexpected child shard")
+        group = tuple(islice(members, shard.member_count))
+        registered = repository.connection.execute(
+            "SELECT b.position,b.attempt_id,p.position,p.member_key "
+            "FROM batch_members b LEFT JOIN batch_prepared_members p "
+            "ON p.run_id=b.run_id AND p.shard_id=b.batch_uid AND p.attempt_id=b.attempt_id "
+            "WHERE b.run_id=? AND b.batch_uid=? ORDER BY b.position LIMIT ?",
+            (run_id, shard.shard_id, shard.member_count + 1),
+        )
+        if (
+            len(group) != shard.member_count
+            or tuple(tuple(row) for row in registered)
+            != tuple(
+                (offset, m.attempt_id, m.position, m.member_key)
+                for offset, m in enumerate(group)
+            )
+            or shard.membership_sha256
+            != semantic_digest("batch-shard-members-v1", [m.member_key for m in group])
+        ):
+            raise IntegrityError("Batch membership differs from preparation")
+        for member in group:
+            if (member.run_id, member.shard_id, member.position) != (
+                run_id,
+                shard.shard_id,
+                position,
+            ):
+                raise IntegrityError("Batch member position differs from preparation")
+            position += 1
+        yield shard, group
+    if next(members, None) is not None or (
+        initial_shards,
+        initial_members,
+        index.hexdigest(),
+    ) != (
+        manifest.batch_shard_count,
+        manifest.batch_member_count,
+        manifest.batch_index_sha256,
+    ):
+        raise IntegrityError("Batch shard index differs from the seal")
 
 
 def verify_batches(prepared: PreparedRun) -> None:

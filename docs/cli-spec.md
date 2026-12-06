@@ -33,6 +33,10 @@ when the snapshot includes both the debit and its registered receipt. CSV
 companion cells contain JSON. Reservations are local scheduling evidence,
 separate from reported usage and cost.
 
+`results provenance --run RUN --store STORE --bundle-id BUNDLE_ID --json`
+reopens a named native Batch audit through the original run store.
+[OpenAI V2 verification](native-batch.md#verify-a-saved-openai-batch-audit)
+
 ## PR C production Decisions addition
 
 [Native OpenAI Decisions](openai-decisions.md) now uses the ordinary V4 installed

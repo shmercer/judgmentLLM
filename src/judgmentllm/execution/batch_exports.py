@@ -436,6 +436,29 @@ _V1_COMPANIONS = {
 }
 
 
+def write_audit_results(
+    repository: Repository,
+    run_id: str,
+    cut: BatchAuditCutV1,
+    task_kind: str,
+    path: Path,
+) -> int:
+    records = repository.iter_results(
+        run_id, high_water_mark=cut.result_high_water_mark
+    )
+    if path.name == "results.jsonl":
+        return write_results_jsonl(path, records)
+    if path.name == "results.csv":
+        return export_results_csv(path, records)
+    if task_kind == "rubric":
+        return export_rubric_r_csv(
+            path, (r for r in records if isinstance(r, RubricResult))
+        )
+    return export_pairwise_r_csv(
+        path, (r for r in records if isinstance(r, PairwiseResult))
+    )
+
+
 def export_batch_audit(
     run_id: str, root: Path, *, bundle_id: str | None = None
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
@@ -470,7 +493,7 @@ def export_batch_audit(
 
             reject_unbound_developer_scope(store)
         if bundle_id is not None:
-            if gemini:
+            if openai or gemini:
                 inspection.connection.execute("BEGIN")
             bundle = read_reference(
                 inspection,
@@ -485,7 +508,10 @@ def export_batch_audit(
             ):
                 raise IntegrityError("batch audit bundle identity differs")
             verify_named = (
-                type(manifest) is ExecutableRunManifestV12 or anthropic or gemini
+                type(manifest) is ExecutableRunManifestV12
+                or openai
+                or anthropic
+                or gemini
             )
             if verify_named:
                 seal = inspection.get_manifest(run_id).artifact.sha256
@@ -503,12 +529,33 @@ def export_batch_audit(
                     or {file.name for file in bundle.files} != _V1_COMPANIONS
                 ):
                     raise IntegrityError("batch audit companion set differs")
+            retained_files: dict[str, Path] = {}
             for file in bundle.files:
                 retained = store.verify(file.artifact)
                 if verify_named and retained is None:
                     raise IntegrityError(
                         "batch audit companion bytes were not retained"
                     )
+                if openai and retained is not None:
+                    registered = inspection.get_artifact(run_id, file.artifact.sha256)
+                    if (registered.relative_path, registered.byte_length) != (
+                        file.artifact.relative_path,
+                        file.artifact.byte_length,
+                    ):
+                        raise IntegrityError(
+                            "OpenAI Batch audit companion differs from registration"
+                        )
+                    retained_files[file.name] = retained
+            if isinstance(manifest, ExecutableRunManifestV13):
+                from judgmentllm.execution.openai_batch_audit import verify_named_openai
+
+                verify_named_openai(
+                    inspection,
+                    store,
+                    manifest,
+                    cast(BatchAuditManifestV2, bundle),
+                    retained_files,
+                )
             if anthropic:
                 _verify_named_http_diagnostics(
                     inspection,
@@ -859,34 +906,18 @@ def export_batch_audit(
                         )
 
                 companion("controls", controls(), control_model)
-                for name, format, view in (
-                    ("results.jsonl", "jsonl", "canonical"),
-                    ("results.csv", "csv", "canonical"),
-                    ("results_r.csv", "csv", "r"),
-                ):
+                for name in ("results.jsonl", "results.csv", "results_r.csv"):
                     path = directory / name
-                    records = repository.iter_results(
-                        run_id, high_water_mark=cut.result_high_water_mark
+                    count = write_audit_results(
+                        repository, run_id, cut, manifest.task_kind, path
                     )
-                    if format == "jsonl":
-                        count = write_results_jsonl(path, records)
-                    elif view == "canonical":
-                        count = export_results_csv(path, records)
-                    elif manifest.task_kind == "rubric":
-                        count = export_rubric_r_csv(
-                            path, (r for r in records if isinstance(r, RubricResult))
-                        )
-                    else:
-                        count = export_pairwise_r_csv(
-                            path, (r for r in records if isinstance(r, PairwiseResult))
-                        )
                     files.append(
                         BatchAuditFileV1(
                             name=name,
                             artifact=store.put_stream(
                                 _chunks(path),
                                 "application/x-ndjson"
-                                if format == "jsonl"
+                                if name == "results.jsonl"
                                 else "text/csv",
                             ),
                             rows=count,

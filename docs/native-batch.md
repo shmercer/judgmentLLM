@@ -195,6 +195,23 @@ rewrites that cut. The current run can independently require recovery. Read CSV
 companion columns as characters and decode every cell with jsonlite; this
 preserves nulls, nested vectors and leading-zero IDs.
 
+### Verify a saved OpenAI Batch audit
+
+`judgmentllm results provenance --run RUN --store STORE --bundle-id BUNDLE_ID --json`
+and `export_batch_provenance(RUN, store=STORE, bundle_id=BUNDLE_ID)` reopen the
+saved V2 cut in the original sealed run store. Use the `bundle_id` from the
+published audit manifest. The reader verifies the seal and registered
+companions, links every member to its original shard, request and attempt, and
+checks the corresponding submission, observation and result IDs at the cut.
+A terminal-conflict fact must belong to a submission with accepted create
+evidence before that fact. Unresolved members keep null evidence, and work
+committed after the cut stays outside it. A successful reopen returns the
+existing V2 shape. An identity mismatch fails the command.
+
+Use `results export` for ordinary result access, and omit `--bundle-id` to
+publish a new provenance cut. Verification is read-only and offline. Keep
+the original store with the companions for later proof.
+
 ### Prepared comparative occurrence crosswalk
 
 `judgmentllm batch crosswalk --run RUN --store STORE --json` and
