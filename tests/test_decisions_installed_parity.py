@@ -416,6 +416,70 @@ def _original_study(
     return spec, essay, context, study_probabilities
 
 
+def _check_study_wire(
+    wire: list[dict[str, Any]],
+    spec: RunSpecV4,
+    essay_text: str,
+    context: str,
+    sizes: list[int],
+) -> dict[str, str]:
+    rubric = spec.rubric
+    assert rubric is not None
+    provider = spec.provider
+    url, shared_field = {
+        "openai": ("https://api.openai.com/v1/decisions", "input"),
+        "typesafe": ("https://api.typesafe.ai/v1/systemone", "state"),
+        "gemini": (
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+            "input",
+        ),
+    }[provider]
+    assert len(wire) == len(sizes)
+    sent: list[tuple[str, dict[str, Any]]] = []
+    for row, size in zip(wire, sizes, strict=True):
+        body = row["body"]
+        assert row["url"] == url and body["model"] == spec.model
+        assert body[shared_field] == essay_text
+        fields = {"model", shared_field, "questions"}
+        if provider == "openai":
+            fields.add("prompt_cache_options")
+            assert body["prompt_cache_options"] == {"mode": "explicit"}
+        assert set(body) == fields
+        questions = body["questions"]
+        members = (
+            [(question["name"], question) for question in questions]
+            if provider == "openai"
+            else list(questions.items())
+        )
+        assert len(members) == size and [key for key, _ in members] == row["keys"]
+        sent.extend(members)
+
+    trait_by_key: dict[str, str] = {}
+    for (key, question), trait in zip(sent, rubric.traits, strict=True):
+        assert key not in trait_by_key
+        trait_by_key[key] = trait.trait_id
+        assert question["type"] == "score"
+        instructions = question["instructions"]
+        assert instructions.startswith(context)
+        assert instructions.count("Trait ID:") == 1
+        assert f"Trait ID: `{trait.trait_id}`" in instructions
+        assert "Do not generate an explanation." in instructions
+        assert essay_text not in instructions
+        assert [level.label for level in trait.levels] == ["0", "1", "2"]
+        assert all(level.description in instructions for level in trait.levels)
+        levels = [
+            dict(label=level.label, description=level.description)
+            for level in trait.levels
+        ]
+        if provider == "gemini":
+            assert question["criteria"] == [
+                f"{level['label']}: {level['description']}" for level in levels
+            ]
+        else:
+            assert question["levels" if provider == "openai" else "criteria"] == levels
+    return trait_by_key
+
+
 @pytest.mark.parametrize(
     "provider,endpoint,model", _ROUTES, ids=[r[0] for r in _ROUTES]
 )
@@ -425,17 +489,7 @@ def test_original_study_decisions_scores(
     spec, essay, context, study_probabilities = _original_study(
         tmp_path, provider, endpoint, model
     )
-    rubric = spec.rubric
-    assert rubric is not None
     traits = list(study_probabilities)
-    url, shared_field = {
-        "openai": ("https://api.openai.com/v1/decisions", "input"),
-        "typesafe": ("https://api.typesafe.ai/v1/systemone", "state"),
-        "gemini": (
-            "https://generativelanguage.googleapis.com/v1beta/decisions",
-            "input",
-        ),
-    }[provider]
     assert len({tuple(values) for values in study_probabilities.values()}) == len(
         traits
     )
@@ -448,49 +502,11 @@ def test_original_study_decisions_scores(
         run_id, forwards = _run(
             config, root, console=True, study_probabilities=study_probabilities
         )
-        wire = _rows(root / "wire.jsonl")
-        assert len(wire) == forwards == len(sizes)
-        assert [len(row["keys"]) for row in wire] == sizes
-        keyed_questions.append([key for row in wire for key in row["keys"]])
-        assert len(set(keyed_questions[-1])) == len(traits)
-        sent: list[dict[str, Any]] = []
-        for row in wire:
-            body = row["body"]
-            assert row["url"] == url and body["model"] == model
-            assert body[shared_field] == essay["text"]
-            fields = {"model", shared_field, "questions"}
-            if provider == "openai":
-                fields.add("prompt_cache_options")
-                assert body["prompt_cache_options"] == {"mode": "explicit"}
-            assert set(body) == fields
-            questions = body["questions"]
-            sent.extend(questions if provider == "openai" else questions.values())
-        trait_by_key: dict[str, str] = {}
-        for key, question, trait in zip(
-            keyed_questions[-1], sent, rubric.traits, strict=True
-        ):
-            trait_by_key[key] = trait.trait_id
-            assert question["type"] == "score"
-            instructions = question["instructions"]
-            assert instructions.startswith(context)
-            assert instructions.count("Trait ID:") == 1
-            assert f"Trait ID: `{trait.trait_id}`" in instructions
-            assert "Do not generate an explanation." in instructions
-            assert essay["text"] not in instructions
-            assert [level.label for level in trait.levels] == ["0", "1", "2"]
-            assert all(level.description in instructions for level in trait.levels)
-            levels = [
-                dict(label=level.label, description=level.description)
-                for level in trait.levels
-            ]
-            if provider == "gemini":
-                assert question["criteria"] == [
-                    f"{level['label']}: {level['description']}" for level in levels
-                ]
-            else:
-                assert (
-                    question["levels" if provider == "openai" else "criteria"] == levels
-                )
+        assert forwards == len(sizes)
+        trait_by_key = _check_study_wire(
+            _rows(root / "wire.jsonl"), config, essay["text"], context, sizes
+        )
+        keyed_questions.append(list(trait_by_key))
 
         store = root / "store"
         export = export_run_results(run_id, store=store)
@@ -562,7 +578,9 @@ def test_original_study_bulk_live_evidence_in_r(
 ) -> None:
     rscript = shutil.which("Rscript")
     assert rscript is not None, "Original study Decisions acceptance requires Rscript"
-    spec, essay, _, probabilities = _original_study(tmp_path, provider, endpoint, model)
+    spec, essay, context, probabilities = _original_study(
+        tmp_path, provider, endpoint, model
+    )
     bulk = RunSpecV4.model_validate(
         spec.model_dump()
         | {"execution": spec.execution.model_dump() | {"mode": "bulk_live"}}
@@ -577,15 +595,18 @@ def test_original_study_bulk_live_evidence_in_r(
         "runs": {},
     }
     # These are fixture partitions for the same essay, independent of study design.
-    for name, config, expected_forwards in (
-        ("single", bulk, 12),
-        ("grouped", _grouped(bulk, 12), 1),
+    for name, config, sizes in (
+        ("single", bulk, [1] * 12),
+        ("grouped", _grouped(bulk, 12), [12]),
     ):
         root = tmp_path / name
         run_id, forwards = _run(
             config, root, console=True, study_probabilities=probabilities
         )
-        assert forwards == expected_forwards
+        assert forwards == len(sizes)
+        wire_members = _check_study_wire(
+            _rows(root / "wire.jsonl"), config, essay["text"], context, sizes
+        )
         scope = ["--run", run_id, "--store", str(root / "store"), "--json"]
         env, forward_log = _sdk_fixture(provider, root)
         before = forward_log.read_bytes()
@@ -605,6 +626,7 @@ def test_original_study_bulk_live_evidence_in_r(
         report["runs"][name] = {
             "provenance": bundle,
             "canonical": json.loads(canonical.stdout)["data"],
+            "wire_keys": list(wire_members),
         }
 
     path = tmp_path / "exports.json"
