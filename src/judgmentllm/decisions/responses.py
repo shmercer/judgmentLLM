@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import Field, JsonValue
 
 from judgmentllm.decisions._base import DecisionsModel
-from judgmentllm.decisions.replay import DecisionsReplayMetadataV1
+from judgmentllm.decisions.replay import ChoiceEvidenceV1, DecisionsReplayMetadataV1
 from judgmentllm.persistence.models import SHA256
 from judgmentllm.transport import PhysicalRequestIdentityV1
 
@@ -27,3 +27,6 @@ class ParsedDecisionsResponseV1(DecisionsModel):
 class ParsedDecisionsResponseV2(ParsedDecisionsResponseV1):
     decisions_response_version: Literal[2] = 2  # pyright: ignore[reportIncompatibleVariableOverride]
     metadata: DecisionsReplayMetadataV1
+    choice_evidence: dict[str, ChoiceEvidenceV1] = Field(
+        default_factory=dict, exclude=True
+    )

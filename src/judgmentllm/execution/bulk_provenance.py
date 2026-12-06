@@ -1,4 +1,4 @@
-"""Immutable generative bulk-live provenance, streamed from one read cut."""
+"""Immutable generative live provenance, streamed from one read cut."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.persistence.models import (
     SHA256,
+    ArtifactIdentity,
     AttemptState,
     ExecutionModel,
     IntegrityError,
@@ -35,7 +36,12 @@ from judgmentllm.persistence.models import (
     SubmissionState,
 )
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation.live_crosswalk import (
+    GenerativeTransportManifest,
+    iter_live_occurrences,
+)
 
 
 class BulkMemberLink(ExecutionModel):
@@ -61,8 +67,14 @@ class BulkPhysicalProvenance(ExecutionModel):
     reservation: CommittedBulkReservation | None
 
 
+class OccurrenceCompanion(ExecutionModel):
+    name: Literal["occurrences.jsonl"] = "occurrences.jsonl"
+    artifact: ArtifactIdentity
+    rows: int = Field(ge=0)
+
+
 class BulkProvenanceManifest(ExecutionModel):
-    kind: Literal["generative_bulk_live"] = "generative_bulk_live"
+    kind: Literal["generative_bulk_live", "generative_live"] = "generative_bulk_live"
     run_id: ID
     bundle_id: SHA256
     source_manifest_sha256: SHA256
@@ -71,7 +83,10 @@ class BulkProvenanceManifest(ExecutionModel):
     usage_high_water_mark: int = Field(ge=0)
     normalized_result_schema: Literal[1] = 1
     csv_encoding: Literal["json_cells_v1"] = "json_cells_v1"
-    files: tuple[CompanionFileV1, CompanionFileV1]
+    files: (
+        tuple[CompanionFileV1, CompanionFileV1]
+        | tuple[CompanionFileV1, CompanionFileV1, OccurrenceCompanion]
+    )
 
 
 class BulkProvenanceReport(ExecutionModel):
@@ -87,7 +102,11 @@ def _rows(
     reservations: ReservationRows,
     usage_high: int,
     result_high: int,
+    *,
+    bulk: bool,
+    crosswalk: bool,
 ) -> Iterator[BulkPhysicalProvenance]:
+    invocation_kinds = ("managed_bulk_live",) if bulk else ("live", "unknown")
     for attempt in repository.iter_attempts(run_id):
         submission = repository.get_submission_for_attempt(run_id, attempt.attempt_id)
         usage = None
@@ -100,22 +119,40 @@ def _rows(
                 run_id, submission.submission_id, high_water_mark=usage_high
             )
             if usage is not None and (
-                usage.invocation_kind != "managed_bulk_live"
+                usage.invocation_kind not in invocation_kinds
                 or usage.attempt_id != attempt.attempt_id
                 or usage.request_uid != attempt.request_uid
             ):
-                raise IntegrityError("bulk provenance usage differs from its attempt")
-        members = repository.connection.execute(
-            """
-            SELECT m.task_id, r.result_seq, r.record_sha256
-              FROM attempt_tasks m
-              LEFT JOIN results r USING (run_id, attempt_id, task_id)
-             WHERE m.run_id=? AND m.attempt_id=?
-               AND (r.result_seq IS NULL OR r.result_seq<=?)
-             ORDER BY m.position
-            """,
-            (run_id, attempt.attempt_id, result_high),
+                raise IntegrityError("live provenance usage differs from its attempt")
+        members = tuple(
+            BulkMemberLink(task_id=r[0], result_seq=r[1], result_sha256=r[2])
+            for r in repository.connection.execute(
+                """
+                SELECT m.task_id, r.result_seq, r.record_sha256
+                  FROM attempt_tasks m
+                  LEFT JOIN results r USING (run_id, attempt_id, task_id)
+                 WHERE m.run_id=? AND m.attempt_id=?
+                   AND (r.result_seq IS NULL OR r.result_seq<=?)
+                 ORDER BY m.position
+                """,
+                (run_id, attempt.attempt_id, result_high),
+            )
         )
+        if crosswalk:
+            task_ids = tuple(member.task_id for member in members)
+            if (
+                task_ids != repository.request_task_ids(run_id, attempt.request_uid)
+                or attempt.membership_sha256
+                != semantic_digest("attempt-membership", list(task_ids))
+                or attempt.attempt_id
+                != stable_id(
+                    "attempt", run_id, attempt.request_uid, attempt.attempt_number
+                )
+                or (attempt.attempt_number == 1) != (attempt.authorization_id is None)
+            ):
+                raise IntegrityError(
+                    "live occurrence attempt differs from its request membership"
+                )
         yield BulkPhysicalProvenance(
             run_id=run_id,
             request_uid=attempt.request_uid,
@@ -129,10 +166,7 @@ def _rows(
             payload_sha256=attempt.payload_sha256,
             observation_id=observation.observation_id if observation else None,
             selected_usage=usage,
-            members=tuple(
-                BulkMemberLink(task_id=r[0], result_seq=r[1], result_sha256=r[2])
-                for r in members
-            ),
+            members=members,
             reservation=reservations.for_attempt(attempt.attempt_id),
         )
     reservations.finish()
@@ -149,8 +183,28 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
         preflight_run_write(inspection, run_id)
     with Repository(root) as repository:
         manifest = _load_manifest(repository, run_id, unsealed=False)
-        if manifest.execution.mode != "bulk_live":
+        bulk = manifest.execution.mode == "bulk_live"
+        occurrence_manifest = (
+            manifest
+            if isinstance(manifest, GenerativeTransportManifest)
+            and manifest.task_kind == "pairwise"
+            else None
+        )
+        if not bulk and (
+            manifest.execution.mode != "live" or occurrence_manifest is None
+        ):
             raise ValueError("generative provenance requires a sealed bulk-live run")
+        kind = "generative_bulk_live" if bulk else "generative_live"
+        directory = "bulk-provenance" if bulk else "live-provenance"
+        domain = (
+            "generative-bulk-live-provenance-v1"
+            if bulk
+            else "generative-live-provenance-v1"
+        )
+        names = ("physical.jsonl", "physical.csv")
+        if occurrence_manifest is not None:
+            domain = f"{domain}-occurrences-v1"
+            names += ("occurrences.jsonl",)
         manifest_sha = repository.get_manifest(run_id).artifact.sha256
         store = ArtifactStore(repository.run_directory(run_id), create=False)
         connection = repository.connection
@@ -166,10 +220,10 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
             event_high = event_high_water(repository, run_id)
             usage_high = repository.usage_high_water_mark(run_id)
             bundle_id = semantic_digest(
-                "generative-bulk-live-provenance-v1",
+                domain,
                 [run_id, manifest_sha, event_high, result_high, usage_high],
             )
-            reference = f"bulk-provenance/{bundle_id}.json"
+            reference = f"{directory}/{bundle_id}.json"
             target = store.reference_path(reference)
             if target.exists():
                 with target.open("rb") as stream:
@@ -193,8 +247,8 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
                         result_high,
                         usage_high,
                     )
-                    or tuple(file.name for file in bundle.files)
-                    != ("physical.jsonl", "physical.csv")
+                    or bundle.kind != kind
+                    or tuple(file.name for file in bundle.files) != names
                 ):
                     raise IntegrityError(
                         "bulk provenance bundle differs from its snapshot"
@@ -219,6 +273,8 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
                     manifest.execution.bulk_limits,
                     event_cut=event_high,
                 )
+                if bulk
+                else iter(())
             )
             with tempfile.TemporaryDirectory(
                 prefix=".bulk-export-", dir=store.root
@@ -235,7 +291,13 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
                     writer = csv.writer(cells)
                     writer.writerow(BulkPhysicalProvenance.model_fields)
                     for row in _rows(
-                        repository, run_id, reservations, usage_high, result_high
+                        repository,
+                        run_id,
+                        reservations,
+                        usage_high,
+                        result_high,
+                        bulk=bulk,
+                        crosswalk=occurrence_manifest is not None,
                     ):
                         lines.write(canonical_bytes(row) + b"\n")
                         writer.writerow(
@@ -257,10 +319,29 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
                         rows=count,
                     ),
                 )
+                if occurrence_manifest is not None:
+                    occurrence_path = Path(work) / "occurrences.jsonl"
+                    occurrence_count = 0
+                    with occurrence_path.open("wb") as lines:
+                        for occurrence in iter_live_occurrences(
+                            repository, occurrence_manifest, store
+                        ):
+                            lines.write(canonical_bytes(occurrence) + b"\n")
+                            occurrence_count += 1
+                    files = (
+                        *files,
+                        OccurrenceCompanion(
+                            artifact=store.put_stream(
+                                _chunks(occurrence_path), "application/x-ndjson"
+                            ),
+                            rows=occurrence_count,
+                        ),
+                    )
         finally:
             connection.execute("ROLLBACK")
             connection.execute("PRAGMA query_only=OFF")
         bundle = BulkProvenanceManifest(
+            kind=kind,
             run_id=run_id,
             bundle_id=bundle_id,
             source_manifest_sha256=manifest_sha,

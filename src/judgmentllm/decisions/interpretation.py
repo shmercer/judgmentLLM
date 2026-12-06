@@ -1,4 +1,4 @@
-"""Strict named-answer validation and normalization for the synthetic boundary."""
+"""Strict named-answer validation and normalization for Decisions."""
 
 from __future__ import annotations
 
@@ -269,6 +269,9 @@ def interpret_decisions(
                     else "invalid"
                     if recognizable
                     else "unavailable",
+                    "choice_evidence": response.choice_evidence.get(question.key)
+                    if isinstance(response, ParsedDecisionsResponseV2)
+                    else None,
                 }
             )
         )

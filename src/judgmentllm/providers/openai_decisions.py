@@ -415,6 +415,7 @@ class OpenAIDecisionsAdapter:
             answer_order="ordered_array",
             answers=tuple(a for a in replay.answers if a is not None),
             metadata=replay.metadata,
+            choice_evidence=replay.choice_evidence,
         )
 
     def parse(self, *_args: Any, **_kwargs: Any) -> Any:

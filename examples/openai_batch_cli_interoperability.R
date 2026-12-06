@@ -30,7 +30,16 @@ for (case in list(c("openai-batch-responses-full", "responses", "full"), c("open
     openai_cli(c("batch", "resume", selection))
   }
   final <- openai_cli(c("results", "provenance", selection))$data
-  checked <- check_openai_batch_audit(final$manifest_path, case[[2L]], case[[3L]])
+  named <- function(report) {
+    verified <- openai_cli(c("results", "provenance", selection, "--bundle-id", report$manifest$bundle_id))$data
+    stopifnot(identical(verified$manifest, report$manifest))
+    verified
+  }
+  verified_partial <- named(partial)
+  partial_members <- batch_companion(verified_partial, "members.jsonl")
+  member_rows <- lapply(readLines(partial_members, warn = FALSE), jsonlite::fromJSON, simplifyVector = FALSE)
+  stopifnot(sum(vapply(member_rows, function(row) is.null(row$evidence), logical(1L))) == 1L)
+  checked <- check_openai_batch_audit(named(final)$manifest_path, case[[2L]], case[[3L]])
   stopifnot(length(checked$members) == 2L, length(checked$results) == if (case[[2L]] == "responses") 4L else 2L,
     identical(readBin(old_path, "raw", n = file.info(old_path)$size), old_bytes))
   openai_cli(c("batch", "resume", selection))

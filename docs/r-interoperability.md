@@ -10,6 +10,17 @@ Read the companion CSV columns as characters and decode each cell with
 `jsonlite::fromJSON`. Reservations identify local debits. Usage belongs to
 the physical attempt even when several assessment rows share it.
 
+For V3 comparative runs with an occurrence-enabled provenance bundle, read
+the verified `occurrences.jsonl` and `physical.jsonl` paths from that manifest.
+`jsonlite::fromJSON(line, simplifyVector = FALSE)` retains the opaque IDs as
+character strings. Join each physical member using the enclosing
+`request_uid` and the member's `task_id`, within the same bundle. Keep
+`attempt_id` when joining to canonical results exported at the bundle's
+result high-water mark. A null result link still carries an exact occurrence
+and physical disposition. Preserve both orders and the occurrence's lineage
+when joining back to the design. The same contract applies to ordinary live
+with a sealed initial transport index. [Occurrence and cut fields](data-contracts.md#comparative-live-occurrence-crosswalk)
+
 ## PR E Gemini Decisions
 
 The strict local Gemini test reads installed CLI JSONL, lossless CSV,
@@ -35,6 +46,12 @@ Production acceptance, privacy-filtered replay and physical provenance have
 additive versions; historical synthetic contracts remain exact. Normalized/R
 schema 1, SQLite3 and the existing R assertions remain unchanged. Live
 qualification, Jev/Gemini integration and release remain deferred.
+
+For OpenAI comparative Choices with omitted or null confidence, read
+`answer.choice_evidence` in the question companion after decoding the JSONL row
+or JSON-valued CSV cell. Its two probabilities follow `question.pair.presented_order`.
+Join by physical attempt and task ID to the canonical result, which remains
+invalid. See the [OpenAI Decisions contract](openai-decisions.md#production-evidence-and-privacy-filtered-recovery).
 
 
 ## PR B implementation
@@ -833,6 +850,13 @@ reads the version-1 crosswalk at zero results with minimal capture.
 
 
 ## M5 PR3 OpenAI Batch acceptance
+
+For a saved V2 audit, invoke `results provenance --bundle-id BUNDLE_ID --json`
+with the original run and store, then use the returned manifest after a
+successful exit. The backend verifies original identities at the saved cut.
+R can read the same manifest and companions with jsonlite, including null
+evidence for unresolved members. Ordinary result exports remain available
+through `results export`. [Saved audit verification](native-batch.md#verify-a-saved-openai-batch-audit)
 
 OpenAI audit/report 2 preserves normalized JSONL/CSV/R schema 1, original/presented IDs, nonuniform ordinal mappings, null unreported probabilities/costs and usage once per physical member. PR3 extended the seventh installed R-driven CLI gate with small Responses/full/grouped-rubric and Chat/minimal/reversed-pair cases, retaining all seven gates, PR2 probability fixtures and the then-current 180-second wrapper deadline. Heavy restart/pressure campaigns remain Python tests. [Acceptance contract](native-batch.md#acceptance-and-later-gates).
 

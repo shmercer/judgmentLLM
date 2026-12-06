@@ -80,6 +80,9 @@ wrappers reject calls inside an active event loop before doing any I/O, with
 instructions to call their async equivalent. Both execute in the calling process;
 no background service continues after that process exits. Cancellation of async
 execution drains durable writes and ownership before propagating `CancelledError`.
+For sealed V3 comparative live and managed bulk-live runs with an initial
+generative transport index, `export_run_provenance` publishes the
+[occurrence crosswalk and physical attempts from one cut](data-contracts.md#comparative-live-occurrence-crosswalk).
 Coarse synchronous progress observers receive frozen `ProgressEvent` records with
 `stage` (`started`, `prepared`, `finished`), durable `run_id` and absolute `store`.
 Progress contains no prompt, assessment text, raw response or exception dump.
