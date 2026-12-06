@@ -29,6 +29,8 @@ def cli(
     crash_on_occurrence: int = 1,
     filtered: bool = True,
     choice_confidence: bool = False,
+    key: str | None = "synthetic-decisions-key",
+    deny_credential_lookup: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     root.mkdir(parents=True, exist_ok=True)
     env = {
@@ -52,11 +54,12 @@ def cli(
         DECISIONS_FIXTURE_FILTER="1" if filtered else "0",
         DECISIONS_FIXTURE_CRASH=crash,
         DECISIONS_FIXTURE_CRASH_ON_OCCURRENCE=str(crash_on_occurrence),
+        DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP="1" if deny_credential_lookup else "0",
     )
     if choice_confidence:
         env["DECISIONS_FIXTURE_CHOICE_CONFIDENCE"] = "1"
-    else:
-        env["OPENAI_API_KEY"] = "synthetic-decisions-key"
+    elif key is not None:
+        env["OPENAI_API_KEY"] = key
     console = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
@@ -76,6 +79,73 @@ def control(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     data = json.loads(result.stdout)
     assert data["schema_version"] == 1
     return data
+
+
+def test_installed_retry_reports_unverified_original_account(tmp_path: Path) -> None:
+    spec = spec_for(tmp_path, traits=3, maximum=3)
+    scope = "declared-synthetic-project"
+    config = tmp_path / "run.json"
+    config.write_text(
+        spec.model_copy(update={"account_scope": scope}).model_dump_json(),
+        encoding="utf-8",
+    )
+    store = ("--store", str(tmp_path / "store"))
+    original_key = "synthetic-original-decisions-key"
+    changed_key = "synthetic-changed-decisions-key"
+    started = control(
+        cli(tmp_path, "run", "--config", str(config), *store, key=original_key)
+    )
+    assert started["status"] == "partial"
+    run_id = started["run_id"]
+    run = ("--run", run_id, *store)
+    manifest = json.loads(Path(started["artifacts"]["manifest"]).read_bytes())
+    assert manifest["production_context"]["account_scope"] == scope
+
+    exported = control(cli(tmp_path, "results", "export", *run))
+    original_path = Path(exported["artifacts"]["export"])
+    original = original_path.read_bytes()
+    rows = [json.loads(line) for line in original.splitlines()]
+    assert [row["status"] for row in rows] == ["complete", "invalid", "complete"]
+    forwarding_log = tmp_path / "forwarding.jsonl"
+    original_forwards = forwarding_log.read_bytes()
+    assert len(original_forwards.splitlines()) == 1
+
+    for command, key in (
+        (("resume",), changed_key),
+        (("runs", "resume"), original_key),
+        (("resume",), None),
+    ):
+        denied = cli(
+            tmp_path,
+            *command,
+            *run,
+            "--retry-task",
+            rows[1]["task_id"],
+            "--retry-id",
+            "retry-original",
+            key=key,
+            deny_credential_lookup=True,
+        )
+        assert denied.returncode == 2, (denied.stdout, denied.stderr)
+        reply = json.loads(denied.stdout)
+        assert reply["schema_version"] == 1
+        assert reply["status"] == "error"
+        assert reply["run_id"] == run_id
+        assert reply["run_status"] == started["run_status"]
+        assert reply["error"]["category"] == "retry_account_unverified"
+        assert reply["error"]["retryable"] is False
+        for private in (scope, original_key, changed_key):
+            assert private not in denied.stdout + denied.stderr
+
+    recovered = control(
+        cli(tmp_path, "resume", *run, key=None, deny_credential_lookup=True)
+    )
+    assert recovered["data"]["retry_operations"] == 0
+    assert recovered["data"]["attempts"] == started["data"]["attempts"] == 1
+    assert control(cli(tmp_path, "results", "export", *run)) == exported
+    assert original_path.read_bytes() == original
+    assert forwarding_log.read_bytes() == original_forwards
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])

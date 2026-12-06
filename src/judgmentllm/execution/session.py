@@ -35,6 +35,7 @@ from judgmentllm.execution.retry import (
     authorize_automatic_retry,
     automatic_retry_id,
     prepare_subset_retry,
+    require_explicit_retry_account,
 )
 from judgmentllm.output_commitments import validate_output_commitment
 from judgmentllm.persistence.bulk import (
@@ -694,6 +695,10 @@ class ExecutionSession:
         attempt = self.repository.get_attempt(self.run_id, work.attempt_id)
         if self.cancelled or attempt.state not in {"prepared", "claimed"}:
             return False
+        # Older releases could prepare a retry that was never sent. Apply the
+        # account gate on plain recovery as well, before checking credentials.
+        if attempt.attempt_number > 1 and attempt.next_eligible_at is None:
+            require_explicit_retry_account(self.prepared.manifest)
         if (
             self.bulk_live != (bulk is not None)
             or work.prepared.bulk_live != self.bulk_live

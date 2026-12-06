@@ -95,7 +95,13 @@ _LIFECYCLE = {
     "auth",
     "providers",
 }
-_USAGE = {"usage", "validation", "unsupported_capability", "not_found"}
+_USAGE = {
+    "usage",
+    "validation",
+    "unsupported_capability",
+    "retry_account_unverified",
+    "not_found",
+}
 
 
 def _command_name(args: Sequence[str]) -> str:

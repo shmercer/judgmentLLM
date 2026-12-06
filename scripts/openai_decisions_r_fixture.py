@@ -78,7 +78,8 @@ def persist(root: Path) -> None:
                     for row in repository.iter_results(report["run_id"])
                     if row.status == "invalid"
                 )
-            env["DECISIONS_FIXTURE_FILTER"] = "0"
+            env["OPENAI_API_KEY"] = "synthetic-changed-decisions-key"
+            env["DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP"] = "1"
             retried = subprocess.run(
                 [
                     str(console),
@@ -98,13 +99,15 @@ def persist(root: Path) -> None:
                 text=True,
                 timeout=30,
             )
-            assert retried.returncode == 3, (retried.stdout, retried.stderr)
+            assert retried.returncode == 2, (retried.stdout, retried.stderr)
+            assert not (location / "unexpected-credential-lookup").exists()
             runs.append(
                 dict(
                     run_id=report["run_id"],
                     kind=kind,
                     capture=capture,
                     location=str(location),
+                    retry_control=json.loads(retried.stdout),
                 )
             )
     (root / "runs.json").write_text(json.dumps(runs), encoding="utf-8")

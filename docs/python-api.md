@@ -190,6 +190,14 @@ three-attempt budget and persistent automatic backoff remain in force. A fresh
 retry can select a new mock fixture after earlier outcomes have committed;
 recovering an unfinished attempt requires its matching original fixture.
 
+For ordinary live OpenAI Decisions, `resume_run` and `aresume_run` reject
+`retry=` before credential lookup or authorization with a `LifecycleError`
+whose `category` is `retry_account_unverified` and `retryable` is false.
+That route has no authoritative original-account evidence. The lower-level
+`authorize_subset_retry` also rejects authorization on that route.
+Recovery can replay existing observations. A prepared or claimed explicit
+retry from an older release receives the same error at the send boundary.
+
 Normal resume never repeats completed judgments or invents missing outcomes.
 Uncertain acceptance is reconciled, and acknowledged missing observations require
 authoritative retrieval. Unavailable evidence remains unresolved. Invalid/refused

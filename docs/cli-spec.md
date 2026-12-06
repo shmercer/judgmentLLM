@@ -212,6 +212,17 @@ and interruption alone never authorize automatic resubmission. Authoritative
 nonacceptance discovered during recovery does not manufacture a prior normalized
 outcome for explicit subset retry.
 
+For ordinary live OpenAI Decisions, both `resume` and `runs resume` reject an
+explicit retry with exit 2, `error.category: retry_account_unverified`, and
+`error.retryable: false`. The original account cannot be verified from the
+durable record. A declared `account_scope`, a provider or project ID, and
+credential presence describe routing or intent. Account verification requires
+independent evidence linking the original account to the retry. The rejection
+occurs before credential lookup and retry authorization. Plain resume can
+recover saved observations. If it reaches an older prepared or claimed explicit
+retry that would require a new send, it returns the same disposition before
+checking credentials for that attempt.
+
 ### Mock execution inputs
 
 `run` and `resume` accept these synthetic-service options:
@@ -312,7 +323,8 @@ shows the same safe outcome, counts, and paths as readable text.
 | `130` | Handled interruption after cleanup, with available durable identity and artifacts. |
 
 Error categories are `usage`, `validation`, `unsupported_capability`, `not_found`,
-`execution`, `partial_completion`, `interrupted`, and `internal`. Retryability
+`retry_account_unverified`, `execution`, `partial_completion`, `interrupted`,
+and `internal`. Retryability
 means an automatic retry is appropriate; manual selection remains explicit.
 
 A successful query of a failed run is exit 0 with `status: ok` and
