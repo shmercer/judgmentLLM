@@ -21,6 +21,16 @@ and physical disposition. Preserve both orders and the occurrence's lineage
 when joining back to the design. The same contract applies to ordinary live
 with a sealed initial transport index. [Occurrence and cut fields](data-contracts.md#comparative-live-occurrence-crosswalk)
 
+For V4 grouped Decisions, use `results provenance --include-occurrences`
+and require manifest version 5. Read `occurrences.jsonl` with
+`jsonlite::fromJSON(line, simplifyVector = FALSE)`. Join original questions by
+physical identity, task ID and named question key, independent of file order.
+For retries, keep their attempt identities and relate them to the original
+schedule by run, request and task IDs. Use all schedule rows for the
+completeness check, including when `result_high_water_mark` is zero. Match
+against the consumer's own run-bound scientific mapping before selecting
+attempts for analysis. [Grouped Decisions occurrence contract](data-contracts.md#grouped-decisions-occurrence-crosswalk)
+
 ## PR E Gemini Decisions
 
 The strict local Gemini test reads installed CLI JSONL, lossless CSV,

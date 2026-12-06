@@ -1,0 +1,364 @@
+"""Installed CLI evidence for the original SCHED1 schedule at saved-run cuts."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_bulk_live_sdk import _console  # pyright: ignore[reportPrivateUsage]
+from test_decisions_contracts import pair_spec
+from test_decisions_lifecycle import native_spec
+from test_decisions_processes import run_child
+
+from judgmentllm.persistence.repository import Repository
+from judgmentllm.preparation import prepare_run
+
+_PROVENANCE = ("results", "provenance", "--run", "001")
+_ORIGINAL = ["001", "002"]
+
+
+def _lines(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+def _prepare(root: Path, capture: str = "full") -> tuple[Path, Path]:
+    spec = pair_spec(root, maximum=2)
+    spec = spec.model_copy(
+        update={
+            "capture": capture,
+            "execution": spec.execution.model_copy(update={"concurrency": 1}),
+        }
+    )
+    config = root / "run.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    with prepare_run(config, store=root / "store", run_id="001") as prepared:
+        directory = prepared.store.root
+    return config, directory
+
+
+def _read_cut(
+    root: Path, directory: Path
+) -> tuple[dict[str, Any], Path, dict[str, Path]]:
+    response = _console(root, *_PROVENANCE, "--include-occurrences")
+    report = response["data"]
+    bundle = report["manifest"]
+    path = Path(report["manifest_path"])
+    assert json.loads(path.read_bytes()) == bundle
+    assert response["run_id"] == bundle["run_id"] == "001"
+    assert report["bundle_id"] == bundle["bundle_id"]
+    assert (
+        report["provenance_report_version"]
+        == bundle["provenance_manifest_version"]
+        == 5
+    )
+    assert bundle["physical_row_version"] == bundle["question_row_version"] == 1
+    assert (
+        bundle["source_manifest_sha256"]
+        == sha256((directory / "manifest.json").read_bytes()).hexdigest()
+    )
+    files: dict[str, Path] = {}
+    for file in bundle["files"]:
+        identity = file["artifact"]
+        companion = directory / identity["relative_path"]
+        raw = companion.read_bytes()
+        assert (len(raw), sha256(raw).hexdigest(), len(raw.splitlines())) == (
+            identity["byte_length"],
+            identity["sha256"],
+            file["rows"] + int(file["name"].endswith(".csv")),
+        )
+        files[file["name"]] = companion
+    assert tuple(files) == (
+        "questions.jsonl",
+        "questions.csv",
+        "physical.jsonl",
+        "physical.csv",
+        "occurrences.jsonl",
+    )
+    return bundle, path, files
+
+
+def _check_schedule(files: dict[str, Path]) -> list[dict[str, Any]]:
+    occurrences = _lines(files["occurrences.jsonl"])
+    questions = _lines(files["questions.jsonl"])
+    physical = _lines(files["physical.jsonl"])
+    originals = [row for row in questions if row["parent_commitment_sha256"] is None]
+    assert len(occurrences) == len(originals) == 12
+    assert len({row["task_id"] for row in occurrences}) == 12
+    assert len({row["pair"]["pair_uid"] for row in occurrences}) == 12
+    assert len({row["identity"]["attempt_id"] for row in occurrences}) == 8
+    for index, (occurrence, question) in enumerate(
+        zip(occurrences, originals, strict=True)
+    ):
+        pair = occurrence["pair"]
+        presentation, criterion = divmod(index, 3)
+        repetition, reversal = divmod(presentation, 2)
+        trait = f"{criterion + 1:02d}"
+        assert occurrence["occurrence_version"] == 1
+        assert occurrence["identity"] == question["identity"]
+        assert sum(row["identity"] == occurrence["identity"] for row in physical) == 1
+        assert (
+            occurrence["source_presentation_id"]
+            == question["source_presentation_id"]
+            == "comparison-001"
+        )
+        assert occurrence["presentation_id"] == question["presentation_id"]
+        assert occurrence["task_id"] == question["question"]["task_id"]
+        assert occurrence["question_key"] == question["question"]["key"]
+        assert pair == question["question"]["pair"]
+        assert pair["pair_id"] == "pair-001"
+        assert (
+            pair["trait_id"] == trait
+            and pair["source_pair_uid"] == f"criterion-{trait}"
+        )
+        assert (pair["repetition_index"], pair["is_reversal"]) == (
+            repetition,
+            bool(reversal),
+        )
+        assert pair["original_order"] == _ORIGINAL
+        assert pair["presented_order"] == (_ORIGINAL if reversal else _ORIGINAL[::-1])
+    assert len({row["presentation_id"] for row in occurrences}) == 4
+    assert len({row["pair"]["reversal_group"] for row in occurrences}) == 2
+    return occurrences
+
+
+def _check_cuts(root: Path, capture: str) -> tuple[Path, Path, Path]:
+    config, directory = _prepare(root, capture)
+    legacy = _console(root, *_PROVENANCE)["data"]["manifest"]
+    empty, empty_path, empty_files = _read_cut(root, directory)
+    assert legacy["provenance_manifest_version"] == 1
+    assert legacy["bundle_id"] != empty["bundle_id"]
+    assert legacy["files"] == empty["files"][:4]
+    for key in ("source_manifest_sha256", "event_high_water_mark", "totals"):
+        assert legacy[key] == empty[key]
+    assert empty["result_high_water_mark"] == empty["usage_high_water_mark"] == 0
+    assert empty["totals"]["known_invocations"] == 0
+    assert all(row["status"] is None for row in _lines(empty_files["questions.jsonl"]))
+    assert all(
+        row["state"] == "prepared" for row in _lines(empty_files["physical.jsonl"])
+    )
+    original_schedule = _check_schedule(empty_files)
+    empty_bytes = empty_path.read_bytes()
+
+    # The child exits immediately after a physical response's named outcomes commit.
+    child = run_child(root / "store", config, "after_result")
+    assert child.returncode == 73, (child.stdout, child.stderr)
+    partial, _, partial_files = _read_cut(root, directory)
+    assert (
+        partial["result_high_water_mark"] == 2 and partial["usage_high_water_mark"] == 1
+    )
+    assert partial["totals"]["known_invocations"] == 1
+    assert sorted(
+        row["status"]
+        for row in _lines(partial_files["questions.jsonl"])
+        if row["status"]
+    ) == ["complete", "refused"]
+    assert _check_schedule(partial_files) == original_schedule
+
+    retry = run_child(root / "store", config, mode="retry")
+    assert retry.returncode == 0, (retry.stdout, retry.stderr)
+    retry_attempt = json.loads(retry.stdout)["attempt_id"]
+    for name in ("run.json", "responses.jsonl", "presentations.jsonl"):
+        (root / name).unlink()
+    latest, latest_path, latest_files = _read_cut(root, directory)
+    assert _read_cut(root, directory)[0] == latest
+    assert empty_path.read_bytes() == empty_bytes
+    assert (
+        empty_files["occurrences.jsonl"]
+        == partial_files["occurrences.jsonl"]
+        == latest_files["occurrences.jsonl"]
+    )
+    assert len({empty["bundle_id"], partial["bundle_id"], latest["bundle_id"]}) == 3
+    assert latest["event_high_water_mark"] > partial["event_high_water_mark"]
+    assert latest["result_high_water_mark"] == partial["result_high_water_mark"]
+    assert latest["usage_high_water_mark"] == partial["usage_high_water_mark"]
+    assert latest["totals"] == partial["totals"]
+    status = _console(root, "runs", "status", "--run", "001")["data"]
+    assert Path(status["decisions"]["provenance_manifest"]) == latest_path
+
+    questions = _lines(latest_files["questions.jsonl"])
+    (retry_row,) = [
+        row for row in questions if row["identity"]["attempt_id"] == retry_attempt
+    ]
+    (original,) = [
+        row
+        for row in original_schedule
+        if row["task_id"] == retry_row["question"]["task_id"]
+    ]
+    assert retry_row["parent_commitment_sha256"] is not None
+    assert retry_row["identity"]["request_uid"] == original["identity"]["request_uid"]
+    assert retry_row["question"]["key"] == original["question_key"]
+    assert retry_row["question"]["pair"] == original["pair"]
+    assert retry_attempt != original["identity"]["attempt_id"]
+    assert retry_row["normalized_result_sha256"] is None
+
+    export = _console(
+        root,
+        "results",
+        "export",
+        "--run",
+        "001",
+        "--high-water-mark",
+        str(latest["result_high_water_mark"]),
+    )
+    result_path = Path(export["data"]["files"][0]["path"])
+    results = _lines(result_path)
+    for result in results:
+        (row,) = [
+            q
+            for q in questions
+            if q["question"]["task_id"] == result["task_id"]
+            and q["identity"]["attempt_id"] == result["attempt_id"]
+        ]
+        record = json.dumps(
+            [1, "normalized-result", result],
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        assert sha256(record).hexdigest() == row["normalized_result_sha256"]
+    (complete,) = [row for row in results if row["status"] == "complete"]
+    assert complete["winner_id"] == complete["presented_order"][1] == "001"
+    assert (complete["p_left"], complete["p_right"], complete["confidence"]) == (
+        0.8,
+        0.2,
+        0.8,
+    )
+    return empty_path, latest_path, result_path
+
+
+def test_installed_decisions_occurrence_cuts(tmp_path: Path) -> None:
+    _check_cuts(tmp_path, "full")
+
+
+def test_installed_decisions_occurrences_require_explicit_presentations(
+    tmp_path: Path,
+) -> None:
+    with prepare_run(
+        native_spec(tmp_path), store=tmp_path / "store", run_id="001"
+    ) as prepared:
+        directory = prepared.store.root
+    failed = _console(tmp_path, *_PROVENANCE, "--include-occurrences", ok=False)
+    assert failed["error"]["category"] == "validation"
+    assert not list((directory / "decisions-provenance").glob("*.json"))
+
+
+@pytest.mark.parametrize("case", ["missing", "swapped", "duplicate"])
+def test_installed_decisions_occurrence_rejects_corrupt_membership(
+    tmp_path: Path, case: str
+) -> None:
+    _, directory = _prepare(tmp_path)
+    with Repository(tmp_path / "store") as repository:
+        connection = repository.connection
+        first, same_order_repeat = list(repository.iter_requests("001"))[::4]
+        if case == "missing":
+            trigger_name = "attempt_tasks_no_delete"
+            mutations = [
+                (
+                    "DELETE FROM attempt_tasks WHERE position=0 AND request_uid=?",
+                    (first.request_uid,),
+                )
+            ]
+        elif case == "swapped":
+            # The two requests have the same criteria and presented order.
+            trigger_name = "requests_identity"
+            mutations = [
+                (
+                    "UPDATE requests SET scheduling_ordinal=? WHERE request_uid=?",
+                    (ordinal, uid),
+                )
+                for ordinal, uid in (
+                    (8, first.request_uid),
+                    (0, same_order_repeat.request_uid),
+                    (4, first.request_uid),
+                )
+            ]
+        else:
+            # Simulate duplicate evidence across requests, bypassing the FK to the
+            # original attempt membership only in this disposable fixture.
+            connection.execute("PRAGMA foreign_keys=OFF")
+            trigger_name = "request_tasks_no_update"
+            task_id = repository.request_task_ids("001", same_order_repeat.request_uid)[
+                0
+            ]
+            mutations = [
+                (
+                    "UPDATE request_tasks SET task_id=? WHERE request_uid=? AND position=0",
+                    (task_id, first.request_uid),
+                )
+            ]
+        trigger = connection.execute(
+            "SELECT sql FROM sqlite_schema WHERE name=?", (trigger_name,)
+        ).fetchone()[0]
+        with repository.transaction():
+            connection.execute(f"DROP TRIGGER {trigger_name}")
+            for sql, parameters in mutations:
+                connection.execute(sql, parameters)
+            connection.execute(trigger)
+    failed = _console(tmp_path, *_PROVENANCE, "--include-occurrences", ok=False)
+    assert failed["status"] == "error"
+    assert not list((directory / "decisions-provenance").glob("*.json"))
+
+
+@pytest.mark.r_interop
+def test_r_joins_installed_decisions_occurrence_cuts(tmp_path: Path) -> None:
+    paths = _check_cuts(tmp_path, "minimal")
+    subprocess.run(
+        [
+            "Rscript",
+            "--vanilla",
+            "-e",
+            """
+            args <- commandArgs(trailingOnly = TRUE)
+            read <- function(path) jsonlite::fromJSON(path, simplifyVector = FALSE)
+            records <- function(path) lapply(readLines(path), jsonlite::fromJSON,
+                                              simplifyVector = FALSE)
+            companion <- function(path, manifest, name) {
+              entry <- Filter(function(x) x$name == name, manifest$files)
+              stopifnot(length(entry) == 1L)
+              file.path(dirname(dirname(path)), entry[[1]]$artifact$relative_path)
+            }
+            empty <- read(args[[1]])
+            partial <- read(args[[2]])
+            stopifnot(empty$result_high_water_mark == 0L,
+                      partial$result_high_water_mark == 2L,
+                      identical(empty$source_manifest_sha256, partial$source_manifest_sha256))
+            occurrence_file <- function(path, manifest) companion(path, manifest, "occurrences.jsonl")
+            plan <- records(occurrence_file(args[[1]], empty))
+            stopifnot(identical(plan, records(occurrence_file(args[[2]], partial))),
+                      length(plan) == 12L)
+            questions <- rev(records(companion(args[[2]], partial, "questions.jsonl")))
+            physical <- rev(records(companion(args[[2]], partial, "physical.jsonl")))
+            results <- rev(records(args[[3]]))
+            orders <- vapply(plan, function(x) paste(unlist(x$pair$presented_order),
+                                                     collapse = ","), character(1))
+            stopifnot(identical(orders, rep(c("002,001", "001,002"), each = 3, times = 2)),
+                      length(unique(vapply(plan, function(x) x$pair$pair_uid, character(1)))) == 12L)
+            for (occurrence in plan) {
+              q <- Filter(function(x) identical(x$identity, occurrence$identity) &&
+                          identical(x$question$task_id, occurrence$task_id), questions)
+              p <- Filter(function(x) identical(x$identity, occurrence$identity), physical)
+              stopifnot(length(q) == 1L, length(p) == 1L,
+                        identical(q[[1]]$question$pair, occurrence$pair),
+                        identical(q[[1]]$question$key, occurrence$question_key),
+                        identical(unlist(occurrence$pair$original_order), c("001", "002")),
+                        identical(occurrence$source_presentation_id, "comparison-001"))
+              row <- Filter(function(x) identical(x$task_id, occurrence$task_id) &&
+                            identical(x$attempt_id, occurrence$identity$attempt_id), results)
+              if (is.null(q[[1]]$normalized_result_sha256)) {
+                stopifnot(length(row) == 0L, is.null(q[[1]]$status), is.null(p[[1]]$selected_usage))
+              } else {
+                stopifnot(length(row) == 1L, identical(row[[1]]$pair_uid, occurrence$pair$pair_uid),
+                          identical(row[[1]]$trait_id, occurrence$pair$trait_id))
+              }
+            }
+            stopifnot(sum(vapply(physical, function(x) !is.null(x$selected_usage), logical(1))) == 1L)
+            """,
+            *map(str, paths),
+        ],
+        check=True,
+        timeout=30,
+    )

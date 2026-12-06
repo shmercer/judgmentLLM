@@ -57,6 +57,45 @@ be exported after the original inputs have been removed. Historical or
 synthetic preparations without the required transport index retain their
 existing provenance availability and carry no occurrence crosswalk.
 
+## Grouped Decisions occurrence crosswalk
+
+`results provenance --run RUN --store STORE --include-occurrences --json`
+publishes a Decisions report and bundle manifest version 5 for sealed V4 runs
+with explicit pair presentations (executable manifest versions 8–11).
+The corresponding Python keyword is `include_occurrences=True` on
+`export_run_provenance` and `export_decisions_provenance`. Ordinary Decisions
+exports retain their existing versions and bundle IDs. Version 5 has its own
+bundle ID domain and declares the existing physical and question row versions.
+
+The fifth file, `occurrences.jsonl`, contains one `occurrence_version: 1` row
+per planned logical judgment, in sealed request order and then original
+question order. Each row has the original physical `identity`, `task_id`,
+`question_key`, `source_presentation_id`, `presentation_id`, and the same
+`pair` structure used by the question companion. In `pair`, `source_pair_uid`
+identifies the declared criterion member and `pair_uid` identifies the
+individual occurrence. The structure also retains `pair_id`, `trait_id`,
+original left and right IDs, both item orders, `repetition_index`,
+`is_reversal`, and `reversal_group`. Same-order repetitions have distinct
+occurrence IDs. IDs are opaque strings.
+
+The bundle commits the schedule's hash, byte length and row count together
+with the question and physical files, exact run and executable manifest hash,
+and one result, usage and event cut. Join an original question by
+`identity`, `task_id` and `question_key` (`question.task_id` and
+`question.key` in the question row). Join physical evidence by `identity`.
+A retry question joins the planned occurrence by run, request and task IDs,
+and has its own physical identity. Export normalized results at the bundle's
+`result_high_water_mark` and join by run, request, attempt and task IDs.
+Usage remains on the physical attempt.
+
+The schedule includes unsubmitted work and is identical across result cuts
+of the same run. Export verifies the retained presentation index, ordered
+request and attempt membership, and original transport commitments against
+the seal. The original input files are unnecessary for this read. The
+occurrence-enabled export fails if the required sealed evidence is absent or
+inconsistent. Use the published manifest's file identities when reopening a
+saved bundle. Export only reads run state and publishes local audit artifacts.
+
 ## Historical full-snapshot path identity
 
 Sealed storage-schema-3 preparations using executable manifest 2 and RunSpec 2
