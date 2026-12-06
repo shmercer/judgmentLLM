@@ -89,12 +89,14 @@ and has its own physical identity. Export normalized results at the bundle's
 Usage remains on the physical attempt.
 
 The schedule includes unsubmitted work and is identical across result cuts
-of the same run. Export verifies the retained presentation index, ordered
-request and attempt membership, and original transport commitments against
-the seal. The original input files are unnecessary for this read. The
-occurrence-enabled export fails if the required sealed evidence is absent or
-inconsistent. Use the published manifest's file identities when reopening a
-saved bundle. Export only reads run state and publishes local audit artifacts.
+of the same run. Export verifies the saved presentation source binding and
+matches its complete ordered projection to the sealed original receipts and
+request and attempt membership. It repeats these checks before returning a
+previously published bundle from the same cut. The original input files are
+unnecessary for this read. The occurrence-enabled export fails if the required
+sealed evidence is absent or inconsistent. Use the published manifest's file
+identities when reopening a saved bundle. Export only reads run state and
+publishes local audit artifacts.
 
 ## Historical full-snapshot path identity
 

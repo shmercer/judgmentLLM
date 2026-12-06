@@ -4,18 +4,28 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Generator
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_bulk_live_sdk import _console  # pyright: ignore[reportPrivateUsage]
-from test_decisions_contracts import pair_spec
+from test_decisions_contracts import pair_spec, presentation
 from test_decisions_lifecycle import native_spec
 from test_decisions_processes import run_child
 
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.hashing import canonical_bytes
+from judgmentllm.persistence.presentations import iter_presentations
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import prepare_run
+from judgmentllm.preparation.decisions import presentation_index_digest
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV8,
+    parse_executable_manifest,
+)
 
 _PROVENANCE = ("results", "provenance", "--run", "001")
 _ORIGINAL = ["001", "002"]
@@ -246,6 +256,125 @@ def test_installed_decisions_occurrences_require_explicit_presentations(
     assert not list((directory / "decisions-provenance").glob("*.json"))
 
 
+@contextmanager
+def _without_trigger(repository: Repository, name: str) -> Generator[None]:
+    connection = repository.connection
+    trigger = connection.execute(
+        "SELECT sql FROM sqlite_schema WHERE name=?", (name,)
+    ).fetchone()[0]
+    with repository.transaction():
+        connection.execute(f"DROP TRIGGER {name}")
+        yield
+        connection.execute(trigger)
+
+
+def test_installed_decisions_occurrences_reject_different_sealed_projection(
+    tmp_path: Path,
+) -> None:
+    config, directory = _prepare(tmp_path, "minimal")
+    manifest_path = directory / "manifest.json"
+    original = parse_executable_manifest(manifest_path.read_bytes())
+    assert isinstance(original, ExecutableRunManifestV8)
+    # Prepare a valid seed-42 source, then bind it to the seed-41 transport index.
+    (tmp_path / "presentations.jsonl").write_bytes(
+        canonical_bytes(presentation(42)) + b"\n"
+    )
+    with prepare_run(config, store=tmp_path / "alternate", run_id="001") as alternate:
+        source = next(
+            s for s in alternate.manifest.sources if s.role == "pair_presentations"
+        )
+        row = alternate.repository.get_source("001", source.source_id)
+        (index,) = iter_presentations(alternate.repository, "001")
+    rebound = original.model_copy(
+        update={
+            "sources": tuple(
+                source if s.source_id == source.source_id else s
+                for s in original.sources
+            )
+        }
+    )
+    assert rebound.sources != original.sources
+    with Repository(tmp_path / "store") as repository:
+        connection = repository.connection
+        with _without_trigger(repository, "sources_frozen_update"):
+            connection.execute(
+                "UPDATE sources SET raw_sha256=?,canonical_sha256=?,generation_json=? WHERE run_id=? AND source_id=?",
+                (
+                    row.raw_sha256,
+                    row.canonical_sha256,
+                    row.generation_json,
+                    "001",
+                    source.source_id,
+                ),
+            )
+        with _without_trigger(repository, "presentation_inputs_immutable_update"):
+            connection.execute(
+                "UPDATE presentation_inputs SET record_sha256=?,structure_json=? WHERE run_id=? AND source_presentation_id=?",
+                (
+                    index.record_sha256,
+                    index.structure_json,
+                    "001",
+                    index.source_presentation_id,
+                ),
+            )
+        assert presentation_index_digest(repository, "001") == (
+            source.index_sha256,
+            source.record_count,
+        )
+        raw = canonical_bytes(rebound)
+        artifact = ArtifactStore(directory, create=False).put(raw, "application/json")
+        repository.register_artifact("001", artifact)
+        with _without_trigger(repository, "runs_manifest_immutable"):
+            connection.execute(
+                "UPDATE runs SET manifest_sha256=? WHERE run_id=?",
+                (artifact.sha256, "001"),
+            )
+        manifest_path.write_bytes(raw)
+    _console(tmp_path, *_PROVENANCE)
+    failed = _console(tmp_path, *_PROVENANCE, "--include-occurrences", ok=False)
+    assert failed["error"]["category"] == "execution"
+
+
+def test_installed_decisions_occurrences_require_saved_source_binding(
+    tmp_path: Path,
+) -> None:
+    _prepare(tmp_path)
+    with Repository(tmp_path / "store") as repository:
+        # Leave the indexed structure and transport receipts intact.
+        repository.connection.execute("PRAGMA foreign_keys=OFF")
+        with _without_trigger(repository, "sources_frozen_delete"):
+            repository.connection.execute(
+                "DELETE FROM sources WHERE run_id=? AND role='pair_presentations'",
+                ("001",),
+            )
+    _console(tmp_path, *_PROVENANCE)
+    failed = _console(tmp_path, *_PROVENANCE, "--include-occurrences", ok=False)
+    assert failed["error"]["category"] == "execution"
+
+
+def test_installed_decisions_occurrences_revalidate_cached_cut(tmp_path: Path) -> None:
+    config, directory = _prepare(tmp_path)
+    child = run_child(tmp_path / "store", config, "after_result")
+    assert child.returncode == 73, (child.stdout, child.stderr)
+    cached, path, _ = _read_cut(tmp_path, directory)
+    assert (
+        cached["result_high_water_mark"] == 2 and cached["usage_high_water_mark"] == 1
+    )
+    legacy = _console(tmp_path, *_PROVENANCE)["data"]["manifest"]
+    with Repository(tmp_path / "store") as repository:
+        last = list(repository.iter_attempts("001"))[-1]
+        assert last.state == "prepared"
+        with _without_trigger(repository, "attempt_tasks_no_delete"):
+            repository.connection.execute(
+                "DELETE FROM attempt_tasks WHERE run_id=? AND attempt_id=?",
+                ("001", last.attempt_id),
+            )
+    failed = _console(tmp_path, *_PROVENANCE, "--include-occurrences", ok=False)
+    assert failed["error"]["category"] == "execution"
+    assert json.loads(path.read_bytes()) == cached
+    assert _console(tmp_path, *_PROVENANCE)["data"]["manifest"] == legacy
+
+
 @pytest.mark.parametrize("case", ["missing", "swapped", "duplicate"])
 def test_installed_decisions_occurrence_rejects_corrupt_membership(
     tmp_path: Path, case: str
@@ -290,14 +419,9 @@ def test_installed_decisions_occurrence_rejects_corrupt_membership(
                     (task_id, first.request_uid),
                 )
             ]
-        trigger = connection.execute(
-            "SELECT sql FROM sqlite_schema WHERE name=?", (trigger_name,)
-        ).fetchone()[0]
-        with repository.transaction():
-            connection.execute(f"DROP TRIGGER {trigger_name}")
+        with _without_trigger(repository, trigger_name):
             for sql, parameters in mutations:
                 connection.execute(sql, parameters)
-            connection.execute(trigger)
     failed = _console(tmp_path, *_PROVENANCE, "--include-occurrences", ok=False)
     assert failed["status"] == "error"
     assert not list((directory / "decisions-provenance").glob("*.json"))

@@ -178,6 +178,28 @@ def presentation_index_digest(repository: Repository, run_id: str) -> tuple[str,
     return digest.hexdigest(), count
 
 
+def iter_sealed_presentations(
+    repository: Repository, manifest: ExecutableRunManifestV8
+) -> Iterator[PreparedPairPresentationV1]:
+    """Project the canonical presentation index from the saved registry binding."""
+    from judgmentllm.preparation import _verify_metadata  # pyright: ignore[reportPrivateUsage]
+
+    _verify_metadata(repository, manifest)
+    commitment = next(s for s in manifest.sources if s.role == "pair_presentations")
+    for ordinal, index in enumerate(iter_presentations(repository, manifest.run_id)):
+        source = PairPresentationInputV1.model_validate_json(index.structure_json)
+        if (
+            index.source_id != commitment.source_id
+            or index.ordinal != ordinal
+            or index.byte_offset + index.byte_length > commitment.byte_length
+            or index.source_presentation_id != source.source_presentation_id
+            or index.structure_json != canonical_bytes(source).decode("utf-8")
+            or index.record_sha256 != semantic_digest("presentation-input-v1", source)
+        ):
+            raise PreparationError("presentation index differs from sealed source")
+        yield from project_presentation(source)
+
+
 def read_decisions_attempt_commitment(
     repository: Repository, store: ArtifactStore, attempt: AttemptRecord
 ) -> DecisionsCommitmentV1:

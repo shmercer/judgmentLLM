@@ -22,7 +22,7 @@ from judgmentllm.decisions.records import (
     TypeSafeDecisionsLimitsV3,
 )
 from judgmentllm.decisions.replay import DecisionsReplayMetadataV1
-from judgmentllm.decisions.transport import DecisionsCommitmentV1
+from judgmentllm.decisions.transport import DecisionsCommitmentV1, decisions_request_uid
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.lifecycle_models import DecisionsRejectionDiagnostic, DecisionsStatusV1
 from judgmentllm.models import ID
@@ -72,8 +72,12 @@ from judgmentllm.persistence.receipts import (
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.persistence.sources import PairStructure
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
+from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.preparation.decisions import iter_initial_decisions_commitments
+from judgmentllm.preparation.decisions import (
+    iter_initial_decisions_commitments,
+    iter_sealed_presentations,
+)
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
@@ -862,39 +866,78 @@ def _reference(bundle_id: str) -> str:
 def _occurrence_rows(
     repository: Repository, manifest: ExecutableRunManifestV8, artifacts: ArtifactStore
 ) -> Iterator[DecisionsOccurrenceV1]:
-    ordinal = 0
-    for receipt in iter_initial_decisions_commitments(repository, manifest, artifacts):
-        if (
-            receipt.source_presentation_id is None
-            or receipt.presentation_id is None
-            or receipt.source_record_id != receipt.source_presentation_id
-        ):
-            raise IntegrityError(
-                "Decisions occurrence lacks sealed presentation evidence"
-            )
-        for question in receipt.questions:
-            pair = question.pair
-            task = repository.get_task(manifest.run_id, question.task_id)
+    receipts = iter_initial_decisions_commitments(repository, manifest, artifacts)
+    ordinal = presentation_count = 0
+    for presentation in iter_sealed_presentations(repository, manifest):
+        presentation_count += 1
+        source_hash = semantic_digest("decisions-source-v1", presentation)
+        offset = 0
+        # Keep the original physical splits within each canonical presentation.
+        while offset < len(presentation.members):
+            receipt = next(receipts, None)
+            if receipt is None:
+                raise IntegrityError("Decisions presentation lacks original receipts")
+            end = offset + len(receipt.questions)
             if (
-                pair is None
-                or pair.source_pair_uid is None
-                or pair.reversal_group is None
-                or (task.pair_uid, task.pair_id, task.trait_id, task.scheduling_ordinal)
-                != (pair.pair_uid, pair.pair_id, question.trait_id, ordinal)
-                or pair.trait_id != question.trait_id
+                end > len(presentation.members)
+                or receipt.source_presentation_id != presentation.source_presentation_id
+                or receipt.source_record_id != presentation.source_presentation_id
+                or receipt.presentation_id != presentation.presentation_id
+                or receipt.configuration_sha256 != manifest.configuration_sha256
+                or receipt.identity.request_uid
+                != decisions_request_uid(
+                    manifest.configuration_sha256,
+                    presentation.source_presentation_id,
+                    presentation.presentation_id,
+                    source_hash,
+                    receipt.shared_input_sha256,
+                    [question.task_id for question in receipt.questions],
+                )
+                or receipt.identity.attempt_id
+                != stable_id(
+                    "attempt", manifest.run_id, receipt.identity.request_uid, 1
+                )
             ):
                 raise IntegrityError(
-                    "Decisions occurrence differs from sealed membership"
+                    "Decisions receipt differs from sealed presentation"
                 )
-            yield DecisionsOccurrenceV1(
-                identity=receipt.identity,
-                task_id=question.task_id,
-                question_key=question.key,
-                source_presentation_id=receipt.source_presentation_id,
-                presentation_id=receipt.presentation_id,
-                pair=pair,
-            )
-            ordinal += 1
+            for question, pair in zip(
+                receipt.questions, presentation.members[offset:end], strict=True
+            ):
+                task = repository.get_task(manifest.run_id, question.task_id)
+                if (
+                    question.pair != pair
+                    or question.trait_id != pair.trait_id
+                    or question.task_id
+                    != stable_id("task", "pairwise", pair.pair_uid, pair.trait_id)
+                    or (
+                        task.pair_uid,
+                        task.pair_id,
+                        task.trait_id,
+                        task.scheduling_ordinal,
+                    )
+                    != (pair.pair_uid, pair.pair_id, pair.trait_id, ordinal)
+                ):
+                    raise IntegrityError(
+                        "Decisions occurrence differs from sealed membership"
+                    )
+                yield DecisionsOccurrenceV1(
+                    identity=receipt.identity,
+                    task_id=question.task_id,
+                    question_key=question.key,
+                    source_presentation_id=presentation.source_presentation_id,
+                    presentation_id=presentation.presentation_id,
+                    pair=pair,
+                )
+                ordinal += 1
+            offset = end
+    if (
+        next(receipts, None) is not None
+        or presentation_count != manifest.presentation_count
+    ):
+        raise IntegrityError(
+            "Decisions original receipts differ from the presentation schedule"
+        )
 
 
 def read_decisions_provenance(
@@ -1038,6 +1081,9 @@ def export_decisions_provenance(
                 with ReadOnlyRepository(repository.root) as registry:
                     existing = read_decisions_provenance(registry, run_id, bundle_id)
                 if existing is not None:
+                    if include_occurrences:
+                        for _ in _occurrence_rows(repository, manifest, artifacts):
+                            pass
                     return existing
             totals = _Totals()
             with tempfile.TemporaryDirectory(
