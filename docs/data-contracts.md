@@ -1,5 +1,44 @@
 # Data contracts and scoring semantics
 
+## Prepared request preview v1
+
+The `templates preview --prepared --json` envelope uses
+`data.prepared_request_preview_version: 1`. Consumers should check the outer
+envelope status, the preview version and the availability before reading a
+request. On `exact`, the report includes provider, endpoint, model, mode, task
+kind, the local `wire_format` protocol and the ordered `requests` array.
+
+Each entry is one initial physical request. It includes request and attempt
+IDs, ordered logical tasks, exemplars, dependency and membership commitments,
+and the available response-record commitments. `prompt` and `payload` give the
+SHA-256 and byte length of the artifacts. UTF-8 encoding the decoded
+`payload_text` string yields the exact prepared body. Hash that string's bytes
+before parsing it as JSON, since reserializing can change order or escaping.
+The temporary preparation uses `preparation_run_id: "preview"`. Use the same
+configuration, sources and run ID to compare attempt IDs and Batch keys with a
+separate local preparation. A different run ID yields different run-bound keys.
+
+| Prepared route | Body and available evidence |
+| --- | --- |
+| RunSpec V3 Gemini Developer `models.generate_content`, `batch_native` | `contents` and the exact `generationConfig` when present. `output_format` is `response_json_schema` with the schema at `generationConfig.responseJsonSchema` for the admitted native rubric scope, or `text_instructions` for text and auto configurations supported by the compiler. `batch_member` identifies the shard, member key and keyed row hash and length, with pair orientation when applicable. The exact row is `{"key":"KEY","request":` followed by the prepared body, `}` and a single LF. `decisions` is null. |
+| RunSpec V4 OpenAI Decisions (`decisions`), TypeSafe Jev (`systemone`) and Gemini Decisions (`decisions`), in supported live and bulk-live configurations | `output_format` is `native_questions`. The exact shared input is under `input` (OpenAI and Gemini) or `state` (Jev). OpenAI uses a named question array. Jev and Gemini use keyed question objects. The `decisions` partition includes the commitment version and digest, shared-input hash and length, question order and names, explicit numeric scale mappings, and pair identity and orientation for Choice. Map `choice_aliases` in order to each question's `pair.presented_order`. Rubric questions have a null pair and Choice questions have an empty scale mapping. `batch_member` is null. |
+
+`minimal_capture` means the configured capture policy did not retain request
+bytes. `withheld` means the offline output screen flagged a recognizable
+credential or private path in the selection. Both return an empty `requests`
+array and null route and preparation metadata. The screen checks common
+credential forms and POSIX, Windows, UNC and file-URI paths in the selected
+output, including decoded JSON values and keys. It does not resolve credentials
+or establish that arbitrary source text is free of secrets. The view omits
+local paths, HTTP headers, runtime credentials and remote or SDK-generated
+envelopes. It is an inspection of initial preparation. Reopening stored runs
+and inspecting retries are outside v1.
+
+Remaining #141 contracts include exact OpenAI and Anthropic Batch body
+inspection, generative live and bulk-live route bodies, and the mock
+Decisions prepared wire. They return `unsupported_capability` in this view.
+New routes require evidence against their own authoritative artifacts.
+
 ## Prepared Batch occurrence crosswalk
 
 The [offline Batch crosswalk](native-batch.md#prepared-comparative-occurrence-crosswalk)

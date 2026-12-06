@@ -806,8 +806,10 @@ RunSpec V3 with Gemini Developer `models.generate_content` and `batch_native`
 supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
 off and non-strict capabilities. Use `text`, `auto`, or the explicit native
 rubric scope below. Local model-path and sampling checks apply
-even to empty inputs. `plan` reports counts, and `templates preview` rejects this
-route. Preparation has no serving profile, token or price estimate. It accepts
+even to empty inputs. `plan` reports counts. `templates preview` shows a rendered
+prompt, and `--prepared` exposes the [offline prepared body and its member
+commitment](cli-spec.md#offline-prepared-request-preview). Preparation has no
+serving profile, token or price estimate. It accepts
 the existing full and minimal capture policies.
 
 Use a separate schema-4 store directory for V15 and keep it exclusive to

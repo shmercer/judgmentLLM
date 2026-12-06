@@ -519,7 +519,8 @@ class LifecycleGroup(TyperGroup):
         arguments = list(sys.argv[1:] if args is None else args)
         machine = "--json" in arguments
         lifecycle = bool(arguments and arguments[0] in _LIFECYCLE) or (
-            machine and arguments[:2] == ["templates", "preview"]
+            (machine or "--prepared" in arguments)
+            and arguments[:2] == ["templates", "preview"]
         )
         if not lifecycle and not (
             machine and (not arguments or arguments[0] != "templates")

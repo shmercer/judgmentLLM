@@ -37,9 +37,9 @@ from judgmentllm.lifecycle import (
 )
 from judgmentllm.native_batch import export_batch_provenance
 from judgmentllm.planning import validate_run
-from judgmentllm.preview import RenderedDecisionsPreviewV1, preview_prompt
-from judgmentllm.production_prompts import RenderedProductionPromptV1
-from judgmentllm.prompts import RenderedAssessmentPrompt, init_template, list_templates
+from judgmentllm.prepared_preview import preview_prepared_request
+from judgmentllm.preview import preview_prompt
+from judgmentllm.prompts import init_template, list_templates
 from judgmentllm.providers.openai_cli import (
     register_commands as _register_openai_commands,
 )
@@ -122,16 +122,22 @@ def templates_preview(
             help="Emit one version-1 control object with exact prompt metadata.",
         ),
     ] = False,
+    prepared: Annotated[
+        bool,
+        typer.Option("--prepared", help="Inspect exact prepared artifacts offline."),
+    ] = False,
 ) -> None:
-    """Print an offline prompt or the redacted explicit-cache report."""
+    """Show a rendered prompt, prepared request, or explicit-cache report offline."""
+    if prepared:
+        perform(
+            lambda: preview_prepared_request(
+                config, item_id=item_id, trait_id=trait_id, pair_uid=pair_uid
+            )
+        )
+        return
     if json_output:
 
-        def operation() -> (
-            RenderedAssessmentPrompt
-            | RenderedProductionPromptV1
-            | RenderedDecisionsPreviewV1
-            | _CachePreviewReport
-        ):
+        def operation():
             spec = load_run_spec(config)
             rendered = preview_prompt(
                 spec, item_id=item_id, trait_id=trait_id, pair_uid=pair_uid
@@ -164,14 +170,9 @@ def templates_preview(
             typer.echo(rendered.text.encode("utf-8"), nl=False)
         else:
             typer.echo(rendered.text)
-    except LifecycleError as error:
+    except LifecycleError:
         if spec is not None and spec.cache_policy_version == 3:
             message = "Explicit cache preview could not be prepared."
-        elif spec is not None and (spec.provider, spec.execution.mode) == (
-            "gemini",
-            "batch_native",
-        ):
-            message = error.message
         else:
             raise
         typer.echo(f"Error: {message}", err=True)

@@ -2699,7 +2699,7 @@ def test_gemini_v15_prepare_rejects_existing_identity_across_routes(
         assert inspection.get_run("001") == existing
 
 
-def test_gemini_v15_template_preview_is_denied_but_plan_counts(
+def test_gemini_v15_renders_and_plans_without_opening_a_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from test_cli_lifecycle import control, runner
@@ -2715,19 +2715,16 @@ def test_gemini_v15_template_preview_is_denied_but_plan_counts(
     assert plan["data"]["requests"] == 2 and plan["data"]["logical_tasks"] == 4
 
     monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
-    monkeypatch.setattr(preview, "read_responses", _deny_v15_effect)
-    with pytest.raises(
-        LifecycleError, match="does not support template preview"
-    ) as error:
-        preview.preview_prompt(spec, item_id="001")
-    assert error.value.category == "unsupported_capability"
+    rendered = preview.preview_prompt(spec, item_id="001")
+    assert isinstance(rendered, preview.RenderedGeminiBatchPreviewV1)
+    assert rendered.availability == "exact"
+    assert "Synthetic response 001" in rendered.text
     args = ["templates", "preview", "--config", str(config), "--item-id", "001"]
-    rejected, _ = control(args, 2)
-    assert rejected["error"]["category"] == "unsupported_capability"
-    assert rejected["error"]["message"] == error.value.message
+    shown, _ = control(args)
+    assert shown["data"]["text"] == rendered.text
+    assert "payload_text" not in shown["data"]
     human = runner.invoke(cli.app, args, color=False)
-    assert human.exit_code == 2 and not human.stdout
-    assert error.value.message in human.stderr
+    assert human.exit_code == 0 and human.stdout == rendered.text
 
 
 def test_gemini_v15_run_and_marker_roll_back_together(

@@ -19,9 +19,12 @@ from judgmentllm.config import (
 )
 from judgmentllm.decisions.transport import DecisionsDependencyV1
 from judgmentllm.io import read_pairs, read_responses
-from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import PairTask, ResponseItem, VersionedModel
 from judgmentllm.planning import CapabilityProfile, plan_record, plan_run
+from judgmentllm.prepared_preview import (
+    is_gemini_developer_batch,
+    private_preview_content,
+)
 from judgmentllm.prompts import RenderedAssessmentPrompt
 from judgmentllm.request_rendering import render_request
 
@@ -41,6 +44,12 @@ class RenderedDecisionsPreviewV1(VersionedModel):
     shared_input: str
     exemplar_ids: list[str]
     questions: tuple[dict[str, str], ...]
+
+
+class RenderedGeminiBatchPreviewV1(VersionedModel):
+    gemini_batch_preview_version: Literal[1] = 1
+    availability: Literal["exact", "withheld"]
+    text: str
 
 
 def _decisions_preview(
@@ -105,7 +114,17 @@ def _preview_render(
     | RenderedAnthropicPromptV1
     | vertex_types.RenderedVertexPromptV1
     | gemini_types.RenderedGeminiPromptV1
+    | RenderedGeminiBatchPreviewV1
 ):
+    if is_gemini_developer_batch(spec):
+        from judgmentllm.gemini_batch_transport import render_request as render_batch
+
+        text = render_batch(spec, template, request, lookup).text
+        if private_preview_content(text):
+            return RenderedGeminiBatchPreviewV1(
+                availability="withheld", text="[withheld]"
+            )
+        return RenderedGeminiBatchPreviewV1(availability="exact", text=text)
     if (
         isinstance(spec, RunSpecV3)
         and spec.provider == "anthropic"
@@ -178,6 +197,7 @@ def preview_prompt(
     | RenderedAnthropicPromptV1
     | vertex_types.RenderedVertexPromptV1
     | gemini_types.RenderedGeminiPromptV1
+    | RenderedGeminiBatchPreviewV1
     | RenderedDecisionsPreviewV1
     | CacheAdvisoryReport
 ):
@@ -191,11 +211,6 @@ def preview_prompt(
         if isinstance(spec, (RunSpec, RunSpecV2, RunSpecV3, RunSpecV4))
         else load_run_spec(spec)
     )
-    if (spec.provider, spec.execution.mode) == ("gemini", "batch_native"):
-        raise LifecycleError(
-            "unsupported_capability",
-            "Gemini Batch does not support template preview. Use plan for counts.",
-        )
     if isinstance(spec, RunSpecV4):
         return _decisions_preview(spec, item_id, trait_id, pair_uid, capabilities)
     if spec.cache_policy_version == 3 and spec.execution.mode != "batch_native":

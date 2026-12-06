@@ -1,5 +1,32 @@
 # Command-line interface
 
+## Offline prepared-request preview
+
+```console
+judgmentllm templates preview --config FILE --item-id 001 --trait 02 --json
+judgmentllm templates preview --config FILE --item-id 001 --trait 02 --prepared --json
+judgmentllm templates preview --config FILE --pair-uid PRESENTED_UID --prepared --json
+```
+
+The first command returns the rendered display. The `--prepared` form returns
+the [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
+through the existing JSON control envelope. It prepares locally in a temporary
+store, reads the committed initial artifacts, and removes the store when done.
+It performs no credential lookup or provider operation.
+
+For rubric scoring, select an item. A trait selects its whole physical request.
+Omit the trait to inspect all initial partitions for that item in preparation
+order. For comparison, select the exact presented `pair_uid`. A V4 Decisions
+occurrence can include other criterion members in the same partition. A source
+or unscheduled pair ID does not resolve to a presentation. A missing selection
+returns `not_found` and an unsupported route returns `unsupported_capability`,
+both with exit 2.
+
+The Gemini Developer Batch rendered view uses its Batch renderer, with
+`gemini_batch_preview_version: 1`, `availability` and `text` in JSON. The
+prepared view provides its provider body and commitments. The current
+rendered views for other routes keep their own existing contracts.
+
 ## Prepared Batch occurrence crosswalk
 
 ```console

@@ -1,0 +1,478 @@
+"""Installed CLI inspection against independent, credential-free preparations."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from gemini_fixture import batch_preparation_case
+from test_decisions_contracts import pair_spec, presentation
+from test_decisions_lifecycle import native_spec
+
+from judgmentllm.config import GenerationSpec, RunSpecification, RunSpecV3, RunSpecV4
+from judgmentllm.decisions.records import project_presentation
+from judgmentllm.io import read_pairs
+from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.preparation import open_prepared_run, prepare_run
+from judgmentllm.preparation.batch import iter_verified_batch_shards
+from judgmentllm.preparation.decisions import DecisionsPreparedRun
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV15,
+    ExecutableRunManifestV16,
+)
+
+_DECISIONS = (
+    ("openai", "decisions", "gpt-6-luna"),
+    ("typesafe", "systemone", "jev-1.14.0"),
+    ("gemini", "decisions", "gemini-decision-1"),
+)
+
+
+def _config(directory: Path, spec: RunSpecification) -> Path:
+    config = directory / "run.json"
+    config.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")
+    return config
+
+
+def _cli(
+    directory: Path, *args: str, status: int = 0, private: str | None = None
+) -> dict[str, Any]:
+    console = Path(sys.executable).with_name(
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TEMP", "TMP")
+        if key in os.environ
+    }
+    home = directory / "empty-home"
+    home.mkdir(exist_ok=True)
+    completed = subprocess.run(
+        [str(console), *args, "--json"],
+        cwd=directory,
+        env=env | {"HOME": str(home), "USERPROFILE": str(home)},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == status, (completed.stdout, completed.stderr)
+    assert len(completed.stdout.splitlines()) == 1
+    report = json.loads(completed.stdout)
+    assert report["schema_version"] == 1
+    assert str(directory) not in completed.stderr
+    for line in completed.stderr.splitlines():
+        assert json.loads(line)["event"] in {"progress", "diagnostic"}
+    if private is not None:
+        assert private not in completed.stderr
+        assert private not in json.dumps(report, ensure_ascii=False)
+    return report
+
+
+def _preview(
+    config: Path,
+    *selector: str,
+    rendered: bool = False,
+    status: int = 0,
+    private: str | None = None,
+) -> dict[str, Any]:
+    report = _cli(
+        config.parent,
+        "templates",
+        "preview",
+        "--config",
+        str(config),
+        *(() if rendered else ("--prepared",)),
+        *selector,
+        status=status,
+        private=private,
+    )
+    assert report["command"] == "templates preview"
+    assert report["artifacts"] == {} and report["run_id"] is None
+    assert str(config.parent) not in json.dumps(report, ensure_ascii=False)
+    return report
+
+
+def _native_batch(directory: Path) -> RunSpecV3:
+    spec = batch_preparation_case(directory)
+    return spec.model_copy(
+        update=dict(
+            model="gemini-3.5-flash-lite",
+            prompt=spec.prompt.model_copy(
+                update=dict(
+                    structured_output="native",
+                    output_order="together",
+                    native_mechanism="gemini.generate_content.response_json_schema",
+                )
+            ),
+            generation=GenerationSpec(max_output_tokens=128),
+        )
+    )
+
+
+def _provider(spec: RunSpecV4, provider: str, endpoint: str, model: str) -> RunSpecV4:
+    return RunSpecV4.model_validate(
+        spec.model_dump(exclude_unset=True)
+        | dict(provider=provider, endpoint=endpoint, model=model)
+    )
+
+
+@pytest.mark.parametrize("pairwise", [False, True])
+def test_installed_gemini_batch_preview_matches_payload_prompt_and_keyed_row(
+    tmp_path: Path, pairwise: bool
+) -> None:
+    if pairwise:
+        spec = batch_preparation_case(tmp_path, pairwise=True).model_copy(
+            update={"capture": "full"}
+        )
+        assert spec.pairs is not None
+        (pair,) = read_pairs(spec.pairs)
+        selector = ("--pair-uid", pair.pair_uid)
+    else:
+        spec = _native_batch(tmp_path)
+        selector = ("--item-id", "001", "--trait", "02")
+    config = _config(tmp_path, spec)
+    preview = _preview(config, *selector)["data"]
+    assert preview["prepared_request_preview_version"] == 1
+    assert preview["availability"] == "exact"
+    assert (preview["provider"], preview["endpoint"], preview["mode"]) == (
+        "gemini",
+        "models.generate_content",
+        "batch_native",
+    )
+    assert preview["wire_format"] == "gemini-developer-batch-preparation-v1"
+    (entry,) = preview["requests"]
+    rendered = _preview(config, *selector, rendered=True)["data"]
+    assert rendered["gemini_batch_preview_version"] == 1
+    assert set(rendered) == {"gemini_batch_preview_version", "text", "availability"}
+    body = json.loads(entry["payload_text"])
+    assert body["contents"][0]["parts"][0]["text"] == rendered["text"]
+    assert entry["decisions"] is None
+    if pairwise:
+        assert entry["output_format"] == "text_instructions"
+        assert "responseJsonSchema" not in body.get("generationConfig", {})
+        assert entry["batch_member"]["pair"]["original_order"] == ["001", "002"]
+        assert entry["batch_member"]["pair"]["presented_order"] == ["002", "001"]
+        assert entry["left_response_sha256"] != entry["right_response_sha256"]
+    else:
+        assert entry["output_format"] == "response_json_schema"
+        assert [task["trait_id"] for task in entry["tasks"]] == ["01", "02"]
+        assert all(task["item_id"] == "001" for task in entry["tasks"])
+        generation = body["generationConfig"]
+        assert generation["responseMimeType"] == "application/json"
+        assert generation["maxOutputTokens"] == 128
+        assert "temperature" not in generation and "topP" not in generation
+        assert "low 雪" in json.dumps(
+            generation["responseJsonSchema"], ensure_ascii=False
+        )
+
+    run_id = preview["preparation_run_id"]
+    store = tmp_path / "independent"
+    _cli(
+        tmp_path,
+        "batch",
+        "prepare",
+        *(() if pairwise else ("--enable-remote",)),
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--run",
+        run_id,
+    )
+    with open_prepared_run(run_id, store=store) as frozen:
+        assert isinstance(frozen.manifest, ExecutableRunManifestV15)
+        assert isinstance(frozen.manifest, ExecutableRunManifestV16) is (not pairwise)
+        ((shard, members),) = iter_verified_batch_shards(
+            frozen.repository, frozen.manifest
+        )
+        (member,) = [m for m in members if m.request_uid == entry["request_uid"]]
+        actual = frozen.store.read(member.payload)
+        assert entry["payload_text"].encode("utf-8") == actual
+        assert entry["payload"] == {
+            "sha256": bytes_digest(actual),
+            "byte_length": len(actual),
+        }
+        assert entry["attempt_id"] == member.attempt_id
+        assert entry["membership_sha256"] == member.membership_sha256
+        dep = frozen.dependency_for_request(member.request_uid)
+        assert (
+            entry["dependency_sha256"]
+            == member.dependency_sha256
+            == dep.dependency_sha256
+        )
+        assert entry["response_sha256"] == dep.response_sha256
+        assert entry["left_response_sha256"] == dep.left_sha256
+        assert entry["right_response_sha256"] == dep.right_sha256
+        prompt = frozen.store.read(member.prompt)
+        assert rendered["text"].encode("utf-8") == prompt
+        assert entry["prompt"] == {
+            "sha256": bytes_digest(prompt),
+            "byte_length": len(prompt),
+        }
+        (row,) = [
+            line
+            for line in frozen.store.read(shard.input).splitlines(keepends=True)
+            if json.loads(line)["key"] == member.member_key
+        ]
+        observed = entry["batch_member"]
+        assert observed["member_key"] == member.member_key
+        assert observed["shard_id"] == shard.shard_id
+        assert observed["row_sha256"] == bytes_digest(row)
+        assert observed["row_bytes"] == len(row)
+        assert (
+            row
+            == b'{"key":"'
+            + member.member_key.encode()
+            + b'","request":'
+            + actual
+            + b"}\n"
+        )
+
+
+def _check_decisions_artifacts(
+    config: Path, preview: dict[str, Any], store: Path
+) -> None:
+    run_id = preview["preparation_run_id"]
+    with prepare_run(config, store=store, run_id=run_id) as frozen:
+        assert isinstance(frozen, DecisionsPreparedRun)
+        assert preview["wire_format"] == frozen.context().protocol
+        for entry in preview["requests"]:
+            attempt_id = entry["attempt_id"]
+            receipt = frozen.transport_for_attempt(attempt_id)
+            assert entry["request_uid"] == receipt.identity.request_uid
+            assert entry["dependency_sha256"] == receipt.dependency_sha256
+            assert entry["membership_sha256"] == receipt.membership_sha256
+            assert entry["batch_member"] is None
+            assert entry["output_format"] == "native_questions"
+            assert entry["decisions"]["commitment_sha256"] == receipt.commitment_sha256
+            assert entry["decisions"]["questions"] == [
+                question.model_dump(mode="json") for question in receipt.questions
+            ]
+            assert entry["decisions"]["shared_input"] == {
+                "sha256": receipt.shared_input_sha256,
+                "byte_length": receipt.shared_input_byte_length,
+            }
+            for name in ("prompt", "payload"):
+                artifact = frozen.repository.get_artifact(
+                    run_id, getattr(receipt, f"{name}_sha256")
+                )
+                raw = frozen.store.read(artifact)
+                assert entry[name] == {
+                    "sha256": bytes_digest(raw),
+                    "byte_length": len(raw),
+                }
+                if name == "payload":
+                    assert entry["payload_text"].encode("utf-8") == raw
+
+
+@pytest.mark.parametrize("provider,endpoint,model", _DECISIONS)
+def test_installed_decisions_maps_actual_ordinal_and_choice_partitions(
+    tmp_path: Path, provider: str, endpoint: str, model: str
+) -> None:
+    rubric = _provider(
+        native_spec(tmp_path / "rubric", maximum=2), provider, endpoint, model
+    )
+    config = _config(tmp_path / "rubric", rubric)
+    preview = _preview(config, "--item-id", "000")["data"]
+    assert preview["availability"] == "exact" and preview["provider"] == provider
+    assert [
+        [task["trait_id"] for task in entry["tasks"]] for entry in preview["requests"]
+    ] == [["00", "01"], ["02"]]
+    for entry in preview["requests"]:
+        for question in entry["decisions"]["questions"]:
+            assert question["scale_mapping"] == [
+                {"label": "00", "numeric_value": 1},
+                {"label": "01", "numeric_value": 2},
+                {"label": "02", "numeric_value": 7},
+            ]
+            assert question["pair"] is None
+        assert entry["decisions"]["choice_aliases"] is None
+    by_trait = _preview(config, "--item-id", "000", "--trait", "02")["data"]
+    assert by_trait["requests"] == [preview["requests"][1]]
+    _check_decisions_artifacts(config, preview, tmp_path / "rubric-store")
+
+    spec = _provider(pair_spec(tmp_path / "cj", maximum=2), provider, endpoint, model)
+    spec = spec.model_copy(
+        update={"execution": spec.execution.model_copy(update={"mode": "bulk_live"})}
+    )
+    config = _config(tmp_path / "cj", spec)
+    comparison_reports: list[dict[str, Any]] = []
+    orders: set[tuple[str, ...]] = set()
+    for scheduled in list(project_presentation(presentation()))[:2]:
+        selector = scheduled.members[1]
+        comparison = _preview(config, "--pair-uid", selector.pair_uid)["data"]
+        comparison_reports.append(comparison)
+        assert comparison["mode"] == "bulk_live"
+        (entry,) = comparison["requests"]
+        info = entry["decisions"]
+        assert info["source_presentation_id"] == scheduled.source_presentation_id
+        assert info["presentation_id"] == scheduled.presentation_id
+        assert [q["trait_id"] for q in info["questions"]] == ["01", "02"]
+        assert all(
+            q["pair"]["presented_order"] == selector.presented_order
+            for q in info["questions"]
+        )
+        orders.add(tuple(selector.presented_order))
+        assert all(
+            q["pair"]["original_order"] == ["001", "002"] for q in info["questions"]
+        )
+        assert info["choice_aliases"] == ["essay_01", "essay_02"]
+        body = json.loads(entry["payload_text"])
+        first = info["questions"][0]["key"]
+        choices = (
+            [choice["value"] for choice in body["questions"][0]["choices"]]
+            if provider == "openai"
+            else list(body["questions"][first]["criteria"])
+        )
+        assert choices == info["choice_aliases"]
+        assert all(q["scale_mapping"] == [] for q in info["questions"])
+    assert orders == {("001", "002"), ("002", "001")}
+    _check_decisions_artifacts(
+        config,
+        comparison_reports[0]
+        | {"requests": [report["requests"][0] for report in comparison_reports]},
+        tmp_path / "pair-store",
+    )
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "sk-syntheticpreviewmarker",
+        "AIzaSyntheticPreviewMarker",
+        "api_key=synthetic-preview-sentinel",
+        "GEMINI_API_KEY=synthetic-preview-sentinel",
+        "/tmp/synthetic path/user.txt",
+        r"C:\Users\private\synthetic.txt",
+        r"\\private\share\synthetic.txt",
+        "//private/share/synthetic.txt",
+    ],
+)
+def test_preview_withholds_and_omits_original_commitments(
+    tmp_path: Path, marker: str
+) -> None:
+    spec = _native_batch(tmp_path)
+    spec.input.path.write_text(
+        json.dumps({"item_id": "001", "text": f"Synthetic input {marker}"}) + "\n",
+        encoding="utf-8",
+    )
+    config = _config(tmp_path, spec)
+    report = _preview(config, "--item-id", "001", private=marker)
+    assert report["data"]["availability"] == "withheld"
+    assert report["data"]["requests"] == [] and report["data"]["model"] is None
+    assert marker not in json.dumps(report, ensure_ascii=False)
+    assert bytes_digest(spec.input.path.read_bytes()) not in json.dumps(report)
+    display = _preview(config, "--item-id", "001", rendered=True, private=marker)
+    assert display["data"]["availability"] == "withheld"
+    assert display["data"]["text"] == "[withheld]"
+
+
+def test_minimal_capture_missing_selector_and_unsupported_route(tmp_path: Path) -> None:
+    minimal = batch_preparation_case(tmp_path, pairwise=True)
+    assert minimal.pairs is not None
+    (pair,) = read_pairs(minimal.pairs)
+    config = _config(tmp_path, minimal)
+    report = _preview(config, "--pair-uid", pair.pair_uid)["data"]
+    assert report["availability"] == "minimal_capture" and report["requests"] == []
+    missing = _preview(config, "--pair-uid", "/private/synthetic-missing", status=2)
+    assert missing["error"]["category"] == "not_found"
+    assert "/private/synthetic-missing" not in json.dumps(missing)
+    assert (
+        _preview(config, "--item-id", "001", status=2)["error"]["category"]
+        == "validation"
+    )
+
+    mock = native_spec(tmp_path / "mock")
+    report = _preview(_config(tmp_path / "mock", mock), "--item-id", "000", status=2)
+    assert (
+        report["error"]["category"] == "unsupported_capability" and report["data"] == {}
+    )
+    spec = _native_batch(tmp_path / "live")
+    live = spec.model_copy(
+        update={"execution": spec.execution.model_copy(update={"mode": "live"})}
+    )
+    report = _preview(_config(tmp_path / "live", live), "--item-id", "001", status=2)
+    assert (
+        report["error"]["category"] == "unsupported_capability" and report["data"] == {}
+    )
+
+
+@pytest.mark.r_interop
+def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
+    gemini = tmp_path / "batch"
+    rubric = tmp_path / "rubric"
+    cj = tmp_path / "cj"
+    batch_report = _preview(_config(gemini, _native_batch(gemini)), "--item-id", "001")
+    rubric_report = _preview(
+        _config(rubric, _provider(native_spec(rubric, maximum=2), *_DECISIONS[0])),
+        "--item-id",
+        "000",
+    )
+    reversed_pair = next(
+        p.members[0]
+        for p in project_presentation(presentation())
+        if p.members[0].presented_order == ["002", "001"]
+    )
+    pair_report = _preview(
+        _config(cj, _provider(pair_spec(cj, maximum=2), *_DECISIONS[2])),
+        "--pair-uid",
+        reversed_pair.pair_uid,
+    )
+    bundle = tmp_path / "previews.json"
+    bundle.write_text(
+        json.dumps([batch_report, rubric_report, pair_report]), encoding="utf-8"
+    )
+    rscript = shutil.which("Rscript")
+    assert rscript is not None, "required local Rscript is unavailable"
+    consumed = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            "-e",
+            """
+            reports <- jsonlite::fromJSON(commandArgs(TRUE)[[1]], simplifyVector = FALSE)
+            for (report in reports) {
+                stopifnot(identical(report$schema_version, 1L),
+                          identical(report$status, "ok"),
+                          identical(report$data$prepared_request_preview_version, 1L),
+                          identical(report$data$availability, "exact"))
+                for (request in report$data$requests) {
+                    stopifnot(nchar(enc2utf8(request$payload_text), type = "bytes")
+                              == request$payload$byte_length)
+                }
+            }
+            batch <- reports[[1]]$data$requests[[1]]
+            batch_body <- jsonlite::fromJSON(batch$payload_text, simplifyVector = FALSE)
+            stopifnot(identical(batch$tasks[[1]]$item_id, "001"),
+                      identical(batch$tasks[[2]]$trait_id, "02"),
+                      identical(batch$output_format, "response_json_schema"),
+                      is.list(batch_body$generationConfig$responseJsonSchema),
+                      is.null(batch_body$generationConfig$temperature),
+                      is.null(batch$decisions))
+            rubric <- reports[[2]]$data$requests
+            scale <- rubric[[1]]$decisions$questions[[1]]$scale_mapping
+            stopifnot(identical(length(rubric), 2L),
+                      identical(rubric[[2]]$tasks[[1]]$item_id, "000"),
+                      identical(rubric[[2]]$tasks[[1]]$trait_id, "02"),
+                      identical(vapply(scale, `[[`, "", "label"), c("00", "01", "02")),
+                      identical(vapply(scale, `[[`, 0.0, "numeric_value"), c(1, 2, 7)))
+            cj <- reports[[3]]$data$requests[[1]]$decisions
+            pair <- cj$questions[[1]]$pair
+            stopifnot(identical(unlist(cj$choice_aliases), c("essay_01", "essay_02")),
+                      identical(unlist(pair$original_order), c("001", "002")),
+                      identical(unlist(pair$presented_order), c("002", "001")),
+                      identical(length(cj$questions), 2L))
+            """,
+            str(bundle),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert consumed.returncode == 0, (consumed.stdout, consumed.stderr)
