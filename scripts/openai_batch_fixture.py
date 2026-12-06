@@ -16,7 +16,7 @@ import sqlite3
 import sys
 from collections.abc import AsyncIterator, Generator
 from contextlib import ExitStack, contextmanager
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
@@ -402,6 +402,103 @@ def install(monkeypatch: Any, service: Any) -> Any:
     monkeypatch.setattr(openai_batch.OpenAIBatchAdapter, "__init__", initialize)
 
 
+@contextmanager
+def synthetic_keyring(service: Service, deadline: float) -> Generator[Any]:
+    """Stand in for the bounded D-Bus connection, using the real Item client."""
+    from jeepney import HeaderFields, MessageType  # pyright: ignore[reportMissingTypeStubs]
+    from secretstorage.dhcrypto import Session  # pyright: ignore[reportMissingTypeStubs]
+    from secretstorage.util import format_secret  # pyright: ignore[reportMissingTypeStubs]
+
+    case = service.get("keyring_case", "original")
+    owner = ":1.8" if case == "new_owner" else ":1.7"
+    item = "/org/freedesktop/secrets/collection/offline/item"
+    service_path = "/org/freedesktop/secrets"
+    session = Session()
+    session.object_path = service_path + "/session/offline"
+    opened = False
+
+    class Connection:
+        def send_and_get_reply(self, message: Any, *, timeout: float) -> Any:
+            nonlocal opened
+            assert deadline > 0 and 0 < timeout <= 10
+            fields = message.header.fields
+            method = fields[HeaderFields.member]
+            destination = fields[HeaderFields.destination]
+            path = fields[HeaderFields.path]
+            detail = message.body[1] if method == "Get" else method
+            with service.connect() as db:
+                db.execute(
+                    "INSERT INTO events(method,path) VALUES ('KEYRING',?)", (detail,)
+                )
+            if method in ("GetId", "GetNameOwner"):
+                assert destination == "org.freedesktop.DBus"
+                body = (
+                    (("b" if case == "new_bus" else "a") * 32,)
+                    if method == "GetId"
+                    else (owner,)
+                )
+            else:
+                assert destination == owner
+                if method == "SearchItems":
+                    assert path == service_path and message.body == (
+                        {"provider": "openai"},
+                    )
+                    body = (
+                        [] if case in ("missing", "locked") else [item],
+                        [item] if case == "locked" else [],
+                    )
+                elif method == "Get":
+                    assert path == item
+                    if case == "missing":
+                        raise OSError("synthetic missing item")
+                    body = (
+                        {
+                            "Label": ("s", "Offline fixture"),
+                            "Locked": ("b", case == "locked"),
+                            "Created": ("t", 43 if case == "new_item" else 42),
+                            "Attributes": (
+                                "a{ss}",
+                                {
+                                    "provider": "other"
+                                    if case == "new_selector"
+                                    else "openai"
+                                },
+                            ),
+                        }[detail],
+                    )
+                elif method == "OpenSession":
+                    algorithm, (signature, public_key) = message.body
+                    assert path == service_path
+                    assert (algorithm, signature) == (
+                        "dh-ietf1024-sha256-aes128-cbc-pkcs7",
+                        "ay",
+                    )
+                    session.set_server_public_key(int.from_bytes(public_key, "big"))
+                    opened = True
+                    body = (
+                        ("ay", session.my_public_key.to_bytes(128, "big")),
+                        session.object_path,
+                    )
+                else:
+                    assert method == "GetSecret" and path == item
+                    assert opened and message.body == (session.object_path,)
+                    secret = (
+                        b"synthetic-replacement-key"
+                        if case == "new_key"
+                        else b"synthetic-batch-key"
+                    )
+                    body = (format_secret(session, secret, "text/plain"),)
+            return SimpleNamespace(
+                body=body,
+                header=SimpleNamespace(
+                    fields={HeaderFields.sender: destination},
+                    message_type=MessageType.method_return,
+                ),
+            )
+
+    yield Connection()
+
+
 def create(root: Path) -> None:
     for name, endpoint, capture in (
         ("openai-batch-responses-full", "responses", "full"),
@@ -510,7 +607,11 @@ def main() -> None:
                 from judgmentllm.execution.openai_batch import OpenAIBatchSession
                 from judgmentllm.providers import openai_batch
 
+                keyring = os.environ.get("JUDGMENTLLM_TEST_OPENAI_KEYRING") == "1"
+
                 def lookup(provider: str) -> Any:
+                    if keyring:
+                        forbidden()
                     with service.connect() as db:
                         db.execute(
                             "INSERT INTO events(method,path) VALUES ('LOOKUP',?)",
@@ -529,6 +630,12 @@ def main() -> None:
                         "subprocess.Popen",
                         "os.exec",
                     }:
+                        forbidden()
+                    if (
+                        keyring
+                        and event == "os.putenv"
+                        and args[0] == b"OPENAI_API_KEY"
+                    ):
                         forbidden()
 
                 checkpoint = OpenAIBatchSession.checkpoint
@@ -559,10 +666,34 @@ def main() -> None:
                 stack.enter_context(
                     patch.object(OpenAIBatchSession, "checkpoint", interrupt)
                 )
-                if os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT") == "expired":
+                if keyring:
+                    import logging
+                    from functools import partial
+
+                    from judgmentllm import _gemini_batch_keyring
+
+                    # The synthetic secret is delivered only through the fixture reply.
+                    assert "OPENAI_API_KEY" not in os.environ
+                    assert "synthetic-batch-key" not in " ".join(sys.argv)
+                    logging.basicConfig(filename=root / "sdk.log", level=logging.DEBUG)
+                    stack.enter_context(
+                        patch.object(
+                            _gemini_batch_keyring,
+                            "_bounded_gemini_bus",
+                            partial(synthetic_keyring, service),
+                        )
+                    )
+                cut = os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT")
+                if cut in ("expired", "expire_after_metadata"):
 
                     def future(tz: tzinfo) -> datetime:
-                        return datetime(2500, 1, 1, tzinfo=tz)
+                        expiry = datetime(2500, 1, 1, tzinfo=tz)
+                        if (
+                            cut == "expired"
+                            or ("GET", "/v1/files/file-output_1") in service.events()
+                        ):
+                            return expiry
+                        return expiry - timedelta(seconds=10)
 
                     clock = SimpleNamespace(now=future)
                     stack.enter_context(

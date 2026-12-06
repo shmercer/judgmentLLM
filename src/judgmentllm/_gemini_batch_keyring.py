@@ -1,4 +1,4 @@
-"""Read only the GNOME Secret Service item selected for a sealed Gemini Batch."""
+"""Read only the GNOME Secret Service item selected for a sealed Batch."""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ import socket
 import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
-    from judgmentllm.gemini_batch_models import GeminiBatchKeyringItemV1
+    from judgmentllm.batch_models import SecretServiceItemV1
 
 
 class GeminiBatchKeyringError(ValueError):
@@ -85,10 +85,25 @@ def _bounded_gemini_bus(deadline: float) -> Generator[Any]:
 
 
 def _gemini_batch_key(  # pyright: ignore[reportUnusedFunction]
-    selected: GeminiBatchKeyringItemV1 | None,
+    selected: SecretServiceItemV1 | None,
     *,
     timeout_seconds: float = 10,
-) -> tuple[GeminiBatchKeyringItemV1, str]:
+) -> tuple[SecretServiceItemV1, str]:
+    return _batch_keyring_key("gemini", selected, timeout_seconds=timeout_seconds)
+
+
+def openai_batch_key(
+    selected: SecretServiceItemV1 | None, *, timeout_seconds: float
+) -> tuple[SecretServiceItemV1, str]:
+    return _batch_keyring_key("openai", selected, timeout_seconds=timeout_seconds)
+
+
+def _batch_keyring_key(
+    provider: Literal["gemini", "openai"],
+    selected: SecretServiceItemV1 | None,
+    *,
+    timeout_seconds: float,
+) -> tuple[SecretServiceItemV1, str]:
     """Select once for approval, or fetch the exact item already in the grant."""
     deadline = time.monotonic() + min(10, timeout_seconds)
     try:
@@ -100,8 +115,9 @@ def _gemini_batch_key(  # pyright: ignore[reportUnusedFunction]
             "Gemini Batch requires the gemini-batch-keyring extra (SecretStorage and Jeepney 0.9.0)."
         ) from None
 
-    from judgmentllm.gemini_batch_models import GeminiBatchKeyringItemV1
+    from judgmentllm.batch_models import SecretServiceItemV1
 
+    label = "Gemini" if provider == "gemini" else "OpenAI"
     dbus: Any = jeepney
     client: Any = blocking
     storage: Any = secretstorage
@@ -128,30 +144,30 @@ def _gemini_batch_key(  # pyright: ignore[reportUnusedFunction]
                     and reply.header.fields.get(dbus.HeaderFields.sender) != owner
                 ):
                     raise GeminiBatchKeyringError(
-                        "Gemini Batch keyring service differs from the original selection."
+                        f"{label} Batch keyring service differs from the original selection."
                     )
                 return reply
 
             if selected is None:
                 service = dbus.DBusAddress(service_path, owner, service_interface)
                 search = dbus.new_method_call(
-                    service, "SearchItems", "a{ss}", ({"provider": "gemini"},)
+                    service, "SearchItems", "a{ss}", ({"provider": provider},)
                 )
                 reply = call(search)
                 if reply.header.message_type != dbus.MessageType.method_return:
                     raise GeminiBatchKeyringError(
-                        "Gemini Batch could not select a keyring item."
+                        f"{label} Batch could not select a keyring item."
                     )
                 unlocked, locked = reply.body
                 if len(unlocked) != 1 or locked:
                     raise GeminiBatchKeyringError(
-                        "Gemini Batch requires one unlocked provider=gemini keyring item."
+                        f"{label} Batch requires one unlocked provider={provider} keyring item."
                     )
                 (path,) = unlocked
             else:
                 if (bus_id, owner) != (selected.bus_id, selected.owner):
                     raise GeminiBatchKeyringError(
-                        "Gemini Batch keyring service differs from the original selection."
+                        f"{label} Batch keyring service differs from the original selection."
                     )
                 path = selected.path
 
@@ -177,37 +193,37 @@ def _gemini_batch_key(  # pyright: ignore[reportUnusedFunction]
                         or not allowed
                     ):
                         raise GeminiBatchKeyringError(
-                            "Gemini Batch requires an encrypted session for the selected item."
+                            f"{label} Batch requires an encrypted session for the selected item."
                         )
                     fields[dbus.HeaderFields.destination] = owner
                     return call(message)
 
             item = storage.Item(ItemConnection(), path)
-            identity = GeminiBatchKeyringItemV1(
+            identity = SecretServiceItemV1(
                 bus_id=bus_id, owner=owner, path=path, created=item.get_created()
             )
             if (
                 selected is not None and identity != selected
-            ) or item.get_attributes().get("provider") != "gemini":
+            ) or item.get_attributes().get("provider") != provider:
                 raise GeminiBatchKeyringError(
-                    "Gemini Batch keyring item differs from the original selection."
+                    f"{label} Batch keyring item differs from the original selection."
                 )
             raw = item.get_secret()
             if identity.created != item.get_created():
                 raise GeminiBatchKeyringError(
-                    "Gemini Batch keyring item changed during retrieval."
+                    f"{label} Batch keyring item changed during retrieval."
                 )
             key = raw.decode("utf-8")
         _remaining_bus_time(deadline)
         return identity, key
     except TimeoutError:
         raise GeminiBatchKeyringError(
-            "Gemini Batch keyring exchange exceeded its deadline."
+            f"{label} Batch keyring exchange exceeded its deadline."
         ) from None
     except GeminiBatchKeyringError:
         raise
     except Exception:
         # Never surface driver errors, message contents or keyring identities.
         raise GeminiBatchKeyringError(
-            "Gemini Batch selected keyring item is unavailable."
+            f"{label} Batch selected keyring item is unavailable."
         ) from None

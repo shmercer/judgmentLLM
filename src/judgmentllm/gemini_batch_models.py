@@ -5,6 +5,7 @@ from typing import Annotated, Literal, Self
 from pydantic import Field, model_validator
 
 from judgmentllm.batch_models import BatchOperationReceiptV1, BatchStatusEvidenceV1
+from judgmentllm.batch_models import SecretServiceItemV1 as GeminiBatchKeyringItemV1
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.evidence.usage import ReportedUsageInput
 from judgmentllm.models import ID
@@ -204,19 +205,6 @@ class GeminiBatchCarrierV1(EvidenceModel):
 
 
 GEMINI_BATCH_CREDENTIAL_SELECTOR = "provider=gemini"
-
-
-class GeminiBatchKeyringItemV1(EvidenceModel):
-    bus_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
-    owner: Annotated[str, Field(pattern=r"^:[0-9]+\.[0-9]+$", max_length=64)]
-    path: Annotated[
-        str,
-        Field(
-            pattern=r"^/org/freedesktop/secrets/collection/[A-Za-z0-9_]+(?:/[A-Za-z0-9_]+)+$",
-            max_length=512,
-        ),
-    ]
-    created: int = Field(gt=0, le=2**64 - 1)
 
 
 class GeminiBatchKeyringGrantV1(EvidenceModel):

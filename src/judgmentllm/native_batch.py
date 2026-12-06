@@ -159,6 +159,7 @@ class BatchContinuationV1(TypedDict, total=False):
     gemini_keyring_seal: str | None
     anthropic_study_seal: str | None
     openai_study_seal: str | None
+    openai_keyring_seal: str | None
 
 
 def prepare_batch(
@@ -380,6 +381,7 @@ async def _control(
     gemini_keyring_seal: str | None = None,
     anthropic_study_seal: str | None = None,
     openai_study_seal: str | None = None,
+    openai_keyring_seal: str | None = None,
     scheduled: CollectWaitPass | None = None,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._openai_batch_admission import (
@@ -391,6 +393,12 @@ async def _control(
     entered = asyncio.get_running_loop().time()
     waiting = action == "wait"
     with _errors():
+        if openai_keyring_seal is not None:
+            if openai_study_seal is not None:
+                raise LifecycleError(
+                    "validation", "Choose one OpenAI Batch credential source"
+                )
+            openai_study_seal = openai_keyring_seal
         if openai_study_seal is not None and (
             store is None
             or re.fullmatch(r"[0-9a-f]{64}", openai_study_seal) is None
@@ -624,7 +632,12 @@ async def _control(
             if openai_study_seal is not None:
                 assert isinstance(session, OpenAIBatchSession)
                 session.open_sources(spec, False)
-                admit_study(session, openai_study_seal, submitting=action == "submit")
+                admit_study(
+                    session,
+                    openai_study_seal,
+                    submitting=action == "submit",
+                    keyring=openai_keyring_seal is not None,
+                )
                 if scheduled is not None:
                     assert session.study_expires_at is not None
                     scheduled.approval_expires_at = session.study_expires_at
@@ -642,7 +655,9 @@ async def _control(
                     "validation", "OpenAI study Batch requires its original seal"
                 )
             if waiting:
-                if scheduled is not None and scheduled.scope is None:
+                if (scheduled is not None and scheduled.scope is None) or (
+                    openai_keyring_seal is not None and scheduled is None
+                ):
                     session.recover_wait_creates()
                 wait_outcome = await session.wait_collect(spec, use_frozen_snapshot)
             else:
@@ -969,17 +984,24 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
     limits: StudyLimits,
     config: Path | None = None,
 ) -> str:
-    from judgmentllm.execution._openai_batch_admission import SELECTOR, admit_study
+    from judgmentllm.execution._openai_batch_admission import (
+        KEYRING_SELECTOR,
+        SELECTOR,
+        admit_study,
+    )
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.openai_batch_transport import require_sdk
     from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
     _no_event_loop("OpenAI Batch approval")
     with _errors():
-        if re.fullmatch(r"[0-9a-f]{64}", seal) is None or selector != SELECTOR:
+        if re.fullmatch(r"[0-9a-f]{64}", seal) is None or selector not in (
+            SELECTOR,
+            KEYRING_SELECTOR,
+        ):
             raise LifecycleError(
                 "validation",
-                "OpenAI study Batch approval requires the exact seal and OPENAI_API_KEY selector",
+                "OpenAI study Batch approval requires the exact seal and an approved credential selector",
             )
         identifier, root, preserve = resolve_run(run_id, store)
         spec = _checked_spec(config) if config is not None else None
@@ -1006,7 +1028,9 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
         session = OpenAIBatchSession(identifier, root, adapter, budget)
         with session:
             session.open_sources(spec, False)
-            admit_study(session, seal, approving=limits)
+            admit_study(
+                session, seal, approving=limits, keyring=selector == KEYRING_SELECTOR
+            )
 
     with _errors(identifier, root):
         try:

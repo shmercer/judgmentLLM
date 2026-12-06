@@ -54,7 +54,10 @@ from judgmentllm.execution.bulk_provenance import (
     export_bulk_provenance,
 )
 from judgmentllm.execution.exports import export_run
-from judgmentllm.execution.retry import authorize_subset_retry
+from judgmentllm.execution.retry import (
+    authorize_subset_retry,
+    require_explicit_retry_account,
+)
 from judgmentllm.lifecycle_models import (
     DecisionsExecutionPlanV1,
     DecisionsPreparationV1,
@@ -349,6 +352,12 @@ def _checked_spec(spec_or_path: RunSpecification | str | Path) -> RunSpecificati
 
 def _safe_provider_diagnostic(error: BaseException) -> tuple[ErrorCategory, str] | None:
     """Unwrap only fixed adapter diagnostics, never arbitrary exception text."""
+    if (
+        isinstance(error, LifecycleError)
+        and error.category == "retry_account_unverified"
+    ):
+        return error.category, error.message
+
     from judgmentllm._bulk_dispatch import BulkTokenBoundError
     from judgmentllm.providers.anthropic import (
         AnthropicConfigurationError,
@@ -1336,6 +1345,8 @@ async def aresume_run(
                     )
                 assert isinstance(manifest, ExecutableRunManifestV9)
                 decisions_manifest = manifest
+        if retry is not None and decisions_manifest is not None:
+            require_explicit_retry_account(decisions_manifest)
         adapter = _execution_adapter(
             run.provider,
             run.endpoint,

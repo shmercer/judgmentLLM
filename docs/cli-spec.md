@@ -1,5 +1,46 @@
 # Command-line interface
 
+## Offline prepared-request preview
+
+```console
+judgmentllm templates preview --config FILE --item-id 001 --trait 02 --json
+judgmentllm templates preview --config FILE --item-id 001 --trait 02 --prepared --json
+judgmentllm templates preview --config FILE --pair-uid PRESENTED_UID --prepared --json
+```
+
+The first command returns the rendered display. For supported Decisions routes,
+`--prepared` returns the [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
+through the existing JSON control envelope. It prepares locally in a temporary
+store, reads the committed initial artifacts, and removes the store when done.
+It performs no credential lookup or provider operation.
+
+For rubric scoring, select an item. A trait selects its whole physical request.
+Omit the trait to inspect all initial partitions for that item in preparation
+order. For comparison, select the exact presented `pair_uid`. A V4 Decisions
+occurrence can include other criterion members in the same partition. A source
+or unscheduled pair ID does not resolve to a presentation. A missing selection
+returns `not_found` and an unsupported route returns `unsupported_capability`,
+both with exit 2.
+
+Prepared Decisions inspection has a cumulative 16 MiB budget for the report
+phase, including selected prompt and body reads and a conservative estimate of
+JSON output. The command checks this budget after local preparation and before
+reading the selected artifacts for the report. An over-budget selection returns
+`validation` with exit 2. Use `--trait` to select a single partition. If that
+partition exceeds the budget, use a smaller request group or input. OpenAI
+Decisions also returns exit 2 with the incompatible setting for local rejections
+of `strict_capabilities`, `execution.tier`, or score levels outside the
+supported range.
+
+The Gemini Developer Batch rendered view uses its Batch renderer, with
+`gemini_batch_preview_version: 1`, `availability` and `text` in JSON. The
+rendered `exact` status refers to the local Batch prompt. Rendered Gemini
+Batch preview requires the supported V3 Developer route. Gemini Developer Batch
+`--prepared` returns `unsupported_capability` with exit 2 and empty data before
+loading referenced files or starting preparation. Local Batch preparation
+verifies the full Batch and its retained artifacts without a preview read
+bound. Use the rendered view to inspect the prompt.
+
 ## Prepared Batch occurrence crosswalk
 
 ```console
@@ -218,6 +259,18 @@ and interruption alone never authorize automatic resubmission. Authoritative
 nonacceptance discovered during recovery does not manufacture a prior normalized
 outcome for explicit subset retry.
 
+For ordinary live OpenAI Decisions, both `resume` and `runs resume` reject an
+explicit retry with exit 2, `error.category: retry_account_unverified`, and
+`error.retryable: false`. The original account cannot be verified from the
+durable record. A declared `account_scope`, a provider or project ID, and
+credential presence describe routing or intent. Account verification requires
+independent evidence linking the original account to the retry. The rejection
+occurs before credential lookup and retry authorization. Plain resume can
+recover saved observations. When an older prepared or claimed explicit retry
+is the only pending work, plain resume returns the same disposition before
+activating the run, preserving its durable status. The send guard also rejects
+that attempt before credential lookup when other work is pending.
+
 ### Mock execution inputs
 
 `run` and `resume` accept these synthetic-service options:
@@ -318,7 +371,8 @@ shows the same safe outcome, counts, and paths as readable text.
 | `130` | Handled interruption after cleanup, with available durable identity and artifacts. |
 
 Error categories are `usage`, `validation`, `unsupported_capability`, `not_found`,
-`execution`, `partial_completion`, `interrupted`, and `internal`. Retryability
+`retry_account_unverified`, `execution`, `partial_completion`, `interrupted`,
+and `internal`. Retryability
 means an automatic retry is appropriate; manual selection remains explicit.
 
 A successful query of a failed run is exit 0 with `status: ok` and
@@ -793,6 +847,31 @@ The public backend rejects OpenAI Batch scientific retry, including for
 historical generic runs. The approval allows only the original study job.
 Existing accepted receipts can still be recovered through the ordinary controls
 or the original sealed controls where applicable. [Admission and account evidence](native-batch.md#openai-responses-study-approval)
+
+#### OpenAI Responses local keyring handoff
+
+On Linux, the same approval command accepts `--credential-selector provider=openai`
+for one unlocked GNOME Secret Service item with that attribute. Use the
+installed CLI with the OpenAI runtime and the existing locked Secret Service
+runtime (Jeepney 0.9.0 and SecretStorage 3.5.0, also shipped by the
+`gemini-batch-keyring` extra). Launch the installed console directly in the
+approved desktop session with `OPENAI_API_KEY` absent. The selector is metadata
+and can be passed as an argument. The key stays in the invoking runner's memory
+and is passed directly to the SDK.
+
+Use the same approval arguments above with `--credential-selector provider=openai`.
+Use `--openai-keyring-seal SHA256` for the one explicit submit and for
+`status --refresh`, `collect` (including `--wait`) or `resume`. The
+`--openai-study-seal` flag selects the existing environment-bound path. Local
+status and exports remain credential-free. The generic keyring launcher
+rejects both OpenAI approval and sealed controls.
+
+A fresh process in the original desktop session can project a retained create
+receipt and read the original job. A different service, different item, or
+locked or missing item ends the invocation locally. A consumed submit or
+missing original create receipt also ends the invocation locally. Every provider
+request, including a collection read, requires the exact approval to be current.
+See the [scope and approval packet](native-batch.md#openai-responses-local-keyring-handoff).
 
 ## Anthropic Messages Batch study admission
 

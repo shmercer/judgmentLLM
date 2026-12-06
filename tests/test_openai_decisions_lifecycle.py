@@ -24,10 +24,10 @@ from judgmentllm.decisions.provenance import (
 )
 from judgmentllm.decisions.transport import DecisionsDependencyV1
 from judgmentllm.execution import execute_run, recover_run
-from judgmentllm.execution.retry import authorize_subset_retry
+from judgmentllm.execution.retry import authorize_subset_retry, prepare_subset_retry
 from judgmentllm.execution.session import ExecutionSession, ExecutionWork
 from judgmentllm.lifecycle import aresume_run
-from judgmentllm.lifecycle_models import RetrySelection
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV2,
@@ -201,8 +201,9 @@ def test_exact_endpoint_and_user_splitting(
 
 
 @pytest.mark.asyncio
-async def test_multi_criterion_orientation_repetition_and_subset_retry(
+async def test_multi_criterion_orientation_and_legacy_pending_retry(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     base = pair_spec(tmp_path, criteria=13).model_dump()
     spec = RunSpecV4.model_validate(
@@ -239,25 +240,49 @@ async def test_multi_criterion_orientation_repetition_and_subset_retry(
                         else (0.8, 0.2)
                     )
             failed = next(r for r in rows if r.status == "invalid")
-        authorization = authorize_subset_retry(
-            "001",
-            store=store,
-            adapter=adapter,
-            task_ids=(failed.task_id,),
-            operation_id="retry-001",
-        )
-        await recover_run("001", store=store, adapter=adapter)
-        authorize_subset_retry(
-            "001",
-            store=store,
-            adapter=adapter,
-            task_ids=(failed.task_id,),
-            operation_id="retry-001",
-        )
-        await recover_run("001", store=store, adapter=adapter)
+        with pytest.raises(LifecycleError) as denied:
+            authorize_subset_retry(
+                "001",
+                store=store,
+                adapter=adapter,
+                task_ids=(failed.task_id,),
+                operation_id="retry-001",
+            )
+        assert denied.value.category == "retry_account_unverified"
+
+        # Recreate an authorization prepared by an older release before any send.
         with Repository(store) as repo:
-            assert len(list(repo.iter_results("001"))) == 53
-        assert authorization is not None and calls == 5
+            assert repo.summary("001").retry_operations == 0
+        session = ExecutionSession("001", store, adapter, spec, False, None)
+        try:
+            prepared = session.prepared
+            assert prepared is not None
+            pending = prepare_subset_retry(
+                prepared,
+                adapter,
+                dependency=prepared.dependency_for_request(failed.request_uid),
+                task_ids=(failed.task_id,),
+                operation_id="retry-001",
+                owner_token=session.token,
+            )
+        finally:
+            session.close()
+
+        def forbid_readiness(_adapter: OpenAIDecisionsAdapter) -> None:
+            pytest.fail("The pending retry reached credential readiness")
+
+        monkeypatch.setattr(
+            OpenAIDecisionsAdapter, "validate_credentials", forbid_readiness
+        )
+        with pytest.raises(LifecycleError) as denied:
+            await aresume_run("001", store=store)
+        assert denied.value.category == "retry_account_unverified"
+        assert denied.value.run_id == "001"
+        assert denied.value.retryable is False
+        with Repository(store) as repo:
+            assert list(repo.iter_results("001")) == rows
+            assert repo.get_attempt("001", pending.attempt_id) == pending
+        assert calls == 4
     finally:
         await adapter.aclose()
 
@@ -376,7 +401,7 @@ def test_complete_trait_instructions_and_examples_are_question_local(
 
 
 @pytest.mark.asyncio
-async def test_public_resume_preserves_eight_worker_capacity_across_burst_and_retry(
+async def test_public_resume_preserves_eight_worker_capacity_across_burst(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data = spec_for(tmp_path, traits=17, maximum=1).model_dump()
@@ -398,21 +423,19 @@ async def test_public_resume_preserves_eight_worker_capacity_across_burst_and_re
     capacities: list[int] = []
     buffered: list[int] = []
     first_drained = False
-    retrying = False
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
         name = body["questions"][0]["name"]
         forwarded.append(name)
-        if not retrying:
-            if len(forwarded) == 8:
-                burst.set()
-            if len(forwarded) <= 8:
-                await burst.wait()
-            else:
-                ninth_forwarded.set()
+        if len(forwarded) == 8:
+            burst.set()
+        if len(forwarded) <= 8:
+            await burst.wait()
+        else:
+            ninth_forwarded.set()
         doc = envelope(body)
-        if not retrying and name == keys[0]:
+        if name == keys[0]:
             doc["answers"][0].pop("score")
         return httpx2.Response(200, json=doc)
 
@@ -451,19 +474,18 @@ async def test_public_resume_preserves_eight_worker_capacity_across_burst_and_re
         correlation_id: str,
     ):
         nonlocal first_drained
-        if not retrying:
-            await handoff_full.wait()
-            if not first_drained:
-                first_drained = True
-                response = await original_retrieve(
-                    self,
-                    prepared,
-                    submission_id=submission_id,
-                    correlation_id=correlation_id,
-                )
-                assert len(self._responses) == 7  # pyright: ignore[reportPrivateUsage]
-                return response
-            await ninth_forwarded.wait()
+        await handoff_full.wait()
+        if not first_drained:
+            first_drained = True
+            response = await original_retrieve(
+                self,
+                prepared,
+                submission_id=submission_id,
+                correlation_id=correlation_id,
+            )
+            assert len(self._responses) == 7  # pyright: ignore[reportPrivateUsage]
+            return response
+        await ninth_forwarded.wait()
         return await original_retrieve(
             self, prepared, submission_id=submission_id, correlation_id=correlation_id
         )
@@ -480,28 +502,18 @@ async def test_public_resume_preserves_eight_worker_capacity_across_burst_and_re
     assert initial.results == 17 and initial.successful_results == 16
     assert Counter(forwarded) == Counter(keys)
     assert max(buffered) == 8 and ninth_forwarded.is_set()
+    recovered = await asyncio.wait_for(aresume_run("001", store=store), 20)
+    assert recovered.results == 17 and not recovered.recovery_required
+    assert Counter(forwarded) == Counter(keys)
+    assert len(submitted) == 17 and capacities == [8, 8]
     with Repository(store) as repo:
-        failed = next(r for r in repo.iter_results("001") if r.status == "invalid")
-    retrying = True
-    selection = RetrySelection(task_ids=(failed.task_id,), operation_id="retry-001")
-    retried = await asyncio.wait_for(
-        aresume_run("001", store=store, retry=selection), 20
-    )
-    assert retried.results == 18 and retried.successful_results == 17
-    recovered = await asyncio.wait_for(
-        aresume_run("001", store=store, retry=selection), 20
-    )
-    assert recovered.results == 18 and not recovered.recovery_required
-    assert Counter(forwarded) == Counter([*keys, keys[0]])
-    assert len(submitted) == 18 and capacities == [8, 8, 8]
-    with Repository(store) as repo:
-        assert len(list(repo.iter_submissions("001"))) == 18
-        assert len(list(repo.iter_evidence("001"))) == 18
+        assert len(list(repo.iter_submissions("001"))) == 17
+        assert len(list(repo.iter_evidence("001"))) == 17
         assert (
             repo.connection.execute("SELECT count(*) FROM usage_revisions").fetchone()[
                 0
             ]
-            == 18
+            == 17
         )
 
 
