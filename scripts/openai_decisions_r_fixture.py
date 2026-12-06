@@ -72,21 +72,28 @@ def persist(root: Path) -> None:
             )
             assert result.returncode == 3, (result.stdout, result.stderr)
             report = json.loads(result.stdout)
-            with Repository(location / "store") as repository:
+            run_id = report["run_id"]
+            store = location / "store"
+            with Repository(store) as repository:
                 failed = next(
                     row
-                    for row in repository.iter_results(report["run_id"])
+                    for row in repository.iter_results(run_id)
                     if row.status == "invalid"
                 )
-            env["DECISIONS_FIXTURE_FILTER"] = "0"
+            original = export_run_results(run_id, store=store)
+            forwarding_log = location / "forwarding.jsonl"
+            forwards = forwarding_log.read_bytes()
+            assert len(forwards.splitlines()) == (2 if kind == "rubric" else 4)
+            env["OPENAI_API_KEY"] = "synthetic-changed-decisions-key"
+            env["DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP"] = "1"
             retried = subprocess.run(
                 [
                     str(console),
                     "resume",
                     "--run",
-                    report["run_id"],
+                    run_id,
                     "--store",
-                    str(location / "store"),
+                    str(store),
                     "--retry-task",
                     failed.task_id,
                     "--retry-id",
@@ -98,13 +105,17 @@ def persist(root: Path) -> None:
                 text=True,
                 timeout=30,
             )
-            assert retried.returncode == 3, (retried.stdout, retried.stderr)
+            assert retried.returncode == 2, (retried.stdout, retried.stderr)
+            assert not (location / "unexpected-credential-lookup").exists()
+            assert forwarding_log.read_bytes() == forwards
             runs.append(
                 dict(
-                    run_id=report["run_id"],
+                    run_id=run_id,
                     kind=kind,
                     capture=capture,
                     location=str(location),
+                    canonical=original.model_dump(mode="json"),
+                    retry_control=json.loads(retried.stdout),
                 )
             )
     (root / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
@@ -114,9 +125,8 @@ def export(root: Path) -> None:
     runs = json.loads((root / "runs.json").read_text())
     for run in runs:
         store = Path(run["location"]) / "store"
-        run["canonical"] = export_run_results(run["run_id"], store=store).model_dump(
-            mode="json"
-        )
+        canonical = export_run_results(run["run_id"], store=store)
+        assert canonical.model_dump(mode="json") == run["canonical"]
         run["csv"] = export_run_results(
             run["run_id"], store=store, format="csv"
         ).model_dump(mode="json")

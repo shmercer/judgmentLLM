@@ -30,6 +30,15 @@ if CHOICE_CONFIDENCE:
     openai_decisions._resolve_credentials = offline_credentials  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
 
 
+def reject_credential_lookup(_provider: str) -> SimpleNamespace:
+    (ROOT / "unexpected-credential-lookup").touch()
+    raise AssertionError("Blocked retry attempted credential lookup")
+
+
+if os.environ.get("DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP") == "1":
+    openai_decisions._resolve_credentials = reject_credential_lookup  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+
+
 def forbidden(*_args: Any, **_kwargs: Any) -> Any:
     raise AssertionError("Provider sockets blocked in fixture")
 

@@ -29,6 +29,7 @@ ErrorCategory = Literal[
     "usage",
     "validation",
     "unsupported_capability",
+    "retry_account_unverified",
     "not_found",
     "execution",
     "partial_completion",

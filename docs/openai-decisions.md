@@ -39,8 +39,8 @@ IDs remain subject to validation and provider acceptance. Ordinary `validate`,
 `plan`, `templates preview`, `run`, `resume`, `runs status`, `results export` and
 `results provenance` use the same configuration. `run` can incur provider charges
 when an operator explicitly executes it; no such operation was part of PR C tests.
-Resume, including explicit retries, sizes the adapter's HTTP and response handoff
-capacity from the frozen run's `execution.concurrency`.
+Resume sizes the adapter's HTTP and response handoff capacity from the frozen
+run's `execution.concurrency`.
 
 One shared essay can carry independently complete trait questions. Explicit
 `pair_presentations` support several independent criterion choices over one
@@ -99,8 +99,10 @@ and are not labeled original raw responses.
 Minimal capture retains hashes and safe findings/attribution, without raw or
 replay answer payloads. Lost uncommitted answers remain unresolved. Neither a
 hash, process restart nor a timeout authorizes another assessment request.
-Explicit failed-task retries create new physical attempts with original
-question keys and ancestry.
+Ordinary live explicit retries fail closed with `retry_account_unverified`.
+The sealed account scope records declared intent, and the adapter has no
+authoritative original-account proof. Previously committed attempts remain
+available for inspection and export. See the [public CLI retry disposition](cli-spec.md#explicit-subset-retries).
 
 An otherwise valid comparative Choice with omitted or null confidence remains
 `invalid` with `invalid_output` in canonical results. In full and minimal capture,

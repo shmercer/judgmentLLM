@@ -16,6 +16,7 @@ from judgmentllm.config import RunSpecV4
 from judgmentllm.decisions.provenance import export_decisions_provenance
 from judgmentllm.decisions.transport import PreparedDecisionsRequestV2
 from judgmentllm.execution import execute_run, recover_run
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import prepare_run
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
@@ -204,6 +205,7 @@ async def test_sealed_openai_precision_through_replay_and_retry(
             if first:
                 with pytest.raises(ExceptionGroup, match="unhandled errors"):
                     await execute_run("001", store=store, adapter=adapter, fault=fault)
+                assert adapter.actual_call_count == 1
             else:
                 await recover_run("001", store=store, adapter=adapter)
                 assert adapter.actual_call_count == 0
@@ -215,21 +217,26 @@ async def test_sealed_openai_precision_through_replay_and_retry(
                         assert row.probabilities is not None
                         assert row.probabilities[0].probability == 0.1 + mass
                         assert row.provider_expected_index == 1.55 + delta
+                    before = repository.summary("001")
+                    (receipt,) = repository.iter_evidence("001")
                 if legacy:
-                    authorize_subset_retry(
-                        "001",
-                        store=store,
-                        adapter=adapter,
-                        task_ids=(row.task_id,),
-                        operation_id="retry-001",
-                    )
+                    assert before.attempts == 1 and before.retry_operations == 0
+                    with pytest.raises(LifecycleError) as denied:
+                        authorize_subset_retry(
+                            "001",
+                            store=store,
+                            adapter=adapter,
+                            task_ids=(row.task_id,),
+                            operation_id="retry-001",
+                        )
+                    assert denied.value.category == "retry_account_unverified"
+                    assert denied.value.retryable is False
                     await recover_run("001", store=store, adapter=adapter)
                     with Repository(store) as repository:
-                        assert [r.status for r in repository.iter_results("001")] == [
-                            "invalid",
-                            "invalid",
-                        ]
-                    assert adapter.actual_call_count == 1
+                        assert repository.summary("001") == before
+                        assert list(repository.iter_results("001")) == [row]
+                        assert list(repository.iter_evidence("001")) == [receipt]
+                    assert adapter.actual_call_count == 0
         finally:
             await adapter.aclose()
 

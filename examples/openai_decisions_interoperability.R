@@ -7,12 +7,15 @@ stopifnot(length(runs) == 4L, identical(sort(variants), c("pairwise/full", "pair
 read_lines <- function(path) lapply(readLines(path, warn = FALSE, encoding = "UTF-8"), function(x) jsonlite::fromJSON(x, simplifyVector = FALSE))
 for (run in runs) {
   rows <- read_lines(run$canonical$files[[1L]]$path)
-  original_rows <- if (run$kind == "rubric") 6L else 12L
-  expected <- original_rows + 1L
-  original_calls <- if (run$kind == "rubric") 2L else 4L
-  calls <- original_calls + 1L
+  expected <- if (run$kind == "rubric") 6L else 12L
+  calls <- if (run$kind == "rubric") 2L else 4L
+  retry <- run$retry_control
+  stopifnot(retry$schema_version == 1L, retry$command == "resume", retry$status == "error",
+            retry$run_id == run$run_id, retry$run_status == "partial",
+            retry$error$category == "retry_account_unverified", identical(retry$error$retryable, FALSE),
+            retry$data$retry_operations == 0L, retry$data$attempts == calls)
   stopifnot(length(rows) == expected)
-  stopifnot(sum(vapply(rows, function(x) x$status == "invalid", logical(1))) == original_calls)
+  stopifnot(sum(vapply(rows, function(x) x$status == "invalid", logical(1))) == calls)
   stopifnot(all(vapply(rows, function(x) is.null(x$input_tokens), logical(1))))
   if (run$capture == "minimal") stopifnot(all(vapply(rows, function(x) is.null(x$raw_response_path), logical(1))))
   for (row in rows) {
@@ -41,23 +44,14 @@ for (run in runs) {
     stopifnot(p$physical_provenance_version == 2L, p$complete_response_evidence$acceptance_evidence_version == 2L)
     stopifnot(is.null(p$provider_remote_id), is.null(p$selected_usage$reported_cost))
     stopifnot(p$selected_usage$usage_source == "openai.decisions.usage", p$selected_usage$cache_read_tokens == 0L)
-    if (p$retained_kind == "filtered_replay") {
-      stopifnot(p$validation$unexpected_members == 1L)
-      stopifnot(p$original_response$sha256 != p$retained_response$sha256)
-      stopifnot(identical(lapply(p$validation$members, function(x) x$answer_ordinals), list(list(0L),list(2L),list(3L))))
-    } else {
-      stopifnot(p$retained_kind == "original", p$validation$unexpected_members == 0L)
-      stopifnot(p$original_response$sha256 == p$retained_response$sha256)
-    }
+    stopifnot(p$retained_kind == "filtered_replay", p$validation$unexpected_members == 1L)
+    stopifnot(p$original_response$sha256 != p$retained_response$sha256)
+    stopifnot(identical(lapply(p$validation$members, function(x) x$answer_ordinals), list(list(0L),list(2L),list(3L))))
     stopifnot(p$complete_response_evidence$response_sha256 == p$original_response$sha256)
     if (run$capture == "minimal") stopifnot(is.null(p$retained_response$relative_path))
   }
-  stopifnot(sum(vapply(questions, function(x) identical(x$whole_response_valid, TRUE), logical(1))) == 1L)
-  retries <- Filter(function(x) !is.null(x$parent_commitment_sha256), questions)
-  stopifnot(length(retries) == 1L)
-  previous <- Filter(function(x) x$question$task_id == retries[[1L]]$question$task_id && is.null(x$parent_commitment_sha256), questions)
-  stopifnot(length(previous) == 1L, previous[[1L]]$question$key == retries[[1L]]$question$key)
-  stopifnot(previous[[1L]]$status == "invalid", retries[[1L]]$status == "complete")
+  stopifnot(all(vapply(questions, function(x) identical(x$whole_response_valid, FALSE), logical(1))))
+  stopifnot(all(vapply(questions, function(x) is.null(x$parent_commitment_sha256), logical(1))))
   cells <- read.csv(file.path(root, file("physical.csv")$artifact$relative_path), colClasses="character", check.names=FALSE)
   stopifnot(nrow(cells) == calls)
   stopifnot(all(vapply(cells$physical_provenance_version, function(x) jsonlite::fromJSON(x) == 2L, logical(1))))

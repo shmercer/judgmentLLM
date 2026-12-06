@@ -34,7 +34,9 @@ from judgmentllm.execution.retry import (
     DEFAULT_RETRY_POLICY,
     authorize_automatic_retry,
     automatic_retry_id,
+    explicit_retry_account_unverified,
     prepare_subset_retry,
+    require_explicit_retry_account,
 )
 from judgmentllm.output_commitments import validate_output_commitment
 from judgmentllm.persistence.bulk import (
@@ -204,6 +206,28 @@ class ExecutionSession:
                 self.cancel()
             with self.transaction():
                 state = self.repository.get_run(run_id).state
+                manifest = self.prepared.manifest
+                if (
+                    state in {"submitted", "partial", "failed", "completed"}
+                    and explicit_retry_account_unverified(manifest)
+                    and self.ordinal >= manifest.initial_transport_count
+                ):
+                    # The sealed index includes first sends. Any other pending
+                    # attempt can still use the normal execution/recovery path.
+                    only_blocked_retries = self.repository.connection.execute(
+                        """
+                        SELECT MIN(state IN ('prepared', 'claimed')
+                                   AND attempt_number > 1 AND next_eligible_at IS NULL)
+                        FROM attempts
+                        WHERE run_id=? AND state IN (
+                            'prepared', 'claimed', 'submitting', 'acknowledged',
+                            'response_saved', 'uncertain'
+                        )
+                        """,
+                        (run_id,),
+                    ).fetchone()[0]
+                    if only_blocked_retries == 1:
+                        require_explicit_retry_account(manifest)
                 if state == "submitted":
                     self.repository.transition("run", run_id, run_id, "running")
                 elif state in {"partial", "failed"}:
@@ -694,6 +718,10 @@ class ExecutionSession:
         attempt = self.repository.get_attempt(self.run_id, work.attempt_id)
         if self.cancelled or attempt.state not in {"prepared", "claimed"}:
             return False
+        # Older releases could prepare a retry that was never sent. Apply the
+        # account gate on plain recovery as well, before checking credentials.
+        if attempt.attempt_number > 1 and attempt.next_eligible_at is None:
+            require_explicit_retry_account(self.prepared.manifest)
         if (
             self.bulk_live != (bulk is not None)
             or work.prepared.bulk_live != self.bulk_live

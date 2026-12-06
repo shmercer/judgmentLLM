@@ -53,6 +53,12 @@ or JSON-valued CSV cell. Its two probabilities follow `question.pair.presented_o
 Join by physical attempt and task ID to the canonical result, which remains
 invalid. See the [OpenAI Decisions contract](openai-decisions.md#production-evidence-and-privacy-filtered-recovery).
 
+The OpenAI Decisions fixture also decodes the installed CLI's
+`retry_account_unverified` rejection after a change of synthetic credential
+selection in a fresh process. R checks the rejected retry against the exported
+original attempts for full and minimal capture, with physical usage counted
+once per original submission. [CLI retry contract](cli-spec.md#explicit-subset-retries)
+
 
 ## PR B implementation
 
@@ -896,6 +902,19 @@ checks ordered character labels, separate numeric codes, one physical usage
 record for twelve trait rows, attempt and request joins, and missing
 probabilities and expected scores.
 
+
+## Prepared-request inspection from installed R clients
+
+Read `templates preview --prepared --json` with
+`jsonlite::fromJSON(stdout, simplifyVector = FALSE)`. Check the envelope and
+`prepared_request_preview_version` before inspecting `availability`. Use
+`payload_text` for byte comparison. Parse it separately for display of the
+provider request and native schema or questions. Keep IDs and category labels
+as character strings, preserve ordered arrays, and use Decisions' committed
+scale mappings and presented orientation. Gemini Developer Batch
+`--prepared` returns exit 2 with `unsupported_capability` and empty `data` because
+full Batch verification has no preview read bound. The rendered prompt command
+is available for that route. [CLI contract](cli-spec.md#offline-prepared-request-preview)
 
 ## RubricLLM M6A study handoff (2026-12-04)
 
