@@ -13,10 +13,19 @@ from gemini_fixture import batch_preparation_case
 from test_decisions_contracts import pair_spec, presentation
 from test_decisions_lifecycle import native_spec
 
-from judgmentllm.config import GenerationSpec, RunSpecification, RunSpecV3, RunSpecV4
+from judgmentllm.config import (
+    GenerationSpec,
+    RunSpecification,
+    RunSpecV2,
+    RunSpecV3,
+    RunSpecV4,
+)
 from judgmentllm.decisions.records import project_presentation
 from judgmentllm.io import read_pairs
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.models import ArtifactIdentity
 from judgmentllm.preparation import open_prepared_run, prepare_run
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.decisions import DecisionsPreparedRun
@@ -24,6 +33,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
 )
+from judgmentllm.prepared_preview import preview_prepared_request
 
 _DECISIONS = (
     ("openai", "decisions", "gpt-6-luna"),
@@ -38,9 +48,7 @@ def _config(directory: Path, spec: RunSpecification) -> Path:
     return config
 
 
-def _cli(
-    directory: Path, *args: str, status: int = 0, private: str | None = None
-) -> dict[str, Any]:
+def _console(directory: Path, *args: str) -> subprocess.CompletedProcess[str]:
     console = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
@@ -51,8 +59,8 @@ def _cli(
     }
     home = directory / "empty-home"
     home.mkdir(exist_ok=True)
-    completed = subprocess.run(
-        [str(console), *args, "--json"],
+    return subprocess.run(
+        [str(console), *args],
         cwd=directory,
         env=env | {"HOME": str(home), "USERPROFILE": str(home)},
         capture_output=True,
@@ -60,6 +68,12 @@ def _cli(
         timeout=30,
         check=False,
     )
+
+
+def _cli(
+    directory: Path, *args: str, status: int = 0, private: str | None = None
+) -> dict[str, Any]:
+    completed = _console(directory, *args, "--json")
     assert completed.returncode == status, (completed.stdout, completed.stderr)
     assert len(completed.stdout.splitlines()) == 1
     report = json.loads(completed.stdout)
@@ -370,6 +384,142 @@ def test_preview_withholds_and_omits_original_commitments(
     display = _preview(config, "--item-id", "001", rendered=True, private=marker)
     assert display["data"]["availability"] == "withheld"
     assert display["data"]["text"] == "[withheld]"
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "`/synthetic/fixture/essay.txt`",
+        r"`C:\Synthetic\Fixture\essay.txt`",
+        "“/synthetic/fixture/essay.txt”",
+        r"‘\\synthetic\fixture\essay.txt’",
+    ],
+)
+def test_installed_preview_withholds_delimited_paths_and_exact_commitments(
+    tmp_path: Path, marker: str
+) -> None:
+    spec = batch_preparation_case(tmp_path)
+    spec.input.path.write_text(
+        json.dumps({"item_id": "001", "text": f"Synthetic input {marker}"}) + "\n",
+        encoding="utf-8",
+    )
+    config = _config(tmp_path, spec)
+    with prepare_run(spec, store=tmp_path / "independent", run_id="preview") as frozen:
+        assert isinstance(frozen.manifest, ExecutableRunManifestV15)
+        ((_, (member,)),) = iter_verified_batch_shards(
+            frozen.repository, frozen.manifest
+        )
+        raw = frozen.store.read(member.payload).decode("utf-8")
+        body = json.loads(raw)
+        assert marker in body["contents"][0]["parts"][0]["text"]
+
+    report = _preview(config, "--item-id", "001", private=marker)
+    assert report["data"]["availability"] == "withheld"
+    assert report["data"]["requests"] == []
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert "payload_text" not in serialized and json.dumps(raw) not in serialized
+    for commitment in (
+        member.prompt.sha256,
+        member.payload.sha256,
+        member.row_sha256,
+        member.dependency_sha256,
+        member.membership_sha256,
+        member.member_key,
+    ):
+        assert commitment not in serialized
+    rendered = _preview(config, "--item-id", "001", rendered=True, private=marker)
+    assert rendered["data"]["availability"] == "withheld"
+    assert rendered["data"]["text"] == "[withheld]"
+
+
+def test_installed_rendered_preview_rejects_gemini_v2_batch(tmp_path: Path) -> None:
+    spec = batch_preparation_case(tmp_path)
+    legacy = RunSpecV2.model_validate(
+        spec.model_dump(exclude={"prompt", "account_scope"}) | {"schema_version": 2}
+    )
+    config = _config(tmp_path, legacy)
+    report = _preview(config, "--item-id", "001", rendered=True, status=2)
+    human = _console(
+        tmp_path, "templates", "preview", "--config", str(config), "--item-id", "001"
+    )
+    assert report["error"]["category"] == "unsupported_capability"
+    assert report["data"] == {}
+    assert human.returncode == 2 and not human.stdout
+    assert human.stderr.strip() == f"Error: {report['error']['message']}"
+
+
+@pytest.mark.parametrize("rendered", [False, True])
+@pytest.mark.parametrize(
+    "field", ["strict_capabilities", "execution.tier", "rubric.traits.levels"]
+)
+def test_installed_openai_preview_rejects_local_incompatibilities(
+    tmp_path: Path, rendered: bool, field: str
+) -> None:
+    spec = _provider(native_spec(tmp_path), *_DECISIONS[0]).model_dump()
+    sentinel = "synthetic-preview-selection-value"
+    if field == "strict_capabilities":
+        spec[field] = True
+    elif field == "execution.tier":
+        spec["execution"]["tier"] = sentinel
+    else:
+        spec["rubric"]["traits"][0]["levels"] = [
+            dict(label=f"{i:02d}", description=sentinel, numeric_value=i)
+            for i in range(11)
+        ]
+    config = _config(tmp_path, RunSpecV4.model_validate(spec))
+    report = _preview(
+        config, "--item-id", "000", rendered=rendered, status=2, private=sentinel
+    )
+    assert report["error"]["category"] == "validation"
+    assert field in report["error"]["message"]
+    assert report["data"] == {}
+    if rendered and field == "strict_capabilities":
+        human = _console(
+            tmp_path,
+            "templates",
+            "preview",
+            "--config",
+            str(config),
+            "--item-id",
+            "000",
+        )
+        assert human.returncode == 2 and not human.stdout
+        assert human.stderr.strip() == f"Error: {report['error']['message']}"
+
+
+def test_installed_prepared_preview_bounds_selection_before_body_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _provider(native_spec(tmp_path, traits=12, maximum=None), *_DECISIONS[2])
+    text = "Synthetic wide selection. " + "x" * 210_000 + "雪"
+    spec.input.path.write_text(
+        json.dumps({"item_id": "000", "text": text}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    config = _config(tmp_path, spec)
+    report = _preview(config, "--item-id", "000", status=2, private=text[:100])
+    assert report["error"]["category"] == "validation"
+    assert "--trait" in report["error"]["message"] and report["data"] == {}
+
+    narrow = _preview(config, "--item-id", "000", "--trait", "00")["data"]
+    assert narrow["availability"] == "exact"
+    (entry,) = narrow["requests"]
+    assert [task["trait_id"] for task in entry["tasks"]] == ["00"]
+    assert (
+        bytes_digest(entry["payload_text"].encode("utf-8"))
+        == entry["payload"]["sha256"]
+    )
+
+    selected_digests = {entry[name]["sha256"] for name in ("prompt", "payload")}
+    read = ArtifactStore.read
+
+    def reject_body_read(store: ArtifactStore, identity: ArtifactIdentity) -> bytes:
+        assert identity.sha256 not in selected_digests
+        return read(store, identity)
+
+    monkeypatch.setattr(ArtifactStore, "read", reject_body_read)
+    with pytest.raises(LifecycleError, match="--trait"):
+        preview_prepared_request(config, item_id="000")
 
 
 def test_minimal_capture_missing_selector_and_unsupported_route(tmp_path: Path) -> None:

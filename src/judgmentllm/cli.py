@@ -170,11 +170,12 @@ def templates_preview(
             typer.echo(rendered.text.encode("utf-8"), nl=False)
         else:
             typer.echo(rendered.text)
-    except LifecycleError:
-        if spec is not None and spec.cache_policy_version == 3:
-            message = "Explicit cache preview could not be prepared."
-        else:
-            raise
+    except LifecycleError as error:
+        message = (
+            "Explicit cache preview could not be prepared."
+            if spec is not None and spec.cache_policy_version == 3
+            else error.message
+        )
         typer.echo(f"Error: {message}", err=True)
         raise typer.Exit(2) from None
     except (ValueError, OSError) as error:

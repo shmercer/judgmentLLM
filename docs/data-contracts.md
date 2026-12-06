@@ -28,7 +28,8 @@ bytes. `withheld` means the offline output screen flagged a recognizable
 credential or private path in the selection. Both return an empty `requests`
 array and null route and preparation metadata. The screen checks common
 credential forms and POSIX, Windows, UNC and file-URI paths in the selected
-output, including decoded JSON values and keys. It does not resolve credentials
+output, including paths delimited by Markdown backticks or typographic quotes
+and paths in decoded JSON values and keys. It does not resolve credentials
 or establish that arbitrary source text is free of secrets. The view omits
 local paths, HTTP headers, runtime credentials and remote or SDK-generated
 envelopes. It is an inspection of initial preparation. Reopening stored runs

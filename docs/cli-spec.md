@@ -22,9 +22,20 @@ or unscheduled pair ID does not resolve to a presentation. A missing selection
 returns `not_found` and an unsupported route returns `unsupported_capability`,
 both with exit 2.
 
+Prepared inspection has a cumulative 16 MiB budget for selected prompt and
+body reads and a conservative estimate of JSON output. The command checks the
+budget before reading the selected prompt and body artifacts. An over-budget
+selection returns `validation` with exit 2. Use `--trait` to select a single
+partition. If that partition exceeds the budget, use a smaller request group
+or input. OpenAI Decisions also returns exit 2 with the incompatible setting
+for local rejections of `strict_capabilities`, `execution.tier`, or score
+levels outside the supported range.
+
 The Gemini Developer Batch rendered view uses its Batch renderer, with
 `gemini_batch_preview_version: 1`, `availability` and `text` in JSON. The
-prepared view provides its provider body and commitments. The current
+rendered `exact` status refers to the local Batch prompt. Rendered Gemini
+Batch preview requires the supported V3 Developer route. The prepared view
+provides the initial local request body and commitments. The current
 rendered views for other routes keep their own existing contracts.
 
 ## Prepared Batch occurrence crosswalk

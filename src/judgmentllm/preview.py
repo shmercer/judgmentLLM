@@ -19,10 +19,12 @@ from judgmentllm.config import (
 )
 from judgmentllm.decisions.transport import DecisionsDependencyV1
 from judgmentllm.io import read_pairs, read_responses
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import PairTask, ResponseItem, VersionedModel
 from judgmentllm.planning import CapabilityProfile, plan_record, plan_run
 from judgmentllm.prepared_preview import (
     is_gemini_developer_batch,
+    prepare_preview_run,
     private_preview_content,
 )
 from judgmentllm.prompts import RenderedAssessmentPrompt
@@ -59,8 +61,6 @@ def _decisions_preview(
     pair_uid: str | None,
     capabilities: CapabilityProfile | None,
 ) -> RenderedDecisionsPreviewV1:
-    from judgmentllm.preparation import prepare_run
-
     if (spec.task_kind == "rubric" and (item_id is None or pair_uid is not None)) or (
         spec.task_kind == "pairwise" and (pair_uid is None or item_id is not None)
     ):
@@ -70,8 +70,8 @@ def _decisions_preview(
     with tempfile.TemporaryDirectory(
         prefix="judgmentllm-decisions-preview-"
     ) as temporary:
-        with prepare_run(
-            spec, store=temporary, run_id="preview", capabilities=capabilities
+        with prepare_preview_run(
+            spec, store=temporary, capabilities=capabilities
         ) as prepared:
             for dependency in prepared.iter_request_dependencies():
                 assert isinstance(dependency, DecisionsDependencyV1)
@@ -211,6 +211,14 @@ def preview_prompt(
         if isinstance(spec, (RunSpec, RunSpecV2, RunSpecV3, RunSpecV4))
         else load_run_spec(spec)
     )
+    if (spec.provider, spec.execution.mode) == (
+        "gemini",
+        "batch_native",
+    ) and not is_gemini_developer_batch(spec):
+        raise LifecycleError(
+            "unsupported_capability",
+            "Gemini Batch template preview requires RunSpec V3 with the models.generate_content endpoint.",
+        )
     if isinstance(spec, RunSpecV4):
         return _decisions_preview(spec, item_id, trait_id, pair_uid, capabilities)
     if spec.cache_policy_version == 3 and spec.execution.mode != "batch_native":
