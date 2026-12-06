@@ -16,8 +16,12 @@ from test_openai_decisions_sdk import spec_for
 
 import judgmentllm
 from judgmentllm.config import RunSpecV4
+from judgmentllm.execution.retry import prepare_subset_retry
 from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
 from judgmentllm.persistence.repository import Repository
+from judgmentllm.preparation import open_prepared_run
+from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
 
 HOOK = Path(__file__).parent / "fixtures/openai_decisions"
 
@@ -145,6 +149,98 @@ def test_installed_retry_reports_unverified_original_account(tmp_path: Path) -> 
     assert control(cli(tmp_path, "results", "export", *run)) == exported
     assert original_path.read_bytes() == original
     assert forwarding_log.read_bytes() == original_forwards
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+
+
+@pytest.mark.parametrize("pending_state", ["prepared", "claimed"])
+def test_installed_legacy_retry_refusal_preserves_partial_run(
+    tmp_path: Path, pending_state: str
+) -> None:
+    spec = spec_for(tmp_path / "inputs", traits=3, maximum=3)
+    config = tmp_path / "run.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    store = tmp_path / "store"
+    started = control(
+        cli(tmp_path, "run", "--config", str(config), "--store", str(store))
+    )
+    assert started["run_status"] == "partial"
+    run_id = started["run_id"]
+    run = ("--run", run_id, "--store", str(store))
+    export = control(cli(tmp_path, "results", "export", *run))
+    original = Path(export["artifacts"]["export"]).read_bytes()
+    forwarding_log = tmp_path / "forwarding.jsonl"
+    forwards = forwarding_log.read_bytes()
+    assert len(forwards.splitlines()) == 1
+
+    # Reconstruct a legacy unsent retry under ownership without starting execution.
+    adapter = OpenAIDecisionsAdapter(spec.model)
+    with (
+        Repository(store) as repository,
+        ExecutorOwnership(repository, run_id) as owned,
+    ):
+        assert owned.owner is not None
+        token = owned.owner.token
+        with open_prepared_run(
+            run_id,
+            store=store,
+            owner_token=token,
+            transport_context=adapter.transport_context,
+        ) as prepared:
+            rows = tuple(repository.iter_results(run_id))
+            assert [row.status for row in rows] == ["complete", "invalid", "complete"]
+            failed = rows[1]
+            pending = prepare_subset_retry(
+                prepared,
+                adapter,
+                dependency=prepared.dependency_for_request(failed.request_uid),
+                task_ids=(failed.task_id,),
+                operation_id="legacy-retry",
+                owner_token=token,
+            )
+        if pending_state == "claimed":
+            with repository.execution_transaction(run_id, token):
+                repository.transition("attempt", run_id, pending.attempt_id, "claimed")
+                repository.transition("request", run_id, pending.request_uid, "active")
+                repository.transition("task", run_id, failed.task_id, "active")
+        before = repository.summary(run_id)
+        attempts = tuple(repository.iter_attempts(run_id))
+        submissions = tuple(repository.iter_submissions(run_id))
+        assert before.state == "partial" and before.retry_operations == 1
+        assert [attempt.state for attempt in attempts] == ["normalized", pending_state]
+        assert [submission.state for submission in submissions] == [
+            "resolved",
+            "prepared",
+        ]
+        event_cut = repository.connection.execute(
+            "SELECT MAX(event_seq) FROM events"
+        ).fetchone()[0]
+
+    denied = cli(tmp_path, "resume", *run, key=None, deny_credential_lookup=True)
+    assert denied.returncode == 2, (denied.stdout, denied.stderr)
+    reply = json.loads(denied.stdout)
+    assert reply["schema_version"] == 1
+    assert reply["status"] == "error"
+    assert reply["run_id"] == run_id
+    assert reply["run_status"] == "partial"
+    assert reply["error"]["category"] == "retry_account_unverified"
+    assert reply["error"]["retryable"] is False
+    with Repository(store) as repository:
+        assert repository.summary(run_id) == before
+        assert repository.get_owner(run_id) is None
+        assert executor_is_active(repository, run_id) is False
+        assert tuple(repository.iter_attempts(run_id)) == attempts
+        assert tuple(repository.iter_submissions(run_id)) == submissions
+        assert tuple(repository.iter_results(run_id)) == rows
+        assert (
+            repository.connection.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND event_seq>? AND kind='transition'",
+                (run_id, event_cut),
+            ).fetchone()
+            is None
+        )
+    exported = control(cli(tmp_path, "results", "export", *run))
+    assert Path(exported["artifacts"]["export"]).read_bytes() == original
+    assert forwarding_log.read_bytes() == forwards
     assert not (tmp_path / "unexpected-credential-lookup").exists()
 
 

@@ -219,9 +219,10 @@ durable record. A declared `account_scope`, a provider or project ID, and
 credential presence describe routing or intent. Account verification requires
 independent evidence linking the original account to the retry. The rejection
 occurs before credential lookup and retry authorization. Plain resume can
-recover saved observations. If it reaches an older prepared or claimed explicit
-retry that would require a new send, it returns the same disposition before
-checking credentials for that attempt.
+recover saved observations. When an older prepared or claimed explicit retry
+is the only pending work, plain resume returns the same disposition before
+activating the run, preserving its durable status. The send guard also rejects
+that attempt before credential lookup when other work is pending.
 
 ### Mock execution inputs
 

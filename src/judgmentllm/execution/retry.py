@@ -11,7 +11,7 @@ import math
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, TypeGuard, cast
 
 from pydantic import Field
 
@@ -107,9 +107,18 @@ def automatic_retry_id(attempt: AttemptRecord) -> str:
 DEFAULT_RETRY_POLICY = RetryPolicy()
 
 
+def explicit_retry_account_unverified(
+    manifest: ExecutableManifest,
+) -> TypeGuard[ExecutableRunManifestV9]:
+    """Identify the sealed route without authoritative explicit retry account proof."""
+    return (
+        type(manifest) is ExecutableRunManifestV9 and manifest.execution.mode == "live"
+    )
+
+
 def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
     """Enforce the ordinary OpenAI Decisions account-proof boundary."""
-    if type(manifest) is ExecutableRunManifestV9 and manifest.execution.mode == "live":
+    if explicit_retry_account_unverified(manifest):
         raise LifecycleError(
             "retry_account_unverified",
             "The original OpenAI Decisions account cannot be verified for explicit live retry.",

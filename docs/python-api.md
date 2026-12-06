@@ -195,8 +195,10 @@ For ordinary live OpenAI Decisions, `resume_run` and `aresume_run` reject
 whose `category` is `retry_account_unverified` and `retryable` is false.
 That route has no authoritative original-account evidence. The lower-level
 `authorize_subset_retry` also rejects authorization on that route.
-Recovery can replay existing observations. A prepared or claimed explicit
-retry from an older release receives the same error at the send boundary.
+Recovery can replay existing observations. When older prepared or claimed
+explicit retries are the only pending work, recovery raises the same error
+before activating the run. The send boundary also rejects those retries
+when other work is pending.
 
 Normal resume never repeats completed judgments or invents missing outcomes.
 Uncertain acceptance is reconciled, and acknowledged missing observations require

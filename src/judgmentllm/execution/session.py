@@ -34,6 +34,7 @@ from judgmentllm.execution.retry import (
     DEFAULT_RETRY_POLICY,
     authorize_automatic_retry,
     automatic_retry_id,
+    explicit_retry_account_unverified,
     prepare_subset_retry,
     require_explicit_retry_account,
 )
@@ -205,6 +206,28 @@ class ExecutionSession:
                 self.cancel()
             with self.transaction():
                 state = self.repository.get_run(run_id).state
+                manifest = self.prepared.manifest
+                if (
+                    state in {"submitted", "partial", "failed", "completed"}
+                    and explicit_retry_account_unverified(manifest)
+                    and self.ordinal >= manifest.initial_transport_count
+                ):
+                    # The sealed index includes first sends. Any other pending
+                    # attempt can still use the normal execution/recovery path.
+                    only_blocked_retries = self.repository.connection.execute(
+                        """
+                        SELECT MIN(state IN ('prepared', 'claimed')
+                                   AND attempt_number > 1 AND next_eligible_at IS NULL)
+                        FROM attempts
+                        WHERE run_id=? AND state IN (
+                            'prepared', 'claimed', 'submitting', 'acknowledged',
+                            'response_saved', 'uncertain'
+                        )
+                        """,
+                        (run_id,),
+                    ).fetchone()[0]
+                    if only_blocked_retries == 1:
+                        require_explicit_retry_account(manifest)
                 if state == "submitted":
                     self.repository.transition("run", run_id, run_id, "running")
                 elif state in {"partial", "failed"}:
