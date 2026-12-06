@@ -135,6 +135,50 @@ def store_bytes(root: Path) -> dict[Path, bytes]:
     return {p: p.read_bytes() for p in (root / "store").rglob("*") if p.is_file()}
 
 
+def test_installed_extended_wait_reopens_the_original_receipt(tmp_path: Path) -> None:
+    service, scope, approval, run = prepare(tmp_path)
+    cli(tmp_path, *approval)
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="after_batch_operation_receipt",
+        code=77,
+    )
+    (receipt,) = (Path(run) / "batch/operations").glob("*.json")
+    original = receipt.read_bytes()
+    job = BATCH + "/" + json.loads(original)["remote_id"]
+    result = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--wait-seconds",
+        "120",
+        "--max-result-rows",
+        "1",
+        fault="advance_wait_clock",
+    )
+    assert result["run_status"] == "completed"
+    assert result["data"]["batch"]["accepted_jobs"] == 1
+    assert receipt.read_bytes() == original
+    events = service.events()
+    assert [path for method, path in events if method == "POST"] == [BATCH]
+    assert [
+        event
+        for event in events
+        if event in (("GET", job + "/results"), ("WAIT", "30"))
+    ] == [
+        ("GET", job + "/results"),
+        ("WAIT", "30"),
+        ("GET", job + "/results"),
+        ("WAIT", "30"),
+        ("GET", job + "/results"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("model", "capture", "workspace"),
     [(HAIKU, "full", None), (SONNET, "minimal", WORKSPACE)],

@@ -265,6 +265,38 @@ base, add its reserve regression with poll steps consumed before collection.
 Prove that an unfit read remains pending before content admission and a fresh
 wait recovers the same accepted source with adequate bounds.
 
+### Extended collection wait
+
+`batch collect --wait --wait-seconds 86400` (Python `collect_batch(...,
+wait=True, wait_seconds=86400)` or `acollect_batch`) repeats the existing
+accepted-job wait in bounded passes. The optional overall duration is positive
+and at most 24 hours, measured by a monotonic clock from service entry.
+`--deadline-seconds` remains the timeout for one pass (default and extended
+maximum 30 seconds). The overall deadline can shorten the final pass. Extended
+wait uses a single polling round and at most one present source in each pass
+and keeps the native 30-round validation ceiling. Each pass closes its readers
+and releases ownership before the next idle interval of at least 30 seconds.
+Use a larger `--poll-interval-seconds` for a slower cadence.
+
+Each pass reopens the same run with its existing seals and receipt checks.
+Source identities, cursors, row and I/O limits, and durable no-progress
+accounting carry their existing meaning. OpenAI's sealed controls still cap
+each pass at 30 seconds, 30 poll rounds, 1,024 I/O steps and 128 rows.
+The original approval expiry also caps the extended wait. Each OpenAI forward
+still checks expiry independently. Gemini checks the pinned original grant and
+named create receipt each pass. The Anthropic study route uses its original
+receipt and remains available only in the private synthetic harness. Those
+Gemini and Anthropic approval formats have no wall-clock expiry field.
+
+The scheduler stops on settlement, missing actionable accepted work, a
+terminal job failure or cancellation, an interrupted read, an unfit collection
+budget, or the overall deadline. Durable collection failures and invalid
+approvals keep their existing diagnostics. Proven evidence survives a partial
+or interrupted invocation. The owner lock stays with an active pass through
+reader cleanup, which may finish after a deadline. Extended wait only uses
+accepted-job collection, including the route's existing local projection of
+saved receipts. [CLI flags and exit codes](cli-spec.md#extended-native-batch-collection)
+
 ## Contract-first acceptance
 
 | Boundary | Required synthetic evidence |

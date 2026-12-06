@@ -716,6 +716,32 @@ to set a lower positive limit. Pending work returns exit 3 and can be collected
 again from the same store. Durable integrity or collection failures return exit
 1. [Wait and collection contract](native-batch.md#wait-for-accepted-jobs).
 
+### Extended native Batch collection
+
+```console
+judgmentllm batch collect --run ID --store STORE --wait --wait-seconds 86400 --json
+```
+
+`--wait-seconds` sets the overall wait, including preflight, collection and
+time between passes. It requires `batch collect --wait` and accepts positive
+values up to 86,400 seconds. Omitting it keeps the existing short wait.
+`--deadline-seconds` caps each pass and defaults to 30 seconds. Extended
+wait accepts pass deadlines up to 30 seconds. The native wait ceiling of 30
+polling rounds per pass stays in effect. Extended wait uses at most one round
+and collects at most one present source per pass. It releases ownership and
+waits at least 30 seconds between passes, or longer when requested with
+`--poll-interval-seconds`. A nearer overall deadline or approval expiry ends
+the idle wait early.
+
+The standard JSON envelope and exit codes apply. Exit 0 means collection
+settled. Exit 3 means pending or incomplete evidence, including a reached
+deadline, an interrupted provider read, or a pass whose limits could not admit
+the next read. Durable integrity and collection failures return exit 1. An
+expired OpenAI study approval is a validation error (exit 2). Ctrl-C returns
+exit 130 after owned read cleanup. A fresh invocation can use the existing
+receipts and durable collection evidence while the original approval permits it.
+[Accepted-job contract and route limits](native-batch.md#extended-collection-wait)
+
 ### OpenAI Responses study admission
 
 For a cache-OFF V13 native rubric run on an exact study model, the store owner

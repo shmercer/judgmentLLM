@@ -919,6 +919,48 @@ def test_keyring_media_withholds_echoes_and_audits_safe_sibling_without_a_key(
     assert os.environ["SSLKEYLOGFILE"] == str(keylog) and not keylog.exists()
 
 
+def test_extended_keyring_wait_rechecks_the_original_gemini_grant(
+    keyring_batch: KeyringBatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test = keyring_batch
+    scope, service = test.scope, test.service
+    service.scenario = "success"
+    assert keyring.main(test.approval_args()) == 0
+    arguments = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+
+    def pending(stage: str, raw: bytes) -> Response | None:
+        if stage == "job" and service.calls().count("job") == 1:
+            fields = json.loads(raw)
+            fields["done"] = False
+            del fields["response"]
+            fields["metadata"]["state"] = "BATCH_STATE_RUNNING"
+            del fields["metadata"]["output"]
+            return Response(200, stream=Parts(canonical_bytes(fields)))
+        return None
+
+    service.override = pending
+    assert native_batch.submit_batch(scope.run_id, **arguments).outcome == "ok"
+
+    async def wait() -> BatchRunStatusV1:
+        with batch_clock(monkeypatch) as clock:
+
+            async def idle(seconds: float) -> None:
+                assert seconds == 30
+                clock.advance(seconds)
+
+            monkeypatch.setattr(native_batch, "sleep", idle)
+            return await native_batch.acollect_batch(
+                scope.run_id, wait=True, wait_seconds=120, **arguments
+            )
+
+    collected = asyncio.run(wait())
+    assert collected.outcome == "ok" and not collected.batch.recovery_required
+    assert service.calls().count("create") == 1
+    assert test.selections == [None, KEYRING_ITEM, KEYRING_ITEM, KEYRING_ITEM]
+
+
 @pytest.mark.parametrize(
     "scenario", ["success", "mixed", pytest.param("r", marks=pytest.mark.r_interop)]
 )

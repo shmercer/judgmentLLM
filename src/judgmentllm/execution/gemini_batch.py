@@ -998,6 +998,8 @@ class GeminiBatchSession(BatchSession):
             self.io.read_ready()
         except BatchWirePending:
             self.selection_pending = True
+            if self.io.scheduled is not None:
+                self.io.scheduled.interrupted = True
             return False
         except BatchWireCleanupError:
             raise
@@ -1139,6 +1141,12 @@ class GeminiBatchSession(BatchSession):
         for shard, submission in self._candidates():
             status = self.wait_status(submission)
             if (
+                self.io.scheduled is not None
+                and status is not None
+                and status.state in ("failed", "cancelled")
+            ):
+                self.io.scheduled.interrupted = True
+            if (
                 isinstance(status, GeminiBatchJobV1)
                 and self.wait_sources(shard, submission, status) == "ready"
             ):
@@ -1148,6 +1156,8 @@ class GeminiBatchSession(BatchSession):
                     await self._collect(shard, submission, status)
                 except BatchWirePending:
                     self.selection_pending = True
+                    if self.io.scheduled is not None:
+                        self.io.scheduled.interrupted = True
                 except BatchWireCleanupError:
                     raise
                 except BatchWireError:
@@ -1170,11 +1180,12 @@ class GeminiBatchSession(BatchSession):
         terminal = False
         round_number = 0
         while True:
-            if (
-                await self.collect_ready()
-                or terminal
-                or round_number == self.io.options.max_polls
-            ):
+            collected = await self.collect_ready()
+            if collected or terminal or round_number == self.io.options.max_polls:
+                if self.io.scheduled is not None:
+                    self.io.scheduled.pending = collected or not terminal
+                return
+            if self.io.scheduled is not None and self.io.scheduled.interrupted:
                 return
             jobs = self._pending_jobs()
             first = next(jobs, None)
@@ -1186,7 +1197,9 @@ class GeminiBatchSession(BatchSession):
                 )
             for shard, submission in chain((first,), jobs):
                 terminal = await self.poll_job(shard, submission)
-                if terminal:
+                if terminal or (
+                    self.io.scheduled is not None and self.io.scheduled.interrupted
+                ):
                     break
             round_number += 1
 

@@ -1150,6 +1150,8 @@ class OpenAIBatchSession(BatchSession):
                 self.fail_source(source, "unsafe_metadata")
             except (BudgetExhausted, TimeoutError, OSError):
                 self.selection_pending = True
+                if self.budget.scheduled is not None:
+                    self.budget.scheduled.interrupted = True
             return True
 
     async def collect_file(
@@ -1508,6 +1510,8 @@ class OpenAIBatchSession(BatchSession):
                 self.budget.closed or isinstance(error, (BudgetExhausted, TimeoutError))
             ):
                 raise
+            if self.budget.scheduled is not None:
+                self.budget.scheduled.interrupted = True
             cursor = self.cursor(source)
             advanced = cursor is not None and (
                 cursor.position > admission.frontier or cursor.exhausted

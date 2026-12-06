@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 
@@ -92,6 +94,16 @@ class BudgetExhausted(Exception):
     """Invocation admission ended; accepted or ambiguous work remains recoverable."""
 
 
+@dataclass
+class CollectWaitPass:
+    """Scheduling feedback from one owned pass of an explicitly extended wait."""
+
+    deadline: float
+    approval_expires_at: datetime | None = None
+    pending: bool = False
+    interrupted: bool = False
+
+
 class InvocationBudget:
     def __init__(self, options: BatchControlOptionsV1, *, waiting: bool = False):
         entered = asyncio.get_running_loop().time() if waiting else None
@@ -107,6 +119,7 @@ class InvocationBudget:
             options.model_dump_json()
         )
         self.waiting = waiting
+        self.scheduled: CollectWaitPass | None = None
         self.deadline = (
             asyncio.get_running_loop().time() if entered is None else entered
         ) + self.options.deadline_seconds
@@ -120,6 +133,10 @@ class InvocationBudget:
         self._initial_cancels = invocation.cancelling()
         self._external_cancel = False
         self._wait_cancellation: asyncio.CancelledError | None = None
+
+    def schedule_pass(self, scheduled: CollectWaitPass) -> None:
+        self.scheduled = scheduled
+        self.deadline = min(self.deadline, scheduled.deadline)
 
     def latch_wait_cancellation(self, error: asyncio.CancelledError) -> None:
         if (
@@ -1025,6 +1042,11 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 if status is None or status.state == "running":
                     poll.append((shard, submission))
                 else:
+                    if self.budget.scheduled is not None and status.state in (
+                        "failed",
+                        "cancelled",
+                    ):
+                        self.budget.scheduled.interrupted = True
                     sources = self.wait_sources(shard, submission, status)
                     if sources == "pending":
                         poll.append((shard, submission))
@@ -1044,6 +1066,10 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 or terminal_progress
                 or rounds == self.budget.options.max_polls
             ):
+                if self.budget.scheduled is not None:
+                    self.budget.scheduled.pending = True
+                return "partial"
+            if self.budget.scheduled is not None and self.budget.scheduled.interrupted:
                 return "partial"
             if rounds:
                 await self.budget.call(
@@ -1054,7 +1080,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 try:
                     terminal_progress = await self.poll_job(shard, submission)
                 except OSError:
-                    if self.budget.closed:
+                    if self.budget.closed or self.budget.scheduled is not None:
                         raise
                 if terminal_progress:
                     break
@@ -1460,6 +1486,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                         "withheld", source_id, BatchDiagnosticV1(code="unsafe_evidence")
                     )
                     if self.budget.waiting:
+                        if self.budget.scheduled is not None:
+                            self.budget.scheduled.interrupted = True
                         return
                     continue
                 prefix = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
@@ -1546,6 +1574,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                                 self.budget.result_rows
                                 >= self.budget.options.max_result_rows
                             ):
+                                if self.budget.scheduled is not None:
+                                    return
                                 raise BudgetExhausted
                             self.budget.result_rows += 1
                             raw, _, rest = buffer.partition(b"\n")
@@ -1626,6 +1656,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                                 self.budget.result_rows
                                 >= self.budget.options.max_result_rows
                             ):
+                                if self.budget.scheduled is not None:
+                                    return
                                 raise BudgetExhausted
                 finally:
                     if self.budget.waiting:

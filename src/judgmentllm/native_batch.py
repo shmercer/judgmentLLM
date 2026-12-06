@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import uuid
+from asyncio import sleep
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
@@ -32,6 +33,7 @@ from judgmentllm.execution.batch_exports import (
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
+    CollectWaitPass,
     Fault,
     GeminiInvocationBudget,
     InvocationBudget,
@@ -72,6 +74,10 @@ if TYPE_CHECKING:
     from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
     from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
     from judgmentllm.study.execution import CredentialBinding
+
+
+MAX_COLLECT_WAIT_SECONDS = 24 * 60 * 60
+_MIN_COLLECT_PASS_INTERVAL = 30
 
 
 def _admit_anthropic_fixture(context: AnthropicBatchContextV1) -> AnthropicBatchAdapter:
@@ -373,10 +379,12 @@ async def _control(
     gemini_keyring_seal: str | None = None,
     anthropic_study_seal: str | None = None,
     openai_study_seal: str | None = None,
+    scheduled: CollectWaitPass | None = None,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._openai_batch_admission import (
         admit_study,
         has_study_approval,
+        study_seconds_remaining,
     )
 
     entered = asyncio.get_running_loop().time()
@@ -434,6 +442,8 @@ async def _control(
             if retry is not None:
                 raise ValueError("batch wait cannot accept a retry selection")
             budget = InvocationBudget(options or BatchControlOptionsV1(), waiting=True)
+            if scheduled is not None:
+                budget.schedule_pass(scheduled)
         identifier, root, preserve = resolve_run(run_id, store)
         if budget is None:
             budget = InvocationBudget(options or BatchControlOptionsV1())
@@ -537,17 +547,18 @@ async def _control(
                 from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
 
                 adapter = GeminiBatchAdapter._developer_live(manifest.batch_context)  # pyright: ignore[reportPrivateUsage]
+            gemini_budget = GeminiInvocationBudget(
+                options or BatchControlOptionsV1(), waiting=waiting, entered=entered
+            )
+            if scheduled is not None:
+                gemini_budget.schedule_pass(scheduled)
             return await _control_gemini(
                 action,
                 identifier,
                 root,
                 spec,
                 adapter,
-                GeminiInvocationBudget(
-                    options or BatchControlOptionsV1(),
-                    waiting=waiting,
-                    entered=entered,
-                ),
+                gemini_budget,
                 _fault,
                 gemini_keyring_seal=gemini_keyring_seal,
             )
@@ -613,6 +624,14 @@ async def _control(
                 assert isinstance(session, OpenAIBatchSession)
                 session.open_sources(spec, False)
                 admit_study(session, openai_study_seal, submitting=action == "submit")
+                if scheduled is not None:
+                    assert session.study_expires_at is not None
+                    scheduled.approval_expires_at = session.study_expires_at
+                    now = asyncio.get_running_loop().time()
+                    budget.deadline = min(
+                        budget.deadline,
+                        now + study_seconds_remaining(session.study_expires_at),
+                    )
             elif (
                 isinstance(session, OpenAIBatchSession)
                 and action != "stop"
@@ -691,6 +710,8 @@ async def _control(
                 )
             exhausted = True
         except (BudgetExhausted, TimeoutError, OSError):
+            if scheduled is not None:
+                scheduled.interrupted = True
             if budget.external_cancelled():
                 if not waiting:
                     session.stop(remote=False)
@@ -834,6 +855,8 @@ async def _control_gemini(
             session.finish()
         except (BudgetExhausted, OSError):
             outcome = "partial"
+            if budget.scheduled is not None:
+                budget.scheduled.interrupted = True
         except BatchWireError as error:
             raise LifecycleError("execution", str(error)) from None
         finally:
@@ -879,6 +902,8 @@ async def _control_gemini(
         outcome = "partial"
     if cleanup_failed and outcome == "ok":
         raise LifecycleError("execution", "Gemini Batch cleanup failed")
+    if budget.scheduled is not None and cleanup_failed:
+        budget.scheduled.interrupted = True
     return status.model_copy(update={"outcome": outcome, "collection": collection})
 
 
@@ -1057,9 +1082,80 @@ async def apoll_batch(
 
 
 async def acollect_batch(
-    run_id: str | Path, *, wait: bool = False, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path,
+    *,
+    wait: bool = False,
+    wait_seconds: float | None = None,
+    **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
+    """Collect one pass, or schedule bounded accepted-job passes with an overall wait."""
+    if wait_seconds is not None:
+        if not wait:
+            raise LifecycleError(
+                "validation", "wait_seconds requires batch collect --wait"
+            )
+        return await _wait_for_batch(run_id, wait_seconds, **kwargs)
     return await _control("wait" if wait else "collect", run_id, **kwargs)
+
+
+async def _wait_for_batch(
+    run_id: str | Path, wait_seconds: float, **kwargs: Unpack[BatchContinuationV1]
+) -> BatchRunStatusV1:
+    from judgmentllm.execution._openai_batch_admission import study_seconds_remaining
+
+    loop = asyncio.get_running_loop()
+    entered = loop.time()
+    if not 0 < wait_seconds <= MAX_COLLECT_WAIT_SECONDS:
+        raise LifecycleError(
+            "validation",
+            "batch collect overall wait must be positive and at most 86400 seconds",
+        )
+    options = kwargs.get("options") or BatchControlOptionsV1()
+    with _errors():
+        options = BatchControlOptionsV1.model_validate_json(options.model_dump_json())
+    if (
+        options.deadline_seconds > 30
+        or options.max_polls > 30
+        or options.poll_interval_seconds <= 0
+    ):
+        raise LifecycleError(
+            "validation",
+            "extended batch wait requires a pass deadline of at most 30 seconds, "
+            "a positive poll interval and at most 30 polling rounds per pass",
+        )
+    # Sleeping between passes keeps the run lock free between polling rounds.
+    kwargs["options"] = options.model_copy(update={"max_polls": 1})
+    deadline = entered + wait_seconds
+    interval = max(_MIN_COLLECT_PASS_INTERVAL, options.poll_interval_seconds)
+    while True:
+        scheduled = CollectWaitPass(deadline)
+        status = await _control("wait", run_id, scheduled=scheduled, **kwargs)
+        if (
+            status.outcome != "partial"
+            or not scheduled.pending
+            or scheduled.interrupted
+            or (
+                status.collection is not None
+                and "collection_budget_unfit" in status.collection.codes
+            )
+        ):
+            return status
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return status
+        store = status.artifacts["store"]
+        assert store is not None
+        with _errors(status.run_id, Path(store)):
+            expiry = scheduled.approval_expires_at
+            if expiry is not None:
+                remaining = min(remaining, study_seconds_remaining(expiry))
+            await sleep(min(interval, remaining))
+            if loop.time() >= deadline:
+                return status
+            if expiry is not None:
+                study_seconds_remaining(expiry)
+        run_id = status.run_id
+        kwargs["store"] = store
 
 
 async def aresume_batch(
@@ -1089,10 +1185,16 @@ def poll_batch(
 
 
 def collect_batch(
-    run_id: str | Path, *, wait: bool = False, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path,
+    *,
+    wait: bool = False,
+    wait_seconds: float | None = None,
+    **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     _no_event_loop("collect_batch")
-    return asyncio.run(acollect_batch(run_id, wait=wait, **kwargs))
+    return asyncio.run(
+        acollect_batch(run_id, wait=wait, wait_seconds=wait_seconds, **kwargs)
+    )
 
 
 def resume_batch(

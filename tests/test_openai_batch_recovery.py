@@ -10,6 +10,7 @@ from sqlite3 import Connection, Row
 from typing import Any
 
 import pytest
+from batch_clock import batch_clock
 from openai_batch_fixture import (
     Service,
     child,
@@ -20,7 +21,9 @@ from openai_batch_fixture import (
 
 from judgmentllm import (
     BatchControlOptionsV1,
+    acollect_batch,
     collect_batch,
+    native_batch,
     poll_batch,
     prepare_batch,
     submit_batch,
@@ -56,6 +59,46 @@ def accepted_wait_job(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Any, Any, Any]:
     return setup(tmp_path, monkeypatch, responses=1, ready=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["terminal", "interrupted", "integrity"])
+async def test_extended_openai_wait_stops_on_failed_or_interrupted_status(
+    accepted_wait_job: tuple[Service, Any, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    service, spec, store = accepted_wait_job
+    original = service.events()
+    if failure in ("terminal", "integrity"):
+        with service.connect() as db:
+            raw = db.execute("SELECT body FROM jobs WHERE id='batch_1'").fetchone()[0]
+            job = json.loads(raw)
+            if failure == "terminal":
+                job.update(status="failed", output_file_id=None, error_file_id=None)
+            else:
+                job["input_file_id"] = "file-unrelated"
+            db.execute("UPDATE jobs SET body=? WHERE id='batch_1'", (json.dumps(job),))
+    else:
+        service.set("stall_poll", "batch_1")
+
+    async def unexpected_idle(_seconds: float) -> None:
+        pytest.fail("a failed or interrupted status scheduled another pass")
+
+    with batch_clock(monkeypatch):
+        monkeypatch.setattr(native_batch, "sleep", unexpected_idle)
+        result = await acollect_batch(
+            "001", store=store, spec=spec, wait=True, wait_seconds=3600
+        )
+    assert result.outcome == ("error" if failure == "integrity" else "partial")
+    assert result.batch.missing_members == 1
+    assert service.events() == [*original, ("GET", "/v1/batches/batch_1")]
+    if failure == "interrupted":
+        service.set("stall_poll", False)
+        first = await acollect_batch("001", store=store, spec=spec, wait=True)
+        assert first.outcome == "partial"
+        recovered = await acollect_batch("001", store=store, spec=spec, wait=True)
+        assert recovered.outcome == "ok" and not recovered.batch.recovery_required
 
 
 def test_wait_openai_byte_limit_retry_and_row_cap(
