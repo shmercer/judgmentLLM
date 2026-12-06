@@ -9,12 +9,14 @@ import stat
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import AwareDatetime, Field, model_validator
 
 from judgmentllm.anthropic_batch_transport import _STUDY_MODELS, require_anthropic_batch
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
 from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.native_batch import read_reference
@@ -47,6 +49,9 @@ class StudyBatchApprovalV1(EvidenceModel):
     selector: Literal["provider=anthropic"] = STUDY_CREDENTIAL_SELECTOR
     operation: Literal["submit"] = "submit"
     scope_sha256: SHA256
+    expires_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     item_tag: _Tag
     routing: _Routing
     nonce: SHA256 = Field(repr=False)
@@ -84,17 +89,42 @@ class StudyBatchFixturePolicyV1(EvidenceModel):
 
 
 def prior_approval(
-    repository: ReadOnlyRepository, run_id: str, scope: str, *, approving: bool
+    repository: ReadOnlyRepository,
+    run_id: str,
+    scope: str,
+    *,
+    expires_at: datetime,
+    approving: bool,
 ) -> StudyBatchApprovalV1 | None:
     prior = read_reference(repository, run_id, APPROVAL_REFERENCE, StudyBatchApprovalV1)
     if approving:
         if prior is not None:
             raise IntegrityError("Anthropic study Batch approval already exists")
-    elif prior is None or prior.scope_sha256 != scope:
+    elif (
+        prior is None
+        or prior.scope_sha256 != scope
+        or prior.expires_at is None
+        or _utc_expiry(prior.expires_at) != _utc_expiry(expires_at)
+    ):
         raise IntegrityError(
             "Anthropic study Batch requires its original sealed approval"
         )
     return prior
+
+
+def _utc_expiry(expires_at: datetime) -> datetime:
+    if expires_at.utcoffset() is None:
+        raise LifecycleError(
+            "validation", "Anthropic study Batch expiry requires a UTC offset"
+        )
+    return expires_at.astimezone(UTC)
+
+
+def study_seconds_remaining(expires_at: datetime) -> float:
+    remaining = (_utc_expiry(expires_at) - datetime.now(UTC)).total_seconds()
+    if remaining <= 0:
+        raise LifecycleError("validation", "Anthropic study Batch approval has expired")
+    return remaining
 
 
 def _store_identity(repository: ReadOnlyRepository) -> str:
@@ -135,7 +165,11 @@ class StudyBatchFixtureAdmission:
     selector: str
     resolve: Callable[[str, str | None], tuple[_CredentialGrant, _Routing]]
     transport: MockTransport
+    expires_at: datetime
     policy: StudyBatchFixturePolicyV1 | None = None
+
+    def require_current(self) -> None:
+        study_seconds_remaining(self.expires_at)
 
     def scope(
         self,
@@ -215,6 +249,7 @@ class StudyBatchFixtureAdmission:
         scope: str,
         prior: StudyBatchApprovalV1 | None,
     ) -> tuple[StudyBatchApprovalV1, _CredentialGrant]:
+        self.require_current()
         try:
             credential, routing = self.resolve(
                 self.selector, prior.item_tag if prior else None
@@ -223,6 +258,7 @@ class StudyBatchFixtureAdmission:
             raise IntegrityError(
                 "Anthropic study Batch credential selection failed"
             ) from None
+        self.require_current()
         if (
             type(credential) is not _CredentialGrant
             or not credential.api_key.startswith("synthetic-anthropic-")
@@ -260,6 +296,8 @@ class StudyBatchFixtureAdmission:
             return prior, credential
         approved = StudyBatchApprovalV1(
             scope_sha256=scope,
+            # JSON datetime offsets have minute precision. Seal the instant in UTC.
+            expires_at=_utc_expiry(self.expires_at),
             item_tag=credential.tag,
             routing=routing,
             nonce=nonce,

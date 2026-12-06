@@ -320,7 +320,7 @@ every pass.
 | OpenAI Responses, cache OFF (V13) | Public waiter uses the original job and Files bindings. Synthetic tests cover retained, missing and conflicting create receipts, status failures and fresh-process recovery after interruption during collection. |
 | OpenAI Chat Completions, cache OFF (V13) | Public waiter uses Chat's own job and Files bindings. A synthetic test sets both timing controls and resolves an initially unknown source role through verified EOF. |
 | Sealed OpenAI Responses study (V13) | Requires the original Linux owner approval, exact seal and approved bearer. Each pass retains the 30-second, 30-round, 1,024-step and 128-row caps. Approval expiry also caps the overall wait and is checked before every forward. Synthetic evidence covers the earlier expiry cutoff. |
-| Anthropic Messages (V14) | Public remote collection is gated. The private installed Linux study harness projects its original retained create receipt and collects across passes. Its synthetic ledger records one create. |
+| Anthropic Messages (V14) | The private installed Linux study fixture projects the original create receipt and checks that same receipt before credential lookup on later passes. Approval expiry caps each pass and the overall wait. The synthetic ledger records one create. Public remote collection is gated. |
 | Gemini Developer `generateContent` (V16) | The Linux pinned-key route rechecks the original grant and named create receipt each pass. Secret Service lookup is bounded by the remaining pass and overall time, with a ten-second ceiling. Synthetic tests cover pending-to-complete collection, the lookup deadline, row-limited progress and EOF with an unresolved member. Unadmitted V16 controls remain gated. |
 | Gemini Developer (V15) | Offline preparation and inspection only. |
 | OpenAI Responses explicit cache (V13, cache policy 3) | Offline preparation and inspection only. Remote controls remain gated. |
@@ -421,9 +421,10 @@ The private study fixture exercises one-time local approval for a single V14
 native rubric shard on `claude-haiku-5-5` or `claude-sonnet-5-5`. Under the
 executor lock in a private Linux store, approval checks the exact manifest
 SHA-256 and unchanged originals before selecting a synthetic credential using
-`provider=anthropic`. It records a private nonce and a keyed verifier for the
-selected item, key and routing. The immutable carrier and its registry
-registration commit to that approval. Both must be present before submit.
+`provider=anthropic`. It records the issuer's absolute expiry normalized to UTC,
+a private nonce and a keyed verifier for the selected item, key and routing.
+The immutable carrier and its registry registration commit to that approval.
+Both must be present before submit.
 The durable create intent consumes approval, including on interruption before
 forwarding. The submitting owner commits a private binding of the carrier, exact
 intent and screened acknowledgment before publishing the named receipt.
@@ -432,7 +433,11 @@ receipt before resolving the original credential. A consumed submit or stopped
 run needs no credential lookup. If the original create has no receipt and
 acceptance is still unknown, recovery returns partial without resolving a
 credential. A projected acceptance needs its named receipt to reopen for
-study collection.
+study collection. Each extended wait pass checks the same manifest and exact
+named receipt pinned on the first pass before resolving the credential again.
+Remote controls require the original approval expiry. An expired approval
+blocks lookup and further forwards, and an earlier expiry cuts short the pass
+and the idle interval. Earlier approvals without an expiry remain local evidence.
 
 The installed study CLI exercises this binding with the locked SDK and
 MockTransport. Its local fixture policy binds one job, exact provider,

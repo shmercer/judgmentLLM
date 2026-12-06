@@ -1129,7 +1129,14 @@ async def acollect_batch(
 async def _wait_for_batch(
     run_id: str | Path, wait_seconds: float, **kwargs: Unpack[BatchContinuationV1]
 ) -> BatchRunStatusV1:
-    from judgmentllm.execution._openai_batch_admission import study_seconds_remaining
+    if kwargs.get("anthropic_study_seal") is not None:
+        from judgmentllm.execution._anthropic_batch_admission import (
+            study_seconds_remaining,
+        )
+    else:
+        from judgmentllm.execution._openai_batch_admission import (
+            study_seconds_remaining,
+        )
 
     loop = asyncio.get_running_loop()
     entered = loop.time()

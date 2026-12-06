@@ -54,10 +54,12 @@ from judgmentllm.execution._anthropic_batch_admission import (
     StudyBatchApprovalV1,
     StudyBatchFixtureAdmission,
     prior_approval,
+    study_seconds_remaining,
 )
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
+    CollectWaitScope,
     Fault,
     InvocationBudget,
 )
@@ -1749,7 +1751,13 @@ async def _run_bound_control(
                     raise IntegrityError(
                         "Anthropic study Batch approval requires an unused carrier"
                     )
-                prior = prior_approval(inspection, run_id, scope, approving=approving)
+                prior = prior_approval(
+                    inspection,
+                    run_id,
+                    scope,
+                    expires_at=grant.expires_at,
+                    approving=approving,
+                )
                 retained = (
                     None if prior is None else _study_binding(run_id, grant.seal, prior)
                 )
@@ -1770,7 +1778,22 @@ async def _run_bound_control(
                     waiting=waiting,
                     bound=bound,
                 )
+                scheduled = budget.scheduled
                 if create is not None:
+                    if scheduled is not None and scheduled.scope is not None:
+                        receipts = (
+                            {}
+                            if create.receipt is None
+                            else {
+                                create.intent.instance_id: bytes_digest(
+                                    canonical_bytes(create.receipt)
+                                )
+                            }
+                        )
+                        if scheduled.scope != CollectWaitScope(grant.seal, receipts):
+                            raise IntegrityError(
+                                "extended wait acceptance scope changed"
+                            )
                     if create.receipt is None:
                         return BoundBatchOutcome("partial")
                     assert retained is not None
@@ -1800,6 +1823,12 @@ async def _run_bound_control(
                             )
                         return BoundBatchOutcome("partial")
 
+                now = asyncio.get_running_loop().time()
+                budget.deadline = min(
+                    budget.deadline, now + study_seconds_remaining(grant.expires_at)
+                )
+                if scheduled is not None:
+                    scheduled.approval_expires_at = grant.expires_at
                 require_sdk()
                 budget.read_ready()
                 record, credential = grant.resolve_approval(scope, prior)
@@ -1820,6 +1849,7 @@ async def _run_bound_control(
                     manifest.batch_context,
                     fixture_transport=grant.transport,
                     _credential_grant=credential,
+                    _check_fixture_approval=grant.require_current,
                     _fixture_result_limits=(
                         (policy.max_result_record_bytes, policy.max_result_source_bytes)
                         if policy is not None

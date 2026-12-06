@@ -5,6 +5,7 @@ import os
 import runpy
 import sys
 from contextlib import ExitStack
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ import httpx2
 
 import judgmentllm
 from judgmentllm import native_batch
+from judgmentllm.execution import _anthropic_batch_admission
 from judgmentllm.execution._anthropic_batch_admission import (
     StudyBatchFixtureAdmission,
     StudyBatchFixturePolicyV1,
@@ -53,6 +55,7 @@ def admit(
     workspace, tag = enrollment
     workspace_id = service.get("study_workspace")
     policy = StudyBatchFixturePolicyV1.model_validate(service.get("study_policy"))
+    expiry = datetime.fromisoformat(service.get("study_expires_at"))
     key = f"synthetic-anthropic-carrier-{workspace}-key"
 
     def resolve(selected: str, item: str | None):
@@ -76,18 +79,37 @@ def admit(
         return response
 
     return StudyBatchFixtureAdmission(
-        seal, selector, resolve, httpx2.MockTransport(forward), policy
+        seal, selector, resolve, httpx2.MockTransport(forward), expiry, policy
     )
 
 
 checkpoint = AnthropicBatchSession.checkpoint
+freeze_wait_jobs = AnthropicBatchSession.freeze_wait_jobs
 resolve = native_batch.resolve_run
+
+
+class StudyClock(datetime):
+    current: datetime
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        return cls.current.astimezone(tz)
 
 
 def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None:
     if stage == fault:
         os._exit(77)
+    if fault == "expire_before_forward" and stage == "before_batch_forward":
+        StudyClock.current = datetime.fromisoformat(service.get("study_expires_at"))
     checkpoint(session, stage, identity)
+
+
+def drift_wait_receipt(session: AnthropicBatchSession) -> None:
+    freeze_wait_jobs(session)
+    scheduled = session.budget.scheduled
+    assert scheduled is not None and scheduled.scope is not None
+    (instance,) = scheduled.scope.receipts
+    scheduled.scope.receipts[instance] = "0" * 64
 
 
 def resolve_after_elapsed(
@@ -103,9 +125,10 @@ def resolve_after_elapsed(
 async def advance_wait_clock(seconds: float) -> None:
     loop = asyncio.get_running_loop()
     previous = loop.time
-    assert seconds == 30
+    assert 0 < seconds <= 30
     service.record("WAIT", str(int(seconds)))
     stack.enter_context(patch.object(loop, "time", lambda: previous() + seconds))
+    StudyClock.current += timedelta(seconds=seconds)
 
 
 sys.addaudithook(audit)
@@ -117,9 +140,17 @@ with ExitStack() as stack:
         stack.enter_context(
             patch.object(native_batch, "resolve_run", resolve_after_elapsed)
         )
-    if fault == "advance_wait_clock":
+    if fault in ("advance_wait_clock", "drift_wait_receipt"):
         stack.enter_context(patch.object(native_batch, "sleep", advance_wait_clock))
+    if fault == "drift_wait_receipt":
+        stack.enter_context(
+            patch.object(AnthropicBatchSession, "freeze_wait_jobs", drift_wait_receipt)
+        )
     if mode != "closed":
+        StudyClock.current = datetime.fromisoformat(service.get("study_now"))
+        stack.enter_context(
+            patch.object(_anthropic_batch_admission, "datetime", StudyClock)
+        )
         stack.enter_context(
             patch.object(native_batch, "_admit_anthropic_study_fixture", admit)
         )

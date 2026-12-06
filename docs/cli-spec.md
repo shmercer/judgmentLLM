@@ -809,8 +809,8 @@ expiry ends the idle wait early.
 The standard JSON envelope and exit codes apply. Exit 0 means collection
 settled. Exit 3 means pending or incomplete evidence, including a reached
 deadline, an interrupted provider read, or a pass whose limits could not admit
-the next read. Durable integrity and collection failures return exit 1. An
-expired OpenAI study approval is a validation error (exit 2). Ctrl-C returns
+the next read. Durable integrity and collection failures return exit 1. A
+study approval already expired at admission returns exit 2. Ctrl-C returns
 exit 130 after owned read cleanup. A fresh invocation can use the existing
 receipts and durable collection evidence while the original approval permits it.
 [Accepted-job contract and route limits](native-batch.md#extended-collection-wait)
@@ -892,7 +892,11 @@ The scope requires the exact SHA-256 of the V14 manifest in a private Linux
 store and an original native rubric configuration with an explicit
 `generation.max_output_tokens`. Approval returns the version-1 control envelope
 with `data.approved: true` and sends no request. The synthetic issuer supplies
-the exact job's bounds and selects only the original approved credential.
+the exact job's bounds, an absolute expiry with a UTC offset and the original
+approved credential. The expiry is committed with approval and checked before
+lookup and before each forward. It caps the per-pass deadline and the overall
+extended wait. Each later pass verifies the pinned original create receipt
+before credential lookup.
 Credential-scoped routing omits the workspace header. An independently
 approved workspace-header route supplies the exact ID in memory. Keep
 `ANTHROPIC_API_KEY` unset and invoke the console directly.

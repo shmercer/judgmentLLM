@@ -35,6 +35,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution.native_batch import BudgetExhausted, InvocationBudget
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError, PersistenceError
@@ -186,6 +187,7 @@ class AnthropicBatchAdapter:
         fixture_workspace: _FixtureWorkspace | None = None,
         _credential_grant: _CredentialGrant | None = None,
         _fixture_result_limits: tuple[int, int] | None = None,
+        _check_fixture_approval: Callable[[], None] | None = None,
     ) -> None:
         if _credential_grant is not None:
             if fixture_workspace is not None:
@@ -203,6 +205,7 @@ class AnthropicBatchAdapter:
             context.max_source_bytes,
         )
         self._fixture_transport = fixture_transport
+        self._check_fixture_approval = _check_fixture_approval
         self._credential_grant = _credential_grant
         self._key = (
             _FIXTURE_KEY
@@ -567,8 +570,12 @@ class AnthropicBatchAdapter:
                 )
             self.budget.remaining()
             if call.before_send is not None:
+                if self._check_fixture_approval is not None:
+                    self._check_fixture_approval()
                 call.before_send()
             self.budget.reconcile_step()
+            if self._check_fixture_approval is not None:
+                self._check_fixture_approval()
             forwarded = True
             response = await delegate.handle_async_request(request)
             call.http_status = response.status_code
@@ -672,6 +679,7 @@ class AnthropicBatchAdapter:
                     BatchEvidenceWithheld,
                     BudgetExhausted,
                     IntegrityError,
+                    LifecycleError,
                     PersistenceError,
                     SourceError,
                     TimeoutError,
