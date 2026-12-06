@@ -123,6 +123,17 @@ def uses_responses_request_uuid(raw: bytes) -> bool:
     )
 
 
+def _reports_plain_or_nonstrict_format(body: Mapping[str, object]) -> bool:
+    text_config = body.get("text")
+    if not isinstance(text_config, dict):
+        return False
+    format_config = cast(dict[str, object], text_config).get("format")
+    if not isinstance(format_config, dict):
+        return False
+    fields = cast(dict[str, object], format_config)
+    return fields.get("type") == "text" or fields.get("strict") is False
+
+
 def screen_result(
     raw: bytes,
     expected_keys: Mapping[str, PreparedOpenAIBatchRequest],
@@ -225,6 +236,19 @@ def screen_result(
             safe_id(row["id"], "batch_req_")
         if not verify_prefix and unsafe_assessment(text, active_key):
             return None
+        if (
+            kind == "response"
+            and body is not None
+            and endpoint == "responses"
+            and wire.output_commitment.contract.task_kind == "pairwise"
+            and wire.output_commitment.selection.mechanism
+            == "openai.responses.text.format"
+        ):
+            # Keep the attributable observation and usage while suppressing its winner.
+            if body.get("incomplete_details") is not None:
+                text, outcome = None, "incomplete"
+            elif _reports_plain_or_nonstrict_format(body):
+                text, outcome = None, "unsupported_output"
         saved = ScreenedOpenAIBatchRowV1.model_validate(
             dict(
                 custom_id=key,

@@ -312,9 +312,21 @@ def exercise_study(
     output, _ = service.file("file-output_1")
     unsupported = links[6]["member_key"]
     unknown = links[-1]["member_key"]
+    nonstrict = links[-2]["member_key"]
+    committed_format = json.loads(upload.splitlines()[0])["body"]["text"]["format"]
+    contradictions = {
+        links[7]["member_key"]: {"text": {"format": {"type": "text"}}},
+        nonstrict: {"text": {"format": committed_format | {"strict": False}}},
+        links[9]["member_key"]: {"incomplete_details": {"reason": "max_output_tokens"}},
+    }
     rows = [json.loads(line) for line in output.splitlines()]
     for row in rows:
         body = row["response"]["body"]
+        body.update(contradictions.get(row["custom_id"], {}))
+        if row["custom_id"] == links[10]["member_key"]:
+            body.update(
+                text={"format": {"type": "json_schema"}}, incomplete_details=None
+            )
         if row["custom_id"] == unsupported:
             body["output"] = [{"type": "function_call"}]
         if row["custom_id"] == unknown:
@@ -329,7 +341,11 @@ def exercise_study(
     partial_bytes = partial_path.read_bytes()
     assert [row["pair_uid"] for row in records(partial_path)] == [repeat["pair_uid"]]
     invoke("resume", *sealed, exit_code=3)
+    invoke("resume", *sealed, cut="after_batch_member_observation", exit_code=77)
+    member_receipt = run / "batch" / "members" / f"{nonstrict}.json"
+    interrupted_receipt = member_receipt.read_bytes()
     assert not invoke("resume", *sealed)["batch"]["recovery_required"]
+    assert member_receipt.read_bytes() == interrupted_receipt
     final = cli(root, "results", "provenance", *selection)
     results = records(companion(final, "results.jsonl"))
     members = records(companion(final, "members.jsonl"))
@@ -338,6 +354,14 @@ def exercise_study(
     assert (
         len(by_attempt) == len(by_key) == len(results) == len(members) == len(schedule)
     )
+    rejected = {
+        link["member_key"]: by_attempt[link["attempt_id"]]
+        for link in links
+        if link["member_key"] in contradictions
+    }
+    assert {
+        key: (row["status"], row["winner_id"]) for key, row in rejected.items()
+    } == dict.fromkeys(contradictions, ("invalid", None))
     for link in links:
         row = by_attempt[link["attempt_id"]]
         key = link["member_key"]
@@ -365,6 +389,8 @@ def exercise_study(
         assert row["tie"] is False
         if key == unsupported:
             assert row["status"] == "errored" and row["winner_id"] is None
+        elif key in contradictions:
+            assert row["error_kind"] == "invalid_output"
         elif key in invalid_keys:
             assert row["status"] == "invalid" and row["winner_id"] is None
             raw = json.loads((run / row["raw_response_path"]).read_bytes())
@@ -386,6 +412,9 @@ def exercise_study(
     assert by_attempt[links[len(originals)]["attempt_id"]]["is_reversal"] is True
     assert len({row["identity"]["observation_id"] for row in by_key.values()}) == len(
         schedule
+    )
+    assert sum(row["usage"]["total_tokens"] or 0 for row in by_key.values()) == 30 * (
+        len(schedule) - 1
     )
 
     invoke("resume", *sealed)
@@ -442,7 +471,9 @@ stopifnot(nrow(links) == 27, nrow(canonical) == 27, nrow(csv) == 27,
           identical(csv$winner_id[csv_idx], canonical$winner_id[idx]),
           all(is.na(csv$p_left)), all(is.na(csv$p_right)),
           all(is.na(csv$p_first)), all(is.na(csv$p_second)), all(is.na(csv$confidence)),
-          sum(canonical$status == "invalid") == 5,
+          sum(canonical$status == "invalid") == 8,
+          all(is.na(csv$result[csv$status == "invalid"])),
+          all(is.na(csv$winner_pos[csv$status == "invalid"])),
           sum(canonical$status == "errored") == 1)
 """
     process = subprocess.run(

@@ -831,6 +831,12 @@ probability or confidence observations, so these normalized fields remain null.
 An extra field invalidates the assessment under the closed contract. Safe
 original evidence remains available in full capture.
 
+For this comparative scope, an explicit plain-text format, `strict: false`,
+or a completed response with non-null `incomplete_details` makes the assessment
+invalid. The output receipt keeps attributable usage once, and the normalized
+winner and derived R score stay missing. Omitted or null metadata retains its
+existing interpretation.
+
 Manifest 13 records `native_comparative: true` for this scope. The field
 is absent for historical, text and rubric runs. Native comparative remote
 controls return `unsupported_capability` before credential lookup. The
