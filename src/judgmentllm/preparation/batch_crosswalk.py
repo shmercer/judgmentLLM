@@ -1,94 +1,20 @@
 """Read comparative Batch identities from one verified local registry snapshot."""
 
-from collections.abc import Iterator
-from hashlib import sha256
-from itertools import islice
-
 from judgmentllm.batch_models import (
-    BatchMemberV1,
     BatchOccurrenceCrosswalkV1,
     BatchOccurrenceLink,
-    shard_model,
 )
-from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
+from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import IntegrityError
-from judgmentllm.persistence.native_batch import rows
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.persistence.sources import PairStructure
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _verify_metadata  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
     NativeBatchManifest,
 )
-
-
-def _verified_members(
-    repository: Repository,
-    manifest: NativeBatchManifest | ExecutableRunManifestV15,
-) -> Iterator[tuple[bool, BatchMemberV1]]:
-    run_id = manifest.run_id
-    members = rows(repository, "batch_prepared_members", run_id, BatchMemberV1)
-    index = sha256(b"judgmentllm.batch-index.v1\n")
-    initial_shards = position = 0
-    for ordinal, shard in enumerate(
-        rows(
-            repository,
-            "batch_preparations",
-            run_id,
-            shard_model(manifest.batch_context),
-        )
-    ):
-        initial = ordinal < manifest.batch_shard_count
-        if (shard.run_id, shard.ordinal) != (
-            run_id,
-            ordinal,
-        ) or shard.member_count > manifest.batch_context.limits.max_members:
-            raise IntegrityError("Batch crosswalk shard differs from preparation")
-        if initial:
-            if shard.shard_id != stable_id("native-batch-shard", run_id, ordinal) or (
-                shard.context != manifest.batch_context
-            ):
-                raise IntegrityError("Batch crosswalk shard differs from the seal")
-            index.update(canonical_bytes(shard) + b"\n")
-            initial_shards += 1
-        elif isinstance(manifest, ExecutableRunManifestV15) or shard.member_count != 1:
-            raise IntegrityError("Batch crosswalk contains an unexpected child shard")
-        group = tuple(islice(members, shard.member_count))
-        registered = repository.connection.execute(
-            "SELECT b.position,b.attempt_id,p.position,p.member_key "
-            "FROM batch_members b LEFT JOIN batch_prepared_members p "
-            "ON p.run_id=b.run_id AND p.shard_id=b.batch_uid AND p.attempt_id=b.attempt_id "
-            "WHERE b.run_id=? AND b.batch_uid=? ORDER BY b.position LIMIT ?",
-            (run_id, shard.shard_id, shard.member_count + 1),
-        )
-        if (
-            len(group) != shard.member_count
-            or tuple(tuple(row) for row in registered)
-            != tuple(
-                (offset, m.attempt_id, m.position, m.member_key)
-                for offset, m in enumerate(group)
-            )
-            or shard.membership_sha256
-            != semantic_digest("batch-shard-members-v1", [m.member_key for m in group])
-        ):
-            raise IntegrityError("Batch crosswalk membership differs from preparation")
-        for member in group:
-            if (member.run_id, member.shard_id, member.position) != (
-                run_id,
-                shard.shard_id,
-                position,
-            ):
-                raise IntegrityError(
-                    "Batch crosswalk member position differs from preparation"
-                )
-            yield initial, member
-            position += 1
-    if next(members, None) is not None or (initial_shards, index.hexdigest()) != (
-        manifest.batch_shard_count,
-        manifest.batch_index_sha256,
-    ):
-        raise IntegrityError("Batch crosswalk shard index differs from the seal")
 
 
 def read_batch_crosswalk(
@@ -104,7 +30,12 @@ def read_batch_crosswalk(
     pairs = repository.iter_input_records(run_id, "pair")
     originals: dict[str, BatchOccurrenceLink] = {}
     links: list[BatchOccurrenceLink] = []
-    for initial, member in _verified_members(repository, manifest):
+    members = (
+        (shard.ordinal < manifest.batch_shard_count, member)
+        for shard, group in iter_verified_batch_shards(repository, manifest)
+        for member in group
+    )
+    for initial, member in members:
         attempt = repository.get_attempt(run_id, member.attempt_id)
         if (
             member.request_uid != attempt.request_uid

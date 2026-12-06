@@ -834,6 +834,13 @@ reads the version-1 crosswalk at zero results with minimal capture.
 
 ## M5 PR3 OpenAI Batch acceptance
 
+For a saved V2 audit, invoke `results provenance --bundle-id BUNDLE_ID --json`
+with the original run and store, then use the returned manifest after a
+successful exit. The backend verifies original identities at the saved cut.
+R can read the same manifest and companions with jsonlite, including null
+evidence for unresolved members. Ordinary result exports remain available
+through `results export`. [Saved audit verification](native-batch.md#verify-a-saved-openai-batch-audit)
+
 OpenAI audit/report 2 preserves normalized JSONL/CSV/R schema 1, original/presented IDs, nonuniform ordinal mappings, null unreported probabilities/costs and usage once per physical member. PR3 extended the seventh installed R-driven CLI gate with small Responses/full/grouped-rubric and Chat/minimal/reversed-pair cases, retaining all seven gates, PR2 probability fixtures and the then-current 180-second wrapper deadline. Heavy restart/pressure campaigns remain Python tests. [Acceptance contract](native-batch.md#acceptance-and-later-gates).
 
 The Responses study regression uses the installed CLI approval and receipt-backed

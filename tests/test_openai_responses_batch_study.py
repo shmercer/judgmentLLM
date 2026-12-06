@@ -20,6 +20,7 @@ from openai_batch_fixture import Service, diagnostic_records, install, specifica
 
 from judgmentllm import (
     collect_batch,
+    export_batch_provenance,
     get_batch_status,
     poll_batch,
     resume_batch,
@@ -27,6 +28,7 @@ from judgmentllm import (
 )
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
+    BatchDiagnosticV1,
     BatchMemberV1,
     OpenAIBatchShardV1,
 )
@@ -35,8 +37,15 @@ from judgmentllm.execution import _openai_batch_admission
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.openai_batch_transport import PreparedOpenAIBatchRequest
 from judgmentllm.persistence.artifacts import ArtifactStore
-from judgmentllm.persistence.hashing import bytes_digest
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.native_batch import fact, register
+from judgmentllm.persistence.ownership import ExecutorOwnership
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import open_prepared_run
 from judgmentllm.preparation.batch import reconstruct
 from judgmentllm.providers import openai_batch
@@ -69,6 +78,7 @@ def cli(
     study: bool = False,
     key: str = "synthetic-batch-key",
     cut: str = "",
+    error_category: str | None = None,
 ) -> dict[str, Any]:
     wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
     python = wheel or sys.executable
@@ -136,6 +146,9 @@ def cli(
         "error",
     ]
     assert envelope["schema_version"] == 1
+    if error_category is not None:
+        assert envelope["status"] == "error"
+        assert envelope["error"]["category"] == error_category
     for line in process.stderr.splitlines():
         diagnostic = json.loads(line)
         assert diagnostic["schema_version"] == 1
@@ -177,6 +190,333 @@ def companion(report: dict[str, Any], name: str) -> Path:
 
 def records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+def replace_companions(
+    store: Path, report: dict[str, Any], name: str, rows: list[dict[str, Any]]
+) -> None:
+    """Keep the companion bytes and registrations consistent with the forged data."""
+    path = Path(report["manifest_path"])
+    bundle = json.loads(path.read_bytes())
+    run_id = bundle["run_id"]
+    with Repository(store) as repository:
+        artifacts = ArtifactStore(repository.run_directory(run_id), create=False)
+        for extension in ("jsonl", "csv"):
+            (entry,) = [
+                f for f in bundle["files"] if f["name"] == f"{name}.{extension}"
+            ]
+            if extension == "jsonl":
+                raw = b"".join(canonical_bytes(row) + b"\n" for row in rows)
+            else:
+                from io import StringIO
+
+                with companion(report, entry["name"]).open(
+                    newline="", encoding="utf-8"
+                ) as previous:
+                    fields = next(csv.reader(previous))
+                output = StringIO(newline="")
+                writer = csv.writer(output)
+                writer.writerow(fields)
+                writer.writerows(
+                    [canonical_bytes(row[field]).decode() for field in fields]
+                    for row in rows
+                )
+                raw = output.getvalue().encode()
+            identity = artifacts.put(raw, entry["artifact"]["media_type"])
+            register(repository, run_id, identity)
+            entry.update(rows=len(rows), artifact=identity.model_dump(mode="json"))
+        identity = artifacts.put(canonical_bytes(bundle), "application/json")
+        register(repository, run_id, identity)
+        path.unlink()
+        artifacts.publish_reference(
+            identity, f"batch/audits/{bundle['bundle_id']}.json"
+        )
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_installed_named_audit_verifies_original_cut(
+    tmp_path: Path, capture: str
+) -> None:
+    from test_openai_batch_recovery import prepare_legacy_openai_retry
+
+    from judgmentllm import RetrySelection
+
+    spec = specification(tmp_path, responses=2, traits=2, capture=capture)
+    config = tmp_path / "config.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    store = tmp_path / "store"
+    scope = ("--run", "001", "--store", str(store))
+    cli(tmp_path, "batch", "prepare", *scope, "--config", str(config))
+    service = Service(tmp_path / "service.sqlite")
+    service.configure(store, load_run_spec(config))
+    with service.connect() as db:
+        db.execute("UPDATE outputs SET text='invalid result'")
+
+    def publish() -> dict[str, Any]:
+        report = cli(tmp_path, "results", "provenance", *scope)
+        assert report["manifest"]["schema_version"] == 2
+        return report
+
+    def reopen(report: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return cli(
+            tmp_path,
+            "results",
+            "provenance",
+            *scope,
+            "--bundle-id",
+            report["manifest"]["bundle_id"],
+            study=True,
+            key="",
+            **kwargs,
+        )
+
+    prepared = publish()
+    cli(tmp_path, "batch", "submit", *scope)
+    cli(tmp_path, "batch", "status", *scope, "--refresh")
+    cli(tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", exit_code=3)
+    partial = publish()
+    links = records(companion(partial, "members.jsonl"))
+    assert sorted(len(link["result_ids"]) for link in links) == [0, 2]
+    assert sum(link["evidence"] is None for link in links) == 1
+    task = records(companion(partial, "results.jsonl"))[0]["task_id"]
+    retry = RetrySelection(task_ids=(task,), operation_id="legacy-audit-retry")
+
+    class RetryCut(Exception):
+        pass
+
+    def interrupt(stage: str, identity: str) -> None:
+        if stage == "after_batch_retry_attempt":
+            assert identity == retry.operation_id
+            raise RetryCut
+
+    with pytest.raises(RetryCut):
+        prepare_legacy_openai_retry(store, load_run_spec(config), retry, interrupt)
+    attempt_only = publish()
+    assert records(companion(attempt_only, "members.jsonl")) == links
+    prepare_legacy_openai_retry(store, load_run_spec(config), retry)
+    retry_cut = publish()
+    retry_links = records(companion(retry_cut, "members.jsonl"))
+    assert retry_links[:2] == links
+    assert retry_links[2]["evidence"] is None and retry_links[2]["result_ids"] == []
+    assert retry_links[2]["preparation"]["parent_receipt_sha256"] is not None
+    # Ready selection visits the separate empty error file before returning to output.
+    for _ in range(2):
+        cli(tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", exit_code=3)
+    with service.connect() as db:
+        db.execute("UPDATE jobs SET body=json_set(body,'$.status','failed')")
+    cli(tmp_path, "batch", "status", *scope, "--refresh", exit_code=1)
+    conflicted = publish()
+    assert len(records(companion(conflicted, "results.jsonl"))) == 4
+    controls = records(companion(conflicted, "controls.jsonl"))
+    (conflict,) = [
+        row for row in controls if row["record"].get("code") == "conflicting_terminal"
+    ]
+    assert (
+        conflict["entity_id"]
+        == records(companion(partial, "jobs.jsonl"))[0]["submission_id"]
+    )
+
+    def store_bytes() -> dict[Path, bytes]:
+        return {
+            path.relative_to(store): path.read_bytes()
+            for path in store.rglob("*")
+            if path.is_file()
+        }
+
+    sealed_files = store_bytes()
+    before = service.events()
+    for report in (prepared, partial, attempt_only, retry_cut, conflicted):
+        reopened = reopen(report)
+        assert reopened["manifest"] == report["manifest"]
+    assert service.events() == before
+    assert store_bytes() == sealed_files
+
+    # The same run ID in a different sealed store cannot authorize this bundle.
+    other = tmp_path / "other"
+    other_scope = ("--run", "001", "--store", str(other))
+    other_config = tmp_path / "other.json"
+    other_config.write_text(
+        spec.model_copy(
+            update={"capture": "minimal" if capture == "full" else "full"}
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    cli(tmp_path, "batch", "prepare", *other_scope, "--config", str(other_config))
+    bundle_id = conflicted["manifest"]["bundle_id"]
+    with ReadOnlyRepository(other, preserve_files=True) as repository:
+        other_run = repository.run_directory("001")
+    artifacts = ArtifactStore(other_run, create=False)
+    copied = artifacts.put(
+        Path(conflicted["manifest_path"]).read_bytes(), "application/json"
+    )
+    artifacts.publish_reference(copied, f"batch/audits/{bundle_id}.json")
+    cli(
+        tmp_path,
+        "results",
+        "provenance",
+        *other_scope,
+        "--bundle-id",
+        bundle_id,
+        study=True,
+        key="",
+        exit_code=1,
+        error_category="execution",
+    )
+
+    # Rebinding an unresolved row cannot hide behind null evidence.
+    links[0]["preparation"]["request_uid"] = links[1]["preparation"]["request_uid"]
+    assert links[0]["evidence"] is None
+    replace_companions(store, partial, "members", links)
+    reopen(partial, exit_code=1, error_category="execution")
+
+    # A genuine later conflict cannot be added to a cut before that fact existed.
+    early_controls = records(companion(retry_cut, "controls.jsonl"))
+    assert conflict["fact_seq"] > retry_cut["manifest"]["cut"]["fact_high_water_mark"]
+    replace_companions(store, retry_cut, "controls", [*early_controls, conflict])
+    reopen(retry_cut, exit_code=1, error_category="execution")
+
+    # Equal diagnostic bytes cannot substitute for the owning submission.
+    conflict["entity_id"] = "0" * 64
+    replace_companions(store, conflicted, "controls", controls)
+    reopen(conflicted, exit_code=1, error_category="execution")
+
+    # A registered conflict without a prior accepted create is also invalid.
+    with Repository(store) as repository, ExecutorOwnership(repository, "001") as owned:
+        assert owned.owner is not None
+        fact(
+            repository,
+            "001",
+            owned.owner.token,
+            "conflict",
+            conflict["entity_id"],
+            BatchDiagnosticV1(code="conflicting_terminal"),
+        )
+    reopen(publish(), exit_code=1, error_category="execution")
+
+    # Ordinary status/results remain available after the named proof fails.
+    assert cli(tmp_path, "batch", "status", *scope)["batch"]["accepted_jobs"] == 1
+    assert cli(tmp_path, "results", "export", *scope)["row_count"] == 4
+    assert service.events() == before
+
+
+def test_named_audit_rejects_mixed_watermarks_with_shared_conflict_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_openai_batch_recovery import (
+        _setup_terminal_sibling,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    from judgmentllm.execution import batch_exports
+
+    service, _, store, accepted, directory = _setup_terminal_sibling(
+        tmp_path, monkeypatch
+    )
+    scope = ("--run", "001", "--store", str(store))
+
+    def publish() -> dict[str, Any]:
+        return cli(tmp_path, "results", "provenance", *scope)
+
+    def reopen(bundle: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        return cli(
+            tmp_path,
+            "results",
+            "provenance",
+            *scope,
+            "--bundle-id",
+            bundle["bundle_id"],
+            study=True,
+            key="",
+            **kwargs,
+        )
+
+    def conflicts(report: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in records(companion(report, "controls.jsonl"))
+            if row["record"].get("code") == "conflicting_terminal"
+        ]
+
+    with Repository(store) as repository, ExecutorOwnership(repository, "001") as owned:
+        assert owned.owner is not None
+        token = owned.owner.token
+        diagnostic = BatchDiagnosticV1(code="conflicting_terminal")
+        first = fact(repository, "001", token, "conflict", accepted[0][0], diagnostic)
+        earlier = publish()
+        event_before_second = repository.connection.execute(
+            "SELECT max(event_seq) FROM events WHERE run_id='001'"
+        ).fetchone()[0]
+        prior_audits = set(directory.glob("batch/audits/*.json"))
+        write_results = batch_exports.write_audit_results
+
+        def write_results_during_conflict(*args: Any) -> int:
+            if args[-1].name == "results.jsonl":
+                second = fact(
+                    repository, "001", token, "conflict", accepted[1][0], diagnostic
+                )
+                assert first == second
+            return write_results(*args)
+
+        # Commit the second fact after the reader freezes its cut and before
+        # the publisher opens its write transaction. This adds no event.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                batch_exports, "write_audit_results", write_results_during_conflict
+            )
+            with pytest.raises(LifecycleError) as error:
+                export_batch_provenance("001", store=store)
+        assert error.value.category == "execution"
+        cause = error.value.__context__
+        assert isinstance(cause, IntegrityError)
+        assert str(cause) == "OpenAI Batch audit cut advanced during publication"
+        assert set(directory.glob("batch/audits/*.json")) == prior_audits
+        assert (
+            repository.connection.execute(
+                "SELECT max(event_seq) FROM events WHERE run_id='001'"
+            ).fetchone()[0]
+            == event_before_second
+        )
+        later = publish()
+
+    (first_conflict,) = conflicts(earlier)
+    assert [row["entity_id"] for row in conflicts(later)] == [
+        job[0] for job in accepted
+    ]
+    assert conflicts(later)[0] == first_conflict
+    before = service.events()
+    early, late = earlier["manifest"], later["manifest"]
+    assert early["schema_version"] == late["schema_version"] == 2
+    assert reopen(early)["manifest"] == early
+    assert reopen(late)["manifest"] == late
+    assert early["cut"]["fact_high_water_mark"] < late["cut"]["fact_high_water_mark"]
+
+    def register_cut(source: dict[str, Any], event_high: int) -> dict[str, Any]:
+        cut = {**source["cut"], "event_high_water_mark": event_high}
+        bundle_id = semantic_digest("native-batch-audit-v1", ["001", cut])
+        bundle = {**source, "cut": cut, "bundle_id": bundle_id}
+        with Repository(store) as repository:
+            artifacts = ArtifactStore(directory, create=False)
+            identity = artifacts.put(canonical_bytes(bundle), "application/json")
+            register(repository, "001", identity)
+            artifacts.publish_reference(identity, f"batch/audits/{bundle_id}.json")
+        return bundle
+
+    # The later controls already have canonical, registered JSONL and CSV bytes.
+    # Pair their later fact watermark with the genuine earlier event watermark.
+    mixed = register_cut(late, early["cut"]["event_high_water_mark"])
+    reopen(mixed, exit_code=1, error_category="execution")
+
+    # This pair really was current before registration, but the legacy publisher
+    # left only a generic artifact registration, which cannot attest the cut.
+    with ReadOnlyRepository(store) as repository:
+        current_event, current_fact = repository.connection.execute(
+            "SELECT (SELECT max(event_seq) FROM events WHERE run_id='001'), "
+            "(SELECT max(fact_seq) FROM batch_facts WHERE run_id='001')"
+        ).fetchone()
+    assert current_fact == late["cut"]["fact_high_water_mark"]
+    legacy = register_cut(late, current_event)
+    reopen(legacy, exit_code=1, error_category="execution")
+    assert cli(tmp_path, "results", "export", *scope)["row_count"] == 0
+    assert service.events() == before
 
 
 def small_study(

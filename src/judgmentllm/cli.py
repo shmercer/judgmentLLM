@@ -35,6 +35,7 @@ from judgmentllm.lifecycle import (
     resume_run,
     validate_inputs,
 )
+from judgmentllm.native_batch import export_batch_provenance
 from judgmentllm.planning import validate_run
 from judgmentllm.preview import RenderedDecisionsPreviewV1, preview_prompt
 from judgmentllm.production_prompts import RenderedProductionPromptV1
@@ -462,10 +463,21 @@ def results_export(
 
 @results_app.command("provenance")
 def results_provenance(
-    run: RunOption, store: StoreOption = None, json_output: JsonOption = False
+    run: RunOption,
+    store: StoreOption = None,
+    bundle_id: Annotated[
+        str | None,
+        typer.Option(
+            help="Verify a saved native Batch audit in its original run store."
+        ),
+    ] = None,
+    json_output: JsonOption = False,
 ) -> None:
-    """Publish immutable Decisions or generative bulk-live provenance offline."""
-    perform(lambda: export_run_provenance(run, store=store))
+    """Publish run provenance or reopen a named native Batch audit offline."""
+    if bundle_id is None:
+        perform(lambda: export_run_provenance(run, store=store))
+    else:
+        perform(lambda: export_batch_provenance(run, store=store, bundle_id=bundle_id))
 
 
 # Register explicit online diagnostics; ordinary auth status remains offline.
