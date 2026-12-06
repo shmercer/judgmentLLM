@@ -10,6 +10,7 @@ import asyncio
 import sqlite3
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from math import ceil
 from typing import Any, Literal
 
@@ -34,7 +35,12 @@ from judgmentllm.batch_models import (
     OpenAIBatchStatusV1,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.execution._openai_batch_admission import (
+    require_current,
+    requires_study_approval,
+)
 from judgmentllm.execution.native_batch import BatchSession, BudgetExhausted
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.openai_batch_transport import ROUTES, require_sdk
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
@@ -214,6 +220,8 @@ class OpenAIBatchSession(BatchSession):
             self.selection_pending = False
             self.selection_progress = False
             self.collection_budget_unfit = False
+            self.study_bound = False
+            self.study_send_until: datetime | None = None
         except BaseException:
             self.close()
             raise
@@ -258,8 +266,35 @@ class OpenAIBatchSession(BatchSession):
         payload: bytes,
         remote_id: str | None = None,
     ) -> BatchOperationReceiptV1 | None:
+        if self.study_bound:
+            if self.study_send_until is None or kind not in ("upload", "create"):
+                return None
+            require_current(self.study_send_until)
         with self.diagnostic_boundary():
             return await super().mutate(shard, kind, payload, remote_id)
+
+    def forward_guard(self, intent: BatchOperationIntentV1) -> None:
+        super().forward_guard(intent)
+        if self.study_send_until is not None:
+            require_current(self.study_send_until)
+
+    async def submit_shard(
+        self, shard: BatchShardV1, payload: bytes
+    ) -> BatchOperationReceiptV1 | None:
+        assert self.prepared is not None
+        if shard.ordinal >= self.manifest.batch_shard_count:
+            raise LifecycleError(
+                "unsupported_capability",
+                "OpenAI Batch retry requires a verified original account and new upload authority",
+            )
+        if not self.study_bound and requires_study_approval(
+            self.manifest, self.prepared.spec
+        ):
+            raise LifecycleError(
+                "validation",
+                "OpenAI study Batch requires its exact seal and owner approval",
+            )
+        return await super().submit_shard(shard, payload)
 
     async def recover_operations(self) -> None:
         with self.diagnostic_boundary():
@@ -463,11 +498,20 @@ class OpenAIBatchSession(BatchSession):
             self.adapter.diagnose("job_get", submission.submission_id) as call,
         ):
             try:
-                status = await self.budget.call(
-                    lambda submission=submission: self.adapter.status(
-                        submission.submission_id, submission.remote_id
+                if self.study_bound:
+                    status = await self.budget.call(
+                        lambda: self.adapter.status(
+                            submission.submission_id,
+                            submission.remote_id,
+                            intent=intent,
+                        )
                     )
-                )
+                else:
+                    status = await self.budget.call(
+                        lambda: self.adapter.status(
+                            submission.submission_id, submission.remote_id
+                        )
+                    )
             except BatchEvidenceWithheld:
                 if self.budget.waiting:
                     self.budget.read_ready()

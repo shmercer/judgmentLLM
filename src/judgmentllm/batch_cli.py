@@ -1,5 +1,6 @@
 """Thin native-batch commands; all orchestration lives in public Python services."""
 
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -20,6 +21,7 @@ from judgmentllm.native_batch import (
     BatchContinuationV1,
     _approve_anthropic_study_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_gemini_keyring_submit,  # pyright: ignore[reportPrivateUsage]
+    _approve_openai_study_submit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
     get_batch_status,
@@ -119,6 +121,52 @@ def register_commands(app: typer.Typer) -> None:
             )
         )
 
+    @group.command(
+        "approve-openai-submit",
+        help="Record owner approval for one sealed OpenAI Responses study job.",
+    )
+    def approve_openai_submit(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option()],
+        manifest_sha256: Annotated[str, typer.Option()],
+        credential_selector: Annotated[str, typer.Option(metavar="OPENAI_API_KEY")],
+        expires_at: Annotated[
+            str, typer.Option(help="ISO 8601 deadline with UTC offset.")
+        ],
+        max_members: Annotated[int, typer.Option(min=1)],
+        max_input_bytes: Annotated[int, typer.Option(min=1)],
+        max_output_tokens: Annotated[int, typer.Option(min=1)],
+        config: Annotated[Path | None, typer.Option("--config")] = None,
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        from judgmentllm.execution._openai_batch_admission import StudyLimits
+
+        def approve() -> _SubmitApproval:
+            try:
+                limits = StudyLimits(
+                    expires_at=datetime.fromisoformat(expires_at),
+                    max_members=max_members,
+                    max_input_bytes=max_input_bytes,
+                    max_output_tokens=max_output_tokens,
+                )
+            except ValueError:
+                raise LifecycleError(
+                    "validation",
+                    "OpenAI study Batch approval bounds or expiry are invalid",
+                ) from None
+            return _SubmitApproval(
+                run_id=_approve_openai_study_submit(
+                    run,
+                    store=store,
+                    seal=manifest_sha256,
+                    selector=credential_selector,
+                    limits=limits,
+                    config=config,
+                )
+            )
+
+        perform(approve)
+
     def control(
         ctx: typer.Context,
         run: Annotated[str, typer.Option("--run")],
@@ -161,6 +209,12 @@ def register_commands(app: typer.Typer) -> None:
             str | None,
             typer.Option(
                 help="Match the Anthropic V14 study approval's manifest SHA-256."
+            ),
+        ] = None,
+        openai_study_seal: Annotated[
+            str | None,
+            typer.Option(
+                help="Match the OpenAI V13 study approval's manifest SHA-256."
             ),
         ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
@@ -208,6 +262,11 @@ def register_commands(app: typer.Typer) -> None:
 
             def local_status():
                 retry_selection()
+                if openai_study_seal is not None:
+                    raise LifecycleError(
+                        "validation",
+                        "OpenAI study Batch status requires --refresh when given a seal",
+                    )
                 if anthropic_study_seal is not None:
                     raise LifecycleError(
                         "validation",
@@ -260,6 +319,7 @@ def register_commands(app: typer.Typer) -> None:
                 retry=retry,
                 gemini_keyring_seal=gemini_keyring_seal,
                 anthropic_study_seal=anthropic_study_seal,
+                openai_study_seal=openai_study_seal,
             )
             if name == "collect":
                 return collect_batch(run, wait=wait, **arguments)

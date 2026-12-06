@@ -10,11 +10,12 @@ import os
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from openai_batch_fixture import Service
+from openai_batch_fixture import Service, specification
 
 from judgmentllm import resume_batch, submit_batch
 from judgmentllm.batch_models import BatchMemberV1, OpenAIBatchShardV1
@@ -49,8 +50,17 @@ def archived_previews() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     return {row["name"]: row for row in load("original")}, load("native")
 
 
-def cli(directory: Path, *args: str, exit_code: int = 0) -> dict[str, Any]:
-    console = Path(sys.executable).with_name(
+def cli(
+    directory: Path,
+    *args: str,
+    exit_code: int = 0,
+    study: bool = False,
+    key: str = "synthetic-batch-key",
+    cut: str = "",
+) -> dict[str, Any]:
+    wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
+    python = wheel or sys.executable
+    console = Path(python).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
     assert console.is_file()
@@ -66,9 +76,17 @@ def cli(directory: Path, *args: str, exit_code: int = 0) -> dict[str, Any]:
         PYTHONUTF8="1",
         PYTHONDONTWRITEBYTECODE="1",
     )
+    if study:
+        environment.update(
+            JUDGMENTLLM_TEST_OPENAI_STUDY="1",
+            JUDGMENTLLM_TEST_OPENAI_CUT=cut,
+            OPENAI_API_KEY=key,
+            OPENAI_PROJECT_ID="synthetic-project-must-be-omitted",
+            OPENAI_ORG_ID="synthetic-organization-must-be-omitted",
+        )
     process = subprocess.run(
         [
-            sys.executable,
+            python,
             str(ROOT / "scripts/openai_batch_fixture.py"),
             "cli",
             str(directory),
@@ -82,7 +100,17 @@ def cli(directory: Path, *args: str, exit_code: int = 0) -> dict[str, Any]:
         capture_output=True,
         timeout=35,
     )
+    assert not (directory / "forbidden-io").exists()
     assert process.returncode == exit_code, (process.stdout, process.stderr)
+    for marker in (
+        "synthetic-batch-key",
+        "synthetic-replacement-key",
+        "synthetic-project-must-be-omitted",
+    ):
+        assert marker not in process.stdout + process.stderr
+    if exit_code == 77:
+        assert not process.stdout
+        return {}
     assert len(process.stdout.splitlines()) == 1
     envelope: dict[str, Any] = json.loads(process.stdout)
     assert list(envelope) == [
@@ -100,8 +128,31 @@ def cli(directory: Path, *args: str, exit_code: int = 0) -> dict[str, Any]:
         diagnostic = json.loads(line)
         assert diagnostic["schema_version"] == 1
         assert diagnostic["event"] in {"progress", "diagnostic"}
-    assert "synthetic-batch-key" not in process.stdout + process.stderr
     return envelope["data"]
+
+
+def approval(
+    seal: str,
+    *,
+    expires_at: datetime | None = None,
+    members: int = 1,
+    input_bytes: int = 20_000,
+    tokens: int = 4096,
+) -> tuple[str, ...]:
+    return (
+        "--manifest-sha256",
+        seal,
+        "--credential-selector",
+        "OPENAI_API_KEY",
+        "--expires-at",
+        (expires_at or (datetime.now(UTC) + timedelta(hours=1))).isoformat(),
+        "--max-members",
+        str(members),
+        "--max-input-bytes",
+        str(input_bytes),
+        "--max-output-tokens",
+        str(tokens),
+    )
 
 
 def companion(report: dict[str, Any], name: str) -> Path:
@@ -114,6 +165,204 @@ def companion(report: dict[str, Any], name: str) -> Path:
 
 def records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_bytes().splitlines()]
+
+
+def small_study(
+    root: Path,
+    *,
+    native: bool = True,
+    capture: str = "full",
+    responses: int = 1,
+) -> tuple[Service, tuple[str, ...], str]:
+    spec = specification(root, responses=responses, capture=capture).model_dump(
+        mode="json"
+    )
+    if native:
+        spec["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
+    spec["generation"] = {"max_output_tokens": 256}
+    config = root / "study.json"
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    store = root / "store"
+    store.mkdir(mode=0o700)
+    scope = ("--run", "001", "--store", str(store))
+    cli(root, "batch", "prepare", *scope, "--config", str(config), study=True)
+    service = Service(root / "service.sqlite")
+    service.configure(store, load_run_spec(config))
+    with ReadOnlyRepository(store) as repository:
+        seal = repository.get_manifest("001").artifact.sha256
+    return service, scope, seal
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+def test_installed_study_admission_denies_before_upload(tmp_path: Path) -> None:
+    service, scope, seal = small_study(tmp_path, responses=2)
+    sealed = (*scope, "--openai-study-seal", seal)
+    for arguments in (scope, sealed, (*scope, "--openai-study-seal", "0" * 64)):
+        cli(tmp_path, "batch", "submit", *arguments, study=True, exit_code=2)
+    for limits in (
+        approval(seal),
+        approval(seal, members=2, input_bytes=1),
+        approval(seal, members=2, tokens=255),
+        approval(seal, members=2, expires_at=datetime.now(UTC) - timedelta(days=1)),
+    ):
+        cli(
+            tmp_path,
+            "batch",
+            "approve-openai-submit",
+            *scope,
+            *limits,
+            study=True,
+            exit_code=2,
+        )
+    assert service.events() == []
+    cli(
+        tmp_path,
+        "batch",
+        "approve-openai-submit",
+        *scope,
+        *approval(seal, members=2),
+        study=True,
+    )
+    assert service.events() == [("LOOKUP", "openai")]
+    cli(tmp_path, "batch", "submit", *scope, study=True, exit_code=2)
+    cli(tmp_path, "batch", "submit", *sealed, study=True, cut="expired", exit_code=2)
+    with ReadOnlyRepository(tmp_path / "store") as repository:
+        grant = repository.run_directory("001") / "batch/openai-study-approval.json"
+    detached = tmp_path / "detached-approval"
+    grant.rename(detached)
+    cli(tmp_path, "batch", "submit", *sealed, study=True, exit_code=2)
+    detached.rename(grant)
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *sealed,
+        "--max-io-steps",
+        "1025",
+        study=True,
+        exit_code=2,
+    )
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *sealed,
+        "--max-result-rows",
+        "129",
+        study=True,
+        exit_code=2,
+    )
+    assert service.events() == [("LOOKUP", "openai")]
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *sealed,
+        study=True,
+        key="synthetic-replacement-key",
+        exit_code=2,
+    )
+    assert service.events() == [("LOOKUP", "openai")] * 2
+    cli(tmp_path, "batch", "submit", *sealed, study=True)
+    with service.connect() as db:
+        (upload,) = db.execute(
+            "SELECT body FROM files WHERE purpose='batch'"
+        ).fetchone()
+        assert db.execute("SELECT count(*) FROM jobs").fetchone() == (1,)
+    assert len(upload.splitlines()) == 2
+    for row in upload.splitlines():
+        wire = json.loads(row)
+        assert wire["url"] == "/v1/responses"
+        assert wire["body"]["model"] == "gpt-6-luna"
+        assert wire["body"]["max_output_tokens"] == 256
+    for path in (tmp_path / "store").rglob("*"):
+        if path.is_file():
+            assert b"synthetic-batch-key" not in path.read_bytes()
+            assert b"synthetic-replacement-key" not in path.read_bytes()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+@pytest.mark.parametrize("cut", ["after_batch_operation_receipt", "create_receipt"])
+def test_installed_study_receipt_recovery_uses_original_bearer(
+    tmp_path: Path,
+    cut: str,
+) -> None:
+    service, scope, seal = small_study(tmp_path, capture="minimal")
+    sealed = (*scope, "--openai-study-seal", seal)
+    cli(tmp_path, "batch", "approve-openai-submit", *scope, *approval(seal), study=True)
+    cli(tmp_path, "batch", "submit", *sealed, study=True, cut=cut, exit_code=77)
+    before = service.events()
+    cli(
+        tmp_path,
+        "batch",
+        "resume",
+        *sealed,
+        study=True,
+        key="synthetic-replacement-key",
+        exit_code=2,
+    )
+    assert service.events() == [*before, ("LOOKUP", "openai")]
+    cli(tmp_path, "batch", "resume", *scope, study=True, exit_code=2)
+    accepted = cut == "create_receipt"
+    # Refresh projects the retained acceptance. It can never allocate a create.
+    status = cli(tmp_path, "batch", "status", *sealed, "--refresh", study=True)
+    assert status["batch"]["accepted_jobs"] == int(accepted)
+    retry = cli(
+        tmp_path, "batch", "submit", *sealed, study=True, exit_code=0 if accepted else 3
+    )
+    assert retry["batch"]["accepted_jobs"] == int(accepted)
+    posts = [("POST", "/v1/files")]
+    if accepted:
+        posts.append(("POST", "/v1/batches"))
+        assert ("GET", "/v1/batches/batch_1") in service.events()
+    assert [event for event in service.events() if event[0] == "POST"] == posts
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+def test_installed_retry_has_no_public_account_proof(
+    tmp_path: Path, native: bool
+) -> None:
+    service, scope, seal = small_study(tmp_path, native=native)
+    control = scope
+    if native:
+        cli(
+            tmp_path,
+            "batch",
+            "approve-openai-submit",
+            *scope,
+            *approval(seal),
+            study=True,
+        )
+        control = (*scope, "--openai-study-seal", seal)
+    else:
+        cli(
+            tmp_path,
+            "batch",
+            "approve-openai-submit",
+            *scope,
+            *approval(seal),
+            study=True,
+            exit_code=2,
+        )
+        assert service.events() == []
+    with service.connect() as db:
+        db.execute("UPDATE outputs SET text='invalid result'")
+    cli(tmp_path, "batch", "submit", *control, study=True)
+    cli(tmp_path, "batch", "status", *control, "--refresh", study=True)
+    status = cli(tmp_path, "batch", "resume", *control, study=True, exit_code=3)
+    assert status["batch"]["accepted_jobs"] == 1
+    with ReadOnlyRepository(tmp_path / "store") as repository:
+        (failed,) = repository.iter_results("001")
+        assert failed.status == "invalid"
+    before = service.events()
+    retry = ("--retry-task", failed.task_id, "--retry-id", "retry-original")
+    cli(tmp_path, "batch", "resume", *control, *retry, study=True, exit_code=2)
+    cli(tmp_path, "runs", "resume", *scope, *retry, study=True, exit_code=2)
+    assert service.events() == before
+    with ReadOnlyRepository(tmp_path / "store") as repository:
+        assert repository.summary("001").retry_operations == 0
+        assert tuple(repository.iter_results("001")) == (failed,)
 
 
 @pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])
@@ -330,6 +579,7 @@ def test_explicit_cache_batch_preparation(
         ("independent_explanations", "one_trait_score_explanation", 4096),
     ],
 )
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
 def test_study_conditions(
     tmp_path: Path,
     archived_previews: tuple[dict[str, Any], list[dict[str, Any]]],
@@ -396,6 +646,7 @@ def exercise_condition(
     assert commitment["repetition"] == "omit"
 
     store = tmp_path / "store"
+    store.mkdir(mode=0o700)
     selection = ("--run", "001", "--store", str(store))
     cli(tmp_path, "batch", "prepare", "--config", str(config), *selection)
     if scenario == "grouped_scores":
@@ -417,6 +668,7 @@ def exercise_condition(
         assert shard.member_count == expected_count
         assert (shard.context.endpoint, shard.context.model) == ("responses", model)
         manifest = json.loads(artifacts.read(repo.get_manifest("001").artifact))
+        seal = repo.get_manifest("001").artifact.sha256
         assert manifest["batch_context"] == shard.context.model_dump(mode="json")
         upload = artifacts.read(shard.input)
         members = [
@@ -484,15 +736,29 @@ def exercise_condition(
                 assert projected == {"text": body["text"]}
 
     service.configure(store, spec)
+    cli(
+        tmp_path,
+        "batch",
+        "approve-openai-submit",
+        *selection,
+        *approval(seal, members=expected_count, input_bytes=len(upload), tokens=cap),
+        study=True,
+    )
+    sealed = (*selection, "--openai-study-seal", seal)
     # Recover an accepted create whose acknowledgment was lost, via a new CLI process.
     lose_ack = scenario == "independent_explanations"
     service.set("lose_create_ack", lose_ack)
     status = cli(
-        tmp_path, "batch", "submit", *selection, exit_code=3 if lose_ack else 0
+        tmp_path,
+        "batch",
+        "submit",
+        *sealed,
+        exit_code=3 if lose_ack else 0,
+        study=True,
     )
     assert status["batch"]["accepted_jobs"] == (0 if lose_ack else 1)
     assert (
-        cli(tmp_path, "batch", "status", *selection, "--refresh")["batch"][
+        cli(tmp_path, "batch", "status", *sealed, "--refresh", study=True)["batch"][
             "accepted_jobs"
         ]
         == 1
@@ -515,10 +781,11 @@ def exercise_condition(
             tmp_path,
             "batch",
             "collect",
-            *selection,
+            *sealed,
             "--max-result-rows",
             "1",
             exit_code=3,
+            study=True,
         )
         partial = cli(tmp_path, "results", "provenance", *selection)
         partial_path = companion(partial, "results.jsonl")
@@ -526,10 +793,10 @@ def exercise_condition(
         assert [row["attempt_id"] for row in records(partial_path)] == [
             members[-1].attempt_id
         ]
-        cli(tmp_path, "batch", "resume", *selection, exit_code=3)
+        cli(tmp_path, "batch", "resume", *sealed, exit_code=3, study=True)
     else:
-        cli(tmp_path, "batch", "collect", *selection, exit_code=3)
-    status = cli(tmp_path, "batch", "resume", *selection)
+        cli(tmp_path, "batch", "collect", *sealed, exit_code=3, study=True)
+    status = cli(tmp_path, "batch", "resume", *sealed, study=True)
     assert (
         status["batch"]["accepted_jobs"] == 1
         and not status["batch"]["recovery_required"]
@@ -579,7 +846,7 @@ def exercise_condition(
         sum(entry["evidence"]["usage"]["total_tokens"] for entry in evidence)
         == 30 * expected_count
     )
-    cli(tmp_path, "batch", "resume", *selection)
+    cli(tmp_path, "batch", "resume", *sealed, study=True)
     replay = cli(tmp_path, "results", "provenance", *selection)
     assert records(companion(replay, "results.jsonl")) == results
     assert records(companion(replay, "members.jsonl")) == evidence
@@ -593,6 +860,7 @@ def exercise_condition(
 
 
 @pytest.mark.r_interop
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
 def test_r_consumes_native_grouped_scores_and_explanations(
     tmp_path: Path, archived_previews: tuple[dict[str, Any], list[dict[str, Any]]]
 ) -> None:

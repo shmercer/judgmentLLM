@@ -224,6 +224,15 @@ def test_invalid_selection_and_cli_arguments_never_lookup(
         ["--provider", "openai", "--", "study", "execute", "--keyring-provider=openai"],
         ["--provider", "openai", "--", "judgmentllm", "batch", "approve-gemini-submit"],
         ["--provider", "anthropic", "--", "batch", "approve-anthropic-submit"],
+        ["--provider", "openai", "--", "batch", "approve-openai-submit"],
+        [
+            "--provider",
+            "openai",
+            "--",
+            "batch",
+            "submit",
+            "--openai-study-seal=fixture",
+        ],
         [
             "--provider",
             "anthropic",

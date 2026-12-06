@@ -186,6 +186,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "Call judgmentllm batch directly for Anthropic study Batch admission."
         )
+    if command[:2] == ["batch", "approve-openai-submit"] or any(
+        a.split("=", 1)[0] == "--openai-study-seal" for a in command
+    ):
+        parser.error(
+            "Call judgmentllm batch directly for OpenAI study Batch admission."
+        )
     try:
         if sys.platform != "linux":
             raise KeyringError(

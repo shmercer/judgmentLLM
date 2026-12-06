@@ -4319,7 +4319,7 @@ def test_bounded_collection_failure_defers_work_without_duplicate_effects(
     ]
 
 
-def test_one_step_ready_selection_defers_the_callers_retry(
+def test_one_step_ready_selection_cannot_authorize_openai_retry(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from judgmentllm import RetrySelection, resume_batch
@@ -4333,15 +4333,16 @@ def test_one_step_ready_selection_defers_the_callers_retry(
     original = retry.model_dump_json()
     before = accepted_chain_snapshot(store)
     events = service.events()
-    pending = resume_batch(
-        "001",
-        store=store,
-        spec=spec,
-        retry=retry,
-        options=BatchControlOptionsV1(max_io_steps=1),
-    )
-    assert pending.collection is not None
-    assert pending.outcome == "partial" and pending.collection.selection_pending
+    from judgmentllm.lifecycle_models import LifecycleError
+
+    with pytest.raises(LifecycleError, match="verified original account"):
+        resume_batch(
+            "001",
+            store=store,
+            spec=spec,
+            retry=retry,
+            options=BatchControlOptionsV1(max_io_steps=1),
+        )
     assert retry.model_dump_json() == original
     with ReadOnlyRepository(store) as repo:
         assert (
@@ -4360,7 +4361,30 @@ def test_one_step_ready_selection_defers_the_callers_retry(
     assert_accepted_chain_unchanged(store, before)
 
 
-def test_scientific_subset_retry_recovers_its_original_attempt(
+def prepare_legacy_openai_retry(
+    store: Any, spec: Any, retry: Any, fault: Any = None
+) -> None:
+    # Build the local state an older binary could leave without sending a request.
+    import asyncio
+
+    from judgmentllm.execution.native_batch import InvocationBudget
+    from judgmentllm.execution.openai_batch import OpenAIBatchSession
+    from judgmentllm.openai_batch_transport import batch_context
+    from judgmentllm.preparation.batch_retry import prepare_batch_retry
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+    async def prepare() -> None:
+        budget = InvocationBudget(BatchControlOptionsV1())
+        adapter = OpenAIBatchAdapter(batch_context(spec), budget=budget)
+        session = OpenAIBatchSession("001", store, adapter, budget, fault)
+        with session:
+            session.open_sources(spec, False)
+            prepare_batch_retry(session, retry)
+
+    asyncio.run(prepare())
+
+
+def test_legacy_scientific_retry_cannot_upload_on_resume(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from judgmentllm import RetrySelection, resume_batch
@@ -4400,7 +4424,7 @@ def test_scientific_subset_retry_recovers_its_original_attempt(
             raise RetryCut
 
     with pytest.raises(RetryCut):
-        resume_batch("001", store=store, spec=spec, retry=retry, _fault=interrupted)
+        prepare_legacy_openai_retry(store, spec, retry, interrupted)
     assert checkpoints == [retry.operation_id]
     with ReadOnlyRepository(store) as repo:
         prepared = [
@@ -4426,68 +4450,25 @@ def test_scientific_subset_retry_recovers_its_original_attempt(
     posts = [event for event in service.events() if event[0] == "POST"]
     assert posts == [("POST", "/v1/files"), ("POST", "/v1/batches")]
 
-    def configure_child(stage: str, identity: str) -> None:
-        if stage == "after_batch_retry_shard":
-            assert identity == retry.operation_id
-            service.configure(store, spec)
+    from judgmentllm.lifecycle_models import LifecycleError
 
-    result = resume_batch(
-        "001", store=store, spec=spec, retry=retry, _fault=configure_child
-    )
-    for _ in range(4):
-        if not result.batch.recovery_required:
-            break
-        result = collect_batch("001", store=store, spec=spec)
-    assert result.batch.missing_members == 0
+    # An ordinary resume cannot finish preparing or submit an older retry.
+    resume_batch("001", store=store, spec=spec)
     with ReadOnlyRepository(store) as repo:
-        results = tuple(repo.iter_results("001"))
-        assert len(results) == 3
-        prior_keys = {(r.task_id, r.attempt_id) for r in prior}
-        assert {
-            (r.task_id, r.attempt_id): r.model_dump_json()
-            for r in results
-            if (r.task_id, r.attempt_id) in prior_keys
-        } == {(r.task_id, r.attempt_id): r.model_dump_json() for r in prior}
-        success = [r for r in results if r.status == "complete"]
-        assert len(success) == 1 and success[0].task_id == retry.task_ids[0]
-        assert success[0].attempt_id == child.attempt_id
-        assert len(tuple(repo.iter_attempts("001"))) == 2
-        assert (repo.run_directory("001") / "manifest.json").read_bytes() == manifest
-        assert (
-            repo.connection.execute(
-                "SELECT count(*) FROM submissions WHERE run_id=? AND attempt_id=?",
-                ("001", child.attempt_id),
-            ).fetchone()[0]
-            == 0
-        )
-        child_members = repo.connection.execute(
-            "SELECT shard_id,member_key FROM batch_prepared_members "
-            "WHERE run_id=? AND attempt_id=?",
-            ("001", child.attempt_id),
-        ).fetchall()
-        child_receipts = repo.connection.execute(
-            "SELECT submission_id,shard_id,member_key FROM batch_member_receipts "
-            "WHERE run_id=? AND attempt_id=?",
-            ("001", child.attempt_id),
-        ).fetchall()
-        assert len(child_members) == len(child_receipts) == 1
-        accepted = repo.get_submission_for_attempt("001", child.attempt_id)
-        assert accepted is not None
-        assert accepted.attempt_id is None
-        assert accepted.batch_uid == child_members[0][0]
-        assert tuple(child_receipts[0]) == (
-            accepted.submission_id,
-            accepted.batch_uid,
-            child_members[0][1],
-        )
-        assert accepted.certainty == "accepted" and accepted.state == "resolved"
-    after = [event for event in service.events() if event[0] == "POST"]
-    assert after == posts * 2
-    resume_batch("001", store=store, spec=spec, retry=retry)
-    assert [event for event in service.events() if event[0] == "POST"] == after
+        assert not repo.connection.execute(
+            "SELECT 1 FROM batch_prepared_members WHERE attempt_id=?",
+            (child.attempt_id,),
+        ).fetchone()
+        assert tuple(repo.iter_results("001")) == prior
+    prepare_legacy_openai_retry(store, spec, retry)
+    before = accepted_chain_snapshot(store)
+    with pytest.raises(LifecycleError, match="verified original account"):
+        resume_batch("001", store=store, spec=spec)
+    assert_accepted_chain_unchanged(store, before)
+    assert [event for event in service.events() if event[0] == "POST"] == posts
     with ReadOnlyRepository(store) as repo:
         assert len(tuple(repo.iter_attempts("001"))) == 2
-        assert tuple(repo.iter_results("001")) == results
+        assert tuple(repo.iter_results("001")) == prior
         assert (repo.run_directory("001") / "manifest.json").read_bytes() == manifest
         assert not executor_is_active(repo, "001")
 
@@ -4497,8 +4478,7 @@ def test_scientific_subset_retry_rejects_changed_attempt_payload(
 ) -> None:
     import sqlite3
 
-    from judgmentllm import RetrySelection, resume_batch
-    from judgmentllm.lifecycle_models import LifecycleError
+    from judgmentllm import RetrySelection
     from judgmentllm.persistence.models import IntegrityError
     from judgmentllm.persistence.repository import Repository
 
@@ -4540,7 +4520,7 @@ def test_scientific_subset_retry_rejects_changed_attempt_payload(
             raise RetryCut
 
     with pytest.raises(RetryCut):
-        resume_batch("001", store=store, spec=spec, retry=retry, _fault=interrupted)
+        prepare_legacy_openai_retry(store, spec, retry, interrupted)
     assert checkpoints[-1] == ("after_batch_retry_attempt", retry.operation_id)
     with Repository(store) as repo:
         (retained,) = (
@@ -4574,11 +4554,8 @@ def test_scientific_subset_retry_rejects_changed_attempt_payload(
     posts = [event for event in service.events() if event[0] == "POST"]
     assert posts == [("POST", "/v1/files"), ("POST", "/v1/batches")]
 
-    with pytest.raises(LifecycleError) as error:
-        resume_batch("001", store=store, spec=spec, retry=retry)
-    assert error.value.category == "execution"
-    assert isinstance(error.value.__context__, IntegrityError)
-    assert error.value.__context__.args == ("existing Batch retry wire differs",)
+    with pytest.raises(IntegrityError, match="existing Batch retry wire differs"):
+        prepare_legacy_openai_retry(store, spec, retry)
     assert_accepted_chain_unchanged(store, before)
     assert [event for event in service.events() if event[0] == "POST"] == posts
 
