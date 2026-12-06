@@ -469,8 +469,15 @@ class GeminiBatchSession(BatchSession):
             )
 
             try:
-                item, key = _gemini_batch_key(selected)
+                if self.io.scheduled is None:
+                    item, key = _gemini_batch_key(selected)
+                else:
+                    item, key = _gemini_batch_key(
+                        selected, timeout_seconds=self.io.remaining()
+                    )
             except GeminiBatchKeyringError as error:
+                if self.io.scheduled is not None:
+                    self.io.read_ready()
                 raise LifecycleError("validation", str(error)) from None
             check_owner()
             if not re.fullmatch(r"[A-Za-z0-9_.-]{20,512}", key) or key == FIXTURE_KEY:
@@ -567,7 +574,9 @@ class GeminiBatchSession(BatchSession):
                 "Gemini Batch keyring grant differs from the original carrier",
             )
         self.bind_carrier(store_sha256=store_identity, grant_sha256=commitment)
-        await self.recover_operations()
+        if self.io.scheduled is None or self.io.scheduled.scope is None:
+            await self.recover_operations()
+        self.freeze_wait_jobs()
         submission = self.accepted_submission(shard.shard_id)
         if submitting:
             if (
@@ -1055,6 +1064,11 @@ class GeminiBatchSession(BatchSession):
         _, _, cursor = self._retained_source(verified, receipt)
         return "settled" if cursor is not None and cursor.exhausted else "ready"
 
+    def wait_create_receipt(
+        self, shard: BatchShardV1, submission: SubmissionRecord
+    ) -> GeminiBatchCreateReceiptV1:
+        return self._accepted(shard, submission)
+
     def _selection_start(self) -> int:
         if self._rotation_start is None:
             row = self.repository.connection.execute(
@@ -1104,6 +1118,7 @@ class GeminiBatchSession(BatchSession):
                 if (
                     submission is not None
                     and submission.submission_id not in self._considered
+                    and self.includes_wait_job(submission.submission_id)
                 ):
                     yield shard, submission
 
@@ -1175,6 +1190,20 @@ class GeminiBatchSession(BatchSession):
             ) is None:
                 yield shard, submission
 
+    def _has_wait_work(self) -> bool:
+        for shard, submission in self.accepted_jobs():
+            self.io.read_ready()
+            status = self.wait_status(submission)
+            if status is None or status.state == "running":
+                if (
+                    self._load(FAILURE + submission.submission_id, GeminiBatchFailureV1)
+                    is None
+                ):
+                    return True
+            elif self.wait_sources(shard, submission, status) == "ready":
+                return True
+        return False
+
     async def collect_pending(self) -> None:
         """Check ready work before bounded polling of already accepted jobs."""
         terminal = False
@@ -1183,7 +1212,9 @@ class GeminiBatchSession(BatchSession):
             collected = await self.collect_ready()
             if collected or terminal or round_number == self.io.options.max_polls:
                 if self.io.scheduled is not None:
-                    self.io.scheduled.pending = collected or not terminal
+                    self.io.scheduled.pending = (
+                        not self.io.scheduled.interrupted and self._has_wait_work()
+                    )
                 return
             if self.io.scheduled is not None and self.io.scheduled.interrupted:
                 return

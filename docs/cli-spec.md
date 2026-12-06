@@ -728,10 +728,11 @@ values up to 86,400 seconds. Omitting it keeps the existing short wait.
 `--deadline-seconds` caps each pass and defaults to 30 seconds. Extended
 wait accepts pass deadlines up to 30 seconds. The native wait ceiling of 30
 polling rounds per pass stays in effect. Extended wait uses at most one round
-and collects at most one present source per pass. It releases ownership and
-waits at least 30 seconds between passes, or longer when requested with
-`--poll-interval-seconds`. A nearer overall deadline or approval expiry ends
-the idle wait early.
+and collects at most one present source per pass. A round can poll multiple
+jobs in the initial verified scope. When that scope still has actionable
+work, the waiter releases ownership and idles for 30 seconds or the longer
+requested `--poll-interval-seconds`. A nearer overall deadline or approval
+expiry ends the idle wait early.
 
 The standard JSON envelope and exit codes apply. Exit 0 means collection
 settled. Exit 3 means pending or incomplete evidence, including a reached

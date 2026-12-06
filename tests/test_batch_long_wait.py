@@ -5,11 +5,15 @@ from pathlib import Path
 
 import pytest
 from batch_clock import batch_clock
-from test_native_batch import batch_spec, service_counts
+from test_native_batch import batch_spec, mock_fixture, service_counts
 
 from judgmentllm import (
     BatchControlOptionsV1,
+    BatchRunStatusV1,
+    RetrySelection,
     acollect_batch,
+    aresume_batch,
+    asubmit_batch,
     get_batch_status,
     native_batch,
     prepare_batch,
@@ -28,6 +32,101 @@ def accepted(tmp_path: Path) -> Path:
     prepare_batch(batch_spec(tmp_path), store=store, run_id="001")
     assert submit_batch("001", store=store).batch.accepted_jobs == 1
     return store
+
+
+def test_long_mock_wait_projects_saved_create_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(batch_spec(tmp_path), store=store, run_id="001")
+
+    def cut(stage: str, _instance: str) -> None:
+        if stage == "after_batch_operation_receipt" and service_counts(store)["jobs"]:
+            raise OSError("synthetic crash before projection")
+
+    assert submit_batch("001", store=store, _fault=cut).outcome == "partial"
+    assert get_batch_status("001", store=store).batch.accepted_jobs == 0
+
+    async def wait() -> BatchRunStatusV1:
+        with batch_clock(monkeypatch) as clock:
+
+            async def idle(seconds: float) -> None:
+                clock.advance(seconds)
+
+            monkeypatch.setattr(native_batch, "sleep", idle)
+            return await acollect_batch("001", store=store, wait=True, wait_seconds=90)
+
+    final = asyncio.run(wait())
+    assert final.outcome == "ok" and not final.batch.recovery_required
+    assert final.batch.accepted_jobs == 1 and final.batch.unresolved_operations == 0
+    assert service_counts(store) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+
+
+@pytest.mark.asyncio
+async def test_long_wait_excludes_retry_accepted_while_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = tmp_path / "store"
+    spec = batch_spec(tmp_path)
+    mock = mock_fixture(
+        tmp_path, reverse_results=False, rows=[{"outcome": "invalid"}, {}]
+    )
+    prepare_batch(spec, store=store, run_id="001", mock=mock)
+    await asubmit_batch("001", store=store, mock=mock)
+    await acollect_batch(
+        "001",
+        store=store,
+        mock=mock,
+        wait=True,
+        options=BatchControlOptionsV1(max_result_rows=1),
+    )
+    with ReadOnlyRepository(store) as repo:
+        failed = next(repo.iter_results("001"))
+        assert failed.status == "invalid"
+    retry = RetrySelection(task_ids=(failed.task_id,), operation_id="idle-retry")
+    with batch_clock(monkeypatch) as clock:
+
+        def cut(stage: str, _instance: str) -> None:
+            if (
+                stage == "after_batch_operation_commit"
+                and service_counts(store)["jobs"] == 2
+            ):
+                raise RuntimeError("synthetic interruption after child acceptance")
+
+        async def idle(seconds: float) -> None:
+            assert seconds == 35 and clock.time() == clock.start
+            with ReadOnlyRepository(store) as repo:
+                assert not executor_is_active(repo, "001")
+            with pytest.raises(LifecycleError, match="lifecycle operation"):
+                await aresume_batch(
+                    "001", store=store, mock=mock, retry=retry, _fault=cut
+                )
+            clock.advance(seconds)
+
+        monkeypatch.setattr(native_batch, "sleep", idle)
+        result = await acollect_batch(
+            "001",
+            store=store,
+            mock=mock,
+            wait=True,
+            wait_seconds=99,
+            options=BatchControlOptionsV1(poll_interval_seconds=35),
+        )
+    assert result.outcome == "partial" and result.batch.accepted_jobs == 2
+    assert result.batch.missing_members == 1
+    with ReadOnlyRepository(store) as repo:
+        (child,) = repo.connection.execute(
+            "SELECT submission_id FROM submissions s JOIN batch_preparations p "
+            "ON p.run_id=s.run_id AND p.shard_id=s.batch_uid WHERE p.ordinal=1"
+        ).fetchone()
+        assert repo.get_submission("001", child).certainty == "accepted"
+        assert not repo.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE kind IN ('status','cursor') "
+            "AND json_extract(record_json,'$.submission_id')=?",
+            (child,),
+        ).fetchone()
+    assert service_counts(store) == {"forwards": 4, "jobs": 2, "cancelled": 0}
 
 
 @pytest.mark.asyncio

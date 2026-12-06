@@ -368,7 +368,10 @@ def keyring_batch(
 
     def lookup(
         item: GeminiBatchKeyringItemV1 | None,
+        *,
+        timeout_seconds: float = 10,
     ) -> tuple[GeminiBatchKeyringItemV1, str]:
+        assert timeout_seconds > 0
         assert item == (KEYRING_ITEM if test.selections else None)
         assert "GOOGLE_API_KEY" not in os.environ and "GEMINI_API_KEY" not in os.environ
         with ReadOnlyRepository(scope.root) as repository:
@@ -919,17 +922,7 @@ def test_keyring_media_withholds_echoes_and_audits_safe_sibling_without_a_key(
     assert os.environ["SSLKEYLOGFILE"] == str(keylog) and not keylog.exists()
 
 
-def test_extended_keyring_wait_rechecks_the_original_gemini_grant(
-    keyring_batch: KeyringBatch, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    test = keyring_batch
-    scope, service = test.scope, test.service
-    service.scenario = "success"
-    assert keyring.main(test.approval_args()) == 0
-    arguments = native_batch.BatchContinuationV1(
-        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
-    )
-
+def first_gemini_poll_pending(service: Service) -> None:
     def pending(stage: str, raw: bytes) -> Response | None:
         if stage == "job" and service.calls().count("job") == 1:
             fields = json.loads(raw)
@@ -941,6 +934,20 @@ def test_extended_keyring_wait_rechecks_the_original_gemini_grant(
         return None
 
     service.override = pending
+
+
+def test_extended_keyring_wait_rechecks_the_original_gemini_grant(
+    keyring_batch: KeyringBatch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    test = keyring_batch
+    scope, service = test.scope, test.service
+    service.scenario = "success"
+    assert keyring.main(test.approval_args()) == 0
+    arguments = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+
+    first_gemini_poll_pending(service)
     assert native_batch.submit_batch(scope.run_id, **arguments).outcome == "ok"
 
     async def wait() -> BatchRunStatusV1:
@@ -959,6 +966,104 @@ def test_extended_keyring_wait_rechecks_the_original_gemini_grant(
     assert collected.outcome == "ok" and not collected.batch.recovery_required
     assert service.calls().count("create") == 1
     assert test.selections == [None, KEYRING_ITEM, KEYRING_ITEM, KEYRING_ITEM]
+
+
+@pytest.mark.parametrize(("overall", "expected"), [(37, 2), (60, 5)])
+def test_extended_keyring_lookup_uses_remaining_budget(
+    keyring_batch: KeyringBatch,
+    monkeypatch: pytest.MonkeyPatch,
+    overall: int,
+    expected: int,
+) -> None:
+    test = keyring_batch
+    scope, service = test.scope, test.service
+    service.scenario = "success"
+    first_gemini_poll_pending(service)
+    assert keyring.main(test.approval_args()) == 0
+    arguments = native_batch.BatchContinuationV1(
+        store=scope.root, gemini_keyring_seal=scope.manifest_sha256
+    )
+    assert native_batch.submit_batch(scope.run_id, **arguments).outcome == "ok"
+    original_lookup = _gemini_batch_keyring._gemini_batch_key
+    offered: list[float] = []
+    before = service.calls()
+
+    async def wait() -> BatchRunStatusV1:
+        with batch_clock(monkeypatch) as clock:
+
+            def lookup(
+                item: GeminiBatchKeyringItemV1 | None, *, timeout_seconds: float
+            ):
+                offered.append(timeout_seconds)
+                if len(offered) == 2:
+                    assert timeout_seconds == expected
+                    clock.advance(timeout_seconds)
+                    raise _gemini_batch_keyring.GeminiBatchKeyringError(
+                        "synthetic lookup exhausted the offered time"
+                    )
+                return original_lookup(item, timeout_seconds=timeout_seconds)
+
+            async def idle(seconds: float) -> None:
+                assert seconds == 35
+                clock.advance(seconds)
+
+            monkeypatch.setattr(_gemini_batch_keyring, "_gemini_batch_key", lookup)
+            monkeypatch.setattr(native_batch, "sleep", idle)
+            result = await native_batch.acollect_batch(
+                scope.run_id,
+                store=scope.root,
+                gemini_keyring_seal=scope.manifest_sha256,
+                wait=True,
+                wait_seconds=overall,
+                options=BatchControlOptionsV1(
+                    deadline_seconds=5, poll_interval_seconds=35
+                ),
+            )
+            assert clock.time() - clock.start == 35 + expected
+            return result
+
+    result = asyncio.run(wait())
+    assert offered == [5, expected]
+    assert result.outcome == "partial" and result.batch.missing_members == 2
+    assert service.calls() == [*before, "job"]
+    with ReadOnlyRepository(scope.root) as repo:
+        assert repo.get_owner(scope.run_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [True, False])
+async def test_extended_gemini_idles_only_for_an_actionable_source(
+    developer: tuple[
+        native_batch._GeminiDeveloperBatchScope, CredentialBinding, Service
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+    missing: bool,
+) -> None:
+    scope, _, service = developer
+    assert (await invoke_fixture("submit", scope)).batch.accepted_jobs == 1
+    service.scenario = "success"
+    if missing:
+        service.raw_result = service.results().splitlines(keepends=True)[0]
+    sleeps: list[float] = []
+    with batch_clock(monkeypatch) as clock:
+
+        async def idle(seconds: float) -> None:
+            sleeps.append(seconds)
+            assert len(sleeps) == 1 and not missing
+            clock.advance(seconds)
+
+        monkeypatch.setattr(native_batch, "sleep", idle)
+        result = await native_batch.acollect_batch(
+            scope.run_id,
+            store=scope.root,
+            wait=True,
+            wait_seconds=100,
+            options=BatchControlOptionsV1(max_result_rows=1, poll_interval_seconds=35),
+        )
+    assert result.outcome == ("partial" if missing else "ok")
+    assert result.batch.missing_members == int(missing)
+    assert sleeps == ([] if missing else [35])
+    assert service.calls().count("media") == (1 if missing else 2)
 
 
 @pytest.mark.parametrize(

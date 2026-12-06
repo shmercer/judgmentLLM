@@ -34,6 +34,7 @@ from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
     CollectWaitPass,
+    CollectWaitScope,
     Fault,
     GeminiInvocationBudget,
     InvocationBudget,
@@ -641,6 +642,8 @@ async def _control(
                     "validation", "OpenAI study Batch requires its original seal"
                 )
             if waiting:
+                if scheduled is not None and scheduled.scope is None:
+                    session.recover_wait_creates()
                 wait_outcome = await session.wait_collect(spec, use_frozen_snapshot)
             else:
                 if action in ("cancel", "stop"):
@@ -836,6 +839,7 @@ async def _control_gemini(
                 session.bind_carrier()
                 if action in ("submit", "resume"):
                     await session.recover_operations()
+                session.freeze_wait_jobs()
                 admitted = True
             else:
                 admitted = await session.admit_keyring(
@@ -1127,8 +1131,9 @@ async def _wait_for_batch(
     kwargs["options"] = options.model_copy(update={"max_polls": 1})
     deadline = entered + wait_seconds
     interval = max(_MIN_COLLECT_PASS_INTERVAL, options.poll_interval_seconds)
+    scope: CollectWaitScope | None = None
     while True:
-        scheduled = CollectWaitPass(deadline)
+        scheduled = CollectWaitPass(deadline, scope=scope)
         status = await _control("wait", run_id, scheduled=scheduled, **kwargs)
         if (
             status.outcome != "partial"
@@ -1156,6 +1161,7 @@ async def _wait_for_batch(
                 study_seconds_remaining(expiry)
         run_id = status.run_id
         kwargs["store"] = store
+        scope = scheduled.scope
 
 
 async def aresume_batch(

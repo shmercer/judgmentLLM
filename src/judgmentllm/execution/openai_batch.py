@@ -424,6 +424,10 @@ class OpenAIBatchSession(BatchSession):
         self, submission: SubmissionRecord
     ) -> tuple[BatchOperationIntentV1, BatchOperationReceiptV1]:
         intent, receipt = self.accepted_create(submission)
+        self.verify_create_binding(intent)
+        return intent, receipt
+
+    def verify_create_binding(self, intent: BatchOperationIntentV1) -> None:
         upload_row = self.repository.connection.execute(
             "SELECT record_json,intent_sha256 FROM batch_operations WHERE run_id=? AND shard_id=? AND kind='upload' ORDER BY sequence DESC LIMIT 1",
             (self.run_id, intent.shard_id),
@@ -460,7 +464,6 @@ class OpenAIBatchSession(BatchSession):
             or (self.budget.waiting and upload_receipt.outcome != "accepted")
         ):
             raise IntegrityError("accepted create differs from its upload receipt")
-        return intent, receipt
 
     def upload_bytes(self, intent: Any) -> bytes | None:
         if self.prepared is None:
@@ -662,6 +665,8 @@ class OpenAIBatchSession(BatchSession):
                 state,
             )
             self.selection_progress = True
+            if not self.includes_wait_job(row[0]):
+                continue
             original = self.terminal_reference(row[0])
             if original is None:
                 continue
@@ -742,10 +747,18 @@ class OpenAIBatchSession(BatchSession):
         # Completed/failed sources cannot consume another invocation's scan budget.
         # Each exclusion uses the existing run/kind/entity index and immutable facts.
         errors = tuple(sorted(_TERMINAL_ERRORS))
+        scheduled = self.budget.scheduled
+        scope = (
+            None
+            if scheduled is None or scheduled.scope is None
+            else canonical_bytes(list(scheduled.scope.receipts)).decode()
+        )
         eligible = (
             "SELECT r.fact_seq,r.record_json,r.receipt_sha256 FROM batch_facts r "
             "WHERE r.run_id=? AND r.kind='cursor' AND r.entity_id LIKE 'openai-ready:%' "
             "AND r.fact_seq>? AND r.fact_seq<=? "
+            "AND (? IS NULL OR json_extract(r.record_json,'$.submission_id') IN "
+            "(SELECT value FROM json_each(?))) "
             "AND NOT EXISTS(SELECT 1 FROM batch_facts n WHERE n.run_id=r.run_id "
             "AND n.kind=r.kind AND n.entity_id=r.entity_id AND n.fact_seq>r.fact_seq) "
             "AND NOT EXISTS(SELECT 1 FROM batch_facts j WHERE j.run_id=r.run_id AND j.kind='status' "
@@ -768,7 +781,7 @@ class OpenAIBatchSession(BatchSession):
             if not self.selection_step():
                 return None
             page = self.repository.connection.execute(
-                eligible, (self.run_id, lower, upper, *errors)
+                eligible, (self.run_id, lower, upper, scope, scope, *errors)
             ).fetchall()
             if page:
                 if not self.selection_step():
