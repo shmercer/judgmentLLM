@@ -8,8 +8,8 @@ judgmentllm templates preview --config FILE --item-id 001 --trait 02 --prepared 
 judgmentllm templates preview --config FILE --pair-uid PRESENTED_UID --prepared --json
 ```
 
-The first command returns the rendered display. The `--prepared` form returns
-the [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
+The first command returns the rendered display. For supported Decisions routes,
+`--prepared` returns the [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
 through the existing JSON control envelope. It prepares locally in a temporary
 store, reads the committed initial artifacts, and removes the store when done.
 It performs no credential lookup or provider operation.
@@ -22,21 +22,24 @@ or unscheduled pair ID does not resolve to a presentation. A missing selection
 returns `not_found` and an unsupported route returns `unsupported_capability`,
 both with exit 2.
 
-Prepared inspection has a cumulative 16 MiB budget for selected prompt and
-body reads and a conservative estimate of JSON output. The command checks the
-budget before reading the selected prompt and body artifacts. An over-budget
-selection returns `validation` with exit 2. Use `--trait` to select a single
-partition. If that partition exceeds the budget, use a smaller request group
-or input. OpenAI Decisions also returns exit 2 with the incompatible setting
-for local rejections of `strict_capabilities`, `execution.tier`, or score
-levels outside the supported range.
+Prepared Decisions inspection has a cumulative 16 MiB budget for the report
+phase, including selected prompt and body reads and a conservative estimate of
+JSON output. The command checks this budget after local preparation and before
+reading the selected artifacts for the report. An over-budget selection returns
+`validation` with exit 2. Use `--trait` to select a single partition. If that
+partition exceeds the budget, use a smaller request group or input. OpenAI
+Decisions also returns exit 2 with the incompatible setting for local rejections
+of `strict_capabilities`, `execution.tier`, or score levels outside the
+supported range.
 
 The Gemini Developer Batch rendered view uses its Batch renderer, with
 `gemini_batch_preview_version: 1`, `availability` and `text` in JSON. The
 rendered `exact` status refers to the local Batch prompt. Rendered Gemini
-Batch preview requires the supported V3 Developer route. The prepared view
-provides the initial local request body and commitments. The current
-rendered views for other routes keep their own existing contracts.
+Batch preview requires the supported V3 Developer route. Gemini Developer Batch
+`--prepared` returns `unsupported_capability` with exit 2 and empty data before
+loading referenced files or starting preparation. Local Batch preparation
+verifies the full Batch and its retained artifacts without a preview read
+bound. Use the rendered view to inspect the prompt.
 
 ## Prepared Batch occurrence crosswalk
 

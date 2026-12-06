@@ -807,10 +807,11 @@ supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
 off and non-strict capabilities. Use `text`, `auto`, or the explicit native
 rubric scope below. Local model-path and sampling checks apply
 even to empty inputs. `plan` reports counts. `templates preview` shows a rendered
-prompt, and `--prepared` exposes the [offline prepared body and its member
-commitment](cli-spec.md#offline-prepared-request-preview). Preparation has no
-serving profile, token or price estimate. It accepts
-the existing full and minimal capture policies.
+prompt. Gemini Developer Batch `--prepared` returns
+`unsupported_capability` before preparation because full Batch verification has
+no preview read bound. Preparation accepts the existing full and minimal
+capture policies and reports serving capability, tokens and price as unknown.
+[Preview contract](cli-spec.md#offline-prepared-request-preview)
 
 Use a separate schema-4 store directory for V15 and keep it exclusive to
 V15-aware binaries. An older binary can misinterpret an interrupted preparation

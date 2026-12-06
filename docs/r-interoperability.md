@@ -905,9 +905,10 @@ Read `templates preview --prepared --json` with
 `payload_text` for byte comparison. Parse it separately for display of the
 provider request and native schema or questions. Keep IDs and category labels
 as character strings, preserve ordered arrays, and use Decisions' committed
-scale mappings and presented orientation. The rendered prompt command is a
-separate view. The CLI contract documents selectors, supported routes and
-withholding. [CLI contract](cli-spec.md#offline-prepared-request-preview)
+scale mappings and presented orientation. Gemini Developer Batch
+`--prepared` returns exit 2 with `unsupported_capability` and empty `data` because
+full Batch verification has no preview read bound. The rendered prompt command
+is available for that route. [CLI contract](cli-spec.md#offline-prepared-request-preview)
 
 ## RubricLLM M6A study handoff (2026-12-04)
 

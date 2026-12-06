@@ -15,12 +15,11 @@ SHA-256 and byte length of the artifacts. UTF-8 encoding the decoded
 `payload_text` string yields the exact prepared body. Hash that string's bytes
 before parsing it as JSON, since reserializing can change order or escaping.
 The temporary preparation uses `preparation_run_id: "preview"`. Use the same
-configuration, sources and run ID to compare attempt IDs and Batch keys with a
-separate local preparation. A different run ID yields different run-bound keys.
+configuration, sources and run ID to compare attempt IDs with a separate local
+preparation.
 
 | Prepared route | Body and available evidence |
 | --- | --- |
-| RunSpec V3 Gemini Developer `models.generate_content`, `batch_native` | `contents` and the exact `generationConfig` when present. `output_format` is `response_json_schema` with the schema at `generationConfig.responseJsonSchema` for the admitted native rubric scope, or `text_instructions` for text and auto configurations supported by the compiler. `batch_member` identifies the shard, member key and keyed row hash and length, with pair orientation when applicable. The exact row is `{"key":"KEY","request":` followed by the prepared body, `}` and a single LF. `decisions` is null. |
 | RunSpec V4 OpenAI Decisions (`decisions`), TypeSafe Jev (`systemone`) and Gemini Decisions (`decisions`), in supported live and bulk-live configurations | `output_format` is `native_questions`. The exact shared input is under `input` (OpenAI and Gemini) or `state` (Jev). OpenAI uses a named question array. Jev and Gemini use keyed question objects. The `decisions` partition includes the commitment version and digest, shared-input hash and length, question order and names, explicit numeric scale mappings, and pair identity and orientation for Choice. Map `choice_aliases` in order to each question's `pair.presented_order`. Rubric questions have a null pair and Choice questions have an empty scale mapping. `batch_member` is null. |
 
 `minimal_capture` means the configured capture policy did not retain request
@@ -35,10 +34,11 @@ local paths, HTTP headers, runtime credentials and remote or SDK-generated
 envelopes. It is an inspection of initial preparation. Reopening stored runs
 and inspecting retries are outside v1.
 
-Remaining #141 contracts include exact OpenAI and Anthropic Batch body
-inspection, generative live and bulk-live route bodies, and the mock
-Decisions prepared wire. They return `unsupported_capability` in this view.
-New routes require evidence against their own authoritative artifacts.
+Gemini Developer Batch prepared inspection returns `unsupported_capability`
+before preparation because full Batch verification has no preview read bound.
+Other unsupported routes include OpenAI and Anthropic Batch, generative live
+and bulk-live, and mock Decisions. New routes require evidence against their
+own authoritative artifacts.
 
 ## Prepared Batch occurrence crosswalk
 

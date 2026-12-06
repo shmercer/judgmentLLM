@@ -17,19 +17,19 @@ from judgmentllm.config import (
     RunSpecification,
     RunSpecV3,
     RunSpecV4,
-    load_run_spec,
+    _load_run_spec,  # pyright: ignore[reportPrivateUsage]
     parse_json,
+    read_document,
 )
 from judgmentllm.decisions.records import QuestionCommitmentV1
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import StrictModel, VersionedModel
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, IntegrityError
-from judgmentllm.persistence.sources import PairStructure
 from judgmentllm.planning import AssessmentTask, CapabilityProfile
-from judgmentllm.preparation import prepare_run
-from judgmentllm.preparation.batch import iter_verified_batch_shards
-from judgmentllm.preparation.decisions import DecisionsPreparedRun
-from judgmentllm.preparation.manifest import ExecutableRunManifestV15
+from judgmentllm.preparation.decisions import (
+    DecisionsPreparedRun,
+    prepare_decisions_run,
+)
 from judgmentllm.preparation.session import PreparedRun, RequestDependency
 from judgmentllm.presentation import ESSAY_ALIASES
 from judgmentllm.providers.protocol import ProviderError
@@ -83,14 +83,6 @@ class ByteCommitment(StrictModel):
     byte_length: int = Field(ge=0)
 
 
-class BatchPreviewMember(StrictModel):
-    shard_id: str
-    member_key: SHA256
-    row_sha256: SHA256
-    row_bytes: int
-    pair: PairStructure | None
-
-
 class DecisionsPreviewPartition(StrictModel):
     commitment_version: int
     commitment_sha256: SHA256
@@ -99,9 +91,6 @@ class DecisionsPreviewPartition(StrictModel):
     shared_input: ByteCommitment
     questions: tuple[QuestionCommitmentV1, ...]
     choice_aliases: tuple[str, str] | None
-
-
-OutputFormat = Literal["text_instructions", "response_json_schema", "native_questions"]
 
 
 class PreparedRequestEntry(StrictModel):
@@ -117,9 +106,9 @@ class PreparedRequestEntry(StrictModel):
     prompt: ByteCommitment
     payload: ByteCommitment
     payload_text: str = Field(repr=False)
-    output_format: OutputFormat
-    batch_member: BatchPreviewMember | None = None
-    decisions: DecisionsPreviewPartition | None = None
+    output_format: Literal["native_questions"] = "native_questions"
+    batch_member: None = None
+    decisions: DecisionsPreviewPartition
 
 
 class PreparedRequestPreviewV1(VersionedModel):
@@ -174,8 +163,7 @@ def _entry(
     membership_sha256: str,
     prompt: ArtifactIdentity,
     payload: ArtifactIdentity,
-    detail: BatchPreviewMember | DecisionsPreviewPartition,
-    output_format: OutputFormat,
+    decisions: DecisionsPreviewPartition,
 ) -> _SelectedArtifacts:
     entry = PreparedRequestEntry(
         request_uid=dependency.request.request_uid,
@@ -190,9 +178,7 @@ def _entry(
         prompt=ByteCommitment(sha256=prompt.sha256, byte_length=prompt.byte_length),
         payload=ByteCommitment(sha256=payload.sha256, byte_length=payload.byte_length),
         payload_text="",
-        output_format=output_format,
-        batch_member=detail if isinstance(detail, BatchPreviewMember) else None,
-        decisions=detail if isinstance(detail, DecisionsPreviewPartition) else None,
+        decisions=decisions,
     )
     return _SelectedArtifacts(entry, prompt, payload)
 
@@ -202,60 +188,10 @@ def _read_entry(
 ) -> PreparedRequestEntry:
     prompt_text = prepared.store.read(artifacts.prompt).decode("utf-8")
     payload_text = prepared.store.read(artifacts.payload).decode("utf-8")
-    body = cast(dict[str, object], parse_json(payload_text))
+    body = parse_json(payload_text)
     if private_preview_content(prompt_text) or private_preview_content(body):
         raise _Withheld
-    entry = artifacts.entry
-    if entry.batch_member is not None:
-        generation = body.get("generationConfig")
-        has_schema = isinstance(generation, dict) and "responseJsonSchema" in generation
-        if has_schema != (entry.output_format == "response_json_schema"):
-            raise IntegrityError("prepared Gemini Batch schema differs from selection")
-    return entry.model_copy(update={"payload_text": payload_text})
-
-
-def _batch_entries(
-    prepared: PreparedRun,
-    manifest: ExecutableRunManifestV15,
-    selected: Iterator[RequestDependency],
-) -> Iterator[_SelectedArtifacts]:
-    assert isinstance(prepared.spec, RunSpecV3)
-    output_format = (
-        "response_json_schema"
-        if prepared.spec.prompt.structured_output == "native"
-        else "text_instructions"
-    )
-    dependency = next(selected)
-    for shard, members in iter_verified_batch_shards(prepared.repository, manifest):
-        for member in members:
-            if (
-                dependency is None
-                or dependency.request.request_uid != member.request_uid
-            ):
-                continue
-            pair = dependency.request.pair
-            yield _entry(
-                dependency,
-                attempt_id=member.attempt_id,
-                membership_sha256=member.membership_sha256,
-                prompt=member.prompt,
-                payload=member.payload,
-                output_format=output_format,
-                detail=BatchPreviewMember(
-                    shard_id=shard.shard_id,
-                    member_key=member.member_key,
-                    row_sha256=member.row_sha256,
-                    row_bytes=member.row_bytes,
-                    pair=PairStructure.model_validate(
-                        pair.model_dump(exclude={"metadata"})
-                    )
-                    if pair is not None
-                    else None,
-                ),
-            )
-            dependency = next(selected, None)
-    if dependency is not None:
-        raise IntegrityError("selected requests differ from the prepared index")
+    return artifacts.entry.model_copy(update={"payload_text": payload_text})
 
 
 def _decisions_entries(
@@ -290,8 +226,7 @@ def _decisions_entries(
             membership_sha256=receipt.membership_sha256,
             prompt=prompt,
             payload=payload,
-            output_format="native_questions",
-            detail=DecisionsPreviewPartition(
+            decisions=DecisionsPreviewPartition(
                 commitment_version=receipt.decisions_commitment_version,
                 commitment_sha256=receipt.commitment_sha256,
                 source_presentation_id=receipt.source_presentation_id,
@@ -317,13 +252,13 @@ def is_gemini_developer_batch(spec: RunSpecification) -> bool:
 
 
 def prepare_preview_run(
-    spec: RunSpecification,
+    spec: RunSpecV4,
     *,
     store: str,
     capabilities: CapabilityProfile | None = None,
-) -> PreparedRun:
+) -> DecisionsPreparedRun:
     try:
-        return prepare_run(
+        return prepare_decisions_run(
             spec, store=store, run_id=_PREVIEW_RUN_ID, capabilities=capabilities
         )
     except ProviderError as error:
@@ -356,7 +291,7 @@ def _bounded_artifacts(
         if used > _PREVIEW_BYTE_LIMIT:
             raise LifecycleError(
                 "validation",
-                "Prepared preview exceeds the 16 MiB read and output budget. "
+                "Prepared preview exceeds the 16 MiB report read and output budget. "
                 "For a rubric item, narrow the selection with --trait. If one "
                 "request exceeds the budget, use a smaller request group or input.",
             )
@@ -372,33 +307,52 @@ def preview_prepared_request(
     pair_uid: str | None = None,
 ) -> PreparedRequestPreviewV1:
     """Prepare in a disposable store and expose selected screened artifacts."""
-    spec = load_run_spec(config)
-    decisions = (
+    origin = config.resolve()
+
+    def read_config(path: Path) -> object:
+        document = read_document(path)
+        if not isinstance(document, dict):
+            return document
+        fields = cast(dict[object, object], document)
+        execution = fields.get("execution")
+        if (
+            path == origin
+            and fields.get("provider") == "gemini"
+            and isinstance(execution, dict)
+            and cast(dict[object, object], execution).get("mode") == "batch_native"
+        ):
+            # The shared preparer reads and verifies the entire Batch. Stop
+            # here, before even following the root configuration's references.
+            raise LifecycleError(
+                "unsupported_capability",
+                "Gemini Developer Batch prepared inspection is disabled because "
+                "full Batch verification has no preview read bound. "
+                "Use the rendered templates preview for the prompt.",
+            )
+        return fields
+
+    spec = _load_run_spec(origin, document_reader=read_config)
+    if not (
         isinstance(spec, RunSpecV4)
         and (spec.provider, spec.endpoint) in _DECISIONS_ROUTES
-    )
-    if not (decisions or is_gemini_developer_batch(spec)):
+    ):
         raise LifecycleError(
             "unsupported_capability",
-            "Prepared request preview is available for Gemini Developer Batch and production V4 Decisions.",
+            "Prepared request preview is available for production V4 Decisions.",
         )
     if (
         spec.task_kind == "rubric"
         and (item_id is None or pair_uid is not None)
         or spec.task_kind == "pairwise"
-        and (
-            pair_uid is None
-            or item_id is not None
-            or trait_id is not None
-            and not isinstance(spec, RunSpecV4)
-        )
+        and (pair_uid is None or item_id is not None)
     ):
         raise ValueError("select item_id for rubric or an exact pair_uid for pairwise")
     try:
         with tempfile.TemporaryDirectory(
             prefix="judgmentllm-prepared-preview-"
         ) as temporary:
-            with prepare_preview_run(spec, store=temporary) as prepared:
+            prepared = prepare_preview_run(spec, store=temporary)
+            with prepared:
                 selection = _selected(prepared, item_id, trait_id, pair_uid)
                 first = next(selection, None)
                 if first is None:
@@ -408,14 +362,6 @@ def preview_prepared_request(
                 if prepared.manifest.capture == "minimal":
                     return PreparedRequestPreviewV1(availability="minimal_capture")
                 selection = chain((first,), selection)
-                if isinstance(prepared, DecisionsPreparedRun):
-                    wire_format = prepared.context().protocol
-                    entries = _decisions_entries(prepared, selection)
-                else:
-                    manifest = prepared.manifest
-                    assert isinstance(manifest, ExecutableRunManifestV15)
-                    wire_format = manifest.batch_context.protocol
-                    entries = _batch_entries(prepared, manifest, selection)
                 report = PreparedRequestPreviewV1(
                     availability="exact",
                     preparation_run_id=_PREVIEW_RUN_ID,
@@ -424,9 +370,11 @@ def preview_prepared_request(
                     model=spec.model,
                     mode=spec.execution.mode,
                     task_kind=spec.task_kind,
-                    wire_format=wire_format,
+                    wire_format=prepared.context().protocol,
                 )
-                artifacts = _bounded_artifacts(report, entries)
+                artifacts = _bounded_artifacts(
+                    report, _decisions_entries(prepared, selection)
+                )
                 if private_preview_content(report.model_dump()) or any(
                     private_preview_content(a.entry.model_dump()) for a in artifacts
                 ):
