@@ -105,6 +105,7 @@ def _command_name(args: Sequence[str]) -> str:
         and args[1]
         in {
             "prepare",
+            "crosswalk",
             "approve-anthropic-submit",
             "approve-gemini-submit",
             "approve-openai-submit",

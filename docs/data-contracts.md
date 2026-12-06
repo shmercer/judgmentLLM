@@ -1,5 +1,25 @@
 # Data contracts and scoring semantics
 
+## Prepared Batch occurrence crosswalk
+
+The [offline Batch crosswalk](native-batch.md#prepared-comparative-occurrence-crosswalk)
+has `crosswalk_version: 1`, `run_id`, `source_manifest_sha256` and
+`presentation_version`. Each row contains `pair_uid` (the scheduled occurrence
+ID), `pair_id`, `trait_id`, two ordered item-ID arrays (`original_order` and
+`presented_order`), `task_id`, `request_uid`, `attempt_id`, `attempt_number`,
+`shard_id` and `member_key`. All IDs are strings. Revision 2 interprets
+`essay_01` and `essay_02` as the first and second entries of `presented_order`.
+Revision 1 uses original item IDs on the wire.
+
+An intentional repeat has its own `pair_uid` even when the criterion and both
+orders match. Retries keep the original occurrence, task and request IDs. Join
+to normalized results by run and attempt ID or to Batch audit members by run
+and member key. Use IDs for joins across files. Rows follow committed Batch
+preparation order, with committed retry members after the originals.
+
+This is a new read-only output. Manifest, registry, normalized result and audit
+formats retain their existing versions.
+
 ## Historical full-snapshot path identity
 
 Sealed storage-schema-3 preparations using executable manifest 2 and RunSpec 2

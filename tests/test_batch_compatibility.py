@@ -25,6 +25,7 @@ from judgmentllm import (
     export_batch_provenance,
     export_run_provenance,
     export_run_results,
+    get_batch_crosswalk,
     get_batch_status,
     get_run,
     list_runs,
@@ -1191,6 +1192,9 @@ def test_genuine_pr2_v12_pairwise_preserves_both_posix_paths(
         writes = _block_v12_writes(inspection)
         assert get_run(run_id, store=root).task_kind == "pairwise"
         assert get_batch_status(directory).run_id == run_id
+        crosswalk = get_batch_crosswalk(directory)
+        assert crosswalk.source_manifest_sha256 == metadata["manifest_sha256"]
+        assert len(crosswalk.rows) == manifest.batch_member_count > 0
         with pytest.raises(LifecycleError, match="integrity"):
             list_runs(store=root)
         assert aliases == writes == []

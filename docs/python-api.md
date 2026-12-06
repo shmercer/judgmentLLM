@@ -1350,6 +1350,9 @@ qualification and served-tier evidence are documented in [service tiers](service
 
 `prepare_batch`, `submit_batch`, `get_batch_status`, `poll_batch`, `collect_batch`,
 `resume_batch`, `cancel_batch`, `stop_batch` and `export_batch_provenance` are public.
+`get_batch_crosswalk(run_id, *, store=None)` returns the version-1
+[prepared occurrence crosswalk](data-contracts.md#prepared-batch-occurrence-crosswalk)
+for sealed pairwise Batch runs. It reads locally and requires no execution context.
 Mutating/read-through controls have `a`-prefixed async variants. PR2 introduced the V2
 `mock/synthetic` consumer, `batch_native`, cache OFF; PR3 adds OpenAI as described below. Typed
 `BatchControlOptionsV1` bounds each invocation; `BatchMockOptions` supplies the

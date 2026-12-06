@@ -18,6 +18,7 @@ from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchDiagnosticV1,
     BatchMockOptions,
+    BatchOccurrenceCrosswalkV1,
     BatchRunStatusV1,
     GeminiBatchExecutionContextV1,
 )
@@ -247,6 +248,31 @@ def get_batch_status(
             run_id, store, allow_v12_posix_read=True
         )
     return _batch_status(identifier, root, allow_v12_posix_read=True)
+
+
+def get_batch_crosswalk(
+    run_id: str | Path, *, store: str | Path | None = None
+) -> BatchOccurrenceCrosswalkV1:
+    """Inspect sealed pairwise preparation and committed Batch members offline."""
+    from judgmentllm.preparation.batch_crosswalk import read_batch_crosswalk
+
+    with _errors():
+        identifier, root = resolve_run_for_inspection(
+            run_id, store, allow_v12_posix_read=True
+        )
+    with _errors(identifier, root), ReadOnlyRepository(root) as repository:
+        repository.connection.execute("BEGIN")
+        manifest = _load_manifest(
+            repository, identifier, unsealed=False, allow_v12_posix_read=True
+        )
+        if (
+            not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15)
+            or manifest.task_kind != "pairwise"
+        ):
+            raise LifecycleError(
+                "validation", "crosswalk requires a sealed pairwise Batch run"
+            )
+        return read_batch_crosswalk(repository, manifest)
 
 
 def _batch_status(

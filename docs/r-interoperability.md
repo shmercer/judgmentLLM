@@ -824,6 +824,13 @@ and error-only fixtures remain synthetic and offline. The wrapper deadline was
 lane and exercise source-process correctness on affected native platforms.
 [Native-batch contracts and qualification boundaries](native-batch.md)
 
+For prepared pairwise runs, read `batch crosswalk --json` with jsonlite before
+submission. Keep `pair_uid` and `trait_id` as character keys in the R schedule.
+Use `presented_order` for position aliases and the returned `attempt_id` or
+`member_key` to join later results or Batch audit evidence. Several committed
+attempts can refer to the same occurrence. The focused installed-console check
+reads the version-1 crosswalk at zero results with minimal capture.
+
 
 ## M5 PR3 OpenAI Batch acceptance
 
