@@ -92,9 +92,17 @@ def test_grouped_lifecycle_survives_independent_processes(
         )
     )
     for run in runs:
+        attempts = 2 if run["kind"] == "rubric" else 4
+        retry = run["retry_control"]
+        assert retry["status"] == "error" and retry["run_status"] == "partial"
+        assert retry["run_id"] == run["run_id"]
+        assert retry["error"]["category"] == "retry_account_unverified"
+        assert retry["error"]["retryable"] is False
+        assert retry["data"]["retry_operations"] == 0
+        assert retry["data"]["attempts"] == attempts
         records = list(read_results(run["canonical"]["files"][0]["path"]))
         assert records == list(read_results_csv(run["csv"]["files"][0]["path"]))
-        assert len(records) == (7 if run["kind"] == "rubric" else 13)
+        assert len(records) == attempts * 3
         assert Path(run["r"]["files"][0]["path"]).is_file()
         assert Path(run["provenance"]["manifest_path"]).is_file()
 
