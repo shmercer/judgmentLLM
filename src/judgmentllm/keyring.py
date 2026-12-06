@@ -187,7 +187,8 @@ def main(argv: list[str] | None = None) -> int:
             "Call judgmentllm batch directly for Anthropic study Batch admission."
         )
     if command[:2] == ["batch", "approve-openai-submit"] or any(
-        a.split("=", 1)[0] == "--openai-study-seal" for a in command
+        a.split("=", 1)[0] in ("--openai-study-seal", "--openai-keyring-seal")
+        for a in command
     ):
         parser.error(
             "Call judgmentllm batch directly for OpenAI study Batch admission."

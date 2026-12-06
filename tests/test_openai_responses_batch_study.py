@@ -81,7 +81,9 @@ def cli(
     study: bool = False,
     key: str = "synthetic-batch-key",
     cut: str = "",
+    keyring: bool = False,
     error_category: str | None = None,
+    error_message: str | None = None,
 ) -> dict[str, Any]:
     wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
     python = wheel or sys.executable
@@ -105,10 +107,13 @@ def cli(
         environment.update(
             JUDGMENTLLM_TEST_OPENAI_STUDY="1",
             JUDGMENTLLM_TEST_OPENAI_CUT=cut,
-            OPENAI_API_KEY=key,
             OPENAI_PROJECT_ID="synthetic-project-must-be-omitted",
             OPENAI_ORG_ID="synthetic-organization-must-be-omitted",
         )
+        if keyring:
+            environment["JUDGMENTLLM_TEST_OPENAI_KEYRING"] = "1"
+        else:
+            environment["OPENAI_API_KEY"] = key
     process = subprocess.run(
         [
             python,
@@ -152,6 +157,8 @@ def cli(
     if error_category is not None:
         assert envelope["status"] == "error"
         assert envelope["error"]["category"] == error_category
+    if error_message is not None:
+        assert envelope["error"]["message"] == error_message
     for line in process.stderr.splitlines():
         diagnostic = json.loads(line)
         assert diagnostic["schema_version"] == 1
@@ -166,12 +173,13 @@ def approval(
     members: int = 1,
     input_bytes: int = 20_000,
     tokens: int = 4096,
+    selector: str = "OPENAI_API_KEY",
 ) -> tuple[str, ...]:
     return (
         "--manifest-sha256",
         seal,
         "--credential-selector",
-        "OPENAI_API_KEY",
+        selector,
         "--expires-at",
         (expires_at or (datetime.now(UTC) + timedelta(hours=1))).isoformat(),
         "--max-members",
@@ -528,6 +536,7 @@ def small_study(
     native: bool = True,
     capture: str = "full",
     responses: int = 1,
+    keyring: bool = False,
 ) -> tuple[Service, tuple[str, ...], str]:
     spec = specification(root, responses=responses, capture=capture).model_dump(
         mode="json"
@@ -540,12 +549,278 @@ def small_study(
     store = root / "store"
     store.mkdir(mode=0o700)
     scope = ("--run", "001", "--store", str(store))
-    cli(root, "batch", "prepare", *scope, "--config", str(config), study=True)
+    cli(
+        root,
+        "batch",
+        "prepare",
+        *scope,
+        "--config",
+        str(config),
+        study=True,
+        keyring=keyring,
+    )
     service = Service(root / "service.sqlite")
     service.configure(store, load_run_spec(config))
     with ReadOnlyRepository(store) as repository:
         seal = repository.get_manifest("001").artifact.sha256
     return service, scope, seal
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux keyring approval")
+def test_installed_keyring_collects_only_the_original_receipt(tmp_path: Path) -> None:
+    pytest.importorskip("secretstorage")
+    service, scope, seal = small_study(tmp_path, keyring=True)
+    expiry = datetime(2500, 1, 1, tzinfo=UTC)
+    sealed = (*scope, "--openai-keyring-seal", seal)
+    environment_seal = ("--openai-study-seal", seal)
+
+    def invoke(operation: str, *args: str, exit_code: int = 0, cut: str = "") -> Any:
+        return cli(
+            tmp_path,
+            "batch",
+            operation,
+            *args,
+            study=True,
+            keyring=True,
+            exit_code=exit_code,
+            cut=cut,
+        )
+
+    for denied in (
+        (*scope, *approval(seal, selector="provider=gemini")),
+        (*scope, *approval("0" * 64, selector="provider=openai")),
+        (*scope, *approval(seal, input_bytes=1, selector="provider=openai")),
+    ):
+        invoke("approve-openai-submit", *denied, exit_code=2)
+    invoke("submit", *sealed, exit_code=2)
+    assert service.events() == []
+    for case in ("missing", "locked"):
+        service.set("keyring_case", case)
+        invoke(
+            "approve-openai-submit",
+            *scope,
+            *approval(seal, selector="provider=openai"),
+            exit_code=2,
+        )
+    assert (
+        service.events()
+        == [("KEYRING", name) for name in ("GetId", "GetNameOwner", "SearchItems")] * 2
+    )
+
+    service.set("keyring_case", "original")
+    invoke(
+        "approve-openai-submit",
+        *scope,
+        *approval(seal, selector="provider=openai", expires_at=expiry),
+    )
+    before = service.events()
+    assert before.count(("KEYRING", "GetSecret")) == 1
+    assert all(method == "KEYRING" for method, _ in before)
+    for denied in (
+        scope,
+        (*scope, *environment_seal),
+        (*sealed, *environment_seal),
+        (*scope, "--openai-keyring-seal", "0" * 64),
+    ):
+        invoke("submit", *denied, exit_code=2)
+    assert service.events() == before
+    invoke("submit", *sealed, cut="create_receipt", exit_code=77)
+    store = tmp_path / "store"
+    with ReadOnlyRepository(store) as repo:
+        run = repo.run_directory("001")
+        receipt_path = next(
+            path
+            for path in (run / "batch/operations").glob("*.json")
+            if json.loads(path.read_bytes())["remote_id"] == "batch_1"
+        )
+        original = receipt_path.read_bytes()
+        grant = json.loads((run / "batch/openai-study-approval.json").read_bytes())
+        assert grant["selector"] == "provider=openai"
+        assert grant["item"]["owner"] == ":1.7"
+    assert get_batch_status("001", store=store).batch.accepted_jobs == 0
+
+    before = service.events()
+    invoke("submit", *sealed, exit_code=2)
+    invoke("collect", *sealed, "--wait", cut="expired", exit_code=2)
+    detached = receipt_path.with_suffix(".detached")
+    receipt_path.rename(detached)
+    invoke("resume", *sealed, exit_code=2)
+    detached.rename(receipt_path)
+    assert service.events() == before
+    for case, expected in (
+        ("new_bus", ("GetId", "GetNameOwner")),
+        ("new_owner", ("GetId", "GetNameOwner")),
+        ("new_item", ("GetId", "GetNameOwner", "Label", "Created")),
+        ("new_selector", ("GetId", "GetNameOwner", "Label", "Created", "Attributes")),
+        (
+            "locked",
+            ("GetId", "GetNameOwner", "Label", "Created", "Attributes", "Locked"),
+        ),
+        ("missing", ("GetId", "GetNameOwner", "Label")),
+    ):
+        service.set("keyring_case", case)
+        before = service.events()
+        invoke("collect", *sealed, "--wait", exit_code=2)
+        assert service.events()[len(before) :] == [
+            ("KEYRING", name) for name in expected
+        ]
+        assert receipt_path.read_bytes() == original
+    service.set("keyring_case", "new_key")
+    before = service.events()
+    invoke("collect", *sealed, "--wait", exit_code=2)
+    after = service.events()[len(before) :]
+    assert ("KEYRING", "GetSecret") in after
+    assert all(method == "KEYRING" for method, _ in after)
+
+    service.set("keyring_case", "original")
+    status = invoke(
+        "collect", *sealed, "--wait", cut="expire_after_metadata", exit_code=3
+    )
+    assert (
+        status["batch"]["accepted_jobs"] == 1 and status["batch"]["recovery_required"]
+    )
+    assert ("GET", "/v1/files/file-output_1") in service.events()
+    assert ("GET", "/v1/files/file-output_1/content") not in service.events()
+
+    status = invoke("resume", *sealed, exit_code=3)
+    assert status["batch"]["recovery_required"]
+    status = invoke("resume", *sealed)
+    assert not status["batch"]["recovery_required"]
+    assert receipt_path.read_bytes() == original
+    traffic = [
+        (method, path) for method, path in service.events() if method != "KEYRING"
+    ]
+    assert [event for event in traffic if event[0] == "POST"] == [
+        ("POST", "/v1/files"),
+        ("POST", "/v1/batches"),
+    ]
+    assert ("GET", "/v1/batches/batch_1") in traffic
+    assert ("GET", "/v1/files/file-output_1/content") in traffic
+    assert ("GET", "/v1/batches") not in traffic
+    with service.connect() as db:
+        assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
+    assert diagnostic_records(store, "file_content")
+    report = cli(tmp_path, "results", "provenance", *scope)
+    controls = companion(report, "controls.jsonl").read_bytes()
+    for private in (grant["nonce"], grant["key_mac"], grant["item"]["path"]):
+        assert private.encode() not in controls
+    assert (tmp_path / "sdk.log").is_file()
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            for secret in (b"synthetic-batch-key", b"synthetic-replacement-key"):
+                assert secret not in data
+                assert bytes_digest(secret).encode() not in data
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux keyring approval")
+@pytest.mark.parametrize(
+    ("cut", "projected_id"),
+    [("create_receipt", "batch_conflicting"), ("", "batch_conflicting"), ("", None)],
+)
+def test_installed_keyring_rejects_invalid_batch_projection(
+    tmp_path: Path, cut: str, projected_id: str | None
+) -> None:
+    pytest.importorskip("secretstorage")
+    service, scope, seal = small_study(tmp_path, keyring=True)
+    sealed = (*scope, "--openai-keyring-seal", seal)
+    cli(
+        tmp_path,
+        "batch",
+        "approve-openai-submit",
+        *scope,
+        *approval(seal, selector="provider=openai"),
+        study=True,
+        keyring=True,
+    )
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *sealed,
+        study=True,
+        keyring=True,
+        cut=cut,
+        exit_code=77 if cut else 0,
+    )
+    store = tmp_path / "store"
+    with Repository(store) as repo:
+        (submission,) = repo.connection.execute(
+            "SELECT submission_id,certainty FROM submissions WHERE run_id='001'"
+        )
+        assert submission["certainty"] == ("unknown" if cut else "accepted")
+        receipt = (
+            repo.run_directory("001")
+            / "batch/operations"
+            / f"{submission['submission_id']}.json"
+        )
+        original = receipt.read_bytes()
+        assert json.loads(original)["remote_id"] == "batch_1"
+        assert (
+            repo.connection.execute(
+                "UPDATE batches SET remote_id=? WHERE run_id='001'", (projected_id,)
+            ).rowcount
+            == 1
+        )
+
+    before = service.events()
+    for operation, *flags in (
+        ("collect",),
+        ("collect", "--wait"),
+        ("status", "--refresh"),
+        ("resume",),
+    ):
+        cli(
+            tmp_path,
+            "batch",
+            operation,
+            *sealed,
+            *flags,
+            study=True,
+            keyring=True,
+            exit_code=1,
+            error_message="durable run integrity or storage operation failed",
+        )
+        assert service.events() == before
+        assert receipt.read_bytes() == original
+
+    with ReadOnlyRepository(store) as repo:
+        assert (
+            repo.connection.execute(
+                "SELECT remote_id FROM batches WHERE run_id='001'"
+            ).fetchone()[0]
+            == projected_id
+        )
+    assert get_batch_status("001", store=store).batch.accepted_jobs == int(not cut)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux keyring approval")
+@pytest.mark.parametrize("lost", ["lose_upload_ack", "lose_create_ack"])
+def test_installed_keyring_stops_on_uncertain_acceptance(
+    tmp_path: Path, lost: str
+) -> None:
+    pytest.importorskip("secretstorage")
+    service, scope, seal = small_study(tmp_path, keyring=True)
+    sealed = (*scope, "--openai-keyring-seal", seal)
+    cli(
+        tmp_path,
+        "batch",
+        "approve-openai-submit",
+        *scope,
+        *approval(seal, selector="provider=openai"),
+        study=True,
+        keyring=True,
+    )
+    service.set(lost, True)
+    cli(tmp_path, "batch", "submit", *sealed, study=True, keyring=True, exit_code=3)
+    before = service.events()
+    assert before.count(("POST", "/v1/files")) == 1
+    assert before.count(("POST", "/v1/batches")) == (lost == "lose_create_ack")
+    for operation in ("resume", "submit"):
+        cli(
+            tmp_path, "batch", operation, *sealed, study=True, keyring=True, exit_code=2
+        )
+    assert service.events() == before
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
@@ -579,6 +854,17 @@ def test_installed_study_admission_denies_before_upload(tmp_path: Path) -> None:
         study=True,
     )
     assert service.events() == [("LOOKUP", "openai")]
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        "--openai-keyring-seal",
+        seal,
+        study=True,
+        keyring=True,
+        exit_code=2,
+    )
     cli(tmp_path, "batch", "submit", *scope, study=True, exit_code=2)
     cli(tmp_path, "batch", "submit", *sealed, study=True, cut="expired", exit_code=2)
     with ReadOnlyRepository(tmp_path / "store") as repository:

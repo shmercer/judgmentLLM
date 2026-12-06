@@ -848,6 +848,62 @@ previously prepared retry shards. Existing receipts retain their recovery semant
 [Response headers](https://developers.openai.com/api/reference/overview/#debugging-requests) ·
 [Project key metadata](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/projects/subresources/api_keys/methods/retrieve/)
 
+#### OpenAI Responses local keyring handoff
+
+[Issue #140](https://github.com/shmercer/judgmentLLM/issues/140) adds a distinct
+local credential source for that same one-shard, cache-OFF Responses study route.
+The [installed console](cli-spec.md#openai-responses-local-keyring-handoff)
+records the original Secret Service bus ID, unique service owner, item path and
+creation timestamp in a private approval. Its keyed verifier binds the exact
+selected bearer to the source and existing run scope. The approval and sender
+commitments use the existing private store. Audit exports omit the approval,
+keyring identity, nonce and verifier. Screened OpenAI diagnostics and eligible
+private acknowledgments retain the existing capture policy.
+
+The selection uses the existing in-process encrypted Secret Service exchange
+with a single ceiling of ten seconds, shortened by the invocation budget and
+approval expiry. Continuation checks the original service identity before
+accessing the item and addresses the original item under that unique owner.
+A locked or missing item ends the call locally. Changed metadata fails before
+secret retrieval, and changed key bytes fail the verifier before provider
+traffic. The runner uses the existing desktop-session permissions and trusts
+the owner-controlled code, store and desktop session. Recovery across
+desktop-session or service replacement is outside this handoff.
+
+The first explicit submit can forward one upload and one create. A subsequent
+collection, status refresh or resume verifies the original sender, upload and
+create receipts and persisted job binding before key retrieval. A conflicting
+batch job ID or a missing batch job ID after local acceptance fails that check.
+If acceptance is still pending locally, a fresh process can project the
+retained create receipt and then read that job. A missing create receipt,
+including a lost acknowledgment after provider acceptance, leaves acceptance
+unresolved. The keyring lane stops locally in that case, with no listing,
+repeated mutation or automatic retry. The environment-bound lane retains its
+original reconciliation rules. Each request through either approval checks
+expiry immediately before forwarding.
+
+A later exact campaign needs an independently reviewed approval packet that
+records the following details before credential lookup or provider dispatch.
+
+- Approved revision, original run ID, private store, manifest SHA-256, case and
+  input scope, provider, exact model and endpoint, and original job count.
+- Account or project selected by the owner, credential route and selector, and
+  the required original desktop session for the local keyring path.
+- Enforced member count, upload bytes, explicit per-member output tokens,
+  expiry with offset, and collection byte, row, time, poll and I/O limits.
+  Record the separate estimated tokens and spend and the approved operational
+  budget. Local request bounds provide no provider billing guarantee.
+- Capture mode, private evidence retention and cleanup, and stop conditions
+  for mismatch, expiry, budget exhaustion or uncertain acceptance.
+
+Gemini Developer keeps its dedicated V16 keyring approval and original-receipt
+controls. The OpenAI handoff has offline installed-console evidence using a
+synthetic Secret Service connection and synthetic SDK transport. Anthropic can
+reuse the bounded in-process resolver pattern and private approval and receipt
+checks after a separate review of its Messages scope and credential binding.
+Its installed production gate continues to refuse remote controls. Offline
+preparation and inspection remain available. [Anthropic Batch policy](native-batch.md#submission-cancellation-and-recovery)
+
 ## Gemini Developer Batch offline preparation (M5 PR5)
 
 RunSpec V3 with Gemini Developer `models.generate_content` and `batch_native`

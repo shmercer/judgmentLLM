@@ -788,6 +788,31 @@ historical generic runs. The approval allows only the original study job.
 Existing accepted receipts can still be recovered through the ordinary controls
 or the original sealed controls where applicable. [Admission and account evidence](native-batch.md#openai-responses-study-approval)
 
+#### OpenAI Responses local keyring handoff
+
+On Linux, the same approval command accepts `--credential-selector provider=openai`
+for one unlocked GNOME Secret Service item with that attribute. Use the
+installed CLI with the OpenAI runtime and the existing locked Secret Service
+runtime (Jeepney 0.9.0 and SecretStorage 3.5.0, also shipped by the
+`gemini-batch-keyring` extra). Launch the installed console directly in the
+approved desktop session with `OPENAI_API_KEY` absent. The selector is metadata
+and can be passed as an argument. The key stays in the invoking runner's memory
+and is passed directly to the SDK.
+
+Use the same approval arguments above with `--credential-selector provider=openai`.
+Use `--openai-keyring-seal SHA256` for the one explicit submit and for
+`status --refresh`, `collect` (including `--wait`) or `resume`. The
+`--openai-study-seal` flag selects the existing environment-bound path. Local
+status and exports remain credential-free. The generic keyring launcher
+rejects both OpenAI approval and sealed controls.
+
+A fresh process in the original desktop session can project a retained create
+receipt and read the original job. A different service, different item, or
+locked or missing item ends the invocation locally. A consumed submit or
+missing original create receipt also ends the invocation locally. Every provider
+request, including a collection read, requires the exact approval to be current.
+See the [scope and approval packet](native-batch.md#openai-responses-local-keyring-handoff).
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission
