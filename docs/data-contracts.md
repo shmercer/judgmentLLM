@@ -92,8 +92,9 @@ The schedule includes unsubmitted work and is identical across result cuts
 of the same run. Export verifies the saved presentation source binding and
 matches its complete ordered projection to the sealed original receipts and
 request and attempt membership. It repeats these checks before returning a
-previously published bundle from the same cut. The original input files are
-unnecessary for this read. The occurrence-enabled export fails if the required
+previously published bundle from the same cut. This read uses the presentation
+index and sealed receipts without scanning the response index or opening the
+original input files. The occurrence-enabled export fails if the required
 sealed evidence is absent or inconsistent. Use the published manifest's file
 identities when reopening a saved bundle. Export only reads run state and
 publishes local audit artifacts.

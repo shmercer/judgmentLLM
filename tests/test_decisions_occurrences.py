@@ -335,18 +335,26 @@ def test_installed_decisions_occurrences_reject_different_sealed_projection(
     assert failed["error"]["category"] == "execution"
 
 
+@pytest.mark.parametrize("fault", ["missing", "mutated"])
 def test_installed_decisions_occurrences_require_saved_source_binding(
-    tmp_path: Path,
+    tmp_path: Path, fault: str
 ) -> None:
     _prepare(tmp_path)
     with Repository(tmp_path / "store") as repository:
         # Leave the indexed structure and transport receipts intact.
-        repository.connection.execute("PRAGMA foreign_keys=OFF")
-        with _without_trigger(repository, "sources_frozen_delete"):
-            repository.connection.execute(
-                "DELETE FROM sources WHERE run_id=? AND role='pair_presentations'",
-                ("001",),
-            )
+        if fault == "missing":
+            repository.connection.execute("PRAGMA foreign_keys=OFF")
+            with _without_trigger(repository, "sources_frozen_delete"):
+                repository.connection.execute(
+                    "DELETE FROM sources WHERE run_id=? AND role='pair_presentations'",
+                    ("001",),
+                )
+        else:
+            with _without_trigger(repository, "sources_frozen_update"):
+                repository.connection.execute(
+                    "UPDATE sources SET byte_length=byte_length+1 WHERE run_id=? AND role='pair_presentations'",
+                    ("001",),
+                )
     _console(tmp_path, *_PROVENANCE)
     failed = _console(tmp_path, *_PROVENANCE, "--include-occurrences", ok=False)
     assert failed["error"]["category"] == "execution"
@@ -373,6 +381,29 @@ def test_installed_decisions_occurrences_revalidate_cached_cut(tmp_path: Path) -
     assert failed["error"]["category"] == "execution"
     assert json.loads(path.read_bytes()) == cached
     assert _console(tmp_path, *_PROVENANCE)["data"]["manifest"] == legacy
+
+
+def test_installed_decisions_cached_cut_tolerates_missing_unused_response(
+    tmp_path: Path,
+) -> None:
+    config, directory = _prepare(tmp_path)
+    child = run_child(tmp_path / "store", config, "after_result")
+    assert child.returncode == 73, (child.stdout, child.stderr)
+    cached, path, files = _read_cut(tmp_path, directory)
+    assert cached["result_high_water_mark"] == 2
+    assert {
+        item
+        for row in _lines(files["occurrences.jsonl"])
+        for item in row["pair"]["original_order"]
+    } == set(_ORIGINAL)
+    with Repository(tmp_path / "store") as repository:
+        with _without_trigger(repository, "input_records_no_delete"):
+            deleted = repository.connection.execute(
+                "DELETE FROM input_records WHERE run_id=? AND record_kind='response' AND record_id=?",
+                ("001", "000"),
+            )
+            assert deleted.rowcount == 1
+    assert _read_cut(tmp_path, directory) == (cached, path, files)
 
 
 @pytest.mark.parametrize("case", ["missing", "swapped", "duplicate"])

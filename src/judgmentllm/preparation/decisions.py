@@ -182,10 +182,16 @@ def iter_sealed_presentations(
     repository: Repository, manifest: ExecutableRunManifestV8
 ) -> Iterator[PreparedPairPresentationV1]:
     """Project the canonical presentation index from the saved registry binding."""
-    from judgmentllm.preparation import _verify_metadata  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.preparation import _verify_source_metadata  # pyright: ignore[reportPrivateUsage]
 
-    _verify_metadata(repository, manifest)
     commitment = next(s for s in manifest.sources if s.role == "pair_presentations")
+    try:
+        registered = repository.get_source(manifest.run_id, commitment.source_id)
+    except NotFoundError:
+        raise PreparationError(
+            "presentation source is missing from the registry"
+        ) from None
+    _verify_source_metadata(registered, commitment)
     for ordinal, index in enumerate(iter_presentations(repository, manifest.run_id)):
         source = PairPresentationInputV1.model_validate_json(index.structure_json)
         if (
