@@ -4,6 +4,7 @@ import json
 import os
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -11,10 +12,22 @@ import httpx2
 import judgmentllm
 import judgmentllm.preparation as preparation
 from judgmentllm.execution.session import ExecutionSession
+from judgmentllm.providers import openai_decisions
 
 ROOT = Path(os.environ["DECISIONS_FIXTURE_ROOT"])
 (ROOT / "import-origin.txt").write_text(str(Path(judgmentllm.__file__).resolve()))
+FORWARDING = ROOT / "forwarding.jsonl"
 CANARY = "UNSAFE_WIRE_CANARY"
+CHOICE_CONFIDENCE = os.environ.get("DECISIONS_FIXTURE_CHOICE_CONFIDENCE") == "1"
+
+
+def offline_credentials(_provider: str) -> SimpleNamespace:
+    assert "OPENAI_API_KEY" not in os.environ
+    return SimpleNamespace(_api_key=lambda: "offline-sdk-placeholder")
+
+
+if CHOICE_CONFIDENCE:
+    openai_decisions._resolve_credentials = offline_credentials  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
 
 
 def forbidden(*_args: Any, **_kwargs: Any) -> Any:
@@ -26,7 +39,7 @@ socket.create_connection = forbidden
 
 
 def respond(request: httpx2.Request) -> httpx2.Response:
-    with (ROOT / "forwarding.jsonl").open("a") as stream:
+    with FORWARDING.open("a") as stream:
         stream.write(json.dumps({"path": request.url.path}) + "\n")
     body = json.loads(request.content)
     answers: list[dict[str, Any]] = []
@@ -57,6 +70,23 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             )
         if os.environ.get("DECISIONS_FIXTURE_FILTER") == "1" and index == 1:
             answer["unsafe"] = CANARY
+        if CHOICE_CONFIDENCE:
+            winner_is_first = body["input"].startswith("essay_01:\nSynthetic source 1.")
+            winner = "essay_01" if winner_is_first else "essay_02"
+            answer["choice"] = "invalid_alias" if index == 4 else winner
+            # Supply the winner even when its probability is smaller. Reverse
+            # wire entries to exercise alias-based ordering in the companion.
+            for p in answer["probabilities"]:
+                p["probability"] = (
+                    (0.1 if index == 3 else 0.2) if p["value"] == winner else 0.8
+                )
+            answer["probabilities"].reverse()
+            if index == 1:
+                answer["confidence"] = None
+            elif index != 2:
+                del answer["confidence"]
+            if index == 5:
+                answer["unsafe"] = CANARY
         answers.append(answer)
     if os.environ.get("DECISIONS_FIXTURE_FILTER") == "1":
         answers.insert(1, {"name": CANARY, "type": "refusal"})
@@ -78,11 +108,17 @@ def respond(request: httpx2.Request) -> httpx2.Response:
 
 httpx2.AsyncHTTPTransport = lambda **_kwargs: httpx2.MockTransport(respond)  # type: ignore[assignment]
 _original_checkpoint = ExecutionSession.checkpoint
+_seen_checkpoints = 0
 
 
 def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
+    global _seen_checkpoints
     if stage == os.environ.get("DECISIONS_FIXTURE_CRASH"):
-        os._exit(79)
+        _seen_checkpoints += 1
+        if _seen_checkpoints == int(
+            os.environ.get("DECISIONS_FIXTURE_CRASH_ON_OCCURRENCE", "1")
+        ):
+            os._exit(79)
     _original_checkpoint(self, stage, *args)
 
 

@@ -96,10 +96,24 @@ forwarding or usage fact. An invalid member cannot become valid because its
 unsafe field was removed. Internal replay artifacts appear in physical provenance
 and are not labeled original raw responses.
 
-Minimal capture retains only hashes and safe findings/attribution, without answer
-payloads. Lost uncommitted answers remain unresolved. Neither a hash, process
-restart nor a timeout authorizes another assessment request. Explicit failed-task
-retries create new physical attempts with original question keys and ancestry.
+Minimal capture retains hashes and safe findings/attribution, without raw or
+replay answer payloads. Lost uncommitted answers remain unresolved. Neither a
+hash, process restart nor a timeout authorizes another assessment request.
+Explicit failed-task retries create new physical attempts with original
+question keys and ancestry.
+
+An otherwise valid comparative Choice with omitted or null confidence remains
+`invalid` with `invalid_output` in canonical results. In full and minimal capture,
+the committed question's optional `answer.choice_evidence` records
+`choice_evidence_version: 1`, the supplied `winner_id` mapped through the
+committed aliases, two `probabilities` in `question.pair.presented_order`,
+`confidence: null`, and `confidence_state` of `omitted` or `null`. The same
+question row gives original order, answer ordinal, physical attempt identity,
+and observation ID. Evidence requires a uniquely attributed Choice with a
+recognized winner and a complete distribution that passes the committed
+probability tolerance. The evidence is absent on other rows, including valid
+Choices, whose canonical values retain their existing semantics. Full-capture
+filtered replay preserves this audit evidence across recovery.
 
 `export_decisions_provenance` returns report/manifest 2 for production, declaring
 question rows 1 and physical rows 2. Physical JSONL and JSON-cell CSV distinguish
