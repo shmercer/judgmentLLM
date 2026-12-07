@@ -87,20 +87,24 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
             "OpenAI Batch native output requires exact "
             "gpt-6-luna or gpt-6.1-terra Responses with openai.responses.text.format"
         )
-    if is_native_comparative(spec) and (
-        spec.allow_ties
-        or spec.execution.explanations
-        or spec.execution.grouping != "independent"
-        or spec.execution.cache_policy != "off"
-        or (
-            spec.generation is not None
-            and spec.generation.model_dump().keys() - {"max_output_tokens"}
-        )
-    ):
-        raise ValueError(
-            "OpenAI native comparative Batch requires independent forced choices, "
-            "cache OFF, no explanations and default generation controls"
-        )
+    if is_native_comparative(spec):
+        if (
+            spec.allow_ties
+            or spec.execution.explanations
+            or spec.execution.grouping != "independent"
+            or spec.execution.cache_policy != "off"
+        ):
+            raise ValueError(
+                "OpenAI native comparative Batch requires independent forced choices, "
+                "cache OFF and explanations disabled"
+            )
+        if spec.generation is not None and (
+            spec.generation.temperature is not None or spec.generation.top_p is not None
+        ):
+            raise ValueError(
+                "OpenAI native comparative Batch requires generation.temperature "
+                "and generation.top_p to be omitted"
+            )
     if spec.prompt.structured_output == "auto" and spec.strict_capabilities:
         raise ValueError(
             "OpenAI Batch strict auto requires serving capability evidence"
