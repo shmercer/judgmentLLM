@@ -876,8 +876,9 @@ control channel. Check the run ID, the original seal and the
 then verify exact file bytes and stream rows with `jsonlite::stream_in()`.
 When importing a saved Batch audit, pass its `--bundle-id` and compare the
 returned audit identity and cut before joining results by attempt ID.
-The local installed fixture streams an oversized, 18,000-member synthetic
-crosswalk at a saved zero-result cut with source files removed.
+The installed regression streams an oversized synthetic crosswalk (over 8 MiB
+across at least three R pages) at a saved zero-result cut with source files
+removed. It checks the file-backed contract, not large-run preparation speed.
 
 
 ## M5 PR3 OpenAI Batch acceptance
