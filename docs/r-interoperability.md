@@ -958,7 +958,11 @@ Read `templates preview --prepared --json` with
 `payload_text` for byte comparison. Parse it separately for display of the
 provider request and native schema or questions. Keep IDs and category labels
 as character strings, preserve ordered arrays, and use Decisions' committed
-scale mappings and presented orientation. Gemini Developer Batch
+scale mappings and presented orientation. For Terra OpenAI Responses native
+Batch, `prompt_text` is the committed prompt and the parsed body contains
+`text$format$schema`. Keep its property order, the ordered traits and exemplar
+IDs, and the `batch_member` identity when comparing with a local preparation
+using run ID `preview`. Gemini Developer Batch
 `--prepared` returns exit 2 with `unsupported_capability` and empty `data` because
 full Batch verification has no preview read bound. The rendered prompt command
 is available for that route. [CLI contract](cli-spec.md#offline-prepared-request-preview)

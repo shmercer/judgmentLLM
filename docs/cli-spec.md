@@ -8,8 +8,9 @@ judgmentllm templates preview --config FILE --item-id 001 --trait 02 --prepared 
 judgmentllm templates preview --config FILE --pair-uid PRESENTED_UID --prepared --json
 ```
 
-The first command returns the rendered display. For supported Decisions routes,
-`--prepared` returns the [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
+The first command returns the rendered display. For supported Decisions and
+Terra Batch routes, `--prepared` returns the
+[versioned artifact view](data-contracts.md#prepared-request-preview-v1)
 through the existing JSON control envelope. It prepares locally in a temporary
 store, reads the committed initial artifacts, and removes the store when done.
 It performs no credential lookup or provider operation.
@@ -31,6 +32,29 @@ partition exceeds the budget, use a smaller request group or input. OpenAI
 Decisions also returns exit 2 with the incompatible setting for local rejections
 of `strict_capabilities`, `execution.tier`, or score levels outside the
 supported range.
+
+The Terra slice supports RunSpec V3 with `openai`, `responses`,
+`gpt-6.1-terra`, `batch_native`, and direct rubric scoring through
+`openai.responses.text.format` with `structured_output: native`. It uses the
+installed OpenAI SDK 3.42.1 version check and the ordinary Batch preparation
+guards. The scope is cache OFF, no requested tier, and a built-in or simple
+template. Grouping, exemplars, output order and generation settings follow the
+validated configuration. OpenAI comparative Batch, other models and endpoints,
+and explicit cache preparation are outside this view.
+
+Prepared inspection bounds the root document at 16 MiB and bounds YAML
+expansion. Terra further limits the combined configuration, reference,
+template and response source files to 1 MiB, and the full local plan to
+64 physical requests and 768 logical rubric tasks. Terra also requires
+`prompt.limits.max_output_bytes` of at most 16 MiB. Preparation stops before
+rendering if those limits fail. As members are compiled, preparation checks a
+16 MiB cumulative budget for prompts, bodies and framed rows before storing
+each member. The existing 16 MiB report budget applies separately before the
+selected reads and includes output for the prompt text. The source and
+preparation limits apply to the whole run even when selecting one trait.
+Over-budget inputs return `validation` with exit 2. Use a smaller review
+configuration or source file for whole-run limits and `--trait` to narrow a
+report selection.
 
 The Gemini Developer Batch rendered view uses its Batch renderer, with
 `gemini_batch_preview_version: 1`, `availability` and `text` in JSON. The

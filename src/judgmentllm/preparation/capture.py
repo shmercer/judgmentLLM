@@ -35,6 +35,7 @@ from judgmentllm.preparation.freezing import (
     FileSignature,
     HashingReader,
     PreparationError,
+    PreparationLimitError,
     chunks,
     hash_stream,
     require_signature,
@@ -90,6 +91,7 @@ class SourceBuilder:
         checkpoint: Callable[[str, str | None], None],
         memory_source: Callable[[Path], tuple[bytes, FileSignature, str]],
         record_reader: RecordReader,
+        source_byte_budget: int | None = None,
     ) -> None:
         self._checkpoint = checkpoint
         self._memory_source = memory_source
@@ -103,6 +105,7 @@ class SourceBuilder:
         self.sources: list[_Frozen] = []
         self.initial_root: tuple[FileSignature, str] | None = None
         self.discovered: dict[str, tuple[FileSignature, str]] = {}
+        self.source_byte_budget = source_byte_budget
 
     def freeze(
         self,
@@ -114,23 +117,30 @@ class SourceBuilder:
         path = path.absolute()
         ordinal = len(self.sources)
         source_id = stable_id("source", role, ordinal, str(path))
+        remaining = self.source_byte_budget
+        if remaining is not None and signature(path).size > remaining:
+            raise PreparationLimitError("Source exceeds its byte bound.")
         self._checkpoint("source_open", source_id)
         with path.open("rb") as stream:
             generation = signature(path, stream)
+            if remaining is not None and generation.size > remaining:
+                raise PreparationLimitError("Source exceeds its byte bound.")
             if initial is not None and generation != initial[0]:
                 raise PreparationError("source generation changed during discovery")
             if self.capture == "full":
                 stage = self.stack.enter_context(
-                    self.store.staged_stream(chunks(stream))
+                    self.store.staged_stream(chunks(stream, max_bytes=remaining))
                 )
                 digest, length = stage.identity.sha256, stage.identity.byte_length
             else:
                 stage = None
-                digest, length = hash_stream(stream)
+                digest, length = hash_stream(stream, max_bytes=remaining)
             self._checkpoint("source_copied", source_id)
             require_signature(path, generation, stream)
         if initial is not None and digest != initial[1]:
             raise PreparationError("source content changed during discovery")
+        if remaining is not None:
+            self.source_byte_budget = remaining - length
         self._checkpoint("independent_hash", source_id)
         verify_original(path, generation, digest, length)
         if stage is not None:
@@ -221,7 +231,13 @@ class SourceBuilder:
             owner_token=self.owner_token,
         )
 
-    def index(self, spec: InputSpec, kind: Literal["response", "pair"]) -> None:
+    def index(
+        self,
+        spec: InputSpec,
+        kind: Literal["response", "pair"],
+        *,
+        max_records: int | None = None,
+    ) -> None:
         frozen = self.freeze(spec.path, kind, cast(SourceFormat, spec.format))
         self.register(frozen)
         source = frozen.commitment
@@ -230,10 +246,19 @@ class SourceBuilder:
         with path.open("rb") as stream:
             if frozen.stage is None:
                 require_signature(path, source.generation, stream)
-            scanner = HashingReader(stream)
+            scanner = HashingReader(
+                stream,
+                max_bytes=source.byte_length
+                if self.source_byte_budget is not None
+                else None,
+            )
             for ordinal, located in enumerate(
                 iter_records(cast(BinaryIO, scanner), spec, kind=kind)
             ):
+                if max_records is not None and ordinal >= max_records:
+                    raise PreparationLimitError(
+                        "Prepared preview allows up to 64 requests and 768 rubric tasks."
+                    )
                 record = located.record
                 structure = "{}"
                 if isinstance(record, PairTask):
@@ -284,7 +309,9 @@ class SourceBuilder:
                 )
             if frozen.stage is None:
                 require_signature(path, source.generation, stream)
-            context = parsing_context(stream, spec, kind=kind)
+            context = parsing_context(
+                stream, spec, kind=kind, byte_length=source.byte_length
+            )
         digest, count = index_digest(
             self.repository.iter_input_records(self.run_id, kind)
         )

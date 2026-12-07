@@ -37,6 +37,7 @@ from judgmentllm.persistence.models import (
 )
 from judgmentllm.persistence.native_batch import put, read_reference, register, rows
 from judgmentllm.planning import plan_record, stable_id
+from judgmentllm.preparation.freezing import PreparationLimitError
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
@@ -115,6 +116,8 @@ def preseal_batches(
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
     adapter: BatchAdapter | None,
     checkpoint: Callable[[str, str | None], None],
+    *,
+    artifact_byte_budget: int | None = None,
 ) -> tuple[int, int, str]:
     repository, run_id = builder.repository, builder.run_id
     index = sha256(b"judgmentllm.batch-index.v1\n")
@@ -233,6 +236,12 @@ def preseal_batches(
                 payload_bytes = wire.payload
                 row = encode_row(key, wire)
                 task_ids = wire.task_ids
+            if artifact_byte_budget is not None:
+                artifact_byte_budget -= len(prompt_bytes) + len(payload_bytes) + len(row)
+                if artifact_byte_budget < 0:
+                    raise PreparationLimitError(
+                        "Prepared preview exceeds the 16 MiB Batch artifact budget."
+                    )
             framed_size = len(row) + len(suffix)
             if len(prefix) + framed_size > limits.max_input_bytes:
                 raise IntegrityError("one batch member exceeds the sealed input limit")

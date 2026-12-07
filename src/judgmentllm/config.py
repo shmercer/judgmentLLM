@@ -22,7 +22,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from yaml.nodes import MappingNode
+from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from judgmentllm.cache_policy import (
     OPENAI_BATCH_CACHE_BREAKPOINTS,
@@ -910,7 +910,27 @@ def read_document(path: str | Path) -> object:
         raise ConfigurationError(f"{source}: {exc}") from exc
 
 
-def parse_document(content: str, source: str | Path) -> object:
+def _bound_yaml_expansion(root: Node, max_bytes: int) -> None:
+    # Walk every use of an alias before construction can expand merge keys or
+    # hand shared subtrees to model validation. Depth also rejects alias cycles.
+    pending = [(root, 0)]
+    while pending:
+        node, depth = pending.pop()
+        max_bytes -= 16
+        if isinstance(node, ScalarNode):
+            max_bytes -= len(node.value.encode("utf-8"))
+        elif isinstance(node, SequenceNode):
+            pending.extend((child, depth + 1) for child in node.value)
+        elif isinstance(node, MappingNode):
+            for key, value in node.value:
+                pending.extend(((key, depth + 1), (value, depth + 1)))
+        if depth > 64 or max_bytes < 0:
+            raise ConfigurationError("YAML exceeds the prepared preview expansion bound")
+
+
+def parse_document(
+    content: str, source: str | Path, *, max_yaml_expansion: int | None = None
+) -> object:
     """Parse verified document text using its original source extension.
 
     Snapshot names need not retain the original extension. Source preparation
@@ -924,6 +944,16 @@ def parse_document(content: str, source: str | Path) -> object:
             "configuration extension must be .yaml, .yml, or .json"
         )
     try:
+        if max_yaml_expansion is not None:
+            loader = _UniqueKeyLoader(content)
+            try:
+                node = loader.get_single_node()
+                if node is None:
+                    return None
+                _bound_yaml_expansion(node, max_yaml_expansion)
+                return cast(object, loader.construct_document(node))
+            finally:
+                loader.dispose()
         return cast(object, yaml.load(content, Loader=_UniqueKeyLoader))
     except yaml.YAMLError as exc:
         # Keep the established configuration-error boundary for snapshot users
