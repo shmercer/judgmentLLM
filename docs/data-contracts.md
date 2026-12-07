@@ -14,27 +14,30 @@ and the available response-record commitments. `prompt` and `payload` give the
 SHA-256 and byte length of the artifacts. UTF-8 encoding the decoded
 `payload_text` string yields the exact prepared body. Hash that string's bytes
 before parsing it as JSON, since reserializing can change order or escaping.
-The temporary preparation uses `preparation_run_id: "preview"`. Use the same
+Inspection uses `preparation_run_id: "preview"`. Use the same
 configuration, sources and run ID to compare attempt IDs with a separate local
 preparation.
 
 | Prepared route | Body and available evidence |
 | --- | --- |
 | RunSpec V4 OpenAI Decisions (`decisions`), TypeSafe Jev (`systemone`) and Gemini Decisions (`decisions`), in supported live and bulk-live configurations | `output_format` is `native_questions`. The exact shared input is under `input` (OpenAI and Gemini) or `state` (Jev). OpenAI uses a named question array. Jev and Gemini use keyed question objects. The `decisions` partition includes the commitment version and digest, shared-input hash and length, question order and names, explicit numeric scale mappings, and pair identity and orientation for Choice. Map `choice_aliases` in order to each question's `pair.presented_order`. Rubric questions have a null pair and Choice questions have an empty scale mapping. `batch_member` is null. |
-| RunSpec V3 Terra OpenAI Responses native Batch rubric scoring within the [CLI inspection scope](cli-spec.md#offline-prepared-request-preview) | `wire_format` is `openai-native-batch-v1` and `output_format` is `native_json_schema`. UTF-8 encoding `prompt_text` yields the exact committed prompt. Parse `payload_text` to inspect the provider body and its native schema under `text.format.schema`. `batch_member` contains the sealed `shard_id`, `member_key` (the Batch `custom_id`), zero-based run `position`, `row_sha256` and `row_bytes` for the complete framed JSONL row including its newline. `decisions` is null. |
+| RunSpec V3 Terra OpenAI Responses native Batch rubric scoring within the [CLI inspection scope](cli-spec.md#offline-prepared-request-preview) | `wire_format` is `openai-native-batch-v1` and `output_format` is `native_json_schema`. UTF-8 encoding `prompt_text` yields the exact prompt. Parse `payload_text` to inspect the provider body and its native schema under `text.format.schema`. `batch_member` reproduces the initial `shard_id`, `member_key` (the Batch `custom_id`), zero-based run `position`, `row_sha256` and `row_bytes` for the complete framed JSONL row including its newline. `decisions` is null. |
 
 `minimal_capture` means the configured capture policy did not retain request
-bytes. `withheld` means the offline output screen flagged a recognizable
-credential or private path in the selection. Both return an empty `requests`
+bytes. `withheld` means the offline screen flagged a recognizable credential or
+private path, or reached its screening limit. Terra screens assessment inputs
+for the complete bounded plan in both capture modes and writes no preview store.
+Both statuses return an empty `requests`
 array and null route and preparation metadata. The screen checks common
 credential forms and POSIX, Windows, UNC and file-URI paths in the selected
 output, including paths delimited by Markdown backticks or typographic quotes
-and paths in decoded JSON values and keys. It does not resolve credentials
+and colon-delimited Windows drive and backslash UNC paths. It checks decoded
+JSON values and keys. It does not resolve credentials
 or establish that arbitrary source text is free of secrets. The view omits
 local paths, HTTP headers, runtime credentials and remote or SDK-generated
 envelopes. Terra exposes the body and the row commitment without duplicating
-the framed row. Native schema projection and the sealed local request establish
-offline preparation only. Provider acceptance, usage and output observations
+the framed row. Native schema projection and matching wire commitments establish
+offline compilation only. Provider acceptance, usage and output observations
 are outside this evidence. The view inspects initial preparation. Reopening
 stored runs and inspecting retries are outside v1.
 

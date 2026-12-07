@@ -716,6 +716,7 @@ def build_openai_request_body(
     output: OutputCommitmentV4,
     generation: object = None,
     cache: ExplicitCacheLayoutV1 | None = None,
+    byte_limit: int | None = None,
 ) -> bytes:
     """Complete body in pinned SDK order; never accept caller provider JSON.
 
@@ -796,7 +797,7 @@ def build_openai_request_body(
         values["top_p"] = settings.top_p
     if endpoint == "responses":
         values["truncation"] = "disabled"
-    return ordered_json_bytes(values)
+    return ordered_json_bytes(values, byte_limit=byte_limit)
 
 
 class TransportCommitmentV2(_TransportModel):

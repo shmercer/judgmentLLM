@@ -115,7 +115,7 @@ class _VerifiedContext:
 
 
 def _request_dependency(
-    manifest: ExecutableManifest,
+    configuration_sha256: str,
     request: PlannedRequest,
     record: ResponseItem | PairTask,
     left: ResponseItem | None = None,
@@ -133,7 +133,7 @@ def _request_dependency(
             "request-dependencies",
             {
                 "request_uid": request.request_uid,
-                "configuration_sha256": manifest.configuration_sha256,
+                "configuration_sha256": configuration_sha256,
                 "record_sha256": record_digest(record),
                 "response_sha256": response_hash,
                 "left_sha256": left_hash,
@@ -946,7 +946,9 @@ class PreparedRun:
                 if first and position < group_start:
                     continue
                 self.verify_compatibility(capabilities=self.capabilities)
-                yield _request_dependency(self.manifest, request, record, left, right)
+                yield _request_dependency(
+                    self.manifest.configuration_sha256, request, record, left, right
+                )
             first = False
 
     def dependency_for_request(self, request_uid: str) -> RequestDependency:
@@ -980,7 +982,7 @@ class PreparedRun:
         for request in self._plan_requests(record, group=group):
             if request.request_uid == request_uid:
                 dependency = _request_dependency(
-                    self.manifest, request, record, left, right
+                    self.manifest.configuration_sha256, request, record, left, right
                 )
                 if (
                     dependency.dependency_sha256
@@ -1142,7 +1144,9 @@ class PreparedRun:
                 None,
             )
             if expected is None or canonical_bytes(
-                _request_dependency(self.manifest, expected, record, left, right)
+                _request_dependency(
+                    self.manifest.configuration_sha256, expected, record, left, right
+                )
             ) != canonical_bytes(dependency):
                 raise PreparationError(
                     "request dependencies differ from verified inputs"

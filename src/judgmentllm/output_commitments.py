@@ -300,12 +300,26 @@ def validate_output_commitment(
     return checked
 
 
-def ordered_json_bytes(value: object) -> bytes:
+class WireByteLimitError(ValueError):
+    """A bounded offline wire compilation exceeded its remaining allowance."""
+
+
+def ordered_json_bytes(value: object, *, byte_limit: int | None = None) -> bytes:
     """Deterministic insertion-order JSON, separate from semantic hashing."""
-    return json.dumps(
-        value,
+    encoder = json.JSONEncoder(
         ensure_ascii=False,
-        sort_keys=False,
         separators=(",", ":"),
         allow_nan=False,
-    ).encode("utf-8")
+    )
+    if byte_limit is None:
+        return encoder.encode(value).encode("utf-8")
+    result = bytearray()
+    for token in encoder.iterencode(value):
+        # Check before encoding even a token larger than the remaining budget.
+        if len(token) > byte_limit - len(result):
+            raise WireByteLimitError("Request body exceeds its byte allowance.")
+        raw = token.encode("utf-8")
+        if len(raw) > byte_limit - len(result):
+            raise WireByteLimitError("Request body exceeds its byte allowance.")
+        result.extend(raw)
+    return bytes(result)

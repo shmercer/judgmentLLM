@@ -37,7 +37,6 @@ from judgmentllm.persistence.models import (
 )
 from judgmentllm.persistence.native_batch import put, read_reference, register, rows
 from judgmentllm.planning import plan_record, stable_id
-from judgmentllm.preparation.freezing import PreparationLimitError
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
@@ -109,6 +108,13 @@ def _starts_shard(
     )
 
 
+def initial_batch_member_ids(run_id: str, request_uid: str) -> tuple[str, str]:
+    attempt_id = stable_id("attempt", run_id, request_uid, 1)
+    return attempt_id, semantic_digest(
+        "batch-member-key-v1", [run_id, request_uid, attempt_id]
+    )
+
+
 def preseal_batches(
     builder: SourceBuilder,
     spec: RunSpecification,
@@ -116,8 +122,6 @@ def preseal_batches(
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
     adapter: BatchAdapter | None,
     checkpoint: Callable[[str, str | None], None],
-    *,
-    artifact_byte_budget: int | None = None,
 ) -> tuple[int, int, str]:
     repository, run_id = builder.repository, builder.run_id
     index = sha256(b"judgmentllm.batch-index.v1\n")
@@ -206,11 +210,10 @@ def preseal_batches(
             right = builder.lookup("response", pair.right_item_id) if pair else None
             assert left is None or isinstance(left, ResponseItem)
             assert right is None or isinstance(right, ResponseItem)
-            dependency = _request_dependency(manifest, planned, record, left, right)
-            attempt_id = stable_id("attempt", run_id, planned.request_uid, 1)
-            key = semantic_digest(
-                "batch-member-key-v1", [run_id, planned.request_uid, attempt_id]
+            dependency = _request_dependency(
+                manifest.configuration_sha256, planned, record, left, right
             )
+            attempt_id, key = initial_batch_member_ids(run_id, planned.request_uid)
             if gemini:
                 from judgmentllm.gemini_batch_transport import compile_member
 
@@ -236,12 +239,6 @@ def preseal_batches(
                 payload_bytes = wire.payload
                 row = encode_row(key, wire)
                 task_ids = wire.task_ids
-            if artifact_byte_budget is not None:
-                artifact_byte_budget -= len(prompt_bytes) + len(payload_bytes) + len(row)
-                if artifact_byte_budget < 0:
-                    raise PreparationLimitError(
-                        "Prepared preview exceeds the 16 MiB Batch artifact budget."
-                    )
             framed_size = len(row) + len(suffix)
             if len(prefix) + framed_size > limits.max_input_bytes:
                 raise IntegrityError("one batch member exceeds the sealed input limit")

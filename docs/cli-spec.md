@@ -11,9 +11,10 @@ judgmentllm templates preview --config FILE --pair-uid PRESENTED_UID --prepared 
 The first command returns the rendered display. For supported Decisions and
 Terra Batch routes, `--prepared` returns the
 [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
-through the existing JSON control envelope. It prepares locally in a temporary
-store, reads the committed initial artifacts, and removes the store when done.
-It performs no credential lookup or provider operation.
+through the existing JSON control envelope. Decisions reads committed initial
+artifacts from a temporary local preparation. Terra compiles the initial Batch
+request and reproduces its commitments in memory. Both operate offline without
+credential lookup.
 
 For rubric scoring, select an item. A trait selects its whole physical request.
 Omit the trait to inspect all initial partitions for that item in preparation
@@ -38,7 +39,8 @@ The Terra slice supports RunSpec V3 with `openai`, `responses`,
 `openai.responses.text.format` with `structured_output: native`. It uses the
 installed OpenAI SDK 3.42.1 version check and the ordinary Batch preparation
 guards. The scope is cache OFF, no requested tier, and a built-in or simple
-template. Grouping, exemplars, output order and generation settings follow the
+template. Route and scope are checked from the root before opening external
+references. Grouping, exemplars, output order and generation settings follow the
 validated configuration. OpenAI comparative Batch, other models and endpoints,
 and explicit cache preparation are outside this view.
 
@@ -47,10 +49,11 @@ expansion. Terra further limits the combined configuration, reference,
 template and response source files to 1 MiB, and the full local plan to
 64 physical requests and 768 logical rubric tasks. Terra also requires
 `prompt.limits.max_output_bytes` of at most 16 MiB. Preparation stops before
-rendering if those limits fail. As members are compiled, preparation checks a
-16 MiB cumulative budget for prompts, bodies and framed rows before storing
-each member. The existing 16 MiB report budget applies separately before the
-selected reads and includes output for the prompt text. The source and
+rendering if those limits fail. A 16 MiB cumulative budget for prompts, bodies
+and framed rows bounds rendering and encoding as the remaining allowance
+shrinks. The preview hashes the framing and body without assembling a row.
+The 16 MiB report budget also bounds selected-body compilation, including
+allowance for displaying the prompt. The source and
 preparation limits apply to the whole run even when selecting one trait.
 Over-budget inputs return `validation` with exit 2. Use a smaller review
 configuration or source file for whole-run limits and `--trait` to narrow a

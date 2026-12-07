@@ -384,9 +384,6 @@ def _preflight_prepare_destination(
         inspection.require_preparation_root(gemini_execution=gemini_execution)
 
 
-_BATCH_PREVIEW_ARTIFACT_BYTES = 16 * 1024 * 1024
-
-
 def prepare_run(
     spec_or_path: RunSpecification | str | Path,
     *,
@@ -402,7 +399,6 @@ def prepare_run(
     | None = None,
     _batch_adapter: BatchAdapter | None = None,
     _gemini_execution: bool = False,
-    _batch_preview_source_bytes: int | None = None,
 ) -> PreparedRun:
     """Freeze, validate, index and seal a new run under exclusive OS ownership.
 
@@ -600,7 +596,6 @@ def prepare_run(
                 checkpoint=_checkpoint,
                 memory_source=_memory_source,
                 record_reader=_read_record,
-                source_byte_budget=_batch_preview_source_bytes,
             )
             builder.initial_root = initial
             builder.discovered = discovered
@@ -620,11 +615,7 @@ def prepare_run(
                     else Path(frozen.commitment.original_location)
                 )
                 with path.open("r", encoding="utf-8") as stream:
-                    template = stream.read(
-                        frozen.commitment.byte_length + 1
-                        if _batch_preview_source_bytes is not None
-                        else -1
-                    )
+                    template = stream.read()
                 if frozen.stage is None:
                     verify_original(
                         path,
@@ -632,15 +623,8 @@ def prepare_run(
                         frozen.commitment.raw_sha256,
                         frozen.commitment.byte_length,
                     )
-            max_records = None
-            if _batch_preview_source_bytes is not None:
-                plan = plan_run(spec, capabilities=profile)
-                assert spec.rubric is not None
-                max_records = min(
-                    64 // len(plan.trait_groups), 768 // len(spec.rubric.traits)
-                )
             builder.criterion_ids = {c.trait_id for c in spec.criteria}
-            builder.index(spec.input, "response", max_records=max_records)
+            builder.index(spec.input, "response")
             if spec.pairs is not None:
                 builder.index(spec.pairs, "pair")
             builder.validate_rendering(
@@ -684,15 +668,7 @@ def prepare_run(
                     manifest, NativeBatchManifest | ExecutableRunManifestV15
                 )
                 shard_count, member_count, digest = preseal_batches(
-                    builder,
-                    spec,
-                    template,
-                    manifest,
-                    _batch_adapter,
-                    _checkpoint,
-                    artifact_byte_budget=_BATCH_PREVIEW_ARTIFACT_BYTES
-                    if _batch_preview_source_bytes is not None
-                    else None,
+                    builder, spec, template, manifest, _batch_adapter, _checkpoint
                 )
                 manifest = manifest.model_copy(
                     update={

@@ -179,11 +179,7 @@ def _csv_context(
 
 
 def parsing_context(
-    stream: BinaryIO,
-    spec: InputSpec,
-    *,
-    kind: RecordKind,
-    byte_length: int | None = None,
+    stream: BinaryIO, spec: InputSpec, *, kind: RecordKind
 ) -> ParsingContext:
     """Read context even for empty JSONL or header-only CSV input sources."""
     stream.seek(0)
@@ -191,7 +187,7 @@ def parsing_context(
         return ParsingContext(kind=kind, format="jsonl")
     try:
         _raise_csv_field_limit()
-        lines = _BinaryLines(stream, limit=byte_length)
+        lines = _BinaryLines(stream)
         return _csv_context(csv.reader(lines, strict=True), lines, spec, kind)
     except (OSError, UnicodeError, csv.Error) as exc:
         raise InputError(f"{spec.path}: {exc}") from exc
