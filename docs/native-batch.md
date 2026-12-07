@@ -244,6 +244,20 @@ an interruption leaves only a saved attempt, the crosswalk still returns the
 original member rows. Recovery that commits the child adds one row for that
 attempt, with the same occurrence, task, request and presentation.
 
+Add `--file` or call `export_batch_crosswalk` to publish those rows as a
+content-addressed JSONL artifact with a [small control descriptor](data-contracts.md#file-backed-batch-occurrence-crosswalk).
+Select an existing audit with `--bundle-id` when importing its results.
+Offline-only preparations without a saved audit support the current
+membership view.
+
+The file writer stages rows incrementally. Verification retains SQLite
+pages, one shard's prepared members (up to the sealed shard member limit),
+and individual JSONL records. With an active WAL, read-only inspection may
+copy the SQLite registry and WAL to temporary disk for a preserved snapshot.
+A named cut also runs the existing audit verification checks. Staging needs
+disk space for a complete crosswalk. The control response size is independent
+of row count and includes the run ID and local artifact path.
+
 ### Wait for accepted jobs
 
 `batch collect --wait` and `collect_batch(..., wait=True)` (also

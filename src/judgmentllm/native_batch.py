@@ -24,6 +24,10 @@ from judgmentllm.batch_models import (
     GeminiBatchExecutionContextV1,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.execution.batch_crosswalk import (
+    BatchCrosswalkFileV1,
+    publish_batch_crosswalk,
+)
 from judgmentllm.execution.batch_exports import (
     BatchAuditReportV1,
     BatchAuditReportV2,
@@ -281,6 +285,23 @@ def get_batch_crosswalk(
                 "validation", "crosswalk requires a sealed pairwise Batch run"
             )
         return read_batch_crosswalk(repository, manifest)
+
+
+def export_batch_crosswalk(
+    run_id: str | Path,
+    *,
+    store: str | Path | None = None,
+    bundle_id: str | None = None,
+) -> BatchCrosswalkFileV1:
+    """Publish comparative membership JSONL from the current or named audit cut."""
+    with _errors():
+        if bundle_id is not None and not re.fullmatch(r"[0-9a-f]{64}", bundle_id):
+            raise LifecycleError("validation", "bundle ID must be a SHA-256 digest")
+        identifier, root = resolve_run_for_inspection(
+            run_id, store, allow_v12_posix_read=True, preserve_files=True
+        )
+    with _errors(identifier, root):
+        return publish_batch_crosswalk(identifier, root, bundle_id=bundle_id)
 
 
 def _batch_status(

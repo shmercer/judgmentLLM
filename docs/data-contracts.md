@@ -57,8 +57,38 @@ to normalized results by run and attempt ID or to Batch audit members by run
 and member key. Use IDs for joins across files. Rows follow committed Batch
 preparation order, with committed retry members after the originals.
 
-This is a new read-only output. Manifest, registry, normalized result and audit
-formats retain their existing versions.
+### File-backed Batch occurrence crosswalk
+
+`batch crosswalk --file --json` uses CLI envelope version 1, with `run_id`
+in the envelope and the local absolute JSONL path in `artifacts.crosswalk`.
+Its `data` has `crosswalk_file_version: 1`, `row_schema:
+"batch-occurrence-link-v1"`, `source_manifest_sha256`,
+`presentation_version`, `row_count`, `file` and `audit`.
+The `file` artifact identity has `sha256`, `byte_length`, `media_type`
+(`application/x-ndjson`) and `relative_path` under the original run directory.
+The file has one UTF-8 JSON object per LF-terminated line. Each object has
+exactly the version-1 inline row fields and follows the same committed order.
+Verify the byte length and SHA-256 over the file as written, and check the
+number of decoded rows against `row_count`. Save the descriptor with the file
+when retaining it for a later consumer.
+
+By default the descriptor captures the observed committed membership and
+`audit` is null. With `--bundle-id`, `audit` contains the named `bundle_id`,
+`manifest_sha256` of the exact audit manifest bytes, and its `cut` including
+the result high-water mark. The command verifies the saved audit in its
+original run store and checks its ordered prepared member identities against
+the sealed schedule and registered membership. Members with no results are
+included. A retry committed after that cut is absent when reopening it.
+Join results and membership using the same run, seal and audit identity,
+then join rows by attempt ID.
+
+The JSONL is published as an immutable content-addressed object after all
+row and snapshot checks succeed. The export writes no registry records or
+audit references. An interrupted process can leave a private staging file
+or a complete object whose descriptor was never returned. Successfully
+repeating an export of the same membership gives the same file identity.
+The inline crosswalk, run manifests, registry, normalized results and saved
+audits retain their existing formats.
 
 ## Comparative live occurrence crosswalk
 
