@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Set
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -24,6 +24,7 @@ from judgmentllm.providers.gemini_response import (
     _extract_assessment_component,
     _generate_content_output,
     _mapping,
+    _parts,
     _safe_original_envelope,
     _usage,
 )
@@ -53,6 +54,40 @@ def _safe_token(value: object) -> str | None:
     return None
 
 
+def _assessment(
+    body: dict[str, Any], *, native_comparative: bool
+) -> tuple[str, str | None, str]:
+    try:
+        kind, text, outcome = _generate_content_output(body)
+        component = _extract_assessment_component(body, _ENDPOINT)
+    except (ValueError, TypeError):
+        if not native_comparative:
+            raise
+        return "provider_error", None, "unsupported_output"
+    if native_comparative and kind == "response":
+        candidate, _ = _parts(body)
+        feedback = body.get("promptFeedback")
+        # Successful comparative fixtures use this reviewed response shape.
+        # Unrecognized fields cannot override the completion or output format.
+        if (
+            component.extraction_status != "extracted"
+            or set(body)
+            - {
+                "candidates",
+                "promptFeedback",
+                "usageMetadata",
+                "modelVersion",
+                "responseId",
+            }
+            or candidate is None
+            or set(candidate) - {"index", "content", "finishReason", "safetyRatings"}
+            or feedback is not None
+            and set(_mapping(feedback)) - {"blockReason", "safetyRatings"}
+        ):
+            return "provider_error", None, "unsupported_output"
+    return kind, text, outcome
+
+
 def screen_row(
     raw: bytes,
     keys: Set[str],
@@ -60,6 +95,7 @@ def screen_row(
     credential: str | None,
     replay: bool = False,
     live: bool = False,
+    native_comparative: bool = False,
 ) -> ScreenedBatchRow:
     if not raw or len(raw) > MEDIA_LIMIT or b"\r" in raw or b"\n" in raw:
         raise BatchWireError(_ERROR)
@@ -90,20 +126,25 @@ def screen_row(
             )
         else:
             _, body = project_result_row(raw, expected_keys=keys)
-            kind, text, outcome = _generate_content_output(body)
+            kind, text, outcome = _assessment(
+                body, native_comparative=native_comparative
+            )
             if text is not None and has_private_batch_value(
                 text.encode(), credential, developer=live
             ):
                 raise BatchWireError(_ERROR)
-            _extract_assessment_component(body, _ENDPOINT)
             model = _safe_token(body.get("modelVersion"))
             response_id = _safe_token(body.get("responseId"))
             try:
                 usage = _usage(_ENDPOINT, body.get("usageMetadata"))
-                exact = _safe_original_envelope(body, _ENDPOINT) and (
-                    body.get("modelVersion"),
-                    body.get("responseId"),
-                ) == (model, response_id)
+                # Comparative failures replay their screened classification,
+                # including when a contradictory row carried a parseable winner.
+                exact = (
+                    (not native_comparative or kind == "response")
+                    and _safe_original_envelope(body, _ENDPOINT)
+                    and (body.get("modelVersion"), body.get("responseId"))
+                    == (model, response_id)
+                )
             except ValueError:
                 usage = None
             saved = _ScreenedRow.model_validate(

@@ -22,7 +22,6 @@ def cut(directory: Path, verb: str, checkpoint: str) -> None:
         if name.upper()
         in {"PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TEMP", "TMP"}
     }
-    env["PYTHONPATH"] = str(ROOT / "src")
     child = subprocess.run(
         [sys.executable, "-B", str(HELPER), "cut", str(directory), verb, checkpoint],
         cwd=directory,

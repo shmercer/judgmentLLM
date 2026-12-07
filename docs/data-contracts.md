@@ -1206,3 +1206,9 @@ Manifest 14 records `native_comparative: true` for the exact Haiku and Sonnet
 offline comparative scope. The field is omitted on text and rubric seals.
 The standard prepared occurrence crosswalk and schema-1 winner, probability
 and confidence fields apply to the keyed comparative outcomes.
+
+Gemini Developer Batch manifests 15 and 16 record `native_comparative: true`
+for the exact offline comparative scope. The field is omitted on text and
+rubric seals. The existing prepared occurrence crosswalk, schema-1 pairwise
+results and audit V4 carry occurrence identity, the supplied winner and
+once-per-member usage. [Gemini comparative Batch](native-batch.md#native-comparative-preparation)

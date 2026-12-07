@@ -1080,6 +1080,7 @@ class ExecutableRunManifestV15(ExecutableRunManifest):
     batch_shard_count: int = Field(ge=0)
     batch_member_count: int = Field(ge=0)
     batch_index_sha256: SHA256
+    native_comparative: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -1103,6 +1104,8 @@ class ExecutableRunManifestV15(ExecutableRunManifest):
 
     @model_validator(mode="after")
     def batch_scope(self) -> Self:
+        from judgmentllm.gemini_batch_transport import GEMINI_BATCH_NATIVE_MODELS
+
         if (
             self.generation.provider != "gemini"
             or self.generation.endpoint != self.batch_context.endpoint
@@ -1112,6 +1115,14 @@ class ExecutableRunManifestV15(ExecutableRunManifest):
             or self.execution.tier is not None
             or self.capabilities is not None
             or self.strict_capabilities
+            or self.native_comparative
+            and (
+                self.task_kind != "pairwise"
+                or self.batch_context.model not in GEMINI_BATCH_NATIVE_MODELS
+                or self.allow_ties
+                or self.execution.explanations
+                or self.execution.grouping != "independent"
+            )
         ):
             raise ValueError("Gemini Batch seal has incompatible preparation scope")
         return self

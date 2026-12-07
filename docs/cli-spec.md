@@ -930,6 +930,12 @@ as needed. Both V15 and V16 preparation accept this configuration with cache
 off, non-strict capabilities and omitted reasoning, temperature and top-p.
 [Native rubric contract](native-batch.md#explicit-native-rubric-output)
 
+Both Gemini Developer models also accept offline native comparative preparation
+with the same mechanism and `grouping: independent`. Use winner-only forced
+choice and inspect original and presented order with `batch crosswalk`.
+Comparative seals disable keyring approval and remote controls.
+[Native comparative contract](native-batch.md#native-comparative-preparation)
+
 The installed CLI supports sealed controls for a one-shard V16 run in an
 owner-only Linux store, with access to the same unlocked GNOME Secret Service
 session as the original approval. Install the verified wheel with the

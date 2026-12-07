@@ -925,6 +925,12 @@ checks ordered character labels, separate numeric codes, one physical usage
 record for twelve trait rows, attempt and request joins, and missing
 probabilities and expected scores.
 
+The installed Gemini comparative fixture uses all 13 original #39 criteria in
+both orientations plus a repeat. R/jsonlite joins the crosswalk, canonical
+JSONL, lossless CSV and member evidence by attempt. It checks stable IDs,
+presented winners, invalid and errored outcomes, missing probabilities and
+confidence, and usage once per physical member across both jobs.
+[Comparative fixture](../tests/test_gemini_comparative_batch_cli.py)
 
 ## Prepared-request inspection from installed R clients
 

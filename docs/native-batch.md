@@ -971,8 +971,8 @@ preparation and inspection remain available. [Anthropic Batch policy](native-bat
 
 RunSpec V3 with Gemini Developer `models.generate_content` and `batch_native`
 supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
-off and non-strict capabilities. Use `text`, `auto`, or the explicit native
-rubric scope below. Local model-path and sampling checks apply
+off and non-strict capabilities. Use `text`, `auto`, or one of the explicit
+native scopes below. Local model-path and sampling checks apply
 even to empty inputs. `plan` reports counts. `templates preview` shows a rendered
 prompt. Gemini Developer Batch `--prepared` returns
 `unsupported_capability` before preparation because full Batch verification has
@@ -1163,6 +1163,33 @@ schemas with the archived previews and checks the synthetic upload and keyed
 result lifecycle. This is offline admission. Serving and cache disposition for
 these combined conditions remain unverified. The existing remote credential
 admission applies.
+
+### Native comparative preparation
+
+The exact Developer GenerateContent models `gemini-3.5-flash-lite` and
+`gemini-3.8-flash` also accept offline native comparative preparation in V15
+and V16. Start with the [original #39 comparative configs](../examples/study-native/sources/cj/README.md).
+Use `execution.mode: batch_native`, `grouping: independent`, `output_order: together`,
+`structured_output: native` and `native_mechanism: gemini.generate_content.response_json_schema`.
+Use forced choice with explanations and ties disabled, cache policy `off` and
+non-strict capabilities. Omit tier, account scope, temperature, top-p and
+reasoning. The study's explicit 2,048-token cap is retained.
+
+Each keyed GenerateContent member sends one criterion and a JSON Schema with
+one required `winner_id` and the two presented essay aliases. The original
+pair and item IDs stay in the sealed occurrence crosswalk. Original, reversed
+and repeated presentations each have their own member and attempt. Native
+projection errors fail preparation. `native_comparative: true` seals this
+scope and disables keyring approval and remote controls, including on a V16
+preparation. The private synthetic SDK fixture exercises submission and recovery
+from the original receipt.
+
+The fixture requires one completed candidate with one final assessment text.
+Contradictory or unsupported completion evidence, blocked or incomplete
+candidates, and invalid winner JSON yield no winner. The reported winner maps
+through the sealed presentation. Probabilities and confidence remain missing.
+Attributable usage is recorded once per physical member across collection and
+replay. [Installed CLI and R checks](../tests/test_gemini_comparative_batch_cli.py)
 
 ### Developer wire fixture and live admission
 

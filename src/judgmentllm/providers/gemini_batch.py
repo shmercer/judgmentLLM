@@ -226,10 +226,20 @@ class GeminiBatchAdapter:
         return self._key
 
     def screen_member(
-        self, raw: bytes, keys: Set[str], *, replay: bool = False
+        self,
+        raw: bytes,
+        keys: Set[str],
+        *,
+        replay: bool = False,
+        native_comparative: bool = False,
     ) -> ScreenedBatchRow:
         return screen_row(
-            raw, keys, credential=self._dispatch_key(), replay=replay, live=self.live
+            raw,
+            keys,
+            credential=self._dispatch_key(),
+            replay=replay,
+            live=self.live,
+            native_comparative=native_comparative,
         )
 
     def member_diagnostic(self, raw: bytes, key: str) -> bytes | None:
