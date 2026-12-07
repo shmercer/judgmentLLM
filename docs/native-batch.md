@@ -890,9 +890,16 @@ Manifest 13 records `native_comparative: true` for this scope. The field
 is absent for historical, text and rubric runs. Native comparative remote
 controls return `unsupported_capability` before credential lookup. The
 [installed synthetic fixture](../tests/test_openai_comparative_batch_cli.py)
-exercises the existing keyring study lifecycle with the original create receipt
-and pinned SDK transport. Serving eligibility and production admission require
-separate evidence.
+exercises same-run collection through the existing keyring study checks and
+pinned SDK transport. Collect, status refresh and resume require the original
+seal, current approval, and matching upload and accepted-create receipts. An
+interruption after receipt retention can be recovered by projecting that receipt
+locally. Plain collect reads ready sources, collect with `--wait` can poll the
+accepted job, and resume can refresh and collect it. These controls bypass
+submission, operation reconciliation and cancellation. Pending jobs or unread
+results return partial. The installed fixture checks the original attempt IDs
+against the saved audit and verifies one upload and one create for the entire
+run. Serving eligibility and production admission require separate evidence.
 
 ### OpenAI Responses study approval
 

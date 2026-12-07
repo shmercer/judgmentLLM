@@ -897,11 +897,13 @@ grouped scores and explanations. The private approval and sender records stay
 in the store, and the audit and normalized export schemas retain their existing
 versions. [Installed CLI contract](cli-spec.md#openai-responses-study-admission)
 
-The #155 native comparative fixture joins the installed CLI's prepared
-crosswalk to canonical JSONL and R CSV by attempt ID using jsonlite. The
-join preserves leading-zero occurrence IDs, reversals, repeats and explicit
-winners. The #39 winner-only schema leaves probability and confidence fields
-missing. [OpenAI comparative Batch scope](native-batch.md#openai-responses-native-comparative-preparation)
+The native comparative fixture uses the installed CLI to recover the original
+synthetic create receipt, observe pending and row-limited collection, and
+resume the same run. R streams the saved audit's file-backed crosswalk with
+jsonlite and joins canonical JSONL and R CSV by attempt ID. The join preserves
+leading-zero occurrence IDs, reversals, repeats and explicit winners. The #39
+winner-only schema leaves probability and confidence fields missing.
+[OpenAI comparative Batch scope](native-batch.md#openai-responses-native-comparative-preparation)
 
 ## M5 PR4 Anthropic Batch acceptance
 

@@ -26,7 +26,7 @@ from judgmentllm.batch_models import OpenAIBatchShardV1
 from judgmentllm.config import load_run_spec
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 
 CJ = PACKAGE / "sources/cj"
 MODELS = ("gpt-6-luna", "gpt-6.1-terra")
@@ -267,12 +267,16 @@ def exercise_study(
         ("submit", selection),
         ("status", (*sealed, "--refresh")),
         ("collect", sealed),
+        ("collect", (*sealed, "--wait", "--wait-seconds", "1")),
+        ("resume", sealed),
         ("cancel", selection),
     ):
         invoke(operation, *args, exit_code=2, error_category="unsupported_capability")
     assert service.events() == []
+    assert invoke("status", *selection)["batch"]["accepted_jobs"] == 0
     service.set("native_comparative_fixture", True)
     service.set("keyring_case", "original")
+    service.set("initial_status", "in_progress")
     service.configure(store, load_run_spec(config))
     malformed = (
         '{"winner_id":"essay_01","winner_id":"essay_02"}',
@@ -294,20 +298,64 @@ def exercise_study(
         )
 
     invoke("approve-openai-submit", *selection, *consent)
+    before = service.events()
+    invoke("collect", *sealed, exit_code=2, error_category="validation")
+    assert service.events() == before
     invoke("submit", *sealed, cut="create_receipt", exit_code=77)
+    service.set("comparative_read_only", True)
     receipt_path = next(
         path
         for path in (run / "batch/operations").glob("*.json")
         if json.loads(path.read_bytes())["remote_id"] == "batch_1"
     )
     original_receipt = receipt_path.read_bytes()
+    approval_path = run / "batch/openai-study-approval.json"
+    original_approval = approval_path.read_bytes()
     assert invoke("status", *selection)["batch"]["accepted_jobs"] == 0
     before = service.events()
+    invoke(
+        "collect",
+        *selection,
+        "--openai-keyring-seal",
+        "0" * 64,
+        exit_code=2,
+        error_category="validation",
+    )
+    invoke("collect", *sealed, "--wait", cut="expired", exit_code=2)
     detached = receipt_path.with_suffix(".detached")
     receipt_path.rename(detached)
+    invoke("collect", *sealed, "--wait", "--wait-seconds", "1", exit_code=2)
     invoke("resume", *sealed, exit_code=2)
     detached.rename(receipt_path)
+    with Repository(store) as repo:
+        operations = repo.connection.execute(
+            "SELECT record_json FROM batch_operations ORDER BY rowid"
+        ).fetchall()
+        repo.connection.execute("UPDATE batches SET remote_id='batch_conflicting'")
+    invoke("collect", *sealed, exit_code=1)
+    with Repository(store) as repo:
+        repo.connection.execute("UPDATE batches SET remote_id=NULL")
     assert service.events() == before
+    assert invoke("status", *selection)["batch"]["accepted_jobs"] == 0
+
+    pending = invoke("collect", *sealed, exit_code=3)
+    assert pending["source_manifest_sha256"] == seal
+    assert pending["batch"]["accepted_jobs"] == 1
+    assert pending["batch"]["missing_members"] == len(links)
+    assert pending["batch"]["recovery_required"]
+    assert all(method == "KEYRING" for method, _ in service.events()[len(before) :])
+
+    before = service.events()
+    receipt_path.rename(detached)
+    invoke("collect", *sealed, exit_code=2, error_category="validation")
+    detached.rename(receipt_path)
+    assert service.events() == before
+
+    waiting = invoke("collect", *sealed, "--wait", "--max-polls", "1", exit_code=3)
+    assert waiting["batch"] == pending["batch"]
+    assert [
+        event for event in service.events()[len(before) :] if event[0] != "KEYRING"
+    ] == [("GET", "/v1/batches/batch_1")]
 
     output, _ = service.file("file-output_1")
     unsupported = links[6]["member_key"]
@@ -333,9 +381,12 @@ def exercise_study(
             body["usage"] = None
     output = b"".join(json.dumps(row).encode() + b"\n" for row in rows)
     service.file("file-output_1", body=output, declared=len(output))
+    with service.connect() as db:
+        db.execute("UPDATE jobs SET body=json_set(body,'$.status','completed')")
 
     assert invoke("status", *sealed, "--refresh")["batch"]["accepted_jobs"] == 1
-    invoke("collect", *sealed, "--max-result-rows", "1", exit_code=3)
+    row_limited = invoke("collect", *sealed, "--max-result-rows", "1", exit_code=3)
+    assert row_limited["batch"]["missing_members"] == len(links) - 1
     partial = cli(root, "results", "provenance", *selection)
     partial_path = companion(partial, "results.jsonl")
     partial_bytes = partial_path.read_bytes()
@@ -417,25 +468,56 @@ def exercise_study(
         len(schedule) - 1
     )
 
-    invoke("resume", *sealed)
+    settled = invoke("collect", *sealed, "--wait", "--wait-seconds", "2")
+    assert settled["source_manifest_sha256"] == seal
+    assert settled["batch"]["accepted_jobs"] == 1
+    assert settled["batch"]["missing_members"] == 0
     replay = cli(root, "results", "provenance", *selection)
     assert records(companion(replay, "results.jsonl")) == results
     assert records(companion(replay, "members.jsonl")) == members
     assert partial_path.read_bytes() == partial_bytes
     assert receipt_path.read_bytes() == original_receipt
+    assert approval_path.read_bytes() == original_approval
+    with ReadOnlyRepository(store) as repo:
+        assert (
+            repo.connection.execute(
+                "SELECT record_json FROM batch_operations ORDER BY rowid"
+            ).fetchall()
+            == operations
+        )
     traffic = service.events()
     assert [event for event in traffic if event[0] == "POST"] == [
         ("POST", "/v1/files"),
         ("POST", "/v1/batches"),
     ]
-    assert ("GET", "/v1/batches") not in traffic
+    assert all(
+        path == "/v1/batches/batch_1"
+        or path.startswith(("/v1/files/file-output_1", "/v1/files/file-error_1"))
+        for method, path in traffic
+        if method == "GET"
+    )
     with service.connect() as db:
         assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
         assert db.execute(
             "SELECT body FROM files WHERE purpose='batch'"
         ).fetchall() == [(upload,)]
-    crosswalk_path = root / "crosswalk.json"
-    crosswalk_path.write_text(json.dumps(crosswalk), encoding="utf-8")
+    bundle_id = final["manifest"]["bundle_id"]
+    descriptor = cli(
+        root,
+        "batch",
+        "crosswalk",
+        *selection,
+        "--file",
+        "--bundle-id",
+        bundle_id,
+    )
+    crosswalk_path = run / descriptor["file"]["relative_path"]
+    assert descriptor["audit"]["bundle_id"] == bundle_id
+    assert descriptor["audit"]["cut"] == final["manifest"]["cut"]
+    assert descriptor["source_manifest_sha256"] == seal
+    assert descriptor["row_count"] == len(links)
+    assert bytes_digest(crosswalk_path.read_bytes()) == descriptor["file"]["sha256"]
+    assert records(crosswalk_path) == links
     return final, crosswalk_path
 
 
@@ -451,7 +533,7 @@ def test_r_consumes_native_comparative_batch(
     report, crosswalk = exercise_study(tmp_path, archived_previews[1], MODELS[0])
     code = """
 args <- commandArgs(TRUE)
-links <- jsonlite::fromJSON(args[1])$rows
+links <- jsonlite::stream_in(file(args[1]), verbose = FALSE)
 canonical <- jsonlite::stream_in(file(args[2]), verbose = FALSE)
 csv <- read.csv(args[3], colClasses = "character", na.strings = "NA",
                 check.names = FALSE)

@@ -631,6 +631,12 @@ def main() -> None:
                     (root / "forbidden-io").touch()
                     raise AssertionError("unexpected external I/O")
 
+                if keyring and service.get("comparative_read_only"):
+                    for method in ("recover_operations", "submit", "cancel_known"):
+                        stack.enter_context(
+                            patch.object(OpenAIBatchSession, method, forbidden)
+                        )
+
                 def audit(event: str, args: tuple[object, ...]) -> None:
                     if event in {
                         "socket.connect",

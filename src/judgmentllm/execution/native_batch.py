@@ -556,8 +556,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 "saved create receipt conflicts with durable job evidence"
             )
 
-    def recover_wait_creates(self) -> None:
-        """Project saved create acknowledgments locally before the first pass."""
+    def recover_create_receipts(self) -> None:
+        """Project saved create acknowledgments locally before reading jobs."""
         for row in self.repository.connection.execute(
             "SELECT s.submission_id FROM submissions s JOIN batch_operations o "
             "ON o.run_id=s.run_id AND o.instance_id=s.submission_id "
@@ -568,19 +568,29 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             self.budget.read_ready()
             submission = self.repository.get_submission(self.run_id, row[0])
             intent = self.create_intent(submission)
+            model = operation_receipt_model(self.manifest.batch_context, intent.kind)
             receipt = read_reference(
                 self.repository,
                 self.run_id,
                 self.receipt_reference(intent.instance_id),
-                operation_receipt_model(self.manifest.batch_context, intent.kind),
+                model,
             )
             if receipt is None:
                 continue
             receipt = self.adapter.decode_receipt(canonical_bytes(receipt), intent)
             if receipt.outcome != "accepted":
                 continue
+            # The receipt reference can survive a crash before its database fact.
+            projected = latest(
+                self.repository,
+                self.run_id,
+                "operation",
+                intent.instance_id,
+                model,
+                require_retained=True,
+            )
             if (
-                self.operation_receipt(intent) is not None
+                projected is not None
                 or (submission.correlation_id, submission.payload_sha256)
                 != (intent.instance_id, intent.payload_sha256)
                 or (
