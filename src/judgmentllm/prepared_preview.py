@@ -60,6 +60,7 @@ _PREVIEW_BYTE_LIMIT = 16 * 1024 * 1024
 _TERRA_SOURCE_LIMIT = 1024 * 1024
 _TERRA_RENDER_LIMIT = 16 * 1024 * 1024
 _TERRA_ARTIFACT_LIMIT = 16 * 1024 * 1024
+_TERRA_SCHEMA_LIMIT = 1024 * 1024
 _PRIVACY_CHAR_LIMIT = 16 * 1024 * 1024
 _UNSUPPORTED_ROUTE = (
     "Prepared request preview supports production V4 Decisions and V3 Terra "
@@ -374,6 +375,24 @@ def _report(spec: RunSpecification, protocol: str) -> PreparedRequestPreviewV1:
     )
 
 
+def _bound_terra_schemas(spec: RunSpecV3, groups: tuple[tuple[str, ...], ...]) -> None:
+    assert spec.rubric is not None
+    traits = {trait.trait_id: trait for trait in spec.rubric.traits}
+    for group in groups:
+        # The neutral rubric schema has one fixed root and one fixed object
+        # per score alternative. Trait IDs occur at most twice and each level
+        # label occurs once. JSON escapes use at most six bytes per UTF-8 byte.
+        size = 512
+        for trait_id in group:
+            size += 512 + 12 * len(trait_id.encode("utf-8"))
+            for level in traits[trait_id].levels:
+                size += 3 + 6 * len(level.label.encode("utf-8"))
+                if size > _TERRA_SCHEMA_LIMIT:
+                    raise _PreviewLimitError(
+                        "Terra preview exceeds its 1 MiB neutral schema byte allowance."
+                    )
+
+
 def _terra_preview(
     spec: RunSpecV3,
     source_bytes: int,
@@ -415,6 +434,7 @@ def _terra_preview(
 
     profile = adapter.capabilities(spec)
     plan = plan_run(spec, capabilities=profile)
+    _bound_terra_schemas(spec, plan.trait_groups)
     assert spec.rubric is not None
     max_records = min(
         min(64, context.limits.max_members) // len(plan.trait_groups),
@@ -475,6 +495,27 @@ def _terra_preview(
     entries: list[PreparedRequestEntry] = []
     for position, request in enumerate(requests):
         assert request.response is not None
+        selected = (
+            spec.capture == "full"
+            and request.response.item_id == item_id
+            and (trait_id is None or trait_id in request.trait_ids)
+        )
+        if selected:
+            # Charge the variable arrays without serializing the repeated
+            # item ID. Each rubric task has under 256 fixed JSON bytes,
+            # including its generated task ID, quotes, and separator.
+            report_remaining -= len(request.tasks) * (
+                256 + 6 * len(item_id.encode("utf-8"))
+            )
+            report_remaining -= 6 * sum(
+                len(identifier.encode("utf-8")) for identifier in request.trait_ids
+            )
+            report_remaining -= sum(
+                4 + 6 * len(identifier.encode("utf-8"))
+                for identifier in request.exemplar_ids
+            )
+            if report_remaining < 0:
+                raise _PreviewLimitError(_REPORT_LIMIT)
         attempt_id, key = initial_batch_member_ids(_PREVIEW_RUN_ID, request.request_uid)
         prefix, suffix = row_framing(key, context.endpoint)
         framing_bytes = len(prefix) + len(suffix)
@@ -504,11 +545,7 @@ def _terra_preview(
         dependency = _request_dependency(config_digest, request, request.response)
         entry = None
         limit_message = _BATCH_LIMIT
-        if (
-            spec.capture == "full"
-            and request.response.item_id == item_id
-            and (trait_id is None or trait_id in request.trait_ids)
-        ):
+        if selected:
             # Digests have fixed widths. Reserve up to eight digits for both
             # unknown wire sizes before compiling the selected body.
             pending = ByteCommitment(sha256="0" * 64, byte_length=16_777_216)
@@ -531,7 +568,13 @@ def _terra_preview(
                     row_bytes=pending.byte_length,
                 ),
             )
-            report_remaining -= 1 + len(json.dumps(entry.model_dump(mode="json")))
+            fixed_metadata = entry.model_dump(
+                mode="json", exclude={"tasks", "exemplar_ids"}
+            )
+            report_remaining -= (
+                1 + len(', "tasks": [], "exemplar_ids": []')
+                + len(json.dumps(fixed_metadata))
+            )
             report_remaining -= 8 * prompt_bytes
             if report_remaining // 8 < payload_limit:
                 payload_limit = report_remaining // 8

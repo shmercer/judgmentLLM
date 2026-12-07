@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import IO, Any
 
 import pytest
+import yaml
 from gemini_fixture import batch_preparation_case
 from test_decisions_contracts import pair_spec, presentation
 from test_decisions_lifecycle import native_spec
@@ -499,6 +500,72 @@ def test_terra_preview_bounds_selected_body_before_compiling(
     monkeypatch.setattr("judgmentllm.openai_batch_transport.compile_request", reject_body)
     with pytest.raises(LifecycleError, match="report read and output budget"):
         preview_prepared_request(config, item_id=_TERRA_ITEM)
+
+
+def test_terra_preview_rejects_repeated_item_ids_before_report_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _terra_spec(tmp_path)
+    assert spec.rubric is not None
+    data = spec.model_dump(mode="json")
+    traits = data["rubric"]["traits"]
+    traits.extend(
+        traits[0] | {"trait_id": f"extra_{index:03d}"}
+        for index in range(192 - len(traits))
+    )
+    item_id = "x" * (96 * 1024)
+    path = tmp_path / "responses.jsonl"
+    path.write_text(
+        json.dumps({"item_id": item_id, "text": "Synthetic input."}) + "\n",
+        encoding="utf-8",
+    )
+    data["input"] = {"path": str(path), "format": "jsonl"}
+    config = _config(tmp_path, RunSpecV3.model_validate(data))
+
+    def reject_dump(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("oversized repeated identities reached report metadata serialization")
+
+    monkeypatch.setattr(
+        "judgmentllm.prepared_preview.PreparedRequestEntry.model_dump", reject_dump
+    )
+    with pytest.raises(LifecycleError, match="report read and output budget"):
+        preview_prepared_request(config, item_id=item_id)
+
+
+def test_terra_preview_bounds_aliased_levels_before_neutral_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _terra_spec(tmp_path).model_dump(mode="json")
+    levels = [
+        {"label": "0", "description": "Low", "numeric_value": 0},
+        {"label": "x" * (96 * 1024), "description": "Middle", "numeric_value": 1},
+        {"label": "2", "description": "High", "numeric_value": 2},
+    ]
+    for trait in data["rubric"]["traits"]:
+        # The shared list produces a YAML alias for a label that appears in
+        # all twelve alternatives once the neutral schema is expanded.
+        trait["levels"] = levels
+    config = tmp_path / "run.yaml"
+    config.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    assert config.stat().st_size < 1024 * 1024
+
+    def reject_serialization(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("oversized schema reached neutral schema serialization")
+
+    monkeypatch.setattr(
+        "judgmentllm.openai_batch_transport.serialize_output_schema", reject_serialization
+    )
+    with pytest.raises(LifecycleError, match="neutral schema byte allowance"):
+        preview_prepared_request(config, item_id=_TERRA_ITEM)
+
+
+def test_terra_preview_clean_minimal_capture_has_no_commitments(tmp_path: Path) -> None:
+    spec = _terra_spec(tmp_path).model_copy(update={"capture": "minimal"})
+    config = _config(tmp_path, spec)
+    data = preview_prepared_request(config, item_id=_TERRA_ITEM)
+    assert data.availability == "minimal_capture"
+    assert data.requests == () and data.preparation_run_id is None
+    assert data.model is None and data.wire_format is None
 
 
 def test_terra_preview_rejects_unbudgeted_batch_artifacts(

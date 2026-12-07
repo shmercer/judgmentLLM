@@ -48,12 +48,13 @@ Prepared inspection bounds the root document at 16 MiB and bounds YAML
 expansion. Terra further limits the combined configuration, reference,
 template and response source files to 1 MiB, and the full local plan to
 64 physical requests and 768 logical rubric tasks. Terra also requires
-`prompt.limits.max_output_bytes` of at most 16 MiB. Preparation stops before
+`prompt.limits.max_output_bytes` of at most 16 MiB and a conservative
+1 MiB pre-serialization bound for each neutral schema. Preparation stops before
 rendering if those limits fail. A 16 MiB cumulative budget for prompts, bodies
 and framed rows bounds rendering and encoding as the remaining allowance
 shrinks. The preview hashes the framing and body without assembling a row.
 The 16 MiB report budget also bounds selected-body compilation, including
-allowance for displaying the prompt. The source and
+allowance for displaying the prompt and repeated task identifiers. The source and
 preparation limits apply to the whole run even when selecting one trait.
 Over-budget inputs return `validation` with exit 2. Use a smaller review
 configuration or source file for whole-run limits and `--trait` to narrow a
