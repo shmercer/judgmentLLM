@@ -495,6 +495,89 @@ def test_installed_native_comparative_unattributable_result(
     assert [event for event in before if event[0] == "POST"] == [("POST", BATCH)]
 
 
+@pytest.mark.parametrize("fault", ["shared_message", "changed_dispute", "wrong_model"])
+def test_installed_native_comparative_disputed_message(
+    tmp_path: Path, fault: str
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(study_spec(HAIKU)), encoding="utf-8")
+    service, scope, approval, run = prepare_study(
+        tmp_path, config, HAIKU, "minimal", max_members=13
+    )
+    cli(tmp_path, *approval)
+    service.set("pairwise", True)
+    cli(tmp_path, "batch", "submit", *scope)
+    run_dir = Path(run)
+    (receipt,) = (run_dir / "batch/operations").glob("*.json")
+    original_receipt = receipt.read_bytes()
+    job = BATCH + "/" + json.loads(original_receipt)["remote_id"]
+    requests = json.loads(service.body())["requests"]
+    first, _, later, *_ = service.result_rows(1, requests, False)
+    first_key = first["custom_id"]
+    later_key = later["custom_id"]
+    source_row = first if fault == "wrong_model" else later
+    message = source_row["result"]["message"].copy()
+    repeated = {
+        "custom_id": first_key,
+        "result": {"type": "succeeded", "message": message},
+    }
+    if fault == "wrong_model":
+        message["model"] = SONNET
+    service.set("wire_overrides", {"1": json.dumps(repeated)})
+
+    checkpoint_rows = 1 if fault == "wrong_model" else 2
+    cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--max-result-rows",
+        str(checkpoint_rows),
+        code=3 if fault == "wrong_model" else 1,
+    )
+    selection = scope[:-2]
+    before = cli(tmp_path, "results", "provenance", *selection)["data"]
+    partial_path = companion(before, "results.jsonl")
+    partial_bytes = partial_path.read_bytes()
+    (original,) = records(partial_path)
+    (member_before,) = [
+        row["evidence"]
+        for row in records(companion(before, "members.jsonl"))
+        if row["evidence"] is not None
+    ]
+    assert member_before["usage"]["remote_response_id"] == "msg_12"
+    assert member_before["identity"]["attempt_id"] == original["attempt_id"]
+    assert original["status"] == "complete"
+    assert original["winner_id"] == original["presented_order"][0]
+    first_path = run_dir / "batch/members" / f"{first_key}.json"
+    first_bytes = first_path.read_bytes()
+
+    if fault == "changed_dispute":
+        message["id"] = "msg_changed_dispute"
+        service.set("wire_overrides", {"1": json.dumps(repeated)})
+    cli(tmp_path, "batch", "resume", *scope, code=1)
+    status = cli(tmp_path, "batch", "status", *selection, mode="closed")["data"]
+    assert status["batch"]["missing_members"] == len(requests) - 1
+    assert status["batch"]["conflicts"] == checkpoint_rows - 1
+    assert status["collection"]["codes"] == ["source_conflict"]
+    report = cli(tmp_path, "results", "provenance", *selection)["data"]
+    assert records(companion(report, "results.jsonl")) == [original]
+    members = records(companion(report, "members.jsonl"))
+    by_key = {row["preparation"]["member_key"]: row["evidence"] for row in members}
+    assert by_key[first_key] == member_before
+    assert by_key[later_key] is None
+    assert not (run_dir / "batch/members" / f"{later_key}.json").exists()
+    assert first_path.read_bytes() == first_bytes
+    assert receipt.read_bytes() == original_receipt
+    assert partial_path.read_bytes() == partial_bytes
+    traffic = service.events()
+    assert [event for event in traffic if event[0] == "POST"] == [("POST", BATCH)]
+    assert [event for event in traffic if event[0] == "GET"].count(
+        ("GET", job + "/results")
+    ) == 2
+
+
 @pytest.mark.r_interop
 def test_r_reads_native_comparative_batch(
     tmp_path: Path,

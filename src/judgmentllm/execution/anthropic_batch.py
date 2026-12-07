@@ -1031,6 +1031,9 @@ class AnthropicBatchSession(BatchSession):
                 ahead = receipt
             if (
                 receipt.capture == "full"
+                # A comparative receipt ahead of the cursor must wait for
+                # replay to verify the preceding response ID claims.
+                and (not comparative or receipt.source_position < target)
                 and not self.repository.get_results_for_attempt(
                     self.run_id, member.attempt_id
                 )
@@ -1117,8 +1120,7 @@ class AnthropicBatchSession(BatchSession):
                 outcome = row.provider_result
                 first = member not in seen
                 if (
-                    first
-                    and comparative
+                    comparative
                     and outcome == "succeeded"
                     and not bind_message(
                         member, row.reported_model, row.remote_response_id
@@ -1147,9 +1149,17 @@ class AnthropicBatchSession(BatchSession):
                     seen[member] = digest, outcome
                 elif seen[member] != (digest, outcome):
                     disputed = True
-                    digest = semantic_digest(
-                        "anthropic-disputed-row-v1", [source, position, member]
-                    )
+                    if comparative:
+                        # Rebuild the same ID reservations before admitting
+                        # rows beyond the saved cursor, even for disputed rows.
+                        digest = semantic_digest(
+                            "anthropic-comparative-disputed-row-v1",
+                            [source, position, member, outcome, row.remote_response_id],
+                        )
+                    else:
+                        digest = semantic_digest(
+                            "anthropic-disputed-row-v1", [source, position, member]
+                        )
             if (
                 ahead is not None
                 and position == target
