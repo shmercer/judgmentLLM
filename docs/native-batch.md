@@ -866,9 +866,11 @@ Issue #155 adds offline V3 preparation on the exact `gpt-6-luna` and
 [#39 comparative configs](../examples/study-native/sources/cj/README.md),
 select `execution.mode: batch_native`, `prompt.structured_output: native`
 and `prompt.native_mechanism: openai.responses.text.format`. Keep independent
-grouping, cache OFF, ties and explanations disabled, and leave effort,
-temperature, top-p and tier unspecified. Use the archived 2,048 output cap
-to reproduce the study wire. `batch prepare` seals the keyed JSONL, and
+grouping, cache OFF, ties and explanations disabled, and omit temperature,
+top-p and tier. Omit reasoning and use the archived 2,048 output cap to
+reproduce the study wire. Offline preparation also accepts the exact typed
+[OpenAI reasoning controls](reasoning-controls.md#openai-responses-native-batch-preparation-114-132).
+`batch prepare` seals the keyed JSONL, and
 `batch crosswalk` exposes the original and presented orders and committed
 attempts before collection. Each scheduled comparison, reversal and
 intentional repeat has its own request.
@@ -908,7 +910,8 @@ submission on the two exact Responses study models requires the original
 [owner approval and manifest seal](cli-spec.md#openai-responses-study-admission).
 The installed CLI reconstructs the frozen request before credential lookup and
 checks the private Linux store, one original shard, expiry, request count, upload
-bytes and explicit output-token limit per member. The exact route, model, inputs,
+bytes and explicit output-token limit per member. The output-token cap must be the
+sole explicit generation setting. The exact route, model, inputs,
 capture and collection limits come from the seal. The existing collection caps
 are 8 MiB per source, 1 MiB per record and 128 rows per invocation, with a
 30-second invocation deadline, up to 30 wait polls and 1,024 I/O steps. These

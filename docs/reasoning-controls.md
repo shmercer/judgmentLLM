@@ -92,6 +92,36 @@ retain default qualification behavior. Historical native profiles authorize no
 new explicit effort or sampling combination. This implementation installs no scopes.
 Offline source-bound candidate preparation grants no execution authority.
 
+### OpenAI Responses native Batch preparation (#114, #132)
+
+Offline V3 `batch_native` preparation with OpenAI SDK 3.42.1 covers exact
+`gpt-6-luna` and `gpt-6.1-terra` Responses requests using the strict
+`openai.responses.text.format` projection. Both rubric scoring and comparative
+judgment have verified wire coverage for omitted effort and explicit `none`,
+`low`, `medium`, `high`, `xhigh`, and `max`. The shared policy also maps explicit
+`standard` and `pro` to `reasoning.mode`. Manifest generation settings and the
+reconstructed output commitment record the exact request and its capability
+facts. The Batch member seals the exact `/v1/responses` JSONL row, including the
+schema and any requested `reasoning.effort` or `reasoning.mode`. Explicit
+`medium` has a different request identity from omission even though `medium`
+is the documented default.
+
+Comparative preparation retains #39's independent, cache-OFF forced choice
+with ties and explanations disabled and sampling omitted. The zero-shot
+prompts, task IDs and `essay_01`/`essay_02` presentation mapping stay stable
+across efforts. Synthetic response screening preserves reported reasoning
+tokens, including zero, as part of output usage, and missing counts stay
+unknown. Rubric explanations remain assessment content. Private reasoning
+items are excluded from retained response evidence.
+
+Use `validate` for field-level diagnostics for unsupported effort and mode
+values. `batch prepare` rejects invalid settings using its safe diagnostic.
+
+Exact Batch serving acceptance and explicit-control admission remain open.
+Direct rubric study approval separately requires `max_output_tokens` as the
+sole explicit generation setting. Public comparative remote controls remain
+disabled. See the [OpenAI native Batch contract](native-batch.md#openai-responses-native-comparative-preparation).
+
 Anthropic PR4 Batch accepts omitted reasoning. A later Batch candidate must
 seal the exact explicit effort and mode with `ReasoningPolicyV1`, verify
 `output_config.effort` and `thinking.type` in the locked Batch POST and obtain

@@ -54,7 +54,7 @@ def test_unsupported_comparative_batch_preparation_is_offline(tmp_path: Path) ->
         {"execution": baseline["execution"] | {"cache_policy": "auto"}},
         {"generation": {"max_output_tokens": CAP, "temperature": 0}},
         {"generation": {"max_output_tokens": CAP, "top_p": 1}},
-        {"generation": {"max_output_tokens": CAP, "reasoning": {"effort": "low"}}},
+        {"generation": {"max_output_tokens": CAP, "reasoning": {"effort": "unknown"}}},
         {"model": "gpt-6-luna-unknown"},
         {
             "endpoint": "chat.completions",
