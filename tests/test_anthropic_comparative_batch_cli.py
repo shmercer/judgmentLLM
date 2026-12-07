@@ -1,5 +1,6 @@
 """Installed offline Messages Batch acceptance for the original #39 comparisons."""
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -13,6 +14,7 @@ from test_openai_responses_batch_study import PACKAGE, companion, records
 from test_openai_responses_batch_study import archived_previews as archived_previews
 
 from judgmentllm.config import load_run_spec
+from judgmentllm.persistence.repository import ReadOnlyRepository
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="Private Linux study store"
@@ -178,7 +180,12 @@ def exercise(
         assert len({row[field] for row in links}) == len(schedule)
     assert len({row["shard_id"] for row in links}) == 1
 
-    for args in (approval, ("batch", "submit", *scope), ("batch", "resume", *scope)):
+    for args in (
+        approval,
+        ("batch", "submit", *scope),
+        ("batch", "collect", *scope, "--wait", "--wait-seconds", "2"),
+        ("batch", "resume", *scope),
+    ):
         denied = cli(root, *args, mode="closed", code=2)
         assert denied["error"]["category"] == "unsupported_capability"
     for action, flags in (
@@ -197,6 +204,14 @@ def exercise(
     assert service.body() == expected_wire(archives, model, schedule, links)
     (receipt,) = (Path(run) / "batch/operations").glob("*.json")
     receipt_bytes = receipt.read_bytes()
+    approval_path = Path(run) / "batch/anthropic-study-approval.json"
+    approval_bytes = approval_path.read_bytes()
+    job = BATCH + "/" + json.loads(receipt_bytes)["remote_id"]
+    with ReadOnlyRepository(root / "store") as repository:
+        operations = repository.connection.execute(
+            "SELECT record_json FROM batch_operations"
+        ).fetchall()
+    assert len(operations) == 1
     assert (
         cli(root, "batch", "status", *selection, mode="closed")["data"]["batch"][
             "accepted_jobs"
@@ -242,11 +257,42 @@ def exercise(
     overrides[str(len(output) - 1 - unsupported)] = json.dumps(record)
     service.set("wire_overrides", overrides)
 
-    cli(root, "batch", "collect", *scope, "--max-result-rows", "1", code=3)
+    checkpoint = cli(
+        root,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--wait-seconds",
+        "2",
+        "--max-result-rows",
+        "1",
+        fault="advance_wait_clock",
+        code=3,
+    )["data"]
+    assert checkpoint["source_manifest_sha256"] == scope[-1]
+    assert checkpoint["batch"]["accepted_jobs"] == 1
+    assert checkpoint["batch"]["missing_members"] == len(links) - 1
+    assert checkpoint["batch"]["recovery_required"] is True
+    waiting = service.events()[len(before) :]
+    assert [event for event in waiting if event[0] == "GET"] == [
+        ("GET", job),
+        ("GET", job),
+        ("GET", job + "/results"),
+    ]
+    assert [event for event in waiting if event[0] == "WAIT"] == [("WAIT", "2")]
     partial = cli(root, "results", "provenance", *selection)["data"]
     partial_path = companion(partial, "results.jsonl")
     partial_bytes = partial_path.read_bytes()
     assert [row["pair_uid"] for row in records(partial_path)] == ["0001"]
+    before = service.events()
+    receipt.rename(detached)
+    try:
+        cli(root, "batch", "resume", *scope, code=1)
+    finally:
+        detached.rename(receipt)
+    assert service.events() == before
+
     cli(root, "batch", "resume", *scope, fault="after_batch_member_receipt", code=77)
     member_receipt = Path(run) / "batch/members" / f"{links[-2]['member_key']}.json"
     member_receipt_bytes = member_receipt.read_bytes()
@@ -330,17 +376,41 @@ def exercise(
         and receipt.read_bytes() == receipt_bytes
     )
     assert member_receipt.read_bytes() == member_receipt_bytes
+    assert approval_path.read_bytes() == approval_bytes
+    with ReadOnlyRepository(root / "store") as repository:
+        assert (
+            repository.connection.execute(
+                "SELECT record_json FROM batch_operations"
+            ).fetchall()
+            == operations
+        )
     assert [
         event for event in service.events() if event[0] in {"GET", "POST"}
     ] == traffic
     assert [event for event in traffic if event[0] == "POST"] == [("POST", BATCH)]
-    job = BATCH + "/" + json.loads(receipt_bytes)["remote_id"]
     assert {path for method, path in traffic if method == "GET"} == {
         job,
         job + "/results",
     }
-    crosswalk_path = root / "crosswalk.json"
-    crosswalk_path.write_text(json.dumps(crosswalk), encoding="utf-8")
+    audit = report["manifest"]
+    descriptor = cli(
+        root,
+        "batch",
+        "crosswalk",
+        *selection,
+        "--file",
+        "--bundle-id",
+        audit["bundle_id"],
+    )["data"]
+    crosswalk_path = Path(run) / descriptor["file"]["relative_path"]
+    assert descriptor["source_manifest_sha256"] == scope[-1]
+    assert descriptor["audit"]["cut"] == audit["cut"]
+    assert descriptor["row_count"] == len(links)
+    assert (
+        hashlib.sha256(crosswalk_path.read_bytes()).hexdigest()
+        == descriptor["file"]["sha256"]
+    )
+    assert records(crosswalk_path) == links
     return report, crosswalk_path
 
 
@@ -354,6 +424,227 @@ def test_installed_native_comparative_batch(
     exercise(tmp_path, archived_previews[1], model, capture)
 
 
+@pytest.mark.parametrize("fault", ["missing", "wrong_model", "shared_message"])
+def test_installed_native_comparative_unattributable_result(
+    tmp_path: Path, fault: str
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(study_spec(HAIKU)), encoding="utf-8")
+    service, scope, approval, run = prepare_study(
+        tmp_path, config, HAIKU, "minimal", max_members=13
+    )
+    cli(tmp_path, *approval)
+    service.set("pairwise", True)
+    cli(tmp_path, "batch", "submit", *scope)
+    requests = json.loads(service.body())["requests"]
+    rows = service.result_rows(1, requests, False)
+    conflicting = rows[-1]
+    message = conflicting["result"]["message"]
+    if fault == "missing":
+        service.set("missing", True)
+    else:
+        if fault == "wrong_model":
+            message["model"] = SONNET
+        else:
+            message["id"] = rows[0]["result"]["message"]["id"]
+        service.set("last_wire_row", json.dumps(conflicting))
+
+    cli(
+        tmp_path, "batch", "collect", *scope, "--wait", "--max-result-rows", "1", code=3
+    )
+    code = 3 if fault == "missing" else 1
+    resumed = cli(tmp_path, "batch", "resume", *scope, code=code)["data"]
+    assert resumed["batch"]["accepted_jobs"] == 1
+    assert resumed["batch"]["missing_members"] == 1
+    assert resumed["batch"]["recovery_required"] is True
+    if code == 1:
+        before = service.events()
+        status = cli(tmp_path, "batch", "status", *scope[:-2], mode="closed")["data"]
+        assert status["outcome"] == "error"
+        assert status["collection"]["codes"] == ["source_conflict"]
+        assert service.events() == before
+
+    key = conflicting["custom_id"]
+    assert not (Path(run) / "batch/members" / f"{key}.json").exists()
+    report = cli(tmp_path, "results", "provenance", *scope[:-2])["data"]
+    results = records(companion(report, "results.jsonl"))
+    members = records(companion(report, "members.jsonl"))
+    assert len(results) == 12
+    by_key = {row["preparation"]["member_key"]: row["evidence"] for row in members}
+    assert by_key.pop(key) is None
+    assert {row["attempt_id"] for row in results} == {
+        evidence["identity"]["attempt_id"] for evidence in by_key.values()
+    }
+    assert (
+        len({evidence["usage"]["remote_response_id"] for evidence in by_key.values()})
+        == 12
+    )
+    assert all(
+        evidence["usage"]["reported_model"] == HAIKU for evidence in by_key.values()
+    )
+    assert (
+        sum(evidence["usage"]["input_tokens"] for evidence in by_key.values()) == 12 * 7
+    )
+    before = service.events()
+    cli(tmp_path, "batch", "resume", *scope, code=code)
+    assert [
+        event
+        for event in service.events()[len(before) :]
+        if event[0] in {"GET", "POST"}
+    ] == []
+    assert [event for event in before if event[0] == "POST"] == [("POST", BATCH)]
+
+
+@pytest.mark.parametrize("fault", ["shared_message", "changed_dispute", "wrong_model"])
+def test_installed_native_comparative_disputed_message(
+    tmp_path: Path, fault: str
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(study_spec(HAIKU)), encoding="utf-8")
+    service, scope, approval, run = prepare_study(
+        tmp_path, config, HAIKU, "minimal", max_members=13
+    )
+    cli(tmp_path, *approval)
+    service.set("pairwise", True)
+    cli(tmp_path, "batch", "submit", *scope)
+    run_dir = Path(run)
+    (receipt,) = (run_dir / "batch/operations").glob("*.json")
+    original_receipt = receipt.read_bytes()
+    job = BATCH + "/" + json.loads(original_receipt)["remote_id"]
+    requests = json.loads(service.body())["requests"]
+    first, _, later, *_ = service.result_rows(1, requests, False)
+    first_key = first["custom_id"]
+    later_key = later["custom_id"]
+    source_row = first if fault == "wrong_model" else later
+    message = source_row["result"]["message"].copy()
+    repeated = {
+        "custom_id": first_key,
+        "result": {"type": "succeeded", "message": message},
+    }
+    if fault == "wrong_model":
+        message["model"] = SONNET
+    service.set("wire_overrides", {"1": json.dumps(repeated)})
+
+    checkpoint_rows = 1 if fault == "wrong_model" else 2
+    cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--max-result-rows",
+        str(checkpoint_rows),
+        code=3 if fault == "wrong_model" else 1,
+    )
+    selection = scope[:-2]
+    before = cli(tmp_path, "results", "provenance", *selection)["data"]
+    partial_path = companion(before, "results.jsonl")
+    partial_bytes = partial_path.read_bytes()
+    (original,) = records(partial_path)
+    (member_before,) = [
+        row["evidence"]
+        for row in records(companion(before, "members.jsonl"))
+        if row["evidence"] is not None
+    ]
+    assert member_before["usage"]["remote_response_id"] == "msg_12"
+    assert member_before["identity"]["attempt_id"] == original["attempt_id"]
+    assert original["status"] == "complete"
+    assert original["winner_id"] == original["presented_order"][0]
+    first_path = run_dir / "batch/members" / f"{first_key}.json"
+    first_bytes = first_path.read_bytes()
+
+    if fault == "changed_dispute":
+        message["id"] = "msg_changed_dispute"
+        service.set("wire_overrides", {"1": json.dumps(repeated)})
+    cli(tmp_path, "batch", "resume", *scope, code=1)
+    status = cli(tmp_path, "batch", "status", *selection, mode="closed")["data"]
+    assert status["batch"]["missing_members"] == len(requests) - 1
+    assert status["batch"]["conflicts"] == checkpoint_rows - 1
+    assert status["collection"]["codes"] == ["source_conflict"]
+    report = cli(tmp_path, "results", "provenance", *selection)["data"]
+    assert records(companion(report, "results.jsonl")) == [original]
+    members = records(companion(report, "members.jsonl"))
+    by_key = {row["preparation"]["member_key"]: row["evidence"] for row in members}
+    assert by_key[first_key] == member_before
+    assert by_key[later_key] is None
+    assert not (run_dir / "batch/members" / f"{later_key}.json").exists()
+    assert first_path.read_bytes() == first_bytes
+    assert receipt.read_bytes() == original_receipt
+    assert partial_path.read_bytes() == partial_bytes
+    traffic = service.events()
+    assert [event for event in traffic if event[0] == "POST"] == [("POST", BATCH)]
+    assert [event for event in traffic if event[0] == "GET"].count(
+        ("GET", job + "/results")
+    ) == 2
+
+
+@pytest.mark.parametrize("prefix_rows", [0, 1], ids=["empty", "nonempty"])
+def test_installed_native_comparative_receipt_with_interrupted_stream(
+    tmp_path: Path, prefix_rows: int
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(study_spec(HAIKU) | {"capture": "full"}), encoding="utf-8"
+    )
+    service, scope, approval, run = prepare_study(
+        tmp_path, config, HAIKU, "full", max_members=13
+    )
+    service.set("pairwise", True)
+    cli(tmp_path, *approval)
+    cli(tmp_path, "batch", "submit", *scope)
+    run_dir = Path(run)
+    (create_receipt,) = (run_dir / "batch/operations").glob("*.json")
+    create_bytes = create_receipt.read_bytes()
+    job = BATCH + "/" + json.loads(create_bytes)["remote_id"]
+    requests = json.loads(service.body())["requests"]
+    rows = service.result_rows(1, requests, False)
+    if prefix_rows:
+        cli(tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", code=3)
+    cli(
+        tmp_path, "batch", "resume", *scope, fault="after_batch_member_receipt", code=77
+    )
+
+    ahead_key = rows[prefix_rows]["custom_id"]
+    member_receipt = run_dir / "batch/members" / f"{ahead_key}.json"
+    member_bytes = member_receipt.read_bytes()
+    saved = json.loads(member_bytes)
+    assert saved["source_position"] == prefix_rows and saved["capture"] == "full"
+    selection = scope[:-2]
+    before = cli(tmp_path, "batch", "status", *selection, mode="closed")["data"]
+    assert before["batch"]["missing_members"] == len(requests) - prefix_rows
+
+    service.set("interrupt_result_job", 1)
+    before_resume = len(service.events())
+    resumed = cli(tmp_path, "batch", "resume", *scope, code=3)["data"]
+    assert resumed["batch"]["missing_members"] == len(requests) - 1
+    report = cli(tmp_path, "results", "provenance", *selection)["data"]
+    (result,) = records(companion(report, "results.jsonl"))
+    members = records(companion(report, "members.jsonl"))
+    (accepted,) = [row for row in members if row["evidence"] is not None]
+    assert accepted["preparation"]["member_key"] == rows[0]["custom_id"]
+    evidence = accepted["evidence"]
+    assert evidence["identity"]["attempt_id"] == result["attempt_id"]
+    assert (result["status"], result["winner_id"]) == (
+        "complete",
+        result["presented_order"][0],
+    )
+    usage = evidence["usage"]
+    assert (
+        usage["remote_response_id"],
+        usage["input_tokens"],
+        usage["output_tokens"],
+    ) == (
+        "msg_12",
+        7,
+        3,
+    )
+    assert member_receipt.read_bytes() == member_bytes
+    assert create_receipt.read_bytes() == create_bytes
+    events = service.events()
+    assert ("GET", job + "/results") in events[before_resume:]
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH)]
+
+
 @pytest.mark.r_interop
 def test_r_reads_native_comparative_batch(
     tmp_path: Path,
@@ -364,7 +655,7 @@ def test_r_reads_native_comparative_batch(
     report, crosswalk = exercise(tmp_path, archived_previews[1], SONNET, "minimal")
     code = """
 args <- commandArgs(TRUE)
-links <- jsonlite::fromJSON(args[1])$rows
+links <- jsonlite::stream_in(file(args[1]), verbose = FALSE)
 canonical <- jsonlite::stream_in(file(args[2]), verbose = FALSE)
 csv <- read.csv(args[3], colClasses = "character", na.strings = "NA",
                 check.names = FALSE)

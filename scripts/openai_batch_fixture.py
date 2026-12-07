@@ -616,6 +616,25 @@ def main() -> None:
                             lambda: None,
                         )
                     )
+                    if "--wait-seconds" in options:
+                        from judgmentllm import native_batch
+
+                        # Exclude preflight wall time from the synthetic wait.
+                        wait_time = 0.0
+
+                        def wait_clock(_: asyncio.BaseEventLoop) -> float:
+                            return wait_time
+
+                        async def advance_wait(seconds: float) -> None:
+                            nonlocal wait_time
+                            wait_time += seconds
+
+                        stack.enter_context(
+                            patch.object(asyncio.BaseEventLoop, "time", wait_clock)
+                        )
+                        stack.enter_context(
+                            patch.object(native_batch, "sleep", advance_wait)
+                        )
 
                 def lookup(provider: str) -> Any:
                     if keyring:
