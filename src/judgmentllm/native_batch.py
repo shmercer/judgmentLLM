@@ -632,6 +632,11 @@ async def _control(
                     )
                 record_stop(repository, identifier, ownership.owner.token, remote=True)
     openai = isinstance(manifest, ExecutableRunManifestV13)
+    comparative_read = (
+        isinstance(manifest, ExecutableRunManifestV13)
+        and manifest.native_comparative
+        and action in ("poll", "collect", "resume")
+    )
     from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
 
@@ -647,7 +652,10 @@ async def _control(
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
             require_sdk()
             adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
-            adapter.reconcile_uploads = action not in ("poll", "wait")
+            adapter.reconcile_uploads = not comparative_read and action not in (
+                "poll",
+                "wait",
+            )
             session_type = OpenAIBatchSession
     else:
         adapter = MockBatchAdapter(
@@ -692,8 +700,21 @@ async def _control(
                 if (scheduled is not None and scheduled.scope is None) or (
                     openai_keyring_seal is not None and scheduled is None
                 ):
-                    session.recover_wait_creates()
+                    session.recover_create_receipts()
                 wait_outcome = await session.wait_collect(spec, use_frozen_snapshot)
+            elif comparative_read:
+                # Admission verified the original sender and retained receipts.
+                # Project a receipt saved before interruption, then only read
+                # the accepted job and its sources.
+                assert isinstance(session, OpenAIBatchSession)
+                session.recover_create_receipts()
+                if action == "poll":
+                    await session.poll()
+                else:
+                    selected = await session.collect_ready(spec, use_frozen_snapshot)
+                    if action == "resume" and not selected:
+                        await session.poll()
+                        await session.collect_ready(spec, use_frozen_snapshot)
             else:
                 if action in ("cancel", "stop"):
                     session.stop(remote=action == "cancel")
@@ -765,7 +786,7 @@ async def _control(
             if scheduled is not None:
                 scheduled.interrupted = True
             if budget.external_cancelled():
-                if not waiting:
+                if not waiting and not comparative_read:
                     session.stop(remote=False)
                 raise asyncio.CancelledError from None
             if isinstance(
@@ -780,7 +801,7 @@ async def _control(
         except BaseException as error:
             if waiting and isinstance(error, asyncio.CancelledError):
                 budget.latch_wait_cancellation(error)
-            elif not waiting and budget.external_cancelled():
+            elif not waiting and not comparative_read and budget.external_cancelled():
                 session.stop(remote=False)
             raise
         finally:
@@ -820,7 +841,7 @@ async def _control(
     if (
         wait_outcome == "error"
         or status.outcome == "error"
-        or (waiting and status.batch.conflicts)
+        or ((waiting or comparative_read) and status.batch.conflicts)
     ):
         outcome = "error"
     elif waiting and (
