@@ -364,6 +364,10 @@ def _sealed_gemini_manifest(
         raise LifecycleError(
             "validation", "Gemini keyring Batch requires the exact V16 seal"
         )
+    if manifest.native_comparative:
+        raise LifecycleError(
+            "unsupported_capability", "Gemini native comparative Batch is offline only"
+        )
     return manifest
 
 

@@ -255,6 +255,8 @@ def _manifest(
     if spec.schema_version == 2:
         manifest_data["output_selection"] = resolve_schema_selection(spec, capabilities)
     if gemini_batch is not None:
+        from judgmentllm.gemini_batch_transport import is_native_comparative
+
         gemini_manifest_type = (
             ExecutableRunManifestV16
             if isinstance(gemini_batch, GeminiBatchExecutionContextV1)
@@ -264,6 +266,7 @@ def _manifest(
             manifest_data
             | {
                 "batch_context": gemini_batch,
+                "native_comparative": is_native_comparative(spec),
                 "batch_shard_count": 0,
                 "batch_member_count": 0,
                 "batch_index_sha256": "0" * 64,
@@ -1267,6 +1270,11 @@ def open_prepared_run(
 
                 if manifest.native_comparative != is_native_comparative(current):
                     raise PreparationError("Anthropic Batch comparative scope differs")
+            elif isinstance(manifest, ExecutableRunManifestV15):
+                from judgmentllm.gemini_batch_transport import is_native_comparative
+
+                if manifest.native_comparative != is_native_comparative(current):
+                    raise PreparationError("Gemini Batch comparative scope differs")
             if capability_resolver is not None:
                 capabilities = capability_resolver(current)
             profile = _revalidate_record(capabilities) if capabilities else None

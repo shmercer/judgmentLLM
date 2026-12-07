@@ -294,6 +294,13 @@ sealed synthetic study fixture. It retains the original job and member
 identities across collection and resumes. Public remote controls remain gated.
 [Anthropic comparative Batch scope](native-batch.md#anthropic-messages-native-comparative-preparation)
 
+Gemini Developer GenerateContent can prepare the original #39 comparisons
+offline for `gemini-3.5-flash-lite` and `gemini-3.8-flash`. The installed
+synthetic fixture checks the archived native winner schema, reversed and
+repeated occurrences, original receipt recovery and R exports. The comparative
+scope has no keyring or remote operation admission.
+[Gemini comparative Batch scope](native-batch.md#native-comparative-preparation)
+
 OpenAI has scoped offline Batch compilers for strict native output and explicit
 caching on the exact Responses study models. Anthropic V14 prepares native
 rubric output for `claude-haiku-5-5` and `claude-sonnet-5-5` and keeps public

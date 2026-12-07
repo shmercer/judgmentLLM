@@ -270,10 +270,12 @@ class GeminiBatchSession(BatchSession):
             if (
                 not isinstance(self.manifest, ExecutableRunManifestV16)
                 or self.manifest.batch_context != adapter.context()
+                or (self.manifest.native_comparative and adapter.live)
             ):
                 raise IntegrityError("Gemini Batch adapter differs from the seal")
             self.status_model = GeminiBatchJobV1
             self.model = model_path(adapter.context().model)
+            self.native_comparative = self.manifest.native_comparative
             reject_unbound_developer_scope(self.store)
         except BaseException:
             self.close()
@@ -1403,7 +1405,9 @@ class GeminiBatchSession(BatchSession):
         for line in lines:
             self.io.physical_step()
             try:
-                projected = self.transport.screen_member(line, members.keys())
+                projected = self.transport.screen_member(
+                    line, members.keys(), native_comparative=self.native_comparative
+                )
             finally:
                 self.io.read_ready()
             key, _, _, safe, exact = projected
@@ -1479,7 +1483,9 @@ class GeminiBatchSession(BatchSession):
                     conflicts.add(key)
                 continue
             try:
-                projected = self.transport.screen_member(line, members.keys())
+                projected = self.transport.screen_member(
+                    line, members.keys(), native_comparative=self.native_comparative
+                )
             except BatchWireError:
                 invalid.add(key)
                 continue

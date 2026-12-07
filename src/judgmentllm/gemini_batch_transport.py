@@ -31,29 +31,48 @@ from judgmentllm.transport import _contract  # pyright: ignore[reportPrivateUsag
 _JSON_SCHEMA: Literal["gemini.generate_content.response_json_schema"] = (
     "gemini.generate_content.response_json_schema"
 )
-_NATIVE_RUBRIC_MODELS = frozenset({"gemini-3.5-flash-lite", "gemini-3.8-flash"})
+GEMINI_BATCH_NATIVE_MODELS = frozenset({"gemini-3.5-flash-lite", "gemini-3.8-flash"})
 
 
-def _validate_native_rubric(spec: RunSpecV3) -> None:
+def is_native_comparative(spec: RunSpecification) -> bool:
+    return (
+        isinstance(spec, RunSpecV3)
+        and spec.task_kind == "pairwise"
+        and spec.prompt.structured_output == "native"
+    )
+
+
+def _validate_native_output(spec: RunSpecV3) -> None:
     if spec.prompt.native_mechanism != _JSON_SCHEMA:
         raise ValueError(
             "Gemini Batch native output requires the JSON Schema mechanism"
         )
-    if spec.task_kind != "rubric" or spec.model not in _NATIVE_RUBRIC_MODELS:
+    if spec.model not in GEMINI_BATCH_NATIVE_MODELS:
         raise ValueError(
-            "Gemini Batch native output is available offline for rubric scoring with "
+            "Gemini Batch native output is available offline with "
             "gemini-3.5-flash-lite or gemini-3.8-flash"
         )
     if spec.execution.grouping == "auto" or spec.prompt.output_order != "together":
         raise ValueError(
-            "Gemini Batch native rubric output requires explicit grouping and "
+            "Gemini Batch native output requires explicit grouping and "
             "output_order: together"
         )
     if spec.generation is not None and (
         spec.generation.temperature is not None or spec.generation.top_p is not None
     ):
         raise ValueError(
-            "Gemini Batch native rubric output requires omitted temperature and top_p"
+            "Gemini Batch native output requires omitted temperature and top_p"
+        )
+    if is_native_comparative(spec) and (
+        spec.allow_ties
+        or spec.execution.explanations
+        or spec.execution.grouping != "independent"
+        or spec.execution.bulk_limits is not None
+        or spec.prompt.cache_breakpoints is not None
+    ):
+        raise ValueError(
+            "Gemini Batch native comparative output requires independent forced choices "
+            "without explanations, bulk limits or cache breakpoints"
         )
 
 
@@ -89,7 +108,7 @@ def require_gemini_batch(
                 "Gemini Batch native fixture requires the JSON Schema mechanism"
             )
     elif policy == "native":
-        _validate_native_rubric(checked)
+        _validate_native_output(checked)
     model_path(checked.model)
     validate_sampling(checked.generation)
     return checked
