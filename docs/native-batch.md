@@ -377,7 +377,7 @@ sampling, explicit reasoning and prompt-cache overrides fail
 locally. The Sonnet 4.6 output-token bound is 128,000. Unknown models can be
 sealed offline with unknown serving capability. The route checks actual and
 loaded Anthropic 2.3.0 and HTTPX2 2.16.0 before constructing any client.
-Explicit native output is available in the offline rubric scope for
+Explicit native output is available for offline rubric and comparative preparation on
 `claude-haiku-5-5` and `claude-sonnet-5-5`. The sealed Messages body carries
 `output_config.format` with a JSON Schema projection. Each frozen run binds
 one model, and local validation still applies to keyed result rows. See the
@@ -401,6 +401,29 @@ a `requests` array. The complete POST body is limited to 1,000 members and
 16 MiB. Manifest 14, prepared request 11, output commitment 5 and audit 3
 are additive. SQLite 4, the normalized schema-one files and the 11 audit
 companions retain their existing layouts.
+
+### Anthropic Messages native comparative preparation
+
+Start with the [#39 comparative configs](../examples/study-native/sources/cj/README.md).
+Select `execution.mode: batch_native`, `prompt.structured_output: native`
+and `prompt.native_mechanism: anthropic.messages.output_config.format`.
+Keep independent grouping, cache OFF and output ordered together, with ties
+and explanations disabled. Omit tier, account, sampling and explicit reasoning
+controls. Use the archived 2,048 output cap to reproduce the study payload.
+
+`batch prepare` seals one keyed Messages request per occurrence. `batch crosswalk`
+exposes its original and presented order and initial attempt before collection.
+The closed native schema supplies only `winner_id` with alias `essay_01` or
+`essay_02`. Local validation rejects duplicate keys, unknown aliases and extra
+fields. The recorded presentation resolves a valid alias to the supplied winner.
+Probability and confidence fields remain separately unknown. A truncation or
+unsupported Messages completion leaves the winner missing and retains any
+attributable usage once per physical member.
+
+V14 seals this scope with `native_comparative: true`. The installed synthetic
+study fixture binds one approval and the original create receipt to that seal.
+Public remote controls retain the existing unsupported-capability diagnosis.
+[Installed CLI and R checks](../tests/test_anthropic_comparative_batch_cli.py)
 
 ### Submission, cancellation and recovery
 

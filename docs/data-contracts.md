@@ -1201,3 +1201,8 @@ classification. Typed HTTP header and completion facts reference eligible
 private control evidence in the existing schema-4 artifact store. Audit 3
 verifies these references and their capture mode when reopening a named cut.
 The 11 companions retain their existing formats. [Anthropic evidence contract](native-batch.md#anthropic-messages-batch-m5-pr4).
+
+Manifest 14 records `native_comparative: true` for the exact Haiku and Sonnet
+offline comparative scope. The field is omitted on text and rubric seals.
+The standard prepared occurrence crosswalk and schema-1 winner, probability
+and confidence fields apply to the keyed comparative outcomes.

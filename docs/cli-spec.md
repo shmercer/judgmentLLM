@@ -889,8 +889,10 @@ judgmentllm batch collect --run ID --store STORE --anthropic-study-seal SHA256 -
 ```
 
 The scope requires the exact SHA-256 of the V14 manifest in a private Linux
-store and an original native rubric configuration with an explicit
-`generation.max_output_tokens`. Approval returns the version-1 control envelope
+store and an original native configuration with an explicit
+`generation.max_output_tokens`. Supported synthetic scopes include rubric and
+[winner-only comparative](native-batch.md#anthropic-messages-native-comparative-preparation)
+preparations on the exact study models. Approval returns the version-1 control envelope
 with `data.approved: true` and sends no request. The synthetic issuer supplies
 the exact job's bounds, an absolute expiry with a UTC offset and the original
 approved credential. The expiry is committed with approval and checked before

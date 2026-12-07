@@ -582,7 +582,7 @@ async def _control(
     anthropic_adapter = None
     if isinstance(manifest, ExecutableRunManifestV14):
         with _errors(identifier, root):
-            if waiting:
+            if waiting or manifest.native_comparative:
                 raise LifecycleError(
                     "unsupported_capability",
                     "Anthropic Batch remote controls are disabled",

@@ -99,7 +99,9 @@ V3 `anthropic/messages` can prepare native Batch requests offline with cache
 schema. Explicit native output preparation for [#114](https://github.com/shmercer/judgmentllm/issues/114)
 supports `claude-haiku-5-5` and `claude-sonnet-5-5` in separate frozen runs.
 It accepts grouped or independent rubric scoring with optional explanations
-and `prompt.output_order: together`.
+and `prompt.output_order: together`. The same models support
+[offline native comparative preparation](native-batch.md#anthropic-messages-native-comparative-preparation)
+with independent, winner-only forced choices.
 
 Use the original [#39 study rubric, templates and synthetic responses](../examples/study-native/README.md).
 For a Batch copy of a study configuration, set `execution.mode: batch_native`,

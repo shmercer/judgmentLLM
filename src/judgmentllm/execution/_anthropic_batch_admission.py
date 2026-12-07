@@ -14,7 +14,11 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from judgmentllm.anthropic_batch_transport import _STUDY_MODELS, require_anthropic_batch
+from judgmentllm.anthropic_batch_transport import (
+    ANTHROPIC_BATCH_NATIVE_MODELS,
+    is_native_comparative,
+    require_anthropic_batch,
+)
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
@@ -186,8 +190,8 @@ class StudyBatchFixtureAdmission:
             self.selector != STUDY_CREDENTIAL_SELECTOR
             or type(self.transport) is not MockTransport
             or repository.get_manifest(run_id).artifact.sha256 != self.seal
-            or manifest.batch_context.model not in _STUDY_MODELS
-            or manifest.task_kind != "rubric"
+            or manifest.batch_context.model not in ANTHROPIC_BATCH_NATIVE_MODELS
+            or (manifest.task_kind != "rubric" and not manifest.native_comparative)
         ):
             raise IntegrityError(
                 "Anthropic study Batch requires the exact sealed study route and selector"
@@ -219,9 +223,12 @@ class StudyBatchFixtureAdmission:
                 )
             spec, _ = _restore_context(repository, manifest, None)
             checked = require_anthropic_batch(spec)
-            if checked.prompt.structured_output != "native":
+            if (
+                checked.prompt.structured_output != "native"
+                or manifest.native_comparative != is_native_comparative(checked)
+            ):
                 raise IntegrityError(
-                    "Anthropic study Batch requires native rubric output"
+                    "Anthropic study Batch requires its sealed native output scope"
                 )
             if policy is not None:
                 tokens = (

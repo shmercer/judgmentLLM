@@ -51,7 +51,7 @@ from judgmentllm.transport import _contract
 
 BATCH_PATH = "/v1/messages/batches"
 BATCH_ORIGIN = "https://api.anthropic.com"
-_STUDY_MODELS = frozenset({"claude-haiku-5-5", "claude-sonnet-5-5"})
+ANTHROPIC_BATCH_NATIVE_MODELS = frozenset({"claude-haiku-5-5", "claude-sonnet-5-5"})
 
 
 def batch_source_id(manifest_sha256: str, shard_id: str, submission_id: str) -> str:
@@ -75,6 +75,14 @@ def require_sdk() -> None:
             raise AnthropicReadinessError("missing_extra") from None
 
 
+def is_native_comparative(spec: RunSpecification) -> bool:
+    return (
+        isinstance(spec, RunSpecV3)
+        and spec.task_kind == "pairwise"
+        and spec.prompt.structured_output == "native"
+    )
+
+
 def require_anthropic_batch(spec: RunSpecification) -> RunSpecV3:
     if (
         not isinstance(spec, RunSpecV3)
@@ -91,13 +99,22 @@ def require_anthropic_batch(spec: RunSpecification) -> RunSpecV3:
             "Anthropic Batch requires V3 non-strict Messages, cache OFF, and no tier, account or bulk override"
         )
     if spec.prompt.structured_output == "native" and (
-        spec.model not in _STUDY_MODELS
-        or spec.task_kind != "rubric"
+        spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS
         or spec.prompt.output_order != "together"
     ):
         raise ValueError(
-            "Anthropic Batch native output preparation requires rubric output ordered together "
+            "Anthropic Batch native output preparation requires output ordered together "
             "on claude-haiku-5-5 or claude-sonnet-5-5"
+        )
+    if is_native_comparative(spec) and (
+        spec.prompt.native_mechanism != "anthropic.messages.output_config.format"
+        or spec.allow_ties
+        or spec.execution.explanations
+        or spec.execution.grouping != "independent"
+    ):
+        raise ValueError(
+            "Anthropic Batch native comparative preparation requires independent forced choices "
+            "with anthropic.messages.output_config.format and no explanations"
         )
     if spec.generation is not None:
         if any(
