@@ -270,6 +270,9 @@ class BatchRunStatusV1(EvidenceModel):
     outcome: Literal["ok", "partial", "error"]
     batch: BatchDetailV1
     artifacts: dict[str, str | None]
+    source_manifest_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     collection: OpenAIBatchCollectionV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

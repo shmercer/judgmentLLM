@@ -250,7 +250,7 @@ def prepare_batch(
 def get_batch_status(
     run_id: str | Path, *, store: str | Path | None = None
 ) -> BatchRunStatusV1:
-    """Inspect a short local snapshot; no adapter or assessment source is opened."""
+    """Read status and its verified manifest seal from one local snapshot."""
     with _errors():
         identifier, root = resolve_run_for_inspection(
             run_id, store, allow_v12_posix_read=True
@@ -308,7 +308,7 @@ def _batch_status(
             )
             if not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15):
                 raise ValueError("run has no native batch manifest")
-            state = repository.get_run(identifier).state
+            run = repository.get_run(identifier)
             batch_detail = detail(repository, identifier, manifest.batch_shard_count)
             collection = None
             if isinstance(manifest, ExecutableRunManifestV13):
@@ -331,7 +331,8 @@ def _batch_status(
         return BatchRunStatusV1(
             collection=collection,
             run_id=identifier,
-            run_status=state,
+            run_status=run.state,
+            source_manifest_sha256=run.manifest_sha256,
             outcome="error"
             if not isinstance(manifest, ExecutableRunManifestV16)
             and collection is not None

@@ -1095,9 +1095,9 @@ def test_genuine_pr2_schema4_manifest12_audit1_remain_immutable(
         writes = _block_v12_writes(inspection)
         for identifier, selected_store in ((run_id, root), (directory, None)):
             assert get_run(identifier, store=selected_store).batch is not None
-            assert not get_batch_status(
-                identifier, store=selected_store
-            ).batch.recovery_required
+            status = get_batch_status(identifier, store=selected_store)
+            assert not status.batch.recovery_required
+            assert status.source_manifest_sha256 == metadata["manifest_sha256"]
             old = export_batch_provenance(
                 identifier, store=selected_store, bundle_id=bundle_id
             )

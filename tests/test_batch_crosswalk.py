@@ -1,5 +1,6 @@
 """Prepared comparative identities through synthetic Batch, the console and R."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -326,6 +327,119 @@ def test_installed_batch_crosswalk_at_zero_results(tmp_path: Path) -> None:
         """,
             str(output),
             seal,
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+
+
+@pytest.mark.r_interop
+def test_installed_batch_status_reports_exact_preparation_seal(tmp_path: Path) -> None:
+    config = configuration(tmp_path)
+    original = tmp_path / "original-store"
+    other = tmp_path / "other-store"
+    console = Path(sys.executable).with_name(
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    rscript = shutil.which("Rscript")
+    assert console.is_file() and rscript is not None
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    env = {
+        key: os.environ[key]
+        for key in (
+            "PATH",
+            "SYSTEMROOT",
+            "LANG",
+            "LC_ALL",
+            "R_LIBS",
+            "R_LIBS_USER",
+            "R_LIBS_SITE",
+        )
+        if key in os.environ
+    }
+    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONDONTWRITEBYTECODE="1")
+
+    def cli(store: Path, *args: str) -> bytes:
+        completed = subprocess.run(
+            [str(console), *args, "--run", "001", "--store", str(store), "--json"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        assert completed.returncode == 0, (completed.stdout, completed.stderr)
+        assert completed.stderr == b"" and len(completed.stdout.splitlines()) == 1
+        assert b"SYNTHETIC_TEXT" not in completed.stdout
+        return completed.stdout
+
+    first = json.loads(cli(original, "batch", "prepare", "--config", str(config)))
+    reference = tmp_path / "crosswalk.json"
+    reference.write_bytes(cli(original, "batch", "crosswalk"))
+    responses = tmp_path / "responses.jsonl"
+    responses.write_text(
+        responses.read_text(encoding="utf-8").replace(
+            "SYNTHETIC_TEXT", "SYNTHETIC_TEXT_REVISED"
+        ),
+        encoding="utf-8",
+    )
+    second = json.loads(cli(other, "batch", "prepare", "--config", str(config)))
+    manifests = [Path(report["artifacts"]["manifest"]) for report in (first, second)]
+    digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in manifests]
+    assert (
+        json.loads(reference.read_bytes())["data"]["source_manifest_sha256"]
+        == digests[0]
+    )
+    assert digests[0] != digests[1]
+    for store in (original, other):
+        assert service_counts(store) == {"forwards": 0, "jobs": 0, "cancelled": 0}
+        (store / "mock-batch-service.sqlite3").unlink()
+    for path in (config, responses, tmp_path / "pairs.jsonl"):
+        path.unlink()
+
+    pending = tmp_path / "pending.json"
+    pending.write_bytes(cli(original, "batch", "status"))
+    other_pending = tmp_path / "other-pending.json"
+    other_pending.write_bytes(cli(other, "batch", "status"))
+    cli(original, "runs", "cancel")
+    stopped = tmp_path / "stopped.json"
+    stopped.write_bytes(cli(original, "batch", "status"))
+    assert [
+        hashlib.sha256(path.read_bytes()).hexdigest() for path in manifests
+    ] == digests
+
+    completed = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            "-e",
+            """
+            args <- commandArgs(trailingOnly = TRUE)
+            saved <- jsonlite::fromJSON(args[[1]])$data[["source_manifest_sha256"]]
+            check <- function(path, state, stopped) {
+                x <- jsonlite::fromJSON(path)
+                stopifnot(x$schema_version == 1, x$command == "batch status",
+                    x$status == "ok", identical(x$run_id, "001"),
+                    x$run_status == state, x$data$batch$accepted_jobs == 0,
+                    identical(x$data$batch$local_stop, stopped),
+                    identical(x$data$batch$cancel_all, FALSE))
+                x$data[["source_manifest_sha256"]]
+            }
+            stopifnot(identical(check(args[[2]], "submitted", FALSE), saved),
+                identical(check(args[[3]], "submitted", FALSE), args[[5]]),
+                !identical(args[[5]], saved),
+                identical(check(args[[4]], "cancelled", TRUE), saved))
+        """,
+            str(reference),
+            str(pending),
+            str(other_pending),
+            str(stopped),
+            digests[1],
         ],
         cwd=tmp_path,
         env=env,

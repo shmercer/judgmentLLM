@@ -180,6 +180,13 @@ judgmentllm results provenance --run 001 --store private/store --json
 ```
 
 `status` without `--refresh` is a local snapshot with no adapter or source access.
+`get_batch_status` returns `source_manifest_sha256`, the lowercase SHA-256 of
+the exact original sealed manifest bytes. The reader verifies the published
+manifest against the registered object and database seal in the same registry
+transaction that reads status. This includes sealed historical manifests in
+their original encoding. The field is optional when reading older responses.
+Unsealed runs retain the existing status error behavior.
+
 The ordinary CLI JSON envelope and partial exit 3 remain unchanged. The fixture
 path and any nondefault mock limits must be supplied consistently when reopening.
 No command accepts arbitrary provider request JSON. `run live`/bulk entry points
