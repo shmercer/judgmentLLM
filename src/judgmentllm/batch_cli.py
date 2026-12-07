@@ -12,7 +12,7 @@ from judgmentllm.batch_models import (
     BatchMockOptions,
     BatchRunStatusV1,
 )
-from judgmentllm.cli_controls import LifecycleGroup, perform
+from judgmentllm.cli_controls import LifecycleGroup, fail, perform
 from judgmentllm.config import load_run_spec
 from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
@@ -25,6 +25,7 @@ from judgmentllm.native_batch import (
     _approve_openai_study_submit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
+    export_batch_crosswalk,
     get_batch_crosswalk,
     get_batch_status,
     poll_batch,
@@ -49,10 +50,24 @@ def register_commands(app: typer.Typer) -> None:
     def crosswalk(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path | None, typer.Option()] = None,
+        file: Annotated[
+            bool, typer.Option("--file", help="Publish JSONL and print its descriptor.")
+        ] = False,
+        bundle_id: Annotated[
+            str | None,
+            typer.Option(help="Use the membership of this saved Batch audit."),
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         """Read sealed comparative occurrence and Batch member identities offline."""
-        perform(lambda: get_batch_crosswalk(run, store=store))
+        if file:
+            perform(
+                lambda: export_batch_crosswalk(run, store=store, bundle_id=bundle_id)
+            )
+        elif bundle_id is not None:
+            fail("validation", "--bundle-id requires --file")
+        else:
+            perform(lambda: get_batch_crosswalk(run, store=store))
 
     @group.command("prepare")
     def prepare(

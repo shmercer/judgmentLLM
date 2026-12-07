@@ -870,6 +870,15 @@ response's `data.source_manifest_sha256` as well as checking `run_id`. Pending
 and locally stopped observations carry the same seal for the same preparation.
 A missing seal in an older response leaves the preparation identity unverified.
 
+Use `batch crosswalk --file --json` when reading membership through a bounded
+control channel. Check the run ID, the original seal and the
+[file and row versions](data-contracts.md#file-backed-batch-occurrence-crosswalk),
+then verify exact file bytes and stream rows with `jsonlite::stream_in()`.
+When importing a saved Batch audit, pass its `--bundle-id` and compare the
+returned audit identity and cut before joining results by attempt ID.
+The local installed fixture streams an oversized, 18,000-member synthetic
+crosswalk at a saved zero-result cut with source files removed.
+
 
 ## M5 PR3 OpenAI Batch acceptance
 

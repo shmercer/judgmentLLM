@@ -53,6 +53,20 @@ run ID in `run_id` and the versioned [crosswalk fields](data-contracts.md#prepar
 in `data`. A saved retry attempt appears there once its member is committed.
 The command accepts a run ID or a run directory, just like local Batch status.
 
+For a bounded control response, publish the same rows to a JSONL file.
+
+```console
+judgmentllm batch crosswalk --run RUN --store STORE --file --json
+judgmentllm batch crosswalk --run RUN --store STORE --file --bundle-id BUNDLE_ID --json
+```
+
+`artifacts.crosswalk` gives the local file path. `data` gives the [versioned
+file descriptor](data-contracts.md#file-backed-batch-occurrence-crosswalk)
+with the original run seal and exact byte identity. Use `--bundle-id` with
+`--file` to read the membership of an existing `results provenance` Batch audit.
+The Python equivalent is `export_batch_crosswalk(RUN, store=STORE,
+bundle_id=BUNDLE_ID)`, with the bundle ID optional.
+
 ## Managed bulk-live
 
 `judgmentllm run --config FILE` selects `live` or `bulk_live` from the

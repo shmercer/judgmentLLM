@@ -6,18 +6,40 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from test_native_batch import mock_fixture, service_counts
 
-from judgmentllm import RetrySelection, get_batch_crosswalk, prepare_batch, resume_batch
+from judgmentllm import (
+    BatchLimitsV1,
+    BatchMockOptions,
+    RetrySelection,
+    export_batch_crosswalk,
+    export_batch_provenance,
+    get_batch_crosswalk,
+    prepare_batch,
+    resume_batch,
+)
+from judgmentllm.batch_models import BatchOccurrenceLink
+from judgmentllm.execution import batch_crosswalk
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.results import PairwiseResult
 
 ORDERS = (("001", "002"), ("002", "001"), ("001", "002"))
 UIDS = ("01", "02", "03")
+
+
+def durable_files(store: Path) -> dict[Path, str]:
+    return {
+        path.relative_to(store): bytes_digest(path.read_bytes())
+        for path in store.rglob("*")
+        if path.is_file()
+    }
 
 
 def configuration(directory: Path) -> Path:
@@ -141,6 +163,17 @@ def test_batch_crosswalk_correlates_reordered_results_and_committed_retry(
             assert result.status == "invalid" and link.pair_uid == "03"
     assert winners == {"01": "001", "02": "002"}
     assert get_batch_crosswalk("001", store=store) == original
+    audit = export_batch_provenance("001", store=store)
+    bundle = audit.manifest.bundle_id
+    original_file = export_batch_crosswalk("001", store=store, bundle_id=bundle)
+    original_bytes = b"".join(canonical_bytes(row) + b"\n" for row in original.rows)
+    assert original_file.audit is not None
+    assert original_file.audit.bundle_id == bundle
+    assert original_file.audit.cut == audit.manifest.cut
+    assert original_file.audit.manifest_sha256 == bytes_digest(
+        Path(audit.manifest_path).read_bytes()
+    )
+    assert Path(original_file.artifacts["crosswalk"]).read_bytes() == original_bytes
 
     repeated = original.rows[-1]
     retry = RetrySelection(task_ids=(repeated.task_id,), operation_id="synthetic-retry")
@@ -158,6 +191,7 @@ def test_batch_crosswalk_correlates_reordered_results_and_committed_retry(
         assert pending is not None and pending.authorization_id == retry.operation_id
     assert service_counts(store)["jobs"] == 1
     assert get_batch_crosswalk("001", store=store) == original
+    assert export_batch_crosswalk("001", store=store).file == original_file.file
 
     resume_batch("001", store=store, mock=mock)
     recovered = get_batch_crosswalk("001", store=store)
@@ -174,6 +208,38 @@ def test_batch_crosswalk_correlates_reordered_results_and_committed_retry(
     resume_batch("001", store=store, mock=mock)
     assert service_counts(store)["jobs"] == 2
     assert get_batch_crosswalk("001", store=store) == recovered
+    current = export_batch_crosswalk("001", store=store)
+    assert current.row_count == 4 and current.audit is None
+    assert current.source_manifest_sha256 == original_file.source_manifest_sha256
+    assert Path(current.artifacts["crosswalk"]).read_bytes() == (
+        original_bytes + canonical_bytes(child) + b"\n"
+    )
+    before = durable_files(store)
+    assert export_batch_crosswalk("001", store=store, bundle_id=bundle) == original_file
+    assert durable_files(store) == before
+
+    # A valid audit manifest under the wrong immutable reference must fail.
+    wrong_id = "f" * 64
+    wrong_path = Path(audit.manifest_path).with_name(f"{wrong_id}.json")
+    shutil.copyfile(audit.manifest_path, wrong_path)
+    before = durable_files(store)
+    with pytest.raises(LifecycleError, match="integrity"):
+        export_batch_crosswalk("001", store=store, bundle_id=wrong_id)
+    assert durable_files(store) == before
+
+    # Corrupt the saved membership companion without changing its metadata.
+    members = next(
+        file for file in audit.manifest.files if file.name == "members.jsonl"
+    )
+    with ReadOnlyRepository(store, preserve_files=True) as repository:
+        directory = repository.run_directory("001")
+    assert members.artifact.relative_path is not None
+    with (directory / members.artifact.relative_path).open("ab") as stream:
+        stream.write(b"\n")
+    before = durable_files(store)
+    with pytest.raises(LifecycleError, match="integrity"):
+        export_batch_crosswalk("001", store=store, bundle_id=bundle)
+    assert durable_files(store) == before
 
 
 def test_batch_crosswalk_rejects_changed_sealed_pair_index(tmp_path: Path) -> None:
@@ -191,6 +257,10 @@ def test_batch_crosswalk_rejects_changed_sealed_pair_index(tmp_path: Path) -> No
         repository.connection.execute(trigger)
     with pytest.raises(LifecycleError, match="integrity"):
         get_batch_crosswalk("001", store=store)
+    before = durable_files(store)
+    with pytest.raises(LifecycleError, match="integrity"):
+        export_batch_crosswalk("001", store=store)
+    assert durable_files(store) == before
 
 
 @pytest.mark.parametrize("field", ["shard_id", "ordinal"])
@@ -198,10 +268,16 @@ def test_batch_crosswalk_rejects_mismatched_shard_registration(
     tmp_path: Path, field: str
 ) -> None:
     store = tmp_path / "store"
-    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    prepare_batch(
+        configuration(tmp_path),
+        store=store,
+        run_id="001",
+        mock=BatchMockOptions(limits=BatchLimitsV1(max_members=1)),
+    )
     original = get_batch_crosswalk("001", store=store)
     assert len(original.rows) == len(UIDS)
-    shard_id = original.rows[0].shard_id
+    # The file writer has staged earlier rows when it reaches this shard.
+    shard_id = original.rows[-1].shard_id
     with Repository(store) as repository, repository.transaction():
         connection = repository.connection
         trigger = connection.execute(
@@ -230,6 +306,195 @@ def test_batch_crosswalk_rejects_mismatched_shard_registration(
         connection.execute(trigger)
     with pytest.raises(LifecycleError, match="integrity"):
         get_batch_crosswalk("001", store=store)
+    before = durable_files(store)
+    with pytest.raises(LifecycleError, match="integrity"):
+        export_batch_crosswalk("001", store=store)
+    assert durable_files(store) == before
+
+
+def test_file_crosswalk_interruption_leaves_no_published_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    expected = get_batch_crosswalk("001", store=store)
+    before = durable_files(store)
+    original = batch_crosswalk.iter_batch_crosswalk
+
+    def interrupted(*args: object, **kwargs: object) -> Iterator[BatchOccurrenceLink]:
+        yield expected.rows[0]
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(batch_crosswalk, "iter_batch_crosswalk", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        export_batch_crosswalk("001", store=store)
+    assert durable_files(store) == before
+    monkeypatch.setattr(batch_crosswalk, "iter_batch_crosswalk", original)
+    report = export_batch_crosswalk("001", store=store)
+    path = Path(report.artifacts["crosswalk"])
+    assert path.read_bytes() == b"".join(
+        canonical_bytes(row) + b"\n" for row in expected.rows
+    )
+    assert report.source_manifest_sha256 == expected.source_manifest_sha256
+    assert {
+        key: value
+        for key, value in durable_files(store).items()
+        if key != path.relative_to(store)
+    } == before
+
+
+def test_file_crosswalk_rejects_run_directory_outside_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    unrelated = tmp_path / "store-neighbor"
+    unrelated.mkdir()
+    before = durable_files(store)
+
+    def unrelated_directory(repository: ReadOnlyRepository, run_id: str) -> Path:
+        return unrelated
+
+    monkeypatch.setattr(ReadOnlyRepository, "run_directory", unrelated_directory)
+
+    with pytest.raises(IntegrityError, match="run directory is outside"):
+        batch_crosswalk.publish_batch_crosswalk("001", store.resolve(), bundle_id=None)
+
+    assert list(unrelated.iterdir()) == []
+    assert durable_files(store) == before
+
+
+@pytest.mark.r_interop
+def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None:
+    config = configuration(tmp_path)
+    store = tmp_path / "store"
+    total = 18_000
+    with (tmp_path / "pairs.jsonl").open("w", encoding="utf-8") as stream:
+        for index in range(total):
+            stream.write(
+                json.dumps(
+                    {
+                        "pair_uid": f"{index + 1:06d}",
+                        "pair_id": "001",
+                        "trait_id": "01",
+                        "left_item_id": "001",
+                        "right_item_id": "002",
+                        "presented_order": ORDERS[index % 3],
+                        "repetition_index": index // 2,
+                        "is_reversal": index % 3 == 1,
+                    }
+                )
+                + "\n"
+            )
+    console = Path(sys.executable).with_name(
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    rscript = shutil.which("Rscript")
+    assert console.is_file() and rscript is not None
+    env = {
+        key: os.environ[key]
+        for key in ("PATH", "SYSTEMROOT", "R_LIBS", "R_LIBS_USER", "R_LIBS_SITE")
+        if key in os.environ
+    }
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONDONTWRITEBYTECODE="1")
+
+    def cli(*args: str) -> bytes:
+        completed = subprocess.run(
+            [str(console), *args, "--run", "001", "--store", str(store), "--json"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=300,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+        assert completed.stderr == b"" and len(completed.stdout.splitlines()) == 1
+        return completed.stdout
+
+    prepared = json.loads(cli("batch", "prepare", "--config", str(config)))
+    seal = prepared["data"]["source_manifest_sha256"]
+    assert service_counts(store) == {"forwards": 0, "jobs": 0, "cancelled": 0}
+    for name in ("config.json", "responses.jsonl", "pairs.jsonl"):
+        (tmp_path / name).unlink()
+    (store / "mock-batch-service.sqlite3").unlink()
+    audit = json.loads(cli("results", "provenance"))
+    cut = audit["data"]["manifest"]["cut"]
+    bundle = audit["data"]["manifest"]["bundle_id"]
+    assert cut["source_manifest_sha256"] == seal
+    assert cut["result_high_water_mark"] == cut["member_receipt_count"] == 0
+
+    stdout = cli("batch", "crosswalk", "--file", "--bundle-id", bundle)
+    assert len(stdout) < 4096
+    report = json.loads(stdout)
+    data = report["data"]
+    assert "rows" not in data
+    assert data["audit"]["cut"] == cut
+    manifest = Path(audit["data"]["manifest_path"])
+    assert data["audit"]["manifest_sha256"] == bytes_digest(manifest.read_bytes())
+    path = Path(report["artifacts"]["crosswalk"])
+    assert path.stat().st_size == data["file"]["byte_length"] > 8 * 1024**2
+    with path.open("rb") as stream:
+        assert (
+            hashlib.file_digest(stream, "sha256").hexdigest() == data["file"]["sha256"]
+        )
+    assert path.name == data["file"]["sha256"]
+    assert not (store / "mock-batch-service.sqlite3").exists()
+
+    control = tmp_path / "crosswalk-control.json"
+    control.write_bytes(stdout)
+    completed = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            "-e",
+            """
+            args <- commandArgs(trailingOnly = TRUE)
+            report <- jsonlite::fromJSON(args[[1]])
+            d <- report$data
+            stopifnot(report$schema_version == 1, report$command == "batch crosswalk",
+                report$status == "ok", identical(report$run_id, "001"),
+                d$crosswalk_file_version == 1, d$presentation_version == 2,
+                identical(d$row_schema, "batch-occurrence-link-v1"),
+                identical(d$source_manifest_sha256, args[[2]]),
+                identical(d$audit$bundle_id, args[[3]]),
+                d$audit$cut$result_high_water_mark == 0,
+                file.size(report$artifacts$crosswalk) == d$file$byte_length)
+            n <- 0L
+            ids <- list()
+            handle <- function(x) {
+                i <- n + seq_len(nrow(x))
+                rev <- (i - 1L) %% 3L == 1L
+                stopifnot(identical(x$pair_uid, sprintf("%06d", i)),
+                    all(x$pair_id == "001"), all(x$trait_id == "01"),
+                    all(x$attempt_number == 1),
+                    identical(x$original_order, rep(list(c("001", "002")), length(i))),
+                    identical(vapply(x$presented_order, `[[`, "", 1L),
+                        ifelse(rev, "002", "001")),
+                    identical(vapply(x$presented_order, `[[`, "", 2L),
+                        ifelse(rev, "001", "002")))
+                ids[[length(ids) + 1L]] <<- x[c("task_id", "request_uid",
+                    "attempt_id", "member_key")]
+                n <<- n + nrow(x)
+            }
+            jsonlite::stream_in(file(report$artifacts$crosswalk),
+                handler = handle, pagesize = 512, verbose = FALSE)
+            stopifnot(n == d$row_count, n == as.integer(args[[4]]),
+                all(vapply(do.call(rbind, ids), anyDuplicated, 0L) == 0L))
+            """,
+            str(control),
+            seal,
+            bundle,
+            str(total),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr.decode(errors="replace")
 
 
 @pytest.mark.r_interop
