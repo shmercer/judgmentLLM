@@ -457,9 +457,12 @@ Messages response ID associated only with that member key. A wrong model or a
 cross-member ID claim fails the source as a conflict before retaining the row
 or counting usage. A comparative dispute commits its screened identity in the
 cursor so replay must reconstruct the same ID claims before admitting later
-rows or projecting a member receipt saved ahead of the cursor. Older unfinished
-comparative prefixes containing a dispute fail closed on replay because they
-lack that commitment. The committed prefix remains available for audit.
+rows or projecting a member receipt saved ahead of a nonempty prefix. With an
+empty prefix, the first valid full-capture receipt can project its result and
+usage locally before the stream reopens. Cursor advancement still requires
+the stream. Older unfinished comparative prefixes containing a dispute fail
+closed on replay because they lack that commitment. The committed prefix
+remains available for audit.
 Public remote controls return `unsupported_capability`.
 [Installed CLI and R checks](../tests/test_anthropic_comparative_batch_cli.py)
 

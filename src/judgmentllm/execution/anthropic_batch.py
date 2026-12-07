@@ -1029,11 +1029,11 @@ class AnthropicBatchSession(BatchSession):
                         "Anthropic Batch receipt is outside its cursor frontier"
                     )
                 ahead = receipt
+            # A receipt ahead of a nonempty comparative cursor needs replay
+            # to verify the preceding response ID claims before projection.
             if (
                 receipt.capture == "full"
-                # A comparative receipt ahead of the cursor must wait for
-                # replay to verify the preceding response ID claims.
-                and (not comparative or receipt.source_position < target)
+                and (not comparative or target == 0 or receipt.source_position < target)
                 and not self.repository.get_results_for_attempt(
                     self.run_id, member.attempt_id
                 )

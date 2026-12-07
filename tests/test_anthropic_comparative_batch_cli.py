@@ -578,6 +578,73 @@ def test_installed_native_comparative_disputed_message(
     ) == 2
 
 
+@pytest.mark.parametrize("prefix_rows", [0, 1], ids=["empty", "nonempty"])
+def test_installed_native_comparative_receipt_with_interrupted_stream(
+    tmp_path: Path, prefix_rows: int
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(study_spec(HAIKU) | {"capture": "full"}), encoding="utf-8"
+    )
+    service, scope, approval, run = prepare_study(
+        tmp_path, config, HAIKU, "full", max_members=13
+    )
+    service.set("pairwise", True)
+    cli(tmp_path, *approval)
+    cli(tmp_path, "batch", "submit", *scope)
+    run_dir = Path(run)
+    (create_receipt,) = (run_dir / "batch/operations").glob("*.json")
+    create_bytes = create_receipt.read_bytes()
+    job = BATCH + "/" + json.loads(create_bytes)["remote_id"]
+    requests = json.loads(service.body())["requests"]
+    rows = service.result_rows(1, requests, False)
+    if prefix_rows:
+        cli(tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", code=3)
+    cli(
+        tmp_path, "batch", "resume", *scope, fault="after_batch_member_receipt", code=77
+    )
+
+    ahead_key = rows[prefix_rows]["custom_id"]
+    member_receipt = run_dir / "batch/members" / f"{ahead_key}.json"
+    member_bytes = member_receipt.read_bytes()
+    saved = json.loads(member_bytes)
+    assert saved["source_position"] == prefix_rows and saved["capture"] == "full"
+    selection = scope[:-2]
+    before = cli(tmp_path, "batch", "status", *selection, mode="closed")["data"]
+    assert before["batch"]["missing_members"] == len(requests) - prefix_rows
+
+    service.set("interrupt_result_job", 1)
+    before_resume = len(service.events())
+    resumed = cli(tmp_path, "batch", "resume", *scope, code=3)["data"]
+    assert resumed["batch"]["missing_members"] == len(requests) - 1
+    report = cli(tmp_path, "results", "provenance", *selection)["data"]
+    (result,) = records(companion(report, "results.jsonl"))
+    members = records(companion(report, "members.jsonl"))
+    (accepted,) = [row for row in members if row["evidence"] is not None]
+    assert accepted["preparation"]["member_key"] == rows[0]["custom_id"]
+    evidence = accepted["evidence"]
+    assert evidence["identity"]["attempt_id"] == result["attempt_id"]
+    assert (result["status"], result["winner_id"]) == (
+        "complete",
+        result["presented_order"][0],
+    )
+    usage = evidence["usage"]
+    assert (
+        usage["remote_response_id"],
+        usage["input_tokens"],
+        usage["output_tokens"],
+    ) == (
+        "msg_12",
+        7,
+        3,
+    )
+    assert member_receipt.read_bytes() == member_bytes
+    assert create_receipt.read_bytes() == create_bytes
+    events = service.events()
+    assert ("GET", job + "/results") in events[before_resume:]
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH)]
+
+
 @pytest.mark.r_interop
 def test_r_reads_native_comparative_batch(
     tmp_path: Path,
