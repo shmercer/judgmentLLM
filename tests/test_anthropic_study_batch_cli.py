@@ -86,6 +86,18 @@ def prepare(
     if tokens is not None:
         spec["generation"] = {"max_output_tokens": tokens}
     config.write_text(json.dumps(spec), encoding="utf-8")
+    return prepare_study(root, config, model, capture, workspace)
+
+
+def prepare_study(
+    root: Path,
+    config: Path,
+    model: str,
+    capture: str,
+    workspace: str | None = None,
+    *,
+    max_members: int = 2,
+) -> tuple[Service, tuple[str, ...], tuple[str, ...], str]:
     store = root / "store"
     store.mkdir(mode=0o700)
     scope = ("--run", "001", "--store", str(store))
@@ -108,7 +120,7 @@ def prepare(
             "jobs": 1,
             "routing": "workspace_header" if workspace else "credential_scoped",
             "capture": capture,
-            "max_members": 2,
+            "max_members": max_members,
             "max_request_bytes": 100_000,
             "max_output_tokens_per_member": 4096,
             "max_result_record_bytes": 65_536,

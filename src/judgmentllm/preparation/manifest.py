@@ -1020,6 +1020,7 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
     batch_shard_count: int = Field(ge=0)
     batch_member_count: int = Field(ge=0)
     batch_index_sha256: SHA256
+    native_comparative: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -1044,6 +1045,8 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
 
     @model_validator(mode="after")
     def batch_scope(self) -> Self:
+        from judgmentllm.anthropic_batch_transport import ANTHROPIC_BATCH_NATIVE_MODELS
+
         if (
             (self.generation.provider, self.generation.endpoint, self.generation.model)
             != ("anthropic", self.batch_context.endpoint, self.batch_context.model)
@@ -1051,6 +1054,14 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
             or self.execution.cache_policy != "off"
             or self.execution.tier is not None
             or self.strict_capabilities
+            or self.native_comparative
+            and (
+                self.task_kind != "pairwise"
+                or self.batch_context.model not in ANTHROPIC_BATCH_NATIVE_MODELS
+                or self.allow_ties
+                or self.execution.explanations
+                or self.execution.grouping != "independent"
+            )
         ):
             raise ValueError("Anthropic Batch seal has incompatible scope")
         return self

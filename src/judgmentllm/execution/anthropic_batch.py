@@ -1399,7 +1399,7 @@ def _carrier_binding(
 ) -> tuple[ExecutableRunManifestV14, _FixtureBinding, bool, _CredentialGrant | None]:
     manifest = _carrier_manifest(repository, run_id)
     store = ArtifactStore(repository.run_directory(run_id), create=False)
-    if store.reference_path(APPROVAL_REFERENCE).exists():
+    if manifest.native_comparative or store.reference_path(APPROVAL_REFERENCE).exists():
         raise IntegrityError("Anthropic study Batch requires its approved carrier")
     digest = repository.get_manifest(run_id).artifact.sha256
     credential = None

@@ -274,9 +274,11 @@ def _manifest(
             from judgmentllm.anthropic_batch_transport import (
                 batch_context as anthropic_batch_context,
             )
+            from judgmentllm.anthropic_batch_transport import is_native_comparative
 
             manifest_data.update(
                 batch_context=anthropic_batch_context(spec),
+                native_comparative=is_native_comparative(spec),
                 batch_shard_count=0,
                 batch_member_count=0,
                 batch_index_sha256="0" * 64,
@@ -1260,6 +1262,11 @@ def open_prepared_run(
 
                 if manifest.native_comparative != is_native_comparative(current):
                     raise PreparationError("OpenAI Batch comparative scope differs")
+            elif isinstance(manifest, ExecutableRunManifestV14):
+                from judgmentllm.anthropic_batch_transport import is_native_comparative
+
+                if manifest.native_comparative != is_native_comparative(current):
+                    raise PreparationError("Anthropic Batch comparative scope differs")
             if capability_resolver is not None:
                 capabilities = capability_resolver(current)
             profile = _revalidate_record(capabilities) if capabilities else None
