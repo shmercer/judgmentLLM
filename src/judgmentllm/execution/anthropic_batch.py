@@ -950,6 +950,7 @@ class AnthropicBatchSession(BatchSession):
         job: AcceptedJob,
     ) -> None:
         assert self.prepared is not None
+        assert isinstance(self.manifest, ExecutableRunManifestV14)
         source = ready.source_id
         saved = self._cursor(source)
         target = saved.position if saved else 0
@@ -965,6 +966,20 @@ class AnthropicBatchSession(BatchSession):
         }
         if len(by_key) != job.member_count:
             raise IntegrityError("Anthropic Batch member count differs from the seal")
+        comparative = self.manifest.native_comparative
+        message_members: dict[str, str] = {}
+
+        def bind_message(
+            member_key: str, model: str | None, message_id: str | None
+        ) -> bool:
+            # Reopening the same member is valid. A second member cannot claim
+            # the same physical Messages response or its usage.
+            return (
+                model == self.manifest.generation.model
+                and message_id is not None
+                and message_members.setdefault(message_id, member_key) == member_key
+            )
+
         receipts: dict[str, AnthropicBatchMemberReceiptV1] = {}
         ahead: AnthropicBatchMemberReceiptV1 | None = None
         for member in by_key.values():
@@ -994,6 +1009,18 @@ class AnthropicBatchSession(BatchSession):
             ):
                 raise IntegrityError(
                     "Anthropic Batch member receipt differs from its source"
+                )
+            if (
+                comparative
+                and receipt.provider_result == "succeeded"
+                and not bind_message(
+                    member.member_key,
+                    receipt.usage.reported_model,
+                    receipt.usage.remote_response_id,
+                )
+            ):
+                raise IntegrityError(
+                    "Anthropic comparative Batch member receipt conflicts"
                 )
             receipts[member.member_key] = receipt
             if receipt.source_position >= target:
@@ -1086,12 +1113,20 @@ class AnthropicBatchSession(BatchSession):
             disputed = False
             if screened is not None:
                 member, response, _, safe, _ = screened
-                outcome = ScreenedAnthropicBatchRowV1.model_validate_json(
-                    response.raw
-                ).provider_result
+                row = ScreenedAnthropicBatchRowV1.model_validate_json(response.raw)
+                outcome = row.provider_result
+                first = member not in seen
+                if (
+                    first
+                    and comparative
+                    and outcome == "succeeded"
+                    and not bind_message(
+                        member, row.reported_model, row.remote_response_id
+                    )
+                ):
+                    raise SourceError("source_conflict")
                 digest = bytes_digest(safe)
                 prior = receipts.get(member)
-                first = member not in seen
                 if first:
                     if prior is not None and (
                         prior.retained.sha256 != digest

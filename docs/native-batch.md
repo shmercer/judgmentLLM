@@ -352,7 +352,7 @@ every pass.
 | OpenAI Responses explicit cache (V13, cache policy 3) | Offline preparation and inspection only. Remote controls remain gated. |
 | Vertex, Together and Decisions endpoints | No native collector in this revision. |
 
-The Gemini and Anthropic grants have no wall-clock expiry field.
+The Gemini keyring grant has no wall-clock expiry field.
 
 The scheduler stops on settlement, missing actionable accepted work, a
 terminal job failure or cancellation, an interrupted read, an unfit collection
@@ -448,7 +448,14 @@ attributable usage once per physical member.
 
 V14 seals this scope with `native_comparative: true`. The installed synthetic
 study fixture binds one approval and the original create receipt to that seal.
-Public remote controls retain the existing unsupported-capability diagnosis.
+For both study models, a bounded `batch collect --wait --wait-seconds` projects
+the retained receipt and saves a partial cut. A fresh `batch resume` reads the
+same job and source, with one original create recorded in the synthetic ledger.
+A missing result at EOF leaves its member unresolved. A succeeded row that
+reports a different model or reuses a Messages response ID across member keys
+fails the source as a conflict before retaining that row or counting its usage.
+The committed prefix remains available for audit. Public remote controls retain
+the existing unsupported-capability diagnosis.
 [Installed CLI and R checks](../tests/test_anthropic_comparative_batch_cli.py)
 
 ### Submission, cancellation and recovery
@@ -467,8 +474,8 @@ to individual members. Explicit scientific retry uses the existing selection
 and attempt cap after physical work is resolved.
 
 The private study fixture exercises one-time local approval for a single V14
-native rubric shard on `claude-haiku-5-5` or `claude-sonnet-5-5`. Under the
-executor lock in a private Linux store, approval checks the exact manifest
+native rubric or comparative shard on `claude-haiku-5-5` or `claude-sonnet-5-5`.
+Under the executor lock in a private Linux store, approval checks the exact manifest
 SHA-256 and unchanged originals before selecting a synthetic credential using
 `provider=anthropic`. It records the issuer's absolute expiry normalized to UTC,
 a private nonce and a keyed verifier for the selected item, key and routing.
