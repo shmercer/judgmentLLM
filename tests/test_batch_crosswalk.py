@@ -26,6 +26,7 @@ from judgmentllm.batch_models import BatchOccurrenceLink
 from judgmentllm.execution import batch_crosswalk
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.results import PairwiseResult
 
@@ -340,6 +341,27 @@ def test_file_crosswalk_interruption_leaves_no_published_object(
         for key, value in durable_files(store).items()
         if key != path.relative_to(store)
     } == before
+
+
+def test_file_crosswalk_rejects_run_directory_outside_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    unrelated = tmp_path / "store-neighbor"
+    unrelated.mkdir()
+    before = durable_files(store)
+
+    def unrelated_directory(repository: ReadOnlyRepository, run_id: str) -> Path:
+        return unrelated
+
+    monkeypatch.setattr(ReadOnlyRepository, "run_directory", unrelated_directory)
+
+    with pytest.raises(IntegrityError, match="run directory is outside"):
+        batch_crosswalk.publish_batch_crosswalk("001", store.resolve(), bundle_id=None)
+
+    assert list(unrelated.iterdir()) == []
+    assert durable_files(store) == before
 
 
 @pytest.mark.r_interop

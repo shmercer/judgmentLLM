@@ -91,6 +91,11 @@ def publish_batch_crosswalk(
     with ExitStack() as staging:
         with ReadOnlyRepository(root, preserve_files=True) as repository:
             repository.connection.execute("BEGIN")
+            store = ArtifactStore(repository.run_directory(run_id), create=False)
+            if store.root == root or not store.root.is_relative_to(root):
+                raise IntegrityError(
+                    "Batch crosswalk run directory is outside its registry root"
+                )
             manifest = _load_manifest(
                 repository, run_id, unsealed=False, allow_v12_posix_read=True
             )
@@ -102,7 +107,6 @@ def publish_batch_crosswalk(
                     "validation", "crosswalk requires a sealed pairwise Batch run"
                 )
             seal = repository.get_manifest(run_id).artifact.sha256
-            store = ArtifactStore(repository.run_directory(run_id), create=False)
             audit = None
             members = None
             through = None

@@ -702,19 +702,27 @@ class Repository:
         if type(page_size) is not int or page_size < 1:
             raise ValueError("input index page size must be a positive integer")
         self.get_run(run_id)
-        query = (
-            "SELECT i.* FROM input_records i JOIN sources s "
-            "ON s.run_id=i.run_id AND s.source_id=i.source_id WHERE i.run_id=?"
+        sources = self.connection.execute(
+            "SELECT source_id FROM sources WHERE run_id=? ORDER BY ordinal,role,source_id",
+            (run_id,),
         )
-        values: tuple[object, ...] = (run_id,)
+        query = (
+            "SELECT * FROM input_records INDEXED BY idx_input_records_ordered "
+            "WHERE run_id=? AND source_id=?"
+        )
         if record_kind is not None:
-            query += " AND i.record_kind=?"
-            values += (record_kind,)
-        query += " ORDER BY s.ordinal,s.role,s.source_id,i.ordinal"
-        cursor = self.connection.execute(query, values)
-        while rows := cursor.fetchmany(page_size):
-            for row in rows:
-                yield InputRecord.model_validate(dict(row))
+            query += " AND record_kind=?"
+        query += " ORDER BY ordinal"
+        # The per-source scan follows the existing ordinal index. Only the
+        # source list needs ordering across sources.
+        for (source_id,) in sources:
+            values = (run_id, source_id)
+            if record_kind is not None:
+                values += (record_kind,)
+            cursor = self.connection.execute(query, values)
+            while rows := cursor.fetchmany(page_size):
+                for row in rows:
+                    yield InputRecord.model_validate(dict(row))
 
     def get_manifest(self, run_id: str) -> ManifestReference:
         """Return a verified frozen reference; never silently repair its bytes."""
