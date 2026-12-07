@@ -864,6 +864,12 @@ Use `presented_order` for position aliases and the returned `attempt_id` or
 attempts can refer to the same occurrence. The focused installed-console check
 reads the version-1 crosswalk at zero results with minimal capture.
 
+Save the crosswalk's `data.source_manifest_sha256` as a character string. On
+each plain `batch status --json` read, compare that saved value with the
+response's `data.source_manifest_sha256` as well as checking `run_id`. Pending
+and locally stopped observations carry the same seal for the same preparation.
+A missing seal in an older response leaves the preparation identity unverified.
+
 
 ## M5 PR3 OpenAI Batch acceptance
 

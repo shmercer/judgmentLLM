@@ -594,6 +594,9 @@ remain readable without rewriting their identities or artifacts.
 The offline `batch prepare/submit/status/collect/resume/cancel` namespace is
 implemented through the shared [native-batch services](native-batch.md), including
 V3 OpenAI Responses and Chat Completions with separate offline Batch evidence.
+Plain `batch status --run ID --store STORE --json` reports the verified original
+preparation seal in `data.source_manifest_sha256` for a sealed Batch run.
+The seal and status come from one local read in the version-1 envelope.
 Other provider batch integrations, actual caching controls and model catalogs
 retain their separately assigned workstreams.
 The functional CLI-first `rubricLLM` wrapper arrives in Milestone 6; ordinary R
