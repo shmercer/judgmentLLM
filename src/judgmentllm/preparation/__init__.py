@@ -282,11 +282,15 @@ def _manifest(
                 batch_index_sha256="0" * 64,
             )
             return ExecutableRunManifestV14.model_validate(manifest_data)
-        from judgmentllm.openai_batch_transport import batch_context
+        from judgmentllm.openai_batch_transport import (
+            batch_context,
+            is_native_comparative,
+        )
         from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 
         manifest_data.update(
             batch_context=batch_context(spec),
+            native_comparative=is_native_comparative(spec),
             batch_shard_count=0,
             batch_member_count=0,
             batch_index_sha256="0" * 64,
@@ -1251,6 +1255,11 @@ def open_prepared_run(
             current, template = _restore_context(
                 repository, manifest, spec, historical_wire
             )
+            if isinstance(manifest, ExecutableRunManifestV13):
+                from judgmentllm.openai_batch_transport import is_native_comparative
+
+                if manifest.native_comparative != is_native_comparative(current):
+                    raise PreparationError("OpenAI Batch comparative scope differs")
             if capability_resolver is not None:
                 capabilities = capability_resolver(current)
             profile = _revalidate_record(capabilities) if capabilities else None

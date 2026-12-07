@@ -1183,6 +1183,12 @@ keys or a submission. See the [operator guide](../examples/study-native/live-qua
 
 ## M5 PR3 additive OpenAI Batch records
 
+The offline Responses comparative scope adds the manifest-13 field
+`native_comparative: true`. The seal commits the scope before any remote
+control can open a provider transport. Omission retains the historical scope.
+The existing prepared occurrence crosswalk and schema-1 pairwise result
+and R export contracts apply to these runs.
+
 OpenAI generative Batch adds executable manifest 13, prepared request 10 (shared output commitment 4), typed OpenAI context/shard/source/ready/selection/admission facts and audit/report 2. SQLite schema 4, historical/mock manifest 12, normalized result/export schema 1 and CLI envelope 1 are unchanged. File bindings pin accepted job/input/role and Files id/purpose/strict byte size; only actual exact-size EOF exhausts a present source. [Record invariants](native-batch.md#pinned-source-bytes-and-real-eof).
 
 ## M5 PR4 additive Anthropic Batch records

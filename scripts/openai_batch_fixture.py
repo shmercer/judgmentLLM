@@ -608,6 +608,14 @@ def main() -> None:
                 from judgmentllm.providers import openai_batch
 
                 keyring = os.environ.get("JUDGMENTLLM_TEST_OPENAI_KEYRING") == "1"
+                if keyring and service.get("native_comparative_fixture"):
+                    stack.enter_context(
+                        patch.object(
+                            _openai_batch_admission,
+                            "require_comparative_fixture",
+                            lambda: None,
+                        )
+                    )
 
                 def lookup(provider: str) -> Any:
                     if keyring:

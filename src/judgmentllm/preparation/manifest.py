@@ -13,7 +13,11 @@ from pydantic import (
     model_validator,
 )
 
-from judgmentllm.cache_policy import OPENAI_EXPLICIT_BATCH_ROUTES, CachePolicyVersion
+from judgmentllm.cache_policy import (
+    OPENAI_EXPLICIT_BATCH_ROUTES,
+    OPENAI_RESPONSES_BATCH_NATIVE_MODELS,
+    CachePolicyVersion,
+)
 from judgmentllm.config import (
     DecisionsExecutionSpecV1,
     ExecutionSpec,
@@ -934,6 +938,7 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
     batch_shard_count: int = Field(ge=0)
     batch_member_count: int = Field(ge=0)
     batch_index_sha256: SHA256
+    native_comparative: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -966,6 +971,19 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
             or self.execution.cache_policy
             != ("explicit" if self.cache_policy_version == 3 else "off")
             or self.execution.tier is not None
+            or (
+                self.native_comparative
+                and (
+                    self.task_kind != "pairwise"
+                    or self.batch_context.endpoint != "responses"
+                    or self.batch_context.model
+                    not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+                    or self.cache_policy_version != 2
+                    or self.allow_ties
+                    or self.execution.explanations
+                    or self.execution.grouping != "independent"
+                )
+            )
             or (
                 self.cache_policy_version == 3
                 and (

@@ -387,6 +387,7 @@ async def _control(
     from judgmentllm.execution._openai_batch_admission import (
         admit_study,
         has_study_approval,
+        require_comparative_fixture,
         study_seconds_remaining,
     )
 
@@ -467,6 +468,13 @@ async def _control(
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
         if isinstance(manifest, ExecutableRunManifestV13):
+            if manifest.native_comparative and action != "stop":
+                require_comparative_fixture()
+                if openai_keyring_seal is None:
+                    raise LifecycleError(
+                        "validation",
+                        "OpenAI native comparative Batch requires its original keyring seal",
+                    )
             if retry is not None:
                 raise LifecycleError(
                     "unsupported_capability",
@@ -988,6 +996,7 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
         KEYRING_SELECTOR,
         SELECTOR,
         admit_study,
+        require_comparative_fixture,
     )
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.openai_batch_transport import require_sdk
@@ -1020,6 +1029,8 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
             raise LifecycleError(
                 "validation", "OpenAI study Batch requires its exact V13 seal"
             )
+        if manifest.native_comparative:
+            require_comparative_fixture()
 
     async def record() -> None:
         require_sdk()

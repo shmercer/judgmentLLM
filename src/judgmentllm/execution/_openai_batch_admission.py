@@ -104,9 +104,17 @@ def requires_study_approval(
     return (
         manifest.batch_context.endpoint == "responses"
         and manifest.batch_context.model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
-        and manifest.task_kind == "rubric"
+        and (manifest.task_kind == "rubric" or manifest.native_comparative)
         and isinstance(spec, RunSpecV3)
         and spec.prompt.structured_output == "native"
+    )
+
+
+def require_comparative_fixture() -> None:
+    """Only the private installed test harness admits comparative controls."""
+    raise LifecycleError(
+        "unsupported_capability",
+        "OpenAI native comparative Batch remote controls are disabled",
     )
 
 
@@ -237,6 +245,7 @@ def admit_study(
     if (
         session.manifest_sha256 != seal
         or not requires_study_approval(manifest, session.prepared.spec)
+        or (manifest.native_comparative and not keyring)
         or manifest.cache_policy_version == 3
         or manifest.batch_shard_count != 1
     ):
