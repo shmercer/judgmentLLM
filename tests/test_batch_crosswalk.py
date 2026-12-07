@@ -368,14 +368,16 @@ def test_file_crosswalk_rejects_run_directory_outside_registry(
 def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None:
     config = configuration(tmp_path)
     store = tmp_path / "store"
-    total = 18_000
+    # Cross 8 MiB in three R pages with a shared display ID and short occurrence IDs.
+    total = 1_025
+    pair_id = "P" * 8_400
     with (tmp_path / "pairs.jsonl").open("w", encoding="utf-8") as stream:
         for index in range(total):
             stream.write(
                 json.dumps(
                     {
                         "pair_uid": f"{index + 1:06d}",
-                        "pair_id": "001",
+                        "pair_id": pair_id,
                         "trait_id": "01",
                         "left_item_id": "001",
                         "right_item_id": "002",
@@ -467,7 +469,8 @@ def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None
                 i <- n + seq_len(nrow(x))
                 rev <- (i - 1L) %% 3L == 1L
                 stopifnot(identical(x$pair_uid, sprintf("%06d", i)),
-                    all(x$pair_id == "001"), all(x$trait_id == "01"),
+                    identical(x$pair_id, rep(args[[5]], length(i))),
+                    all(x$trait_id == "01"),
                     all(x$attempt_number == 1),
                     identical(x$original_order, rep(list(c("001", "002")), length(i))),
                     identical(vapply(x$presented_order, `[[`, "", 1L),
@@ -480,13 +483,14 @@ def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None
             }
             jsonlite::stream_in(file(report$artifacts$crosswalk),
                 handler = handle, pagesize = 512, verbose = FALSE)
-            stopifnot(n == d$row_count, n == as.integer(args[[4]]),
+            stopifnot(n == d$row_count, n == as.integer(args[[4]]), length(ids) >= 3L,
                 all(vapply(do.call(rbind, ids), anyDuplicated, 0L) == 0L))
             """,
             str(control),
             seal,
             bundle,
             str(total),
+            pair_id,
         ],
         cwd=tmp_path,
         env=env,
