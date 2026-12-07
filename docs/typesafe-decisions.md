@@ -75,6 +75,17 @@ originals or filtered replay, and minimal capture retains hashes and safe metada
 A conflicting served model raises an integrity error after the physical evidence
 and usage are recorded, including when the run is reopened.
 
+For an independent, single-question Choice, omitted or null confidence leaves
+the canonical result `invalid` with `invalid_output`. If the response otherwise
+passes the Jev checks, the sealed question row includes the optional
+`answer.choice_evidence` with `choice_evidence_version: 1`. It records the supplied
+`winner_id` through the committed presentation aliases, two `probabilities` in
+`question.pair.presented_order`, `confidence: null` and `confidence_state` of
+`omitted` or `null`. Use the question row's attempt and occurrence IDs to join this
+audit evidence to the canonical failure. Full and minimal capture include the
+evidence for committed outcomes. Full capture can also recover it from a verified
+filtered replay. Older validated artifacts keep their recorded attribution.
+
 Jev uses manifest and preparation version 10, limits and transport commitment
 version 3, acknowledgment and evidence receipt version 4, and physical
 provenance row and bundle version 3. Normalized exports and question rows keep

@@ -46,6 +46,11 @@ grouped rubric scores and grouped CJ choices. R/jsonlite checks canonical JSONL,
 lossless CSV, R audit CSV, and question and physical provenance. The test verifies
 leading-zero IDs, grouped retry ancestry, reversal orientation, native and
 mapped scores, missing values, and usage once per physical attempt.
+For independent comparative Choices with omitted or null confidence, it also
+reads the optional `answer.choice_evidence` from the sealed question rows.
+The check matches each repeated occurrence and attempt to its canonical
+`invalid_output` row and verifies the supplied winner, presentation-ordered
+probabilities and confidence state.
 See the [Jev contract](typesafe-decisions.md).
 
 ## PR C production Decisions addition

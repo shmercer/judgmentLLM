@@ -15,6 +15,7 @@ from judgmentllm.decisions.interpretation import (
     ScoreAnswerV1,
 )
 from judgmentllm.decisions.replay import (
+    ChoiceEvidenceV1,
     DecisionsReplayMetadataV1,
     ReplayMemberV1,
     TypeSafeDecisionsReplayV1,
@@ -168,14 +169,13 @@ def matches_rounded_score(
     )
 
 
-def canonical_answer(
+def decode_answer(
     name: str, answer: object, question: dict[str, Any], tolerance: float
-) -> dict[str, JsonValue]:
+) -> ScoreAnswerV1 | ChoiceAnswerV1:
     if not isinstance(answer, dict):
         raise ValueError("invalid answer object")
     entry = cast(dict[str, Any], answer)
     kind = question["type"]
-    fields = {"type", "probabilities", "confidence"}
     if entry.get("type") != kind:
         raise ValueError("answer type differs from the committed question")
     probabilities = cast(dict[str, Any], entry["probabilities"])
@@ -185,7 +185,7 @@ def canonical_answer(
         criteria = cast(list[dict[str, str]], question["criteria"])
         keys = tuple(str(i) for i in range(len(criteria)))
         if (
-            set(entry) != fields | {"score", "legend"}
+            set(entry) != {"type", "probabilities", "confidence", "score", "legend"}
             or set(probabilities) != set(keys)
             or entry["legend"] != dict(zip(keys, criteria, strict=True))
         ):
@@ -212,26 +212,28 @@ def canonical_answer(
             and not matches_rounded_score(checked.expected_index, checked.probabilities)
         ):
             raise ValueError("score conflicts with distribution")
+        if checked.confidence is None:
+            raise ValueError("invalid score confidence")
     else:
-        if set(entry) != fields | {"choice"} or set(probabilities) != CHOICES.keys():
+        if (
+            set(entry) - {"confidence"} != {"type", "probabilities", "choice"}
+            or set(probabilities) != CHOICES.keys()
+        ):
             raise ValueError("choice distribution differs")
         checked = ChoiceAnswerV1.model_validate(
             dict(
                 name=name,
                 type=kind,
                 selection=entry["choice"],
-                confidence=entry["confidence"],
+                confidence=entry.get("confidence"),
                 probabilities=[
                     dict(option=key, probability=probabilities[key]) for key in CHOICES
                 ],
             )
         )
-    if (
-        checked.confidence is None
-        or abs(math.fsum(p.probability for p in checked.probabilities) - 1) > tolerance
-    ):
-        raise ValueError("invalid distribution or confidence")
-    return cast(dict[str, JsonValue], checked.model_dump(mode="json"))
+    if abs(math.fsum(p.probability for p in checked.probabilities) - 1) > tolerance:
+        raise ValueError("invalid distribution")
+    return checked
 
 
 def analyze(
@@ -261,7 +263,11 @@ def analyze(
     safe = recognizable and not findings and not unexpected
     members: list[ReplayMemberV1] = []
     answers: list[dict[str, JsonValue] | None] = []
-    for key, question in questions.items():
+    choice_evidence: dict[str, ChoiceEvidenceV1] = {}
+    commitment = wire.transport_commitment
+    for committed_question in commitment.questions:
+        key = committed_question.key
+        question = questions[key]
         canonical = None
         failure = (
             "invalid_output"
@@ -272,14 +278,36 @@ def analyze(
         )
         if failure is None:
             try:
-                canonical = canonical_answer(
+                checked = decode_answer(
                     key,
                     received[key],
                     question,
-                    wire.transport_commitment.probability_sum_tolerance,
+                    commitment.probability_sum_tolerance,
                 )
             except (ValueError, TypeError, KeyError, OverflowError):
                 failure = "invalid_output"
+            else:
+                if isinstance(checked, ChoiceAnswerV1) and checked.confidence is None:
+                    failure = "invalid_output"
+                    if safe and len(commitment.questions) == 1:
+                        assert committed_question.pair is not None
+                        choice_evidence[key] = ChoiceEvidenceV1(
+                            winner_id=committed_question.pair.presented_order[
+                                0 if checked.selection == "essay_01" else 1
+                            ],
+                            probabilities=(
+                                checked.probabilities[0].probability,
+                                checked.probabilities[1].probability,
+                            ),
+                            confidence_state="null"
+                            if "confidence" in received[key]
+                            else "omitted",
+                        )
+                else:
+                    canonical = cast(
+                        dict[str, JsonValue], checked.model_dump(mode="json")
+                    )
+            if failure == "invalid_output":
                 safe = False
         members.append(
             ReplayMemberV1.model_validate(
@@ -287,7 +315,7 @@ def analyze(
                     key=key,
                     answer_ordinals=(ordinals[key],) if key in ordinals else (),
                     answer_type=question["type"]
-                    if canonical is not None
+                    if canonical is not None or key in choice_evidence
                     else "invalid"
                     if key in ordinals
                     else "unavailable",
@@ -296,7 +324,6 @@ def analyze(
             )
         )
         answers.append(canonical)
-    commitment = wire.transport_commitment
     metadata = DecisionsReplayMetadataV1.model_validate(
         dict(
             identity=metadata_identity(wire),
@@ -314,7 +341,9 @@ def analyze(
         )
     )
     return (
-        TypeSafeDecisionsReplayV1(metadata=metadata, answers=tuple(answers)),
+        TypeSafeDecisionsReplayV1(
+            metadata=metadata, answers=tuple(answers), choice_evidence=choice_evidence
+        ),
         safe,
         usage,
     )
@@ -346,6 +375,27 @@ def verify_replay(
             "TypeSafe replay differs from committed invocation"
         )
     verify_reported_model(metadata)
+    if replay.choice_evidence:
+        member = metadata.members[0]
+        question = commitment.questions[0]
+        choice = replay.choice_evidence.get(question.key)
+        if (
+            len(commitment.questions) != 1
+            or len(replay.choice_evidence) != 1
+            or choice is None
+            or not metadata.recognizable
+            or metadata.findings
+            or metadata.unexpected_members
+            or metadata.unattributable_members
+            or member.failure != "invalid_output"
+            or member.answer_type != "choice"
+            or member.answer_ordinals != (0,)
+            or question.pair is None
+            or choice.winner_id not in question.pair.presented_order
+            or abs(math.fsum(choice.probabilities) - 1)
+            > commitment.probability_sum_tolerance
+        ):
+            raise ProviderIntegrityError("Jev Choice evidence differs from member")
 
 
 def verify_reported_model(metadata: DecisionsReplayMetadataV1) -> None:
