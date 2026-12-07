@@ -324,9 +324,20 @@ def exercise_study(
     invoke("collect", *sealed, "--wait", cut="expired", exit_code=2)
     detached = receipt_path.with_suffix(".detached")
     receipt_path.rename(detached)
-    invoke("collect", *sealed, "--wait", "--wait-seconds", "1", exit_code=2)
-    invoke("resume", *sealed, exit_code=2)
-    detached.rename(receipt_path)
+    try:
+        invoke(
+            "collect",
+            *sealed,
+            "--wait",
+            "--wait-seconds",
+            "1",
+            exit_code=2,
+            error_category="validation",
+        )
+        invoke("resume", *sealed, exit_code=2, error_category="validation")
+    finally:
+        detached.rename(receipt_path)
+    assert service.events() == before
     with Repository(store) as repo:
         operations = repo.connection.execute(
             "SELECT record_json FROM batch_operations ORDER BY rowid"

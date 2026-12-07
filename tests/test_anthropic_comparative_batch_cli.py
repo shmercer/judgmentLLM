@@ -280,7 +280,7 @@ def exercise(
         ("GET", job),
         ("GET", job + "/results"),
     ]
-    assert [method for method, _ in waiting].count("WAIT") == 1
+    assert [event for event in waiting if event[0] == "WAIT"] == [("WAIT", "2")]
     partial = cli(root, "results", "provenance", *selection)["data"]
     partial_path = companion(partial, "results.jsonl")
     partial_bytes = partial_path.read_bytes()
