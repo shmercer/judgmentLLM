@@ -5238,7 +5238,11 @@ def test_accepted_projection_paginates_and_rewinds_after_reopen(tmp_path: Path) 
     with installed(service):
         asyncio.run(prepare_children())
         assert service.events() == before
-        submitted = submit_batch("001", store=store)
+        # Populate a full projection page without tying the test to the default
+        # submission deadline for 129 durable creates.
+        submitted = submit_batch(
+            "001", store=store, options=BatchControlOptionsV1(deadline_seconds=120)
+        )
     assert submitted.outcome == "ok"
     assert submitted.batch.jobs == submitted.batch.accepted_jobs == 130
     assert submitted.batch.missing_members == 129
