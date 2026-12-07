@@ -921,8 +921,9 @@ It checks full-capture Haiku 5.5 and minimal-capture Sonnet 5.5 using the
 synthetic study policy and pinned SDK transport.
 
 The Anthropic native comparative check uses the original #39 criteria with
-both presentations and an intentional repeat. R/jsonlite joins the installed
-CLI's prepared crosswalk to schema-1 JSONL, R CSV and audit 3 member usage.
+both presentations and an intentional repeat. After a bounded partial wait
+and fresh-process recovery, R/jsonlite streams the saved audit's file-backed
+crosswalk and joins it to schema-1 JSONL, R CSV and audit 3 member usage.
 The joins preserve leading-zero IDs, explicit winners, missing probabilities
 and confidence, and unsuccessful attempts with missing scores.
 [Comparative fixture](../tests/test_anthropic_comparative_batch_cli.py)
