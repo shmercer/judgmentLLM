@@ -12,8 +12,11 @@ certainty use their existing fields and semantics.
 
 Executable manifest 9 adds an optional commitment to the resolved store path,
 the creation timestamp of the reserved run, and the device and file identifiers
-of the store directory and `registry.sqlite3`. Bound start rechecks the binding
-under executor ownership. Identity-preserving in-place rollback remains
+of the store directory and `registry.sqlite3`. Preparation reads these
+identifiers before reserving the run ID and checks them again under executor
+ownership. On Windows the registry identifiers come from an open file handle.
+Bound start also rechecks the binding under executor ownership.
+Identity-preserving in-place rollback remains
 outside this check. The rest of the seal commits the original file bytes,
 exact typed specification, route and settings, and the initial transport
 index and order.

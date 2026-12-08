@@ -96,6 +96,7 @@ from judgmentllm.preparation.manifest import (
     assessment_digest,
     bound_start_identity_digest,
     configuration_digest,
+    require_bound_start_identity,
 )
 from judgmentllm.preparation.native import InitialTransportDigest
 from judgmentllm.preparation.session import PreparedRun, RequestDependency
@@ -755,9 +756,17 @@ def prepare_decisions_run(
             model=spec.model,
             capture=spec.capture,
         )
+        bound_identity = (
+            bound_start_identity_digest(repository.root, run.created_at)
+            if bound_start
+            else None
+        )
         repository.create_run(run, decisions_version=4)
         with ExecutorOwnership(repository, run_id) as owner, ExitStack() as stack:
             assert owner.owner is not None
+            require_bound_start_identity(
+                repository.root, run.created_at, bound_identity
+            )
             builder = SourceBuilder(
                 repository,
                 run_id,
@@ -826,12 +835,8 @@ def prepare_decisions_run(
                         else {}
                     ),
                     **(
-                        {
-                            "bound_start_identity_sha256": bound_start_identity_digest(
-                                repository.root, run.created_at
-                            )
-                        }
-                        if bound_start
+                        {"bound_start_identity_sha256": bound_identity}
+                        if bound_identity is not None
                         else {}
                     ),
                     run_id=run_id,

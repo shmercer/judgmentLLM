@@ -44,7 +44,11 @@ from judgmentllm.persistence.generation import GenerationCommitment
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, ExecutionModel
 from judgmentllm.planning import CapabilityProfile
-from judgmentllm.preparation.freezing import FileSignature, PreparationError
+from judgmentllm.preparation.freezing import (
+    FileSignature,
+    PreparationError,
+    regular_file_identity,
+)
 from judgmentllm.preparation.index import ParsingContext
 from judgmentllm.presentation import PresentationVersion
 from judgmentllm.service_tiers import ServicePolicyV2
@@ -860,31 +864,32 @@ class ExecutableRunManifestV9(ExecutableRunManifestV8):
         return self
 
     def verify_bound_start_identity(self, store: Path, run_created_at: str) -> None:
-        if (
-            self.bound_start_identity_sha256 is not None
-            and self.bound_start_identity_sha256
-            != bound_start_identity_digest(store, run_created_at)
-        ):
-            raise PreparationError(
-                "bound Decisions preparation requires its original store instance"
-            )
+        require_bound_start_identity(
+            store, run_created_at, self.bound_start_identity_sha256
+        )
+
+
+def require_bound_start_identity(
+    store: Path, run_created_at: str, expected: str | None
+) -> None:
+    if expected is not None and expected != bound_start_identity_digest(
+        store, run_created_at
+    ):
+        raise PreparationError(
+            "bound Decisions preparation requires its original store instance"
+        )
 
 
 def bound_start_identity_digest(store: Path, run_created_at: str) -> str:
     """Commit filesystem identity without using metadata that SQLite writes change."""
     try:
         root = store.stat(follow_symlinks=False)
-        registry = (store / "registry.sqlite3").stat(follow_symlinks=False)
+        registry_identity = regular_file_identity(store / "registry.sqlite3")
     except OSError:
         raise PreparationError(
             "bound Decisions store identity is unavailable"
         ) from None
-    if (
-        not stat.S_ISDIR(root.st_mode)
-        or not stat.S_ISREG(registry.st_mode)
-        or root.st_ino == 0
-        or registry.st_ino == 0
-    ):
+    if not stat.S_ISDIR(root.st_mode) or root.st_ino == 0:
         raise PreparationError("bound Decisions store identity is unavailable")
     return semantic_digest(
         "decisions-bound-start-identity-v2",
@@ -892,7 +897,7 @@ def bound_start_identity_digest(store: Path, run_created_at: str) -> str:
             str(store),
             run_created_at,
             [root.st_dev, root.st_ino],
-            [registry.st_dev, registry.st_ino],
+            list(registry_identity),
         ],
     )
 

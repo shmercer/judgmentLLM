@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 from test_decisions_contracts import pair_spec, presentation
 from test_openai_decisions_processes import cli, control
 
 from judgmentllm.config import RunSpecV4
+from judgmentllm.lifecycle import LifecycleError, get_run, prepare_grouped_decisions
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.preparation import freezing
 
 
 def config_for(
@@ -92,6 +96,69 @@ def refusal(process: subprocess.CompletedProcess[str], category: str) -> None:
     assert reply["schema_version"] == 1 and reply["status"] == "error"
     assert reply["error"]["category"] == category
     assert reply["error"]["retryable"] is False
+
+
+@pytest.mark.parametrize("unavailable", [False, True], ids=["fallback", "unavailable"])
+def test_windows_registry_identity_before_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unavailable: bool
+) -> None:
+    config = config_for(tmp_path / "inputs", single_presentation=True)
+    store = tmp_path / "store"
+    registry = store.resolve() / "registry.sqlite3"
+    path_stat = Path.stat
+    path_open = Path.open
+
+    def directory_entry_stat(
+        path: Path, *, follow_symlinks: bool = True
+    ) -> os.stat_result:
+        result = path_stat(path, follow_symlinks=follow_symlinks)
+        if path == registry and not follow_symlinks:
+            fields = list(result)
+            fields[stat.ST_DEV] = fields[stat.ST_INO] = 0
+            return os.stat_result(fields)
+        return result
+
+    def missing_registry_handle(
+        path: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> IO[Any]:
+        if path == registry:
+            raise PermissionError("synthetic registry handle failure")
+        return path_open(path, mode, buffering, encoding, errors, newline)
+
+    def native_change_time(descriptor: int) -> int:
+        return os.fstat(descriptor).st_ctime_ns
+
+    monkeypatch.setattr(Path, "stat", directory_entry_stat)
+    monkeypatch.setattr(freezing, "_WINDOWS", True)
+    # Keep the existing source signature checks usable on the portable fixture.
+    monkeypatch.setattr(
+        freezing, "_windows_change_time_reader", lambda: native_change_time
+    )
+    if unavailable:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", missing_registry_handle)
+            with pytest.raises(LifecycleError) as refused:
+                prepare_grouped_decisions(config, run_id="001", store=store)
+            assert refused.value.category == "execution"
+        with ReadOnlyRepository(store) as repository:
+            assert (
+                repository.connection.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+                == 0
+            )
+        assert not (store / "runs").exists()
+
+    prepared = prepare_grouped_decisions(config, run_id="001", store=store)
+    assert registry.stat(follow_symlinks=False).st_ino == 0
+    assert prepared.preparation is not None
+    reopened = get_run("001", store=store)
+    assert reopened.preparation == prepared.preparation
+    assert reopened.attempts == 1
+    assert reopened.submission_certainty.unknown == 0
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])
