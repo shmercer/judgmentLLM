@@ -422,7 +422,6 @@ async def _control(
     from judgmentllm.execution._openai_batch_admission import (
         admit_study,
         has_study_approval,
-        require_comparative_fixture,
         study_seconds_remaining,
     )
 
@@ -502,21 +501,32 @@ async def _control(
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
-        comparative_read = (
+        comparative = (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.native_comparative
-            and action in ("poll", "collect", "wait", "resume")
+        )
+        comparative_read = comparative and action in (
+            "poll",
+            "collect",
+            "wait",
+            "resume",
         )
         if isinstance(manifest, ExecutableRunManifestV13):
-            if manifest.native_comparative and action != "stop":
-                if not comparative_read or not has_study_approval(
-                    repository, identifier
-                ):
-                    require_comparative_fixture()
+            if comparative and action != "stop":
+                if action == "cancel":
+                    raise LifecycleError(
+                        "unsupported_capability",
+                        "OpenAI native comparative Batch remote cancellation is disabled",
+                    )
                 if openai_keyring_seal is None:
                     raise LifecycleError(
                         "validation",
                         "OpenAI native comparative Batch requires its original keyring seal",
+                    )
+                if not has_study_approval(repository, identifier):
+                    raise LifecycleError(
+                        "validation",
+                        "OpenAI study Batch requires its original committed approval",
                     )
             if retry is not None:
                 raise LifecycleError(
@@ -664,7 +674,7 @@ async def _control(
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
             require_sdk()
             adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
-            adapter.reconcile_uploads = not comparative_read and action not in (
+            adapter.reconcile_uploads = not comparative and action not in (
                 "poll",
                 "wait",
             )
@@ -714,6 +724,8 @@ async def _control(
                 ):
                     session.recover_create_receipts()
                 wait_outcome = await session.wait_collect(spec, use_frozen_snapshot)
+            elif comparative and action == "submit":
+                await session.submit()
             elif comparative_read:
                 # Admission verified the original sender and retained receipts.
                 # Project a receipt saved before interruption, then only read
@@ -1055,7 +1067,6 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
         KEYRING_SELECTOR,
         SELECTOR,
         admit_study,
-        require_comparative_fixture,
     )
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.openai_batch_transport import require_sdk
@@ -1088,8 +1099,6 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
             raise LifecycleError(
                 "validation", "OpenAI study Batch requires its exact V13 seal"
             )
-        if manifest.native_comparative:
-            require_comparative_fixture()
 
     async def record() -> None:
         require_sdk()

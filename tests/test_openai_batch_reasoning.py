@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 from openai_batch_fixture import Service
-from test_openai_comparative_batch_cli import CAP, MODELS, study_config
+from test_openai_comparative_batch_cli import (
+    CAP,
+    CONSENT,
+    MODELS,
+    SPEND_LIMIT,
+    budget_packet,
+    issue_budget,
+    study_config,
+)
 from test_openai_lifecycle import envelope
 from test_openai_responses_batch_study import (
     ITEM,
@@ -291,31 +300,28 @@ def test_incompatible_reasoning_fails_preparation(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
-def test_installed_comparative_reasoning_stays_outside_study_admission(
+@pytest.mark.parametrize("lost", ["lose_upload_ack", "lose_create_ack"])
+def test_installed_comparative_submit_stops_on_uncertain_acceptance(
     tmp_path: Path,
+    lost: str,
 ) -> None:
+    pytest.importorskip("secretstorage")
     data = study_config(MODELS[0])
-    data["generation"]["reasoning"] = {"effort": "medium"}
+    data["generation"]["reasoning"] = {"effort": "high", "mode": "pro"}
     config = tmp_path / "config.json"
     config.write_text(json.dumps(data), encoding="utf-8")
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
     selection = ("--run", "001", "--store", str(store))
     service = Service(tmp_path / "service.sqlite")
-    prepared = cli(
-        tmp_path,
-        "batch",
-        "prepare",
-        *selection,
-        "--config",
-        str(config),
-        study=True,
-        keyring=True,
-    )
+    invoke = partial(cli, tmp_path, "batch", study=True, keyring=True)
+    prepared = invoke("prepare", *selection, "--config", str(config))
     seal = prepared["source_manifest_sha256"]
-    cli(
-        tmp_path,
-        "batch",
+    sealed = (*selection, "--openai-keyring-seal", seal)
+    expiry = datetime(2500, 1, 1, tzinfo=UTC)
+    issue_budget(service, budget_packet(store, expiry, CAP))
+    approve = partial(
+        invoke,
         "approve-openai-submit",
         *selection,
         *approval(
@@ -324,14 +330,25 @@ def test_installed_comparative_reasoning_stays_outside_study_admission(
             input_bytes=1_000_000,
             tokens=CAP,
             selector="provider=openai",
+            expires_at=expiry,
         ),
-        study=True,
-        keyring=True,
-        exit_code=2,
-        error_category="unsupported_capability",
-        error_message="OpenAI native comparative Batch remote controls are disabled",
+        *CONSENT,
+        *SPEND_LIMIT,
     )
-    assert service.events() == []
+    approve()
+    service.configure(store, load_run_spec(config))
+    service.set(lost, True)
+    status = invoke("submit", *sealed, exit_code=3)
+    assert status["batch"]["accepted_jobs"] == 0
+    assert status["batch"]["unresolved_operations"] == 1
+    before = service.events()
+    assert [path for method, path in before if method == "POST"] == (
+        ["/v1/files", "/v1/batches"] if lost == "lose_create_ack" else ["/v1/files"]
+    )
+    for op in ("submit", "collect", "resume"):
+        invoke(op, *sealed, exit_code=2, error_category="validation")
+    approve(exit_code=2, error_category="validation")
+    assert service.events() == before
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")

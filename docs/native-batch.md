@@ -946,13 +946,59 @@ existing interpretation.
 Manifest 13 records `native_comparative: true` for this scope. The field
 is absent for historical, text and rubric runs.
 
+#### OpenAI Responses comparative admission
+
+The [installed approval and submit commands](cli-spec.md#openai-responses-comparative-admission)
+use the existing one-job owner approval in a private Linux store and require the
+original Secret Service item selected by `provider=openai`. Approval binds the
+exact seal, one shard, member and upload-byte caps, explicit per-member output
+cap, expiry, the owner's two consent flags and explicit monetary ceiling, and
+the independent budget packet's SHA-256. The seal also binds the exact model,
+route, native schema, cache policy, capture and requested reasoning.
+The omitted study baseline stays absent on the wire. Temperature and top-p
+remain outside the scope. The runner reconstructs the sealed shard before
+looking up credentials for approval or the first submit.
+
+The version-1 budget packet binds the exact model and endpoint, private store,
+manifest, shard and upload digest, physical member count, exact output cap,
+approval expiry, and requested input and output Files retention. It commits to
+independently reviewed evidence for a conservative billable input bound over
+the entire shard, uncached upper-bound Batch rates for every billable outcome
+and the provider retention terms that apply to the job. The cost calculation
+reserves the full output cap for each member, including billable reasoning,
+and compares the total to the owner's ceiling using integer arithmetic. The
+owner's ceiling must fit inside the independently reviewed ceiling. Upload
+bytes limit transport size. They provide no billing token count.
+
+The transport requests a 24-hour completion window and 30-day input and output
+Files expiry from creation. Each Responses request sets `store: false`.
+The provider retention evidence must cover this policy and account terms,
+including any applicable retention beyond the Files expiration request. The
+owner verifies the project selected by the original credential and reviews
+capture and cleanup outside the runner.
+
+The private budget issuer boundary has an offline synthetic fixture. The
+production issuer must independently authenticate and supply the immutable
+packet and expected digest for the exact job, backed by reviewed OpenAI
+Responses Batch token bounds, account-applicable rates and retention evidence.
+There is currently no such trusted production source. Comparative approval and
+new submit fail before credential access without it. Operator files, config and
+documentation supply no authority at this boundary. Receipt-backed reads use
+the original approval and receipts without consulting the issuer.
+
+One explicit submit consumes the sender and can forward one upload and one
+create, both under expiry and durable intent checks. Replay, uncertainty and
+receipt-backed reads never authorize a new mutation. Comparative remote
+cancellation and scientific retry remain disabled.
+
 #### Receipt-backed comparative collection
 
-An already admitted original comparative job can use the public
+An admitted original comparative job can use the public
 [keyring collection controls](cli-spec.md#openai-responses-comparative-collection).
 They require the exact original V13 seal in its private Linux store, a current
-keyring approval with the existing cap-only generation bounds, the original
-sender, and matching upload and accepted-create receipts. The runner checks
+keyring approval, the original sender, and matching upload and accepted-create
+receipts. Older approvals still permit reads of their original receipted job
+within their original bounds. The runner checks
 those local bindings before accessing the original Secret Service item. A fresh
 process can project an accepted create receipt that was saved before a crash.
 Plain collect reads ready sources, collect with `--wait` can poll the accepted
@@ -960,14 +1006,11 @@ job, and resume can refresh and collect it. The collector reads only from the
 original job and its authorized result sources. Pending jobs and unread result
 evidence return partial and remain recoverable under the same seal.
 
-Public comparative approval, submission, cancellation and scientific retry
-remain disabled. Unapproved preparations still return `unsupported_capability`
-for remote controls. A missing or conflicting receipt stops collection locally.
+A missing or conflicting receipt stops collection locally.
 The [installed synthetic fixture](../tests/test_openai_comparative_batch_cli.py)
-uses the existing private approval and submit fixture to establish the original
-receipt. With that override disabled, it tests the public reads and saved audit
-and verifies one upload and one create for the entire run. Public admission of a
-new comparative job and live provider qualification remain separate work.
+exercises public approval, submit and receipt-backed recovery, and verifies
+one upload and one create for the entire run. Exact provider serving
+qualification, independent operational approval and any paid run remain open.
 
 ### OpenAI Responses study approval
 

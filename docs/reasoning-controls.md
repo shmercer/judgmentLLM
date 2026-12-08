@@ -124,12 +124,13 @@ acceptance exercises approval, one upload and create, and recovery from the
 original receipt for both models. Exact Batch serving acceptance remains open.
 [Direct rubric study approval](native-batch.md#openai-responses-study-approval)
 
-Comparative reasoning controls are available in offline preparation. For an
-already admitted original comparative job, receipt-backed status refresh,
-collection and resume require the original keyring approval and
-`max_output_tokens` as the sole explicit generation setting. Public comparative
-approval, submission, scientific retry and cancellation remain gated.
+Comparative approval admits these same sealed reasoning controls with an
+explicit output cap and the separate owner consent for charges and retention.
+Receipt-backed status refresh, collection and resume require the original
+keyring approval. Earlier cap-only approvals retain their original read scope.
+Comparative scientific retry and remote cancellation remain disabled.
 [Comparative preparation](native-batch.md#openai-responses-native-comparative-preparation) ·
+[Comparative admission](native-batch.md#openai-responses-comparative-admission) ·
 [Receipt-backed comparative collection](native-batch.md#receipt-backed-comparative-collection)
 
 Anthropic PR4 Batch accepts omitted reasoning. A later Batch candidate must
