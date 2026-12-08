@@ -82,11 +82,13 @@ from judgmentllm.persistence.receipts import (
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
+    PreparationError,
     PreparedRun,
     RequestDependency,
     open_prepared_run,
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
+from judgmentllm.preparation.manifest import ExecutableRunManifestV9
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import (
     PreparedRequest,
@@ -134,6 +136,8 @@ class ExecutionSession:
         spec: RunSpecification | None,
         use_frozen_snapshot: bool,
         fault: Fault | None,
+        *,
+        preparation_seal: str | None = None,
     ) -> None:
         self.run_id = run_id
         self.adapter = adapter
@@ -148,6 +152,14 @@ class ExecutionSession:
             owner = self.ownership.acquire()
             self.token = owner.token
             run = self.bootstrap.get_run(run_id)
+            if preparation_seal is not None and (
+                preparation_seal != run.manifest_sha256
+                or spec is not None
+                or use_frozen_snapshot
+            ):
+                raise PreparationError(
+                    "bound Decisions start requires the original preparation"
+                )
             self.prepared = open_prepared_run(
                 run_id,
                 store=store,
@@ -159,6 +171,15 @@ class ExecutionSession:
             )
             self.repository = self.prepared.repository
             self.spec = self.prepared.spec
+            manifest = self.prepared.manifest
+            self.bound_start = (
+                isinstance(manifest, ExecutableRunManifestV9)
+                and manifest.bound_start_identity_sha256 is not None
+            )
+            if self.bound_start and preparation_seal != self.prepared.manifest_sha256:
+                raise PreparationError(
+                    "bound Decisions start requires the original preparation seal"
+                )
             self.bulk_live = self.spec.execution.mode == "bulk_live"
             self.prior_debits = False
             if self.bulk_live:
@@ -806,6 +827,11 @@ class ExecutionSession:
         current = self.prepare_attempt(work.dependency, work.attempt_id)
         if current != work.prepared:
             raise IntegrityError("payload changed before submission")
+        if self.bound_start:
+            manifest = self.prepared.manifest
+            assert isinstance(manifest, ExecutableRunManifestV9)
+            run = self.repository.get_run(self.run_id)
+            manifest.verify_bound_start_identity(self.repository.root, run.created_at)
         if readiness is not None and not check_before_claim:
             readiness()
         artifact = None

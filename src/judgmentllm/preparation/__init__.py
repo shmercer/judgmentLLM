@@ -83,6 +83,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV3,
     ExecutableRunManifestV4,
     ExecutableRunManifestV5,
+    ExecutableRunManifestV9,
     ExecutableRunManifestV12,
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
@@ -837,6 +838,8 @@ def _load_manifest(
         raise PreparationError("published manifest conflicts with its immutable object")
     if not unsealed and repository.get_manifest(run_id).artifact != identity:
         raise PreparationError("published manifest conflicts with the database seal")
+    if isinstance(manifest, ExecutableRunManifestV9):
+        manifest.verify_bound_start_identity(repository.root, run.created_at)
     if isinstance(manifest, ExecutableRunManifestV15) and storage_schema != 4:
         raise PreparationError("Gemini Batch preparation requires schema 4")
     if storage_schema == 4:

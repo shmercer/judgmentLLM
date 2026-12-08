@@ -33,7 +33,9 @@ from judgmentllm.lifecycle import (
     export_run_results,
     get_run,
     list_runs,
+    prepare_grouped_decisions,
     resume_run,
+    start_grouped_decisions,
     validate_inputs,
 )
 from judgmentllm.native_batch import export_batch_provenance
@@ -404,6 +406,37 @@ def resume_command(
         )
 
     perform(operation, processing=True)
+
+
+@runs_app.command("prepare")
+def runs_prepare(
+    config: ConfigOption,
+    run: Annotated[str, typer.Option("--run", help="Caller-selected new run ID.")],
+    store: Annotated[Path, typer.Option("--store", help="Local runtime store.")],
+    json_output: JsonOption = False,
+) -> None:
+    """Prepare grouped OpenAI V4 pair presentations offline."""
+    perform(lambda: prepare_grouped_decisions(config, run_id=run, store=store))
+
+
+@runs_app.command("start")
+def runs_start(
+    run: Annotated[str, typer.Option("--run", help="Original prepared run ID.")],
+    store: Annotated[
+        Path, typer.Option("--store", help="Original local runtime store.")
+    ],
+    preparation_seal: Annotated[
+        str, typer.Option(help="Exact source_manifest_sha256 from preparation.")
+    ],
+    json_output: JsonOption = False,
+) -> None:
+    """Start or recover the exact sealed grouped OpenAI V4 run."""
+    perform(
+        lambda: start_grouped_decisions(
+            run, store=store, preparation_seal=preparation_seal, progress=progress
+        ),
+        processing=True,
+    )
 
 
 @runs_app.command("list")

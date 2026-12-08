@@ -1,5 +1,28 @@
 # Data contracts and scoring semantics
 
+## Grouped Decisions bound preparation v1
+
+For a sealed grouped OpenAI V4 comparative preparation, CLI envelope 1
+contains the caller's `run_id`, the resolved `artifacts.store`, and
+`data.preparation` with `preparation_version: 1` and
+`source_manifest_sha256`. The field is available in prepare, status and
+start. The digest is the existing executable manifest's SHA-256 and matches
+the occurrence bundle's `source_manifest_sha256`. Run status and submission
+certainty use their existing fields and semantics.
+
+Executable manifest 9 adds an optional commitment to the resolved store path,
+the creation timestamp of the reserved run, and the device and file identifiers
+of the store directory and `registry.sqlite3`. Preparation reads these
+identifiers before reserving the run ID and checks them again under executor
+ownership. On Windows the registry identifiers come from an open file handle.
+Bound start also rechecks the binding under executor ownership.
+Identity-preserving in-place rollback remains
+outside this check. The rest of the seal commits the original file bytes,
+exact typed specification, route and settings, and the initial transport
+index and order.
+The existing [occurrence crosswalk](#grouped-decisions-occurrence-crosswalk)
+is the public ordered schedule, including its initial attempt IDs.
+
 ## Prepared request preview v1
 
 The `templates preview --prepared --json` envelope uses
