@@ -12,7 +12,13 @@ from typing import Any
 import pytest
 from test_decisions_contracts import pair_spec
 from test_typesafe_decisions import jev_spec, native_spec, ten_level_jev_spec
-from test_typesafe_decisions_processes import HOOK, cli, config_path, control
+from test_typesafe_decisions_processes import (
+    HOOK,
+    choice_confidence_spec,
+    cli,
+    config_path,
+    control,
+)
 
 from judgmentllm.persistence.repository import Repository
 
@@ -29,23 +35,25 @@ def test_strict_jev_exports_in_real_r(tmp_path: Path) -> None:
         "pairwise",
         "score_precision",
         "ten_level_score_precision",
+        "choice_confidence",
     ):
         root = tmp_path / case
-        base = (
-            pair_spec(root / "input", criteria=2)
-            if case == "pairwise"
-            else native_spec(
+        if case == "choice_confidence":
+            spec = choice_confidence_spec(root, "minimal")
+        elif case == "pairwise":
+            spec = jev_spec(pair_spec(root / "input", criteria=2))
+        else:
+            base = native_spec(
                 root / "input",
                 traits=3 if case == "grouped" else 1,
                 maximum=32 if case == "grouped" else None,
                 capture="minimal" if case == "single" else "full",
             )
-        )
-        spec = (
-            ten_level_jev_spec(base)
-            if case == "ten_level_score_precision"
-            else jev_spec(base)
-        )
+            spec = (
+                ten_level_jev_spec(base)
+                if case == "ten_level_score_precision"
+                else jev_spec(base)
+            )
         result = control(
             cli(
                 root,
@@ -56,6 +64,7 @@ def test_strict_jev_exports_in_real_r(tmp_path: Path) -> None:
                     "grouped": "filtered",
                     "score_precision": "score_precision",
                     "ten_level_score_precision": "ten_level_score_precision",
+                    "choice_confidence": "choice_confidence",
                 }.get(case, "clean"),
             )
         )

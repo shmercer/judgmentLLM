@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,49 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             )
         if i == 1 and scenario in {"filtered", "filtered_score_precision"}:
             answers[key]["extra"] = "UNSAFE_JEV_CANARY"
+    if scenario == "choice_confidence":
+        ((key, question),) = body["questions"].items()
+        answer = answers[key]
+        assert answer["type"] == "choice"
+        # Reverse the response map's key order and let the selected option differ
+        # from the mode for the omitted and null confidence cases.
+        answer["probabilities"] = {"essay_02": 0.2, "essay_01": 0.8}
+        case = int(question["instructions"].split("Compare criterion ")[1].split()[0])
+        if case != 3:
+            del answer["confidence"]
+        if case == 2:
+            answer.update(
+                choice="essay_01",
+                confidence=None,
+                probabilities={"essay_02": 0.7, "essay_01": 0.3},
+            )
+        elif case == 4:
+            answer["choice"] = "UNSAFE_JEV_CANARY"
+        elif case == 5:
+            answer["probabilities"]["essay_02"] = 0.1
+        elif case == 6:
+            answer["confidence"] = "0.7"
+        elif case == 7:
+            answer["reasoning"] = "UNSAFE_JEV_CANARY"
+        elif case == 8:
+            del answer["probabilities"]["essay_02"]
+        raw = json.dumps(
+            dict(model=body["model"], answers=answers, usage={"input_tokens": 120})
+        ).encode()
+        if case == 9:
+            raw = raw.replace(b'"choice":', b'"choice":"UNSAFE_JEV_CANARY","choice":')
+        with (root / "choice-responses.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "key": key,
+                        "sha256": sha256(raw).hexdigest(),
+                        "byte_length": len(raw),
+                    }
+                )
+                + "\n"
+            )
+        return httpx2.Response(200, content=raw)
     return httpx2.Response(
         200,
         json=dict(model=body["model"], answers=answers, usage={"input_tokens": 120}),

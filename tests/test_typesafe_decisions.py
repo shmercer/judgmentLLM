@@ -20,6 +20,7 @@ from typer.testing import CliRunner
 
 from judgmentllm.cli import app
 from judgmentllm.config import RunSpecV4
+from judgmentllm.decisions.interpretation import ScoreAnswerV1
 from judgmentllm.decisions.transport import PreparedDecisionsRequestV3
 from judgmentllm.execution import execute_run
 from judgmentllm.execution.session import ExecutionSession
@@ -44,7 +45,7 @@ from judgmentllm.persistence.evidence import DecisionsEvidenceReceiptV4
 from judgmentllm.persistence.receipts import read_acknowledgment
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import PreparationError, prepare_run
-from judgmentllm.providers import typesafe_decisions
+from judgmentllm.providers import typesafe_decisions, typesafe_decisions_response
 from judgmentllm.providers.protocol import (
     PreparedRequest,
     ProviderError,
@@ -52,7 +53,6 @@ from judgmentllm.providers.protocol import (
     RetrievalUnavailable,
 )
 from judgmentllm.providers.typesafe_decisions import TypeSafeDecisionsAdapter
-from judgmentllm.providers.typesafe_decisions_response import canonical_answer
 
 CONTEXT_MESSAGE = (
     "TypeSafe Jev rejected the request because it exceeded a context limit. "
@@ -733,13 +733,16 @@ def test_jev_score_precision_requires_exact_grid_and_discrepancy_bound(
         legend={str(i): criterion for i, criterion in enumerate(criteria)},
     )
     if accepted:
-        assert (
-            canonical_answer("synthetic", answer, question, 1e-8)["expected_index"]
-            == score
+        checked = typesafe_decisions_response.decode_answer(
+            "synthetic", answer, question, 1e-8
         )
+        assert isinstance(checked, ScoreAnswerV1)
+        assert checked.expected_index == score
     else:
         with pytest.raises(ValueError, match="score conflicts with distribution"):
-            canonical_answer("synthetic", answer, question, 1e-8)
+            typesafe_decisions_response.decode_answer(
+                "synthetic", answer, question, 1e-8
+            )
 
 
 @pytest.mark.parametrize(
