@@ -1124,9 +1124,13 @@ For offline native rubric output with `gemini-3.5-flash-lite` or
 `gemini-3.8-flash`, select `prompt.structured_output: native` and
 `prompt.native_mechanism: gemini.generate_content.response_json_schema`.
 Use explicit grouped or independent scoring and set `execution.explanations`
-as needed. Both V15 and V16 preparation accept this configuration with cache
-off, non-strict capabilities and omitted reasoning, temperature and top-p.
-[Native rubric contract](native-batch.md#explicit-native-rubric-output)
+as needed. With explanations, `prompt.output_order` accepts `together`,
+`scores_first`, and `explanations_first`. Both V15 and V16 can seal the optional
+model-specific `generation.reasoning.effort`. Use cache off, non-strict
+capabilities and omitted temperature and top-p. Explicit thinking and separate
+explanation orders are offline only, including with `--enable-remote`.
+[Native rubric contract](native-batch.md#explicit-native-rubric-output) ·
+[Offline thinking levels](native-batch.md#offline-thinking-levels)
 
 Both Gemini Developer models also accept offline native comparative preparation
 with the same mechanism and `grouping: independent`. Use winner-only forced

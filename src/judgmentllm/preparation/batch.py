@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from hashlib import sha256
 from itertools import islice
 from typing import TYPE_CHECKING, Any, TypeGuard
@@ -36,7 +36,7 @@ from judgmentllm.persistence.models import (
     utc_now,
 )
 from judgmentllm.persistence.native_batch import put, read_reference, register, rows
-from judgmentllm.planning import plan_record, stable_id
+from judgmentllm.planning import PlannedRequest, plan_record, stable_id
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
@@ -50,6 +50,7 @@ from judgmentllm.providers.batch_protocol import BatchPreparedRequest
 from judgmentllm.providers.protocol import PreparedRequestV2
 
 if TYPE_CHECKING:
+    from judgmentllm.gemini_batch_transport import GeminiCompiledMember
     from judgmentllm.persistence.repository import Repository
     from judgmentllm.preparation.capture import SourceBuilder
     from judgmentllm.preparation.session import PreparedRun, RequestDependency
@@ -115,6 +116,38 @@ def initial_batch_member_ids(run_id: str, request_uid: str) -> tuple[str, str]:
     )
 
 
+def binds_gemini_member_outputs(
+    manifest: NativeBatchManifest | ExecutableRunManifestV15,
+) -> bool:
+    settings = manifest.generation.settings
+    return (
+        isinstance(manifest, ExecutableRunManifestV15)
+        and settings is not None
+        and settings.reasoning is not None
+    )
+
+
+def shard_membership_digest(
+    manifest: NativeBatchManifest | ExecutableRunManifestV15,
+    members: Sequence[BatchMemberV1],
+) -> str:
+    if binds_gemini_member_outputs(manifest):
+        if any(member.output_commitment_sha256 is None for member in members):
+            raise IntegrityError("Gemini Batch member lacks its output commitment")
+        return semantic_digest(
+            "gemini-batch-shard-member-outputs-v1",
+            [
+                [member.member_key, member.output_commitment_sha256]
+                for member in members
+            ],
+        )
+    if any(member.output_commitment_sha256 is not None for member in members):
+        raise IntegrityError("Batch member has an unexpected output commitment")
+    return semantic_digest(
+        "batch-shard-members-v1", [member.member_key for member in members]
+    )
+
+
 def preseal_batches(
     builder: SourceBuilder,
     spec: RunSpecification,
@@ -136,9 +169,7 @@ def preseal_batches(
         if not shard_members:
             return
         shard_id = stable_id("native-batch-shard", run_id, shard_ordinal)
-        membership = semantic_digest(
-            "batch-shard-members-v1", [m.member_key for m in shard_members]
-        )
+        membership = shard_membership_digest(manifest, shard_members)
         source = content(builder, bytes(shard_data) + suffix, media)
         shard = shard_model(manifest.batch_context).model_validate(
             dict(
@@ -214,12 +245,19 @@ def preseal_batches(
                 manifest.configuration_sha256, planned, record, left, right
             )
             attempt_id, key = initial_batch_member_ids(run_id, planned.request_uid)
+            output_commitment_sha256 = None
             if gemini:
                 from judgmentllm.gemini_batch_transport import compile_member
 
-                prompt_bytes, payload_bytes, row = compile_member(
+                compiled = compile_member(
                     spec, planned, builder.lookup, member_key=key, template=template
                 )
+                prompt_bytes, payload_bytes, row = (
+                    compiled.prompt,
+                    compiled.payload,
+                    compiled.row,
+                )
+                output_commitment_sha256 = compiled.output_commitment_sha256
                 task_ids = tuple(task.task_id for task in planned.tasks)
             else:
                 assert adapter is not None
@@ -264,6 +302,7 @@ def preseal_batches(
                 payload=payload,
                 row_sha256=bytes_digest(row),
                 row_bytes=len(row),
+                output_commitment_sha256=output_commitment_sha256,
             )
             with repository.execution_transaction(run_id, builder.owner_token):
                 for task in planned.tasks:
@@ -368,6 +407,30 @@ def _verify_gemini_artifact(
     prepared.store.verify(identity)
 
 
+def reconstruct_gemini_member(
+    prepared: PreparedRun, member: BatchMemberV1, request: PlannedRequest
+) -> GeminiCompiledMember:
+    from judgmentllm.gemini_batch_transport import compile_member
+
+    compiled = compile_member(
+        prepared.spec,
+        request,
+        prepared._get,  # pyright: ignore[reportPrivateUsage]
+        member_key=member.member_key,
+        template=prepared.template,
+    )
+    if (len(compiled.row), bytes_digest(compiled.row)) != (
+        member.row_bytes,
+        member.row_sha256,
+    ):
+        raise IntegrityError("Gemini Batch row differs from the source plan")
+    if compiled.output_commitment_sha256 != member.output_commitment_sha256:
+        raise IntegrityError(
+            "Gemini Batch member output commitment differs from its seal"
+        )
+    return compiled
+
+
 def iter_verified_batch_shards(
     repository: Repository,
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
@@ -428,8 +491,7 @@ def iter_verified_batch_shards(
                 (offset, m.attempt_id, m.position, m.member_key)
                 for offset, m in enumerate(group)
             )
-            or shard.membership_sha256
-            != semantic_digest("batch-shard-members-v1", [m.member_key for m in group])
+            or shard.membership_sha256 != shard_membership_digest(manifest, group)
         ):
             raise IntegrityError("Batch membership differs from preparation")
         for member in group:
@@ -528,10 +590,7 @@ def verify_batches(prepared: PreparedRun) -> None:
             members = tuple(stored_members)
         if (
             len(members) != shard.member_count
-            or semantic_digest(
-                "batch-shard-members-v1", [m.member_key for m in members]
-            )
-            != shard.membership_sha256
+            or shard_membership_digest(manifest, members) != shard.membership_sha256
         ):
             raise IntegrityError("batch shard membership differs from seal")
         shard_digest = sha256()
@@ -581,8 +640,6 @@ def verify_batches(prepared: PreparedRun) -> None:
             ):
                 raise IntegrityError("batch attempt differs from sealed member")
             if gemini:
-                from judgmentllm.gemini_batch_transport import compile_member
-
                 request = prepared.repository.get_request(
                     manifest.run_id, member.request_uid
                 )
@@ -603,18 +660,11 @@ def verify_batches(prepared: PreparedRun) -> None:
                     raise IntegrityError(
                         "Gemini Batch attempt identity differs from the source plan"
                     )
-                prompt, payload, row_bytes = compile_member(
-                    prepared.spec,
-                    dependency.request,
-                    prepared._get,  # pyright: ignore[reportPrivateUsage]
-                    member_key=member.member_key,
-                    template=prepared.template,
+                compiled = reconstruct_gemini_member(
+                    prepared, member, dependency.request
                 )
-                size = len(row_bytes)
-                if size > limits.max_input_bytes or (size, bytes_digest(row_bytes)) != (
-                    member.row_bytes,
-                    member.row_sha256,
-                ):
+                size = len(compiled.row)
+                if size > limits.max_input_bytes:
                     raise IntegrityError(
                         "Gemini Batch row differs from the source plan"
                     )
@@ -627,20 +677,20 @@ def verify_batches(prepared: PreparedRun) -> None:
                     )
                 rebuilt_members += 1
                 rebuilt_size += size
-                shard_digest.update(row_bytes)
+                shard_digest.update(compiled.row)
                 shard_size += size
                 _verify_gemini_artifact(
                     prepared,
                     member.prompt,
-                    bytes_digest(prompt),
-                    len(prompt),
+                    bytes_digest(compiled.prompt),
+                    len(compiled.prompt),
                     "text/plain",
                 )
                 _verify_gemini_artifact(
                     prepared,
                     member.payload,
-                    bytes_digest(payload),
-                    len(payload),
+                    bytes_digest(compiled.payload),
+                    len(compiled.payload),
                     "application/json",
                 )
             else:
@@ -736,8 +786,7 @@ def verify_child_shard(
         or member.dependency_sha256 != dependency.dependency_sha256
         or member.membership_sha256
         != semantic_digest("attempt-membership", list(tasks))
-        or shard.membership_sha256
-        != semantic_digest("batch-shard-members-v1", [member.member_key])
+        or shard.membership_sha256 != shard_membership_digest(manifest, (member,))
         or (member.payload.sha256, member.prompt.sha256, member.membership_sha256)
         != (attempt.payload_sha256, attempt.prompt_sha256, attempt.membership_sha256)
     ):

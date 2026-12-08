@@ -87,6 +87,9 @@ class BatchMemberV1(EvidenceModel):
     row_sha256: SHA256
     row_bytes: int = Field(gt=0)
     parent_receipt_sha256: SHA256 | None = None
+    output_commitment_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class BatchOccurrenceLink(StrictModel):

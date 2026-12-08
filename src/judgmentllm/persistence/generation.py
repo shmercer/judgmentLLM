@@ -21,6 +21,7 @@ from judgmentllm.planning import (
     PreflightError,
     ValidationIssue,
     ValidationReport,
+    _offline_generation_capabilities,  # pyright: ignore[reportPrivateUsage]
     validate_generation,
 )
 
@@ -99,7 +100,11 @@ def build_generation_commitment(
     contain only numeric/typed reasoning controls, never text or credentials.
     """
     current = _revalidate_record(spec)
-    profile = _revalidate_record(capabilities) if capabilities is not None else None
+    profile = (
+        _revalidate_record(capabilities)
+        if capabilities is not None
+        else _offline_generation_capabilities(current)
+    )
     report = validate_generation(current, capabilities=profile)
     if not report.valid:
         raise PreflightError(

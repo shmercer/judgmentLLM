@@ -80,6 +80,10 @@ from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
+from judgmentllm.preparation.batch import (
+    binds_gemini_member_outputs,
+    shard_membership_digest,
+)
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV12,
     ExecutableRunManifestV13,
@@ -729,9 +733,20 @@ def export_batch_audit(
                             ).carrier
                             == "synthetic_fixture"
                         )
-                    for member in rows(
-                        repository, "batch_prepared_members", run_id, BatchMemberV1
-                    ):
+                    prepared_members = (
+                        (
+                            member
+                            for _, member in _sealed_gemini_members(
+                                repository, manifest
+                            )
+                        )
+                        if isinstance(manifest, ExecutableRunManifestV16)
+                        and binds_gemini_member_outputs(manifest)
+                        else rows(
+                            repository, "batch_prepared_members", run_id, BatchMemberV1
+                        )
+                    )
+                    for member in prepared_members:
                         row = connection.execute(
                             "SELECT record_json,receipt_sha256 FROM batch_member_receipts WHERE run_id=? AND attempt_id=?",
                             (run_id, member.attempt_id),
@@ -1450,10 +1465,7 @@ def _sealed_gemini_members(
         )
         if (
             len(members) != shard.member_count
-            or semantic_digest(
-                "batch-shard-members-v1", [member.member_key for member in members]
-            )
-            != shard.membership_sha256
+            or shard_membership_digest(manifest, members) != shard.membership_sha256
             or tuple((row[0], row[1]) for row in crosswalk)
             != tuple(
                 (offset, member.attempt_id) for offset, member in enumerate(members)

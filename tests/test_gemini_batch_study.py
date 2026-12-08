@@ -93,8 +93,21 @@ def audit_file(report: dict[str, Any], name: str) -> Path:
     return Path(report["manifest_path"]).parents[2] / artifact["relative_path"]
 
 
-def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
+def exercise(
+    directory: Path,
+    model: str,
+    scenario: str,
+    *,
+    effort: str | None = None,
+    order: str = "together",
+) -> dict[str, Any]:
     config, source_id = batch_config(directory, model, scenario)
+    if effort is not None or order != "together":
+        data = json.loads(config.read_bytes())
+        data["prompt"]["output_order"] = order
+        if effort is not None:
+            data["generation"]["reasoning"] = {"effort": effort}
+        config.write_text(json.dumps(data), encoding="utf-8")
     store = directory / "store"
     selection = ("--run", "001", "--store", str(store))
     service = Service(directory)
@@ -143,13 +156,7 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
             assert output.scope.model == model
             assert output.selection.native_support == "unknown"
             assert output.selection.authority_kind == "qualification_probe"
-            assert rendered.text == golden["00.prompt.txt"]
-            assert output.schema_text == golden["00.schema.json"]
             assert output.projection is not None
-            assert (
-                output.projection.format_fragment_text
-                == json.loads(golden["00.projection.json"])["format_fragment_text"]
-            )
             body = json.loads(golden["00.payload.json"])
             assert body.pop("serviceTier") == "standard"
             assert set(body["generationConfig"]) == {
@@ -158,6 +165,22 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
                 "responseMimeType",
                 "responseJsonSchema",
             }
+            if order == "together":
+                assert rendered.text == golden["00.prompt.txt"]
+                assert output.schema_text == golden["00.schema.json"]
+                assert (
+                    output.projection.format_fragment_text
+                    == json.loads(golden["00.projection.json"])["format_fragment_text"]
+                )
+            else:
+                body["contents"][0]["parts"][0]["text"] = rendered.text
+                body["generationConfig"].update(
+                    json.loads(output.projection.format_fragment_text)
+                )
+            if effort is not None:
+                body["generationConfig"]["thinkingConfig"] = {
+                    "thinkingLevel": effort.upper()
+                }
             payloads.append(json.dumps(body, ensure_ascii=True).encode("utf-8"))
         assert [trait for group in groups for trait in group] == list(labels)
 
@@ -182,9 +205,20 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
     rows: list[dict[str, object]] = []
     for key, group in zip(keys, groups, strict=True):
         scores = [dict(trait_id=trait, category_label=labels[trait]) for trait in group]
-        if explanation:
+        assessment = {"scores": scores}
+        if order != "together":
+            assessment["explanations"] = [
+                {"trait_id": trait, "text": f"{EXPLANATION} ({trait})"}
+                for trait in reversed(group)
+            ]
+        elif explanation:
             for score in scores:
                 score["explanation"] = EXPLANATION
+        parts: list[dict[str, object]] = [{"text": json.dumps(assessment)}]
+        usage = {"promptTokenCount": 7, "candidatesTokenCount": 3}
+        if effort is not None:
+            parts.insert(0, {"thought": True, "text": "private_synthetic_thought"})
+            usage["thoughtsTokenCount"] = 0
         rows.append(
             {
                 "key": key,
@@ -194,12 +228,12 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
                             "finishReason": "STOP",
                             "content": {
                                 "role": "model",
-                                "parts": [{"text": json.dumps({"scores": scores})}],
+                                "parts": parts,
                             },
                         }
                     ],
                     "modelVersion": model,
-                    "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3},
+                    "usageMetadata": usage,
                 },
             }
         )
@@ -251,6 +285,8 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
     members = jsonl(audit_file(report, "members.jsonl"))
     assert len(results) == 12
     assert len(members) == count
+    if effort is None:
+        assert all("output_commitment_sha256" not in m["preparation"] for m in members)
     evidence = {m["evidence"]["identity"]["attempt_id"]: m["evidence"] for m in members}
     assert len(evidence) == count
     if original_operations is not None:
@@ -305,12 +341,25 @@ def exercise(directory: Path, model: str, scenario: str) -> dict[str, Any]:
         assert [
             (level["label"], level["numeric_value"]) for level in row["resolved_levels"]
         ] == [("0", 0), ("1", 1), ("2", 2)]
-        assert row.get("explanation") == (EXPLANATION if explanation else None)
+        expected_explanation = EXPLANATION if explanation else None
+        if order != "together":
+            expected_explanation = f"{EXPLANATION} ({row['trait_id']})"
+        assert row.get("explanation") == expected_explanation
         assert row.get("probabilities") is None and row.get("expected_value") is None
         assert (
             evidence[row["attempt_id"]]["identity"]["request_uid"] == row["request_uid"]
         )
     assert {row["trait_id"] for row in results} == set(labels)
+    assert all(
+        member["usage"]["reasoning_tokens"] == (0 if effort is not None else None)
+        for member in evidence.values()
+    )
+    if effort is not None:
+        assert all(
+            b"private_synthetic_thought" not in artifact.read_bytes()
+            for artifact in store.rglob("*")
+            if artifact.is_file()
+        )
     assert (
         sum(member["usage"]["input_tokens"] for member in evidence.values())
         == 7 * count
@@ -372,11 +421,14 @@ def test_native_study_validate_plan_and_local_seal(tmp_path: Path) -> None:
             "native_mechanism",
             "gemini.generate_content.response_schema",
         ),
-        ("prompt", "output_order", "scores_first"),
         ("execution", "grouping", "auto"),
         ("generation", "temperature", 0),
         ("generation", "top_p", 0.5),
         ("generation", "reasoning", {"effort": "none"}),
+        ("generation", "reasoning", {"effort": "xhigh"}),
+        ("generation", "reasoning", {"effort": "max"}),
+        ("generation", "reasoning", {"effort": "low", "mode": "adaptive"}),
+        ("generation", "reasoning", {"mode": "standard"}),
     ],
 )
 def test_native_study_rejects_unadmitted_intent_before_store(
@@ -408,7 +460,13 @@ def test_native_study_rejects_unadmitted_intent_before_store(
 def test_r_consumes_native_study_exports(tmp_path: Path) -> None:
     rscript = shutil.which("Rscript")
     assert rscript is not None, "required local Rscript is unavailable"
-    report = exercise(tmp_path, MODELS[1], "grouped_explanations")
+    report = exercise(
+        tmp_path,
+        MODELS[1],
+        "grouped_explanations",
+        effort="medium",
+        order="explanations_first",
+    )
     consumed = subprocess.run(
         [
             rscript,
@@ -422,8 +480,11 @@ def test_r_consumes_native_study_exports(tmp_path: Path) -> None:
             tab <- read.csv(args[[2L]], colClasses = "character", na.strings = "NA")
             members <- records(args[[3L]])
             stopifnot(length(rows) == 12L, nrow(tab) == 12L, length(members) == 1L)
+            digest <- members[[1L]]$preparation$output_commitment_sha256
+            stopifnot(is.character(digest), grepl("^[0-9a-f]{64}$", digest))
             evidence <- members[[1L]]$evidence
             stopifnot(evidence$usage$input_tokens == 7L, evidence$usage$output_tokens == 3L,
+              evidence$usage$reasoning_tokens == 0L,
               is.null(evidence$usage$reported_cost), length(unique(tab$trait_id)) == 12L)
             for (row in rows) {
               i <- which(tab$task_id == row$task_id)
