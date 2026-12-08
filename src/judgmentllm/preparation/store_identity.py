@@ -126,8 +126,18 @@ def _birth_time(path: Path, current: os.stat_result) -> int:
     return birth
 
 
-def _preparation_identity(store: Path, run_id: str, nonce: str) -> str:
+def _preparation_identity(
+    store: Path, run_id: str, nonce: str, opened_registry: os.stat_result | None = None
+) -> str:
     root, registry = _store_objects(store)
+    if opened_registry is not None:
+        # The snapshot source stays open, so its file ID cannot be recycled
+        # while the birth time is checked against the same object.
+        if not stat.S_ISREG(opened_registry.st_mode) or not os.path.samestat(
+            registry, opened_registry
+        ):
+            raise PreparationError("opened registry differs from the original store")
+        registry = opened_registry
     try:
         generation = [
             [root.st_dev, root.st_ino, _birth_time(store, root)],
@@ -149,11 +159,17 @@ def new_preparation_identity(store: Path, run_id: str) -> str:
     return _preparation_identity(store, run_id, uuid4().hex)
 
 
-def require_preparation_identity(store: Path, run_id: str, expected: str) -> None:
+def require_preparation_identity(
+    store: Path,
+    run_id: str,
+    expected: str,
+    *,
+    opened_registry: os.stat_result | None = None,
+) -> None:
     if not re.fullmatch(_IDENTITY_PATTERN, expected):
         raise PreparationError("invalid grouped Decisions preparation identity")
     nonce = expected.split(".")[1]
-    if _preparation_identity(store, run_id, nonce) != expected:
+    if _preparation_identity(store, run_id, nonce, opened_registry) != expected:
         raise PreparationError(
             "preparation identity requires its original run ID and store"
         )

@@ -8,13 +8,14 @@ whether to retry. Its transaction context composes operations via savepoints.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal, TypeVar, cast
+from typing import BinaryIO, Literal, TypeVar, cast
 
 from judgmentllm import config as config_types
 from judgmentllm.batch_models import (
@@ -1410,6 +1411,8 @@ class ReadOnlyRepository(Repository):
     No application directory, schema, ownership or assessment artifact is created.
     ``preserve_files`` uses a verified point-in-time snapshot without touching
     original SQLite coordination files. Protected text artifacts are not copied.
+    ``verify_registry`` verifies the open source of a strict private snapshot,
+    even when the original registry is checkpointed or has no SHM sidecar.
     """
 
     def __init__(
@@ -1419,6 +1422,7 @@ class ReadOnlyRepository(Repository):
         busy_timeout_ms: int = 5000,
         preserve_files: bool = False,
         allow_wal_appends: bool = False,
+        verify_registry: Callable[[os.stat_result], None] | None = None,
     ) -> None:
         if type(busy_timeout_ms) is not int or busy_timeout_ms < 0:
             raise ValueError("busy timeout must be a nonnegative integer")
@@ -1426,6 +1430,8 @@ class ReadOnlyRepository(Repository):
             raise ValueError("preserve_files must be a boolean")
         if type(allow_wal_appends) is not bool:
             raise ValueError("allow_wal_appends must be a boolean")
+        if verify_registry is not None and (not preserve_files or allow_wal_appends):
+            raise ValueError("registry verification requires a strict private snapshot")
         self.root = Path(root).resolve()
         database = self.root / "registry.sqlite3"
         self._checkpointed_signature: tuple[int, int, int, int, int] | None = None
@@ -1433,7 +1439,10 @@ class ReadOnlyRepository(Repository):
         self._database = database
         self._wal = database.with_name(database.name + "-wal")
         self._allow_wal_appends = allow_wal_appends
-        immutable = preserve_files and not self._wal.exists()
+        has_wal = (
+            self._wal.exists() if verify_registry is None else self._wal_entry_exists()
+        )
+        immutable = preserve_files and not has_wal and verify_registry is None
         if not database.is_file():
             raise NotFoundError("durable registry was not found")
         if preserve_files and any(
@@ -1450,12 +1459,13 @@ class ReadOnlyRepository(Repository):
         elif (
             preserve_files
             and not allow_wal_appends
+            and verify_registry is None
             and not database.with_name(database.name + "-shm").is_file()
         ):
             raise IntegrityError("read-only WAL coordination is unavailable")
         opened_database = database
         if preserve_files and not immutable:
-            opened_database = self._copy_wal_snapshot()
+            opened_database = self._copy_snapshot(has_wal, verify_registry)
         # A checkpointed immutable reader creates no SQLite WAL/SHM sidecars.
         # Verify its snapshot again before returning inspection results; a new
         # writer or checkpoint invalidates it rather than silently losing WAL.
@@ -1491,7 +1501,11 @@ class ReadOnlyRepository(Repository):
                 self._inspection_snapshot.cleanup()
             raise
 
-    def _copy_wal_snapshot(self) -> Path:
+    def _copy_snapshot(
+        self,
+        has_wal: bool,
+        verify_registry: Callable[[os.stat_result], None] | None,
+    ) -> Path:
         """Copy only registry metadata/WAL; protected text artifacts stay put.
 
         Opening SQLite only on this private snapshot avoids touching original
@@ -1500,9 +1514,14 @@ class ReadOnlyRepository(Repository):
         A control probe can ignore appended frames after verifying the copied
         prefix. Other preserved inspections still require unchanged files.
         """
-        paths = (self._database, self._wal)
+        paths = (self._database, self._wal) if has_wal else (self._database,)
+        file_signature = (
+            self._file_signature
+            if verify_registry is None
+            else self._verified_file_signature
+        )
         try:
-            before = tuple(self._file_signature(path) for path in paths)
+            before = tuple(file_signature(path) for path in paths)
             temporary = tempfile.TemporaryDirectory(prefix="judgmentllm-readonly-")
             self._inspection_snapshot = temporary
             target = Path(temporary.name) / self._database.name
@@ -1523,18 +1542,36 @@ class ReadOnlyRepository(Repository):
                                 raise RegistrySnapshotChanged
                             destination.write(chunk)
                             remaining -= len(chunk)
-                    elif self._file_signature(path) != original:
-                        raise RegistrySnapshotChanged
                     else:
+                        observed = (
+                            file_signature(path)
+                            if verify_registry is None
+                            else self._verified_file_signature(path, source)
+                        )
+                        if observed != original:
+                            raise RegistrySnapshotChanged
+                        if verify_registry is not None and path == self._database:
+                            verify_registry(os.fstat(source.fileno()))
                         shutil.copyfileobj(source, destination, length=65_536)
-            if self._file_signature(self._wal) != before[1] and (
-                not self._allow_wal_appends
-                or not self._wal_prefix_matches(
-                    target.with_name(self._wal.name), before[1]
+                        if verify_registry is not None and (
+                            destination.tell() != original[2]
+                            or self._verified_file_signature(path, source) != original
+                        ):
+                            raise RegistrySnapshotChanged
+            if (
+                has_wal
+                and file_signature(self._wal) != before[1]
+                and (
+                    not self._allow_wal_appends
+                    or not self._wal_prefix_matches(
+                        target.with_name(self._wal.name), before[1]
+                    )
                 )
             ):
                 raise RegistrySnapshotChanged
-            if self._file_signature(self._database) != before[0]:
+            if file_signature(self._database) != before[0] or (
+                not has_wal and self._wal_entry_exists()
+            ):
                 raise RegistrySnapshotChanged
             return target
         except OSError as error:
@@ -1547,6 +1584,32 @@ class ReadOnlyRepository(Repository):
             if self._inspection_snapshot is not None:
                 self._inspection_snapshot.cleanup()
             raise
+
+    def _wal_entry_exists(self) -> bool:
+        try:
+            self._wal.lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    @staticmethod
+    def _verified_file_signature(
+        path: Path, source: BinaryIO | None = None
+    ) -> tuple[int, int, int, int, int]:
+        from judgmentllm.preparation.freezing import signature
+
+        if path.is_symlink():
+            raise IntegrityError("read-only registry cannot contain symbolic links")
+        current = signature(path, source)
+        if not current.device or not current.inode:
+            raise IntegrityError("read-only registry file identity is unavailable")
+        return (
+            current.device,
+            current.inode,
+            current.size,
+            current.mtime_ns,
+            current.ctime_ns,
+        )
 
     def _wal_prefix_matches(
         self, copied: Path, original: tuple[int, int, int, int, int]

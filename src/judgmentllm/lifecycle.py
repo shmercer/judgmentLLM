@@ -7,6 +7,7 @@ are implemented here. Public controls remain independent of the CLI transport.
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import tempfile
 import uuid
@@ -1353,10 +1354,18 @@ def prove_grouped_decisions_preparation(
     from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 
     root = Path(store).resolve()
+
+    def verify_registry(opened: os.stat_result) -> None:
+        require_preparation_identity(
+            root, run_id, preparation_identity, opened_registry=opened
+        )
+
     with _errors(run_id, root):
         require_store(root)
         require_preparation_identity(root, run_id, preparation_identity)
-        with ReadOnlyRepository(root, preserve_files=True) as repository:
+        with ReadOnlyRepository(
+            root, preserve_files=True, verify_registry=verify_registry
+        ) as repository:
             run = repository.get_run(run_id)
             if run.manifest_sha256 is None:
                 raise LifecycleError("validation", "preparation has no committed seal")

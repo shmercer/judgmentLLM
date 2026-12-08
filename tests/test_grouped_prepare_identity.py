@@ -5,14 +5,18 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
+import tempfile
+from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 from test_bound_decisions_cli import config_for, occurrence_bundle, occurrences, refusal
 from test_openai_decisions_processes import cli, control
 
+from judgmentllm.lifecycle import LifecycleError, prove_grouped_decisions_preparation
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.preparation import store_identity
 from judgmentllm.preparation.freezing import PreparationError
@@ -192,6 +196,123 @@ def test_published_but_unsealed_attempt_cannot_prove_acceptance(tmp_path: Path) 
     )
     assert _files(store) == unsealed
     refusal(_offline(tmp_path, *prepare), "execution")
+
+
+def test_proof_recovers_seal_from_wal_without_original_shm(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "inputs", single_presentation=True)
+    store = tmp_path / "store"
+    address = ("--run", "001", "--store", str(store))
+    options = ("--preparation-identity", _identity(tmp_path, *address))
+    lost = _offline(
+        tmp_path,
+        "runs",
+        "prepare",
+        "--config",
+        str(config),
+        *address,
+        *options,
+        crash="after_preparation_seal",
+    )
+    assert lost.returncode == 79 and not lost.stdout
+    database = store / "registry.sqlite3"
+    wal = store / "registry.sqlite3-wal"
+    shm = store / "registry.sqlite3-shm"
+    assert wal.stat().st_size > 32
+    shm.unlink(missing_ok=True)
+    manifest = next(store.glob("runs/*/manifest.json"))
+    # Establish that only the committed WAL contains the seal.
+    with closing(
+        sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)
+    ) as main:
+        run = main.execute(
+            "SELECT manifest_sha256 FROM runs WHERE run_id='001'"
+        ).fetchone()
+        assert run is None or run[0] is None
+    before = _files(store)
+    generations = [
+        (p.stat().st_mtime_ns, p.stat().st_ctime_ns) for p in (database, wal)
+    ]
+
+    proof = control(_offline(tmp_path, "runs", "preparation-proof", *address, *options))
+    assert proof["data"]["source_manifest_sha256"] == bytes_digest(
+        manifest.read_bytes()
+    )
+    assert not shm.exists() and _files(store) == before
+    assert [
+        (p.stat().st_mtime_ns, p.stat().st_ctime_ns) for p in (database, wal)
+    ] == generations
+
+
+@pytest.mark.parametrize("component", ["registry.sqlite3", "registry.sqlite3-wal"])
+def test_proof_requires_the_open_original_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component: str
+) -> None:
+    config = config_for(tmp_path / "inputs", single_presentation=True)
+    store = (tmp_path / "store").resolve()
+    address = ("--run", "001", "--store", str(store))
+    identity = _identity(tmp_path, *address)
+    crash = "after_preparation_seal" if component.endswith("-wal") else ""
+    prepared = _offline(
+        tmp_path,
+        "runs",
+        "prepare",
+        "--config",
+        str(config),
+        *address,
+        "--preparation-identity",
+        identity,
+        crash=crash,
+    )
+    assert prepared.returncode == (79 if crash else 0)
+    source = store / component
+    other = tmp_path / "same-bytes"
+    shutil.copyfile(source, other)
+    before = _files(store)
+    real_open = Path.open
+    opened = False
+    scratch = tmp_path / "private-snapshots"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+
+    def different_handle(
+        path: Path,
+        mode: str = "r",
+        buffering: int = -1,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> IO[Any]:
+        nonlocal opened
+        if not opened and path == source and mode == "rb" and any(scratch.iterdir()):
+            # Inject the wrong descriptor while the original path stays intact.
+            opened = True
+            path = other
+        return real_open(path, mode, buffering, encoding, errors, newline)
+
+    with monkeypatch.context() as mocked:
+        mocked.setattr(Path, "open", different_handle)
+        with pytest.raises(LifecycleError) as rejected:
+            prove_grouped_decisions_preparation(
+                "001", store=store, preparation_identity=identity
+            )
+    assert opened and rejected.value.category == "execution"
+    assert not list(scratch.iterdir()) and _files(store) == before
+
+    real_connect = sqlite3.connect
+
+    def connect_private(database: str, **kwargs: Any) -> sqlite3.Connection:
+        (snapshot,) = scratch.iterdir()
+        assert database.partition("?")[0] == (snapshot / "registry.sqlite3").as_uri()
+        return real_connect(database, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect_private)
+    proof = prove_grouped_decisions_preparation(
+        "001", store=store, preparation_identity=identity
+    )
+    assert proof.source_manifest_sha256 == bytes_digest(
+        next(store.glob("runs/*/manifest.json")).read_bytes()
+    )
+    assert not list(scratch.iterdir()) and _files(store) == before
 
 
 def test_recycled_file_identifier_cannot_match_original_creation(

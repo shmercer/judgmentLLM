@@ -44,7 +44,11 @@ when the optional identity is present.
 
 `runs preparation-proof` verifies the supplied identity against the current
 store objects, the canonical manifest, its registered immutable artifact and
-the committed registry seal. The successful envelope contains
+the committed registry seal. It reads the registry and any WAL from verified
+open file handles into a private snapshot. SQLite recovers committed frames
+and rebuilds its WAL index on the snapshot when the original SHM is absent.
+If the file identities or the snapshot's consistency cannot be verified, the
+query fails. The successful envelope contains
 `data.preparation_proof_version: 1`, the matching
 `data.preparation_identity`, and `data.source_manifest_sha256`. All IDs and
 digests are strings. An error carries no proof. The query reads neither
