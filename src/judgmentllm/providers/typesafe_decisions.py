@@ -477,6 +477,7 @@ class TypeSafeDecisionsAdapter:
             answer_order="map",
             answers=tuple(answer for answer in replay.answers if answer is not None),
             metadata=replay.metadata,
+            choice_evidence=replay.choice_evidence,
         )
 
     def parse(self, *_args: Any, **_kwargs: Any) -> Any:

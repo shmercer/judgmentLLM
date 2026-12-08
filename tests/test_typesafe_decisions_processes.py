@@ -10,6 +10,7 @@ import sys
 import threading
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from csv import DictReader
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from typing import Any, cast
 
 import httpx2
 import pytest
+from test_decisions_contracts import pair_spec
 from test_typesafe_decisions import (
     CONTEXT_MESSAGE,
     intercept_jev,
@@ -124,6 +126,192 @@ def config_path(root: Path, spec: RunSpecV4) -> str:
     path = root / "run.json"
     path.write_text(spec.model_dump_json(), encoding="utf-8")
     return str(path)
+
+
+def choice_confidence_spec(
+    root: Path, capture: str, *, single_occurrence: bool = False
+) -> RunSpecV4:
+    base = pair_spec(
+        root / "input", criteria=1 if single_occurrence else 9, maximum=None
+    )
+    if single_occurrence:
+        source = root / "input" / "presentations.jsonl"
+        presentation = json.loads(source.read_bytes())
+        presentation["schedule"].update(repetitions=1, include_reversals=False)
+        source.write_text(json.dumps(presentation) + "\n", encoding="utf-8")
+    return jev_spec(base, capture=capture, execution={"concurrency": 1})
+
+
+def test_installed_jev_choice_recovery_keeps_original_receipt(tmp_path: Path) -> None:
+    spec = choice_confidence_spec(tmp_path, "full", single_occurrence=True)
+    crash = cli(
+        tmp_path,
+        "run",
+        "--config",
+        config_path(tmp_path, spec),
+        response="choice_confidence",
+        fault="after_evidence_receipt",
+    )
+    assert crash.returncode == 79, crash.stderr
+    store = tmp_path / "store"
+    with ReadOnlyRepository(store) as repo:
+        (run_id,) = repo.connection.execute("SELECT run_id FROM runs").fetchone()
+        (submission,) = repo.iter_submissions(run_id)
+        run_root = repo.run_directory(run_id)
+        original = read_evidence_receipt(
+            ArtifactStore(run_root, create=False), submission.submission_id
+        )
+        assert isinstance(original, DecisionsEvidenceReceiptV4)
+        assert not list(repo.iter_results(run_id))
+    selection = ("--run", run_id)
+    resumed = control(cli(tmp_path, "resume", *selection))
+    assert not resumed["data"]["recovery_required"]
+    with ReadOnlyRepository(store) as repo:
+        assert list(repo.iter_evidence(run_id)) == [original]
+        assert repo.usage_high_water_mark(run_id) == 1
+        (result,) = repo.iter_results(run_id)
+        assert result.status == "invalid" and result.error_kind == "invalid_output"
+    report = control(cli(tmp_path, "results", "provenance", *selection))["data"]
+    artifact = report["manifest"]["files"][0]["artifact"]
+    member = json.loads((run_root / artifact["relative_path"]).read_bytes())
+    assert member["identity"]["attempt_id"] == result.attempt_id
+    assert member["answer"]["choice_evidence"]["confidence_state"] == "omitted"
+    assert (tmp_path / "forwards").read_text().splitlines() == ["systemone"]
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_installed_jev_choice_evidence(tmp_path: Path, capture: str) -> None:
+    config = config_path(tmp_path, choice_confidence_spec(tmp_path, capture))
+    run = cli(tmp_path, "run", "--config", config, response="choice_confidence")
+    assert run.returncode == 3, (run.stdout, run.stderr)
+    data = control(run)
+    assert not data["data"]["recovery_required"]
+    run_id = data["run_id"]
+    with ReadOnlyRepository(tmp_path / "store") as repository:
+        run_root = repository.run_directory(run_id)
+    selection = ("--run", run_id)
+    control(cli(tmp_path, "resume", *selection))
+    report = control(cli(tmp_path, "results", "provenance", *selection))["data"]
+    assert control(cli(tmp_path, "results", "provenance", *selection))["data"] == report
+    manifest = report["manifest"]
+    assert manifest["provenance_manifest_version"] == 3
+    assert manifest["question_row_version"] == 1
+
+    def companion(name: str) -> Path:
+        artifact = next(f["artifact"] for f in manifest["files"] if f["name"] == name)
+        path = run_root / artifact["relative_path"]
+        assert sha256(path.read_bytes()).hexdigest() == artifact["sha256"]
+        return path
+
+    def read_rows(path: Path) -> list[dict[str, Any]]:
+        return [
+            json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+        ]
+
+    export = control(
+        cli(
+            tmp_path,
+            "results",
+            "export",
+            *selection,
+            "--format",
+            "jsonl",
+            "--high-water-mark",
+            str(manifest["result_high_water_mark"]),
+        )
+    )
+    rows = {
+        row["task_id"]: row for row in read_rows(Path(export["artifacts"]["export"]))
+    }
+    physical = {
+        p["identity"]["attempt_id"]: p for p in read_rows(companion("physical.jsonl"))
+    }
+    questions = read_rows(companion("questions.jsonl"))
+    with companion("questions.csv").open(encoding="utf-8", newline="") as stream:
+        assert [
+            {key: json.loads(value) for key, value in row.items()}
+            for row in DictReader(stream)
+        ] == questions
+    sent = read_rows(tmp_path / "choice-responses.jsonl")
+    responses = {entry["key"]: entry for entry in sent}
+    assert (
+        len(questions)
+        == len(rows)
+        == len(physical)
+        == len(responses)
+        == len(sent)
+        == 36
+    )
+    assert (tmp_path / "forwards").read_text().splitlines() == ["systemone"] * 36
+    assert jev_ledger_counts(tmp_path / "store", run_id) == (0, 36, 36, 36)
+    occurrences: dict[tuple[tuple[str, ...], str], set[str]] = {}
+    for member in questions:
+        identity = member["identity"]
+        attempt = physical[identity["attempt_id"]]
+        question = member["question"]
+        key = question["key"]
+        pair = question["pair"]
+        row = rows.pop(question["task_id"])
+        answer = member["answer"]
+        presented = pair["presented_order"]
+        case = int(question["trait_id"])
+        occurrences.setdefault((tuple(presented), question["trait_id"]), set()).add(
+            pair["pair_uid"]
+        )
+        assert identity == attempt["identity"]
+        assert member["observation_id"] == attempt["observation_id"] is not None
+        assert row["attempt_id"] == identity["attempt_id"]
+        assert row["request_uid"] == identity["request_uid"]
+        assert row["pair_uid"] == pair["pair_uid"]
+        assert row["original_order"] == pair["original_order"] == ["001", "002"]
+        assert row["presented_order"] == presented
+        assert row["status"] == member["status"]
+        assert answer["key"] == key
+        assert attempt["selected_usage"]["input_tokens"] == (None if case == 9 else 120)
+        assert "choice_evidence" not in json.dumps(attempt["validation"])
+        for ref, prefix in (
+            (attempt["original_response"], ""),
+            (attempt["complete_response_evidence"], "response_"),
+        ):
+            assert ref[prefix + "sha256"] == responses[key]["sha256"]
+            assert ref[prefix + "byte_length"] == responses[key]["byte_length"]
+        assert (attempt["retained_response"]["relative_path"] is None) == (
+            capture == "minimal"
+        )
+        assert answer["answer_ordinals"] == ([] if case == 9 else [0])
+        values = tuple(row[k] for k in ("winner_id", "p_left", "p_right", "confidence"))
+        if case == 3:
+            assert row["status"] == "complete"
+            assert attempt["retained_kind"] == "original"
+            p_original = (0.8, 0.2) if presented[0] == "001" else (0.2, 0.8)
+            assert values == (presented[1], *p_original, 0.7)
+        else:
+            assert row["status"] == "invalid" and row["error_kind"] == "invalid_output"
+            assert values == (None, None, None, None)
+            assert attempt["retained_kind"] == "filtered_replay"
+            assert attempt["raw_response"] is None
+        if case in {1, 2}:
+            assert answer["answer_type"] == "choice"
+            assert answer["choice_evidence"] == {
+                "schema_version": 1,
+                "choice_evidence_version": 1,
+                "winner_id": presented[1 if case == 1 else 0],
+                "probabilities": [0.8, 0.2] if case == 1 else [0.3, 0.7],
+                "confidence": None,
+                "confidence_state": "omitted" if case == 1 else "null",
+            }
+        else:
+            assert "choice_evidence" not in answer
+    assert not rows
+    assert set(occurrences) == {
+        (orientation, f"{case:02d}")
+        for orientation in (("001", "002"), ("002", "001"))
+        for case in range(1, 10)
+    }
+    assert all(len(pair_uids) == 2 for pair_uids in occurrences.values())
+    for path in run_root.rglob("*"):
+        if path.is_file():
+            assert b"UNSAFE_JEV_CANARY" not in path.read_bytes()
 
 
 def test_cold_offline_jev_admission_needs_neither_sdk_nor_http_client(
