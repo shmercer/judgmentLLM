@@ -252,6 +252,11 @@ def test_historical_v14_reconstructs_original_batch_bytes(tmp_path: Path) -> Non
     ) as prepared:
         assert isinstance(prepared.manifest, ExecutableRunManifestV14)
         assert canonical_bytes(prepared.manifest) == manifest_bytes
+        assert prepared.manifest.capabilities is not None
+        capability = prepared.manifest.generation.capabilities
+        assert capability is not None
+        assert prepared.manifest.capabilities.generation == capability
+        assert "reasoning" not in capability.model_dump(mode="json")
         (shard,) = rows(
             prepared.repository, "batch_preparations", "001", AnthropicBatchShardV1
         )
@@ -259,6 +264,7 @@ def test_historical_v14_reconstructs_original_batch_bytes(tmp_path: Path) -> Non
         _, wire = reconstruct(prepared, adapter, member)
         assert isinstance(wire, transport.PreparedAnthropicBatchRequest)
         assert wire.preparation_version == 11
+        assert wire.output_commitment.reasoning_policy is None
         prompt = prepared.store.read(member.prompt).decode("utf-8")
         expected_params = (
             b'{"max_tokens":4096,"messages":[{"role":"user","content":'

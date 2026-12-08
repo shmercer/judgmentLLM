@@ -16,6 +16,7 @@ from judgmentllm.anthropic_transport import (
     AnthropicRequestPolicyV1,
     AnthropicSelectionV1,
     OutputCommitmentV5,
+    batch_authority_sha256,
     build_anthropic_request_body,
     project_anthropic_schema,
 )
@@ -130,10 +131,8 @@ def require_anthropic_batch(
                 "Anthropic Batch requires temperature and top_p to be omitted"
             )
         if reasoning is not None:
-            if not native or reasoning.mode not in (None, "adaptive"):
-                raise ValueError(
-                    "Anthropic Batch reasoning requires native output and omitted or adaptive thinking mode"
-                )
+            if not native:
+                raise ValueError("Anthropic Batch reasoning requires native output")
             report = validate_generation(
                 spec, capabilities=batch_capabilities(spec).generation
             )
@@ -183,14 +182,16 @@ def batch_capabilities(spec: RunSpecification) -> CapabilityProfile:
     scope = scope_for(spec.model)
     return CapabilityProfile(
         modes=profile.modes,
-        generation=generation_capabilities(spec, scope, profile.generation),
+        generation=generation_capabilities(
+            spec, scope, profile.generation, anthropic_batch=True
+        ),
     )
 
 
 def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
     contract = _contract(spec, request, presentation_version=2)
     raw = serialize_output_schema(contract)
-    authority = semantic_digest("anthropic-batch-authority-v1", batch_context(spec))
+    authority = batch_authority_sha256(spec.model)
     scope = scope_for(spec.model)
     projection = (
         project_anthropic_schema(contract, scope=scope)
@@ -199,7 +200,7 @@ def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
     )
     limit = spec.generation.max_output_tokens if spec.generation else None
     return OutputCommitmentV5(
-        reasoning_policy=build_reasoning_policy(spec, scope),
+        reasoning_policy=build_reasoning_policy(spec, scope, anthropic_batch=True),
         scope=scope,
         contract=contract,
         service_policy=service_policy(spec),

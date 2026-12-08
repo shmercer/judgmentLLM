@@ -5,9 +5,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
+from test_anthropic_batch_study import _cli as offline_cli  # pyright: ignore[reportPrivateUsage]
 from test_anthropic_batch_wire_fixture import assert_sdk_post
 from test_anthropic_comparative_batch_cli import CJ, MECHANISM, study_spec
-from test_anthropic_study_batch_cli import HAIKU, SONNET, cli, prepare_study
+from test_anthropic_study_batch_cli import HAIKU, SONNET, prepare_study
+from test_anthropic_study_batch_cli import cli as study_cli
+from test_anthropic_study_batch_cli import pytestmark as requires_private_linux_store
 from test_openai_responses_batch_study import PACKAGE, records
 
 from judgmentllm.anthropic_batch_transport import (
@@ -29,6 +33,7 @@ from judgmentllm.preparation.batch import iter_verified_batch_shards, reconstruc
 from judgmentllm.preparation.freezing import PreparationError
 from judgmentllm.preparation.manifest import ExecutableRunManifestV14
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
+from judgmentllm.providers.reasoning import documented_controls
 
 MODELS = [(HAIKU, "medium"), (SONNET, "high")]
 ORDERS = [
@@ -91,7 +96,7 @@ def prepare(
     generation = data["generation"] | ({"reasoning": reasoning} if reasoning else {})
     config.write_text(json.dumps(data | {"generation": generation}), encoding="utf-8")
     store = root / "store"
-    envelope = cli(
+    envelope = offline_cli(
         root,
         "batch",
         "prepare",
@@ -101,7 +106,6 @@ def prepare(
         str(store),
         "--run",
         "001",
-        mode="closed",
     )
     assert envelope["data"]["batch"]["accepted_jobs"] == 0
     return config, store
@@ -126,16 +130,22 @@ def assert_reasoning(
     else:
         assert "thinking" not in params
     settings = manifest.generation.model_dump(mode="json")["settings"]
+    capability = manifest.generation.capabilities
+    assert capability is not None and manifest.capabilities is not None
+    assert manifest.capabilities.generation == capability
     policy = output.reasoning_policy
     if requested:
         assert settings["reasoning"] == requested
-        assert policy is not None and manifest.generation.capabilities is not None
+        assert policy is not None and capability.reasoning is not None
         assert policy.requested.model_dump(mode="json") == requested
         assert policy.capabilities.documented_default_effort == default
         assert policy.capabilities.documented_default_mode == "adaptive"
-        assert policy.capabilities == manifest.generation.capabilities.reasoning
+        assert policy.capabilities == capability.reasoning
+        assert capability.reasoning.modes == ("adaptive",)
+        assert capability.reasoning.restricted_modes == ()
     else:
         assert "reasoning" not in settings
+        assert "reasoning" not in capability.model_dump(mode="json")
         assert policy is None
     assert output.selection.native_support == "unknown"
 
@@ -226,6 +236,23 @@ async def test_installed_direct_reasoning_and_order(
             assert_reasoning(
                 params, reasoning, default, manifest, wire.output_commitment
             )
+            if layout == "together" and index == 1:
+                output = wire.output_commitment
+                direct = documented_controls(spec, output.scope)
+                alternate_mode = "disabled" if model == HAIKU else "between_tools"
+                assert direct is not None and direct.modes == (
+                    "adaptive",
+                    alternate_mode,
+                )
+                assert direct.restricted_modes == (alternate_mode,)
+                policy = output.reasoning_policy
+                assert policy is not None
+                assert OutputCommitmentV5.model_validate(dict(output)) == output
+                with pytest.raises(ValidationError, match="evidence_invalid"):
+                    OutputCommitmentV5.model_validate(
+                        dict(output)
+                        | {"reasoning_policy": dict(policy) | {"capabilities": direct}}
+                    )
             prompt = params["messages"][0]["content"]
             assert prompt == prepared.store.read(member.prompt).decode("utf-8")
             assert baseline_prompt is None or prompt == baseline_prompt
@@ -275,7 +302,7 @@ async def test_installed_direct_reasoning_and_order(
                 for row in parsed.scores
             ] == [(trait, "1", trait) for trait in traits]
             if index == len(cases) - 1:
-                preview = cli(
+                preview = offline_cli(
                     config.parent,
                     "templates",
                     "preview",
@@ -285,7 +312,6 @@ async def test_installed_direct_reasoning_and_order(
                     "essay_demo_001",
                     "--trait",
                     traits[0],
-                    mode="closed",
                 )["data"]
                 assert preview["text"] == prompt
                 assert preview["output_commitment"]["projection"][
@@ -324,9 +350,7 @@ async def test_installed_comparative_reasoning_keeps_forced_choice(
     ):
         _, store = prepare(tmp_path / str(index), data, reasoning)
         scope = ("--store", str(store), "--run", "001")
-        crosswalk = cli(tmp_path, "batch", "crosswalk", *scope, mode="closed")["data"][
-            "rows"
-        ]
+        crosswalk = offline_cli(tmp_path, "batch", "crosswalk", *scope)["data"]["rows"]
         with open_prepared_run(
             "001", store=store, capability_resolver=batch_capabilities
         ) as prepared:
@@ -396,6 +420,7 @@ async def test_installed_comparative_reasoning_keeps_forced_choice(
     assert all(len(set(column)) == 4 for column in zip(*identities, strict=True))
 
 
+@requires_private_linux_store
 @pytest.mark.parametrize(
     "layout,reasoning",
     [
@@ -413,7 +438,7 @@ def test_installed_approval_keeps_original_scope(
     config = tmp_path / "config.json"
     config.write_text(json.dumps(data), encoding="utf-8")
     service, scope, approval, _ = prepare_study(tmp_path, config, HAIKU, "full")
-    error = cli(tmp_path, *approval, code=2)["error"]
+    error = study_cli(tmp_path, *approval, code=2)["error"]
     assert error["category"] == "validation"
-    cli(tmp_path, "batch", "submit", *scope, code=2)
+    study_cli(tmp_path, "batch", "submit", *scope, code=2)
     assert service.events() == []
