@@ -502,9 +502,17 @@ async def _control(
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
+        comparative_read = (
+            isinstance(manifest, ExecutableRunManifestV13)
+            and manifest.native_comparative
+            and action in ("poll", "collect", "wait", "resume")
+        )
         if isinstance(manifest, ExecutableRunManifestV13):
             if manifest.native_comparative and action != "stop":
-                require_comparative_fixture()
+                if not comparative_read or not has_study_approval(
+                    repository, identifier
+                ):
+                    require_comparative_fixture()
                 if openai_keyring_seal is None:
                     raise LifecycleError(
                         "validation",
@@ -641,11 +649,6 @@ async def _control(
                     )
                 record_stop(repository, identifier, ownership.owner.token, remote=True)
     openai = isinstance(manifest, ExecutableRunManifestV13)
-    comparative_read = (
-        isinstance(manifest, ExecutableRunManifestV13)
-        and manifest.native_comparative
-        and action in ("poll", "collect", "resume")
-    )
     from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
 

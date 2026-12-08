@@ -102,7 +102,7 @@ def test_installed_comparative_batch(
 
 def exercise_study(
     root: Path, archives: list[dict[str, Any]], model: str
-) -> tuple[dict[str, Any], Path]:
+) -> tuple[dict[str, Any], Path, dict[str, Any], list[dict[str, Any]]]:
     pytest.importorskip("secretstorage")
     data = study_config(model)
     originals = records(CJ / "pairs_demo.jsonl")
@@ -114,8 +114,40 @@ def exercise_study(
     }
     schedule = originals + reversals + [repeat]
     pairs = root / "pairs.jsonl"
+    # Use the pairwiseLLM writer's field order and explicit schedule columns so
+    # its importer can independently verify the sealed pair-source bytes.
+    wire_schedule: list[dict[str, Any]] = []
+    for pair in schedule:
+        original = [pair["left_item_id"], pair["right_item_id"]]
+        wire_schedule.append(
+            {
+                key: pair[key]
+                for key in (
+                    "schema_version",
+                    "pair_id",
+                    "pair_uid",
+                    "left_item_id",
+                    "right_item_id",
+                    "trait_id",
+                )
+            }
+            | {
+                "original_order": original,
+                "presented_order": pair.get("presented_order", original),
+            }
+            | {
+                key: pair[key]
+                for key in ("source_pair_uid", "reversal_group")
+                if key in pair
+            }
+            | {
+                "repetition_index": pair.get("repetition_index", 0),
+                "is_reversal": pair.get("is_reversal", False),
+            }
+        )
     pairs.write_text(
-        "".join(json.dumps(row) + "\n" for row in schedule), encoding="utf-8"
+        "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in wire_schedule),
+        encoding="utf-8",
     )
     data["pairs"]["path"] = str(pairs)
     config = root / "config.json"
@@ -242,6 +274,7 @@ def exercise_study(
         expires_at=datetime(2500, 1, 1, tzinfo=UTC),
     )
     sealed = (*selection, "--openai-keyring-seal", seal)
+    collection_envelopes: list[dict[str, Any]] = []
 
     def invoke(
         operation: str,
@@ -250,7 +283,7 @@ def exercise_study(
         cut: str = "",
         error_category: str | None = None,
     ) -> dict[str, Any]:
-        return cli(
+        envelope = cli(
             root,
             "batch",
             operation,
@@ -260,7 +293,24 @@ def exercise_study(
             study=True,
             keyring=True,
             error_category=error_category,
+            full_envelope=True,
         )
+        if exit_code == 77:
+            return {}
+        assert envelope["command"] == f"batch {operation}"
+        assert envelope["run_id"] == "001"
+        if exit_code in (0, 3) and operation in ("status", "collect", "resume"):
+            assert envelope["artifacts"]["store"] == str(store)
+            assert envelope["data"]["source_manifest_sha256"] == seal
+            if exit_code == 3:
+                assert envelope["status"] == "partial"
+                assert envelope["error"]["category"] == "partial_completion"
+                assert envelope["error"]["retryable"] is False
+            else:
+                assert envelope["status"] == "ok" and envelope["error"] is None
+            if operation in ("collect", "resume"):
+                collection_envelopes.append(envelope)
+        return envelope["data"]
 
     for operation, args in (
         ("approve-openai-submit", (*selection, *consent)),
@@ -298,10 +348,13 @@ def exercise_study(
         )
 
     invoke("approve-openai-submit", *selection, *consent)
+    service.set("native_comparative_fixture", False)
     before = service.events()
     invoke("collect", *sealed, exit_code=2, error_category="validation")
     assert service.events() == before
+    service.set("native_comparative_fixture", True)
     invoke("submit", *sealed, cut="create_receipt", exit_code=77)
+    service.set("native_comparative_fixture", False)
     service.set("comparative_read_only", True)
     receipt_path = next(
         path
@@ -313,6 +366,19 @@ def exercise_study(
     original_approval = approval_path.read_bytes()
     assert invoke("status", *selection)["batch"]["accepted_jobs"] == 0
     before = service.events()
+    for operation, args, category in (
+        ("approve-openai-submit", (*selection, *consent), "unsupported_capability"),
+        ("submit", sealed, "unsupported_capability"),
+        ("cancel", sealed, "unsupported_capability"),
+        (
+            "resume",
+            (*sealed, "--retry-task", links[0]["task_id"], "--retry-id", "retry"),
+            "unsupported_capability",
+        ),
+        ("collect", selection, "validation"),
+        ("collect", (*selection, "--openai-study-seal", seal), "validation"),
+    ):
+        invoke(operation, *args, exit_code=2, error_category=category)
     invoke(
         "collect",
         *selection,
@@ -337,6 +403,14 @@ def exercise_study(
         invoke("resume", *sealed, exit_code=2, error_category="validation")
     finally:
         detached.rename(receipt_path)
+    upload_receipt = next(
+        path for path in receipt_path.parent.glob("*.json") if path != receipt_path
+    )
+    receipt_path.write_bytes(upload_receipt.read_bytes())
+    try:
+        invoke("resume", *sealed, exit_code=1)
+    finally:
+        receipt_path.write_bytes(original_receipt)
     assert service.events() == before
     with Repository(store) as repo:
         operations = repo.connection.execute(
@@ -348,6 +422,13 @@ def exercise_study(
         repo.connection.execute("UPDATE batches SET remote_id=NULL")
     assert service.events() == before
     assert invoke("status", *selection)["batch"]["accepted_jobs"] == 0
+
+    service.set("keyring_case", "new_key")
+    invoke("resume", *sealed, exit_code=2, error_category="validation")
+    assert ("KEYRING", "GetSecret") in service.events()[len(before) :]
+    assert all(method == "KEYRING" for method, _ in service.events()[len(before) :])
+    service.set("keyring_case", "original")
+    before = service.events()
 
     pending = invoke("collect", *sealed, exit_code=3)
     assert pending["source_manifest_sha256"] == seal
@@ -362,11 +443,25 @@ def exercise_study(
     detached.rename(receipt_path)
     assert service.events() == before
 
-    waiting = invoke("collect", *sealed, "--wait", "--max-polls", "1", exit_code=3)
+    waiting = invoke(
+        "collect",
+        *sealed,
+        "--wait",
+        "--wait-seconds",
+        "34",
+        "--poll-interval-seconds",
+        "31",
+        exit_code=3,
+    )
     assert waiting["batch"] == pending["batch"]
     assert [
         event for event in service.events()[len(before) :] if event[0] != "KEYRING"
-    ] == [("GET", "/v1/batches/batch_1")]
+    ] == [
+        ("GET", "/v1/batches/batch_1"),
+        ("SLEEP", "31.0"),
+        ("GET", "/v1/batches/batch_1"),
+        ("SLEEP", "3.0"),
+    ]
 
     output, _ = service.file("file-output_1")
     unsupported = links[6]["member_key"]
@@ -512,24 +607,37 @@ def exercise_study(
         assert db.execute(
             "SELECT body FROM files WHERE purpose='batch'"
         ).fetchall() == [(upload,)]
-    bundle_id = final["manifest"]["bundle_id"]
-    descriptor = cli(
-        root,
-        "batch",
-        "crosswalk",
-        *selection,
-        "--file",
-        "--bundle-id",
-        bundle_id,
-    )
-    crosswalk_path = run / descriptor["file"]["relative_path"]
-    assert descriptor["audit"]["bundle_id"] == bundle_id
-    assert descriptor["audit"]["cut"] == final["manifest"]["cut"]
-    assert descriptor["source_manifest_sha256"] == seal
-    assert descriptor["row_count"] == len(links)
-    assert bytes_digest(crosswalk_path.read_bytes()) == descriptor["file"]["sha256"]
-    assert records(crosswalk_path) == links
-    return final, crosswalk_path
+
+    def verify_saved_cut(report: dict[str, Any]) -> Path:
+        bundle_id = report["manifest"]["bundle_id"]
+        reopened = cli(
+            root, "results", "provenance", *selection, "--bundle-id", bundle_id
+        )
+        assert reopened["manifest"] == report["manifest"]
+        (job,) = records(companion(reopened, "jobs.jsonl"))
+        uploaded, created = records(companion(reopened, "operations.jsonl"))
+        assert uploaded["receipt"] == json.loads(upload_receipt.read_bytes())
+        assert created["receipt"] == json.loads(original_receipt)
+        assert job["remote_id"] == created["receipt"]["remote_id"] == "batch_1"
+        assert job["submission_id"] == created["intent"]["instance_id"]
+        assert job["preparation"]["shard_id"] == created["intent"]["shard_id"]
+        descriptor = cli(
+            root, "batch", "crosswalk", *selection, "--file", "--bundle-id", bundle_id
+        )
+        path = run / descriptor["file"]["relative_path"]
+        assert descriptor["audit"]["bundle_id"] == bundle_id
+        assert descriptor["audit"]["cut"] == report["manifest"]["cut"]
+        assert descriptor["audit"]["manifest_sha256"] == bytes_digest(
+            Path(report["manifest_path"]).read_bytes()
+        )
+        assert descriptor["source_manifest_sha256"] == seal
+        assert descriptor["row_count"] == len(links)
+        assert bytes_digest(path.read_bytes()) == descriptor["file"]["sha256"]
+        assert records(path) == links
+        return path
+
+    verify_saved_cut(partial)
+    return final, verify_saved_cut(final), partial, collection_envelopes
 
 
 @pytest.mark.r_interop
@@ -541,13 +649,43 @@ def test_r_consumes_native_comparative_batch(
 ) -> None:
     rscript = shutil.which("Rscript")
     assert rscript is not None, "Required local Rscript is unavailable"
-    report, crosswalk = exercise_study(tmp_path, archived_previews[1], MODELS[0])
+    report, crosswalk, partial, envelopes = exercise_study(
+        tmp_path, archived_previews[1], MODELS[0]
+    )
+    controls = tmp_path / "collection-envelopes.json"
+    controls.write_text(json.dumps(envelopes), encoding="utf-8")
     code = """
 args <- commandArgs(TRUE)
 links <- jsonlite::stream_in(file(args[1]), verbose = FALSE)
 canonical <- jsonlite::stream_in(file(args[2]), verbose = FALSE)
 csv <- read.csv(args[3], colClasses = "character", na.strings = "NA",
                 check.names = FALSE)
+read_records <- function(path) lapply(readLines(path), jsonlite::fromJSON,
+                                      simplifyVector = FALSE)
+members <- read_records(args[4])
+partial_members <- read_records(args[5])
+partial_results <- read_records(args[6])
+envelopes <- jsonlite::fromJSON(args[7], simplifyVector = FALSE)
+seal <- canonical$manifest_sha256[[1L]]
+stopifnot(identical(vapply(envelopes, `[[`, "", "command"),
+                   c(rep("batch collect", 3), rep("batch resume", 2), "batch collect")),
+          identical(vapply(envelopes, `[[`, "", "status"), c(rep("partial", 4), "ok", "ok")),
+          all(vapply(envelopes, function(e) {
+            identical(e$run_id, "001") && identical(e$artifacts$store, args[8]) &&
+              identical(e$data$source_manifest_sha256, seal) && e$data$batch$accepted_jobs == 1L &&
+              if (e$status == "partial") e$error$category == "partial_completion" else is.null(e$error)
+          }, logical(1L))))
+member_keys <- function(rows) vapply(rows, function(row) row$preparation$member_key, "")
+member_idx <- match(links$member_key, member_keys(members))
+partial_idx <- match(links$member_key, member_keys(partial_members))
+seen <- !vapply(partial_members[partial_idx], function(row) is.null(row$evidence), logical(1L))
+stopifnot(length(members) == 27, length(partial_members) == 27,
+          !anyNA(member_idx), !anyNA(partial_idx),
+          identical(links$attempt_id, vapply(members[member_idx], function(row) row$preparation$attempt_id, "")),
+          identical(links$pair_uid[seen], "0001"), length(partial_results) == 1,
+          identical(links$attempt_id[seen], partial_results[[1L]]$attempt_id),
+          identical(partial_members[[partial_idx[seen]]]$evidence,
+                    members[[member_idx[seen]]]$evidence))
 idx <- match(links$attempt_id, canonical$attempt_id)
 csv_idx <- match(links$attempt_id, csv$attempt_id)
 stopifnot(nrow(links) == 27, nrow(canonical) == 27, nrow(csv) == 27,
@@ -578,6 +716,11 @@ stopifnot(nrow(links) == 27, nrow(canonical) == 27, nrow(csv) == 27,
             str(crosswalk),
             str(companion(report, "results.jsonl")),
             str(companion(report, "results_r.csv")),
+            str(companion(report, "members.jsonl")),
+            str(companion(partial, "members.jsonl")),
+            str(companion(partial, "results.jsonl")),
+            str(controls),
+            str(tmp_path / "store"),
         ],
         cwd=tmp_path,
         capture_output=True,
