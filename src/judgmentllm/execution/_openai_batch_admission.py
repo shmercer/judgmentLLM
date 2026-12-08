@@ -10,7 +10,7 @@ import sys
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, ValidationError, model_validator
 
 from judgmentllm._auth import _resolve_credentials
 from judgmentllm.batch_models import (
@@ -24,6 +24,7 @@ from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
+from judgmentllm.openai_batch_transport import BATCH_FILES_EXPIRY_SECONDS
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -61,6 +62,34 @@ class StudyLimits(EvidenceModel):
     comparative_consent: Literal["charges-and-30-day-files-v1"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    max_spend_microusd: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
+
+
+class ComparativeBudgetV1(EvidenceModel):
+    """Independent review of the maximum billable cost of one exact job."""
+
+    provider: Literal["openai"]
+    endpoint: Literal["responses"]
+    model: Literal["gpt-6-luna", "gpt-6.1-terra"]
+    store_identity_sha256: SHA256
+    manifest_sha256: SHA256
+    shard_id: ID
+    input_sha256: SHA256
+    member_count: int = Field(gt=0)
+    billable_input_token_bound: int = Field(gt=0)
+    input_bound_evidence_sha256: SHA256
+    max_output_tokens_per_member: int = Field(gt=0)
+    pricing_basis: Literal["responses_batch_uncached_upper_bound"]
+    input_microusd_per_million_tokens: int = Field(gt=0)
+    output_microusd_per_million_tokens: int = Field(gt=0)
+    price_evidence_sha256: SHA256
+    approved_spend_microusd: int = Field(gt=0)
+    files_retention_anchor: Literal["created_at"]
+    files_retention_seconds: int = Field(gt=0)
+    retention_evidence_sha256: SHA256
+    expires_at: AwareDatetime
 
 
 class StudyApproval(EvidenceModel):
@@ -69,6 +98,9 @@ class StudyApproval(EvidenceModel):
     scope_sha256: SHA256
     nonce: SHA256 = Field(repr=False)
     key_mac: SHA256 = Field(repr=False)
+    comparative_budget_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     item: SecretServiceItemV1 | None = Field(
         default=None, exclude_if=lambda value: value is None, repr=False
     )
@@ -78,6 +110,12 @@ class StudyApproval(EvidenceModel):
         if (self.selector == KEYRING_SELECTOR) != (self.item is not None):
             raise ValueError(
                 "OpenAI study Batch approval has an incompatible credential source"
+            )
+        if (self.comparative_budget_sha256 is None) != (
+            self.limits.max_spend_microusd is None
+        ):
+            raise ValueError(
+                "OpenAI study Batch approval has incomplete budget binding"
             )
         return self
 
@@ -150,6 +188,88 @@ def study_seconds_remaining(expires_at: datetime) -> float:
     if remaining <= 0:
         raise LifecycleError("validation", "OpenAI study Batch approval has expired")
     return remaining
+
+
+def _reviewed_comparative_budget(seal: str) -> tuple[bytes, str]:
+    """Return the exact packet and its independently held digest from the issuer."""
+    raise LifecycleError(
+        "unsupported_capability",
+        "OpenAI comparative Batch requires a trusted budget issuer for its exact job",
+    )
+
+
+def _require_comparative_budget(
+    seal: str,
+    identity: str,
+    shard: OpenAIBatchShardV1,
+    output_tokens: int,
+    limits: StudyLimits,
+    *,
+    approved_digest: str | None,
+) -> str:
+    owner_limit = limits.max_spend_microusd
+    if owner_limit is None:
+        raise LifecycleError(
+            "validation",
+            "OpenAI comparative Batch requires an explicit owner spend limit",
+        )
+    raw, reviewed_digest = _reviewed_comparative_budget(seal)
+    if (
+        type(raw) is not bytes
+        or not raw
+        or len(raw) > 16_384
+        or bytes_digest(raw) != reviewed_digest
+        or (approved_digest is not None and approved_digest != reviewed_digest)
+    ):
+        raise LifecycleError(
+            "validation",
+            "OpenAI comparative Batch budget differs from its reviewed commitment",
+        )
+    try:
+        packet = ComparativeBudgetV1.model_validate_json(raw)
+    except ValidationError:
+        raise LifecycleError(
+            "validation", "OpenAI comparative Batch budget is invalid or unsupported"
+        ) from None
+    if canonical_bytes(packet) != raw or (
+        packet.model,
+        packet.endpoint,
+        packet.store_identity_sha256,
+        packet.manifest_sha256,
+        packet.shard_id,
+        packet.input_sha256,
+        packet.member_count,
+        packet.max_output_tokens_per_member,
+        packet.files_retention_seconds,
+        packet.expires_at,
+    ) != (
+        shard.context.model,
+        shard.context.endpoint,
+        identity,
+        seal,
+        shard.shard_id,
+        shard.input.sha256,
+        shard.member_count,
+        output_tokens,
+        BATCH_FILES_EXPIRY_SECONDS,
+        limits.expires_at,
+    ):
+        raise LifecycleError(
+            "validation",
+            "OpenAI comparative Batch budget differs from its exact sealed job",
+        )
+    # Compare in millionths of a microdollar without rounding down. Input covers
+    # the whole shard and output reserves the full cap for every member.
+    spend = (
+        packet.billable_input_token_bound * packet.input_microusd_per_million_tokens
+        + shard.member_count * output_tokens * packet.output_microusd_per_million_tokens
+    )
+    if spend > owner_limit * 1_000_000 or owner_limit > packet.approved_spend_microusd:
+        raise LifecycleError(
+            "validation",
+            "OpenAI comparative Batch exceeds its approved monetary ceiling",
+        )
+    return reviewed_digest
 
 
 def _require_original_receipts(
@@ -315,7 +435,9 @@ def admit_study(
                 "validation",
                 "OpenAI comparative Batch requires owner consent to charges and provider retention",
             )
-    elif limits.comparative_consent is not None:
+    elif (
+        limits.comparative_consent is not None or limits.max_spend_microusd is not None
+    ):
         raise LifecycleError(
             "validation", "OpenAI comparative Batch consent requires a comparative seal"
         )
@@ -380,6 +502,8 @@ def admit_study(
             )
         session.store.verify(repository.get_artifact(run_id, digest))
 
+    budget_sha = prior.comparative_budget_sha256 if prior is not None else None
+
     def scope_for(item: SecretServiceItemV1 | None) -> str:
         return semantic_digest(
             "openai-study-batch-approval-v1",
@@ -394,6 +518,7 @@ def admit_study(
                 selector,
                 "credential_scoped",
                 *([item] if item is not None else []),
+                *([budget_sha] if budget_sha is not None else []),
             ],
         )
 
@@ -401,6 +526,20 @@ def admit_study(
     if prior is not None and prior.scope_sha256 != scope_for(item):
         raise LifecycleError(
             "validation", "OpenAI study Batch approval differs from its sealed scope"
+        )
+    if manifest.native_comparative and (approving is not None or submitting):
+        if submitting and budget_sha is None:
+            raise LifecycleError(
+                "validation",
+                "OpenAI comparative Batch requires its original approved budget",
+            )
+        budget_sha = _require_comparative_budget(
+            seal,
+            identity,
+            shard,
+            generation.max_output_tokens,
+            limits,
+            approved_digest=budget_sha,
         )
     options = session.budget.options
     if (
@@ -464,6 +603,7 @@ def admit_study(
             scope_sha256=scope,
             nonce=nonce,
             key_mac=verifier,
+            comparative_budget_sha256=budget_sha,
             item=item,
         )
         artifact = put(repository, run_id, grant, reference=REFERENCE)

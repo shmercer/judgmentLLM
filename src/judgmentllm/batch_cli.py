@@ -164,6 +164,12 @@ def register_commands(app: typer.Typer) -> None:
         max_members: Annotated[int, typer.Option(min=1)],
         max_input_bytes: Annotated[int, typer.Option(min=1)],
         max_output_tokens: Annotated[int, typer.Option(min=1)],
+        max_spend_microusd: Annotated[
+            int | None,
+            typer.Option(
+                min=1, help="Owner's comparative job limit in millionths of USD."
+            ),
+        ] = None,
         accept_charges: Annotated[
             bool,
             typer.Option(
@@ -194,6 +200,7 @@ def register_commands(app: typer.Typer) -> None:
                     max_members=max_members,
                     max_input_bytes=max_input_bytes,
                     max_output_tokens=max_output_tokens,
+                    max_spend_microusd=max_spend_microusd,
                     comparative_consent="charges-and-30-day-files-v1"
                     if accept_charges
                     else None,

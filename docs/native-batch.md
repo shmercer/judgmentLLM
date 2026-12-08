@@ -952,21 +952,39 @@ The [installed approval and submit commands](cli-spec.md#openai-responses-compar
 use the existing one-job owner approval in a private Linux store and require the
 original Secret Service item selected by `provider=openai`. Approval binds the
 exact seal, one shard, member and upload-byte caps, explicit per-member output
-cap, expiry and the owner's two consent flags. The seal also binds the exact
-model, route, native schema, cache policy, capture and requested reasoning.
+cap, expiry, the owner's two consent flags and explicit monetary ceiling, and
+the independent budget packet's SHA-256. The seal also binds the exact model,
+route, native schema, cache policy, capture and requested reasoning.
 The omitted study baseline stays absent on the wire. Temperature and top-p
 remain outside the scope. The runner reconstructs the sealed shard before
 looking up credentials for approval or the first submit.
 
-The owner approves charges and provider retention for the same job. The
-transport requests a 24-hour completion window and 30-day input and output
-Files expiry from creation. `store: false` is set on each Responses request.
-Provider retention, deletion and billed cost require independent operational
-evidence. The approval requires an externally reviewed exact budget and
-capture and cleanup plan for any paid campaign, as described in the
-[local keyring handoff](#openai-responses-local-keyring-handoff). The original
-credential selects the provider project, whose identity the owner verifies
-outside the runner.
+The version-1 budget packet binds the exact model and endpoint, private store,
+manifest, shard and upload digest, physical member count, exact output cap,
+approval expiry, and requested input and output Files retention. It commits to
+independently reviewed evidence for a conservative billable input bound over
+the entire shard, uncached upper-bound Batch rates for every billable outcome
+and the provider retention terms that apply to the job. The cost calculation
+reserves the full output cap for each member, including billable reasoning,
+and compares the total to the owner's ceiling using integer arithmetic. The
+owner's ceiling must fit inside the independently reviewed ceiling. Upload
+bytes limit transport size. They provide no billing token count.
+
+The transport requests a 24-hour completion window and 30-day input and output
+Files expiry from creation. Each Responses request sets `store: false`.
+The provider retention evidence must cover this policy and account terms,
+including any applicable retention beyond the Files expiration request. The
+owner verifies the project selected by the original credential and reviews
+capture and cleanup outside the runner.
+
+The private budget issuer boundary has an offline synthetic fixture. The
+production issuer must independently authenticate and supply the immutable
+packet and expected digest for the exact job, backed by reviewed OpenAI
+Responses Batch token bounds, account-applicable rates and retention evidence.
+There is currently no such trusted production source. Comparative approval and
+new submit fail before credential access without it. Operator files, config and
+documentation supply no authority at this boundary. Receipt-backed reads use
+the original approval and receipts without consulting the issuer.
 
 One explicit submit consumes the sender and can forward one upload and one
 create, both under expiry and durable intent checks. Replay, uncertainty and
@@ -979,8 +997,8 @@ An admitted original comparative job can use the public
 [keyring collection controls](cli-spec.md#openai-responses-comparative-collection).
 They require the exact original V13 seal in its private Linux store, a current
 keyring approval, the original sender, and matching upload and accepted-create
-receipts. Older cap-only approvals still permit reads of their original
-receipted job. The runner checks
+receipts. Older approvals still permit reads of their original receipted job
+within their original bounds. The runner checks
 those local bindings before accessing the original Secret Service item. A fresh
 process can project an accepted create receipt that was saved before a crash.
 Plain collect reads ready sources, collect with `--wait` can poll the accepted

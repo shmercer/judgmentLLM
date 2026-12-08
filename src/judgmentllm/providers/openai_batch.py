@@ -29,6 +29,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.openai_batch_transport import (
+    BATCH_FILES_EXPIRY_SECONDS,
     ROUTES,
     batch_context,
     compile_request,
@@ -67,7 +68,7 @@ from judgmentllm.providers.protocol import ProviderIntegrityError
 
 # pyright: reportPrivateUsage=false
 
-_EXPIRY = {"anchor": "created_at", "seconds": 2_592_000}
+_EXPIRY = {"anchor": "created_at", "seconds": BATCH_FILES_EXPIRY_SECONDS}
 CONTROL_MAX_BYTES = 1_048_576
 _CALL: ContextVar[
     tuple[str, str, bytes, Any, Callable[[], None], int, dict[str, bool]] | None
@@ -416,7 +417,10 @@ class OpenAIBatchAdapter:
                         "file": (expected[0], expected[1]),
                         "purpose": (None, b"batch"),
                         "expires_after[anchor]": (None, b"created_at"),
-                        "expires_after[seconds]": (None, b"2592000"),
+                        "expires_after[seconds]": (
+                            None,
+                            str(BATCH_FILES_EXPIRY_SECONDS).encode("ascii"),
+                        ),
                     }:
                         raise ProviderIntegrityError(
                             "OpenAI Batch multipart differs from seal"

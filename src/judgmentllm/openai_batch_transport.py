@@ -44,6 +44,7 @@ from judgmentllm.transport import _contract
 
 SDK_VERSION = "3.42.1"
 ROUTES = {"responses": "/v1/responses", "chat.completions": "/v1/chat/completions"}
+BATCH_FILES_EXPIRY_SECONDS = 2_592_000
 
 
 def require_sdk() -> None:

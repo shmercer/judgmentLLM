@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
 from openai_batch_fixture import Service
-from test_openai_comparative_batch_cli import CAP, CONSENT, MODELS, study_config
+from test_openai_comparative_batch_cli import (
+    CAP,
+    CONSENT,
+    MODELS,
+    SPEND_LIMIT,
+    budget_packet,
+    issue_budget,
+    study_config,
+)
 from test_openai_lifecycle import envelope
 from test_openai_responses_batch_study import (
     ITEM,
@@ -309,6 +318,8 @@ def test_installed_comparative_submit_stops_on_uncertain_acceptance(
     prepared = invoke("prepare", *selection, "--config", str(config))
     seal = prepared["source_manifest_sha256"]
     sealed = (*selection, "--openai-keyring-seal", seal)
+    expiry = datetime(2500, 1, 1, tzinfo=UTC)
+    issue_budget(service, budget_packet(store, expiry, CAP))
     approve = partial(
         invoke,
         "approve-openai-submit",
@@ -319,8 +330,10 @@ def test_installed_comparative_submit_stops_on_uncertain_acceptance(
             input_bytes=1_000_000,
             tokens=CAP,
             selector="provider=openai",
+            expires_at=expiry,
         ),
         *CONSENT,
+        *SPEND_LIMIT,
     )
     approve()
     service.configure(store, load_run_spec(config))

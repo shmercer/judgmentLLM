@@ -284,9 +284,12 @@ with the #39 V3 forced-choice prompts and native schema through the installed
 CLI and a synthetic Batch transport. The test covers all 13 independent
 criteria, original and reversed presentations, an intentional repeat and
 collection from the original accepted job receipt. Probabilities and confidence
-remain unknown on the winner-only wire. The public CLI records separate owner
-approval with charges and retention consent and consumes it for one explicit
-submit. Public `batch status --refresh`, `batch collect` and `batch resume` use
+remain unknown on the winner-only wire. The installed synthetic CLI records
+separate owner consent, an explicit spend ceiling and an independent exact
+budget commitment, then consumes the approval for one explicit submit.
+Production approval and submit require a trusted OpenAI Responses Batch
+issuer for the conservative billable input bound, pricing and retention.
+Public `batch status --refresh`, `batch collect` and `batch resume` use
 the original keyring approval and receipts. Comparative scientific retry and
 remote cancellation remain gated. The receipt-backed collector in #181 must
 merge before this admission change can be promoted. Independent review of the

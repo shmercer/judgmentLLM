@@ -1009,20 +1009,28 @@ Run the installed console in the approved Linux desktop session, with
 identifying the exact run and seal and supplying both consent flags. The
 flags acknowledge potential charges and provider retention for this single job,
 including the requested 30-day expiry of Batch input and output Files.
-The request limits bound the submitted payload. The owner verifies the project
-selected by the original key and reviews spend, data retention and cleanup
-separately before approving.
+Supply `--max-spend-microusd` as a positive integer in millionths of USD. Before
+keyring access, the runner requires a matching versioned budget packet and
+commitment from a trusted independent issuer. The runner checks the complete
+shard's conservative token-based cost against both the owner and reviewer
+ceilings. The existing byte limit bounds transport size. Production comparative
+approval and submit require a trusted issuer, which the installed runner
+currently lacks. The command sequence below is exercised by the offline
+installed fixture.
 
 ```console
 judgmentllm batch approve-openai-submit --run ID --store STORE \
   --manifest-sha256 SHA256 --credential-selector provider=openai \
   --expires-at EXPIRY_WITH_UTC_OFFSET --max-members N --max-input-bytes N \
-  --max-output-tokens N --accept-charges --accept-provider-retention --json
+  --max-output-tokens N --max-spend-microusd N \
+  --accept-charges --accept-provider-retention --json
 judgmentllm batch submit --run ID --store STORE --openai-keyring-seal SHA256 --json
 ```
 
-Approval performs zero provider calls. The first explicit submit can send one
-upload and one create. After the sender is consumed, use receipt-backed reads.
+Approval performs zero provider calls. The first explicit submit requires the
+original reviewed packet and can send one upload and one create. After the
+sender is consumed, use receipt-backed reads. Previously accepted jobs keep
+their original approval and receipt requirements.
 A missing original receipt leaves acceptance unresolved and replay cannot send
 a second upload or create. [Approval and retention contract](native-batch.md#openai-responses-comparative-admission)
 

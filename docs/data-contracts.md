@@ -1292,9 +1292,12 @@ and R export contracts apply to these runs.
 
 The private OpenAI study approval adds the optional
 `limits.comparative_consent` marker for the comparative owner's charge and
-provider-retention consent. The keyed scope commitment covers this marker.
-Earlier approvals omit it and keep their canonical bytes and original
-receipt-backed read scope. Comparative submit requires the marker.
+provider-retention consent. New comparative grants also bind the owner's
+`limits.max_spend_microusd` and the SHA-256 of the independent version-1
+packet as `comparative_budget_sha256`. Earlier approvals omit the budget fields
+and keep their canonical bytes and receipt-backed read scope. New comparative
+submit requires the original reviewed packet and owner limit. The private
+packet and grant stay outside published results and audit companions.
 
 OpenAI generative Batch adds executable manifest 13, prepared request 10 (shared output commitment 4), typed OpenAI context/shard/source/ready/selection/admission facts and audit/report 2. SQLite schema 4, historical/mock manifest 12, normalized result/export schema 1 and CLI envelope 1 are unchanged. File bindings pin accepted job/input/role and Files id/purpose/strict byte size; only actual exact-size EOF exhausts a present source. [Record invariants](native-batch.md#pinned-source-bytes-and-real-eof).
 

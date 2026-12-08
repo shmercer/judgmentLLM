@@ -618,6 +618,20 @@ def main() -> None:
                 from judgmentllm.providers import openai_batch
 
                 keyring = os.environ.get("JUDGMENTLLM_TEST_OPENAI_KEYRING") == "1"
+                reviewed_budget = service.get("reviewed_comparative_budget")
+                if keyring and reviewed_budget is not None:
+                    raw, reviewed_digest = reviewed_budget
+
+                    def reviewed_packet(_: str) -> tuple[bytes, str]:
+                        return raw.encode("utf-8"), reviewed_digest
+
+                    stack.enter_context(
+                        patch.object(
+                            _openai_batch_admission,
+                            "_reviewed_comparative_budget",
+                            reviewed_packet,
+                        )
+                    )
                 comparative_read_only = keyring and service.get("comparative_read_only")
                 if comparative_read_only and "--wait-seconds" in options:
                     from judgmentllm import native_batch
