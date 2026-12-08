@@ -22,6 +22,7 @@ from judgmentllm.models import ID, StrictModel
 from judgmentllm.output_commitments import SchemaSelectionV2
 from judgmentllm.persistence.models import SHA256, ExecutionModel, RunState
 from judgmentllm.planning import CapabilityProfile, ValidationIssue
+from judgmentllm.preparation.store_identity import PreparationIdentity
 
 Count = Annotated[int, Field(ge=0)]
 
@@ -251,6 +252,21 @@ class UsageSummary(PublicModel):
 class DecisionsBoundPreparationV1(PublicModel):
     preparation_version: Literal[1] = 1
     source_manifest_sha256: SHA256
+
+
+class DecisionsPreparationIdentityV1(PublicModel):
+    preparation_identity_version: Literal[1] = 1
+    run_id: ID
+    preparation_identity: PreparationIdentity
+    artifacts: ArtifactPaths
+
+
+class DecisionsPreparationProofV1(PublicModel):
+    preparation_proof_version: Literal[1] = 1
+    run_id: ID
+    preparation_identity: PreparationIdentity
+    source_manifest_sha256: SHA256
+    artifacts: ArtifactPaths
 
 
 class RunStatus(ExecutionModel):

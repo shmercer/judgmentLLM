@@ -117,8 +117,8 @@ def signature(path: Path, stream: BinaryIO | None = None) -> FileSignature:
         raise PreparationError("required source is missing or unreadable") from None
 
 
-def regular_file_identity(path: Path) -> tuple[int, int]:
-    """Read stable device and file IDs without comparing mutable file metadata."""
+def regular_file_stat(path: Path) -> os.stat_result:
+    """Read metadata with stable device and file IDs."""
     current = path.stat(follow_symlinks=False)
     if _WINDOWS and stat.S_ISREG(current.st_mode):
         # As with source signatures, directory-entry fallback can omit file IDs.
@@ -127,7 +127,7 @@ def regular_file_identity(path: Path) -> tuple[int, int]:
             current = os.fstat(probe.fileno())
     if not stat.S_ISREG(current.st_mode) or current.st_ino == 0:
         raise PreparationError("regular file identity is unavailable")
-    return current.st_dev, current.st_ino
+    return current
 
 
 def require_signature(

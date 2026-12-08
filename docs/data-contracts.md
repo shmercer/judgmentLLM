@@ -23,6 +23,42 @@ index and order.
 The existing [occurrence crosswalk](#grouped-decisions-occurrence-crosswalk)
 is the public ordered schedule, including its initial attempt IDs.
 
+## Grouped Decisions preparation proof v1
+
+`runs prepare-identity` returns `data.preparation_identity_version: 1` and an
+opaque string `data.preparation_identity` in CLI envelope 1, with the selected
+`run_id` and resolved `artifacts.store`. The public identity commits a fresh
+nonce, the run ID and the original store directory and SQLite registry
+objects. It uses their device and file IDs and creation timestamps. The
+creation timestamps distinguish ordinary recreation that reuses file IDs.
+Proof is unavailable if the filesystem cannot supply these identifiers.
+
+`runs prepare --preparation-identity` verifies that binding before reserving
+the run ID and again under ownership. The exact accepted preparation commits
+the identity in the optional `preparation_identity` field of executable
+manifest 9. It is covered by the same SHA-256 seal as the source bytes,
+resolved configuration and ordered initial transport attempts. The existing
+bound-start commitment still binds the run's registry creation timestamp and
+store objects. Bound start checks both commitments under executor ownership
+when the optional identity is present.
+
+`runs preparation-proof` verifies the supplied identity against the current
+store objects, the canonical manifest, its registered immutable artifact and
+the committed registry seal. The successful envelope contains
+`data.preparation_proof_version: 1`, the matching
+`data.preparation_identity`, and `data.source_manifest_sha256`. All IDs and
+digests are strings. An error carries no proof. The query reads neither
+original inputs nor provider credentials. A proof establishes the local
+preparation seal. The ordinary checks for the original input files, ordered
+occurrences and execution still apply.
+
+This is evidence from a trusted local writer and filesystem. An
+identity-preserving rollback of the registry or volume to a valid sealed
+state can reproduce the proof. The check establishes no freshness against
+such a rollback, deliberate in-place rewriting of the registry and sealed
+artifacts, or a filesystem that fabricates object identities. It cannot
+establish that a missing seal means no preparation was ever accepted.
+
 ## Prepared request preview v1
 
 The `templates preview --prepared --json` envelope uses

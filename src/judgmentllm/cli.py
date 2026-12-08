@@ -32,8 +32,10 @@ from judgmentllm.lifecycle import (
     export_run_provenance,
     export_run_results,
     get_run,
+    grouped_decisions_preparation_identity,
     list_runs,
     prepare_grouped_decisions,
+    prove_grouped_decisions_preparation,
     resume_run,
     start_grouped_decisions,
     validate_inputs,
@@ -413,10 +415,48 @@ def runs_prepare(
     config: ConfigOption,
     run: Annotated[str, typer.Option("--run", help="Caller-selected new run ID.")],
     store: Annotated[Path, typer.Option("--store", help="Local runtime store.")],
+    preparation_identity: Annotated[
+        str | None,
+        typer.Option(help="Saved public identity from runs prepare-identity."),
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
     """Prepare grouped OpenAI V4 pair presentations offline."""
-    perform(lambda: prepare_grouped_decisions(config, run_id=run, store=store))
+    perform(
+        lambda: prepare_grouped_decisions(
+            config, run_id=run, store=store, preparation_identity=preparation_identity
+        )
+    )
+
+
+@runs_app.command("prepare-identity")
+def runs_prepare_identity(
+    run: Annotated[str, typer.Option("--run", help="Caller-selected new run ID.")],
+    store: Annotated[Path, typer.Option("--store", help="Local runtime store.")],
+    json_output: JsonOption = False,
+) -> None:
+    """Issue a public identity before prepare, initializing the local store if needed."""
+    perform(lambda: grouped_decisions_preparation_identity(run, store=store))
+
+
+@runs_app.command("preparation-proof")
+def runs_preparation_proof(
+    run: Annotated[str, typer.Option("--run", help="Original prepared run ID.")],
+    store: Annotated[
+        Path, typer.Option("--store", help="Original local runtime store.")
+    ],
+    preparation_identity: Annotated[
+        str,
+        typer.Option(help="Public identity saved before the original prepare call."),
+    ],
+    json_output: JsonOption = False,
+) -> None:
+    """Verify the original accepted local preparation without writing or dispatching."""
+    perform(
+        lambda: prove_grouped_decisions_preparation(
+            run, store=store, preparation_identity=preparation_identity
+        )
+    )
 
 
 @runs_app.command("start")

@@ -1,0 +1,159 @@
+"""Filesystem bindings for grouped Decisions preparation and start."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import stat
+import sys
+from collections.abc import Callable
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated
+from uuid import uuid4
+
+from pydantic import Field
+
+from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.preparation.freezing import PreparationError, regular_file_stat
+
+_IDENTITY_PATTERN = r"v1\.[0-9a-f]{32}\.[0-9a-f]{64}"
+PreparationIdentity = Annotated[str, Field(pattern=f"^{_IDENTITY_PATTERN}$")]
+
+
+class PreparationIdentityUnavailable(PreparationError):
+    """The runtime filesystem cannot establish the stronger store binding."""
+
+
+def _store_objects(store: Path) -> tuple[os.stat_result, os.stat_result]:
+    try:
+        root = store.stat(follow_symlinks=False)
+        registry = regular_file_stat(store / "registry.sqlite3")
+    except OSError:
+        raise PreparationError(
+            "bound Decisions store identity is unavailable"
+        ) from None
+    if not stat.S_ISDIR(root.st_mode) or root.st_ino == 0:
+        raise PreparationError("bound Decisions store identity is unavailable")
+    return root, registry
+
+
+def bound_start_identity_digest(store: Path, run_created_at: str) -> str:
+    """Reproduce the existing V9 binding byte for byte."""
+    root, registry = _store_objects(store)
+    return semantic_digest(
+        "decisions-bound-start-identity-v2",
+        [
+            str(store),
+            run_created_at,
+            [root.st_dev, root.st_ino],
+            [registry.st_dev, registry.st_ino],
+        ],
+    )
+
+
+def require_bound_start_identity(
+    store: Path, run_created_at: str, expected: str | None
+) -> None:
+    if expected is not None and expected != bound_start_identity_digest(
+        store, run_created_at
+    ):
+        raise PreparationError(
+            "bound Decisions preparation requires its original store instance"
+        )
+
+
+class _Statx(ctypes.Structure):
+    # Linux statx is a fixed 256-byte UAPI record. Include the fields needed
+    # to match the birth timestamp to the same object seen by stat/fstat.
+    _fields_ = [
+        ("mask", ctypes.c_uint32),
+        ("before_ino", ctypes.c_ubyte * 28),
+        ("ino", ctypes.c_uint64),
+        ("before_birth", ctypes.c_ubyte * 40),
+        ("birth_seconds", ctypes.c_int64),
+        ("birth_nanoseconds", ctypes.c_uint32),
+        ("before_device", ctypes.c_ubyte * 44),
+        ("dev_major", ctypes.c_uint32),
+        ("dev_minor", ctypes.c_uint32),
+        ("reserved", ctypes.c_ubyte * 112),
+    ]
+
+
+@lru_cache(maxsize=1)
+def _statx() -> Callable[[bytes, _Statx], bool]:
+    query = ctypes.CDLL(None).statx
+    query.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.POINTER(_Statx),
+    ]
+    query.restype = ctypes.c_int
+
+    def read_birth_time(path: bytes, identity: _Statx) -> bool:
+        # AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_INO | STATX_BTIME
+        mask = 0x900
+        return (
+            query(-100, path, 0x100, mask, ctypes.byref(identity)) == 0
+            and identity.mask & mask == mask
+        )
+
+    return read_birth_time
+
+
+def _birth_time(path: Path, current: os.stat_result) -> int:
+    birth = 0
+    if sys.platform == "linux":
+        identity = _Statx()
+        if _statx()(os.fsencode(path), identity) and (
+            os.makedev(identity.dev_major, identity.dev_minor),
+            identity.ino,
+        ) == (current.st_dev, current.st_ino):
+            birth = identity.birth_seconds * 10**9 + identity.birth_nanoseconds
+    elif os.name == "nt" and sys.version_info < (3, 12):
+        # On Python 3.11 Windows stat/fstat expose creation time as ctime.
+        birth = current.st_ctime_ns
+    else:
+        birth = getattr(current, "st_birthtime_ns", 0)
+        if not birth and sys.platform == "darwin":
+            # CPython on macOS also exposes the native birth time in seconds.
+            birth = int(getattr(current, "st_birthtime", 0) * 10**9)
+    if birth <= 0 or current.st_dev == 0:
+        raise PreparationIdentityUnavailable
+    return birth
+
+
+def _preparation_identity(store: Path, run_id: str, nonce: str) -> str:
+    root, registry = _store_objects(store)
+    try:
+        generation = [
+            [root.st_dev, root.st_ino, _birth_time(store, root)],
+            [
+                registry.st_dev,
+                registry.st_ino,
+                _birth_time(store / "registry.sqlite3", registry),
+            ],
+        ]
+    except (AttributeError, OSError, OverflowError):
+        raise PreparationIdentityUnavailable from None
+    digest = semantic_digest(
+        "decisions-prepare-identity-v1", [str(store), run_id, nonce, generation]
+    )
+    return f"v1.{nonce}.{digest}"
+
+
+def new_preparation_identity(store: Path, run_id: str) -> str:
+    return _preparation_identity(store, run_id, uuid4().hex)
+
+
+def require_preparation_identity(store: Path, run_id: str, expected: str) -> None:
+    if not re.fullmatch(_IDENTITY_PATTERN, expected):
+        raise PreparationError("invalid grouped Decisions preparation identity")
+    nonce = expected.split(".")[1]
+    if _preparation_identity(store, run_id, nonce) != expected:
+        raise PreparationError(
+            "preparation identity requires its original run ID and store"
+        )
