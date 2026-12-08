@@ -56,7 +56,8 @@ def main() -> None:
             str(root / "scripts/cli_lifecycle_fixture.py"),
         ],
         env=environment,
-        timeout=300,
+        # CLI startup costs accumulate across the example's subprocesses on hosted runners.
+        timeout=480,
         check=False,
     )
     if completed.returncode:
