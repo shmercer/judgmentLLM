@@ -341,7 +341,8 @@ def test_prepared_preview_admits_root_before_opening_references(
     field: str,
     value: Any,
 ) -> None:
-    spec = _terra_spec(tmp_path).model_dump(mode="json") | {"model": model}
+    spec = _terra_spec(tmp_path).model_dump(mode="json")
+    spec["model"] = model
     if section == "root":
         spec[field] = value
         spec.update(endpoint="messages", model="claude-haiku-5-5")
