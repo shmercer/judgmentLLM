@@ -94,6 +94,7 @@ from judgmentllm.preparation.manifest import (
     TemplateCommitment,
     TraitCommitment,
     assessment_digest,
+    bound_start_identity_digest,
     configuration_digest,
 )
 from judgmentllm.preparation.native import InitialTransportDigest
@@ -659,6 +660,7 @@ def prepare_decisions_run(
     run_id: str,
     capabilities: CapabilityProfile | None = None,
     context: DecisionsContext | None = None,
+    bound_start: bool = False,
 ) -> DecisionsPreparedRun:
     from judgmentllm.preparation import (
         _checkpoint,  # pyright: ignore[reportPrivateUsage]
@@ -668,16 +670,9 @@ def prepare_decisions_run(
     from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
 
     _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
-    repository = Repository(store)
+    repository: Repository | None = None
     prepared: DecisionsPreparedRun | None = None
     try:
-        repository.require_decisions_storage()
-        try:
-            repository.get_run(run_id)
-        except NotFoundError:
-            pass
-        else:
-            raise PreparationError("run already exists; reopen original preparation")
         origin = (
             None
             if isinstance(spec_or_path, RunSpecV4)
@@ -698,9 +693,21 @@ def prepare_decisions_run(
             if isinstance(spec_or_path, RunSpecV4)
             else _load_run_spec(cast(Path, origin), document_reader=discover)
         )
-        assert isinstance(spec, RunSpecV4)
+        if not isinstance(spec, RunSpecV4):
+            raise PreparationError("Decisions preparation requires RunSpec V4")
         _verify_bulk_policy(spec)
         route = spec.provider, spec.endpoint
+        if bound_start and (
+            origin is None
+            or route != ("openai", "decisions")
+            or spec.task_kind != "pairwise"
+            or spec.pair_presentations is None
+            or spec.execution.mode != "live"
+            or spec.execution.request_grouping.mode != "auto"
+        ):
+            raise PreparationError(
+                "bound start requires grouped live OpenAI pair presentations"
+            )
         if route in {("openai", "decisions"), TYPESAFE_ROUTE, GEMINI_DECISIONS_ROUTE}:
             if route == GEMINI_DECISIONS_ROUTE:
                 from judgmentllm.providers.gemini_decisions import (
@@ -725,6 +732,14 @@ def prepare_decisions_run(
                     "Production Decisions context differs from configuration"
                 )
             context = current_context
+        repository = Repository(store)
+        repository.require_decisions_storage()
+        try:
+            repository.get_run(run_id)
+        except NotFoundError:
+            pass
+        else:
+            raise PreparationError("run already exists; reopen original preparation")
         context = (
             context
             or MockDecisionsAdapter(
@@ -732,17 +747,15 @@ def prepare_decisions_run(
             ).transport_context
         )
         context = _revalidate_record(context)
-        repository.create_run(
-            RunRecord(
-                run_id=run_id,
-                task_kind=spec.task_kind,
-                provider=spec.provider,
-                endpoint=spec.endpoint,
-                model=spec.model,
-                capture=spec.capture,
-            ),
-            decisions_version=4,
+        run = RunRecord(
+            run_id=run_id,
+            task_kind=spec.task_kind,
+            provider=spec.provider,
+            endpoint=spec.endpoint,
+            model=spec.model,
+            capture=spec.capture,
         )
+        repository.create_run(run, decisions_version=4)
         with ExecutorOwnership(repository, run_id) as owner, ExitStack() as stack:
             assert owner.owner is not None
             builder = SourceBuilder(
@@ -810,6 +823,15 @@ def prepare_decisions_run(
                     **(
                         {"production_context": context}
                         if not isinstance(context, DecisionsContextV1)
+                        else {}
+                    ),
+                    **(
+                        {
+                            "bound_start_identity_sha256": bound_start_identity_digest(
+                                str(repository.root), run.created_at
+                            )
+                        }
+                        if bound_start
                         else {}
                     ),
                     run_id=run_id,
@@ -946,7 +968,10 @@ def prepare_decisions_run(
             )
         return prepared
     except BaseException as error:
-        prepared.close() if prepared is not None else repository.close()
+        if prepared is not None:
+            prepared.close()
+        elif repository is not None:
+            repository.close()
         if isinstance(
             error, (OSError, ConfigurationError, ValidationError, UnicodeError)
         ):

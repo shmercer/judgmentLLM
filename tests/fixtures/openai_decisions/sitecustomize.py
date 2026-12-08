@@ -26,7 +26,7 @@ def offline_credentials(_provider: str) -> SimpleNamespace:
     return SimpleNamespace(_api_key=lambda: "offline-sdk-placeholder")
 
 
-if CHOICE_CONFIDENCE:
+if CHOICE_CONFIDENCE or os.environ.get("DECISIONS_FIXTURE_OFFLINE_AUTH") == "1":
     openai_decisions._resolve_credentials = offline_credentials  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
 
 
@@ -48,9 +48,19 @@ socket.create_connection = forbidden
 
 
 def respond(request: httpx2.Request) -> httpx2.Response:
-    with FORWARDING.open("a") as stream:
-        stream.write(json.dumps({"path": request.url.path}) + "\n")
     body = json.loads(request.content)
+    with FORWARDING.open("a") as stream:
+        stream.write(
+            json.dumps(
+                {
+                    "path": request.url.path,
+                    "question_keys": [
+                        question["name"] for question in body["questions"]
+                    ],
+                }
+            )
+            + "\n"
+        )
     answers: list[dict[str, Any]] = []
     for index, question in enumerate(body["questions"]):
         if question["type"] == "score":
@@ -115,7 +125,11 @@ def respond(request: httpx2.Request) -> httpx2.Response:
     )
 
 
-httpx2.AsyncHTTPTransport = lambda **_kwargs: httpx2.MockTransport(respond)  # type: ignore[assignment]
+def mock_transport(**_kwargs: Any) -> httpx2.MockTransport:
+    return httpx2.MockTransport(respond)
+
+
+httpx2.AsyncHTTPTransport = mock_transport  # type: ignore[assignment]
 _original_checkpoint = ExecutionSession.checkpoint
 _seen_checkpoints = 0
 

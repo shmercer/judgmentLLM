@@ -25,6 +25,7 @@ from judgmentllm.preparation.decisions import DecisionsPreparedRun
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
 
 HOOK = Path(__file__).parent / "fixtures/openai_decisions"
+OFFLINE_LAUNCHER = HOOK.parent / "decisions_parity/run_offline.py"
 
 
 def cli(
@@ -36,40 +37,51 @@ def cli(
     choice_confidence: bool = False,
     key: str | None = "synthetic-decisions-key",
     deny_credential_lookup: bool = False,
+    offline_auth: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     root.mkdir(parents=True, exist_ok=True)
     env = {
         key: os.environ[key]
         for key in (
             "PATH",
-            "HOME",
             "LANG",
             "LC_ALL",
             "SystemRoot",
             "WINDIR",
             "TEMP",
             "TMP",
+            "TMPDIR",
         )
         if key in os.environ
     }
     env.update(
-        PYTHONPATH=str(HOOK),
-        PYTHONDONTWRITEBYTECODE="1",
+        HOME=str(root),
         DECISIONS_FIXTURE_ROOT=str(root),
         DECISIONS_FIXTURE_FILTER="1" if filtered else "0",
         DECISIONS_FIXTURE_CRASH=crash,
         DECISIONS_FIXTURE_CRASH_ON_OCCURRENCE=str(crash_on_occurrence),
         DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP="1" if deny_credential_lookup else "0",
+        DECISIONS_FIXTURE_OFFLINE_AUTH="1" if offline_auth else "0",
     )
     if choice_confidence:
         env["DECISIONS_FIXTURE_CHOICE_CONFIDENCE"] = "1"
-    elif key is not None:
+    elif key is not None and not offline_auth:
         env["OPENAI_API_KEY"] = key
     console = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
     result = subprocess.run(
-        [str(console), *args, "--json"],
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(OFFLINE_LAUNCHER.resolve()),
+            str((HOOK / "sitecustomize.py").resolve()),
+            str(console),
+            *args,
+            "--json",
+        ],
+        cwd=root,
         env=env,
         capture_output=True,
         text=True,

@@ -1,5 +1,46 @@
 # Command-line interface
 
+## Grouped OpenAI Decisions preparation and start
+
+```console
+judgmentllm runs prepare --config FILE --run RUN --store STORE --json
+judgmentllm results provenance --run RUN --store STORE --include-occurrences --json
+judgmentllm runs start --run RUN --store STORE --preparation-seal SHA256 --json
+judgmentllm runs status --run RUN --store STORE --json
+```
+
+Use a caller-selected unused run ID and an explicit local store. Preparation
+requires RunSpec V4, `openai/decisions`, live pairwise assessment with explicit
+`pair_presentations`, and `execution.request_grouping.mode: auto`. It seals the
+original configuration and input bytes, the resolved route and settings, and
+the ordered initial attempts without resolving credentials. Keep the exact run
+ID, store and `data.preparation.source_manifest_sha256` from the version-1
+envelope. The prepared run's `submitted` registry state means the local seal
+exists. Provider disposition is reported separately by `submission_certainty`
+and `decisions`.
+
+Before starting, verify the version-5 occurrence bundle against the caller's
+ordered schedule and the same seal. The bundle includes all original attempts
+at zero results. Start requires the original store and seal and reopens the
+original files. A changed source, mismatched seal or moved/copied store blocks
+start before provider or credential access. Start uses the ordinary OpenAI
+Decisions credential and transport rules. It can incur provider charges for
+eligible original attempts.
+
+If a start envelope is lost, inspect `runs status` using the saved identity.
+Repeat the same bound start to recover durable evidence and process any
+untouched eligible original attempts. Ambiguous sends stay unresolved, with
+unknown usage as applicable. There is no replacement run or new scientific
+attempt on replay. Processing exit codes remain 0 for completion, 3 for
+partial or held work, 1 for execution failure and 2 for a control validation
+error. Status is a local query and can succeed for an incomplete run.
+
+An existing run ID cannot be prepared again. If a preparation envelope is lost,
+query status for its seal and verify the schedule before use. An unsealed
+preparation cannot be started. Bound runs use `runs start` for execution and
+recovery. The ordinary `run` and `resume` entry points remain available for
+ordinary runs. [Preparation identity and version](data-contracts.md#grouped-decisions-bound-preparation-v1)
+
 ## Offline prepared-request preview
 
 ```console

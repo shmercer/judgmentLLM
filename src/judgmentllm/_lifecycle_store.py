@@ -17,6 +17,7 @@ from judgmentllm.config import (
 )
 from judgmentllm.lifecycle_models import (
     ArtifactPaths,
+    DecisionsBoundPreparationV1,
     LifecycleError,
     RunStatus,
     SubmissionCounts,
@@ -31,7 +32,10 @@ from judgmentllm.persistence.repository import (
     Repository,
 )
 from judgmentllm.preparation import _is_gemini_batch_preparation, _load_manifest  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.preparation.manifest import ExecutableRunManifestV2
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV2,
+    ExecutableRunManifestV9,
+)
 
 
 class _Cursor(VersionedModel):
@@ -361,6 +365,13 @@ def inspect_run(
             - int(row["cancelled"]),
         )
     )
+    preparation = (
+        DecisionsBoundPreparationV1(source_manifest_sha256=run.manifest_sha256)
+        if run.manifest_sha256 is not None
+        and isinstance(manifest, ExecutableRunManifestV9)
+        and manifest.bound_start_identity_sha256 is not None
+        else None
+    )
     return RunStatus(
         run_id=run_id,
         run_status=run.state,
@@ -392,9 +403,17 @@ def inspect_run(
         and bool(
             summary.unresolved_submissions
             or (batch is not None and batch.recovery_required)
-            or (active is False and run.state in {"created", "submitted", "running"})
+            or (
+                active is False
+                and (
+                    run.state == "running"
+                    or preparation is None
+                    and run.state in {"created", "submitted"}
+                )
+            )
         ),
         decisions=decisions,
+        preparation=preparation,
         batch=batch,
         artifacts=ArtifactPaths(**paths),
         output_selection=manifest.output_selection

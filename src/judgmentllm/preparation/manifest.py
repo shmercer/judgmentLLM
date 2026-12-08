@@ -822,6 +822,9 @@ class ExecutableRunManifestV9(ExecutableRunManifestV8):
     )
     limits: DecisionsLimitsV2  # pyright: ignore[reportIncompatibleVariableOverride]
     production_context: OpenAIDecisionsContextV1
+    bound_start_identity_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -841,7 +844,24 @@ class ExecutableRunManifestV9(ExecutableRunManifestV8):
             != semantic_digest("decisions-context-v1", self.production_context)
         ):
             raise ValueError("production Decisions context differs from manifest")
+        if self.bound_start_identity_sha256 is not None and (
+            type(self) is not ExecutableRunManifestV9
+            or self.configuration_origin != "file"
+            or self.task_kind != "pairwise"
+            or self.pair_presentations is None
+            or self.execution.mode != "live"
+            or self.execution.request_grouping.mode != "auto"
+        ):
+            raise ValueError(
+                "bound start requires grouped live OpenAI pair presentations"
+            )
         return self
+
+
+def bound_start_identity_digest(resolved_store: str, run_created_at: str) -> str:
+    return semantic_digest(
+        "decisions-bound-start-identity-v1", [resolved_store, run_created_at]
+    )
 
 
 class ExecutableRunManifestV10(ExecutableRunManifestV9):

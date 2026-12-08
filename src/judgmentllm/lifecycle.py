@@ -1273,6 +1273,35 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
     )
 
 
+def prepare_grouped_decisions(
+    config: str | Path, *, run_id: str, store: str | Path
+) -> RunStatus:
+    """Seal an explicit OpenAI V4 comparative run locally, without dispatch."""
+    from judgmentllm.preparation.decisions import prepare_decisions_run
+
+    root = Path(store).resolve()
+    with _errors(run_id, root):
+        with prepare_decisions_run(config, store=root, run_id=run_id, bound_start=True):
+            pass
+        return get_run(run_id, store=root)
+
+
+def start_grouped_decisions(
+    run_id: str,
+    *,
+    store: str | Path,
+    preparation_seal: str,
+    progress: Progress | None = None,
+) -> RunSummary:
+    """Start or recover the exact original preparation under the supplied seal."""
+    _no_event_loop("start_grouped_decisions")
+    return asyncio.run(
+        aresume_run(
+            run_id, store=store, progress=progress, _preparation_seal=preparation_seal
+        )
+    )
+
+
 async def aresume_run(
     run_id: str | Path,
     *,
@@ -1282,10 +1311,19 @@ async def aresume_run(
     retry: RetrySelection | None = None,
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
+    _preparation_seal: str | None = None,
 ) -> RunSummary:
     """Recover original work and optionally authorize one exact retry subset."""
     with _errors():
-        identifier, root, preserve = resolve_control_run(run_id, store, spec)
+        if _preparation_seal is None:
+            identifier, root, preserve = resolve_control_run(run_id, store, spec)
+        else:
+            if store is None:
+                raise LifecycleError(
+                    "validation", "bound start requires the original store"
+                )
+            identifier, root, preserve = str(run_id), Path(store).resolve(), True
+            require_store(root)
     with _errors(identifier, root):
         # Inspect immutable identity without requiring original source files. The
         # execution/retry services perform complete source and context checks.
@@ -1308,6 +1346,14 @@ async def aresume_run(
                 repository.decisions_version(identifier) == 4
                 if sealed is None
                 else isinstance(sealed, ExecutableRunManifestV8)
+            )
+        if _preparation_seal is not None and (
+            not isinstance(sealed, ExecutableRunManifestV9)
+            or sealed.bound_start_identity_sha256 is None
+            or _preparation_seal != run.manifest_sha256
+        ):
+            raise LifecycleError(
+                "validation", "preparation seal does not match the original run"
             )
         decisions_manifest = None
         if sealed is not None and sealed.schema_version in (12, 13, 14, 16):
@@ -1345,6 +1391,14 @@ async def aresume_run(
                     )
                 assert isinstance(manifest, ExecutableRunManifestV9)
                 decisions_manifest = manifest
+                if (
+                    manifest.bound_start_identity_sha256 is not None
+                    and _preparation_seal is None
+                ):
+                    raise LifecycleError(
+                        "validation",
+                        "use runs start with the original preparation seal",
+                    )
         if retry is not None and decisions_manifest is not None:
             require_explicit_retry_account(decisions_manifest)
         adapter = _execution_adapter(
@@ -1416,6 +1470,7 @@ async def aresume_run(
                 adapter=adapter,
                 spec=spec,
                 use_frozen_snapshot=use_frozen_snapshot,
+                preparation_seal=_preparation_seal,
             )
             result = _summary(
                 identifier,

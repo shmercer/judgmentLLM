@@ -83,6 +83,7 @@ async def execute_run(
     use_frozen_snapshot: bool = False,
     fault: Fault | None = None,
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    preparation_seal: str | None = None,
 ) -> ExecutionReport:
     """Execute/recover prepared work and durable eligible retry operations.
 
@@ -106,7 +107,15 @@ async def execute_run(
     drain_cancellation: asyncio.CancelledError | None = None
 
     def initialize() -> _Session:
-        created = _Session(run_id, store, adapter, spec, use_frozen_snapshot, fault)
+        created = _Session(
+            run_id,
+            store,
+            adapter,
+            spec,
+            use_frozen_snapshot,
+            fault,
+            preparation_seal=preparation_seal,
+        )
         holder.append(created)
         return created
 
@@ -569,6 +578,7 @@ async def recover_run(
     use_frozen_snapshot: bool = False,
     fault: Fault | None = None,
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
+    preparation_seal: str | None = None,
 ) -> ExecutionReport:
     """Reconcile original work and authorized retries; never resubmit uncertainty."""
     return await execute_run(
@@ -579,4 +589,5 @@ async def recover_run(
         use_frozen_snapshot=use_frozen_snapshot,
         fault=fault,
         retry_policy=retry_policy,
+        preparation_seal=preparation_seal,
     )

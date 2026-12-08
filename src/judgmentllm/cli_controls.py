@@ -133,6 +133,8 @@ def _command_name(args: Sequence[str]) -> str:
             ("auth", "verify"),
             ("providers", "models"),
             ("runs", "list"),
+            ("runs", "prepare"),
+            ("runs", "start"),
             ("runs", "status"),
             ("runs", "resume"),
             ("runs", "cancel"),
