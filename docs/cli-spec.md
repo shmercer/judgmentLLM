@@ -1021,12 +1021,12 @@ approved workspace-header route supplies the exact ID in memory. Keep
 `ANTHROPIC_API_KEY` unset and invoke the console directly.
 
 The Haiku-only keyring fixture uses these same commands. Its private issuer
-supplies the exact reviewed local wheel, one score-only native rubric row,
-credential-scoped routing, the already reviewed Secret Service item and its
-account, price, input-token and retention evidence. There is no workspace
-argument. The fixture checks the exact item and credential before the create
-or any receipt-backed read. The ordinary console continues to reject remote
-controls before credential selection.
+supplies the exact reviewed local wheel and store identity, one score-only
+native rubric row, credential-scoped routing, the already reviewed Secret
+Service item and its account, price, input-token and retention evidence. There
+is no workspace argument. The fixture checks the exact item and credential
+before the create or any receipt-backed read. The ordinary console continues
+to reject remote controls before credential selection.
 
 `batch collect` without wait and `batch resume` perform at most one polling
 round and collect at most one source. They can repair projection from the

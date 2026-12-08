@@ -536,10 +536,15 @@ or a Batch processing expiry timestamp supplies none of this authority.
 The private issuer seam for #114/#140 also accepts a distinct one-job policy
 for one independently scored, score-only native rubric row on
 `claude-haiku-5-5`. The policy commits the reviewed installation's wheel SHA-256,
-the exact V14 seal and its sole shard, and 2,048 or fewer explicit output
-tokens. The owner-controlled install must record the local wheel's SHA-256 in
-its installer metadata. The installed test compares it with the independently
-hashed wheel. This check assumes an intact installation controlled by its owner.
+the exact V14 seal and its sole shard, the reviewed private store identity,
+and 2,048 or fewer explicit output tokens. The issuer's keyed commitment
+includes the store identity, derived from the resolved path and the device and
+inode of both the store directory and its registry. A store mismatch stops
+approval or continuation before secret resolution. The create allowance applies
+to that exact store and seal. The owner-controlled install must record the
+local wheel's SHA-256 in its installer metadata. The installed test compares
+it with the independently hashed wheel. This check assumes an intact
+installation controlled by its owner.
 
 The proposed owner action is to approve that exact fresh seal and authorize
 one create followed by receipt-backed reads until a specified absolute expiry.

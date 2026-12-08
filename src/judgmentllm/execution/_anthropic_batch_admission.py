@@ -114,6 +114,7 @@ class HaikuStudyKeyringPolicyV1(StudyBatchFixturePolicyV1):
     input_microusd_per_million_tokens: int = Field(gt=0)
     output_microusd_per_million_tokens: int = Field(gt=0)
     wheel_sha256: SHA256
+    store_identity_sha256: SHA256
     account_evidence_sha256: SHA256
     input_bound_evidence_sha256: SHA256
     price_evidence_sha256: SHA256
@@ -341,10 +342,16 @@ class StudyBatchFixtureAdmission:
                     raise IntegrityError(
                         "Anthropic study Batch requires an explicit approved output token limit"
                     )
+        store_identity = _store_identity(repository)
+        if (
+            isinstance(policy, HaikuStudyKeyringPolicyV1)
+            and policy.store_identity_sha256 != store_identity
+        ):
+            raise IntegrityError("Haiku Batch requires the issuer-reviewed store")
         return semantic_digest(
             "anthropic-study-batch-submit-v1",
             [
-                _store_identity(repository),
+                store_identity,
                 run_id,
                 self.seal,
                 manifest.batch_context,

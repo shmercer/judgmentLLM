@@ -23,12 +23,29 @@ from test_anthropic_study_batch_cli import (
 from test_openai_responses_batch_study import archived_previews as archived_previews
 
 from judgmentllm.config import load_run_spec
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.execution._anthropic_batch_admission import _store_identity  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from scripts.anthropic_batch_fixture import Service
 
 ITEM = "essay_demo_001"
 TRAIT = "introductory_sentence"
 KEY = b"synthetic-anthropic-carrier-alpha-key"
+
+
+def signed_policy(seal: str, policy: dict[str, Any]) -> dict[str, Any]:
+    packet = {
+        name: value for name, value in policy.items() if name != "account_key_mac"
+    }
+    signed = [
+        "anthropic-haiku-batch-account-v1",
+        seal,
+        STUDY_EXPIRY.isoformat(),
+        packet,
+    ]
+    signed_bytes = json.dumps(
+        signed, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return packet | {"account_key_mac": hmac.digest(KEY, signed_bytes, "sha256").hex()}
 
 
 def haiku_case(
@@ -56,8 +73,10 @@ def haiku_case(
     service, scope, approval, run = prepare_study(
         root, config, HAIKU, "full", max_members=1
     )
-    with ReadOnlyRepository(root / "store") as repo:
+    repo = ReadOnlyRepository(root / "store")
+    with repo:
         (row,) = repo.connection.execute("SELECT record_json FROM batch_preparations")
+        store_identity = _store_identity(repo)
     shard = json.loads(row[0])
     wheel = os.environ.get("JUDGMENTLLM_TEST_HAIKU_WHEEL")
     assert bool(wheel) == bool(os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON"))
@@ -79,6 +98,7 @@ def haiku_case(
         "input_microusd_per_million_tokens": 50_000,
         "output_microusd_per_million_tokens": 250_000,
         "wheel_sha256": wheel_sha256,
+        "store_identity_sha256": store_identity,
         "account_evidence_sha256": "1" * 64,
         "input_bound_evidence_sha256": "2" * 64,
         "price_evidence_sha256": "3" * 64,
@@ -92,16 +112,7 @@ def haiku_case(
             "created": 42,
         },
     }
-    signed = [
-        "anthropic-haiku-batch-account-v1",
-        scope[-1],
-        STUDY_EXPIRY.isoformat(),
-        policy,
-    ]
-    signed_bytes = json.dumps(
-        signed, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode()
-    policy["account_key_mac"] = hmac.digest(KEY, signed_bytes, "sha256").hex()
+    policy = signed_policy(scope[-1], policy)
     service.set("study_keyring_policy", policy)
     service.set(
         "message_override",
@@ -154,6 +165,20 @@ def test_installed_haiku_keyring_binds_scope_and_recovers_original_receipt(
         {k: v for k, v in policy.items() if k != "account_evidence_sha256"},
     )
     invoke(tmp_path, *approval, code=2)
+
+    other_store = tmp_path / "other-reviewed-store"
+    other_store.mkdir(mode=0o700)
+    with Repository(other_store):
+        pass
+    other = ReadOnlyRepository(other_store)
+    with other:
+        other_identity = _store_identity(other)
+    assert other_identity != policy["store_identity_sha256"]
+    service.set(
+        "study_keyring_policy",
+        signed_policy(scope[-1], policy | {"store_identity_sha256": other_identity}),
+    )
+    invoke(tmp_path, *approval, code=1)
     assert service.events() == [] and store_bytes(tmp_path) == original
 
     service.set("study_keyring_policy", policy | {"account_key_mac": "0" * 64})
@@ -228,6 +253,15 @@ def test_installed_haiku_keyring_binds_scope_and_recovers_original_receipt(
     service.set("study_now", "2030-01-01T00:00:00+00:00")
     invoke(tmp_path, "batch", "submit", *scope, code=1)
     assert service.events() == before
+
+    original_store = store_bytes(tmp_path)
+    service.set("keyring_case", "new_key")
+    invoke(tmp_path, "batch", "resume", *scope, code=1)
+    rejected = service.events()[len(before) :]
+    assert rejected.count(("KEYRING", "GetSecret")) == 1
+    assert all(method == "KEYRING" for method, _ in rejected)
+    assert store_bytes(tmp_path) == original_store
+    service.set("keyring_case", "original")
 
     partial = invoke(
         tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", code=3
