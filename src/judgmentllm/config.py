@@ -925,7 +925,21 @@ def _bound_yaml_expansion(root: Node, max_bytes: int) -> None:
             for key, value in node.value:
                 pending.extend(((key, depth + 1), (value, depth + 1)))
         if depth > 64 or max_bytes < 0:
-            raise ConfigurationError("YAML exceeds the prepared preview expansion bound")
+            raise ConfigurationError(
+                "YAML exceeds the prepared preview expansion bound"
+            )
+
+
+class _BoundedDocumentLoader(_UniqueKeyLoader):
+    def __init__(self, content: str, max_expansion: int) -> None:
+        super().__init__(content)
+        self._max_expansion = max_expansion
+
+    def get_single_node(self) -> Node | None:
+        node = super().get_single_node()
+        if node is not None:
+            _bound_yaml_expansion(node, self._max_expansion)
+        return node
 
 
 def parse_document(
@@ -945,13 +959,9 @@ def parse_document(
         )
     try:
         if max_yaml_expansion is not None:
-            loader = _UniqueKeyLoader(content)
+            loader = _BoundedDocumentLoader(content, max_yaml_expansion)
             try:
-                node = loader.get_single_node()
-                if node is None:
-                    return None
-                _bound_yaml_expansion(node, max_yaml_expansion)
-                return cast(object, loader.construct_document(node))
+                return cast(object, loader.get_single_data())
             finally:
                 loader.dispose()
         return cast(object, yaml.load(content, Loader=_UniqueKeyLoader))

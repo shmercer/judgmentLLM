@@ -470,9 +470,12 @@ def _terra_preview(
             limits=spec.prompt.limits,
         )
     if item_id not in responses or (
-        trait_id is not None and not any(trait_id in group for group in plan.trait_groups)
+        trait_id is not None
+        and not any(trait_id in group for group in plan.trait_groups)
     ):
-        raise LifecycleError("not_found", "Selection is absent from prepared membership.")
+        raise LifecycleError(
+            "not_found", "Selection is absent from prepared membership."
+        )
 
     def lookup(kind: Literal["response", "pair"], identifier: str) -> ResponseItem:
         if kind != "response":
@@ -480,8 +483,8 @@ def _terra_preview(
         return responses[identifier]
 
     report = _report(spec, context.protocol)
-    report_remaining = _PREVIEW_BYTE_LIMIT - 1024 - len(
-        json.dumps(report.model_dump(mode="json"))
+    report_remaining = (
+        _PREVIEW_BYTE_LIMIT - 1024 - len(json.dumps(report.model_dump(mode="json")))
     )
     remaining = min(_TERRA_ARTIFACT_LIMIT, context.limits.max_input_bytes)
     # The complete admitted plan fits the first shard by both bytes and count.
@@ -526,7 +529,9 @@ def _terra_preview(
         )
         if prompt_limit <= 0:
             raise _PreviewLimitError(_BATCH_LIMIT)
-        limits = spec.prompt.limits.model_copy(update={"max_output_bytes": prompt_limit})
+        limits = spec.prompt.limits.model_copy(
+            update={"max_output_bytes": prompt_limit}
+        )
         render_spec = spec.model_copy(
             update={"prompt": spec.prompt.model_copy(update={"limits": limits})}
         )
@@ -572,7 +577,8 @@ def _terra_preview(
                 mode="json", exclude={"tasks", "exemplar_ids"}
             )
             report_remaining -= (
-                1 + len(', "tasks": [], "exemplar_ids": []')
+                1
+                + len(', "tasks": [], "exemplar_ids": []')
                 + len(json.dumps(fixed_metadata))
             )
             report_remaining -= 8 * prompt_bytes
@@ -803,5 +809,6 @@ def _preview(
     with tempfile.TemporaryDirectory(
         prefix="judgmentllm-prepared-preview-"
     ) as temporary:
-        with prepare_preview_run(spec, store=temporary) as prepared:
+        prepared = prepare_preview_run(spec, store=temporary)
+        with prepared:
             return _inspect_decisions(prepared, item_id, trait_id, pair_uid)
