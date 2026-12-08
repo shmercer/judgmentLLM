@@ -98,8 +98,14 @@ def openai_batch_key(
     return _batch_keyring_key("openai", selected, timeout_seconds=timeout_seconds)
 
 
+def anthropic_batch_key(
+    selected: SecretServiceItemV1, *, timeout_seconds: float
+) -> tuple[SecretServiceItemV1, str]:
+    return _batch_keyring_key("anthropic", selected, timeout_seconds=timeout_seconds)
+
+
 def _batch_keyring_key(
-    provider: Literal["gemini", "openai"],
+    provider: Literal["gemini", "openai", "anthropic"],
     selected: SecretServiceItemV1 | None,
     *,
     timeout_seconds: float,
@@ -117,7 +123,7 @@ def _batch_keyring_key(
 
     from judgmentllm.batch_models import SecretServiceItemV1
 
-    label = "Gemini" if provider == "gemini" else "OpenAI"
+    label = {"gemini": "Gemini", "openai": "OpenAI", "anthropic": "Anthropic"}[provider]
     dbus: Any = jeepney
     client: Any = blocking
     storage: Any = secretstorage

@@ -21,7 +21,7 @@ from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Protocol
 from unittest.mock import patch
 
 import httpx2
@@ -115,6 +115,10 @@ class Service:
                 "SELECT value FROM controls WHERE name=?", (name,)
             ).fetchone()
         return default if row is None else json.loads(row[0])
+
+    def record(self, method: str, path: str) -> None:
+        with self.connect() as db:
+            db.execute("INSERT INTO events(method,path) VALUES (?,?)", (method, path))
 
     def configure(self, store: Any, spec: Any, *, padding: Any = 0) -> Any:
         with ReadOnlyRepository(store) as repo, self.connect() as db:
@@ -402,8 +406,21 @@ def install(monkeypatch: Any, service: Any) -> Any:
     monkeypatch.setattr(openai_batch.OpenAIBatchAdapter, "__init__", initialize)
 
 
+class KeyringLedger(Protocol):
+    def get(self, name: str, default: Any = None) -> Any: ...
+
+    def record(self, method: str, path: str) -> None: ...
+
+
 @contextmanager
-def synthetic_keyring(service: Service, deadline: float) -> Generator[Any]:
+def synthetic_keyring(
+    service: KeyringLedger,
+    deadline: float,
+    *,
+    provider: str = "openai",
+    key: bytes = b"synthetic-batch-key",
+    replacement: bytes = b"synthetic-replacement-key",
+) -> Generator[Any]:
     """Stand in for the bounded D-Bus connection, using the real Item client."""
     from jeepney import HeaderFields, MessageType  # pyright: ignore[reportMissingTypeStubs]
     from secretstorage.dhcrypto import Session  # pyright: ignore[reportMissingTypeStubs]
@@ -426,10 +443,7 @@ def synthetic_keyring(service: Service, deadline: float) -> Generator[Any]:
             destination = fields[HeaderFields.destination]
             path = fields[HeaderFields.path]
             detail = message.body[1] if method == "Get" else method
-            with service.connect() as db:
-                db.execute(
-                    "INSERT INTO events(method,path) VALUES ('KEYRING',?)", (detail,)
-                )
+            service.record("KEYRING", detail)
             if method in ("GetId", "GetNameOwner"):
                 assert destination == "org.freedesktop.DBus"
                 body = (
@@ -441,7 +455,7 @@ def synthetic_keyring(service: Service, deadline: float) -> Generator[Any]:
                 assert destination == owner
                 if method == "SearchItems":
                     assert path == service_path and message.body == (
-                        {"provider": "openai"},
+                        {"provider": provider},
                     )
                     body = (
                         [] if case in ("missing", "locked") else [item],
@@ -461,7 +475,7 @@ def synthetic_keyring(service: Service, deadline: float) -> Generator[Any]:
                                 {
                                     "provider": "other"
                                     if case == "new_selector"
-                                    else "openai"
+                                    else provider
                                 },
                             ),
                         }[detail],
@@ -482,11 +496,7 @@ def synthetic_keyring(service: Service, deadline: float) -> Generator[Any]:
                 else:
                     assert method == "GetSecret" and path == item
                     assert opened and message.body == (session.object_path,)
-                    secret = (
-                        b"synthetic-replacement-key"
-                        if case == "new_key"
-                        else b"synthetic-batch-key"
-                    )
+                    secret = replacement if case == "new_key" else key
                     body = (format_secret(session, secret, "text/plain"),)
             return SimpleNamespace(
                 body=body,

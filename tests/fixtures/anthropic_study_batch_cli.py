@@ -1,20 +1,23 @@
 """Launch the installed console with only synthetic study policy and transport."""
 
 import asyncio
+import logging
 import os
 import runpy
 import sys
 from contextlib import ExitStack
 from datetime import datetime, timedelta, tzinfo
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx2
 
 import judgmentllm
-from judgmentllm import native_batch
+from judgmentllm import _gemini_batch_keyring, native_batch
 from judgmentllm.execution import _anthropic_batch_admission
 from judgmentllm.execution._anthropic_batch_admission import (
+    HaikuStudyKeyringPolicyV1,
     StudyBatchFixtureAdmission,
     StudyBatchFixturePolicyV1,
 )
@@ -54,7 +57,11 @@ def admit(
         )
     workspace, tag = enrollment
     workspace_id = service.get("study_workspace")
-    policy = StudyBatchFixturePolicyV1.model_validate(service.get("study_policy"))
+    policy = (
+        HaikuStudyKeyringPolicyV1.model_validate(service.get("study_keyring_policy"))
+        if mode == "keyring"
+        else StudyBatchFixturePolicyV1.model_validate(service.get("study_policy"))
+    )
     expiry = datetime.fromisoformat(service.get("study_expires_at"))
     key = f"synthetic-anthropic-carrier-{workspace}-key"
 
@@ -79,7 +86,12 @@ def admit(
         return response
 
     return StudyBatchFixtureAdmission(
-        seal, selector, resolve, httpx2.MockTransport(forward), expiry, policy
+        seal,
+        selector,
+        None if mode == "keyring" else resolve,
+        httpx2.MockTransport(forward),
+        expiry,
+        policy,
     )
 
 
@@ -135,6 +147,30 @@ sys.addaudithook(audit)
 with ExitStack() as stack:
     stack.enter_context(fixture["installed"](service, admit_legacy=False))
     stack.enter_context(patch.object(httpx2, "AsyncHTTPTransport", forbidden))
+    keyring_bus = forbidden
+    if mode == "keyring":
+        openai_fixture = runpy.run_path(
+            str(Path(__file__).resolve().parents[2] / "scripts/openai_batch_fixture.py")
+        )
+        keyring_bus = partial(
+            openai_fixture["synthetic_keyring"],
+            service,
+            provider="anthropic",
+            key=b"synthetic-anthropic-carrier-alpha-key",
+            replacement=b"synthetic-anthropic-replaced-key",
+        )
+        logging.basicConfig(filename="sdk.log", level=logging.DEBUG)
+        if installation == "development":
+            stack.enter_context(
+                patch.object(
+                    _anthropic_batch_admission,
+                    "_installed_wheel_sha256",
+                    return_value="a" * 64,
+                )
+            )
+    stack.enter_context(
+        patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
+    )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
     if fault == "elapsed_preflight":
         stack.enter_context(
