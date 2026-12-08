@@ -232,10 +232,8 @@ class OpenAIBatchSession(BatchSession):
         self, spec: RunSpecification | None, use_frozen_snapshot: bool
     ) -> None:
         def capabilities(current: RunSpecification) -> CapabilityProfile:
-            # Check the restored direct rubric request against the same facts as preparation.
-            if self.manifest.task_kind == "rubric" and requires_study_approval(
-                self.manifest, current
-            ):
+            # Check restored study requests against the same facts as preparation.
+            if requires_study_approval(self.manifest, current):
                 return self.adapter.capabilities(current)
             return self.adapter.capabilities_for(
                 current.provider, current.endpoint, current.model

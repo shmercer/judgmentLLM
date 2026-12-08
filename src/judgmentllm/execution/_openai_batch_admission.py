@@ -58,6 +58,9 @@ class StudyLimits(EvidenceModel):
     max_members: int = Field(gt=0, le=1000)
     max_input_bytes: int = Field(gt=0, le=16_777_216)
     max_output_tokens: int = Field(gt=0)
+    comparative_consent: Literal["charges-and-30-day-files-v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class StudyApproval(EvidenceModel):
@@ -107,14 +110,6 @@ def requires_study_approval(
         and (manifest.task_kind == "rubric" or manifest.native_comparative)
         and isinstance(spec, RunSpecV3)
         and spec.prompt.structured_output == "native"
-    )
-
-
-def require_comparative_fixture() -> None:
-    """Keep comparative approval, submit and cancel closed in the public runner."""
-    raise LifecycleError(
-        "unsupported_capability",
-        "OpenAI native comparative Batch remote controls are disabled",
     )
 
 
@@ -314,6 +309,16 @@ def admit_study(
             )
         limits = prior.limits
     require_current(limits.expires_at)
+    if manifest.native_comparative:
+        if (approving is not None or submitting) and limits.comparative_consent is None:
+            raise LifecycleError(
+                "validation",
+                "OpenAI comparative Batch requires owner consent to charges and provider retention",
+            )
+    elif limits.comparative_consent is not None:
+        raise LifecycleError(
+            "validation", "OpenAI comparative Batch consent requires a comparative seal"
+        )
 
     shards = tuple(rows(repository, "batch_preparations", run_id, OpenAIBatchShardV1))
     generation = manifest.generation.settings
@@ -330,7 +335,8 @@ def admit_study(
             "OpenAI study Batch exceeds its approved request or output bounds",
         )
     allowed_controls = {"max_output_tokens"}
-    if not manifest.native_comparative:
+    # Earlier comparative approvals can read their original cap-only jobs.
+    if not manifest.native_comparative or limits.comparative_consent is not None:
         allowed_controls.add("reasoning")
     if generation.model_dump().keys() - allowed_controls:
         raise LifecycleError(

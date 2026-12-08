@@ -995,6 +995,37 @@ missing original create receipt also ends the invocation locally. Every provider
 request, including a collection read, requires the exact approval to be current.
 See the [scope and approval packet](native-batch.md#openai-responses-local-keyring-handoff).
 
+### OpenAI Responses comparative admission
+
+Use the original #39 V3 comparative setup with independent forced choices,
+cache OFF and strict native output on exact `gpt-6-luna` or `gpt-6.1-terra`
+Responses. Prepare and inspect one shard offline. Set an explicit
+`generation.max_output_tokens` and leave sampling omitted. Omit reasoning for
+the study baseline. An explicit supported effort or mode binds that exact
+condition to the seal, including explicit defaults.
+
+Run the installed console in the approved Linux desktop session, with
+`OPENAI_API_KEY` absent. The store owner records approval before submit,
+identifying the exact run and seal and supplying both consent flags. The
+flags acknowledge potential charges and provider retention for this single job,
+including the requested 30-day expiry of Batch input and output Files.
+The request limits bound the submitted payload. The owner verifies the project
+selected by the original key and reviews spend, data retention and cleanup
+separately before approving.
+
+```console
+judgmentllm batch approve-openai-submit --run ID --store STORE \
+  --manifest-sha256 SHA256 --credential-selector provider=openai \
+  --expires-at EXPIRY_WITH_UTC_OFFSET --max-members N --max-input-bytes N \
+  --max-output-tokens N --accept-charges --accept-provider-retention --json
+judgmentllm batch submit --run ID --store STORE --openai-keyring-seal SHA256 --json
+```
+
+Approval performs zero provider calls. The first explicit submit can send one
+upload and one create. After the sender is consumed, use receipt-backed reads.
+A missing original receipt leaves acceptance unresolved and replay cannot send
+a second upload or create. [Approval and retention contract](native-batch.md#openai-responses-comparative-admission)
+
 ### OpenAI Responses comparative collection
 
 For an already admitted original `gpt-6-luna` or `gpt-6.1-terra` V13 native
@@ -1021,9 +1052,8 @@ collection settled and may include terminal invalid or errored assessments.
 Exit 3 with `partial_completion` preserves the original job for a later
 invocation. A scope or approval refusal returns exit 2, and
 integrity or processing failures return exit 1. Preserve the original run
-reference on partial completion or interruption. Public comparative approval,
-submit, cancel and retry remain disabled, including on a prepared run with no
-original acceptance. [Comparative Batch contract](native-batch.md#receipt-backed-comparative-collection)
+reference on partial completion or interruption. Comparative remote
+cancellation and scientific retry remain disabled. [Comparative Batch contract](native-batch.md#receipt-backed-comparative-collection)
 
 ## Anthropic Messages Batch study admission
 

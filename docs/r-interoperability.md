@@ -927,7 +927,8 @@ For pairwiseLLM P4, call `batch collect` (optionally with bounded wait) and
 Check the version-1 envelope, expected command, run ID, store and
 `data.source_manifest_sha256`. Exit 3 with `partial_completion` is a recoverable
 outcome. Retain the original reference and use the CLI's wait controls within
-the caller's subprocess deadline. Public comparative submission remains gated.
+the caller's subprocess deadline. A new comparative job uses the separate
+[owner approval and one-submit commands](cli-spec.md#openai-responses-comparative-admission).
 [Comparative collection commands](cli-spec.md#openai-responses-comparative-collection)
 
 At a partial or settled cut, use the V2 `results provenance` bundle and
@@ -940,9 +941,10 @@ character strings. The crosswalk
 includes every committed comparison, including reversals and intentional
 repeats. Canonical and R results include the explicit winner for complete rows.
 The #39 winner-only schema leaves probability and confidence fields missing.
-The installed synthetic fixture verifies these joins with R/jsonlite, including
-pending and row-limited collection, fresh-process recovery from the original
-receipt and replay of the partial audit after settlement.
+The installed synthetic fixture verifies these joins with R/jsonlite after
+public CLI approval and submit, including pending and row-limited collection,
+fresh-process recovery from the original receipt and replay of the partial audit
+after settlement.
 [OpenAI comparative Batch scope](native-batch.md#receipt-backed-comparative-collection)
 
 ## M5 PR4 Anthropic Batch acceptance

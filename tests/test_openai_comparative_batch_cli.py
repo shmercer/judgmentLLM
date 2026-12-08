@@ -31,6 +31,7 @@ from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 CJ = PACKAGE / "sources/cj"
 MODELS = ("gpt-6-luna", "gpt-6.1-terra")
 CAP = 2048
+CONSENT = ("--accept-charges", "--accept-provider-retention")
 
 
 def study_config(model: str) -> dict[str, Any]:
@@ -91,20 +92,31 @@ def test_unsupported_comparative_batch_preparation_is_offline(tmp_path: Path) ->
 @pytest.mark.skipif(
     sys.platform != "linux", reason="Private Linux study receipt controls"
 )
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize(
+    "model,reasoning",
+    [(MODELS[0], None), (MODELS[1], {"effort": "medium", "mode": "standard"})],
+    ids=["luna-omitted", "terra-explicit-defaults"],
+)
 def test_installed_comparative_batch(
     tmp_path: Path,
     archived_previews: tuple[dict[str, Any], list[dict[str, Any]]],
     model: str,
+    reasoning: dict[str, str] | None,
 ) -> None:
-    exercise_study(tmp_path, archived_previews[1], model)
+    exercise_study(tmp_path, archived_previews[1], model, reasoning=reasoning)
 
 
 def exercise_study(
-    root: Path, archives: list[dict[str, Any]], model: str
+    root: Path,
+    archives: list[dict[str, Any]],
+    model: str,
+    *,
+    reasoning: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], Path, dict[str, Any], list[dict[str, Any]]]:
     pytest.importorskip("secretstorage")
     data = study_config(model)
+    if reasoning is not None:
+        data["generation"]["reasoning"] = reasoning
     originals = records(CJ / "pairs_demo.jsonl")
     reversals = records(CJ / "pairs_reversal_demo.jsonl")
     repeat = originals[0] | {
@@ -206,6 +218,7 @@ def exercise_study(
         assert manifest["native_comparative"] is True
         assert identifier.sha256 == crosswalk["source_manifest_sha256"]
         assert manifest["execution"]["grouping"] == "independent"
+        assert manifest["generation"]["settings"] == data["generation"]
         assert manifest["batch_member_count"] == len(schedule)
         (shard_row,) = repo.connection.execute(
             "SELECT record_json FROM batch_preparations"
@@ -247,13 +260,18 @@ def exercise_study(
         # The native archive contains original orientations. Apply the archived
         # V3 text reversal and the current cache-OFF field to the exact body.
         original_body = fixture["00.payload.json"].encode("utf-8")
+        controls = b',"prompt_cache_options":{"mode":"explicit"}'
+        if reasoning is not None:
+            controls += (
+                b',"reasoning":' + json.dumps(reasoning, separators=(",", ":")).encode()
+            )
         expected_body = original_body.replace(
             json.dumps(fixture["00.prompt.txt"], ensure_ascii=False).encode("utf-8"),
             json.dumps(prompt, ensure_ascii=False).encode("utf-8"),
             1,
         ).replace(
             b',"store":false',
-            b',"prompt_cache_options":{"mode":"explicit"},"store":false',
+            controls + b',"store":false',
             1,
         )
         header = json.dumps(
@@ -265,13 +283,14 @@ def exercise_study(
     assert prompts[0] == prompts[-1] and prompts[0] != prompts[len(originals)]
 
     seal = crosswalk["source_manifest_sha256"]
+    expiry = datetime(2500, 1, 1, tzinfo=UTC)
     consent = approval(
         seal,
         members=len(schedule),
         input_bytes=len(upload),
         tokens=CAP,
         selector="provider=openai",
-        expires_at=datetime(2500, 1, 1, tzinfo=UTC),
+        expires_at=expiry,
     )
     sealed = (*selection, "--openai-keyring-seal", seal)
     collection_envelopes: list[dict[str, Any]] = []
@@ -298,8 +317,14 @@ def exercise_study(
         if exit_code == 77:
             return {}
         assert envelope["command"] == f"batch {operation}"
-        assert envelope["run_id"] == "001"
-        if exit_code in (0, 3) and operation in ("status", "collect", "resume"):
+        if exit_code in (0, 3):
+            assert envelope["run_id"] == "001"
+        if exit_code in (0, 3) and operation in (
+            "submit",
+            "status",
+            "collect",
+            "resume",
+        ):
             assert envelope["artifacts"]["store"] == str(store)
             assert envelope["data"]["source_manifest_sha256"] == seal
             if exit_code == 3:
@@ -312,19 +337,51 @@ def exercise_study(
                 collection_envelopes.append(envelope)
         return envelope["data"]
 
-    for operation, args in (
-        ("approve-openai-submit", (*selection, *consent)),
-        ("submit", selection),
-        ("status", (*sealed, "--refresh")),
-        ("collect", sealed),
-        ("collect", (*sealed, "--wait", "--wait-seconds", "1")),
-        ("resume", sealed),
-        ("cancel", selection),
+    for authorization in ((), CONSENT[:1], CONSENT[1:]):
+        invoke(
+            "approve-openai-submit",
+            *selection,
+            *consent,
+            *authorization,
+            exit_code=2,
+            error_category="validation",
+        )
+    for bounds in (
+        approval("0" * 64, selector="provider=openai"),
+        approval(seal, selector="OPENAI_API_KEY", members=27, input_bytes=len(upload)),
+        approval(seal, selector="provider=openai", members=26, input_bytes=len(upload)),
+        approval(
+            seal, selector="provider=openai", members=27, input_bytes=len(upload) - 1
+        ),
+        approval(
+            seal,
+            selector="provider=openai",
+            members=27,
+            input_bytes=len(upload),
+            tokens=CAP - 1,
+        ),
     ):
-        invoke(operation, *args, exit_code=2, error_category="unsupported_capability")
+        invoke(
+            "approve-openai-submit",
+            *selection,
+            *bounds,
+            *CONSENT,
+            exit_code=2,
+            error_category="validation",
+        )
+    for operation, args, category in (
+        ("submit", selection, "validation"),
+        ("submit", sealed, "validation"),
+        ("submit", (*selection, "--openai-study-seal", seal), "validation"),
+        ("status", (*sealed, "--refresh"), "validation"),
+        ("collect", sealed, "validation"),
+        ("collect", (*sealed, "--wait", "--wait-seconds", "1"), "validation"),
+        ("resume", sealed, "validation"),
+        ("cancel", selection, "unsupported_capability"),
+    ):
+        invoke(operation, *args, exit_code=2, error_category=category)
     assert service.events() == []
     assert invoke("status", *selection)["batch"]["accepted_jobs"] == 0
-    service.set("native_comparative_fixture", True)
     service.set("keyring_case", "original")
     service.set("initial_status", "in_progress")
     service.configure(store, load_run_spec(config))
@@ -347,14 +404,20 @@ def exercise_study(
             ('{"winner_id":"essay_02"}', flipped),
         )
 
-    invoke("approve-openai-submit", *selection, *consent)
-    service.set("native_comparative_fixture", False)
+    assert invoke("approve-openai-submit", *selection, *consent, *CONSENT) == {
+        "approved": True,
+    }
+    assert all(method == "KEYRING" for method, _ in service.events())
     before = service.events()
     invoke("collect", *sealed, exit_code=2, error_category="validation")
     assert service.events() == before
-    service.set("native_comparative_fixture", True)
-    invoke("submit", *sealed, cut="create_receipt", exit_code=77)
-    service.set("native_comparative_fixture", False)
+    invoke("submit", *sealed, cut="expired", exit_code=2, error_category="validation")
+    assert service.events() == before
+    projected = reasoning is not None
+    if projected:
+        assert invoke("submit", *sealed)["batch"]["accepted_jobs"] == 1
+    else:
+        invoke("submit", *sealed, cut="create_receipt", exit_code=77)
     service.set("comparative_read_only", True)
     receipt_path = next(
         path
@@ -364,11 +427,13 @@ def exercise_study(
     original_receipt = receipt_path.read_bytes()
     approval_path = run / "batch/openai-study-approval.json"
     original_approval = approval_path.read_bytes()
-    assert invoke("status", *selection)["batch"]["accepted_jobs"] == 0
+    grant = json.loads(original_approval)
+    assert grant["limits"]["comparative_consent"] == "charges-and-30-day-files-v1"
+    assert invoke("status", *selection)["batch"]["accepted_jobs"] == int(projected)
     before = service.events()
     for operation, args, category in (
-        ("approve-openai-submit", (*selection, *consent), "unsupported_capability"),
-        ("submit", sealed, "unsupported_capability"),
+        ("approve-openai-submit", (*selection, *consent, *CONSENT), "validation"),
+        ("submit", sealed, "validation"),
         ("cancel", sealed, "unsupported_capability"),
         (
             "resume",
@@ -419,9 +484,11 @@ def exercise_study(
         repo.connection.execute("UPDATE batches SET remote_id='batch_conflicting'")
     invoke("collect", *sealed, exit_code=1)
     with Repository(store) as repo:
-        repo.connection.execute("UPDATE batches SET remote_id=NULL")
+        repo.connection.execute(
+            "UPDATE batches SET remote_id=?", ("batch_1" if projected else None,)
+        )
     assert service.events() == before
-    assert invoke("status", *selection)["batch"]["accepted_jobs"] == 0
+    assert invoke("status", *selection)["batch"]["accepted_jobs"] == int(projected)
 
     service.set("keyring_case", "new_key")
     invoke("resume", *sealed, exit_code=2, error_category="validation")
@@ -637,7 +704,18 @@ def exercise_study(
         return path
 
     verify_saved_cut(partial)
-    return final, verify_saved_cut(final), partial, collection_envelopes
+    final_crosswalk = verify_saved_cut(final)
+    controls = companion(final, "controls.jsonl").read_bytes()
+    for private in (grant["nonce"], grant["key_mac"], grant["item"]["path"]):
+        assert private.encode() not in controls
+    assert (root / "sdk.log").is_file()
+    for path in root.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            for secret in (b"synthetic-batch-key", b"synthetic-replacement-key"):
+                assert secret not in data
+                assert bytes_digest(secret).encode() not in data
+    return final, final_crosswalk, partial, collection_envelopes
 
 
 @pytest.mark.r_interop

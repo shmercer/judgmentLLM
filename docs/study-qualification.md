@@ -284,12 +284,14 @@ with the #39 V3 forced-choice prompts and native schema through the installed
 CLI and a synthetic Batch transport. The test covers all 13 independent
 criteria, original and reversed presentations, an intentional repeat and
 collection from the original accepted job receipt. Probabilities and confidence
-remain unknown on the winner-only wire. For an already admitted original job,
-public `batch status --refresh`, `batch collect` and `batch resume` use the
-original keyring approval and receipts. Public comparative approval, submission,
-scientific retry and cancellation remain gated. Synthetic evidence covers
-receipt-backed reads and recovery. Public activation for new comparative jobs
-and live qualification remain open.
+remain unknown on the winner-only wire. The public CLI records separate owner
+approval with charges and retention consent and consumes it for one explicit
+submit. Public `batch status --refresh`, `batch collect` and `batch resume` use
+the original keyring approval and receipts. Comparative scientific retry and
+remote cancellation remain gated. The receipt-backed collector in #181 must
+merge before this admission change can be promoted. Independent review of the
+admission change and separate exact-job operational authorization and live
+qualification remain open.
 [OpenAI comparative Batch scope](native-batch.md#receipt-backed-comparative-collection)
 
 The Anthropic Messages slice for #159 checks the same archived #39 comparison

@@ -164,18 +164,39 @@ def register_commands(app: typer.Typer) -> None:
         max_members: Annotated[int, typer.Option(min=1)],
         max_input_bytes: Annotated[int, typer.Option(min=1)],
         max_output_tokens: Annotated[int, typer.Option(min=1)],
+        accept_charges: Annotated[
+            bool,
+            typer.Option(
+                "--accept-charges", help="Accept charges for this comparative job."
+            ),
+        ] = False,
+        accept_provider_retention: Annotated[
+            bool,
+            typer.Option(
+                "--accept-provider-retention",
+                help="Accept provider retention for this comparative job, including 30-day Batch Files expiry.",
+            ),
+        ] = False,
         config: Annotated[Path | None, typer.Option("--config")] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         from judgmentllm.execution._openai_batch_admission import StudyLimits
 
         def approve() -> _SubmitApproval:
+            if accept_charges != accept_provider_retention:
+                raise LifecycleError(
+                    "validation",
+                    "Use both --accept-charges and --accept-provider-retention for comparative Batch consent",
+                )
             try:
                 limits = StudyLimits(
                     expires_at=datetime.fromisoformat(expires_at),
                     max_members=max_members,
                     max_input_bytes=max_input_bytes,
                     max_output_tokens=max_output_tokens,
+                    comparative_consent="charges-and-30-day-files-v1"
+                    if accept_charges
+                    else None,
                 )
             except ValueError:
                 raise LifecycleError(

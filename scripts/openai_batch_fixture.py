@@ -619,14 +619,6 @@ def main() -> None:
 
                 keyring = os.environ.get("JUDGMENTLLM_TEST_OPENAI_KEYRING") == "1"
                 comparative_read_only = keyring and service.get("comparative_read_only")
-                if keyring and service.get("native_comparative_fixture"):
-                    stack.enter_context(
-                        patch.object(
-                            _openai_batch_admission,
-                            "require_comparative_fixture",
-                            lambda: None,
-                        )
-                    )
                 if comparative_read_only and "--wait-seconds" in options:
                     from judgmentllm import native_batch
 
