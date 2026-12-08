@@ -81,12 +81,12 @@ judgmentllm templates preview --config FILE --pair-uid PRESENTED_UID --prepared 
 ```
 
 The first command returns the rendered display. For supported Decisions and
-Terra Batch routes, `--prepared` returns the
+OpenAI Responses Batch routes, `--prepared` returns the
 [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
 through the existing JSON control envelope. Decisions reads committed initial
-artifacts from a temporary local preparation. Terra compiles the initial Batch
-request and reproduces its commitments in memory. Both operate offline without
-credential lookup.
+artifacts from a temporary local preparation. The OpenAI Batch preview compiles
+the initial requests and reproduces their commitments in memory. Both operate
+offline without credential lookup.
 
 For rubric scoring, select an item. A trait selects its whole physical request.
 Omit the trait to inspect all initial partitions for that item in preparation
@@ -106,8 +106,8 @@ Decisions also returns exit 2 with the incompatible setting for local rejections
 of `strict_capabilities`, `execution.tier`, or score levels outside the
 supported range.
 
-The Terra slice supports RunSpec V3 with `openai`, `responses`,
-`gpt-6.1-terra`, `batch_native`, and direct rubric scoring through
+The OpenAI Batch preview supports RunSpec V3 with `openai`, `responses`,
+`gpt-6.1-terra` or `gpt-6-luna`, `batch_native`, and direct rubric scoring through
 `openai.responses.text.format` with `structured_output: native`. It uses the
 installed OpenAI SDK 3.42.1 version check and the ordinary Batch preparation
 guards. The scope is cache OFF, no requested tier, and a built-in or simple
@@ -117,9 +117,9 @@ validated configuration. OpenAI comparative Batch, other models and endpoints,
 and explicit cache preparation are outside this view.
 
 Prepared inspection bounds the root document at 16 MiB and bounds YAML
-expansion. Terra further limits the combined configuration, reference,
+expansion. The OpenAI Batch preview limits the combined configuration, reference,
 template and response source files to 1 MiB, and the full local plan to
-64 physical requests and 768 logical rubric tasks. Terra also requires
+64 physical requests and 768 logical rubric tasks. It also requires
 `prompt.limits.max_output_bytes` of at most 16 MiB and a conservative
 1 MiB pre-serialization bound for each neutral schema. Preparation stops before
 rendering if those limits fail. A 16 MiB cumulative budget for prompts, bodies
