@@ -995,6 +995,36 @@ missing original create receipt also ends the invocation locally. Every provider
 request, including a collection read, requires the exact approval to be current.
 See the [scope and approval packet](native-batch.md#openai-responses-local-keyring-handoff).
 
+### OpenAI Responses comparative collection
+
+For an already admitted original `gpt-6-luna` or `gpt-6.1-terra` V13 native
+comparative job, use the existing installed keyring runner in the approved
+Linux desktop session. Supply the original run ID, private store and manifest
+SHA-256. Leave `OPENAI_API_KEY` absent. The runner verifies the original
+approval, sender, upload and accepted-create receipts and uses the original
+Secret Service item. A retained create receipt can be projected after a crash.
+
+```console
+judgmentllm batch status --run ID --store STORE --json
+judgmentllm batch status --run ID --store STORE --openai-keyring-seal SHA256 --refresh --json
+judgmentllm batch collect --run ID --store STORE --openai-keyring-seal SHA256 --json
+judgmentllm batch collect --run ID --store STORE --openai-keyring-seal SHA256 --wait --wait-seconds 60 --poll-interval-seconds 30 --json
+judgmentllm batch resume --run ID --store STORE --openai-keyring-seal SHA256 --json
+judgmentllm results provenance --run ID --store STORE --json
+judgmentllm batch crosswalk --run ID --store STORE --file --bundle-id BUNDLE_ID --json
+```
+
+Plain status and saved audit commands are offline. Successful and partial
+collection return the version-1 JSON envelope with the original `run_id`,
+`artifacts.store`, `data.source_manifest_sha256` and `data.batch`. Exit 0 means
+collection settled and may include terminal invalid or errored assessments.
+Exit 3 with `partial_completion` preserves the original job for a later
+invocation. A scope or approval refusal returns exit 2, and
+integrity or processing failures return exit 1. Preserve the original run
+reference on partial completion or interruption. Public comparative approval,
+submit, cancel and retry remain disabled, including on a prepared run with no
+original acceptance. [Comparative Batch contract](native-batch.md#receipt-backed-comparative-collection)
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission

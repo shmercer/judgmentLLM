@@ -283,10 +283,14 @@ The OpenAI comparative slice for #155 exercises both exact Responses models
 with the #39 V3 forced-choice prompts and native schema through the installed
 CLI and a synthetic Batch transport. The test covers all 13 independent
 criteria, original and reversed presentations, an intentional repeat and
-collection of the original accepted receipt. Probabilities and confidence
-remain unknown on the winner-only wire. Native comparative public remote
-controls remain disabled pending exact-mode qualification.
-[OpenAI comparative Batch scope](native-batch.md#openai-responses-native-comparative-preparation)
+collection from the original accepted job receipt. Probabilities and confidence
+remain unknown on the winner-only wire. For an already admitted original job,
+public `batch status --refresh`, `batch collect` and `batch resume` use the
+original keyring approval and receipts. Public comparative approval, submission,
+scientific retry and cancellation remain gated. Synthetic evidence covers
+receipt-backed reads and recovery. Public activation for new comparative jobs
+and live qualification remain open.
+[OpenAI comparative Batch scope](native-batch.md#receipt-backed-comparative-collection)
 
 The Anthropic Messages slice for #159 checks the same archived #39 comparison
 scope on Haiku 5.5 and Sonnet 5.5 through installed offline preparation and the

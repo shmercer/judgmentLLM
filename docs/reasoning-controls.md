@@ -121,10 +121,16 @@ The bounded Responses study approval accepts these exact sealed reasoning
 controls for direct rubric runs with cache OFF and an explicit
 `max_output_tokens`. Sampling stays outside this approval. Installed offline
 acceptance exercises approval, one upload and create, and recovery from the
-original receipt for both models. Exact Batch serving acceptance remains open
-and public comparative remote controls remain disabled.
-[Direct rubric study approval](native-batch.md#openai-responses-study-approval) ·
-[Comparative preparation](native-batch.md#openai-responses-native-comparative-preparation)
+original receipt for both models. Exact Batch serving acceptance remains open.
+[Direct rubric study approval](native-batch.md#openai-responses-study-approval)
+
+Comparative reasoning controls are available in offline preparation. For an
+already admitted original comparative job, receipt-backed status refresh,
+collection and resume require the original keyring approval and
+`max_output_tokens` as the sole explicit generation setting. Public comparative
+approval, submission, scientific retry and cancellation remain gated.
+[Comparative preparation](native-batch.md#openai-responses-native-comparative-preparation) ·
+[Receipt-backed comparative collection](native-batch.md#receipt-backed-comparative-collection)
 
 Anthropic PR4 Batch accepts omitted reasoning. A later Batch candidate must
 seal the exact explicit effort and mode with `ReasoningPolicyV1`, verify

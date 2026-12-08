@@ -618,6 +618,7 @@ def main() -> None:
                 from judgmentllm.providers import openai_batch
 
                 keyring = os.environ.get("JUDGMENTLLM_TEST_OPENAI_KEYRING") == "1"
+                comparative_read_only = keyring and service.get("comparative_read_only")
                 if keyring and service.get("native_comparative_fixture"):
                     stack.enter_context(
                         patch.object(
@@ -626,25 +627,26 @@ def main() -> None:
                             lambda: None,
                         )
                     )
-                    if "--wait-seconds" in options:
-                        from judgmentllm import native_batch
+                if comparative_read_only and "--wait-seconds" in options:
+                    from judgmentllm import native_batch
 
-                        # Exclude preflight wall time from the synthetic wait.
-                        wait_time = 0.0
+                    # Exclude preflight wall time from the synthetic wait.
+                    wait_time = 0.0
 
-                        def wait_clock(_: asyncio.BaseEventLoop) -> float:
-                            return wait_time
+                    def wait_clock(_: asyncio.BaseEventLoop) -> float:
+                        return wait_time
 
-                        async def advance_wait(seconds: float) -> None:
-                            nonlocal wait_time
-                            wait_time += seconds
+                    async def advance_wait(seconds: float) -> None:
+                        nonlocal wait_time
+                        service.record("SLEEP", str(seconds))
+                        wait_time += seconds
 
-                        stack.enter_context(
-                            patch.object(asyncio.BaseEventLoop, "time", wait_clock)
-                        )
-                        stack.enter_context(
-                            patch.object(native_batch, "sleep", advance_wait)
-                        )
+                    stack.enter_context(
+                        patch.object(asyncio.BaseEventLoop, "time", wait_clock)
+                    )
+                    stack.enter_context(
+                        patch.object(native_batch, "sleep", advance_wait)
+                    )
 
                 def lookup(provider: str) -> Any:
                     if keyring:
@@ -660,7 +662,7 @@ def main() -> None:
                     (root / "forbidden-io").touch()
                     raise AssertionError("unexpected external I/O")
 
-                if keyring and service.get("comparative_read_only"):
+                if comparative_read_only:
                     for method in ("recover_operations", "submit", "cancel_known"):
                         stack.enter_context(
                             patch.object(OpenAIBatchSession, method, forbidden)

@@ -944,19 +944,30 @@ winner and derived R score stay missing. Omitted or null metadata retains its
 existing interpretation.
 
 Manifest 13 records `native_comparative: true` for this scope. The field
-is absent for historical, text and rubric runs. Native comparative remote
-controls return `unsupported_capability` before credential lookup. The
-[installed synthetic fixture](../tests/test_openai_comparative_batch_cli.py)
-exercises same-run collection through the existing keyring study checks and
-pinned SDK transport. Collect, status refresh and resume require the original
-seal, current approval, and matching upload and accepted-create receipts. An
-interruption after receipt retention can be recovered by projecting that receipt
-locally. Plain collect reads ready sources, collect with `--wait` can poll the
-accepted job, and resume can refresh and collect it. These controls bypass
-submission, operation reconciliation and cancellation. Pending jobs or unread
-results return partial. The installed fixture checks the original attempt IDs
-against the saved audit and verifies one upload and one create for the entire
-run. Serving eligibility and production admission require separate evidence.
+is absent for historical, text and rubric runs.
+
+#### Receipt-backed comparative collection
+
+An already admitted original comparative job can use the public
+[keyring collection controls](cli-spec.md#openai-responses-comparative-collection).
+They require the exact original V13 seal in its private Linux store, a current
+keyring approval with the existing cap-only generation bounds, the original
+sender, and matching upload and accepted-create receipts. The runner checks
+those local bindings before accessing the original Secret Service item. A fresh
+process can project an accepted create receipt that was saved before a crash.
+Plain collect reads ready sources, collect with `--wait` can poll the accepted
+job, and resume can refresh and collect it. The collector reads only from the
+original job and its authorized result sources. Pending jobs and unread result
+evidence return partial and remain recoverable under the same seal.
+
+Public comparative approval, submission, cancellation and scientific retry
+remain disabled. Unapproved preparations still return `unsupported_capability`
+for remote controls. A missing or conflicting receipt stops collection locally.
+The [installed synthetic fixture](../tests/test_openai_comparative_batch_cli.py)
+uses the existing private approval and submit fixture to establish the original
+receipt. With that override disabled, it tests the public reads and saved audit
+and verifies one upload and one create for the entire run. Public admission of a
+new comparative job and live provider qualification remain separate work.
 
 ### OpenAI Responses study approval
 

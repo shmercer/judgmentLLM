@@ -111,7 +111,7 @@ def requires_study_approval(
 
 
 def require_comparative_fixture() -> None:
-    """Only the private installed test harness admits comparative controls."""
+    """Keep comparative approval, submit and cancel closed in the public runner."""
     raise LifecycleError(
         "unsupported_capability",
         "OpenAI native comparative Batch remote controls are disabled",

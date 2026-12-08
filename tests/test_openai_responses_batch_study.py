@@ -84,6 +84,7 @@ def cli(
     keyring: bool = False,
     error_category: str | None = None,
     error_message: str | None = None,
+    full_envelope: bool = False,
 ) -> dict[str, Any]:
     wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
     python = wheel or sys.executable
@@ -163,7 +164,7 @@ def cli(
         diagnostic = json.loads(line)
         assert diagnostic["schema_version"] == 1
         assert diagnostic["event"] in {"progress", "diagnostic"}
-    return envelope["data"]
+    return envelope if full_envelope else envelope["data"]
 
 
 def approval(
