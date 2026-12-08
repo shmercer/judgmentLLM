@@ -117,10 +117,14 @@ items are excluded from retained response evidence.
 Use `validate` for field-level diagnostics for unsupported effort and mode
 values. `batch prepare` rejects invalid settings using its safe diagnostic.
 
-Exact Batch serving acceptance and explicit-control admission remain open.
-Direct rubric study approval separately requires `max_output_tokens` as the
-sole explicit generation setting. Public comparative remote controls remain
-disabled. See the [OpenAI native Batch contract](native-batch.md#openai-responses-native-comparative-preparation).
+The bounded Responses study approval accepts these exact sealed reasoning
+controls for direct rubric runs with cache OFF and an explicit
+`max_output_tokens`. Sampling stays outside this approval. Installed offline
+acceptance exercises approval, one upload and create, and recovery from the
+original receipt for both models. Exact Batch serving acceptance remains open
+and public comparative remote controls remain disabled.
+[Direct rubric study approval](native-batch.md#openai-responses-study-approval) ·
+[Comparative preparation](native-batch.md#openai-responses-native-comparative-preparation)
 
 Anthropic PR4 Batch accepts omitted reasoning. A later Batch candidate must
 seal the exact explicit effort and mode with `ReasoningPolicyV1`, verify

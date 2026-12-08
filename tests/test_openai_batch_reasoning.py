@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -11,11 +12,21 @@ import pytest
 from openai_batch_fixture import Service
 from test_openai_comparative_batch_cli import CAP, MODELS, study_config
 from test_openai_lifecycle import envelope
-from test_openai_responses_batch_study import MECHANISM, PACKAGE, approval, cli
+from test_openai_responses_batch_study import (
+    ITEM,
+    MECHANISM,
+    PACKAGE,
+    approval,
+    cli,
+    companion,
+    records,
+)
 from test_openai_responses_batch_study import archived_previews as archived_previews
+from test_prepared_request_preview import _terra_spec  # pyright: ignore[reportPrivateUsage]
 
 from judgmentllm import get_batch_crosswalk, prepare_batch, validate_inputs
 from judgmentllm.assessment_errors import AssessmentOutputError
+from judgmentllm.batch_models import OpenAIBatchShardV1
 from judgmentllm.config import load_run_spec, validate_run_spec
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.openai_batch_transport import (
@@ -28,6 +39,7 @@ from judgmentllm.output_contracts import (
     validate_pairwise_contract_output,
     validate_rubric_contract_output,
 )
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.preparation import open_prepared_run
@@ -279,12 +291,10 @@ def test_incompatible_reasoning_fails_preparation(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
-@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
-def test_installed_reasoning_stays_outside_study_admission(
-    tmp_path: Path, comparative: bool
+def test_installed_comparative_reasoning_stays_outside_study_admission(
+    tmp_path: Path,
 ) -> None:
-    model = MODELS[0]
-    data = study_config(model) if comparative else direct_config(model)
+    data = study_config(MODELS[0])
     data["generation"]["reasoning"] = {"effort": "medium"}
     config = tmp_path / "config.json"
     config.write_text(json.dumps(data), encoding="utf-8")
@@ -303,7 +313,6 @@ def test_installed_reasoning_stays_outside_study_admission(
         keyring=True,
     )
     seal = prepared["source_manifest_sha256"]
-    # Direct study control revalidates sources with the existing execution capabilities.
     cli(
         tmp_path,
         "batch",
@@ -313,15 +322,230 @@ def test_installed_reasoning_stays_outside_study_admission(
             seal,
             members=13,
             input_bytes=1_000_000,
-            tokens=CAP if comparative else 8192,
-            selector="provider=openai" if comparative else "OPENAI_API_KEY",
+            tokens=CAP,
+            selector="provider=openai",
         ),
         study=True,
         keyring=True,
-        exit_code=2 if comparative else 1,
-        error_category="unsupported_capability" if comparative else "execution",
-        error_message="OpenAI native comparative Batch remote controls are disabled"
-        if comparative
-        else "durable run integrity or storage operation failed",
+        exit_code=2,
+        error_category="unsupported_capability",
+        error_message="OpenAI native comparative Batch remote controls are disabled",
     )
     assert service.events() == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+@pytest.mark.parametrize("sampling", [{"temperature": 0.2}, {"top_p": 0.9}])
+def test_installed_direct_study_refuses_sampling(
+    tmp_path: Path, sampling: dict[str, float]
+) -> None:
+    data = direct_config(MODELS[0])
+    data["generation"].update(reasoning={"effort": "none"}, **sampling)
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    scope = ("--run", "001", "--store", str(store))
+    prepared = cli(tmp_path, "batch", "prepare", *scope, "--config", str(config))
+    seal = prepared["source_manifest_sha256"]
+    service = Service(tmp_path / "service.sqlite")
+    cli(
+        tmp_path,
+        "batch",
+        "approve-openai-submit",
+        *scope,
+        *approval(seal, input_bytes=1_000_000, tokens=8192),
+        study=True,
+        exit_code=2,
+        error_category="validation",
+        error_message="OpenAI study Batch has unapproved generation controls",
+    )
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        "--openai-study-seal",
+        seal,
+        study=True,
+        exit_code=2,
+    )
+    assert service.events() == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Private Linux study approval")
+@pytest.mark.parametrize(
+    "model,grouping,reasoning",
+    [
+        ("gpt-6-luna", "grouped", {"effort": "medium"}),
+        ("gpt-6.1-terra", "independent", {"effort": "high", "mode": "pro"}),
+    ],
+    ids=["luna-grouped-medium", "terra-independent-high-pro"],
+)
+def test_installed_recovers_approved_direct_reasoning(
+    tmp_path: Path, model: str, grouping: str, reasoning: dict[str, str]
+) -> None:
+    data = _terra_spec(tmp_path).model_dump(mode="json")
+    data["model"] = model
+    data["execution"]["grouping"] = grouping
+    data["generation"]["reasoning"] = reasoning
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    spec = load_run_spec(config)
+    assert spec.rubric is not None
+    traits = [trait.trait_id for trait in spec.rubric.traits]
+    groups = [traits] if grouping == "grouped" else [[trait] for trait in traits]
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    scope = ("--run", "001", "--store", str(store))
+    prepared = cli(tmp_path, "batch", "prepare", *scope, "--config", str(config))
+    seal = prepared["source_manifest_sha256"]
+    sealed = (*scope, "--openai-study-seal", seal)
+    with ReadOnlyRepository(store) as repo:
+        run = repo.run_directory("001")
+        (row,) = repo.connection.execute("SELECT record_json FROM batch_preparations")
+        shard = OpenAIBatchShardV1.model_validate_json(row[0])
+        original_upload = ArtifactStore(run, create=False).read(shard.input)
+    assert shard.member_count == len(groups)
+    service = Service(tmp_path / "service.sqlite")
+    service.configure(store, spec)
+    with service.connect() as db:
+        for key, value in db.execute("SELECT member,text FROM outputs").fetchall():
+            scores = json.loads(value)["scores"]
+            explanations = [
+                {"trait_id": score["trait_id"], "text": score.pop("explanation")}
+                for score in scores
+            ]
+            db.execute(
+                "UPDATE outputs SET text=? WHERE member=?",
+                (json.dumps({"explanations": explanations, "scores": scores}), key),
+            )
+
+    study = partial(cli, tmp_path, "batch", study=True)
+    approve = partial(study, "approve-openai-submit", *scope)
+    approved_limits = partial(
+        approval,
+        seal,
+        members=len(groups),
+        input_bytes=len(original_upload),
+        tokens=8192,
+    )
+    for limits in (
+        approval("0" * 64),
+        approved_limits(input_bytes=len(original_upload) - 1),
+        approved_limits(tokens=8191),
+    ):
+        approve(*limits, exit_code=2, error_category="validation")
+    assert service.events() == []
+    approve(*approved_limits())
+    omitted = tmp_path / "omitted.json"
+    omitted.write_text(
+        json.dumps(data | {"generation": {"max_output_tokens": 8192}}), encoding="utf-8"
+    )
+    study(
+        "submit",
+        *sealed,
+        "--config",
+        str(omitted),
+        exit_code=1,
+        error_category="execution",
+    )
+    study(
+        "submit",
+        *sealed,
+        "--max-result-rows",
+        "129",
+        exit_code=2,
+        error_category="validation",
+    )
+    assert service.events() == [("LOOKUP", "openai")]
+
+    study("submit", *sealed, cut="create_receipt", exit_code=77)
+    receipts = {
+        path: path.read_bytes() for path in (run / "batch/operations").glob("*.json")
+    }
+    assert {json.loads(raw)["remote_id"] for raw in receipts.values()} == {
+        "file-input_1",
+        "batch_1",
+    }
+    assert cli(tmp_path, "batch", "status", *scope)["batch"]["accepted_jobs"] == 0
+    before = service.events()
+    study(
+        "resume",
+        *sealed,
+        key="synthetic-replacement-key",
+        exit_code=2,
+        error_category="validation",
+        error_message="OpenAI study Batch credential differs from its approval",
+    )
+    assert service.events() == [*before, ("LOOKUP", "openai")]
+
+    recovered = study("status", *sealed, "--refresh")
+    assert recovered["batch"]["accepted_jobs"] == 1
+    assert recovered["source_manifest_sha256"] == seal
+    study("resume", *sealed, exit_code=3)
+    completed = study("resume", *sealed)
+    assert completed["batch"]["accepted_jobs"] == 1
+    assert not completed["batch"]["recovery_required"]
+    replayed = study("submit", *sealed)
+    assert replayed["batch"]["accepted_jobs"] == 1
+    assert {
+        path: path.read_bytes() for path in (run / "batch/operations").glob("*.json")
+    } == receipts
+    with service.connect() as db:
+        (upload,) = db.execute(
+            "SELECT body FROM files WHERE purpose='batch'"
+        ).fetchone()
+        assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
+    assert upload == original_upload
+    assert [
+        event for event in service.events() if event[0] not in ("LOOKUP", "GET")
+    ] == [
+        ("POST", "/v1/files"),
+        ("POST", "/v1/batches"),
+    ]
+    for line, group in zip(upload.splitlines(), groups, strict=True):
+        row = json.loads(line)
+        assert row["url"] == "/v1/responses"
+        body = row["body"]
+        assert (body["model"], body["reasoning"], body["max_output_tokens"]) == (
+            model,
+            reasoning,
+            8192,
+        )
+        assert {"temperature", "top_p"}.isdisjoint(body)
+        assert body["store"] is False and body["service_tier"] == "default"
+        assert body["prompt_cache_options"] == {"mode": "explicit"}
+        (message,) = body["input"]
+        (content,) = message["content"]
+        assert "prompt_cache_breakpoint" not in content
+        prompt = content["text"]
+        assert prompt.index(spec.exemplars[0].text) < prompt.index(
+            spec.exemplars[1].text
+        )
+        assert 'Scores: {"introductory_sentence": "2"}' in prompt
+        assert 'Scores: {"introductory_sentence": "0"}' in prompt
+        output = body["text"]["format"]
+        assert (output["type"], output["strict"]) == ("json_schema", True)
+        properties = output["schema"]["properties"]
+        assert list(properties) == ["explanations", "scores"]
+        assert (
+            properties["explanations"]["items"]["properties"]["trait_id"]["enum"]
+            == group
+        )
+        assert [
+            entry["properties"]["trait_id"]["enum"][0]
+            for entry in properties["scores"]["items"]["anyOf"]
+        ] == group
+
+    report = cli(tmp_path, "results", "provenance", *scope)
+    results = records(companion(report, "results.jsonl"))
+    assert sorted(row["trait_id"] for row in results) == sorted(traits)
+    assert {row["item_id"] for row in results} == {ITEM}
+    assert {row["status"] for row in results} == {"complete"}
+    assert {row["category_label"] for row in results} == {"0"}
+    assert {row["explanation"].strip() for row in results} == {"Synthetic café"}
+    for path in store.rglob("*"):
+        if path.is_file():
+            assert b"synthetic-batch-key" not in path.read_bytes()
+            assert b"synthetic-replacement-key" not in path.read_bytes()

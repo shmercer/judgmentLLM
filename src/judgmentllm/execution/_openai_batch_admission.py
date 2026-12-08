@@ -324,11 +324,17 @@ def admit_study(
         or generation is None
         or generation.max_output_tokens is None
         or generation.max_output_tokens > limits.max_output_tokens
-        or generation.model_dump().keys() != {"max_output_tokens"}
     ):
         raise LifecycleError(
             "validation",
             "OpenAI study Batch exceeds its approved request or output bounds",
+        )
+    allowed_controls = {"max_output_tokens"}
+    if not manifest.native_comparative:
+        allowed_controls.add("reasoning")
+    if generation.model_dump().keys() - allowed_controls:
+        raise LifecycleError(
+            "validation", "OpenAI study Batch has unapproved generation controls"
         )
     shard = shards[0]
     if sender is None:

@@ -940,6 +940,11 @@ offline, then use the SHA-256 of its existing `manifest.json`. Supply the
 approved credential through `OPENAI_API_KEY` in the operator's environment.
 `--credential-selector` names that source. It never takes a key value. The
 owner must verify that the credential selects the intended project on its own.
+Set `generation.max_output_tokens` and include any supported Responses
+`generation.reasoning` effort or mode in the original RunSpec before preparing
+the run. Omitting `reasoning.effort` and explicitly setting `medium` produce
+different seals. Study approval requires omission of `temperature` and `top_p`.
+[Reasoning controls](reasoning-controls.md#openai-responses-native-batch-preparation-114-132)
 
 ```bash
 judgmentllm batch approve-openai-submit --run ID --store STORE \
