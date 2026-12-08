@@ -114,6 +114,7 @@ async def _run_anthropic_study(
 ) -> BoundBatchOutcome:
     from judgmentllm.execution._anthropic_batch_admission import (
         STUDY_CREDENTIAL_SELECTOR,
+        HaikuStudyKeyringPolicyV1,
         StudyBatchFixtureAdmission,
         StudyBatchFixturePolicyV1,
     )
@@ -130,12 +131,20 @@ async def _run_anthropic_study(
     grant = _admit_anthropic_study_fixture(identifier, root, seal, selector)
     if (
         type(grant) is not StudyBatchFixtureAdmission
-        or type(grant.policy) is not StudyBatchFixturePolicyV1
+        or type(grant.policy)
+        not in (StudyBatchFixturePolicyV1, HaikuStudyKeyringPolicyV1)
         or (grant.seal, grant.selector) != (seal, selector)
     ):
         raise LifecycleError(
             "validation", "Anthropic study Batch requires its exact sealed local policy"
         )
+    if isinstance(grant.policy, HaikuStudyKeyringPolicyV1) and (
+        budget.options.deadline_seconds > 30
+        or budget.options.max_polls > 30
+        or budget.options.max_io_steps > 1024
+        or budget.options.max_result_rows > 128
+    ):
+        raise LifecycleError("validation", "Haiku Batch exceeds its collection bounds")
     return await _run_bound_control(
         identifier,
         root,

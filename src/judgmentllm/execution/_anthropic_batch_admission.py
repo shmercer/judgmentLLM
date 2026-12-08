@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
+import re
 import secrets
 import stat
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from importlib import metadata
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import AwareDatetime, Field, model_validator
 
+import judgmentllm
 from judgmentllm.anthropic_batch_transport import (
     ANTHROPIC_BATCH_NATIVE_MODELS,
     is_native_comparative,
     require_anthropic_batch,
 )
+from judgmentllm.batch_models import SecretServiceItemV1
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
@@ -90,6 +97,91 @@ class StudyBatchFixturePolicyV1(EvidenceModel):
         ):
             raise ValueError("Anthropic study Batch policy exceeds its approval")
         return self
+
+
+class HaikuStudyKeyringPolicyV1(StudyBatchFixturePolicyV1):
+    """Exact, independently reviewed policy supplied by the private issuer."""
+
+    model: Literal["claude-haiku-5-5"]  # pyright: ignore[reportIncompatibleVariableOverride]
+    routing: Literal["credential_scoped"]  # pyright: ignore[reportIncompatibleVariableOverride]
+    max_members: int = Field(ge=1, le=1)
+    max_output_tokens_per_member: int = Field(gt=0, le=2048)
+    bounded_retention_days: int = Field(gt=0, le=29)
+    retention_start: Literal["batch_creation"]
+    zero_data_retention: bool
+    pricing_scope: Literal["cache_off_short_context"]
+    billable_input_token_bound: int = Field(gt=0)
+    input_microusd_per_million_tokens: int = Field(gt=0)
+    output_microusd_per_million_tokens: int = Field(gt=0)
+    wheel_sha256: SHA256
+    account_evidence_sha256: SHA256
+    input_bound_evidence_sha256: SHA256
+    price_evidence_sha256: SHA256
+    retention_evidence_sha256: SHA256
+    item: SecretServiceItemV1 = Field(repr=False)
+    account_nonce: SHA256 = Field(repr=False)
+    account_key_mac: SHA256 = Field(repr=False)
+
+    @model_validator(mode="after")
+    def reviewed_bounds(self) -> Self:
+        if self.zero_data_retention:
+            raise ValueError(
+                "Haiku Batch requires acceptance without zero data retention"
+            )
+        if (
+            self.billable_input_token_bound * self.input_microusd_per_million_tokens
+            + self.max_output_tokens_per_member
+            * self.output_microusd_per_million_tokens
+            > self.bounded_spend_microusd * 1_000_000
+        ):
+            raise ValueError("Haiku Batch pricing exceeds the bounded spend")
+        return self
+
+    def account_mac(self, seal: str, expiry: datetime, key: str) -> str:
+        packet = self.model_dump(mode="json", exclude={"account_key_mac"})
+        return hmac.digest(
+            key.encode("ascii"),
+            canonical_bytes(
+                [
+                    "anthropic-haiku-batch-account-v1",
+                    seal,
+                    _utc_expiry(expiry).isoformat(),
+                    packet,
+                ]
+            ),
+            "sha256",
+        ).hex()
+
+
+def _installed_wheel_sha256() -> str:
+    """Read the local installer's wheel provenance in the owner-controlled environment."""
+    try:
+        distribution = metadata.distribution("judgmentllm")
+        direct_url = json.loads(distribution.read_text("direct_url.json") or "{}")
+        source = direct_url["url"]
+        sha256 = direct_url["archive_info"]["hashes"]["sha256"]
+        if not isinstance(source, str) or not isinstance(sha256, str):
+            raise ValueError
+        url = urlsplit(source)
+        if (
+            url.scheme == "file"
+            and not url.netloc
+            and url.path.endswith(".whl")
+            and re.fullmatch(r"[0-9a-f]{64}", sha256)
+            and Path(judgmentllm.__file__).resolve()
+            == Path(str(distribution.locate_file("judgmentllm/__init__.py"))).resolve()
+        ):
+            return sha256
+    except (
+        metadata.PackageNotFoundError,
+        KeyError,
+        OSError,
+        TypeError,
+        ValueError,
+        AttributeError,
+    ):
+        pass
+    raise IntegrityError("Haiku Batch requires a local wheel with recorded SHA-256")
 
 
 def prior_approval(
@@ -167,7 +259,7 @@ class StudyBatchFixtureAdmission:
 
     seal: str
     selector: str
-    resolve: Callable[[str, str | None], tuple[_CredentialGrant, _Routing]]
+    resolve: Callable[[str, str | None], tuple[_CredentialGrant, _Routing]] | None
     transport: MockTransport
     expires_at: datetime
     policy: StudyBatchFixturePolicyV1 | None = None
@@ -199,7 +291,7 @@ class StudyBatchFixtureAdmission:
         policy = (
             None
             if self.policy is None
-            else StudyBatchFixturePolicyV1.model_validate(self.policy)
+            else type(self.policy).model_validate(self.policy)
         )
         if policy is not None and (
             (policy.provider, policy.endpoint, policy.model, policy.capture)
@@ -214,6 +306,17 @@ class StudyBatchFixtureAdmission:
         ):
             raise IntegrityError(
                 "Anthropic study Batch shard exceeds its approved scope"
+            )
+        if isinstance(policy, HaikuStudyKeyringPolicyV1) and (
+            self.resolve is not None
+            or manifest.task_kind != "rubric"
+            or manifest.execution.grouping != "independent"
+            or manifest.execution.explanations
+            or shard.member_count != 1
+            or _installed_wheel_sha256() != policy.wheel_sha256
+        ):
+            raise IntegrityError(
+                "Haiku Batch requires its exact wheel and one sealed scoring row"
             )
         if verify_originals:
             _verify_metadata(repository, manifest)
@@ -255,12 +358,25 @@ class StudyBatchFixtureAdmission:
         self,
         scope: str,
         prior: StudyBatchApprovalV1 | None,
+        *,
+        timeout_seconds: float,
     ) -> tuple[StudyBatchApprovalV1, _CredentialGrant]:
         self.require_current()
+        item = None
         try:
-            credential, routing = self.resolve(
-                self.selector, prior.item_tag if prior else None
-            )
+            if isinstance(self.policy, HaikuStudyKeyringPolicyV1):
+                from judgmentllm._gemini_batch_keyring import anthropic_batch_key
+
+                item, key = anthropic_batch_key(
+                    self.policy.item, timeout_seconds=timeout_seconds
+                )
+                tag = semantic_digest("anthropic-haiku-batch-item-v1", item)[:32]
+                credential, routing = _CredentialGrant(tag, key), "credential_scoped"
+            else:
+                assert self.resolve is not None
+                credential, routing = self.resolve(
+                    self.selector, prior.item_tag if prior else None
+                )
         except Exception:
             raise IntegrityError(
                 "Anthropic study Batch credential selection failed"
@@ -285,6 +401,16 @@ class StudyBatchFixtureAdmission:
         ):
             raise IntegrityError(
                 "Anthropic study Batch credential routing or item differs"
+            )
+        if isinstance(self.policy, HaikuStudyKeyringPolicyV1) and (
+            item != self.policy.item
+            or not hmac.compare_digest(
+                self.policy.account_key_mac,
+                self.policy.account_mac(self.seal, self.expires_at, credential.api_key),
+            )
+        ):
+            raise IntegrityError(
+                "Haiku Batch credential differs from its reviewed account binding"
             )
 
         nonce = prior.nonce if prior else secrets.token_hex(32)

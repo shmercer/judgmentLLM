@@ -531,6 +531,41 @@ It must explicitly authorize the single create and receipt-backed reads.
 The study's synchronous pilot consent, a provider-only credential lookup,
 or a Batch processing expiry timestamp supplies none of this authority.
 
+#### Haiku local keyring approval fixture
+
+The private issuer seam for #114/#140 also accepts a distinct one-job policy
+for one independently scored, score-only native rubric row on
+`claude-haiku-5-5`. The policy commits the reviewed installation's wheel SHA-256,
+the exact V14 seal and its sole shard, and 2,048 or fewer explicit output
+tokens. The owner-controlled install must record the local wheel's SHA-256 in
+its installer metadata. The installed test compares it with the independently
+hashed wheel. This check assumes an intact installation controlled by its owner.
+
+The proposed owner action is to approve that exact fresh seal and authorize
+one create followed by receipt-backed reads until a specified absolute expiry.
+The private issuer must supply independent current account and native Batch
+eligibility evidence for the original Secret Service item and credential,
+along with reviewed input-token, price and retention evidence. The synthetic
+issuer binds these evidence digests and limits to a keyed commitment over the
+exact seal, UTC expiry and pre-reviewed item metadata. The in-process resolver
+checks the original bus, unique service owner, item path and creation time
+before obtaining the secret through the existing bounded encrypted exchange.
+It verifies the selected key against the reviewed commitment and the original
+local approval. Credential-scoped routing omits the workspace header and needs
+no workspace identifier. The item identity and key stay out of CLI arguments
+and audit exports.
+
+The policy checks its conservative spend bound against the approved ceiling
+using the reviewed billable input limit, output cap and cache-OFF short-context
+rates. Request bytes provide a separate transport bound. The issuer also binds
+the result record and source limits, retention from creation of up to 29 days
+within the approved window, and acceptance of the absence of ZDR. Local
+approval checks apply before credential selection and expiry is checked again
+before each forward. A missing original receipt leaves uncertain acceptance
+unresolved. Policy, credential or receipt changes cannot authorize a new POST.
+The normal production issuer remains disabled. The typed policy, synthetic
+evidence and implementation approval grant no live activity or budget.
+
 An `ended` response with no URL can become ready. The immutable ready record
 pins the sealed shard, accepted create, job ID, creation/expiry/end timestamps,
 terminal counts and the job's same-origin `/results` URL. Archive makes an

@@ -1876,7 +1876,9 @@ async def _run_bound_control(
                     scheduled.approval_expires_at = grant.expires_at
                 require_sdk()
                 budget.read_ready()
-                record, credential = grant.resolve_approval(scope, prior)
+                record, credential = grant.resolve_approval(
+                    scope, prior, timeout_seconds=budget.remaining()
+                )
                 if (
                     grant.scope(inspection, manifest, shard, verify_originals=False)
                     != scope
