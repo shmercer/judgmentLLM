@@ -94,12 +94,15 @@ from judgmentllm.preparation.manifest import (
     TemplateCommitment,
     TraitCommitment,
     assessment_digest,
-    bound_start_identity_digest,
     configuration_digest,
-    require_bound_start_identity,
 )
 from judgmentllm.preparation.native import InitialTransportDigest
 from judgmentllm.preparation.session import PreparedRun, RequestDependency
+from judgmentllm.preparation.store_identity import (
+    bound_start_identity_digest,
+    require_bound_start_identity,
+    require_preparation_identity,
+)
 from judgmentllm.transport import PhysicalRequestIdentityV1, physical_identity
 
 
@@ -662,6 +665,7 @@ def prepare_decisions_run(
     capabilities: CapabilityProfile | None = None,
     context: DecisionsContext | None = None,
     bound_start: bool = False,
+    preparation_identity: str | None = None,
 ) -> DecisionsPreparedRun:
     from judgmentllm.preparation import (
         _checkpoint,  # pyright: ignore[reportPrivateUsage]
@@ -670,6 +674,14 @@ def prepare_decisions_run(
     )
     from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
 
+    if preparation_identity is not None:
+        if not bound_start:
+            raise PreparationError(
+                "preparation identity requires bound Decisions start"
+            )
+        require_preparation_identity(
+            Path(store).resolve(), run_id, preparation_identity
+        )
     _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
     # Direct preparation historically initialized the registry before validation.
     repository = None if bound_start else Repository(store)
@@ -763,12 +775,18 @@ def prepare_decisions_run(
             if bound_start
             else None
         )
+        if preparation_identity is not None:
+            require_preparation_identity(repository.root, run_id, preparation_identity)
         repository.create_run(run, decisions_version=4)
         with ExecutorOwnership(repository, run_id) as owner, ExitStack() as stack:
             assert owner.owner is not None
             require_bound_start_identity(
                 repository.root, run.created_at, bound_identity
             )
+            if preparation_identity is not None:
+                require_preparation_identity(
+                    repository.root, run_id, preparation_identity
+                )
             builder = SourceBuilder(
                 repository,
                 run_id,
@@ -837,7 +855,10 @@ def prepare_decisions_run(
                         else {}
                     ),
                     **(
-                        {"bound_start_identity_sha256": bound_identity}
+                        {
+                            "bound_start_identity_sha256": bound_identity,
+                            "preparation_identity": preparation_identity,
+                        }
                         if bound_identity is not None
                         else {}
                     ),
@@ -975,6 +996,7 @@ def prepare_decisions_run(
             repository.seal_run(
                 run_id, ManifestReference(artifact=artifact), decisions_spec=spec
             )
+            _checkpoint("after_preparation_seal")
         return prepared
     except BaseException as error:
         if prepared is not None:

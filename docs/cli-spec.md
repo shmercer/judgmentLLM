@@ -43,11 +43,34 @@ rollback that preserves filesystem identities, such as restoring the contents
 of the original registry file or rolling back its volume. Keep the live store
 and its journal intact when reconciling an interrupted start.
 
-An existing run ID cannot be prepared again. If a preparation envelope is lost,
-query status for its seal and verify the schedule before use. An unsealed
-preparation cannot be started. Bound runs use `runs start` for execution and
-recovery. The ordinary `run` and `resume` entry points remain available for
-ordinary runs. [Preparation identity and version](data-contracts.md#grouped-decisions-bound-preparation-v1)
+An existing run ID cannot be prepared again. An unsealed preparation cannot
+be started. Bound runs use `runs start` for execution and recovery. The
+ordinary `run` and `resume` entry points remain available for ordinary runs.
+[Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
+
+### Recovering a lost prepare reply
+
+```console
+judgmentllm runs prepare-identity --run RUN --store STORE --json
+judgmentllm runs prepare --config FILE --run RUN --store STORE --preparation-identity ID --json
+judgmentllm runs preparation-proof --run RUN --store STORE --preparation-identity ID --json
+```
+
+Before launching prepare, durably save the unused string run ID, resolved store
+and `data.preparation_identity` from a successful `runs prepare-identity` reply.
+The command can initialize the registry. Use the saved identity for one
+prepare invocation. If its reply is lost, use the read-only proof query with
+the same identity. Require exit 0, envelope version 1, command
+`runs preparation-proof`, status `ok`, proof version 1 and exact matches for
+run ID, store and preparation identity. Use the returned
+`data.source_manifest_sha256` to verify the ordered occurrence bundle before
+bound start.
+
+Missing, unsealed, conflicting or unverifiable preparations require
+reconciliation. Leave them untouched. Status and schedule matches alone
+cannot establish which prepare invocation was accepted. The identity has
+no credential or start authority. The proof query uses no provider and
+leaves the store untouched. [Proof and rollback limits](data-contracts.md#grouped-decisions-preparation-proof-v1)
 
 ## Offline prepared-request preview
 

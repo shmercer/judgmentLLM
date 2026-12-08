@@ -42,6 +42,14 @@ check the same seal. Reissuing bound start can recover the same attempts;
 unknown submissions remain unresolved. Export and join only the outcomes
 present at the bundle's cut. [Bound CLI lifecycle](cli-spec.md#grouped-openai-decisions-preparation-and-start)
 
+To reconcile a lost prepare reply, save the pre-prepare identity as a character
+string and pass it to the original prepare invocation. Decode the
+`runs preparation-proof` reply with `jsonlite::fromJSON(..., simplifyVector = FALSE)`.
+Check exit status, command, envelope and proof versions, then use `identical()`
+to compare the saved run ID, resolved store and identity. Read the seal from
+`data$source_manifest_sha256` only after those checks. A status reply alone
+cannot prove prepare acceptance. [Lost prepare reply](cli-spec.md#recovering-a-lost-prepare-reply)
+
 ## PR E Gemini Decisions
 
 The strict local Gemini test reads installed CLI JSONL, lossless CSV,

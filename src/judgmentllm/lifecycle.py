@@ -7,6 +7,7 @@ are implemented here. Public controls remain independent of the CLI transport.
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 import tempfile
 import uuid
@@ -15,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 
 from judgmentllm import gemini_types, vertex_types
 from judgmentllm._lifecycle_store import (
@@ -59,7 +60,10 @@ from judgmentllm.execution.retry import (
     require_explicit_retry_account,
 )
 from judgmentllm.lifecycle_models import (
+    ArtifactPaths,
     DecisionsExecutionPlanV1,
+    DecisionsPreparationIdentityV1,
+    DecisionsPreparationProofV1,
     DecisionsPreparationV1,
     ErrorCategory,
     ExecutionPlan,
@@ -77,7 +81,7 @@ from judgmentllm.lifecycle_models import (
     RunSummary,
     TypeSafeDecisionsExecutionPlanV2,
 )
-from judgmentllm.models import VersionedModel
+from judgmentllm.models import ID, VersionedModel
 from judgmentllm.output_commitments import resolve_schema_selection
 from judgmentllm.persistence.models import (
     IntegrityError,
@@ -86,7 +90,7 @@ from judgmentllm.persistence.models import (
     PersistenceError,
     RetryAuthorizationError,
 )
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.planning import (
     CapabilityProfile,
     PreflightError,
@@ -102,6 +106,11 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV10,
     ExecutableRunManifestV11,
     ExecutableRunManifestV15,
+)
+from judgmentllm.preparation.store_identity import (
+    PreparationIdentityUnavailable,
+    new_preparation_identity,
+    require_preparation_identity,
 )
 from judgmentllm.providers import MockAdapter, MockScenario, ProviderError
 
@@ -454,6 +463,11 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             category, message = (
                 "validation",
                 "retry selection, authorization, or submission budget is incompatible",
+            )
+        elif isinstance(error, PreparationIdentityUnavailable):
+            category, message = (
+                "unsupported_capability",
+                "filesystem creation identity for grouped preparation proof is unavailable",
             )
         elif isinstance(error, (IntegrityError, PersistenceError, sqlite3.Error)):
             category, message = (
@@ -1273,17 +1287,104 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
     )
 
 
+def grouped_decisions_preparation_identity(
+    run_id: str, *, store: str | Path
+) -> DecisionsPreparationIdentityV1:
+    """Issue a public identity before one prepare call, initializing the store if needed."""
+    from judgmentllm.preparation import _preflight_prepare_destination  # pyright: ignore[reportPrivateUsage]
+
+    root = Path(store).resolve()
+    with _errors(run_id, root):
+        TypeAdapter(ID).validate_python(run_id)
+        if (root / "registry.sqlite3").is_symlink():
+            raise LifecycleError("validation", "preparation requires a local registry")
+        _preflight_prepare_destination(root, run_id, only_gemini_batch=False)
+        with Repository(root) as repository:
+            repository.require_decisions_storage()
+            try:
+                repository.get_run(run_id)
+            except NotFoundError:
+                identity = new_preparation_identity(root, run_id)
+            else:
+                raise LifecycleError(
+                    "validation", "preparation requires an unused run ID"
+                )
+        return DecisionsPreparationIdentityV1(
+            run_id=run_id,
+            preparation_identity=identity,
+            artifacts=ArtifactPaths(store=str(root)),
+        )
+
+
 def prepare_grouped_decisions(
-    config: str | Path, *, run_id: str, store: str | Path
+    config: str | Path,
+    *,
+    run_id: str,
+    store: str | Path,
+    preparation_identity: str | None = None,
 ) -> RunStatus:
     """Seal an explicit OpenAI V4 comparative run locally, without dispatch."""
     from judgmentllm.preparation.decisions import prepare_decisions_run
 
     root = Path(store).resolve()
     with _errors(run_id, root):
-        with prepare_decisions_run(config, store=root, run_id=run_id, bound_start=True):
-            pass
-        return get_run(run_id, store=root)
+        with prepare_decisions_run(
+            config,
+            store=root,
+            run_id=run_id,
+            bound_start=True,
+            preparation_identity=preparation_identity,
+        ) as prepared:
+            seal = prepared.manifest_sha256
+        status = get_run(run_id, store=root)
+        if preparation_identity is not None and (
+            status.preparation is None
+            or status.preparation.source_manifest_sha256 != seal
+        ):
+            raise LifecycleError(
+                "execution", "prepared run changed before reporting its seal"
+            )
+        return status
+
+
+def prove_grouped_decisions_preparation(
+    run_id: str, *, store: str | Path, preparation_identity: str
+) -> DecisionsPreparationProofV1:
+    """Verify the saved identity against the exact committed local seal."""
+    from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+
+    root = Path(store).resolve()
+
+    def verify_registry(opened: os.stat_result) -> None:
+        require_preparation_identity(
+            root, run_id, preparation_identity, opened_registry=opened
+        )
+
+    with _errors(run_id, root):
+        require_store(root)
+        require_preparation_identity(root, run_id, preparation_identity)
+        with ReadOnlyRepository(
+            root, preserve_files=True, verify_registry=verify_registry
+        ) as repository:
+            run = repository.get_run(run_id)
+            if run.manifest_sha256 is None:
+                raise LifecycleError("validation", "preparation has no committed seal")
+            manifest = _load_manifest(repository, run_id, unsealed=False)
+            if (
+                type(manifest) is not ExecutableRunManifestV9
+                or manifest.preparation_identity != preparation_identity
+            ):
+                raise LifecycleError(
+                    "validation", "seal does not commit the saved preparation identity"
+                )
+            path = repository.run_directory(run_id) / "manifest.json"
+        require_preparation_identity(root, run_id, preparation_identity)
+        return DecisionsPreparationProofV1(
+            run_id=run_id,
+            preparation_identity=preparation_identity,
+            source_manifest_sha256=run.manifest_sha256,
+            artifacts=ArtifactPaths(store=str(root), manifest=str(path)),
+        )
 
 
 def start_grouped_decisions(

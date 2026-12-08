@@ -134,6 +134,8 @@ def _command_name(args: Sequence[str]) -> str:
             ("providers", "models"),
             ("runs", "list"),
             ("runs", "prepare"),
+            ("runs", "prepare-identity"),
+            ("runs", "preparation-proof"),
             ("runs", "start"),
             ("runs", "status"),
             ("runs", "resume"),
@@ -240,7 +242,7 @@ def fail(
 ) -> None:
     invocation = _current()
     run_id, state, artifacts, data = invocation.run_id, None, {}, {}
-    if run_id is not None:
+    if run_id is not None and invocation.command != "runs preparation-proof":
         try:
             run_id, state, artifacts, data = _parts(
                 _get_run_status(run_id, store=invocation.store, control_preflight=True)
