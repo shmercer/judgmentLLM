@@ -785,7 +785,7 @@ class ExecutionSession:
         check_before_claim = isinstance(
             work.prepared, (PreparedDecisionsRequestV3, PreparedDecisionsRequestV4)
         )
-        if (check_before_claim or self.bound_start) and readiness is not None:
+        if check_before_claim and readiness is not None:
             readiness()
         with self.transaction():
             if attempt.state == "claimed":
@@ -827,6 +827,11 @@ class ExecutionSession:
         current = self.prepare_attempt(work.dependency, work.attempt_id)
         if current != work.prepared:
             raise IntegrityError("payload changed before submission")
+        if self.bound_start:
+            manifest = self.prepared.manifest
+            assert isinstance(manifest, ExecutableRunManifestV9)
+            run = self.repository.get_run(self.run_id)
+            manifest.verify_bound_start_identity(self.repository.root, run.created_at)
         if readiness is not None and not check_before_claim:
             readiness()
         artifact = None

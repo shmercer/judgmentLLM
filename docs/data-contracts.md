@@ -10,10 +10,13 @@ start. The digest is the existing executable manifest's SHA-256 and matches
 the occurrence bundle's `source_manifest_sha256`. Run status and submission
 certainty use their existing fields and semantics.
 
-Executable manifest 9 adds an optional commitment to the resolved store path
-and the reserved run's immutable creation timestamp. The rest of the seal
-commits the original file bytes, exact typed specification, route and settings,
-and the initial transport index and order.
+Executable manifest 9 adds an optional commitment to the resolved store path,
+the creation timestamp of the reserved run, and the device and file identifiers
+of the store directory and `registry.sqlite3`. Bound start rechecks the binding
+under executor ownership. Identity-preserving in-place rollback remains
+outside this check. The rest of the seal commits the original file bytes,
+exact typed specification, route and settings, and the initial transport
+index and order.
 The existing [occurrence crosswalk](#grouped-decisions-occurrence-crosswalk)
 is the public ordered schedule, including its initial attempt IDs.
 

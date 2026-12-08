@@ -38,6 +38,7 @@ def cli(
     key: str | None = "synthetic-decisions-key",
     deny_credential_lookup: bool = False,
     offline_auth: bool = False,
+    queued_schedule: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     root.mkdir(parents=True, exist_ok=True)
     env = {
@@ -67,6 +68,8 @@ def cli(
         env["DECISIONS_FIXTURE_CHOICE_CONFIDENCE"] = "1"
     elif key is not None and not offline_auth:
         env["OPENAI_API_KEY"] = key
+    if queued_schedule is not None:
+        env["DECISIONS_FIXTURE_QUEUED_SCHEDULE"] = str(queued_schedule)
     console = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )

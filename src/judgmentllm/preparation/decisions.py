@@ -828,7 +828,7 @@ def prepare_decisions_run(
                     **(
                         {
                             "bound_start_identity_sha256": bound_start_identity_digest(
-                                str(repository.root), run.created_at
+                                repository.root, run.created_at
                             )
                         }
                         if bound_start
@@ -963,6 +963,8 @@ def prepare_decisions_run(
             _checkpoint("manifest_published")
             for source in sources:
                 require_signature(Path(source.original_location), source.generation)
+            if isinstance(manifest, ExecutableRunManifestV9):
+                manifest.verify_bound_start_identity(repository.root, run.created_at)
             repository.seal_run(
                 run_id, ManifestReference(artifact=artifact), decisions_spec=spec
             )

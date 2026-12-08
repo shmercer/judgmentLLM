@@ -22,10 +22,12 @@ and `decisions`.
 Before starting, verify the version-5 occurrence bundle against the caller's
 ordered schedule and the same seal. The bundle includes all original attempts
 at zero results. Start requires the original store and seal and reopens the
-original files. A changed source, mismatched seal or moved/copied store blocks
-start before provider or credential access. Start uses the ordinary OpenAI
-Decisions credential and transport rules. It can incur provider charges for
-eligible original attempts.
+original files. The store directory and SQLite registry must be the same
+filesystem objects used for preparation, even at the original path. Bound
+dispatch checks the store identity, originals, seal and reconstructed payload
+under executor ownership before credential lookup. It uses the ordinary OpenAI
+Decisions credential and transport rules and can incur charges for eligible
+original attempts.
 
 If a start envelope is lost, inspect `runs status` using the saved identity.
 Repeat the same bound start to recover durable evidence and process any
@@ -34,6 +36,12 @@ unknown usage as applicable. There is no replacement run or new scientific
 attempt on replay. Processing exit codes remain 0 for completion, 3 for
 partial or held work, 1 for execution failure and 2 for a control validation
 error. Status is a local query and can succeed for an incomplete run.
+
+The local identity check rejects a copied store substituted at the original
+path, even when the copy has the same seal. It cannot detect an in-place
+rollback that preserves filesystem identities, such as restoring the contents
+of the original registry file or rolling back its volume. Keep the live store
+and its journal intact when reconciling an interrupted start.
 
 An existing run ID cannot be prepared again. If a preparation envelope is lost,
 query status for its seal and verify the schedule before use. An unsealed

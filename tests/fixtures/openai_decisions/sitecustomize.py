@@ -5,7 +5,7 @@ import os
 import socket
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 
@@ -147,6 +147,29 @@ def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
 
 ExecutionSession.checkpoint = checkpoint  # pyright: ignore[reportAttributeAccessIssue]
 _original_preparation_checkpoint = preparation._checkpoint  # pyright: ignore[reportPrivateUsage]
+
+if TYPE_CHECKING:
+    from judgmentllm._bulk_dispatch import BulkDispatch, BulkPermit
+    from judgmentllm.execution.session import ExecutionWork
+
+
+if _queued_schedule := os.environ.get("DECISIONS_FIXTURE_QUEUED_SCHEDULE"):
+    _queued_schedule_path = Path(_queued_schedule)
+    _original_boundary = ExecutionSession.boundary
+
+    def replace_queued_schedule(
+        self: ExecutionSession,
+        work: "ExecutionWork",
+        bulk: "BulkDispatch | None" = None,
+    ) -> "bool | BulkPermit":
+        # The worker has dequeued the sealed request but has yet to admit it.
+        document = json.loads(_queued_schedule_path.read_bytes())
+        assert document["schedule"]["seed"] == 41
+        document["schedule"]["seed"] = 42
+        _queued_schedule_path.write_text(json.dumps(document) + "\n", encoding="utf-8")
+        return _original_boundary(self, work, bulk)
+
+    ExecutionSession.boundary = replace_queued_schedule  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def preparation_checkpoint(stage: str, *args: Any) -> None:

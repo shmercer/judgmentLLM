@@ -151,6 +151,67 @@ def test_lost_forwarding_reply_stays_unknown_on_original_attempt(
     assert not (tmp_path / "unexpected-credential-lookup").exists()
 
 
+def test_pre_start_copy_cannot_replace_original_store_after_lost_response(
+    tmp_path: Path,
+) -> None:
+    config = config_for(tmp_path / "inputs", single_presentation=True)
+    store = tmp_path / "store"
+    identity = ("--run", "001", "--store", str(store))
+    prepared = prepare(tmp_path, config, *identity)
+    manifest = Path(prepared["artifacts"]["manifest"])
+    pre_start = tmp_path / "pre-start"
+    shutil.copytree(store, pre_start)
+    start = (
+        "runs",
+        "start",
+        *identity,
+        "--preparation-seal",
+        prepared["data"]["preparation"]["source_manifest_sha256"],
+    )
+    lost = cli(tmp_path, *start, crash="after_submit", offline_auth=True)
+    assert lost.returncode == 79 and not lost.stdout
+    forwarded = (tmp_path / "forwarding.jsonl").read_bytes()
+    assert len(forwarded.splitlines()) == 1
+    with ReadOnlyRepository(store) as repository:
+        original = repository.get_run("001")
+        assert [s.certainty for s in repository.iter_submissions("001")] == ["unknown"]
+    store.rename(tmp_path / "original")
+    pre_start.rename(store)
+    assert bytes_digest(manifest.read_bytes()) == original.manifest_sha256
+    with ReadOnlyRepository(store) as repository:
+        assert repository.get_run("001").created_at == original.created_at
+        assert not list(repository.iter_submissions("001"))
+
+    refusal(offline(tmp_path, *start), "execution")
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+    assert (tmp_path / "forwarding.jsonl").read_bytes() == forwarded
+
+
+def test_schedule_changed_while_queued_blocks_credentials_and_dispatch(
+    tmp_path: Path,
+) -> None:
+    config = config_for(tmp_path / "inputs", single_presentation=True)
+    identity = ("--run", "001", "--store", str(tmp_path / "store"))
+    prepared = prepare(tmp_path, config, *identity)
+    schedule = config.parent / "presentations.jsonl"
+    changed = cli(
+        tmp_path,
+        "runs",
+        "start",
+        *identity,
+        "--preparation-seal",
+        prepared["data"]["preparation"]["source_manifest_sha256"],
+        deny_credential_lookup=True,
+        queued_schedule=schedule,
+    )
+    refusal(changed, "execution")
+    assert json.loads(schedule.read_bytes())["schedule"]["seed"] == 42
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+    assert not (tmp_path / "forwarding.jsonl").exists()
+    status = control(offline(tmp_path, "runs", "status", *identity))
+    assert status["data"]["submission_certainty"]["unknown"] == 0
+
+
 def test_start_rejects_other_store_run_schedule_and_unbound_resume(
     tmp_path: Path,
 ) -> None:

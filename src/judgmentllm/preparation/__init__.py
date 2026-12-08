@@ -99,7 +99,6 @@ from judgmentllm.preparation.manifest import (
     TemplateCommitmentV3,
     TraitCommitment,
     assessment_digest,
-    bound_start_identity_digest,
     configuration_digest,
     parse_executable_manifest,
 )
@@ -839,13 +838,8 @@ def _load_manifest(
         raise PreparationError("published manifest conflicts with its immutable object")
     if not unsealed and repository.get_manifest(run_id).artifact != identity:
         raise PreparationError("published manifest conflicts with the database seal")
-    if (
-        isinstance(manifest, ExecutableRunManifestV9)
-        and manifest.bound_start_identity_sha256 is not None
-        and manifest.bound_start_identity_sha256
-        != bound_start_identity_digest(str(repository.root), run.created_at)
-    ):
-        raise PreparationError("bound Decisions preparation belongs to another store")
+    if isinstance(manifest, ExecutableRunManifestV9):
+        manifest.verify_bound_start_identity(repository.root, run.created_at)
     if isinstance(manifest, ExecutableRunManifestV15) and storage_schema != 4:
         raise PreparationError("Gemini Batch preparation requires schema 4")
     if storage_schema == 4:
