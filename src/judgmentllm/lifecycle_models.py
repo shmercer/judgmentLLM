@@ -20,7 +20,7 @@ from judgmentllm.decisions.records import (
 )
 from judgmentllm.models import ID, StrictModel
 from judgmentllm.output_commitments import SchemaSelectionV2
-from judgmentllm.persistence.models import ExecutionModel, RunState
+from judgmentllm.persistence.models import SHA256, ExecutionModel, RunState
 from judgmentllm.planning import CapabilityProfile, ValidationIssue
 
 Count = Annotated[int, Field(ge=0)]
@@ -248,6 +248,11 @@ class UsageSummary(PublicModel):
     cost: float | None = Field(default=None, ge=0)
 
 
+class DecisionsBoundPreparationV1(PublicModel):
+    preparation_version: Literal[1] = 1
+    source_manifest_sha256: SHA256
+
+
 class RunStatus(ExecutionModel):
     """Bounded persisted inspection; historical outcomes differ from tasks."""
 
@@ -284,6 +289,9 @@ class RunStatus(ExecutionModel):
         default=None, exclude_if=lambda value: value is None
     )
     decisions: DecisionsStatusV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    preparation: DecisionsBoundPreparationV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     batch: BatchDetailV1 | None = Field(

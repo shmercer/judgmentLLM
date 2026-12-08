@@ -117,6 +117,19 @@ def signature(path: Path, stream: BinaryIO | None = None) -> FileSignature:
         raise PreparationError("required source is missing or unreadable") from None
 
 
+def regular_file_identity(path: Path) -> tuple[int, int]:
+    """Read stable device and file IDs without comparing mutable file metadata."""
+    current = path.stat(follow_symlinks=False)
+    if _WINDOWS and stat.S_ISREG(current.st_mode):
+        # As with source signatures, directory-entry fallback can omit file IDs.
+        # On POSIX use stat: closing another descriptor could drop SQLite's locks.
+        with path.open("rb") as probe:
+            current = os.fstat(probe.fileno())
+    if not stat.S_ISREG(current.st_mode) or current.st_ino == 0:
+        raise PreparationError("regular file identity is unavailable")
+    return current.st_dev, current.st_ino
+
+
 def require_signature(
     path: Path, expected: FileSignature, stream: BinaryIO | None = None
 ) -> None:

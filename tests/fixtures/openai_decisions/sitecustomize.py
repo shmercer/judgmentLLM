@@ -5,7 +5,7 @@ import os
 import socket
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 
@@ -26,7 +26,7 @@ def offline_credentials(_provider: str) -> SimpleNamespace:
     return SimpleNamespace(_api_key=lambda: "offline-sdk-placeholder")
 
 
-if CHOICE_CONFIDENCE:
+if CHOICE_CONFIDENCE or os.environ.get("DECISIONS_FIXTURE_OFFLINE_AUTH") == "1":
     openai_decisions._resolve_credentials = offline_credentials  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
 
 
@@ -48,9 +48,19 @@ socket.create_connection = forbidden
 
 
 def respond(request: httpx2.Request) -> httpx2.Response:
-    with FORWARDING.open("a") as stream:
-        stream.write(json.dumps({"path": request.url.path}) + "\n")
     body = json.loads(request.content)
+    with FORWARDING.open("a") as stream:
+        stream.write(
+            json.dumps(
+                {
+                    "path": request.url.path,
+                    "question_keys": [
+                        question["name"] for question in body["questions"]
+                    ],
+                }
+            )
+            + "\n"
+        )
     answers: list[dict[str, Any]] = []
     for index, question in enumerate(body["questions"]):
         if question["type"] == "score":
@@ -115,7 +125,11 @@ def respond(request: httpx2.Request) -> httpx2.Response:
     )
 
 
-httpx2.AsyncHTTPTransport = lambda **_kwargs: httpx2.MockTransport(respond)  # type: ignore[assignment]
+def mock_transport(**_kwargs: Any) -> httpx2.MockTransport:
+    return httpx2.MockTransport(respond)
+
+
+httpx2.AsyncHTTPTransport = mock_transport  # type: ignore[assignment]
 _original_checkpoint = ExecutionSession.checkpoint
 _seen_checkpoints = 0
 
@@ -133,6 +147,29 @@ def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
 
 ExecutionSession.checkpoint = checkpoint  # pyright: ignore[reportAttributeAccessIssue]
 _original_preparation_checkpoint = preparation._checkpoint  # pyright: ignore[reportPrivateUsage]
+
+if TYPE_CHECKING:
+    from judgmentllm._bulk_dispatch import BulkDispatch, BulkPermit
+    from judgmentllm.execution.session import ExecutionWork
+
+
+if _queued_schedule := os.environ.get("DECISIONS_FIXTURE_QUEUED_SCHEDULE"):
+    _queued_schedule_path = Path(_queued_schedule)
+    _original_boundary = ExecutionSession.boundary
+
+    def replace_queued_schedule(
+        self: ExecutionSession,
+        work: "ExecutionWork",
+        bulk: "BulkDispatch | None" = None,
+    ) -> "bool | BulkPermit":
+        # The worker has dequeued the sealed request but has yet to admit it.
+        document = json.loads(_queued_schedule_path.read_bytes())
+        assert document["schedule"]["seed"] == 41
+        document["schedule"]["seed"] = 42
+        _queued_schedule_path.write_text(json.dumps(document) + "\n", encoding="utf-8")
+        return _original_boundary(self, work, bulk)
+
+    ExecutionSession.boundary = replace_queued_schedule  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def preparation_checkpoint(stage: str, *args: Any) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import stat
+from pathlib import Path
 from typing import Any, Literal, Self, cast
 
 from pydantic import (
@@ -42,7 +44,11 @@ from judgmentllm.persistence.generation import GenerationCommitment
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, ExecutionModel
 from judgmentllm.planning import CapabilityProfile
-from judgmentllm.preparation.freezing import FileSignature
+from judgmentllm.preparation.freezing import (
+    FileSignature,
+    PreparationError,
+    regular_file_identity,
+)
 from judgmentllm.preparation.index import ParsingContext
 from judgmentllm.presentation import PresentationVersion
 from judgmentllm.service_tiers import ServicePolicyV2
@@ -822,6 +828,9 @@ class ExecutableRunManifestV9(ExecutableRunManifestV8):
     )
     limits: DecisionsLimitsV2  # pyright: ignore[reportIncompatibleVariableOverride]
     production_context: OpenAIDecisionsContextV1
+    bound_start_identity_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -841,7 +850,56 @@ class ExecutableRunManifestV9(ExecutableRunManifestV8):
             != semantic_digest("decisions-context-v1", self.production_context)
         ):
             raise ValueError("production Decisions context differs from manifest")
+        if self.bound_start_identity_sha256 is not None and (
+            type(self) is not ExecutableRunManifestV9
+            or self.configuration_origin != "file"
+            or self.task_kind != "pairwise"
+            or self.pair_presentations is None
+            or self.execution.mode != "live"
+            or self.execution.request_grouping.mode != "auto"
+        ):
+            raise ValueError(
+                "bound start requires grouped live OpenAI pair presentations"
+            )
         return self
+
+    def verify_bound_start_identity(self, store: Path, run_created_at: str) -> None:
+        require_bound_start_identity(
+            store, run_created_at, self.bound_start_identity_sha256
+        )
+
+
+def require_bound_start_identity(
+    store: Path, run_created_at: str, expected: str | None
+) -> None:
+    if expected is not None and expected != bound_start_identity_digest(
+        store, run_created_at
+    ):
+        raise PreparationError(
+            "bound Decisions preparation requires its original store instance"
+        )
+
+
+def bound_start_identity_digest(store: Path, run_created_at: str) -> str:
+    """Commit filesystem identity without using metadata that SQLite writes change."""
+    try:
+        root = store.stat(follow_symlinks=False)
+        registry_identity = regular_file_identity(store / "registry.sqlite3")
+    except OSError:
+        raise PreparationError(
+            "bound Decisions store identity is unavailable"
+        ) from None
+    if not stat.S_ISDIR(root.st_mode) or root.st_ino == 0:
+        raise PreparationError("bound Decisions store identity is unavailable")
+    return semantic_digest(
+        "decisions-bound-start-identity-v2",
+        [
+            str(store),
+            run_created_at,
+            [root.st_dev, root.st_ino],
+            list(registry_identity),
+        ],
+    )
 
 
 class ExecutableRunManifestV10(ExecutableRunManifestV9):

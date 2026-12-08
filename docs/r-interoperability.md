@@ -31,6 +31,17 @@ completeness check, including when `result_high_water_mark` is zero. Match
 against the consumer's own run-bound scientific mapping before selecting
 attempts for analysis. [Grouped Decisions occurrence contract](data-contracts.md#grouped-decisions-occurrence-crosswalk)
 
+For a bound grouped OpenAI Decisions run, choose and persist the string run
+ID and absolute store before calling `runs prepare`. Check envelope version 1
+and `data$preparation$preparation_version == 1L` and retain the manifest digest.
+Match that digest and run ID in the occurrence bundle and compare the entire
+ordered schedule with the submitted design before `runs start`. Keep the
+original and presented pairs, criterion order and physical attempt IDs in the
+comparison. If the start process loses its envelope, query `runs status` and
+check the same seal. Reissuing bound start can recover the same attempts;
+unknown submissions remain unresolved. Export and join only the outcomes
+present at the bundle's cut. [Bound CLI lifecycle](cli-spec.md#grouped-openai-decisions-preparation-and-start)
+
 ## PR E Gemini Decisions
 
 The strict local Gemini test reads installed CLI JSONL, lossless CSV,
