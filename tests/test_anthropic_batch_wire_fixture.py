@@ -10,10 +10,12 @@ from anthropic import __version__ as anthropic_version
 from anthropic._base_client import AsyncAPIClient
 from anthropic.resources.messages.batches import AsyncBatches
 from anthropic_fixture import case
+from pydantic import ValidationError
 
 from judgmentllm import anthropic_batch_transport as transport
 from judgmentllm import load_run_spec, prepare_batch
 from judgmentllm.anthropic_batch_transport import AnthropicBatchWireFixture
+from judgmentllm.anthropic_transport import OutputCommitmentV5
 from judgmentllm.batch_models import AnthropicBatchShardV1
 from judgmentllm.config import ExecutionSpec, GenerationSpec, RunSpecV3
 from judgmentllm.persistence.hashing import canonical_bytes
@@ -235,6 +237,38 @@ def test_batch_wire_requires_native_format_before_sdk(
     assert raised.value.args == (
         "Anthropic Batch wire fixture requires V3 native Messages",
     )
+
+
+@pytest.mark.parametrize(
+    "explicit_reasoning", [False, True], ids=["omitted", "adaptive"]
+)
+def test_batch_output_commitment_requires_agreeing_identities(
+    tmp_path: Path, explicit_reasoning: bool
+) -> None:
+    generation = (
+        GenerationSpec(reasoning=ReasoningSpec(mode="adaptive"))
+        if explicit_reasoning
+        else None
+    )
+    spec, request = _candidate(
+        tmp_path, model="claude-haiku-5-5", generation=generation
+    )
+    output = transport._output(spec, request)  # pyright: ignore[reportPrivateUsage]
+    authority = transport.batch_authority_sha256(spec.model)
+    assert output.context_sha256 == output.selection.authority_sha256 == authority
+    assert OutputCommitmentV5.model_validate(dict(output)) == output
+
+    other = "0" * 64
+    for context, selection in ((authority, other), (other, authority)):
+        with pytest.raises(ValidationError, match="evidence_invalid"):
+            OutputCommitmentV5.model_validate(
+                dict(output)
+                | {
+                    "context_sha256": context,
+                    "selection": dict(output.selection)
+                    | {"authority_sha256": selection},
+                }
+            )
 
 
 def test_historical_v14_reconstructs_original_batch_bytes(tmp_path: Path) -> None:

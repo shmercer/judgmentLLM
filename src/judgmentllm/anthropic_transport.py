@@ -506,16 +506,20 @@ class OutputCommitmentV5(_TransportModel):
 
     @model_validator(mode="after")
     def exact_representation(self) -> OutputCommitmentV5:
+        batch_authority = (
+            batch_authority_sha256(self.scope.model)
+            if self.scope.model is not None
+            else None
+        )
+        is_batch = self.context_sha256 == batch_authority
+        if is_batch != (self.selection.authority_sha256 == batch_authority):
+            raise ValueError("Anthropic Batch output identities differ")
         verify_policy_scope(
             self.reasoning_policy,
             self.scope,
             self.service_policy,
             self.selection.requested_mechanism,
-            anthropic_batch=(
-                self.reasoning_policy is not None
-                and self.scope.model is not None
-                and self.context_sha256 == batch_authority_sha256(self.scope.model)
-            ),
+            anthropic_batch=is_batch,
         )
         raw = serialize_output_schema(self.contract)
         if (

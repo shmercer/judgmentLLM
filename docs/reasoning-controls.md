@@ -142,6 +142,8 @@ Offline V3 native-schema Batch preparation on `claude-haiku-5-5` and
 `mode: adaptive` seals `thinking.type: adaptive`. Omitted fields stay absent.
 The output commitment retains explicit intent in `ReasoningPolicyV1`. The
 sealed Batch capabilities list `adaptive` as the sole explicit mode.
+The output commitment's context and selection authority must agree on Batch
+identity before reasoning evidence is validated.
 Seals with omitted reasoning leave reasoning capability evidence absent.
 Haiku's documented default is `medium` and Sonnet's is `high`.
 The private wire probe and live Messages have separate mode contracts.
