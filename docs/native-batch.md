@@ -965,8 +965,13 @@ submission on the two exact Responses study models requires the original
 [owner approval and manifest seal](cli-spec.md#openai-responses-study-admission).
 The installed CLI reconstructs the frozen request before credential lookup and
 checks the private Linux store, one original shard, expiry, request count, upload
-bytes and explicit output-token limit per member. The output-token cap must be the
-sole explicit generation setting. The exact route, model, inputs,
+bytes and explicit output-token limit per member. Direct rubric approval also
+admits the sealed `generation.reasoning` effort and mode supported by the exact
+Responses route. Reopening uses the same capability facts as preparation and
+reconstructs the original shard before the first credential lookup. An omitted
+control stays absent, and explicit `medium` or `standard` remains part of the
+original request. Temperature and top-p are outside study approval. The exact
+route, model, inputs,
 capture and collection limits come from the seal. The existing collection caps
 are 8 MiB per source, 1 MiB per record and 128 rows per invocation, with a
 30-second invocation deadline, up to 30 wait polls and 1,024 I/O steps. These

@@ -56,6 +56,8 @@ from judgmentllm.persistence.models import (
 from judgmentllm.persistence.native_batch import fact as durable_fact
 from judgmentllm.persistence.native_batch import latest, put, read_reference
 from judgmentllm.persistence.repository import Repository
+from judgmentllm.planning import CapabilityProfile
+from judgmentllm.preparation import open_prepared_run
 from judgmentllm.preparation.batch import encode_row, members_for, reconstruct
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 from judgmentllm.providers.batch_protocol import (
@@ -225,6 +227,28 @@ class OpenAIBatchSession(BatchSession):
         except BaseException:
             self.close()
             raise
+
+    def open_sources(
+        self, spec: RunSpecification | None, use_frozen_snapshot: bool
+    ) -> None:
+        def capabilities(current: RunSpecification) -> CapabilityProfile:
+            # Check the restored direct rubric request against the same facts as preparation.
+            if self.manifest.task_kind == "rubric" and requires_study_approval(
+                self.manifest, current
+            ):
+                return self.adapter.capabilities(current)
+            return self.adapter.capabilities_for(
+                current.provider, current.endpoint, current.model
+            )
+
+        self.prepared = open_prepared_run(
+            self.run_id,
+            store=self.root,
+            spec=spec,
+            capability_resolver=capabilities,
+            owner_token=self.token,
+            use_frozen_snapshot=use_frozen_snapshot,
+        )
 
     def write_fact(self, kind: str, entity: str, model: Any) -> None:
         fact(self.repository, self.run_id, self.token, kind, entity, model)
