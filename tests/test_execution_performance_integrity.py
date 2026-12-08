@@ -424,7 +424,9 @@ def test_pairwise_session_rejects_fabricated_rubric_dependency(tmp_path: Path) -
             (),
             request_context_fingerprint(prepared.spec, template_text=prepared.template),
         )
-        dependency = _request_dependency(prepared.manifest, fabricated, response)
+        dependency = _request_dependency(
+            prepared.manifest.configuration_sha256, fabricated, response
+        )
         with pytest.raises(PreparationError):
             prepared.render(dependency)
         assert not list(prepared.repository.iter_attempts("001"))

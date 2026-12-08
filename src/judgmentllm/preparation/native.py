@@ -177,7 +177,9 @@ def preseal_transports(
                 raise PreparationError("invalid pair dependency")
             if right is not None and not isinstance(right, ResponseItem):
                 raise PreparationError("invalid pair dependency")
-            dependency = _request_dependency(manifest, planned, record, left, right)
+            dependency = _request_dependency(
+                manifest.configuration_sha256, planned, record, left, right
+            )
             attempt_id = stable_id("attempt", manifest.run_id, planned.request_uid, 1)
             identity = physical_identity(
                 manifest.run_id, planned.request_uid, attempt_id

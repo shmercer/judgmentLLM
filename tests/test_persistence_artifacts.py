@@ -11,7 +11,11 @@ import pytest
 from judgmentllm.persistence import artifacts
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
-from judgmentllm.persistence.models import ArtifactIntegrityError, PersistenceError
+from judgmentllm.persistence.models import (
+    ArtifactIdentity,
+    ArtifactIntegrityError,
+    PersistenceError,
+)
 
 
 def test_publish_reopen_read_and_reuse_exact_bytes(tmp_path: Path) -> None:
@@ -239,13 +243,24 @@ def test_change_between_verify_and_read_is_detected(
 ) -> None:
     store = ArtifactStore(tmp_path)
     identity = store.put(b"original")
+    verify = store.verify
+    target = verify(identity)
+    assert target is not None and store.read(identity) == b"original"
+    changes: list[Path] = []
 
-    def changed(_: Path) -> bytes:
-        return b"changed"
+    def change_after_verify(checked: ArtifactIdentity) -> Path | None:
+        path = verify(checked)
+        if checked == identity:
+            assert path is not None and path == target
+            # A same-length replacement requires the digest check to catch it.
+            assert path.write_bytes(b"modified") == identity.byte_length
+            changes.append(path)
+        return path
 
-    monkeypatch.setattr(Path, "read_bytes", changed)
-    with pytest.raises(ArtifactIntegrityError, match="changed"):
+    monkeypatch.setattr(store, "verify", change_after_verify)
+    with pytest.raises(ArtifactIntegrityError, match="changed while being read"):
         store.read(identity)
+    assert changes == [target] and target.read_bytes() == b"modified"
 
 
 def test_disappearance_between_verify_and_read_is_detected(
@@ -253,14 +268,26 @@ def test_disappearance_between_verify_and_read_is_detected(
 ) -> None:
     store = ArtifactStore(tmp_path)
     identity = store.put(b"original")
+    verify = store.verify
+    target = verify(identity)
+    assert target is not None and store.read(identity) == b"original"
+    removals: list[Path] = []
 
-    def unavailable(_: Path) -> bytes:
-        raise OSError("private-sentinel")
+    def remove_after_verify(checked: ArtifactIdentity) -> Path | None:
+        path = verify(checked)
+        if checked == identity:
+            assert path is not None and path == target
+            path.unlink()
+            removals.append(path)
+        return path
 
-    monkeypatch.setattr(Path, "read_bytes", unavailable)
+    monkeypatch.setattr(store, "verify", remove_after_verify)
     with pytest.raises(ArtifactIntegrityError, match="unreadable") as error:
         store.read(identity)
-    assert "private-sentinel" not in str(error.value)
+    assert removals == [target] and not target.exists()
+    cause = error.value.__context__
+    assert isinstance(cause, FileNotFoundError) and cause.filename == str(target)
+    assert str(error.value) == "retained artifact is missing or unreadable"
 
 
 def test_cleanup_failure_is_safe_and_published_object_is_complete(

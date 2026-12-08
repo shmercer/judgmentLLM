@@ -10,7 +10,7 @@ from contextlib import ExitStack
 from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import Any, Literal, get_args
+from typing import IO, Any, Literal, get_args
 
 import pytest
 from pydantic import BaseModel
@@ -45,6 +45,7 @@ from judgmentllm.persistence.hashing import (
     semantic_digest,
 )
 from judgmentllm.persistence.models import (
+    ArtifactIdentity,
     ArtifactIntegrityError,
     IntegrityError,
     NotFoundError,
@@ -1327,6 +1328,7 @@ def test_v12_named_audit_requires_original_seal_and_retained_companions(
 ) -> None:
     root, run_id, metadata = _pr2_store(tmp_path)
     bundle_object: Path | None = None
+    bundle_identity: ArtifactIdentity | None = None
     with (
         ReadOnlyRepository(root, preserve_files=True)
         if damage == "missing-at-read"
@@ -1340,11 +1342,11 @@ def test_v12_named_audit_requires_original_seal_and_retained_companions(
         fields = bundle.model_dump(mode="json")
         last = fields["files"][-1]
         if damage == "missing-at-read":
-            identity = repository.get_artifact(
+            bundle_identity = repository.get_artifact(
                 run_id, bytes_digest(canonical_bytes(bundle))
             )
-            assert identity.relative_path is not None
-            bundle_object = store.root / identity.relative_path
+            assert bundle_identity.relative_path is not None
+            bundle_object = store.root / bundle_identity.relative_path
         elif damage == "missing":
             path.unlink()
         elif damage == "damage":
@@ -1383,22 +1385,37 @@ def test_v12_named_audit_requires_original_seal_and_retained_companions(
             if path.is_file()
         }
 
-    materializing_reads = 0
-    read_bytes = Path.read_bytes
+    object_opens = 0
+    missing = FileNotFoundError("private-bundle-open-sentinel")
+    read = ArtifactStore.read
+    path_open = Path.open
 
-    def read_bundle_object(path: Path) -> bytes:
-        nonlocal materializing_reads
-        if path == bundle_object:
-            materializing_reads += 1
-            if materializing_reads == 1:
-                raise FileNotFoundError
-        return read_bytes(path)
+    def open_bundle_object(
+        path: Path, mode: str = "r", *args: Any, **kwargs: Any
+    ) -> IO[Any]:
+        nonlocal object_opens
+        if path == bundle_object and mode == "rb":
+            object_opens += 1
+            if object_opens == 2:
+                raise missing
+        return path_open(path, mode, *args, **kwargs)
+
+    def read_bundle_object(current: ArtifactStore, checked: ArtifactIdentity) -> bytes:
+        if current.root != store.root or checked != bundle_identity:
+            return read(current, checked)
+        # Arm only inside the registered object's read. Named-reference
+        # validation separately verifies the same object before reaching here.
+        with monkeypatch.context() as reopening:
+            reopening.setattr(Path, "open", open_bundle_object)
+            return read(current, checked)
 
     before = snapshot()
     with monkeypatch.context() as inspection:
         writes = _block_v12_writes(inspection)
         if bundle_object is not None:
-            inspection.setattr(Path, "read_bytes", read_bundle_object)
+            reopened = export_batch_provenance(store.root, bundle_id=bundle_id)
+            assert reopened.manifest == bundle
+            inspection.setattr(ArtifactStore, "read", read_bundle_object)
         with pytest.raises(LifecycleError) as rejected:
             export_batch_provenance(store.root, bundle_id=bundle_id)
     failure = _v12_rejection(rejected.value)
@@ -1407,9 +1424,10 @@ def test_v12_named_audit_requires_original_seal_and_retained_companions(
     else:
         assert reason in str(failure)
     if bundle_object is not None:
-        assert materializing_reads == 1
+        assert object_opens == 2
         assert isinstance(failure, ArtifactIntegrityError)
-        assert isinstance(failure.__context__, FileNotFoundError)
+        assert failure.__context__ is missing
+        assert str(failure) == reason
     assert writes == [] and snapshot() == before
 
 

@@ -2,55 +2,89 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
+from io import BytesIO
 from itertools import chain
 from pathlib import Path
 from typing import Literal, cast
 
 from pydantic import Field
 
+from judgmentllm.cache_policy import OPENAI_CACHE_MECHANISM
 from judgmentllm.config import (
     RunSpecification,
     RunSpecV3,
     RunSpecV4,
     _load_run_spec,  # pyright: ignore[reportPrivateUsage]
+    parse_document,
     parse_json,
     read_document,
 )
 from judgmentllm.decisions.records import QuestionCommitmentV1
 from judgmentllm.lifecycle_models import LifecycleError
-from judgmentllm.models import StrictModel, VersionedModel
+from judgmentllm.models import ResponseItem, StrictModel, VersionedModel
+from judgmentllm.output_commitments import WireByteLimitError, ordered_json_bytes
+from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, IntegrityError
-from judgmentllm.planning import AssessmentTask, CapabilityProfile
+from judgmentllm.planning import (
+    AssessmentTask,
+    CapabilityProfile,
+    plan_record,
+    plan_run,
+    stable_id,
+)
+from judgmentllm.preparation.batch import initial_batch_member_ids
 from judgmentllm.preparation.decisions import (
     DecisionsPreparedRun,
     prepare_decisions_run,
 )
-from judgmentllm.preparation.session import PreparedRun, RequestDependency
+from judgmentllm.preparation.freezing import FileSignature, require_signature, signature
+from judgmentllm.preparation.index import iter_records
+from judgmentllm.preparation.manifest import configuration_digest
+from judgmentllm.preparation.session import (
+    PreparedRun,
+    RequestDependency,
+    _request_dependency,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.presentation import ESSAY_ALIASES
+from judgmentllm.prompts import PromptError, validate_prompt_template
 from judgmentllm.providers.protocol import ProviderError
 
 _PREVIEW_RUN_ID = "preview"
 _PREVIEW_BYTE_LIMIT = 16 * 1024 * 1024
-_DECISIONS_ROUTES = {
+_TERRA_SOURCE_LIMIT = 1024 * 1024
+_TERRA_RENDER_LIMIT = 16 * 1024 * 1024
+_TERRA_ARTIFACT_LIMIT = 16 * 1024 * 1024
+_TERRA_SCHEMA_LIMIT = 1024 * 1024
+_PRIVACY_CHAR_LIMIT = 16 * 1024 * 1024
+_UNSUPPORTED_ROUTE = (
+    "Prepared request preview supports production V4 Decisions and V3 Terra "
+    "Responses native Batch rubric scoring with native output, cache OFF, "
+    "and built-in or simple templates."
+)
+_DECISIONS_ROUTES = (
     ("openai", "decisions"),
     ("typesafe", "systemone"),
     ("gemini", "decisions"),
-}
+)
 _PATH_START = r"""\s"'`“”‘’„‚‟‛«»‹›「」『』<>=({\["""
 _PRIVATE_TEXT = re.compile(
     r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9_-]+|"
     r"(?:AKIA|ASIA)[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|"
     r"xox[baprs]-[A-Za-z0-9-]+|PROHIBITED_[A-Z_]+|"
     r"(?i:\bBearer\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
-    r"\b(?:[A-Z0-9]+[_-])*(?:api[_ -]?key|authorization|password|"
+    # Test the field suffix directly at a word boundary or underscore. A
+    # repeated prefix here rescans overlapping tails of ordinary compound words.
+    r"(?:\b|(?<=_))(?:api[_ -]?key|authorization|password|"
     r"(?:access|refresh)[_ -]?token|client[_ -]?secret)"
     r"""["']?\s*[:=]\s*["']?[^\s"']+|\bfile:/)|"""
-    rf"""(?:^|[{_PATH_START}])(?:[A-Za-z]:[\\/]|\\\\|//|~[\\/]|\.{{1,2}}[\\/])[^\s"'<>]+|"""
+    rf"""(?:^|[:{_PATH_START}])(?:[A-Za-z]:[\\/]|\\\\)[^\s"'<>]+|"""
+    rf"""(?:^|[{_PATH_START}])(?://|~[\\/]|\.{{1,2}}[\\/])[^\s"'<>]+|"""
     rf"""(?:^|[:{_PATH_START}])/(?!/)[^\s"'<>]+"""
 )
 _SECRET_FIELD = re.compile(
@@ -62,19 +96,22 @@ _SECRET_FIELD = re.compile(
 
 def private_preview_content(value: object) -> bool:
     """Screen offline display values without resolving credentials or paths."""
-    if isinstance(value, str):
-        return _PRIVATE_TEXT.search(value) is not None
-    if isinstance(value, dict):
-        return any(
-            (isinstance(key, str) and _SECRET_FIELD.fullmatch(key) is not None)
-            or private_preview_content(key)
-            or private_preview_content(item)
-            for key, item in cast(dict[object, object], value).items()
-        )
-    if isinstance(value, (list, tuple)):
-        return any(
-            private_preview_content(item) for item in cast(tuple[object, ...], value)
-        )
+    remaining = _PRIVACY_CHAR_LIMIT
+    pending = [value]
+    while pending:
+        value = pending.pop()
+        remaining -= 1 + (len(value) if isinstance(value, str) else 0)
+        if remaining < 0:
+            return True
+        if isinstance(value, str) and _PRIVATE_TEXT.search(value) is not None:
+            return True
+        if isinstance(value, dict):
+            for key, item in cast(dict[object, object], value).items():
+                if isinstance(key, str) and _SECRET_FIELD.fullmatch(key) is not None:
+                    return True
+                pending.extend((key, item))
+        elif isinstance(value, (list, tuple)):
+            pending.extend(cast(tuple[object, ...], value))
     return False
 
 
@@ -93,6 +130,14 @@ class DecisionsPreviewPartition(StrictModel):
     choice_aliases: tuple[str, str] | None
 
 
+class BatchPreviewMember(StrictModel):
+    shard_id: str
+    member_key: SHA256
+    position: int = Field(ge=0)
+    row_sha256: SHA256
+    row_bytes: int = Field(gt=0)
+
+
 class PreparedRequestEntry(StrictModel):
     request_uid: str
     attempt_id: str
@@ -106,9 +151,12 @@ class PreparedRequestEntry(StrictModel):
     prompt: ByteCommitment
     payload: ByteCommitment
     payload_text: str = Field(repr=False)
-    output_format: Literal["native_questions"] = "native_questions"
-    batch_member: None = None
-    decisions: DecisionsPreviewPartition
+    output_format: Literal["native_questions", "native_json_schema"]
+    batch_member: BatchPreviewMember | None
+    decisions: DecisionsPreviewPartition | None
+    prompt_text: str | None = Field(
+        default=None, repr=False, exclude_if=lambda value: value is None
+    )
 
 
 class PreparedRequestPreviewV1(VersionedModel):
@@ -149,6 +197,10 @@ class _Withheld(Exception):
     pass
 
 
+class _PreviewLimitError(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class _SelectedArtifacts:
     entry: PreparedRequestEntry
@@ -161,11 +213,12 @@ def _entry(
     *,
     attempt_id: str,
     membership_sha256: str,
-    prompt: ArtifactIdentity,
-    payload: ArtifactIdentity,
-    decisions: DecisionsPreviewPartition,
-) -> _SelectedArtifacts:
-    entry = PreparedRequestEntry(
+    prompt: ByteCommitment,
+    payload: ByteCommitment,
+    decisions: DecisionsPreviewPartition | None = None,
+    batch_member: BatchPreviewMember | None = None,
+) -> PreparedRequestEntry:
+    return PreparedRequestEntry(
         request_uid=dependency.request.request_uid,
         attempt_id=attempt_id,
         dependency_sha256=dependency.dependency_sha256,
@@ -175,12 +228,16 @@ def _entry(
         right_response_sha256=dependency.right_sha256,
         tasks=dependency.request.tasks,
         exemplar_ids=dependency.request.exemplar_ids,
-        prompt=ByteCommitment(sha256=prompt.sha256, byte_length=prompt.byte_length),
-        payload=ByteCommitment(sha256=payload.sha256, byte_length=payload.byte_length),
+        prompt=prompt,
+        payload=payload,
         payload_text="",
+        output_format=(
+            "native_questions" if batch_member is None else "native_json_schema"
+        ),
         decisions=decisions,
+        batch_member=batch_member,
+        prompt_text=None if batch_member is None else "",
     )
-    return _SelectedArtifacts(entry, prompt, payload)
 
 
 def _read_entry(
@@ -220,12 +277,14 @@ def _decisions_entries(
             raise IntegrityError(
                 "prepared artifacts differ from the Decisions commitment"
             )
-        yield _entry(
+        entry = _entry(
             dependency,
             attempt_id=first.attempt_id,
             membership_sha256=receipt.membership_sha256,
-            prompt=prompt,
-            payload=payload,
+            prompt=ByteCommitment(sha256=prompt.sha256, byte_length=prompt.byte_length),
+            payload=ByteCommitment(
+                sha256=payload.sha256, byte_length=payload.byte_length
+            ),
             decisions=DecisionsPreviewPartition(
                 commitment_version=receipt.decisions_commitment_version,
                 commitment_sha256=receipt.commitment_sha256,
@@ -241,6 +300,7 @@ def _decisions_entries(
                 else None,
             ),
         )
+        yield _SelectedArtifacts(entry, prompt, payload)
 
 
 def is_gemini_developer_batch(spec: RunSpecification) -> bool:
@@ -274,6 +334,309 @@ def prepare_preview_run(
         raise
 
 
+_REPORT_LIMIT = (
+    "Prepared preview exceeds the 16 MiB report read and output budget. "
+    "For a rubric item, narrow the selection with --trait. If one request "
+    "exceeds the budget, use a smaller request group or input."
+)
+_BATCH_LIMIT = "Prepared preview exceeds the 16 MiB Batch artifact budget."
+
+
+def _read_source(path: Path, limit: int, sources: dict[Path, FileSignature]) -> bytes:
+    try:
+        if path.stat().st_size > limit:
+            raise _PreviewLimitError("Source exceeds its byte bound.")
+        expected = signature(path)
+        if expected.size > limit:
+            raise _PreviewLimitError("Source exceeds its byte bound.")
+        with path.open("rb") as stream:
+            require_signature(path, expected, stream)
+            data = stream.read(expected.size + 1)
+            require_signature(path, expected, stream)
+    except OSError:
+        raise ValueError("Required preview source is unavailable.") from None
+    if len(data) != expected.size:
+        raise IntegrityError("Source size differs from its inspected bytes.")
+    if sources.setdefault(path, expected) != expected:
+        raise IntegrityError("Preview source changed during inspection.")
+    return data
+
+
+def _report(spec: RunSpecification, protocol: str) -> PreparedRequestPreviewV1:
+    return PreparedRequestPreviewV1(
+        availability="exact",
+        preparation_run_id=_PREVIEW_RUN_ID,
+        provider=spec.provider,
+        endpoint=spec.endpoint,
+        model=spec.model,
+        mode=spec.execution.mode,
+        task_kind=spec.task_kind,
+        wire_format=protocol,
+    )
+
+
+def _bound_terra_schemas(spec: RunSpecV3, groups: tuple[tuple[str, ...], ...]) -> None:
+    assert spec.rubric is not None
+    traits = {trait.trait_id: trait for trait in spec.rubric.traits}
+    for group in groups:
+        # The neutral rubric schema has one fixed root and one fixed object
+        # per score alternative. Trait IDs occur at most twice and each level
+        # label occurs once. JSON escapes use at most six bytes per UTF-8 byte.
+        size = 512
+        for trait_id in group:
+            size += 512 + 12 * len(trait_id.encode("utf-8"))
+            for level in traits[trait_id].levels:
+                size += 3 + 6 * len(level.label.encode("utf-8"))
+                if size > _TERRA_SCHEMA_LIMIT:
+                    raise _PreviewLimitError(
+                        "Terra preview exceeds its 1 MiB neutral schema byte allowance."
+                    )
+
+
+def _terra_preview(
+    spec: RunSpecV3,
+    source_bytes: int,
+    sources: dict[Path, FileSignature],
+    item_id: str,
+    trait_id: str | None,
+) -> PreparedRequestPreviewV1:
+    from judgmentllm.openai_batch_transport import (
+        batch_context,
+        compile_request,
+        render_request,
+        row_framing,
+    )
+    from judgmentllm.providers.openai import OpenAIReadinessError
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+    context = batch_context(spec)
+    adapter = OpenAIBatchAdapter(context)
+    try:
+        adapter.validate(spec)
+    except OpenAIReadinessError:
+        raise LifecycleError(
+            "unsupported_capability",
+            "Terra prepared preview requires the installed OpenAI SDK 3.42.1.",
+        ) from None
+
+    # Configuration paths participate in the dependency digest. They are never
+    # screened as assessment content, returned, or written to a preview store.
+    content = spec.model_dump(
+        mode="json", exclude={"input": True, "output_path": True, "prompt": {"file"}}
+    )
+    template = None
+    if spec.prompt.file is not None:
+        raw = _read_source(spec.prompt.file, source_bytes, sources)
+        source_bytes -= len(raw)
+        template = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    if private_preview_content(content) or private_preview_content(template):
+        raise _Withheld
+
+    profile = adapter.capabilities(spec)
+    plan = plan_run(spec, capabilities=profile)
+    _bound_terra_schemas(spec, plan.trait_groups)
+    assert spec.rubric is not None
+    max_records = min(
+        min(64, context.limits.max_members) // len(plan.trait_groups),
+        768 // len(spec.rubric.traits),
+    )
+    responses: dict[str, ResponseItem] = {}
+    with BytesIO(_read_source(spec.input.path, source_bytes, sources)) as stream:
+        for located in iter_records(stream, spec.input, kind="response"):
+            if len(responses) >= max_records:
+                raise _PreviewLimitError(
+                    "Prepared preview allows up to 64 requests and 768 rubric tasks."
+                )
+            record = located.record
+            assert isinstance(record, ResponseItem)
+            if private_preview_content(record.model_dump(mode="json")):
+                raise _Withheld
+            if record.item_id in responses:
+                raise ValueError("Duplicate response ID.")
+            responses[record.item_id] = record
+
+    for group in plan.trait_groups:
+        validate_prompt_template(
+            presentation_version=2,
+            renderer_version=2,
+            kind="rubric",
+            trait_ids=group,
+            exemplar_ids=plan.exemplar_ids,
+            preset=spec.prompt.preset,
+            template=template,
+            advanced=spec.prompt.advanced,
+            explanations=spec.execution.explanations,
+            allow_ties=spec.allow_ties,
+            limits=spec.prompt.limits,
+        )
+    if item_id not in responses or (
+        trait_id is not None
+        and not any(trait_id in group for group in plan.trait_groups)
+    ):
+        raise LifecycleError(
+            "not_found", "Selection is absent from prepared membership."
+        )
+
+    def lookup(kind: Literal["response", "pair"], identifier: str) -> ResponseItem:
+        if kind != "response":
+            raise IntegrityError("Terra preview received a non-rubric lookup.")
+        return responses[identifier]
+
+    report = _report(spec, context.protocol)
+    report_remaining = (
+        _PREVIEW_BYTE_LIMIT - 1024 - len(json.dumps(report.model_dump(mode="json")))
+    )
+    remaining = min(_TERRA_ARTIFACT_LIMIT, context.limits.max_input_bytes)
+    # The complete admitted plan fits the first shard by both bytes and count.
+    # Use the same identity and framing as Batch preparation without creating a store.
+    shard_id = stable_id("native-batch-shard", _PREVIEW_RUN_ID, 0)
+    config_digest = configuration_digest(spec)
+    requests = chain.from_iterable(
+        plan_record(spec, record, template_text=template, capabilities=profile)
+        for record in responses.values()
+    )
+    entries: list[PreparedRequestEntry] = []
+    for position, request in enumerate(requests):
+        assert request.response is not None
+        selected = (
+            spec.capture == "full"
+            and request.response.item_id == item_id
+            and (trait_id is None or trait_id in request.trait_ids)
+        )
+        if selected:
+            # Charge the variable arrays without serializing the repeated
+            # item ID. Each rubric task has under 256 fixed JSON bytes,
+            # including its generated task ID, quotes, and separator.
+            report_remaining -= len(request.tasks) * (
+                256 + 6 * len(item_id.encode("utf-8"))
+            )
+            report_remaining -= 6 * sum(
+                len(identifier.encode("utf-8")) for identifier in request.trait_ids
+            )
+            report_remaining -= sum(
+                4 + 6 * len(identifier.encode("utf-8"))
+                for identifier in request.exemplar_ids
+            )
+            if report_remaining < 0:
+                raise _PreviewLimitError(_REPORT_LIMIT)
+        attempt_id, key = initial_batch_member_ids(_PREVIEW_RUN_ID, request.request_uid)
+        prefix, suffix = row_framing(key, context.endpoint)
+        framing_bytes = len(prefix) + len(suffix)
+        # Even before escaping, the prompt contributes once on its own and
+        # twice in the body and row. Preserve the configured renderer limit too.
+        prompt_limit = min(
+            spec.prompt.limits.max_output_bytes, (remaining - framing_bytes) // 3
+        )
+        if prompt_limit <= 0:
+            raise _PreviewLimitError(_BATCH_LIMIT)
+        limits = spec.prompt.limits.model_copy(
+            update={"max_output_bytes": prompt_limit}
+        )
+        render_spec = spec.model_copy(
+            update={"prompt": spec.prompt.model_copy(update={"limits": limits})}
+        )
+        try:
+            rendered = render_request(render_spec, template, request, lookup)
+        except PromptError:
+            raise LifecycleError(
+                "validation",
+                "Terra preview could not render within its prompt and Batch byte limits.",
+            ) from None
+        if private_preview_content(rendered.text):
+            raise _Withheld
+        prompt_raw = rendered.text.encode("utf-8")
+        prompt_bytes = len(prompt_raw)
+        payload_limit = (remaining - framing_bytes - prompt_bytes) // 2
+        dependency = _request_dependency(config_digest, request, request.response)
+        entry = None
+        limit_message = _BATCH_LIMIT
+        if selected:
+            # Digests have fixed widths. Reserve up to eight digits for both
+            # unknown wire sizes before compiling the selected body.
+            pending = ByteCommitment(sha256="0" * 64, byte_length=16_777_216)
+            entry = _entry(
+                dependency,
+                attempt_id=attempt_id,
+                membership_sha256=semantic_digest(
+                    "attempt-membership", [task.task_id for task in request.tasks]
+                ),
+                prompt=ByteCommitment(
+                    sha256=bytes_digest(prompt_raw),
+                    byte_length=prompt_bytes,
+                ),
+                payload=pending,
+                batch_member=BatchPreviewMember(
+                    shard_id=shard_id,
+                    member_key=key,
+                    position=position,
+                    row_sha256=pending.sha256,
+                    row_bytes=pending.byte_length,
+                ),
+            )
+            fixed_metadata = entry.model_dump(
+                mode="json", exclude={"tasks", "exemplar_ids"}
+            )
+            report_remaining -= (
+                1
+                + len(', "tasks": [], "exemplar_ids": []')
+                + len(json.dumps(fixed_metadata))
+            )
+            report_remaining -= 8 * prompt_bytes
+            if report_remaining // 8 < payload_limit:
+                payload_limit = report_remaining // 8
+                limit_message = _REPORT_LIMIT
+
+        # Check the escaped prompt in small pieces before the encoder can
+        # materialize a full JSON string token for it.
+        escaped_room = payload_limit - 2
+        for start in range(0, len(rendered.text), 4096):
+            escaped_room -= (
+                len(ordered_json_bytes(rendered.text[start : start + 4096])) - 2
+            )
+            if escaped_room < 0:
+                raise _PreviewLimitError(limit_message)
+        try:
+            wire = compile_request(
+                spec, dependency, rendered, payload_byte_limit=payload_limit
+            )
+        except WireByteLimitError:
+            raise _PreviewLimitError(limit_message) from None
+        payload_bytes = len(wire.payload)
+        remaining -= prompt_bytes + 2 * payload_bytes + framing_bytes
+        if entry is None:
+            continue
+        report_remaining -= 8 * payload_bytes
+        payload_text = wire.payload.decode("utf-8")
+        if private_preview_content(parse_json(payload_text)):
+            raise _Withheld
+        assert entry.batch_member is not None
+        row_digest = hashlib.sha256(prefix)
+        row_digest.update(wire.payload)
+        row_digest.update(suffix)
+        entries.append(
+            entry.model_copy(
+                update={
+                    "prompt_text": rendered.text,
+                    "payload_text": payload_text,
+                    "payload": ByteCommitment(
+                        sha256=wire.payload_sha256, byte_length=payload_bytes
+                    ),
+                    "batch_member": entry.batch_member.model_copy(
+                        update={
+                            "row_bytes": framing_bytes + payload_bytes,
+                            "row_sha256": row_digest.hexdigest(),
+                        }
+                    ),
+                }
+            )
+        )
+    for path, generation in sources.items():
+        require_signature(path, generation)
+    if spec.capture == "minimal":
+        return PreparedRequestPreviewV1(availability="minimal_capture")
+    return report.model_copy(update={"requests": tuple(entries)})
+
+
 def _bounded_artifacts(
     report: PreparedRequestPreviewV1, entries: Iterator[_SelectedArtifacts]
 ) -> list[_SelectedArtifacts]:
@@ -289,14 +652,119 @@ def _bounded_artifacts(
             + 8 * artifacts.payload.byte_length
         )
         if used > _PREVIEW_BYTE_LIMIT:
-            raise LifecycleError(
-                "validation",
-                "Prepared preview exceeds the 16 MiB report read and output budget. "
-                "For a rubric item, narrow the selection with --trait. If one "
-                "request exceeds the budget, use a smaller request group or input.",
-            )
+            raise _PreviewLimitError(_REPORT_LIMIT)
         selected.append(artifacts)
     return selected
+
+
+def _root_scope(document: object) -> Literal["terra", "decisions"]:
+    if not isinstance(document, dict):
+        raise ValueError("Prepared preview configuration must contain a mapping.")
+    fields = cast(dict[str, object], document)
+    execution = fields.get("execution", {})
+    if not isinstance(execution, dict):
+        raise ValueError("execution must contain a mapping.")
+    execution = cast(dict[str, object], execution)
+    mode = execution.get("mode", "live")
+    route = (fields.get("provider"), fields.get("endpoint"))
+    version = fields.get("schema_version")
+    if mode == "batch_native" and route[0] == "gemini":
+        raise LifecycleError(
+            "unsupported_capability",
+            "Gemini Developer Batch prepared inspection is disabled because "
+            "full Batch verification has no preview read bound. "
+            "Use the rendered templates preview for the prompt.",
+        )
+    if type(version) is int and version == 4 and route in _DECISIONS_ROUTES:
+        if mode in ("live", "bulk_live"):
+            return "decisions"
+        raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
+    if (
+        type(version) is not int
+        or version != 3
+        or route != ("openai", "responses")
+        or mode != "batch_native"
+        or fields.get("model") != "gpt-6.1-terra"
+        or fields.get("task_kind") != "rubric"
+    ):
+        raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
+
+    prompt = fields.get("prompt")
+    if not isinstance(prompt, dict):
+        raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
+    prompt = cast(dict[str, object], prompt)
+    if (
+        prompt.get("structured_output") != "native"
+        or prompt.get("native_mechanism") != OPENAI_CACHE_MECHANISM
+        or prompt.get("advanced", False) is not False
+        or prompt.get("cache_breakpoints") is not None
+        or execution.get("cache_policy") not in (None, "off")
+        or execution.get("tier") is not None
+        or execution.get("bulk_limits") is not None
+    ):
+        raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
+    limits = prompt.get("limits")
+    if isinstance(limits, dict):
+        maximum = cast(dict[str, object], limits).get("max_output_bytes")
+        if type(maximum) is int and maximum > _TERRA_RENDER_LIMIT:
+            raise _PreviewLimitError(
+                "Terra preview requires prompt.limits.max_output_bytes at most 16 MiB."
+            )
+    return "terra"
+
+
+def _preview_spec(
+    origin: Path, sources: dict[Path, FileSignature]
+) -> tuple[RunSpecV3 | RunSpecV4, int]:
+    root = _read_source(origin, _PREVIEW_BYTE_LIMIT, sources)
+    document = parse_document(
+        root.decode("utf-8"), origin, max_yaml_expansion=_PREVIEW_BYTE_LIMIT
+    )
+    scope = _root_scope(document)
+    remaining = _TERRA_SOURCE_LIMIT - len(root)
+    if scope == "terra" and remaining < 0:
+        raise _PreviewLimitError("Source exceeds its byte bound.")
+
+    def read_config(path: Path) -> object:
+        nonlocal remaining
+        if path == origin:
+            return document
+        if scope == "decisions":
+            return read_document(path)
+        limit = remaining
+        content = _read_source(path, limit, sources)
+        remaining -= len(content)
+        return parse_document(content.decode("utf-8"), path, max_yaml_expansion=limit)
+
+    spec = _load_run_spec(origin, document_reader=read_config)
+    assert isinstance(spec, (RunSpecV3, RunSpecV4))
+    return spec, remaining
+
+
+def _inspect_decisions(
+    prepared: DecisionsPreparedRun,
+    item_id: str | None,
+    trait_id: str | None,
+    pair_uid: str | None,
+) -> PreparedRequestPreviewV1:
+    selection = _selected(prepared, item_id, trait_id, pair_uid)
+    first = next(selection, None)
+    if first is None:
+        raise LifecycleError(
+            "not_found", "Selection is absent from prepared membership."
+        )
+    if prepared.manifest.capture == "minimal":
+        return PreparedRequestPreviewV1(availability="minimal_capture")
+    report = _report(prepared.spec, prepared.context().protocol)
+    entries = _decisions_entries(prepared, chain((first,), selection))
+    artifacts = _bounded_artifacts(report, entries)
+    if private_preview_content(report.model_dump()) or any(
+        private_preview_content(a.entry.model_dump()) for a in artifacts
+    ):
+        raise _Withheld
+    return report.model_copy(
+        update={"requests": tuple(_read_entry(prepared, a) for a in artifacts)}
+    )
 
 
 def preview_prepared_request(
@@ -307,39 +775,27 @@ def preview_prepared_request(
     pair_uid: str | None = None,
 ) -> PreparedRequestPreviewV1:
     """Prepare in a disposable store and expose selected screened artifacts."""
-    origin = config.resolve()
-
-    def read_config(path: Path) -> object:
-        document = read_document(path)
-        if not isinstance(document, dict):
-            return document
-        fields = cast(dict[object, object], document)
-        execution = fields.get("execution")
-        if (
-            path == origin
-            and fields.get("provider") == "gemini"
-            and isinstance(execution, dict)
-            and cast(dict[object, object], execution).get("mode") == "batch_native"
-        ):
-            # The shared preparer reads and verifies the entire Batch. Stop
-            # here, before even following the root configuration's references.
-            raise LifecycleError(
-                "unsupported_capability",
-                "Gemini Developer Batch prepared inspection is disabled because "
-                "full Batch verification has no preview read bound. "
-                "Use the rendered templates preview for the prompt.",
-            )
-        return fields
-
-    spec = _load_run_spec(origin, document_reader=read_config)
-    if not (
-        isinstance(spec, RunSpecV4)
-        and (spec.provider, spec.endpoint) in _DECISIONS_ROUTES
-    ):
+    try:
+        return _preview(config, item_id, trait_id, pair_uid)
+    except _Withheld:
+        return PreparedRequestPreviewV1(availability="withheld")
+    except _PreviewLimitError as error:
+        raise LifecycleError("validation", str(error)) from None
+    except RecursionError:
         raise LifecycleError(
-            "unsupported_capability",
-            "Prepared request preview is available for production V4 Decisions.",
-        )
+            "validation", "Prepared preview input is too deeply nested."
+        ) from None
+    except IntegrityError:
+        raise LifecycleError(
+            "validation", "Local preparation or artifact verification failed."
+        ) from None
+
+
+def _preview(
+    config: Path, item_id: str | None, trait_id: str | None, pair_uid: str | None
+) -> PreparedRequestPreviewV1:
+    sources: dict[Path, FileSignature] = {}
+    spec, source_bytes = _preview_spec(config.resolve(), sources)
     if (
         spec.task_kind == "rubric"
         and (item_id is None or pair_uid is not None)
@@ -347,46 +803,12 @@ def preview_prepared_request(
         and (pair_uid is None or item_id is not None)
     ):
         raise ValueError("select item_id for rubric or an exact pair_uid for pairwise")
-    try:
-        with tempfile.TemporaryDirectory(
-            prefix="judgmentllm-prepared-preview-"
-        ) as temporary:
-            prepared = prepare_preview_run(spec, store=temporary)
-            with prepared:
-                selection = _selected(prepared, item_id, trait_id, pair_uid)
-                first = next(selection, None)
-                if first is None:
-                    raise LifecycleError(
-                        "not_found", "Selection is absent from prepared membership."
-                    )
-                if prepared.manifest.capture == "minimal":
-                    return PreparedRequestPreviewV1(availability="minimal_capture")
-                selection = chain((first,), selection)
-                report = PreparedRequestPreviewV1(
-                    availability="exact",
-                    preparation_run_id=_PREVIEW_RUN_ID,
-                    provider=spec.provider,
-                    endpoint=spec.endpoint,
-                    model=spec.model,
-                    mode=spec.execution.mode,
-                    task_kind=spec.task_kind,
-                    wire_format=prepared.context().protocol,
-                )
-                artifacts = _bounded_artifacts(
-                    report, _decisions_entries(prepared, selection)
-                )
-                if private_preview_content(report.model_dump()) or any(
-                    private_preview_content(a.entry.model_dump()) for a in artifacts
-                ):
-                    raise _Withheld
-                return report.model_copy(
-                    update={
-                        "requests": tuple(_read_entry(prepared, a) for a in artifacts)
-                    }
-                )
-    except _Withheld:
-        return PreparedRequestPreviewV1(availability="withheld")
-    except IntegrityError:
-        raise LifecycleError(
-            "validation", "Local preparation or artifact verification failed."
-        ) from None
+    if isinstance(spec, RunSpecV3):
+        assert item_id is not None
+        return _terra_preview(spec, source_bytes, sources, item_id, trait_id)
+    with tempfile.TemporaryDirectory(
+        prefix="judgmentllm-prepared-preview-"
+    ) as temporary:
+        prepared = prepare_preview_run(spec, store=temporary)
+        with prepared:
+            return _inspect_decisions(prepared, item_id, trait_id, pair_uid)

@@ -6,9 +6,10 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, Literal
 
 import pytest
+import yaml
 from gemini_fixture import batch_preparation_case
 from test_decisions_contracts import pair_spec, presentation
 from test_decisions_lifecycle import native_spec
@@ -19,6 +20,7 @@ from judgmentllm.config import (
     RunSpecV2,
     RunSpecV3,
     RunSpecV4,
+    load_run_spec,
 )
 from judgmentllm.decisions.records import project_presentation
 from judgmentllm.io import read_pairs
@@ -30,15 +32,25 @@ from judgmentllm.preparation import open_prepared_run, prepare_run
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.decisions import DecisionsPreparedRun
 from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV13,
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
 )
-from judgmentllm.prepared_preview import preview_prepared_request
+from judgmentllm.prepared_preview import (
+    preview_prepared_request,
+    private_preview_content,
+)
 
 _DECISIONS = (
     ("openai", "decisions", "gpt-6-luna"),
     ("typesafe", "systemone", "jev-1.14.0"),
     ("gemini", "decisions", "gemini-decision-1"),
+)
+_TERRA_ITEM = "essay_demo_001"
+_TERRA_SOURCE = (
+    Path(__file__).resolve().parents[1]
+    / "examples/study-native/sources/rubric/configs"
+    / "gpt_6_1_terra__all_12_score_explanation.yaml"
 )
 
 
@@ -54,7 +66,7 @@ def _console(directory: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
     env = {
         key: os.environ[key]
-        for key in ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TEMP", "TMP")
+        for key in ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL")
         if key in os.environ
     }
     home = directory / "empty-home"
@@ -62,7 +74,9 @@ def _console(directory: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(console), *args],
         cwd=directory,
-        env=env | {"HOME": str(home), "USERPROFILE": str(home)},
+        env=env
+        | dict.fromkeys(("HOME", "USERPROFILE"), str(home))
+        | dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(directory)),
         capture_output=True,
         encoding="utf-8",
         timeout=30,
@@ -133,6 +147,577 @@ def _provider(spec: RunSpecV4, provider: str, endpoint: str, model: str) -> RunS
         spec.model_dump(exclude_unset=True)
         | dict(provider=provider, endpoint=endpoint, model=model)
     )
+
+
+def _terra_spec(directory: Path) -> RunSpecV3:
+    directory.mkdir(exist_ok=True)
+    source = load_run_spec(_TERRA_SOURCE)
+    assert isinstance(source, RunSpecV3) and source.prompt.file is not None
+    original = source.prompt.file.read_text(encoding="utf-8")
+    template = directory / "prompt.txt"
+    template.write_text(
+        original.replace(
+            "{{ rubric }}", "{{ rubric }}\n\n## Scored Exemplars\n\n{{ exemplars }}"
+        ),
+        encoding="utf-8",
+    )
+    data = source.model_dump(mode="json")
+    data["prompt"].update(
+        file=str(template),
+        structured_output="native",
+        native_mechanism="openai.responses.text.format",
+        output_order="explanations_first",
+    )
+    data["execution"]["mode"] = "batch_native"
+    data["capture"] = "full"
+    data["generation"] = {"max_output_tokens": 8192}
+    data["exemplars"] = [
+        {
+            "schema_version": 1,
+            "exemplar_id": "001",
+            "text": "Synthetic scored example with a clear introduction. 雪",
+            "scores": {"introductory_sentence": "2"},
+            "rationales": {
+                "introductory_sentence": "It introduces the topic directly."
+            },
+        },
+        {
+            "schema_version": 1,
+            "exemplar_id": "002",
+            "text": "Synthetic scored example with no introduction.",
+            "scores": {"introductory_sentence": "0"},
+        },
+    ]
+    return RunSpecV3.model_validate(data)
+
+
+def test_installed_terra_preview_matches_sealed_batch(tmp_path: Path) -> None:
+    spec = _terra_spec(tmp_path)
+    assert spec.rubric is not None
+    config = _config(tmp_path, spec)
+    selector = ("--item-id", _TERRA_ITEM, "--trait", "introductory_sentence")
+    report = _preview(config, *selector)["data"]
+    (entry,) = report["requests"]
+    assert report["prepared_request_preview_version"] == 1
+    assert report["preparation_run_id"] == "preview"
+    assert report["availability"] == "exact"
+    assert report["wire_format"] == "openai-native-batch-v1"
+    assert report["model"] == "gpt-6.1-terra"
+    assert report["task_kind"] == "rubric" and report["mode"] == "batch_native"
+    assert report["endpoint"] == "responses" and report["provider"] == "openai"
+    assert entry["decisions"] is None
+    assert entry["output_format"] == "native_json_schema"
+    assert entry["exemplar_ids"] == ["001", "002"]
+    traits = [trait.trait_id for trait in spec.rubric.traits]
+    assert len(traits) == 12 and [task["trait_id"] for task in entry["tasks"]] == traits
+    assert {task["item_id"] for task in entry["tasks"]} == {_TERRA_ITEM}
+    run_id = report["preparation_run_id"]
+    store = tmp_path / "independent"
+    _cli(
+        tmp_path,
+        "batch",
+        "prepare",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--run",
+        run_id,
+    )
+    with open_prepared_run(run_id, store=store) as frozen:
+        assert isinstance(frozen.manifest, ExecutableRunManifestV13)
+        ((shard, (member,)),) = iter_verified_batch_shards(
+            frozen.repository, frozen.manifest
+        )
+        assert entry["batch_member"] == member.model_dump(
+            include={"shard_id", "member_key", "position", "row_sha256", "row_bytes"}
+        )
+        for field in (
+            "request_uid",
+            "attempt_id",
+            "dependency_sha256",
+            "membership_sha256",
+        ):
+            assert entry[field] == getattr(member, field)
+        dep = frozen.dependency_for_request(member.request_uid)
+        assert entry["response_sha256"] == dep.response_sha256
+        assert entry["tasks"] == [
+            task.model_dump(mode="json") for task in dep.request.tasks
+        ]
+        row = frozen.store.read(shard.input)
+        assert (bytes_digest(row), len(row)) == (member.row_sha256, member.row_bytes)
+        for name, identity in (("prompt", member.prompt), ("payload", member.payload)):
+            raw = frozen.store.read(identity)
+            assert entry[name] == {"sha256": bytes_digest(raw), "byte_length": len(raw)}
+            assert entry[f"{name}_text"].encode("utf-8") == raw
+        assert row.endswith(
+            b',"body":' + entry["payload_text"].encode("utf-8") + b"}\n"
+        )
+        wire = json.loads(row)
+        assert (wire["custom_id"], wire["method"], wire["url"]) == (
+            member.member_key,
+            "POST",
+            "/v1/responses",
+        )
+    body = wire["body"]
+    (message,) = body["input"]
+    (content,) = message["content"]
+    prompt = entry["prompt_text"]
+    assert content["text"] == prompt
+    assert prompt == _preview(config, *selector, rendered=True)["data"]["text"]
+    assert "The internet makes traveling unnecessary." in prompt
+    assert prompt.index(spec.exemplars[0].text) < prompt.index(spec.exemplars[1].text)
+    assert 'Scores: {"introductory_sentence": "2"}' in prompt
+    assert 'Scores: {"introductory_sentence": "0"}' in prompt
+    assert (
+        'Rationales: {"introductory_sentence": "It introduces the topic directly."}'
+        in prompt
+    )
+    assert "Rationales: {}" in prompt
+    assert body["max_output_tokens"] == 8192
+    assert not {"reasoning", "temperature", "top_p", "authorization"} & body.keys()
+    response_format = body["text"]["format"]
+    assert (
+        response_format["type"] == "json_schema" and response_format["strict"] is True
+    )
+    schema = response_format["schema"]
+    assert list(schema["properties"]) == ["explanations", "scores"]
+    choices = schema["properties"]["scores"]["items"]["anyOf"]
+    assert [c["properties"]["trait_id"]["enum"][0] for c in choices] == traits
+    assert all(
+        c["properties"]["category_label"]["enum"] == ["0", "1", "2"] for c in choices
+    )
+    absent = _preview(config, "--item-id", "missing", status=2)
+    assert absent["error"]["category"] == "not_found" and absent["data"] == {}
+
+
+@pytest.mark.parametrize(
+    "change,value",
+    [
+        ("task_kind", "pairwise"),
+        ("model", "gpt-6-luna"),
+        ("endpoint", "chat.completions"),
+    ],
+)
+def test_terra_preview_rejects_other_batch_routes_before_references(
+    tmp_path: Path, change: str, value: str
+) -> None:
+    spec = _terra_spec(tmp_path).model_dump(mode="json")
+    spec[change] = value
+    spec["rubric"] = "missing-rubric.yaml"
+    config = tmp_path / "run.json"
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    report = _preview(config, "--item-id", _TERRA_ITEM, status=2)
+    assert report["error"]["category"] == "unsupported_capability"
+    assert report["data"] == {}
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value"),
+    [
+        ("root", "provider", "anthropic"),
+        ("execution", "mode", "live"),
+        ("execution", "tier", "flex"),
+        ("execution", "cache_policy", "explicit"),
+        ("execution", "bulk_limits", {"requests_per_minute": 1}),
+        ("prompt", "structured_output", "text"),
+        ("prompt", "native_mechanism", None),
+        ("prompt", "advanced", True),
+        ("prompt", "cache_breakpoints", [{"after": "output_instructions"}]),
+    ],
+)
+def test_prepared_preview_admits_root_before_opening_references(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    section: str,
+    field: str,
+    value: Any,
+) -> None:
+    spec = _terra_spec(tmp_path).model_dump(mode="json")
+    if section == "root":
+        spec[field] = value
+        spec.update(endpoint="messages", model="claude-haiku-5-5")
+        spec["prompt"]["native_mechanism"] = "anthropic.messages.output_config.format"
+    else:
+        spec[section][field] = value
+    spec["rubric"] = "missing-rubric.yaml"
+    spec["exemplars"] = "outside-scope.yaml"
+    (tmp_path / spec["exemplars"]).write_text(
+        "not an exemplars document", encoding="utf-8"
+    )
+    config = tmp_path / "run.json"
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    original_open = Path.open
+    origin = config.resolve()
+
+    def root_only(path: Path, mode: Literal["rb"]) -> IO[bytes]:
+        assert path == origin
+        return original_open(path, mode)
+
+    monkeypatch.setattr(Path, "open", root_only)
+    with pytest.raises(LifecycleError) as error:
+        preview_prepared_request(config, item_id=_TERRA_ITEM)
+    assert error.value.category == "unsupported_capability"
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_terra_preview_withholds_content_and_commitments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: str
+) -> None:
+    spec = _terra_spec(tmp_path)
+    private = "sk-synthetic-terra-preview-secret"
+    exemplar = spec.exemplars[0].model_copy(update={"text": private})
+    config = _config(
+        tmp_path,
+        spec.model_copy(
+            update={"capture": capture, "exemplars": [exemplar, spec.exemplars[1]]}
+        ),
+    )
+    data = _preview(config, "--item-id", _TERRA_ITEM, private=private)["data"]
+    assert data == {
+        "prepared_request_preview_version": 1,
+        "availability": "withheld",
+        "preparation_run_id": None,
+        "provider": None,
+        "endpoint": None,
+        "model": None,
+        "mode": None,
+        "task_kind": None,
+        "wire_format": None,
+        "requests": [],
+    }
+
+    def reject_store(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Terra preview attempted to create or write a temporary store")
+
+    monkeypatch.setattr(
+        "judgmentllm.prepared_preview.tempfile.TemporaryDirectory", reject_store
+    )
+    monkeypatch.setattr(ArtifactStore, "staged_stream", reject_store)
+    monkeypatch.setattr(ArtifactStore, "put", reject_store)
+    result = preview_prepared_request(config, item_id=_TERRA_ITEM)
+    assert result.availability == "withheld" and result.requests == ()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [r"location:C:\Synthetic\essay.txt", r"location:\\Synthetic\share\essay.txt"],
+)
+def test_private_preview_paths_after_colon_are_screened(value: str) -> None:
+    assert private_preview_content(value)
+    assert private_preview_content({"outer": [{"text": value}]})
+    assert private_preview_content({"outer": [{value: "synthetic"}]})
+    assert not private_preview_content("Reference:https://example.com/essay")
+
+
+def test_terra_preview_withholds_a_colon_delimited_path_in_a_template(
+    tmp_path: Path,
+) -> None:
+    spec = _terra_spec(tmp_path)
+    assert spec.prompt.file is not None
+    with spec.prompt.file.open("a", encoding="utf-8") as stream:
+        stream.write("\n" + r"location:\\Synthetic\share\essay.txt" + "\n")
+    data = preview_prepared_request(_config(tmp_path, spec), item_id=_TERRA_ITEM)
+    assert data.availability == "withheld"
+    assert data.preparation_run_id is None and data.requests == ()
+
+
+def test_installed_terra_preview_accepts_long_hyphenated_text(tmp_path: Path) -> None:
+    spec = _terra_spec(tmp_path)
+    path = tmp_path / "responses.jsonl"
+    path.write_text(
+        json.dumps({"item_id": _TERRA_ITEM, "text": "ordinary-compound-text-" * 12_000})
+        + "\n",
+        encoding="utf-8",
+    )
+    config = _config(
+        tmp_path,
+        spec.model_copy(
+            update={
+                "input": spec.input.model_copy(update={"path": path, "format": "jsonl"})
+            }
+        ),
+    )
+    data = _preview(config, "--item-id", _TERRA_ITEM)["data"]
+    assert data["availability"] == "exact"
+    assert "ordinary-compound-text-" * 12_000 in data["requests"][0]["prompt_text"]
+
+
+def test_terra_preview_screen_exhaustion_has_no_commitments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path, _terra_spec(tmp_path))
+    monkeypatch.setattr("judgmentllm.prepared_preview._PRIVACY_CHAR_LIMIT", 64)
+    data = preview_prepared_request(config, item_id=_TERRA_ITEM)
+    assert data.availability == "withheld"
+    assert data.preparation_run_id is None and data.requests == ()
+
+
+@pytest.mark.parametrize("large_source", [True, False])
+def test_terra_preview_bounds_preparation_before_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, large_source: bool
+) -> None:
+    spec = _terra_spec(tmp_path)
+    source = tmp_path / "responses.jsonl"
+    if large_source:
+        with source.open("wb") as stream:
+            stream.truncate(1024 * 1024 + 1)
+    else:
+        source.write_text(
+            "".join(
+                json.dumps({"item_id": f"{i:03d}", "text": "Synthetic input."}) + "\n"
+                for i in range(65)
+            ),
+            encoding="utf-8",
+        )
+    config = _config(
+        tmp_path,
+        spec.model_copy(
+            update={
+                "input": spec.input.model_copy(
+                    update={"path": source, "format": "jsonl"}
+                )
+            }
+        ),
+    )
+
+    def reject_render(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("oversized preview reached the Batch renderer")
+
+    monkeypatch.setattr(
+        "judgmentllm.openai_batch_transport.render_request", reject_render
+    )
+    with pytest.raises(LifecycleError) as error:
+        preview_prepared_request(config, item_id="000")
+    assert error.value.category == "validation"
+    assert ("byte bound" if large_source else "64 requests") in str(error.value)
+
+
+def test_terra_preview_bounds_selected_body_before_compiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _terra_spec(tmp_path)
+    path = tmp_path / "responses.jsonl"
+    path.write_text(
+        json.dumps({"item_id": _TERRA_ITEM, "text": "x" * 20_000}) + "\n",
+        encoding="utf-8",
+    )
+    config = _config(
+        tmp_path,
+        spec.model_copy(
+            update={
+                "input": spec.input.model_copy(update={"path": path, "format": "jsonl"})
+            }
+        ),
+    )
+    assert config.stat().st_size < 100_000
+    monkeypatch.setattr("judgmentllm.prepared_preview._PREVIEW_BYTE_LIMIT", 100_000)
+
+    def reject_body(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("over-budget selection reached body compilation")
+
+    monkeypatch.setattr(
+        "judgmentllm.openai_batch_transport.compile_request", reject_body
+    )
+    with pytest.raises(LifecycleError, match="report read and output budget"):
+        preview_prepared_request(config, item_id=_TERRA_ITEM)
+
+
+def test_terra_preview_rejects_repeated_item_ids_before_report_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _terra_spec(tmp_path)
+    assert spec.rubric is not None
+    data = spec.model_dump(mode="json")
+    traits = data["rubric"]["traits"]
+    traits.extend(
+        traits[0] | {"trait_id": f"extra_{index:03d}"}
+        for index in range(192 - len(traits))
+    )
+    item_id = "x" * (96 * 1024)
+    path = tmp_path / "responses.jsonl"
+    path.write_text(
+        json.dumps({"item_id": item_id, "text": "Synthetic input."}) + "\n",
+        encoding="utf-8",
+    )
+    data["input"] = {"path": str(path), "format": "jsonl"}
+    config = _config(tmp_path, RunSpecV3.model_validate(data))
+
+    def reject_dump(*args: Any, **kwargs: Any) -> None:
+        pytest.fail(
+            "oversized repeated identities reached report metadata serialization"
+        )
+
+    monkeypatch.setattr(
+        "judgmentllm.prepared_preview.PreparedRequestEntry.model_dump", reject_dump
+    )
+    with pytest.raises(LifecycleError, match="report read and output budget"):
+        preview_prepared_request(config, item_id=item_id)
+
+
+def test_terra_preview_bounds_aliased_levels_before_neutral_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _terra_spec(tmp_path).model_dump(mode="json")
+    levels = [
+        {"label": "0", "description": "Low", "numeric_value": 0},
+        {"label": "x" * (96 * 1024), "description": "Middle", "numeric_value": 1},
+        {"label": "2", "description": "High", "numeric_value": 2},
+    ]
+    for trait in data["rubric"]["traits"]:
+        # The shared list produces a YAML alias for a label that appears in
+        # all twelve alternatives once the neutral schema is expanded.
+        trait["levels"] = levels
+    config = tmp_path / "run.yaml"
+    config.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    assert config.stat().st_size < 1024 * 1024
+
+    def reject_serialization(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("oversized schema reached neutral schema serialization")
+
+    monkeypatch.setattr(
+        "judgmentllm.openai_batch_transport.serialize_output_schema",
+        reject_serialization,
+    )
+    with pytest.raises(LifecycleError, match="neutral schema byte allowance"):
+        preview_prepared_request(config, item_id=_TERRA_ITEM)
+
+
+def test_terra_preview_clean_minimal_capture_has_no_commitments(tmp_path: Path) -> None:
+    spec = _terra_spec(tmp_path).model_copy(update={"capture": "minimal"})
+    config = _config(tmp_path, spec)
+    data = preview_prepared_request(config, item_id=_TERRA_ITEM)
+    assert data.availability == "minimal_capture"
+    assert data.requests == () and data.preparation_run_id is None
+    assert data.model is None and data.wire_format is None
+
+
+def test_terra_preview_rejects_unbudgeted_batch_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config(tmp_path, _terra_spec(tmp_path))
+    monkeypatch.setattr("judgmentllm.prepared_preview._TERRA_ARTIFACT_LIMIT", 1)
+
+    def reject_render(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("an exhausted allowance reached prompt rendering")
+
+    monkeypatch.setattr(
+        "judgmentllm.openai_batch_transport.render_request", reject_render
+    )
+    with pytest.raises(LifecycleError, match="Batch artifact budget"):
+        preview_prepared_request(config, item_id=_TERRA_ITEM)
+
+
+def test_terra_preview_stops_body_encoding_at_remaining_batch_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm import production_transport
+    from judgmentllm.output_commitments import WireByteLimitError
+
+    config = _config(tmp_path, _terra_spec(tmp_path))
+    (entry,) = preview_prepared_request(config, item_id=_TERRA_ITEM).requests
+    assert entry.batch_member is not None
+    total = (
+        entry.prompt.byte_length
+        + entry.payload.byte_length
+        + entry.batch_member.row_bytes
+    )
+    # The body and its framed occurrence are both charged, so losing one
+    # cumulative byte leaves the shared body encoder exactly one byte short.
+    monkeypatch.setattr("judgmentllm.prepared_preview._TERRA_ARTIFACT_LIMIT", total - 1)
+    encode = production_transport.ordered_json_bytes
+    exhausted: list[int] = []
+
+    def observe_encoding(value: object, *, byte_limit: int | None = None) -> bytes:
+        try:
+            return encode(value, byte_limit=byte_limit)
+        except WireByteLimitError:
+            assert byte_limit is not None
+            exhausted.append(byte_limit)
+            raise
+
+    monkeypatch.setattr(production_transport, "ordered_json_bytes", observe_encoding)
+    with pytest.raises(LifecycleError, match="Batch artifact budget"):
+        preview_prepared_request(config, item_id=_TERRA_ITEM)
+    assert exhausted == [entry.payload.byte_length - 1]
+
+
+def test_terra_preview_bounds_rendered_output_before_body_compilation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _terra_spec(tmp_path)
+    assert spec.prompt.file is not None
+    with spec.prompt.file.open("a", encoding="utf-8") as stream:
+        stream.write("\n" + "{{ response }}\n" * 100)
+    config = _config(tmp_path, spec)
+    monkeypatch.setattr("judgmentllm.prepared_preview._TERRA_ARTIFACT_LIMIT", 60_000)
+
+    def reject_body(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("oversized prompt reached body compilation")
+
+    monkeypatch.setattr(
+        "judgmentllm.openai_batch_transport.compile_request", reject_body
+    )
+    with pytest.raises(LifecycleError, match="render within"):
+        preview_prepared_request(config, item_id=_TERRA_ITEM)
+
+
+def test_terra_preview_charges_references_cumulatively_before_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = _terra_spec(tmp_path)
+    assert spec.rubric is not None
+    rubric = tmp_path / "rubric.json"
+    rubric.write_text(spec.rubric.model_dump_json() + " " * 600_000, encoding="utf-8")
+    examples = tmp_path / "examples.json"
+    examples.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "exemplars": [
+                    example.model_dump(mode="json") for example in spec.exemplars
+                ],
+            }
+        )
+        + " " * 600_000,
+        encoding="utf-8",
+    )
+    config = tmp_path / "run.json"
+    config.write_text(
+        json.dumps(
+            spec.model_dump(mode="json")
+            | {"rubric": rubric.name, "exemplars": examples.name}
+        ),
+        encoding="utf-8",
+    )
+    original_open = Path.open
+    admitted = (config.resolve(), rubric.resolve())
+
+    def only_admitted(path: Path, mode: Literal["rb"]) -> IO[bytes]:
+        assert path in admitted
+        return original_open(path, mode)
+
+    monkeypatch.setattr(Path, "open", only_admitted)
+    with pytest.raises(LifecycleError, match="byte bound"):
+        preview_prepared_request(config, item_id=_TERRA_ITEM)
+
+
+def test_terra_preview_resolves_relative_template_symlink(tmp_path: Path) -> None:
+    spec = _terra_spec(tmp_path)
+    absolute = _config(tmp_path, spec)
+    report = preview_prepared_request(absolute, item_id=_TERRA_ITEM)
+    link = tmp_path / "template-link.txt"
+    assert spec.prompt.file is not None
+    try:
+        link.symlink_to(spec.prompt.file.name)
+    except OSError:
+        pytest.skip("local filesystem does not permit symlinks")
+    data = spec.model_dump(mode="json")
+    data["prompt"]["file"] = link.name
+    relative = tmp_path / "relative.json"
+    relative.write_text(json.dumps(data), encoding="utf-8")
+    assert report.availability == "exact"
+    assert preview_prepared_request(relative, item_id=_TERRA_ITEM) == report
 
 
 @pytest.mark.parametrize("pairwise", [False, True])
@@ -605,9 +1190,14 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
         "--pair-uid",
         reversed_pair.pair_uid,
     )
+    terra = tmp_path / "terra"
+    terra_report = _preview(
+        _config(terra, _terra_spec(terra)), "--item-id", _TERRA_ITEM
+    )
     bundle = tmp_path / "previews.json"
     bundle.write_text(
-        json.dumps([batch_report, rubric_report, pair_report]), encoding="utf-8"
+        json.dumps([batch_report, rubric_report, pair_report, terra_report]),
+        encoding="utf-8",
     )
     rscript = shutil.which("Rscript")
     assert rscript is not None, "required local Rscript is unavailable"
@@ -646,6 +1236,19 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
                       identical(unlist(pair$original_order), c("001", "002")),
                       identical(unlist(pair$presented_order), c("002", "001")),
                       identical(length(cj$questions), 2L))
+            terra <- reports[[4]]$data$requests[[1]]
+            wire <- jsonlite::fromJSON(terra$payload_text, simplifyVector = FALSE)
+            schema <- wire$text$format$schema
+            stopifnot(identical(terra$exemplar_ids, list("001", "002")),
+                      identical(names(schema$properties), c("explanations", "scores")),
+                      identical(length(terra$tasks), 12L),
+                      identical(terra$tasks[[1]]$item_id, "essay_demo_001"),
+                      is.character(terra$attempt_id),
+                      is.character(terra$batch_member$member_key),
+                      is.null(terra$decisions), is.null(wire$reasoning),
+                      identical(terra$prompt_text, wire$input[[1]]$content[[1]]$text),
+                      nchar(enc2utf8(terra$prompt_text), type = "bytes")
+                        == terra$prompt$byte_length)
             """,
             str(bundle),
         ],

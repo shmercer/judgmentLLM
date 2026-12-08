@@ -204,23 +204,29 @@ class PreparedOpenAIBatchRequest(PreparedRequest):
         return value
 
 
-def encode_row(member_key: str, wire: PreparedOpenAIBatchRequest) -> bytes:
-    # Splice the exact shared body bytes, preserving integer/float representation.
+def row_framing(member_key: str, endpoint: str) -> tuple[bytes, bytes]:
     return (
         b'{"custom_id":'
         + canonical_bytes(member_key)
         + b',"method":"POST","url":'
-        + canonical_bytes(ROUTES[wire.endpoint])
-        + b',"body":'
-        + wire.payload
-        + b"}\n"
+        + canonical_bytes(ROUTES[endpoint])
+        + b',"body":',
+        b"}\n",
     )
+
+
+def encode_row(member_key: str, wire: PreparedOpenAIBatchRequest) -> bytes:
+    # Splice the exact shared body bytes, preserving integer/float representation.
+    prefix, suffix = row_framing(member_key, wire.endpoint)
+    return prefix + wire.payload + suffix
 
 
 def compile_request(
     spec: RunSpecification,
     dependency: RequestDependency,
     rendered: RenderedProductionPromptV1,
+    *,
+    payload_byte_limit: int | None = None,
 ) -> PreparedOpenAIBatchRequest:
     checked = require_openai_batch(spec)
     require_sdk()
@@ -234,6 +240,7 @@ def compile_request(
         output=output,
         generation=checked.generation,
         cache=rendered.explicit_cache,
+        byte_limit=payload_byte_limit,
     )
     return PreparedOpenAIBatchRequest(
         request_uid=dependency.request.request_uid,

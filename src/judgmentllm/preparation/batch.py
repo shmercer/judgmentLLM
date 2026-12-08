@@ -108,6 +108,13 @@ def _starts_shard(
     )
 
 
+def initial_batch_member_ids(run_id: str, request_uid: str) -> tuple[str, str]:
+    attempt_id = stable_id("attempt", run_id, request_uid, 1)
+    return attempt_id, semantic_digest(
+        "batch-member-key-v1", [run_id, request_uid, attempt_id]
+    )
+
+
 def preseal_batches(
     builder: SourceBuilder,
     spec: RunSpecification,
@@ -203,11 +210,10 @@ def preseal_batches(
             right = builder.lookup("response", pair.right_item_id) if pair else None
             assert left is None or isinstance(left, ResponseItem)
             assert right is None or isinstance(right, ResponseItem)
-            dependency = _request_dependency(manifest, planned, record, left, right)
-            attempt_id = stable_id("attempt", run_id, planned.request_uid, 1)
-            key = semantic_digest(
-                "batch-member-key-v1", [run_id, planned.request_uid, attempt_id]
+            dependency = _request_dependency(
+                manifest.configuration_sha256, planned, record, left, right
             )
+            attempt_id, key = initial_batch_member_ids(run_id, planned.request_uid)
             if gemini:
                 from judgmentllm.gemini_batch_transport import compile_member
 

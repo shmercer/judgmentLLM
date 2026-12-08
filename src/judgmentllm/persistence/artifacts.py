@@ -176,8 +176,14 @@ class ArtifactStore:
             digest = hashlib.sha256()
             length = 0
             with path.open("rb") as stream:
-                while chunk := stream.read(1024 * 1024):
+                while chunk := stream.read(
+                    min(1024 * 1024, identity.byte_length - length + 1)
+                ):
                     length += len(chunk)
+                    if length > identity.byte_length:
+                        raise ArtifactIntegrityError(
+                            "retained artifact exceeds its committed byte length"
+                        )
                     digest.update(chunk)
         except OSError:
             raise ArtifactIntegrityError(
@@ -197,7 +203,8 @@ class ArtifactStore:
                 "artifact bytes were intentionally not retained"
             )
         try:
-            data = path.read_bytes()
+            with path.open("rb") as stream:
+                data = stream.read(identity.byte_length + 1)
         except OSError:
             raise ArtifactIntegrityError(
                 "retained artifact is missing or unreadable"
