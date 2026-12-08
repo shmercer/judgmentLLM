@@ -57,15 +57,15 @@ from judgmentllm.providers.protocol import ProviderError
 
 _PREVIEW_RUN_ID = "preview"
 _PREVIEW_BYTE_LIMIT = 16 * 1024 * 1024
-_TERRA_SOURCE_LIMIT = 1024 * 1024
-_TERRA_RENDER_LIMIT = 16 * 1024 * 1024
-_TERRA_ARTIFACT_LIMIT = 16 * 1024 * 1024
-_TERRA_SCHEMA_LIMIT = 1024 * 1024
+_BATCH_SOURCE_LIMIT = 1024 * 1024
+_BATCH_RENDER_LIMIT = 16 * 1024 * 1024
+_BATCH_ARTIFACT_LIMIT = 16 * 1024 * 1024
+_BATCH_SCHEMA_LIMIT = 1024 * 1024
 _PRIVACY_CHAR_LIMIT = 16 * 1024 * 1024
 _UNSUPPORTED_ROUTE = (
-    "Prepared request preview supports production V4 Decisions and V3 Terra "
-    "Responses native Batch rubric scoring with native output, cache OFF, "
-    "and built-in or simple templates."
+    "Prepared request preview supports production V4 Decisions and V3 OpenAI "
+    "Responses native Batch rubric scoring on gpt-6.1-terra or gpt-6-luna "
+    "with native output, cache OFF, and built-in or simple templates."
 )
 _DECISIONS_ROUTES = (
     ("openai", "decisions"),
@@ -375,7 +375,7 @@ def _report(spec: RunSpecification, protocol: str) -> PreparedRequestPreviewV1:
     )
 
 
-def _bound_terra_schemas(spec: RunSpecV3, groups: tuple[tuple[str, ...], ...]) -> None:
+def _bound_batch_schemas(spec: RunSpecV3, groups: tuple[tuple[str, ...], ...]) -> None:
     assert spec.rubric is not None
     traits = {trait.trait_id: trait for trait in spec.rubric.traits}
     for group in groups:
@@ -387,13 +387,13 @@ def _bound_terra_schemas(spec: RunSpecV3, groups: tuple[tuple[str, ...], ...]) -
             size += 512 + 12 * len(trait_id.encode("utf-8"))
             for level in traits[trait_id].levels:
                 size += 3 + 6 * len(level.label.encode("utf-8"))
-                if size > _TERRA_SCHEMA_LIMIT:
+                if size > _BATCH_SCHEMA_LIMIT:
                     raise _PreviewLimitError(
-                        "Terra preview exceeds its 1 MiB neutral schema byte allowance."
+                        "Batch preview exceeds its 1 MiB neutral schema byte allowance."
                     )
 
 
-def _terra_preview(
+def _openai_batch_preview(
     spec: RunSpecV3,
     source_bytes: int,
     sources: dict[Path, FileSignature],
@@ -416,7 +416,7 @@ def _terra_preview(
     except OpenAIReadinessError:
         raise LifecycleError(
             "unsupported_capability",
-            "Terra prepared preview requires the installed OpenAI SDK 3.42.1.",
+            "Batch prepared preview requires the installed OpenAI SDK 3.42.1.",
         ) from None
 
     # Configuration paths participate in the dependency digest. They are never
@@ -434,7 +434,7 @@ def _terra_preview(
 
     profile = adapter.capabilities(spec)
     plan = plan_run(spec, capabilities=profile)
-    _bound_terra_schemas(spec, plan.trait_groups)
+    _bound_batch_schemas(spec, plan.trait_groups)
     assert spec.rubric is not None
     max_records = min(
         min(64, context.limits.max_members) // len(plan.trait_groups),
@@ -479,14 +479,14 @@ def _terra_preview(
 
     def lookup(kind: Literal["response", "pair"], identifier: str) -> ResponseItem:
         if kind != "response":
-            raise IntegrityError("Terra preview received a non-rubric lookup.")
+            raise IntegrityError("Batch preview received a non-rubric lookup.")
         return responses[identifier]
 
     report = _report(spec, context.protocol)
     report_remaining = (
         _PREVIEW_BYTE_LIMIT - 1024 - len(json.dumps(report.model_dump(mode="json")))
     )
-    remaining = min(_TERRA_ARTIFACT_LIMIT, context.limits.max_input_bytes)
+    remaining = min(_BATCH_ARTIFACT_LIMIT, context.limits.max_input_bytes)
     # The complete admitted plan fits the first shard by both bytes and count.
     # Use the same identity and framing as Batch preparation without creating a store.
     shard_id = stable_id("native-batch-shard", _PREVIEW_RUN_ID, 0)
@@ -540,7 +540,7 @@ def _terra_preview(
         except PromptError:
             raise LifecycleError(
                 "validation",
-                "Terra preview could not render within its prompt and Batch byte limits.",
+                "Batch preview could not render within its prompt and Batch byte limits.",
             ) from None
         if private_preview_content(rendered.text):
             raise _Withheld
@@ -657,7 +657,7 @@ def _bounded_artifacts(
     return selected
 
 
-def _root_scope(document: object) -> Literal["terra", "decisions"]:
+def _root_scope(document: object) -> Literal["openai_batch", "decisions"]:
     if not isinstance(document, dict):
         raise ValueError("Prepared preview configuration must contain a mapping.")
     fields = cast(dict[str, object], document)
@@ -684,7 +684,7 @@ def _root_scope(document: object) -> Literal["terra", "decisions"]:
         or version != 3
         or route != ("openai", "responses")
         or mode != "batch_native"
-        or fields.get("model") != "gpt-6.1-terra"
+        or fields.get("model") not in ("gpt-6.1-terra", "gpt-6-luna")
         or fields.get("task_kind") != "rubric"
     ):
         raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
@@ -706,11 +706,11 @@ def _root_scope(document: object) -> Literal["terra", "decisions"]:
     limits = prompt.get("limits")
     if isinstance(limits, dict):
         maximum = cast(dict[str, object], limits).get("max_output_bytes")
-        if type(maximum) is int and maximum > _TERRA_RENDER_LIMIT:
+        if type(maximum) is int and maximum > _BATCH_RENDER_LIMIT:
             raise _PreviewLimitError(
-                "Terra preview requires prompt.limits.max_output_bytes at most 16 MiB."
+                "Batch preview requires prompt.limits.max_output_bytes at most 16 MiB."
             )
-    return "terra"
+    return "openai_batch"
 
 
 def _preview_spec(
@@ -721,8 +721,8 @@ def _preview_spec(
         root.decode("utf-8"), origin, max_yaml_expansion=_PREVIEW_BYTE_LIMIT
     )
     scope = _root_scope(document)
-    remaining = _TERRA_SOURCE_LIMIT - len(root)
-    if scope == "terra" and remaining < 0:
+    remaining = _BATCH_SOURCE_LIMIT - len(root)
+    if scope == "openai_batch" and remaining < 0:
         raise _PreviewLimitError("Source exceeds its byte bound.")
 
     def read_config(path: Path) -> object:
@@ -774,7 +774,7 @@ def preview_prepared_request(
     trait_id: str | None = None,
     pair_uid: str | None = None,
 ) -> PreparedRequestPreviewV1:
-    """Prepare in a disposable store and expose selected screened artifacts."""
+    """Expose selected, screened artifacts from offline initial preparation."""
     try:
         return _preview(config, item_id, trait_id, pair_uid)
     except _Withheld:
@@ -805,7 +805,7 @@ def _preview(
         raise ValueError("select item_id for rubric or an exact pair_uid for pairwise")
     if isinstance(spec, RunSpecV3):
         assert item_id is not None
-        return _terra_preview(spec, source_bytes, sources, item_id, trait_id)
+        return _openai_batch_preview(spec, source_bytes, sources, item_id, trait_id)
     with tempfile.TemporaryDirectory(
         prefix="judgmentllm-prepared-preview-"
     ) as temporary:

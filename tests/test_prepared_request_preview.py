@@ -191,8 +191,11 @@ def _terra_spec(directory: Path) -> RunSpecV3:
     return RunSpecV3.model_validate(data)
 
 
-def test_installed_terra_preview_matches_sealed_batch(tmp_path: Path) -> None:
-    spec = _terra_spec(tmp_path)
+@pytest.mark.parametrize("model", ["gpt-6.1-terra", "gpt-6-luna"])
+def test_installed_openai_preview_matches_sealed_batch(
+    tmp_path: Path, model: str
+) -> None:
+    spec = _terra_spec(tmp_path).model_copy(update={"model": model})
     assert spec.rubric is not None
     config = _config(tmp_path, spec)
     selector = ("--item-id", _TERRA_ITEM, "--trait", "introductory_sentence")
@@ -202,7 +205,7 @@ def test_installed_terra_preview_matches_sealed_batch(tmp_path: Path) -> None:
     assert report["preparation_run_id"] == "preview"
     assert report["availability"] == "exact"
     assert report["wire_format"] == "openai-native-batch-v1"
-    assert report["model"] == "gpt-6.1-terra"
+    assert report["model"] == model
     assert report["task_kind"] == "rubric" and report["mode"] == "batch_native"
     assert report["endpoint"] == "responses" and report["provider"] == "openai"
     assert entry["decisions"] is None
@@ -260,8 +263,11 @@ def test_installed_terra_preview_matches_sealed_batch(tmp_path: Path) -> None:
             "/v1/responses",
         )
     body = wire["body"]
+    assert body["model"] == model
+    assert body["prompt_cache_options"] == {"mode": "explicit"}
     (message,) = body["input"]
     (content,) = message["content"]
+    assert "prompt_cache_breakpoint" not in content
     prompt = entry["prompt_text"]
     assert content["text"] == prompt
     assert prompt == _preview(config, *selector, rendered=True)["data"]["text"]
@@ -295,7 +301,7 @@ def test_installed_terra_preview_matches_sealed_batch(tmp_path: Path) -> None:
     "change,value",
     [
         ("task_kind", "pairwise"),
-        ("model", "gpt-6-luna"),
+        ("model", "gpt-6-luna-latest"),
         ("endpoint", "chat.completions"),
     ],
 )
@@ -312,6 +318,7 @@ def test_terra_preview_rejects_other_batch_routes_before_references(
     assert report["data"] == {}
 
 
+@pytest.mark.parametrize("model", ["gpt-6.1-terra", "gpt-6-luna"])
 @pytest.mark.parametrize(
     ("section", "field", "value"),
     [
@@ -329,11 +336,13 @@ def test_terra_preview_rejects_other_batch_routes_before_references(
 def test_prepared_preview_admits_root_before_opening_references(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    model: str,
     section: str,
     field: str,
     value: Any,
 ) -> None:
     spec = _terra_spec(tmp_path).model_dump(mode="json")
+    spec["model"] = model
     if section == "root":
         spec[field] = value
         spec.update(endpoint="messages", model="claude-haiku-5-5")
@@ -360,17 +369,22 @@ def test_prepared_preview_admits_root_before_opening_references(
     assert error.value.category == "unsupported_capability"
 
 
+@pytest.mark.parametrize("model", ["gpt-6.1-terra", "gpt-6-luna"])
 @pytest.mark.parametrize("capture", ["full", "minimal"])
-def test_terra_preview_withholds_content_and_commitments(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: str
+def test_openai_batch_preview_withholds_content_and_commitments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: str, model: str
 ) -> None:
     spec = _terra_spec(tmp_path)
-    private = "sk-synthetic-terra-preview-secret"
+    private = "sk-synthetic-batch-preview-secret"
     exemplar = spec.exemplars[0].model_copy(update={"text": private})
     config = _config(
         tmp_path,
         spec.model_copy(
-            update={"capture": capture, "exemplars": [exemplar, spec.exemplars[1]]}
+            update={
+                "model": model,
+                "capture": capture,
+                "exemplars": [exemplar, spec.exemplars[1]],
+            }
         ),
     )
     data = _preview(config, "--item-id", _TERRA_ITEM, private=private)["data"]
@@ -388,7 +402,7 @@ def test_terra_preview_withholds_content_and_commitments(
     }
 
     def reject_store(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("Terra preview attempted to create or write a temporary store")
+        pytest.fail("Batch preview attempted to create or write a temporary store")
 
     monkeypatch.setattr(
         "judgmentllm.prepared_preview.tempfile.TemporaryDirectory", reject_store
@@ -596,7 +610,7 @@ def test_terra_preview_rejects_unbudgeted_batch_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = _config(tmp_path, _terra_spec(tmp_path))
-    monkeypatch.setattr("judgmentllm.prepared_preview._TERRA_ARTIFACT_LIMIT", 1)
+    monkeypatch.setattr("judgmentllm.prepared_preview._BATCH_ARTIFACT_LIMIT", 1)
 
     def reject_render(*args: Any, **kwargs: Any) -> None:
         pytest.fail("an exhausted allowance reached prompt rendering")
@@ -624,7 +638,7 @@ def test_terra_preview_stops_body_encoding_at_remaining_batch_budget(
     )
     # The body and its framed occurrence are both charged, so losing one
     # cumulative byte leaves the shared body encoder exactly one byte short.
-    monkeypatch.setattr("judgmentllm.prepared_preview._TERRA_ARTIFACT_LIMIT", total - 1)
+    monkeypatch.setattr("judgmentllm.prepared_preview._BATCH_ARTIFACT_LIMIT", total - 1)
     encode = production_transport.ordered_json_bytes
     exhausted: list[int] = []
 
@@ -650,7 +664,7 @@ def test_terra_preview_bounds_rendered_output_before_body_compilation(
     with spec.prompt.file.open("a", encoding="utf-8") as stream:
         stream.write("\n" + "{{ response }}\n" * 100)
     config = _config(tmp_path, spec)
-    monkeypatch.setattr("judgmentllm.prepared_preview._TERRA_ARTIFACT_LIMIT", 60_000)
+    monkeypatch.setattr("judgmentllm.prepared_preview._BATCH_ARTIFACT_LIMIT", 60_000)
 
     def reject_body(*args: Any, **kwargs: Any) -> None:
         pytest.fail("oversized prompt reached body compilation")
