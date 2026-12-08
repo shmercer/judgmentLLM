@@ -671,7 +671,8 @@ def prepare_decisions_run(
     from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
 
     _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
-    repository: Repository | None = None
+    # Direct preparation historically initialized the registry before validation.
+    repository = None if bound_start else Repository(store)
     prepared: DecisionsPreparedRun | None = None
     try:
         origin = (
@@ -733,7 +734,8 @@ def prepare_decisions_run(
                     "Production Decisions context differs from configuration"
                 )
             context = current_context
-        repository = Repository(store)
+        if repository is None:
+            repository = Repository(store)
         repository.require_decisions_storage()
         try:
             repository.get_run(run_id)
