@@ -594,7 +594,7 @@ def test_batch_auto_keeps_text(tmp_path: Path) -> None:
         pytest.param({"account_scope": "synthetic"}, "account overrides", id="account"),
         pytest.param(
             {"generation": GenerationSpec(reasoning=ReasoningSpec(effort="low"))},
-            r"generation\.reasoning",
+            "Gemini Batch reasoning requires exact native JSON Schema output",
             id="reasoning",
         ),
         pytest.param({"strict_capabilities": True}, "unverified", id="strict"),
