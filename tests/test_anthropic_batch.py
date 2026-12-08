@@ -2574,7 +2574,6 @@ def test_read_only_repository_rejects_nonboolean_append_policy(tmp_path: Path) -
         "sampling",
         "native",
         "native_pairwise",
-        "native_separate_explanations",
         "strict",
         "tokens",
         "sdk",
@@ -2598,9 +2597,6 @@ def test_preparation_rejects_unqualified_controls_before_store_and_client(
         }
         if selection != "native":
             config["model"] = "claude-haiku-5-5"
-        if selection == "native_separate_explanations":
-            config["execution"]["explanations"] = True
-            config["prompt"]["output_order"] = "scores_first"
     elif selection in ("reasoning", "sampling", "tokens"):
         config["generation"] = {
             "reasoning": {"reasoning": {"effort": "low", "mode": "adaptive"}},

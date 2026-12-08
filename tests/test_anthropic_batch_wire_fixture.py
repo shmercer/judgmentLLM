@@ -9,7 +9,6 @@ import pytest
 from anthropic import __version__ as anthropic_version
 from anthropic._base_client import AsyncAPIClient
 from anthropic.resources.messages.batches import AsyncBatches
-from anthropic.types.messages.batch_create_params import Request
 from anthropic_fixture import case
 
 from judgmentllm import anthropic_batch_transport as transport
@@ -55,7 +54,7 @@ def _candidate(
     )
 
 
-async def _assert_sdk_post(wire: AnthropicBatchWireFixture) -> None:
+async def assert_sdk_post(body: bytes) -> None:
     captured: list[httpx2.Request] = []
 
     def receive(request: httpx2.Request) -> httpx2.Response:
@@ -90,18 +89,20 @@ async def _assert_sdk_post(wire: AnthropicBatchWireFixture) -> None:
             transport=httpx2.MockTransport(receive), trust_env=False
         ),
     ) as client:
-        request: Request = {
-            "custom_id": "wire_fixture",
-            "params": json.loads(wire.params),
-        }
-        await AsyncBatches(client).create(requests=[request])
+        await AsyncBatches(client).create(requests=json.loads(body)["requests"])
 
     (sent,) = captured
     assert sent.method == "POST"
     assert str(sent.url) == transport.BATCH_ORIGIN + transport.BATCH_PATH
-    assert sent.headers["anthropic-version"] == wire.scope.api_version == "2026-10-21"
+    assert sent.headers["anthropic-version"] == "2026-10-21"
     assert "authorization" not in sent.headers
-    assert sent.content == (
+    assert "x-api-key" not in sent.headers
+    assert sent.content == body
+
+
+async def _assert_fixture_post(wire: AnthropicBatchWireFixture) -> None:
+    assert wire.scope.api_version == "2026-10-21"
+    await assert_sdk_post(
         b'{"requests":[{"custom_id":"wire_fixture","params":' + wire.params + b"}]}"
     )
 
@@ -136,9 +137,9 @@ async def test_native_format_and_effort_share_batch_output_config(
         "stream": False,
         "thinking": {"type": "adaptive"},
     }
-    await _assert_sdk_post(wire)
-    with pytest.raises(ValueError, match="no qualified sampling or explicit reasoning"):
-        transport.batch_context(spec)
+    await _assert_fixture_post(wire)
+    with pytest.raises(ValueError, match="limited to offline preparation"):
+        transport.require_anthropic_batch(spec, for_dispatch=True)
 
 
 @pytest.mark.asyncio
@@ -183,8 +184,8 @@ async def test_batch_cache_requires_explicit_policy_and_exact_fixture_scope(
     baseline = json.loads(uncached.params)
     del baseline["messages"]
     assert params == baseline
-    await _assert_sdk_post(uncached)
-    await _assert_sdk_post(cached)
+    await _assert_fixture_post(uncached)
+    await _assert_fixture_post(cached)
 
 
 @pytest.mark.parametrize("field", ["temperature", "top_p"])

@@ -326,7 +326,7 @@ class StudyBatchFixtureAdmission:
                     "Anthropic study Batch originals differ from the seal"
                 )
             spec, _ = _restore_context(repository, manifest, None)
-            checked = require_anthropic_batch(spec)
+            checked = require_anthropic_batch(spec, for_dispatch=True)
             if (
                 checked.prompt.structured_output != "native"
                 or manifest.native_comparative != is_native_comparative(checked)

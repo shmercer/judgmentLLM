@@ -399,8 +399,8 @@ publication require separate authorization.
 The offline route accepts V3 `anthropic/messages` with `batch_native`, cache
 `off` and non-strict `text` or `auto` output. It uses locally validated text
 for rubric, grouped traits and pairwise work. Tier, account, bulk-live,
-sampling, explicit reasoning and prompt-cache overrides fail
-locally. The Sonnet 4.6 output-token bound is 128,000. Unknown models can be
+sampling and prompt-cache overrides fail locally. The Sonnet 4.6
+output-token bound is 128,000. Unknown models can be
 sealed offline with unknown serving capability. The route checks actual and
 loaded Anthropic 2.3.0 and HTTPX2 2.16.0 before constructing any client.
 Explicit native output is available for offline rubric and comparative preparation on
@@ -408,6 +408,10 @@ Explicit native output is available for offline rubric and comparative preparati
 `output_config.format` with a JSON Schema projection. Each frozen run binds
 one model, and local validation still applies to keyed result rows. See the
 [study preparation settings](anthropic.md#native-message-batches).
+On those exact native scopes, offline preparation can seal adaptive thinking
+controls and the three rubric explanation layouts. Both private submit paths
+retain their original scope of omitted reasoning and native output ordered
+together. [Anthropic Batch reasoning](reasoning-controls.md#anthropic-messages-native-batch-preparation-114-112)
 
 Public submit, refresh, collect, resume and remote cancel fail before opening a
 writer or constructing a client. Local preparation, status, stop and exports
@@ -434,8 +438,11 @@ Start with the [#39 comparative configs](../examples/study-native/sources/cj/REA
 Select `execution.mode: batch_native`, `prompt.structured_output: native`
 and `prompt.native_mechanism: anthropic.messages.output_config.format`.
 Keep independent grouping, cache OFF and output ordered together, with ties
-and explanations disabled. Omit tier, account, sampling and explicit reasoning
-controls. Use the archived 2,048 output cap to reproduce the study payload.
+and explanations disabled. Omit tier, account and sampling. Use the archived
+2,048 output cap and omit reasoning to reproduce the original study payload.
+Offline reasoning contrasts change only the requested control and its
+commitments. The criteria, winner-only schema and occurrence orientation
+stay fixed.
 
 `batch prepare` seals one keyed Messages request per occurrence. `batch crosswalk`
 exposes its original and presented order and initial attempt before collection.
