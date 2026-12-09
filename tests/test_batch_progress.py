@@ -2,6 +2,7 @@
 
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from typer.testing import CliRunner
 
 from judgmentllm import BatchProgressEventV1, prepare_batch, submit_batch
 from judgmentllm.cli import app
-from judgmentllm.cli_controls import ControlEnvelope, batch_progress
+from judgmentllm.cli_controls import ControlEnvelope, Diagnostic, batch_progress
 
 
 def fill_pipe(writer: int) -> None:
@@ -172,6 +173,48 @@ def test_stderr_pipe_failure_preserves_installed_control(
             os.close(reader)
     assert result.returncode == exit_code
     assert result.stdout == healthy.stdout
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX atomic pipe writes")
+@pytest.mark.parametrize("long_identity", [False, True])
+def test_installed_diagnostic_fits_one_atomic_pipe_write(
+    tmp_path: Path, long_identity: bool
+) -> None:
+    console = Path(sys.executable).with_name("judgmentllm")
+    store = tmp_path / "store"
+    prepare_batch(batch_spec(tmp_path), store=store, run_id="001")
+    # ASCII JSON escaping makes the long identity larger than the pipe bound.
+    run_id = "é" * 16_384 if long_identity else "missing-001"
+    completed = subprocess.run(
+        [
+            str(console),
+            "batch",
+            "collect",
+            "--run",
+            run_id,
+            "--store",
+            str(store),
+            "--json",
+        ],
+        cwd=tmp_path,
+        env={
+            "HOME": str(tmp_path),
+            "PATH": os.defpath,
+            "PYTHONUTF8": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 2
+    envelope = ControlEnvelope.model_validate_json(completed.stdout)
+    assert envelope.status == "error" and envelope.run_id == run_id
+    (line,) = completed.stderr.splitlines(keepends=True)
+    assert line.endswith(b"\n") and len(line) <= select.PIPE_BUF
+    diagnostic = Diagnostic.model_validate_json(line)
+    assert diagnostic.category == "not_found"
+    assert diagnostic.run_id == (None if long_identity else run_id)
 
 
 @pytest.mark.r_interop

@@ -171,17 +171,12 @@ def _write_diagnostic(
 ) -> None:
     if invocation.machine:
         _write_machine_stderr(
-            json.dumps(
-                Diagnostic(
-                    event="progress" if progress else "diagnostic",
-                    category=category,
-                    message=message,
-                    run_id=invocation.run_id,
-                ).model_dump(mode="json"),
-                ensure_ascii=True,
-                separators=(",", ":"),
+            Diagnostic(
+                event="progress" if progress else "diagnostic",
+                category=category,
+                message=message,
+                run_id=invocation.run_id,
             )
-            + "\n"
         )
     else:
         typer.echo(message, err=True)
@@ -201,28 +196,45 @@ def progress(event: ProgressEvent) -> None:
 
 def batch_progress(event: BatchProgressEventV1) -> None:
     """Best-effort progress on stderr; a full pipe cannot hold up collection."""
-    line = event.model_dump_json() + "\n"
-    if len(line.encode("ascii")) <= 512:
-        _write_machine_stderr(line, progress=True)
+    _write_machine_stderr(event)
 
 
-def _write_machine_stderr(line: str, *, progress: bool = False) -> None:
+def _stderr_frame(record: Diagnostic | BatchProgressEventV1) -> bytes:
+    if isinstance(record, Diagnostic):
+        line = json.dumps(
+            record.model_dump(mode="json"), ensure_ascii=True, separators=(",", ":")
+        )
+    else:
+        line = record.model_dump_json()
+    return (line + "\n").encode("ascii")
+
+
+def _write_machine_stderr(record: Diagnostic | BatchProgressEventV1) -> None:
     """Keep stderr pressure and write errors out of the machine control result."""
     stream = sys.stderr
     if stream is None or stream.closed:
+        return
+    progress = isinstance(record, BatchProgressEventV1)
+    frame = _stderr_frame(record)
+    if progress and len(frame) > 512:
         return
     try:
         try:
             fd = stream.fileno()
         except (AttributeError, UnsupportedOperation):
             # In-process CLI runners capture a text stream in memory.
-            typer.echo(line, nl=False, err=True)
+            typer.echo(frame.decode("ascii"), nl=False, err=True)
             return
         pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
         if progress and (os.name != "posix" or not pipe):
             return
-        frame = line.encode("ascii")
         if pipe and os.name == "posix":
+            if (
+                len(frame) > select.PIPE_BUF
+                and isinstance(record, Diagnostic)
+                and record.run_id is not None
+            ):
+                frame = _stderr_frame(record.model_copy(update={"run_id": None}))
             _write_posix_stderr_pipe(fd, frame, progress=progress)
         elif pipe:
             _write_windows_diagnostic(fd, frame)
@@ -234,6 +246,9 @@ def _write_machine_stderr(line: str, *, progress: bool = False) -> None:
 
 
 def _write_posix_stderr_pipe(fd: int, frame: bytes, *, progress: bool) -> None:
+    # Nonblocking pipe writes within PIPE_BUF either write the whole frame or fail.
+    if len(frame) > select.PIPE_BUF:
+        return
     with _stderr_pipe_lock:
         # Leave space for ordinary diagnostics when a pipe backs up.
         if progress and not select.select([], [fd], [], 0)[1]:

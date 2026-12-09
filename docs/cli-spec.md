@@ -469,8 +469,10 @@ safe `message`, and nullable `run_id`. Coarse progress categories are `started`,
 `validation_warning` or `runtime_warning` diagnostics; warning-as-error filters
 remain enforced. The stdout envelope and process exit report command failures.
 An available stderr also receives a safe diagnostic. A closed or backpressured
-stderr pipe can lose diagnostics. Empty stderr is valid for quiet successful
-queries.
+stderr pipe can lose diagnostics. On POSIX, each stderr pipe write has an
+atomic size limit including the newline. A diagnostic that exceeds it uses
+`run_id: null` and is dropped if it still exceeds the limit. Empty stderr is
+valid for quiet successful queries.
 
 No prompt, explanation, fixture text, raw response, provider body, credential,
 traceback, or arbitrary exception/input representation is printed. Human mode
