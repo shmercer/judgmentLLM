@@ -139,12 +139,17 @@ jobs:
         timeout-minutes: 1
         shell: pwsh
         run: |
-          if ($env:GITHUB_REPOSITORY -cne 'shmercer/judgmentllm' -or
-              $env:GITHUB_REF -cne 'refs/heads/main' -or
-              $env:GITHUB_WORKFLOW_REF -cne 'shmercer/judgmentllm/.github/workflows/extended.yml@refs/heads/main' -or
-              $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or
+          $repository = 'shmercer/judgmentLLM'
+          $workflowRef = [string]$env:GITHUB_WORKFLOW_REF
+          # GitHub repository names can vary in casing. The workflow path and refs are exact.
+          if (-not [string]::Equals($env:GITHUB_REPOSITORY, $repository, [StringComparison]::OrdinalIgnoreCase) -or
+              -not $workflowRef.StartsWith($repository + '/', [StringComparison]::OrdinalIgnoreCase) -or
+              -not [string]::Equals($workflowRef.Substring($repository.Length), '/.github/workflows/extended.yml@refs/heads/main', [StringComparison]::Ordinal) -or
+              -not [string]::Equals($env:GITHUB_REF, 'refs/heads/main', [StringComparison]::Ordinal) -or
+              -not [string]::Equals($env:GITHUB_REF_PROTECTED, 'true', [StringComparison]::Ordinal) -or
+              -not [string]::Equals($env:GITHUB_WORKFLOW_SHA, $env:GITHUB_SHA, [StringComparison]::Ordinal) -or
               $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
-            throw 'Dispatch the diagnostic from protected main in shmercer/judgmentllm.'
+            throw 'Dispatch the diagnostic from protected main in shmercer/judgmentLLM.'
           }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         timeout-minutes: 5
