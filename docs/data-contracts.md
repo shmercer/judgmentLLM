@@ -427,6 +427,44 @@ configuration and its unset members are omitted as described below. Lists retain
 score consistency. Original label scalars are preserved in `Level.source_label`;
 `Level.label` is the canonical string used by scores and probability records.
 
+## Original scoring receipt v1
+
+The opt-in `run --json --scoring-receipt` view uses the eight version-1
+control-envelope fields with `command` fixed to `run` and `artifacts` fixed to
+`{}`. All fields are required. The original `run_id` is nullable and, when
+present, is the locally generated lowercase UUIDv4 hex string. `run_status`
+and `status` use the existing state and command outcome enums. `error` is null
+on success. Otherwise it contains the existing error `category`, boolean
+`retryable`, and the fixed `message` `Scoring command did not complete. Inspect the original store.`
+
+`data` is a closed object with integer `schema_version: 1`, `mode` (`live`,
+`bulk_live`, or null), `task_kind` (`rubric`, `pairwise`, or null), and
+`counts`. A completed processing call includes the scope and a closed counts
+object with `planned_tasks`, `completed_tasks`, `failed_tasks`,
+`cancelled_tasks`, `blocked_tasks`, `pending_tasks`, `attempts`,
+`successful_results`, `unsuccessful_results`, and `unresolved_submissions`.
+Counts are nonnegative integers through 2^53−1. `planned_tasks` and
+`pending_tasks` are both null when the plan is unknown. With a known plan,
+`pending_tasks` equals the plan minus completed, failed and cancelled tasks,
+and includes blocked and unmaterialized tasks. Completed and failed task
+counts are bounded by their corresponding historical result counts. Each
+result belongs to a distinct task and attempt combination. Grouping can produce
+several results per attempt, and retries can produce several results per task.
+Each unresolved live submission belongs to a distinct attempt. Local
+cancellation can leave a task without a result. An `ok` receipt has no current
+failed, cancelled or blocked tasks. Completion describes materialized work,
+so the pending count follows the plan calculation even when work was filtered.
+
+When the original call fails without a valid summary, `task_kind`, `counts`,
+and `run_status` are null. `mode` is available once execution has selected it
+from the validated configuration. Inconsistent counts produce exit 1 with
+category `internal` and retain the verified original run ID.
+
+The receipt carries local identity and typed processing state. Provider/model
+strings, paths, provider rejections, usage, and arbitrary metadata are outside
+this view. The caller already owns the store path and submitted configuration.
+See the [CLI receipt view and exit codes](cli-spec.md#original-scoring-receipt).
+
 ## Assessment inputs
 
 | Model | Fields and rules |
