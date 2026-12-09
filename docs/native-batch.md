@@ -953,6 +953,44 @@ existing interpretation.
 Manifest 13 records `native_comparative: true` for this scope. The field
 is absent for historical, text and rubric runs.
 
+#### Ordinary comparative submission and recovery
+
+An explicit `batch submit` or `submit_batch()` on one prepared comparative
+shard uses the configured `OPENAI_API_KEY` as the execution credential. The
+same command works noninteractively. It reconstructs and verifies the exact
+sealed upload before credential lookup, journals the sender and operation
+intents, and may upload one file and create one Batch job. An omitted output
+token cap stays omitted. Optional member, upload-byte and per-member output
+cap limits constrain the prepared workload. They provide no estimate or
+guarantee of charges. The fixed OpenAI origin, native Responses schema,
+cache-OFF policy and requested 30-day Files expiry apply.
+
+The initial submit checks that the I/O step limit fits the upload chunks,
+create request and minimum acknowledgment reads before recording the sender.
+A rejected limit can be increased for the first send. The actual acknowledgment
+streams can consume more steps. A send with uncertain acceptance still needs
+the original verified receipt for recovery.
+
+A successful ordinary submit returns the verified `create_receipt` and seal.
+Repeating submit returns the original receipt. This also works for a historical
+sealed comparative run with a verified original receipt, including when local
+status still shows zero accepted jobs after a crash. The runner verifies the
+historical approval, sender and receipts and projects the job locally. Local
+receipt recovery works after approval expiry and without credential lookup.
+When a consumed sender lacks a verified create receipt, ordinary submit leaves
+acceptance unresolved and returns partial completion without provider calls.
+
+Plain status stays offline. Status refresh, collect and resume on an ordinarily
+submitted job only read the verified original job and sources, using the same
+bearer under the fixed credential-scoped routing. Short wait requires a job
+already projected locally. Extended wait can project a verified create receipt
+before fixing its read scope on the first pass. The store retains a private
+keyed verifier for continuity across processes. A replacement key cannot prove
+continuity from OpenAI's Batch responses. Historical sealed remote controls
+retain the original sealed qualification path below. Scientific retry and
+comparative remote cancellation remain disabled.
+[Installed CLI and Python usage](cli-spec.md#ordinary-openai-responses-comparative-submit)
+
 #### OpenAI Responses comparative admission
 
 The [installed approval and submit commands](cli-spec.md#openai-responses-comparative-admission)
@@ -988,9 +1026,10 @@ The private budget issuer boundary has an offline synthetic fixture. The
 production issuer must independently authenticate and supply the immutable
 packet and expected digest for the exact job, backed by reviewed OpenAI
 Responses Batch token bounds, account-applicable rates and retention evidence.
-There is currently no such trusted production source. Comparative approval and
-new submit fail before credential access without it. Operator files, config and
-documentation supply no authority at this boundary. Receipt-backed reads use
+There is currently no such trusted production source. Approval and new submit
+through the sealed qualification path fail before credential access without it.
+Operator files, config and documentation supply no authority at this boundary.
+Receipt-backed reads use
 the original approval and receipts without consulting the issuer.
 
 One explicit submit consumes the sender and can forward one upload and one

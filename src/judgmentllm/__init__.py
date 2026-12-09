@@ -189,6 +189,7 @@ from judgmentllm.batch_models import (  # noqa: E402
     BatchMockOptions,
     BatchOccurrenceCrosswalkV1,
     BatchRunStatusV1,
+    BatchSubmitLimitsV1,
 )
 from judgmentllm.execution.batch_crosswalk import BatchCrosswalkFileV1  # noqa: E402
 from judgmentllm.native_batch import (  # noqa: E402
@@ -217,6 +218,7 @@ __all__ += [
     "BatchOccurrenceCrosswalkV1",
     "BatchCrosswalkFileV1",
     "BatchRunStatusV1",
+    "BatchSubmitLimitsV1",
     "prepare_batch",
     "submit_batch",
     "asubmit_batch",
