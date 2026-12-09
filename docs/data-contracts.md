@@ -427,6 +427,32 @@ configuration and its unset members are omitted as described below. Lists retain
 score consistency. Original label scalars are preserved in `Level.source_label`;
 `Level.label` is the canonical string used by scores and probability records.
 
+## Original scoring receipt v1
+
+The opt-in `run --json --scoring-receipt` view uses the eight version-1
+control-envelope fields with `command` fixed to `run` and `artifacts` fixed to
+`{}`. All fields are required. The original `run_id` is nullable and, when
+present, is the locally generated lowercase UUIDv4 hex string. `run_status`
+and `status` use the existing state and command outcome enums. `error` is null
+on success. Otherwise it contains the existing error `category`, boolean
+`retryable`, and the fixed `message` `Scoring command did not complete. Inspect the original store.`
+
+`data` is a closed object with integer `schema_version: 1`, `mode` (`live`,
+`bulk_live`, or null), `task_kind` (`rubric`, `pairwise`, or null), and
+`counts`. A completed processing call includes the scope and a closed counts
+object with `planned_tasks`, `completed_tasks`, `failed_tasks`,
+`cancelled_tasks`, `blocked_tasks`, `pending_tasks`, `attempts`,
+`successful_results`, `unsuccessful_results`, and `unresolved_submissions`.
+Counts are nonnegative integers through 2^53−1. `planned_tasks` and
+`pending_tasks` can be null when unknown. When the original call fails without
+a valid summary, `task_kind`, `counts`, and `run_status` are null. `mode` is
+available once execution has selected it from the validated configuration.
+
+The receipt carries local identity and typed processing state. Provider/model
+strings, paths, provider rejections, usage, and arbitrary metadata are outside
+this view. The caller already owns the store path and submitted configuration.
+See the [CLI receipt view and exit codes](cli-spec.md#original-scoring-receipt).
+
 ## Assessment inputs
 
 | Model | Fields and rules |
