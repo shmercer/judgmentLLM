@@ -208,8 +208,11 @@ That route has no authoritative original-account evidence. The lower-level
 `authorize_subset_retry` also rejects authorization on that route.
 Recovery can replay existing observations. When older prepared or claimed
 explicit retries are the only pending work, recovery raises the same error
-before activating the run. The send boundary also rejects those retries
-when other work is pending.
+before activating the run. With independent pending work, recovery leaves
+those retries unsent and processes eligible original requests. The partial
+summary and subsequent status expose the positive count as
+`decisions.held_account_unverified_retries`. Physical provenance retains the
+original attempt and submission identities.
 
 Normal resume never repeats completed judgments or invents missing outcomes.
 Uncertain acceptance is reconciled, and acknowledged missing observations require

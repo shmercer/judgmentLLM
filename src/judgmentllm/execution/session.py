@@ -35,8 +35,10 @@ from judgmentllm.execution.retry import (
     authorize_automatic_retry,
     automatic_retry_id,
     explicit_retry_account_unverified,
+    pending_attempt_counts,
     prepare_subset_retry,
     require_explicit_retry_account,
+    unsent_explicit_retry,
 )
 from judgmentllm.output_commitments import validate_output_commitment
 from judgmentllm.persistence.bulk import (
@@ -232,29 +234,20 @@ class ExecutionSession:
             self.concurrency = self.spec.execution.concurrency
             if self.cancelled:
                 self.cancel()
+            self.held_explicit_retries = 0
             with self.transaction():
                 state = self.repository.get_run(run_id).state
                 manifest = self.prepared.manifest
-                if (
-                    state in {"submitted", "partial", "failed", "completed"}
-                    and explicit_retry_account_unverified(manifest)
-                    and self.ordinal >= manifest.initial_transport_count
-                ):
-                    # The sealed index includes first sends. Any other pending
-                    # attempt can still use the normal execution/recovery path.
-                    only_blocked_retries = self.repository.connection.execute(
-                        """
-                        SELECT MIN(state IN ('prepared', 'claimed')
-                                   AND attempt_number > 1 AND next_eligible_at IS NULL)
-                        FROM attempts
-                        WHERE run_id=? AND state IN (
-                            'prepared', 'claimed', 'submitting', 'acknowledged',
-                            'response_saved', 'uncertain'
-                        )
-                        """,
-                        (run_id,),
-                    ).fetchone()[0]
-                    if only_blocked_retries == 1:
+                if explicit_retry_account_unverified(manifest):
+                    pending, self.held_explicit_retries = pending_attempt_counts(
+                        self.repository, run_id
+                    )
+                    if (
+                        state
+                        in {"submitted", "running", "partial", "failed", "completed"}
+                        and pending == self.held_explicit_retries > 0
+                        and self.ordinal >= manifest.initial_transport_count
+                    ):
                         require_explicit_retry_account(manifest)
                 if state == "submitted":
                     self.repository.transition("run", run_id, run_id, "running")
@@ -674,6 +667,13 @@ class ExecutionSession:
                     self.prepared.store.verify(
                         self.repository.get_artifact(self.run_id, digest)
                     )
+                if self.held_explicit_retries and unsent_explicit_retry(existing):
+                    if (submission.state, submission.certainty) != (
+                        "prepared",
+                        "not_started",
+                    ):
+                        raise IntegrityError("held retry has conflicting send state")
+                    continue
             return work
 
     def repair_committed(self, attempt: AttemptRecord, status: str) -> None:
@@ -748,7 +748,7 @@ class ExecutionSession:
             return False
         # Older releases could prepare a retry that was never sent. Apply the
         # account gate on plain recovery as well, before checking credentials.
-        if attempt.attempt_number > 1 and attempt.next_eligible_at is None:
+        if unsent_explicit_retry(attempt):
             require_explicit_retry_account(self.prepared.manifest)
         if (
             self.bulk_live != (bulk is not None)
@@ -1580,9 +1580,12 @@ class ExecutionSession:
                     "completed"
                     if summary.logical_completed_tasks == summary.tasks
                     and not summary.unresolved_submissions
+                    and not self.held_explicit_retries
                     else (
                         "partial"
-                        if summary.results or summary.unresolved_submissions
+                        if summary.results
+                        or summary.unresolved_submissions
+                        or self.held_explicit_retries
                         else "failed"
                     )
                 )

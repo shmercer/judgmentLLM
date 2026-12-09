@@ -39,6 +39,9 @@ def cli(
     deny_credential_lookup: bool = False,
     offline_auth: bool = False,
     queued_schedule: Path | None = None,
+    python: Path | None = None,
+    entrypoint: Path | None = None,
+    stop_before_ordinal: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     root.mkdir(parents=True, exist_ok=True)
     env = {
@@ -70,12 +73,15 @@ def cli(
         env["OPENAI_API_KEY"] = key
     if queued_schedule is not None:
         env["DECISIONS_FIXTURE_QUEUED_SCHEDULE"] = str(queued_schedule)
-    console = Path(sys.executable).with_name(
+    if stop_before_ordinal is not None:
+        env["DECISIONS_FIXTURE_STOP_BEFORE_ORDINAL"] = str(stop_before_ordinal)
+    executable = python or Path(sys.executable)
+    console = entrypoint or executable.with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
     result = subprocess.run(
         [
-            sys.executable,
+            str(executable),
             "-I",
             "-B",
             str(OFFLINE_LAUNCHER.resolve()),
@@ -99,6 +105,167 @@ def control(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
     data = json.loads(result.stdout)
     assert data["schema_version"] == 1
     return data
+
+
+@pytest.mark.parametrize("pending_state", ["prepared", "claimed"])
+def test_mixed_bulk_live_legacy_retry_allows_independent_work(
+    tmp_path: Path, pending_state: str
+) -> None:
+    spec = spec_for(tmp_path / "inputs", sources=4, maximum=3)
+    config = tmp_path / "run.json"
+    document = spec.model_dump(mode="json", exclude_unset=True)
+    document["execution"].update(mode="bulk_live", concurrency=1)
+    config.write_text(json.dumps(document), encoding="utf-8")
+    store = tmp_path / "store"
+    store_option = ("--store", str(store))
+    # The optional historical interpreter reproduces the upgrade against a
+    # locally installed base. Standard tests use the same journal writer and
+    # synthesize the legacy explicit authorization through its lower-level API.
+    historical = os.environ.get("JUDGMENTLLM_TEST_DECISIONS_LEGACY_PYTHON")
+    legacy_python = Path(historical).absolute() if historical else None
+    started = control(
+        cli(
+            tmp_path,
+            "run",
+            "--config",
+            str(config),
+            *store_option,
+            python=legacy_python,
+            stop_before_ordinal=1,
+        )
+    )
+    assert started["data"]["results"] == 3
+    run_id = started["run_id"]
+    run = ("--run", run_id, *store_option)
+    crash = cli(
+        tmp_path,
+        "resume",
+        *run,
+        crash="after_submit",
+        python=legacy_python,
+        stop_before_ordinal=2,
+    )
+    assert crash.returncode == 79, (crash.stdout, crash.stderr)
+    crash = cli(
+        tmp_path,
+        "resume",
+        *run,
+        crash="after_evidence_commit",
+        python=legacy_python,
+        stop_before_ordinal=3,
+    )
+    assert crash.returncode == 79, (crash.stdout, crash.stderr)
+    staged = cli(
+        tmp_path,
+        str(store),
+        run_id,
+        pending_state,
+        key=None,
+        deny_credential_lookup=True,
+        python=legacy_python,
+        entrypoint=HOOK / "legacy_retry.py",
+    )
+    assert staged.returncode == 0, (staged.stdout, staged.stderr)
+    legacy_origin = (tmp_path / "import-origin.txt").read_text()
+    forwarding_log = tmp_path / "forwarding.jsonl"
+    original_forwards = forwarding_log.read_bytes()
+    assert len(original_forwards.splitlines()) == 3
+    with Repository(store) as repository:
+        committed, held, uncertain, received, untouched = repository.iter_attempts(
+            run_id
+        )
+        assert [a.state for a in (committed, held, uncertain, received, untouched)] == [
+            "normalized",
+            pending_state,
+            "uncertain",
+            "response_saved",
+            "prepared",
+        ]
+        held_submission = repository.get_submission_for_attempt(run_id, held.attempt_id)
+        assert (
+            held_submission is not None and held_submission.certainty == "not_started"
+        )
+        assert held.authorization_id == "legacy-retry"
+        original_rows = tuple(repository.iter_results(run_id))
+        assert [row.status for row in original_rows] == [
+            "complete",
+            "invalid",
+            "complete",
+        ]
+
+    resumed = cli(tmp_path, "resume", *run, filtered=False)
+    data = control(resumed)["data"]
+    assert (
+        resumed.returncode == 3
+        and data["decisions"]["held_account_unverified_retries"] == 1
+    )
+    if historical:
+        assert (tmp_path / "import-origin.txt").read_text() != legacy_origin
+    assert data["successful_results"] == 7 and data["unsuccessful_results"] == 2
+    assert data["unresolved_submissions"] == 1 and data["retry_operations"] == 1
+    assert data["submission_certainty"]["unknown"] == 1
+    assert data["submission_certainty"]["not_started"] == 1
+    assert data["decisions"]["known_invocations"] == 3
+    assert data["decisions"]["input_tokens"] is None
+    with Repository(store) as repository:
+        final_attempts = tuple(repository.iter_attempts(run_id))
+        assert final_attempts[:3] == (committed, held, uncertain)
+        final_received, final_first_send = final_attempts[3:]
+        assert (final_received.attempt_id, final_first_send.attempt_id) == (
+            received.attempt_id,
+            untouched.attempt_id,
+        )
+        assert final_received.state == final_first_send.state == "normalized"
+        assert (
+            repository.get_submission_for_attempt(run_id, held.attempt_id)
+            == held_submission
+        )
+        rows = tuple(repository.iter_results(run_id))
+        assert rows[:3] == original_rows
+        assert [row.attempt_id for row in rows[3:]] == [received.attempt_id] * 3 + [
+            untouched.attempt_id
+        ] * 3
+    all_forwards = forwarding_log.read_bytes()
+    assert all_forwards.startswith(original_forwards)
+    assert len(all_forwards.splitlines()) == len(set(all_forwards.splitlines())) == 4
+
+    status = control(
+        cli(tmp_path, "runs", "status", *run, key=None, deny_credential_lookup=True)
+    )
+    assert status["data"]["decisions"]["held_account_unverified_retries"] == 1
+    replay = cli(tmp_path, "resume", *run, key=None, deny_credential_lookup=True)
+    assert replay.returncode == 3
+    assert control(replay)["data"]["decisions"] == status["data"]["decisions"]
+    bundle = control(
+        cli(
+            tmp_path,
+            "results",
+            "provenance",
+            *run,
+            key=None,
+            deny_credential_lookup=True,
+        )
+    )
+    physical = next(
+        f["artifact"]
+        for f in bundle["data"]["manifest"]["files"]
+        if f["name"] == "physical.jsonl"
+    )
+    run_directory = Path(status["artifacts"]["run_directory"])
+    physicals = [
+        json.loads(line)
+        for line in (run_directory / physical["relative_path"])
+        .read_bytes()
+        .splitlines()
+    ]
+    original_hold = next(
+        row for row in physicals if row["identity"]["attempt_id"] == held.attempt_id
+    )
+    assert original_hold["identity"]["submission_id"] == held_submission.submission_id
+    assert original_hold["invocation_evidence"] == "not_started"
+    assert original_hold["state"] == "prepared" and "reservation" not in original_hold
+    assert forwarding_log.read_bytes() == all_forwards
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
 
 
 def test_installed_retry_reports_unverified_original_account(tmp_path: Path) -> None:
@@ -237,6 +404,7 @@ def test_installed_legacy_retry_refusal_preserves_partial_run(
     assert reply["run_status"] == "partial"
     assert reply["error"]["category"] == "retry_account_unverified"
     assert reply["error"]["retryable"] is False
+    assert reply["data"]["decisions"]["held_account_unverified_retries"] == 1
     with Repository(store) as repository:
         assert repository.summary(run_id) == before
         assert repository.get_owner(run_id) is None

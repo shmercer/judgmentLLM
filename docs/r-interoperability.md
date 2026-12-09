@@ -93,6 +93,12 @@ selection in a fresh process. R checks the rejected retry against the exported
 original attempts for full and minimal capture, with physical usage counted
 once per original submission. [CLI retry contract](cli-spec.md#explicit-subset-retries)
 
+For a mixed OpenAI Decisions run with legacy unsent retries, read the optional
+`data$decisions$held_account_unverified_retries` count from resume or status.
+The physical companion retains the original attempt and submission IDs with
+`invocation_evidence = "not_started"` for held retries. Keep these distinct
+from uncertain invocations and select normalized results by attempt ID.
+
 
 ## PR B implementation
 

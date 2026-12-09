@@ -114,6 +114,30 @@ def explicit_retry_account_unverified(
     return type(manifest) is ExecutableRunManifestV9
 
 
+def unsent_explicit_retry(attempt: AttemptRecord) -> bool:
+    return (
+        attempt.state in {"prepared", "claimed"}
+        and attempt.attempt_number > 1
+        and attempt.next_eligible_at is None
+    )
+
+
+def pending_attempt_counts(repository: Repository, run_id: str) -> tuple[int, int]:
+    """Count pending attempts and the subset that are unsent explicit retries."""
+    pending, explicit = repository.connection.execute(
+        """
+        SELECT COUNT(*), COUNT(CASE WHEN state IN ('prepared', 'claimed')
+              AND attempt_number > 1 AND next_eligible_at IS NULL THEN 1 END)
+        FROM attempts
+        WHERE run_id=? AND state IN (
+            'prepared', 'claimed', 'submitting', 'acknowledged', 'response_saved', 'uncertain'
+        )
+        """,
+        (run_id,),
+    ).fetchone()
+    return int(pending), int(explicit)
+
+
 def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
     """Enforce the ordinary OpenAI Decisions account-proof boundary."""
     if explicit_retry_account_unverified(manifest):

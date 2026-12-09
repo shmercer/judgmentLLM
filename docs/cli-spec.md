@@ -413,8 +413,12 @@ independent evidence linking the original account to the retry. The rejection
 occurs before credential lookup and retry authorization. Plain resume can
 recover saved observations. When an older prepared or claimed explicit retry
 is the only pending work, plain resume returns the same disposition before
-activating the run, preserving its durable status. The send guard also rejects
-that attempt before credential lookup when other work is pending.
+activating the run, preserving its durable status. In a mixed run, resume
+leaves those attempts in their original state and processes independent first
+sends and receipt recovery. A partial reply and subsequent status report the
+count in `data.decisions.held_account_unverified_retries`. The physical
+provenance retains each original attempt and submission ID with
+`invocation_evidence: not_started`. Held retries have no bulk reservation.
 
 ### Mock execution inputs
 

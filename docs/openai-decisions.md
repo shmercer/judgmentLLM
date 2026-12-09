@@ -107,7 +107,9 @@ hash, process restart nor a timeout authorizes another assessment request.
 Explicit retries in both live modes fail closed with `retry_account_unverified`.
 The sealed account scope records declared intent, and the adapter has no
 authoritative original-account proof. Previously committed attempts remain
-available for inspection and export. See the [public CLI retry disposition](cli-spec.md#explicit-subset-retries).
+available for inspection and export. An old unsent explicit retry remains
+held while resume recovers receipts and dispatches eligible first requests
+elsewhere in the same run. See the [public CLI retry disposition](cli-spec.md#explicit-subset-retries).
 
 An otherwise valid comparative Choice with omitted or null confidence remains
 `invalid` with `invalid_output` in canonical results. In full and minimal capture,
