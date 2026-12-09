@@ -16,6 +16,7 @@ from judgmentllm._auth import _resolve_credentials
 from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchSubmitLimitsV1,
     OpenAIBatchShardV1,
     SecretServiceItemV1,
 )
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 
 APPROVAL = "openai-study-approval"
 SENDER = "openai-study-sender"
+COMPARATIVE_SENDER = "openai-comparative-sender"
 REFERENCE = "batch/openai-study-approval.json"
 SELECTOR = "OPENAI_API_KEY"
 KEYRING_SELECTOR = "provider=openai"
@@ -126,6 +128,12 @@ class StudyAnchor(EvidenceModel):
 
 class StudySender(StudyAnchor):
     owner_token: ID
+
+
+class ComparativeSender(EvidenceModel):
+    owner_token: ID
+    nonce: SHA256 = Field(repr=False)
+    key_mac: SHA256 = Field(repr=False)
 
 
 def has_study_approval(repository: Repository, run_id: str) -> bool:
@@ -272,16 +280,18 @@ def _require_comparative_budget(
     return reviewed_digest
 
 
-def _require_original_receipts(
+def _original_create_receipt(
     session: OpenAIBatchSession,
     shard: OpenAIBatchShardV1,
     intents: list[BatchOperationIntentV1],
-) -> None:
+    *,
+    allow_missing: bool = False,
+) -> BatchOperationReceiptV1 | None:
     repository, run_id = session.repository, session.run_id
 
     def retained(
         intent: BatchOperationIntentV1, *, projected_required: bool
-    ) -> BatchOperationReceiptV1:
+    ) -> BatchOperationReceiptV1 | None:
         receipt = read_reference(
             repository,
             run_id,
@@ -289,6 +299,8 @@ def _require_original_receipts(
             BatchOperationReceiptV1,
         )
         if receipt is None:
+            if allow_missing:
+                return None
             raise LifecycleError(
                 "validation", "OpenAI keyring Batch acceptance is unresolved"
             )
@@ -308,6 +320,8 @@ def _require_original_receipts(
         return receipt
 
     if len(intents) != 2:
+        if allow_missing:
+            return None
         raise LifecycleError(
             "validation", "OpenAI keyring Batch requires its original create receipt"
         )
@@ -315,6 +329,8 @@ def _require_original_receipts(
     submission = repository.get_submission(run_id, create.instance_id)
     uploaded = retained(upload, projected_required=True)
     created = retained(create, projected_required=submission.certainty == "accepted")
+    if uploaded is None or created is None:
+        return None
     if (
         upload.payload_sha256 != shard.input.sha256
         or create.remote_id != uploaded.remote_id
@@ -342,6 +358,181 @@ def _require_original_receipts(
         submission.certainty == "accepted" and projection[0] is None
     ):
         raise IntegrityError("OpenAI keyring Batch job lacks its batch projection")
+    return created
+
+
+def _require_single_fact(session: OpenAIBatchSession, entity: str) -> None:
+    count = session.repository.connection.execute(
+        "SELECT count(*) FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=?",
+        (session.run_id, entity),
+    ).fetchone()[0]
+    if count > 1:
+        raise IntegrityError("OpenAI Batch has conflicting sender or approval facts")
+
+
+def _operation_rows(session: OpenAIBatchSession) -> list[tuple[str, str]]:
+    return session.repository.connection.execute(
+        "SELECT record_json,intent_sha256 FROM batch_operations WHERE run_id=? ORDER BY rowid LIMIT 3",
+        (session.run_id,),
+    ).fetchall()
+
+
+def _sender_intents(
+    session: OpenAIBatchSession,
+    shard: OpenAIBatchShardV1,
+    owner_token: str | None,
+    operations: list[tuple[str, str]],
+) -> list[BatchOperationIntentV1]:
+    intents = [BatchOperationIntentV1.model_validate_json(row[0]) for row in operations]
+    if [intent.kind for intent in intents] != ["upload", "create"][: len(intents)]:
+        raise IntegrityError("OpenAI Batch operations differ from the original sender")
+    for intent, operation in zip(intents, operations, strict=True):
+        digest = bytes_digest(canonical_bytes(intent))
+        if (
+            intent.run_id,
+            intent.manifest_sha256,
+            intent.shard_id,
+            intent.owner_token,
+            intent.service_id,
+            intent.sequence,
+            digest,
+        ) != (
+            session.run_id,
+            session.manifest_sha256,
+            shard.shard_id,
+            owner_token,
+            shard.context.service_id,
+            1,
+            operation[1],
+        ):
+            raise IntegrityError(
+                "OpenAI Batch operation differs from its durable intent"
+            )
+        session.store.verify(session.repository.get_artifact(session.run_id, digest))
+    return intents
+
+
+async def control_ordinary_comparative(
+    session: OpenAIBatchSession,
+    *,
+    submitting: bool,
+    spec: RunSpecification | None,
+    use_frozen_snapshot: bool,
+    limits: BatchSubmitLimitsV1 | None,
+) -> BatchOperationReceiptV1 | None:
+    """Admit an initial explicit send, or verify the original job for recovery."""
+    repository, run_id = session.repository, session.run_id
+    manifest = session.manifest
+    if not manifest.native_comparative or manifest.batch_shard_count != 1:
+        raise LifecycleError(
+            "validation", "OpenAI comparative Batch requires one prepared shard"
+        )
+    if spec is not None or use_frozen_snapshot:
+        session.open_sources(spec, use_frozen_snapshot)
+    if has_study_approval(repository, run_id):
+        if not submitting:
+            raise LifecycleError(
+                "validation", "OpenAI study Batch requires its original seal"
+            )
+        return admit_study(
+            session, session.manifest_sha256, keyring=True, recover_only=True
+        )
+
+    shards = tuple(rows(repository, "batch_preparations", run_id, OpenAIBatchShardV1))
+    if len(shards) != 1 or shards[0].context != manifest.batch_context:
+        raise IntegrityError("OpenAI comparative Batch shard differs from its seal")
+    shard = shards[0]
+    _require_single_fact(session, COMPARATIVE_SENDER)
+    sender = latest(
+        repository,
+        run_id,
+        "cursor",
+        COMPARATIVE_SENDER,
+        ComparativeSender,
+        require_retained=True,
+    )
+    operations = _operation_rows(session)
+
+    def key_mac(key: str, nonce: str) -> str:
+        return hmac.digest(
+            key.encode("utf-8"),
+            canonical_bytes(
+                [
+                    COMPARATIVE_SENDER,
+                    run_id,
+                    session.manifest_sha256,
+                    shard.shard_id,
+                    nonce,
+                ]
+            ),
+            "sha256",
+        ).hex()
+
+    if sender is None and not operations:
+        if not submitting or stopped(repository, run_id):
+            return None
+        if (
+            repository.connection.execute(
+                "SELECT 1 FROM submissions WHERE run_id=? "
+                "UNION ALL SELECT 1 FROM batches WHERE run_id=? AND remote_id IS NOT NULL LIMIT 1",
+                (run_id, run_id),
+            ).fetchone()
+            is not None
+        ):
+            raise IntegrityError(
+                "OpenAI comparative Batch job lacks its original sender"
+            )
+        if limits is not None:
+            generation = manifest.generation.settings
+            cap = generation.max_output_tokens if generation is not None else None
+            if (
+                (
+                    limits.max_members is not None
+                    and shard.member_count > limits.max_members
+                )
+                or (
+                    limits.max_input_bytes is not None
+                    and shard.input.byte_length > limits.max_input_bytes
+                )
+                or (
+                    limits.max_output_tokens is not None
+                    and (cap is None or cap > limits.max_output_tokens)
+                )
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "OpenAI comparative Batch exceeds its submission limits",
+                )
+        if session.prepared is None:
+            session.open_sources(spec, use_frozen_snapshot)
+        payload = session.shard_payload(shard)
+        session.budget.remaining()
+        key = _resolve_credentials("openai")._api_key()
+        nonce = secrets.token_hex(32)
+        sender = ComparativeSender(
+            owner_token=session.token, nonce=nonce, key_mac=key_mac(key, nonce)
+        )
+        session.adapter.bind_key(key)
+        session.write_fact("cursor", COMPARATIVE_SENDER, sender)
+        session.comparative_can_send = True
+        await session.submit_shard(shard, payload)
+        operations = _operation_rows(session)
+
+    intents = _sender_intents(
+        session, shard, sender.owner_token if sender else None, operations
+    )
+    receipt = _original_create_receipt(session, shard, intents, allow_missing=True)
+    if receipt is not None and not submitting:
+        assert sender is not None
+        session.budget.remaining()
+        key = _resolve_credentials("openai")._api_key()
+        if not hmac.compare_digest(sender.key_mac, key_mac(key, sender.nonce)):
+            raise LifecycleError(
+                "validation",
+                "OpenAI comparative Batch requires its original credential",
+            )
+        session.adapter.bind_key(key)
+    return receipt
 
 
 def admit_study(
@@ -351,15 +542,18 @@ def admit_study(
     submitting: bool = False,
     approving: StudyLimits | None = None,
     keyring: bool = False,
-) -> None:
+    recover_only: bool = False,
+) -> BatchOperationReceiptV1 | None:
     repository, run_id = session.repository, session.run_id
     manifest = session.manifest
-    assert (
-        isinstance(manifest, ExecutableRunManifestV13) and session.prepared is not None
-    )
     if (
         session.manifest_sha256 != seal
-        or not requires_study_approval(manifest, session.prepared.spec)
+        or (
+            not manifest.native_comparative
+            if recover_only
+            else session.prepared is None
+            or not requires_study_approval(manifest, session.prepared.spec)
+        )
         or (manifest.native_comparative and not keyring)
         or manifest.cache_policy_version == 3
         or manifest.batch_shard_count != 1
@@ -372,23 +566,12 @@ def admit_study(
     selector = KEYRING_SELECTOR if keyring else SELECTOR
 
     # Read the durable approval and original sender before touching credentials.
-    def anchor(entity: str) -> None:
-        count = repository.connection.execute(
-            "SELECT count(*) FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=?",
-            (run_id, entity),
-        ).fetchone()[0]
-        if count > 1:
-            raise IntegrityError("OpenAI study Batch has conflicting approval facts")
-
-    anchor(APPROVAL)
-    anchor(SENDER)
+    _require_single_fact(session, APPROVAL)
+    _require_single_fact(session, SENDER)
     prior = read_reference(repository, run_id, REFERENCE, StudyApproval)
     committed = latest(repository, run_id, "cursor", APPROVAL, StudyAnchor)
     sender = latest(repository, run_id, "cursor", SENDER, StudySender)
-    operations = repository.connection.execute(
-        "SELECT record_json,intent_sha256 FROM batch_operations WHERE run_id=? ORDER BY rowid LIMIT 3",
-        (run_id,),
-    ).fetchall()
+    operations = _operation_rows(session)
     if approving is not None:
         if any((prior, committed, sender, operations)) or stopped(repository, run_id):
             raise LifecycleError(
@@ -412,7 +595,9 @@ def admit_study(
                 "OpenAI study Batch requires its original credential source",
             )
         if sender is None:
-            if operations or not submitting or stopped(repository, run_id):
+            if operations or (
+                not recover_only and (not submitting or stopped(repository, run_id))
+            ):
                 raise LifecycleError(
                     "validation",
                     "OpenAI study Batch requires an active submit or its original sender",
@@ -423,12 +608,13 @@ def admit_study(
             raise LifecycleError(
                 "validation", "OpenAI keyring Batch submit has already been consumed"
             )
-        elif not operations:
+        elif not operations and not recover_only:
             raise LifecycleError(
                 "validation", "OpenAI study Batch sender has no recoverable operation"
             )
         limits = prior.limits
-    require_current(limits.expires_at)
+    if not recover_only:
+        require_current(limits.expires_at)
     if manifest.native_comparative:
         if (approving is not None or submitting) and limits.comparative_consent is None:
             raise LifecycleError(
@@ -465,42 +651,11 @@ def admit_study(
             "validation", "OpenAI study Batch has unapproved generation controls"
         )
     shard = shards[0]
-    if sender is None:
+    if sender is None and not recover_only:
         session.shard_payload(shard)
-    intents = [BatchOperationIntentV1.model_validate_json(row[0]) for row in operations]
-    if intents and (
-        sender is None
-        or [intent.kind for intent in intents] != ["upload", "create"][: len(intents)]
-        or any(
-            (
-                intent.run_id,
-                intent.manifest_sha256,
-                intent.shard_id,
-                intent.owner_token,
-                intent.service_id,
-                intent.sequence,
-            )
-            != (
-                run_id,
-                seal,
-                shard.shard_id,
-                sender.owner_token,
-                manifest.batch_context.service_id,
-                1,
-            )
-            for intent in intents
-        )
-    ):
-        raise IntegrityError(
-            "OpenAI study Batch operations differ from the original sender"
-        )
-    for intent, operation in zip(intents, operations, strict=True):
-        digest = bytes_digest(canonical_bytes(intent))
-        if digest != operation[1]:
-            raise IntegrityError(
-                "OpenAI study Batch operation differs from its durable intent"
-            )
-        session.store.verify(repository.get_artifact(run_id, digest))
+    intents = _sender_intents(
+        session, shard, sender.owner_token if sender else None, operations
+    )
 
     budget_sha = prior.comparative_budget_sha256 if prior is not None else None
 
@@ -527,6 +682,8 @@ def admit_study(
         raise LifecycleError(
             "validation", "OpenAI study Batch approval differs from its sealed scope"
         )
+    if recover_only:
+        return _original_create_receipt(session, shard, intents, allow_missing=True)
     if manifest.native_comparative and (approving is not None or submitting):
         if submitting and budget_sha is None:
             raise LifecycleError(
@@ -559,7 +716,7 @@ def admit_study(
                 "validation", "OpenAI keyring Batch requires no ambient OpenAI API key"
             )
         if sender is not None:
-            _require_original_receipts(session, shard, intents)
+            _original_create_receipt(session, shard, intents)
         from judgmentllm._gemini_batch_keyring import (
             GeminiBatchKeyringError,
             openai_batch_key,
@@ -615,9 +772,9 @@ def admit_study(
             APPROVAL,
             StudyAnchor(approval_sha256=artifact.sha256),
         )
-        return
+        return None
     assert committed is not None
-    session.adapter.bind_study_key(key)
+    session.adapter.bind_key(key)
     if sender is None:
         fact(
             repository,
@@ -631,3 +788,4 @@ def admit_study(
         )
         session.study_can_send = True
     session.study_expires_at = limits.expires_at
+    return None

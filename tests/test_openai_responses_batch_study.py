@@ -127,6 +127,7 @@ def cli(
         ],
         cwd=directory,
         env=environment,
+        stdin=subprocess.DEVNULL,
         encoding="utf-8",
         capture_output=True,
         timeout=35,
@@ -156,7 +157,7 @@ def cli(
     ]
     assert envelope["schema_version"] == 1
     if error_category is not None:
-        assert envelope["status"] == "error"
+        assert envelope["status"] == ("partial" if exit_code == 3 else "error")
         assert envelope["error"]["category"] == error_category
     if error_message is not None:
         assert envelope["error"]["message"] == error_message

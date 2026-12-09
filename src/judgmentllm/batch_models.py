@@ -41,6 +41,14 @@ class BatchControlOptionsV1(EvidenceModel):
     max_result_rows: int = Field(default=128, gt=0)
 
 
+class BatchSubmitLimitsV1(EvidenceModel):
+    """Optional workload limits for one ordinary OpenAI comparative submit."""
+
+    max_members: int | None = Field(default=None, gt=0)
+    max_input_bytes: int | None = Field(default=None, gt=0)
+    max_output_tokens: int | None = Field(default=None, gt=0)
+
+
 class SecretServiceItemV1(EvidenceModel):
     """Private identity of one item in the original Secret Service session."""
 
@@ -277,6 +285,9 @@ class BatchRunStatusV1(EvidenceModel):
         default=None, exclude_if=lambda value: value is None
     )
     collection: OpenAIBatchCollectionV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    create_receipt: BatchOperationReceiptV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

@@ -1018,6 +1018,37 @@ missing original create receipt also ends the invocation locally. Every provider
 request, including a collection read, requires the exact approval to be current.
 See the [scope and approval packet](native-batch.md#openai-responses-local-keyring-handoff).
 
+### Ordinary OpenAI Responses comparative submit
+
+Prepare an independent forced-choice V3 comparative run with cache OFF and
+strict native output on exact `gpt-6-luna` or `gpt-6.1-terra` Responses. With
+`OPENAI_API_KEY` configured, explicitly submit the original one-shard run.
+The command also works in noninteractive scripts and needs no separate approval.
+
+```console
+judgmentllm batch prepare --config CONFIG --run ID --store STORE --json
+judgmentllm batch submit --run ID --store STORE --json
+judgmentllm batch status --run ID --store STORE --json
+judgmentllm batch status --run ID --store STORE --refresh --json
+judgmentllm batch collect --run ID --store STORE --json
+```
+
+Supply any of `--max-members`, `--max-input-bytes` and `--max-output-tokens`
+to check the prepared workload before the initial send. The output limit
+requires a committed `generation.max_output_tokens` at or below that limit.
+These checks measure workload. Any spend estimate depends on provider pricing
+and billable usage. Python callers can pass `submit_limits=BatchSubmitLimitsV1(...)`
+to `submit_batch()` or `asubmit_batch()`.
+
+Save `data.create_receipt` and `data.source_manifest_sha256` from a successful
+submit. The receipt's `remote_id` identifies the original provider job and its
+`instance_id` joins the create intent in `operations.jsonl`. Repeating submit
+can recover the same receipt from either an ordinary or a historical sealed
+comparative run. An unresolved send returns exit 3 with `partial_completion`.
+Status without refresh is credential-free. Refresh, collect and resume on an
+ordinarily submitted job use the original credential and issue only provider reads.
+[Receipt and recovery contract](native-batch.md#ordinary-comparative-submission-and-recovery)
+
 ### OpenAI Responses comparative admission
 
 Use the original #39 V3 comparative setup with independent forced choices,
@@ -1036,9 +1067,9 @@ Supply `--max-spend-microusd` as a positive integer in millionths of USD. Before
 keyring access, the runner requires a matching versioned budget packet and
 commitment from a trusted independent issuer. The runner checks the complete
 shard's conservative token-based cost against both the owner and reviewer
-ceilings. The existing byte limit bounds transport size. Production comparative
-approval and submit require a trusted issuer, which the installed runner
-currently lacks. The command sequence below is exercised by the offline
+ceilings. The existing byte limit bounds transport size. Sealed comparative
+qualification approval and submit require a trusted issuer, which the installed
+runner currently lacks. The command sequence below is exercised by the offline
 installed fixture.
 
 ```console

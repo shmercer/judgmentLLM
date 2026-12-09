@@ -11,6 +11,7 @@ from judgmentllm.batch_models import (
     BatchLimitsV1,
     BatchMockOptions,
     BatchRunStatusV1,
+    BatchSubmitLimitsV1,
 )
 from judgmentllm.cli_controls import LifecycleGroup, fail, perform
 from judgmentllm.config import load_run_spec
@@ -294,11 +295,38 @@ def register_commands(app: typer.Typer) -> None:
                 help="Match the OpenAI V13 manifest SHA-256 to the local keyring approval."
             ),
         ] = None,
+        max_members: Annotated[
+            int | None,
+            typer.Option(
+                min=1, help="Limit prepared members for ordinary comparative submit."
+            ),
+        ] = None,
+        max_input_bytes: Annotated[
+            int | None,
+            typer.Option(
+                min=1,
+                help="Limit prepared upload bytes for ordinary comparative submit.",
+            ),
+        ] = None,
+        max_output_tokens: Annotated[
+            int | None,
+            typer.Option(
+                min=1,
+                help="Require a prepared output cap at or below this per-member limit.",
+            ),
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if name != "submit" and any(
+                value is not None
+                for value in (max_members, max_input_bytes, max_output_tokens)
+            ):
+                raise LifecycleError(
+                    "validation", "Submission limits require batch submit"
+                )
             if wait and name != "collect":
                 raise LifecycleError("validation", "--wait requires batch collect")
             if wait_seconds is not None and (name != "collect" or not wait):
@@ -402,6 +430,16 @@ def register_commands(app: typer.Typer) -> None:
                 anthropic_study_seal=anthropic_study_seal,
                 openai_study_seal=openai_study_seal,
                 openai_keyring_seal=openai_keyring_seal,
+                submit_limits=BatchSubmitLimitsV1(
+                    max_members=max_members,
+                    max_input_bytes=max_input_bytes,
+                    max_output_tokens=max_output_tokens,
+                )
+                if any(
+                    value is not None
+                    for value in (max_members, max_input_bytes, max_output_tokens)
+                )
+                else None,
             )
             if name == "collect":
                 return collect_batch(

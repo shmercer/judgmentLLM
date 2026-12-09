@@ -922,14 +922,19 @@ grouped scores and explanations. The private approval and sender records stay
 in the store, and the audit and normalized export schemas retain their existing
 versions. [Installed CLI contract](cli-spec.md#openai-responses-study-admission)
 
-For pairwiseLLM P4, call `batch collect` (optionally with bounded wait) and
-`batch resume` on the same admitted run using the original `--openai-keyring-seal`.
+For pairwiseLLM P4, explicitly submit the prepared comparative run through
+ordinary `batch submit` with the configured credential. Save the version-1
+envelope's `data.create_receipt` and `data.source_manifest_sha256`. Match the
+receipt's `instance_id` and `remote_id` to `operations.jsonl` and `jobs.jsonl`
+when consuming a saved audit. Call `batch collect` (optionally with bounded
+wait) or `batch resume` on the same ordinary run with the original credential.
+For a historical sealed job, use the original `--openai-keyring-seal` for remote
+reads. Ordinary submit can recover its original create receipt locally.
 Check the version-1 envelope, expected command, run ID, store and
 `data.source_manifest_sha256`. Exit 3 with `partial_completion` is a recoverable
 outcome. Retain the original reference and use the CLI's wait controls within
-the caller's subprocess deadline. A new comparative job uses the separate
-[owner approval and one-submit commands](cli-spec.md#openai-responses-comparative-admission).
-[Comparative collection commands](cli-spec.md#openai-responses-comparative-collection)
+the caller's subprocess deadline.
+[Ordinary submit and receipt](cli-spec.md#ordinary-openai-responses-comparative-submit)
 
 At a partial or settled cut, use the V2 `results provenance` bundle and
 `batch crosswalk --file --bundle-id` for the same saved cut. Join `results.jsonl`
@@ -941,10 +946,10 @@ character strings. The crosswalk
 includes every committed comparison, including reversals and intentional
 repeats. Canonical and R results include the explicit winner for complete rows.
 The #39 winner-only schema leaves probability and confidence fields missing.
-The installed synthetic fixture verifies these joins with R/jsonlite after
-public CLI approval and submit, including pending and row-limited collection,
-fresh-process recovery from the original receipt and replay of the partial audit
-after settlement.
+The installed synthetic fixture verifies the ordinary submit receipt and
+result joins with R/jsonlite. The sealed qualification fixture also checks
+pending and row-limited collection, fresh-process recovery from the original
+receipt and replay of the partial audit after settlement.
 [OpenAI comparative Batch scope](native-batch.md#receipt-backed-comparative-collection)
 
 ## M5 PR4 Anthropic Batch acceptance

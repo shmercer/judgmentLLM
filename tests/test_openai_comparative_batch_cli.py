@@ -9,10 +9,10 @@ import sys
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
-from openai_batch_fixture import Service
+from openai_batch_fixture import Service, install
 from test_openai_responses_batch_study import (
     MECHANISM,
     PACKAGE,
@@ -23,6 +23,7 @@ from test_openai_responses_batch_study import (
 )
 from test_openai_responses_batch_study import archived_previews as archived_previews
 
+from judgmentllm import BatchSubmitLimitsV1, submit_batch
 from judgmentllm.batch_models import OpenAIBatchShardV1
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution._openai_batch_admission import _store_identity  # pyright: ignore[reportPrivateUsage]
@@ -35,6 +36,7 @@ MODELS = ("gpt-6-luna", "gpt-6.1-terra")
 CAP = 2048
 CONSENT = ("--accept-charges", "--accept-provider-retention")
 SPEND_LIMIT = ("--max-spend-microusd", "1000000")
+POSTS = [("POST", "/v1/files"), ("POST", "/v1/batches")]
 
 
 def budget_packet(store: Path, expiry: datetime, tokens: int) -> dict[str, Any]:
@@ -84,6 +86,293 @@ def study_config(model: str) -> dict[str, Any]:
     data["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
     data["execution"]["mode"] = "batch_native"
     return data | {"capture": "full", "generation": {"max_output_tokens": CAP}}
+
+
+def prepare_comparative(
+    root: Path,
+    model: str,
+    *,
+    capped: bool = True,
+    capture: Literal["full", "minimal"] = "full",
+) -> tuple[Path, str, Service]:
+    data = study_config(model)
+    data["capture"] = capture
+    if not capped:
+        del data["generation"]
+    config = root / "config.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    store = root / "store"
+    store.mkdir(mode=0o700)
+    service = Service(root / "service.sqlite")
+    prepared = cli(
+        root,
+        "batch",
+        "prepare",
+        "--run",
+        "001",
+        "--store",
+        str(store),
+        "--config",
+        str(config),
+        study=True,
+        key="",
+    )
+    assert service.events() == []
+    service.configure(store, load_run_spec(config))
+    return store, prepared["source_manifest_sha256"], service
+
+
+def exercise_ordinary(root: Path, model: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    full = model == MODELS[0]
+    store, seal, service = prepare_comparative(
+        root, model, capped=full, capture="full" if full else "minimal"
+    )
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, root, "batch", study=True)
+    assert invoke("status", *selection, key="")["batch"]["accepted_jobs"] == 0
+    for command in ("status", "resume", "collect"):
+        args = (*selection, "--refresh") if command == "status" else selection
+        invoke(command, *args, key="", exit_code=3, error_category="partial_completion")
+    for limit in ("--max-members", "--max-input-bytes", "--max-output-tokens"):
+        invoke(
+            "submit", *selection, limit, "1", exit_code=2, error_category="validation"
+        )
+    assert service.events() == []
+
+    submitted = invoke("submit", *selection, "--max-members", "13", full_envelope=True)
+    data = submitted["data"]
+    assert submitted["run_id"] == "001" and submitted["status"] == "ok"
+    assert data["source_manifest_sha256"] == seal
+    receipt = data["create_receipt"]
+    assert receipt["remote_id"] == "batch_1" and receipt["outcome"] == "accepted"
+    assert data["batch"]["accepted_jobs"] == 1
+    assert service.events() == [("LOOKUP", "openai"), *POSTS]
+    assert invoke("submit", *selection, key="")["create_receipt"] == receipt
+    local = invoke("status", *selection, key="")
+    assert local["batch"]["accepted_jobs"] == 1 and "create_receipt" not in local
+    assert service.events() == [("LOOKUP", "openai"), *POSTS]
+    with ReadOnlyRepository(store) as repository:
+        run = repository.run_directory("001")
+        raw = (run / "batch/operations" / f"{receipt['instance_id']}.json").read_bytes()
+        assert receipt == json.loads(raw)
+        assert not (run / "batch/openai-study-approval.json").exists()
+        (shard,) = repository.connection.execute(
+            "SELECT record_json FROM batch_preparations"
+        )
+        input_artifact = OpenAIBatchShardV1.model_validate_json(shard[0]).input
+        (private,) = repository.connection.execute(
+            "SELECT record_json FROM batch_facts WHERE entity_id='openai-comparative-sender'"
+        )
+    with service.connect() as db:
+        assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
+        ((upload,),) = db.execute(
+            "SELECT body FROM files WHERE purpose='batch'"
+        ).fetchall()
+    assert (bytes_digest(upload), len(upload)) == (
+        input_artifact.sha256,
+        input_artifact.byte_length,
+    )
+    if full:
+        assert ArtifactStore(run, create=False).read(input_artifact) == upload
+    else:
+        assert input_artifact.relative_path is None
+    for row in (json.loads(line) for line in upload.splitlines()):
+        assert row["body"]["model"] == model
+        assert row["body"]["text"]["format"]["strict"] is True
+        if full:
+            assert row["body"]["max_output_tokens"] == CAP
+        else:
+            assert "max_output_tokens" not in row["body"]
+
+    invoke(
+        "status",
+        *selection,
+        "--refresh",
+        key="synthetic-replacement-key",
+        exit_code=2,
+        error_category="validation",
+    )
+    assert service.events() == [("LOOKUP", "openai"), *POSTS, ("LOOKUP", "openai")]
+    assert invoke("status", *selection, "--refresh")["batch"]["missing_members"] == 13
+    collected = invoke(
+        "resume", *selection, exit_code=3, error_category="partial_completion"
+    )
+    assert collected["batch"]["missing_members"] == 0
+    assert not invoke("collect", *selection)["batch"]["recovery_required"]
+    report = cli(root, "results", "provenance", *selection)
+    (job,) = records(companion(report, "jobs.jsonl"))
+    assert job["remote_id"] == receipt["remote_id"]
+    assert records(companion(report, "operations.jsonl"))[-1]["receipt"] == receipt
+    assert (
+        cli(
+            root,
+            "results",
+            "provenance",
+            *selection,
+            "--bundle-id",
+            report["manifest"]["bundle_id"],
+        )["manifest"]
+        == report["manifest"]
+    )
+    controls = companion(report, "controls.jsonl").read_bytes()
+    assert json.loads(private[0])["key_mac"].encode() not in controls
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS
+    for path in root.rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            for secret in (b"synthetic-batch-key", b"synthetic-replacement-key"):
+                assert secret not in content
+                assert bytes_digest(secret).encode() not in content
+    return submitted, report
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_installed_ordinary_comparative_submit(tmp_path: Path, model: str) -> None:
+    exercise_ordinary(tmp_path, model)
+
+
+def test_ordinary_comparative_python_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, seal, service = prepare_comparative(tmp_path, MODELS[0])
+    install(monkeypatch, service)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    status = submit_batch(
+        "001", store=store, submit_limits=BatchSubmitLimitsV1(max_members=13)
+    )
+    assert status.outcome == "ok" and status.source_manifest_sha256 == seal
+    assert (
+        status.create_receipt is not None
+        and status.create_receipt.remote_id == "batch_1"
+    )
+    assert service.events() == POSTS
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Private Linux study receipt controls"
+)
+@pytest.mark.parametrize(
+    "retained", [True, False], ids=["receipt-before-projection", "lost-create-ack"]
+)
+def test_ordinary_submit_of_historical_comparative_job(
+    tmp_path: Path, retained: bool
+) -> None:
+    pytest.importorskip("secretstorage")
+    store, seal, service = prepare_comparative(tmp_path, MODELS[0])
+    selection = ("--run", "001", "--store", str(store))
+    sealed = (*selection, "--openai-keyring-seal", seal)
+    legacy = partial(cli, tmp_path, "batch", study=True, keyring=True)
+    ordinary = partial(cli, tmp_path, "batch", study=True, key="")
+    expiry = datetime(2500, 1, 1, tzinfo=UTC)
+    issue_budget(service, budget_packet(store, expiry, CAP))
+    legacy(
+        "approve-openai-submit",
+        *selection,
+        *approval(
+            seal,
+            members=13,
+            input_bytes=1_000_000,
+            tokens=CAP,
+            selector="provider=openai",
+            expires_at=expiry,
+        ),
+        *CONSENT,
+        *SPEND_LIMIT,
+    )
+    service.set("lose_create_ack", not retained)
+    if retained:
+        legacy("submit", *sealed, cut="create_receipt", exit_code=77)
+    else:
+        legacy("submit", *sealed, exit_code=3, error_category="partial_completion")
+    service.set("reviewed_comparative_budget", None)
+    service.set("comparative_read_only", True)
+    before = service.events()
+    assert [event for event in before if event[0] == "POST"] == POSTS
+    with ReadOnlyRepository(store) as repository:
+        run = repository.run_directory("001")
+        (creation,) = repository.connection.execute(
+            "SELECT instance_id FROM batch_operations WHERE kind='create'"
+        )
+    receipt = run / "batch/operations" / f"{creation[0]}.json"
+    assert receipt.exists() == retained
+    assert ordinary("status", *selection)["batch"]["accepted_jobs"] == 0
+    if retained:
+        original = receipt.read_bytes()
+        (upload,) = [path for path in receipt.parent.glob("*.json") if path != receipt]
+        receipt.write_bytes(upload.read_bytes())
+        try:
+            ordinary("submit", *selection, exit_code=1, error_category="execution")
+            assert ordinary("status", *selection)["batch"]["accepted_jobs"] == 0
+        finally:
+            receipt.write_bytes(original)
+        recovered = ordinary("submit", *selection, cut="expired")
+        assert recovered["source_manifest_sha256"] == seal
+        assert recovered["create_receipt"] == json.loads(original)
+        assert recovered["create_receipt"]["remote_id"] == "batch_1"
+        assert (
+            ordinary("submit", *selection)["create_receipt"]
+            == recovered["create_receipt"]
+        )
+        assert ordinary("status", *selection)["batch"]["accepted_jobs"] == 1
+        assert receipt.read_bytes() == original
+    else:
+        for _ in range(2):
+            unresolved = ordinary(
+                "submit", *selection, exit_code=3, error_category="partial_completion"
+            )
+            assert unresolved["batch"]["unresolved_operations"] == 1
+            assert unresolved["batch"]["accepted_jobs"] == 0
+            assert "create_receipt" not in unresolved
+    assert service.events() == before
+    assert receipt.exists() == retained
+
+
+@pytest.mark.r_interop
+def test_r_reads_ordinary_comparative_receipt(tmp_path: Path) -> None:
+    rscript = shutil.which("Rscript")
+    assert rscript is not None, "Required local Rscript is unavailable"
+    submitted, report = exercise_ordinary(tmp_path, MODELS[0])
+    envelope = tmp_path / "submit.json"
+    envelope.write_text(json.dumps(submitted), encoding="utf-8")
+    code = """
+args <- commandArgs(TRUE)
+submission <- jsonlite::fromJSON(args[1], simplifyVector = FALSE)
+jobs <- jsonlite::stream_in(file(args[2]), verbose = FALSE)
+operations <- lapply(readLines(args[3]), jsonlite::fromJSON, simplifyVector = FALSE)
+canonical <- jsonlite::stream_in(file(args[4]), verbose = FALSE)
+csv <- read.csv(args[5], colClasses = 'character', na.strings = 'NA')
+receipt <- submission$data$create_receipt
+stopifnot(identical(submission$run_id, '001'), identical(submission$command, 'batch submit'),
+          identical(receipt[sort(names(receipt))], operations[[2L]]$receipt),
+          receipt$remote_id == jobs$remote_id,
+          receipt$instance_id == jobs$submission_id, nrow(canonical) == 13L,
+          all(canonical$manifest_sha256 == submission$data$source_manifest_sha256),
+          identical(canonical$winner_id, csv$winner_id), all(csv$run_id == '001'),
+          all(is.na(csv$p_left)), all(is.na(csv$confidence)))
+"""
+    process = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            "-e",
+            code,
+            str(envelope),
+            *(
+                str(companion(report, name))
+                for name in (
+                    "jobs.jsonl",
+                    "operations.jsonl",
+                    "results.jsonl",
+                    "results_r.csv",
+                )
+            ),
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert process.returncode == 0, (process.stdout, process.stderr)
 
 
 def test_unsupported_comparative_batch_preparation_is_offline(tmp_path: Path) -> None:
@@ -498,7 +787,6 @@ def exercise_study(
             error_category="validation",
         )
     for operation, args, category in (
-        ("submit", selection, "validation"),
         ("submit", sealed, "validation"),
         ("submit", (*selection, "--openai-study-seal", seal), "validation"),
         ("status", (*sealed, "--refresh"), "validation"),

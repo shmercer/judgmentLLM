@@ -21,6 +21,7 @@ from judgmentllm.batch_models import (
     BatchMockOptions,
     BatchOccurrenceCrosswalkV1,
     BatchRunStatusV1,
+    BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
 )
 from judgmentllm.config import RunSpecification
@@ -173,6 +174,7 @@ class BatchContinuationV1(TypedDict, total=False):
     anthropic_study_seal: str | None
     openai_study_seal: str | None
     openai_keyring_seal: str | None
+    submit_limits: BatchSubmitLimitsV1 | None
 
 
 def prepare_batch(
@@ -417,10 +419,12 @@ async def _control(
     anthropic_study_seal: str | None = None,
     openai_study_seal: str | None = None,
     openai_keyring_seal: str | None = None,
+    submit_limits: BatchSubmitLimitsV1 | None = None,
     scheduled: CollectWaitPass | None = None,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._openai_batch_admission import (
         admit_study,
+        control_ordinary_comparative,
         has_study_approval,
         study_seconds_remaining,
     )
@@ -505,6 +509,16 @@ async def _control(
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.native_comparative
         )
+        ordinary_comparative = (
+            comparative and openai_study_seal is None and action != "stop"
+        )
+        if submit_limits is not None and not (
+            ordinary_comparative and action == "submit"
+        ):
+            raise LifecycleError(
+                "validation",
+                "Submission limits require ordinary OpenAI comparative Batch submit",
+            )
         comparative_read = comparative and action in (
             "poll",
             "collect",
@@ -518,12 +532,14 @@ async def _control(
                         "unsupported_capability",
                         "OpenAI native comparative Batch remote cancellation is disabled",
                     )
-                if openai_keyring_seal is None:
+                if openai_study_seal is not None and openai_keyring_seal is None:
                     raise LifecycleError(
                         "validation",
                         "OpenAI native comparative Batch requires its original keyring seal",
                     )
-                if not has_study_approval(repository, identifier):
+                if openai_keyring_seal is not None and not has_study_approval(
+                    repository, identifier
+                ):
                     raise LifecycleError(
                         "validation",
                         "OpenAI study Batch requires its original committed approval",
@@ -536,6 +552,7 @@ async def _control(
             if (
                 action != "stop"
                 and openai_study_seal is None
+                and not (ordinary_comparative and action == "submit")
                 and has_study_approval(repository, identifier)
             ):
                 raise LifecycleError(
@@ -688,6 +705,8 @@ async def _control(
     exhausted = False
     wait_outcome: Literal["ok", "partial", "error"] = "ok"
     status = None
+    receipt = None
+    create_receipt = None
     with (
         _errors(identifier, root),
         session_type(identifier, root, adapter, budget, _fault) as session,
@@ -710,6 +729,19 @@ async def _control(
                         budget.deadline,
                         now + study_seconds_remaining(session.study_expires_at),
                     )
+            elif ordinary_comparative:
+                assert isinstance(session, OpenAIBatchSession)
+                receipt = await control_ordinary_comparative(
+                    session,
+                    submitting=action == "submit",
+                    spec=spec,
+                    use_frozen_snapshot=use_frozen_snapshot,
+                    limits=submit_limits,
+                )
+                if receipt is not None:
+                    session.recover_create_receipts()
+                    if action == "submit":
+                        create_receipt = receipt
             elif (
                 isinstance(session, OpenAIBatchSession)
                 and action != "stop"
@@ -718,20 +750,25 @@ async def _control(
                 raise LifecycleError(
                     "validation", "OpenAI study Batch requires its original seal"
                 )
-            if waiting:
-                if (scheduled is not None and scheduled.scope is None) or (
-                    openai_keyring_seal is not None and scheduled is None
+            if ordinary_comparative and receipt is None:
+                exhausted = True
+            elif waiting:
+                if not ordinary_comparative and (
+                    (scheduled is not None and scheduled.scope is None)
+                    or (openai_keyring_seal is not None and scheduled is None)
                 ):
                     session.recover_create_receipts()
                 wait_outcome = await session.wait_collect(spec, use_frozen_snapshot)
             elif comparative and action == "submit":
-                await session.submit()
+                if not ordinary_comparative:
+                    await session.submit()
             elif comparative_read:
                 # Admission verified the original sender and retained receipts.
                 # Project a receipt saved before interruption, then only read
                 # the accepted job and its sources.
                 assert isinstance(session, OpenAIBatchSession)
-                session.recover_create_receipts()
+                if not ordinary_comparative:
+                    session.recover_create_receipts()
                 if action == "poll":
                     await session.poll()
                 else:
@@ -877,7 +914,9 @@ async def _control(
         outcome = "partial"
     else:
         outcome = "partial" if partial else "ok"
-    return status.model_copy(update={"outcome": outcome})
+    return status.model_copy(
+        update={"outcome": outcome, "create_receipt": create_receipt}
+    )
 
 
 @dataclass(frozen=True)

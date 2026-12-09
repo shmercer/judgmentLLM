@@ -275,7 +275,7 @@ class OpenAIBatchAdapter:
     ) -> bytes:
         return b""
 
-    def bind_study_key(self, key: str) -> None:
+    def bind_key(self, key: str) -> None:
         if self._key is not None or self._client is not None:
             raise ProviderIntegrityError("OpenAI Batch credential is already bound")
         self._key = key
