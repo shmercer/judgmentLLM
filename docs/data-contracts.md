@@ -444,9 +444,21 @@ object with `planned_tasks`, `completed_tasks`, `failed_tasks`,
 `cancelled_tasks`, `blocked_tasks`, `pending_tasks`, `attempts`,
 `successful_results`, `unsuccessful_results`, and `unresolved_submissions`.
 Counts are nonnegative integers through 2^53−1. `planned_tasks` and
-`pending_tasks` can be null when unknown. When the original call fails without
-a valid summary, `task_kind`, `counts`, and `run_status` are null. `mode` is
-available once execution has selected it from the validated configuration.
+`pending_tasks` are both null when the plan is unknown. With a known plan,
+`pending_tasks` equals the plan minus completed, failed and cancelled tasks,
+and includes blocked and unmaterialized tasks. Completed and failed task
+counts are bounded by their corresponding historical result counts. Each
+result belongs to a distinct task and attempt combination. Grouping can produce
+several results per attempt, and retries can produce several results per task.
+Each unresolved live submission belongs to a distinct attempt. Local
+cancellation can leave a task without a result. An `ok` receipt has no current
+failed, cancelled or blocked tasks. Completion describes materialized work,
+so the pending count follows the plan calculation even when work was filtered.
+
+When the original call fails without a valid summary, `task_kind`, `counts`,
+and `run_status` are null. `mode` is available once execution has selected it
+from the validated configuration. Inconsistent counts produce exit 1 with
+category `internal` and retain the verified original run ID.
 
 The receipt carries local identity and typed processing state. Provider/model
 strings, paths, provider rejections, usage, and arbitrary metadata are outside

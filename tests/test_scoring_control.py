@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from judgmentllm import cli, cli_controls
 from judgmentllm.lifecycle import LifecycleError
+from judgmentllm.preparation import prepare_run
 from judgmentllm.scoring_control import ScoringControlEnvelopeV1, ScoringCounts
 
 pytestmark = pytest.mark.usefixtures("deny_network")
@@ -102,7 +103,84 @@ def test_original_receipt_parity(tmp_path: Path, mode: str, partial: bool) -> No
     assert "counts" not in status["data"]
 
 
-@pytest.mark.parametrize("mutate", ["run_id", "count", "state", "excluded"])
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+@pytest.mark.parametrize("scenario", ["retry", "uncertain"])
+def test_receipt_preserves_grouped_retry_and_unresolved_counts(
+    tmp_path: Path, mode: str, scenario: str
+) -> None:
+    config = configuration(tmp_path, grouped=True)
+    if mode == "bulk_live":
+        config.write_text(
+            bulk_spec(tmp_path / "bulk").model_dump_json(), encoding="utf-8"
+        )
+    store = tmp_path / "receipt-store"
+    fixture = tmp_path / "transport.json"
+    retry = scenario == "retry"
+    fixture.write_text(
+        json.dumps(
+            {
+                "scenario": {"transient_failures": 1}
+                if retry
+                else {"transport": "timeout_after_acceptance"}
+            }
+        ),
+        encoding="utf-8",
+    )
+    observed = receipt(
+        [
+            "run",
+            "--config",
+            str(config),
+            "--store",
+            str(store),
+            "--mock-fixture",
+            str(fixture),
+        ],
+        0 if retry else 3,
+    )
+    assert observed.run_id is not None
+    counts = observed.data.counts
+    assert counts is not None
+    assert counts.planned_tasks == 3
+    status, _ = control(
+        ["runs", "status", "--run", observed.run_id, "--store", str(store)]
+    )
+    assert counts.model_dump() == {
+        name: status["data"][name] for name in ScoringCounts.model_fields
+    }
+    if retry:
+        assert counts.completed_tasks == counts.successful_results == 3
+        assert counts.failed_tasks == 0 and counts.unsuccessful_results == 3
+        assert counts.attempts == 2 and status["data"]["retry_operations"] == 1
+    else:
+        assert counts.blocked_tasks == counts.pending_tasks == 3
+        assert counts.successful_results == counts.unsuccessful_results == 0
+        assert counts.unresolved_submissions == counts.attempts == 1
+        assert (
+            observed.error is not None
+            and observed.error.category == "partial_completion"
+        )
+
+
+def test_plan_can_include_unmaterialized_tasks(tmp_path: Path) -> None:
+    config = configuration(tmp_path, grouped=True)
+    store = tmp_path / "store"
+    with prepare_run(config, store=store, run_id="synthetic"):
+        pass
+    status, _ = control(["runs", "status", "--run", "synthetic", "--store", str(store)])
+    data = status["data"]
+    counts = ScoringCounts.model_validate(
+        {name: data[name] for name in ScoringCounts.model_fields}
+    )
+    assert data["materialized_tasks"] == 0
+    assert counts.planned_tasks == counts.pending_tasks == 3
+    assert counts.attempts == 0
+    assert counts.blocked_tasks == 0
+
+
+@pytest.mark.parametrize(
+    "mutate", ["run_id", "count", "inconsistent_counts", "state", "excluded"]
+)
 def test_receipt_projection_validates_selected_fields_and_keeps_diagnostics_private(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutate: str
 ) -> None:
@@ -121,6 +199,13 @@ def test_receipt_projection_validates_selected_fields_and_keeps_diagnostics_priv
             update={
                 "run_id": {"run_id": echo},
                 "count": {"successful_results": True},
+                "inconsistent_counts": {
+                    "planned_tasks": 0,
+                    "completed_tasks": 3,
+                    "pending_tasks": 2,
+                    "attempts": 0,
+                    "successful_results": 3,
+                },
                 "state": {"run_status": "partial"},
                 "excluded": {
                     "provider": echo,
@@ -131,7 +216,7 @@ def test_receipt_projection_validates_selected_fields_and_keeps_diagnostics_priv
         )
 
     monkeypatch.setattr(cli, "_run_config", changed)
-    config = configuration(tmp_path)
+    config = configuration(tmp_path, grouped=True)
     observed = receipt(
         ["run", "--config", str(config)], 0 if mutate == "excluded" else 1
     )
@@ -141,6 +226,21 @@ def test_receipt_projection_validates_selected_fields_and_keeps_diagnostics_priv
         assert observed.run_status is None
         assert observed.data.counts is None
         assert observed.error is not None and observed.error.category == "internal"
+        assert not observed.error.retryable
+    if mutate == "inconsistent_counts":
+        status, _ = control(
+            [
+                "runs",
+                "status",
+                "--run",
+                original_ids[0],
+                "--store",
+                str(tmp_path / "store"),
+            ]
+        )
+        assert status["run_status"] == "completed"
+        assert status["data"]["completed_tasks"] == 3
+        assert status["data"]["attempts"] == 1
 
 
 @pytest.mark.parametrize("failure", ["execution", "interrupt"])

@@ -36,6 +36,37 @@ class ScoringCounts(PublicModel):
     unsuccessful_results: ScoringCount
     unresolved_submissions: ScoringCount
 
+    @model_validator(mode="after")
+    def consistent_counts(self) -> ScoringCounts:
+        # Status projects pending from the plan minus the three disjoint terminal
+        # task counts. Blocked tasks are part of the unfinished work.
+        terminal = self.completed_tasks + self.failed_tasks + self.cancelled_tasks
+        planned = self.planned_tasks
+        pending = self.pending_tasks
+        if pending != (None if planned is None else planned - terminal) or (
+            pending is not None and self.blocked_tasks > pending
+        ):
+            raise ValueError("inconsistent planned and current scoring counts")
+
+        # Results are historical and unique per task and attempt. A grouped
+        # attempt can retain several rows, and retries can retain several rows
+        # for one task. Local cancellation does not require a result.
+        results = self.successful_results + self.unsuccessful_results
+        if (
+            self.completed_tasks > self.successful_results
+            or self.failed_tasks > self.unsuccessful_results
+            or self.unresolved_submissions > self.attempts
+            or (not self.attempts and (results or self.blocked_tasks))
+            or (
+                planned is not None
+                and (
+                    (not planned and self.attempts) or results > planned * self.attempts
+                )
+            )
+        ):
+            raise ValueError("inconsistent scoring attempt and outcome counts")
+        return self
+
 
 class ScoringReceiptV1(VersionedModel):
     """Versioned data specific to the opt-in scoring view."""
@@ -97,6 +128,12 @@ class ScoringControlEnvelopeV1(VersionedModel):
             )
             if self.status != expected:
                 raise ValueError("inconsistent scoring summary outcome")
+            if self.status == "ok" and (
+                counts.failed_tasks or counts.cancelled_tasks or counts.blocked_tasks
+            ):
+                raise ValueError(
+                    "completed scoring has unfinished or unsuccessful tasks"
+                )
         if (self.status == "ok") != (self.error is None):
             raise ValueError("inconsistent scoring error")
         if self.error is not None and (
