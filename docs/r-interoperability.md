@@ -1033,3 +1033,23 @@ usage and cost provenance. Continue applying the standing cross-language
 acceptance tests and broader parity roadmap.
 [Study handoff](rubricllm-study-handoff.md) ·
 [R-package #115](https://github.com/shmercer/judgmentllm/issues/115)
+
+### Reading the original scoring receipt
+
+With a pinned backend that supports `run --json --scoring-receipt`, capture
+the original exit status, stdout and stderr separately. Check the exit code
+against the validated command outcome with `0` for `ok`, `3` for `partial`,
+and `1`, `2`, or `130` for `error`. Preserve a valid exit-3 receipt and its
+original run ID. Use the caller's original store and configuration alongside
+the receipt. Reject a missing, malformed, incompatible or unsafe receipt with
+a local protocol signal. A subsequent status query can recover current durable
+state while the original invocation's outcome remains unknown.
+
+Require one JSON object with unique keys, the exact field sets, supported
+versions, types, bounds and outcome relationships in the
+[receipt schema](data-contracts.md#original-scoring-receipt-v1). Treat fixed
+values as protocol tokens only in their validated fields. A matching token in
+a variable value or unrecognized output still goes through the credential
+echo guard. Keep the credential environment isolated and raw streams private.
+Use the typed command outcome for the saved handle and handle stderr
+independently of scoring success.

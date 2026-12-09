@@ -483,6 +483,23 @@ and retained durable state/counts. Missing evidence remains unresolved; it does
 not become an invalid judgment or an invented result row. A successful retry can
 return `ok` while historical unsuccessful-result counts remain positive.
 
+### Original scoring receipt
+
+Use `judgmentllm run --config FILE --store STORE --json --scoring-receipt` to
+select the [closed scoring receipt v1](data-contracts.md#original-scoring-receipt-v1)
+inside the version-1 control envelope. This view covers the original blocking
+`run` invocation for `live` and `bulk_live`, including partial processing on
+exit 3. Plain `--json` still returns the standard run summary. Use the store
+selected for the invocation together with the returned `run_id` for subsequent
+status or export. Status describes the store at the time of inspection.
+
+Receipt mode suppresses application progress, warning and diagnostic records on
+stderr. Command errors carry a fixed message, category and retryability on
+stdout. A failure before a valid original summary is available has null state
+and counts and retains the original generated run ID if observed. A malformed
+summary produces exit 1 with category `internal`. Argument parsing and help
+use the ordinary control response, before the scoring view is selected.
+
 ### Stderr JSONL and privacy
 
 In JSON mode every diagnostic/progress line on stderr is a separate JSON object

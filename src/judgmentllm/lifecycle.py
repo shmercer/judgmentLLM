@@ -11,7 +11,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -1039,6 +1039,7 @@ async def _arun(
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
     mode: Literal["live", "bulk_live"] | None,
+    on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
 ) -> RunSummary:
     """Execute in this process until drained; cancellation preserves durable work."""
     with _errors():
@@ -1051,6 +1052,8 @@ async def _arun(
                 "unsupported_capability",
                 "execution.mode is unsupported by this entry point",
             )
+        if on_mode is not None:
+            on_mode(selected_mode)
         bulk = selected_mode == "bulk_live"
         if spec.provider in {"openai", "anthropic", "gemini", "vertex"}:
             _production_context(spec)
@@ -1281,9 +1284,17 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
     store: str | Path | None,
     progress: Progress,
     mock: MockExecutionOptions | None,
+    on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
 ) -> RunSummary:
     return asyncio.run(
-        _arun(config, store=store, progress=progress, mock=mock, mode=None)
+        _arun(
+            config,
+            store=store,
+            progress=progress,
+            mock=mock,
+            mode=None,
+            on_mode=on_mode,
+        )
     )
 
 
