@@ -16,6 +16,7 @@ from judgmentllm.anthropic_batch_transport import (
     BATCH_ORIGIN,
     BATCH_PATH,
     PreparedAnthropicBatchRequest,
+    batch_capabilities,
     batch_context,
     capabilities_for,
     compile_request,
@@ -239,7 +240,7 @@ class AnthropicBatchAdapter:
 
     def capabilities(self, spec: RunSpecification):
         self.validate(spec)
-        return capabilities_for(spec.provider, spec.endpoint, spec.model)
+        return batch_capabilities(spec)
 
     def prepare(
         self,

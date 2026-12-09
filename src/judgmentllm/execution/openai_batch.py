@@ -223,6 +223,7 @@ class OpenAIBatchSession(BatchSession):
             self.selection_progress = False
             self.collection_budget_unfit = False
             self.study_can_send = False
+            self.comparative_can_send = False
             self.study_expires_at: datetime | None = None
         except BaseException:
             self.close()
@@ -293,6 +294,11 @@ class OpenAIBatchSession(BatchSession):
         payload: bytes,
         remote_id: str | None = None,
     ) -> BatchOperationReceiptV1 | None:
+        if self.manifest.native_comparative and (
+            kind not in ("upload", "create")
+            or not (self.study_can_send or self.comparative_can_send)
+        ):
+            return None
         if self.study_expires_at is not None:
             if not self.study_can_send or kind not in ("upload", "create"):
                 return None
@@ -309,8 +315,10 @@ class OpenAIBatchSession(BatchSession):
                 "unsupported_capability",
                 "OpenAI Batch retry requires a verified original account and new upload authority",
             )
-        if self.study_expires_at is None and requires_study_approval(
-            self.manifest, self.prepared.spec
+        if (
+            self.study_expires_at is None
+            and not self.comparative_can_send
+            and requires_study_approval(self.manifest, self.prepared.spec)
         ):
             raise LifecycleError(
                 "validation",
@@ -523,7 +531,10 @@ class OpenAIBatchSession(BatchSession):
             self.adapter.diagnose("job_get", submission.submission_id) as call,
         ):
             try:
-                if self.study_expires_at is not None:
+                if (
+                    self.study_expires_at is not None
+                    or self.manifest.native_comparative
+                ):
                     status = await self.budget.call(
                         lambda: self.adapter.status(
                             submission.submission_id,

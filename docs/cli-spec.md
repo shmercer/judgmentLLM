@@ -44,7 +44,7 @@ of the original registry file or rolling back its volume. Keep the live store
 and its journal intact when reconciling an interrupted start.
 
 An existing run ID cannot be prepared again. An unsealed preparation cannot
-be started. Bound runs use `runs start` for execution and recovery. The
+be started. Bound comparative runs use `runs start` for execution and recovery. The
 ordinary `run` and `resume` entry points remain available for ordinary runs.
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
@@ -74,25 +74,33 @@ leaves the store untouched. [Proof and rollback limits](data-contracts.md#groupe
 
 ## Grouped Decisions rubric preparation
 
-Use the same `runs prepare-identity`, `runs prepare` and
-`runs preparation-proof` sequence for a RunSpec V4 rubric with
-`execution.request_grouping.mode: auto`. Rubric prepare requires the saved
-`--preparation-identity`. The supported routes are OpenAI Decisions, TypeSafe
-Jev, Gemini Developer Decisions and `mock/synthetic`, subject to each route's
-existing configuration rules. Preparation preserves the requested `live` or
-`bulk_live` mode, ordered questions and every rubric level.
+For a RunSpec V4 `openai/decisions` rubric with
+`execution.request_grouping.mode: auto`, use either `run --config FILE` or
+prepare and start in separate invocations:
 
-Save the proof's seal with the original run ID, store and preparation identity.
-A legacy candidate found through status alone cannot be bound this way. Leave
-it available for inspection. Proof covers the original local seal and grants
-no provider submission or retry authority. Invocation counts cannot establish
-whether an earlier send was accepted.
+```console
+judgmentllm runs prepare --config FILE --run RUN --store STORE --json
+judgmentllm runs start --run RUN --store STORE --json
+```
 
-`runs start` accepts the exact bound seal for the stock `mock/synthetic` rubric
-route in both modes. Start reopens the original inputs under executor ownership.
-An ambiguous send remains unresolved unless the original operation can be
-reconciled. Replay neither resubmits that send nor creates a replacement run.
-Bound production rubric runs currently stop at verified local preparation.
+Preparation seals the requested `live` or `bulk_live` mode, ordered questions
+and rubric levels without accessing credentials. Start uses the ordinary
+`OPENAI_API_KEY` credential and can incur charges. It reopens the original
+store, sealed preparation and unchanged inputs under executor ownership.
+`resume --run RUN --store STORE` can start or recover the same sealed run.
+These commands preserve original attempts and receipts. An ambiguous send
+stays unresolved unless the original operation can be reconciled. Untouched
+eligible requests can proceed.
+
+Use `--preparation-seal SHA256` on start to check an expected seal. To prove
+which preparation committed after a lost reply, save the identity from
+`runs prepare-identity` and pass it to prepare and `runs preparation-proof`.
+Omitting the option for OpenAI rubric preparation creates the identity in
+the sealed manifest. The other supported preparation routes require the
+caller-supplied preparation identity. Starts on `mock/synthetic` use the
+exact supplied seal. Bound TypeSafe Jev and Gemini Developer Decisions
+rubric runs support local preparation and proof.
+[Public execution and qualification](public-execution.md) ·
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
 ## Offline prepared-request preview
@@ -396,7 +404,7 @@ and interruption alone never authorize automatic resubmission. Authoritative
 nonacceptance discovered during recovery does not manufacture a prior normalized
 outcome for explicit subset retry.
 
-For ordinary live OpenAI Decisions, both `resume` and `runs resume` reject an
+For OpenAI Decisions in live and managed bulk-live, both `resume` and `runs resume` reject an
 explicit retry with exit 2, `error.category: retry_account_unverified`, and
 `error.retryable: false`. The original account cannot be verified from the
 durable record. A declared `account_scope`, a provider or project ID, and
@@ -405,8 +413,12 @@ independent evidence linking the original account to the retry. The rejection
 occurs before credential lookup and retry authorization. Plain resume can
 recover saved observations. When an older prepared or claimed explicit retry
 is the only pending work, plain resume returns the same disposition before
-activating the run, preserving its durable status. The send guard also rejects
-that attempt before credential lookup when other work is pending.
+activating the run, preserving its durable status. In a mixed run, resume
+leaves those attempts in their original state and processes independent first
+sends and receipt recovery. A partial reply and subsequent status report the
+count in `data.decisions.held_account_unverified_retries`. The physical
+provenance retains each original attempt and submission ID with
+`invocation_evidence: not_started`. Held retries have no bulk reservation.
 
 ### Mock execution inputs
 
@@ -482,6 +494,23 @@ Partial processing returns `status: partial`, `error.category: partial_completio
 and retained durable state/counts. Missing evidence remains unresolved; it does
 not become an invalid judgment or an invented result row. A successful retry can
 return `ok` while historical unsuccessful-result counts remain positive.
+
+### Original scoring receipt
+
+Use `judgmentllm run --config FILE --store STORE --json --scoring-receipt` to
+select the [closed scoring receipt v1](data-contracts.md#original-scoring-receipt-v1)
+inside the version-1 control envelope. This view covers the original blocking
+`run` invocation for `live` and `bulk_live`, including partial processing on
+exit 3. Plain `--json` still returns the standard run summary. Use the store
+selected for the invocation together with the returned `run_id` for subsequent
+status or export. Status describes the store at the time of inspection.
+
+Receipt mode suppresses application progress, warning and diagnostic records on
+stderr. Command errors carry a fixed message, category and retryability on
+stdout. A failure before a valid original summary is available has null state
+and counts and retains the original generated run ID if observed. A malformed
+summary produces exit 1 with category `internal`. Argument parsing and help
+use the ordinary control response, before the scoring view is selected.
 
 ### Stderr JSONL and privacy
 
@@ -1076,6 +1105,37 @@ missing original create receipt also ends the invocation locally. Every provider
 request, including a collection read, requires the exact approval to be current.
 See the [scope and approval packet](native-batch.md#openai-responses-local-keyring-handoff).
 
+### Ordinary OpenAI Responses comparative submit
+
+Prepare an independent forced-choice V3 comparative run with cache OFF and
+strict native output on exact `gpt-6-luna` or `gpt-6.1-terra` Responses. With
+`OPENAI_API_KEY` configured, explicitly submit the original one-shard run.
+The command also works in noninteractive scripts and needs no separate approval.
+
+```console
+judgmentllm batch prepare --config CONFIG --run ID --store STORE --json
+judgmentllm batch submit --run ID --store STORE --json
+judgmentllm batch status --run ID --store STORE --json
+judgmentllm batch status --run ID --store STORE --refresh --json
+judgmentllm batch collect --run ID --store STORE --json
+```
+
+Supply any of `--max-members`, `--max-input-bytes` and `--max-output-tokens`
+to check the prepared workload before the initial send. The output limit
+requires a committed `generation.max_output_tokens` at or below that limit.
+These checks measure workload. Any spend estimate depends on provider pricing
+and billable usage. Python callers can pass `submit_limits=BatchSubmitLimitsV1(...)`
+to `submit_batch()` or `asubmit_batch()`.
+
+Save `data.create_receipt` and `data.source_manifest_sha256` from a successful
+submit. The receipt's `remote_id` identifies the original provider job and its
+`instance_id` joins the create intent in `operations.jsonl`. Repeating submit
+can recover the same receipt from either an ordinary or a historical sealed
+comparative run. An unresolved send returns exit 3 with `partial_completion`.
+Status without refresh is credential-free. Refresh, collect and resume on an
+ordinarily submitted job use the original credential and issue only provider reads.
+[Receipt and recovery contract](native-batch.md#ordinary-comparative-submission-and-recovery)
+
 ### OpenAI Responses comparative admission
 
 Use the original #39 V3 comparative setup with independent forced choices,
@@ -1094,9 +1154,9 @@ Supply `--max-spend-microusd` as a positive integer in millionths of USD. Before
 keyring access, the runner requires a matching versioned budget packet and
 commitment from a trusted independent issuer. The runner checks the complete
 shard's conservative token-based cost against both the owner and reviewer
-ceilings. The existing byte limit bounds transport size. Production comparative
-approval and submit require a trusted issuer, which the installed runner
-currently lacks. The command sequence below is exercised by the offline
+ceilings. The existing byte limit bounds transport size. Sealed comparative
+qualification approval and submit require a trusted issuer, which the installed
+runner currently lacks. The command sequence below is exercised by the offline
 installed fixture.
 
 ```console

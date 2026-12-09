@@ -16,6 +16,7 @@ from judgmentllm.anthropic_transport import (
     AnthropicRequestPolicyV1,
     AnthropicSelectionV1,
     OutputCommitmentV5,
+    batch_authority_sha256,
     build_anthropic_request_body,
     project_anthropic_schema,
 )
@@ -83,7 +84,9 @@ def is_native_comparative(spec: RunSpecification) -> bool:
     )
 
 
-def require_anthropic_batch(spec: RunSpecification) -> RunSpecV3:
+def require_anthropic_batch(
+    spec: RunSpecification, *, for_dispatch: bool = False
+) -> RunSpecV3:
     if (
         not isinstance(spec, RunSpecV3)
         or (spec.provider, spec.endpoint, spec.execution.mode)
@@ -98,13 +101,11 @@ def require_anthropic_batch(spec: RunSpecification) -> RunSpecV3:
         raise ValueError(
             "Anthropic Batch requires V3 non-strict Messages, cache OFF, and no tier, account or bulk override"
         )
-    if spec.prompt.structured_output == "native" and (
-        spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS
-        or spec.prompt.output_order != "together"
-    ):
+    native = spec.prompt.structured_output == "native"
+    if native and spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS:
         raise ValueError(
-            "Anthropic Batch native output preparation requires output ordered together "
-            "on claude-haiku-5-5 or claude-sonnet-5-5"
+            "Anthropic Batch native output preparation requires "
+            "claude-haiku-5-5 or claude-sonnet-5-5"
         )
     if is_native_comparative(spec) and (
         spec.prompt.native_mechanism != "anthropic.messages.output_config.format"
@@ -116,19 +117,34 @@ def require_anthropic_batch(spec: RunSpecification) -> RunSpecV3:
             "Anthropic Batch native comparative preparation requires independent forced choices "
             "with anthropic.messages.output_config.format and no explanations"
         )
-    if spec.generation is not None:
-        if any(
-            value is not None
-            for value in (
-                spec.generation.temperature,
-                spec.generation.top_p,
-                spec.generation.reasoning,
-            )
-        ):
+    settings = spec.generation
+    reasoning = settings.reasoning if settings is not None else None
+    if for_dispatch and (
+        reasoning is not None or (native and spec.prompt.output_order != "together")
+    ):
+        raise ValueError(
+            "Anthropic Batch study controls are limited to offline preparation"
+        )
+    if settings is not None:
+        if settings.temperature is not None or settings.top_p is not None:
             raise ValueError(
-                "Anthropic Batch has no qualified sampling or explicit reasoning controls"
+                "Anthropic Batch requires temperature and top_p to be omitted"
             )
-        limit = spec.generation.max_output_tokens
+        if reasoning is not None:
+            if not native:
+                raise ValueError("Anthropic Batch reasoning requires native output")
+            report = validate_generation(
+                spec, capabilities=batch_capabilities(spec).generation
+            )
+            if not report.valid:
+                raise ValueError(
+                    ". ".join(
+                        issue.message
+                        for issue in report.issues
+                        if issue.severity == "error"
+                    )
+                )
+        limit = settings.max_output_tokens
         if spec.model == "claude-sonnet-4-6" and limit is not None and limit > 128_000:
             raise ValueError(
                 "Anthropic Batch output token limit exceeds the exact model bound"
@@ -161,10 +177,21 @@ def capabilities_for(provider: str, endpoint: str, model: str) -> CapabilityProf
     )
 
 
+def batch_capabilities(spec: RunSpecification) -> CapabilityProfile:
+    profile = capabilities_for(spec.provider, spec.endpoint, spec.model)
+    scope = scope_for(spec.model)
+    return CapabilityProfile(
+        modes=profile.modes,
+        generation=generation_capabilities(
+            spec, scope, profile.generation, anthropic_batch=True
+        ),
+    )
+
+
 def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
     contract = _contract(spec, request, presentation_version=2)
     raw = serialize_output_schema(contract)
-    authority = semantic_digest("anthropic-batch-authority-v1", batch_context(spec))
+    authority = batch_authority_sha256(spec.model)
     scope = scope_for(spec.model)
     projection = (
         project_anthropic_schema(contract, scope=scope)
@@ -173,6 +200,7 @@ def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
     )
     limit = spec.generation.max_output_tokens if spec.generation else None
     return OutputCommitmentV5(
+        reasoning_policy=build_reasoning_policy(spec, scope, anthropic_batch=True),
         scope=scope,
         contract=contract,
         service_policy=service_policy(spec),

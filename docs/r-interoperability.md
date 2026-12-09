@@ -31,7 +31,7 @@ completeness check, including when `result_high_water_mark` is zero. Match
 against the consumer's own run-bound scientific mapping before selecting
 attempts for analysis. [Grouped Decisions occurrence contract](data-contracts.md#grouped-decisions-occurrence-crosswalk)
 
-For a bound grouped OpenAI Decisions run, choose and persist the string run
+For a bound grouped OpenAI Decisions comparative run, choose and persist the string run
 ID and absolute store before calling `runs prepare`. Check envelope version 1
 and `data$preparation$preparation_version == 1L` and retain the manifest digest.
 Match that digest and run ID in the occurrence bundle and compare the entire
@@ -92,6 +92,12 @@ The OpenAI Decisions fixture also decodes the installed CLI's
 selection in a fresh process. R checks the rejected retry against the exported
 original attempts for full and minimal capture, with physical usage counted
 once per original submission. [CLI retry contract](cli-spec.md#explicit-subset-retries)
+
+For a mixed OpenAI Decisions run with legacy unsent retries, read the optional
+`data$decisions$held_account_unverified_retries` count from resume or status.
+The physical companion retains the original attempt and submission IDs with
+`invocation_evidence = "not_started"` for held retries. Keep these distinct
+from uncertain invocations and select normalized results by attempt ID.
 
 
 ## PR B implementation
@@ -940,14 +946,19 @@ grouped scores and explanations. The private approval and sender records stay
 in the store, and the audit and normalized export schemas retain their existing
 versions. [Installed CLI contract](cli-spec.md#openai-responses-study-admission)
 
-For pairwiseLLM P4, call `batch collect` (optionally with bounded wait) and
-`batch resume` on the same admitted run using the original `--openai-keyring-seal`.
+For pairwiseLLM P4, explicitly submit the prepared comparative run through
+ordinary `batch submit` with the configured credential. Save the version-1
+envelope's `data.create_receipt` and `data.source_manifest_sha256`. Match the
+receipt's `instance_id` and `remote_id` to `operations.jsonl` and `jobs.jsonl`
+when consuming a saved audit. Call `batch collect` (optionally with bounded
+wait) or `batch resume` on the same ordinary run with the original credential.
+For a historical sealed job, use the original `--openai-keyring-seal` for remote
+reads. Ordinary submit can recover its original create receipt locally.
 Check the version-1 envelope, expected command, run ID, store and
 `data.source_manifest_sha256`. Exit 3 with `partial_completion` is a recoverable
 outcome. Retain the original reference and use the CLI's wait controls within
-the caller's subprocess deadline. A new comparative job uses the separate
-[owner approval and one-submit commands](cli-spec.md#openai-responses-comparative-admission).
-[Comparative collection commands](cli-spec.md#openai-responses-comparative-collection)
+the caller's subprocess deadline.
+[Ordinary submit and receipt](cli-spec.md#ordinary-openai-responses-comparative-submit)
 
 At a partial or settled cut, use the V2 `results provenance` bundle and
 `batch crosswalk --file --bundle-id` for the same saved cut. Join `results.jsonl`
@@ -959,10 +970,10 @@ character strings. The crosswalk
 includes every committed comparison, including reversals and intentional
 repeats. Canonical and R results include the explicit winner for complete rows.
 The #39 winner-only schema leaves probability and confidence fields missing.
-The installed synthetic fixture verifies these joins with R/jsonlite after
-public CLI approval and submit, including pending and row-limited collection,
-fresh-process recovery from the original receipt and replay of the partial audit
-after settlement.
+The installed synthetic fixture verifies the ordinary submit receipt and
+result joins with R/jsonlite. The sealed qualification fixture also checks
+pending and row-limited collection, fresh-process recovery from the original
+receipt and replay of the partial audit after settlement.
 [OpenAI comparative Batch scope](native-batch.md#receipt-backed-comparative-collection)
 
 ## M5 PR4 Anthropic Batch acceptance
@@ -1033,6 +1044,13 @@ is available for that route. [CLI contract](cli-spec.md#offline-prepared-request
 
 ## RubricLLM M6A study handoff (2026-12-04)
 
+R scripts use the same explicit scoring, start, submit and eligible resume
+commands as other installed CLI callers. For grouped OpenAI Decisions rubric
+scoring, pass the original run ID and store to `runs start` or `runs resume`.
+The grouped #39 bulk-live fixture exercises offline preparation and installed
+start, then reads the canonical and physical evidence with R/jsonlite.
+[Public execution and remaining adoption work](public-execution.md)
+
 Offline R0 then R1 in the rubricLLM authoring/parity specification can proceed
 alongside backend qualification. Gate A pins the reviewed merged wheel, source
 commit, and supported CLI, JSON control, export and schema versions.
@@ -1046,3 +1064,23 @@ usage and cost provenance. Continue applying the standing cross-language
 acceptance tests and broader parity roadmap.
 [Study handoff](rubricllm-study-handoff.md) ·
 [R-package #115](https://github.com/shmercer/judgmentllm/issues/115)
+
+### Reading the original scoring receipt
+
+With a pinned backend that supports `run --json --scoring-receipt`, capture
+the original exit status, stdout and stderr separately. Check the exit code
+against the validated command outcome with `0` for `ok`, `3` for `partial`,
+and `1`, `2`, or `130` for `error`. Preserve a valid exit-3 receipt and its
+original run ID. Use the caller's original store and configuration alongside
+the receipt. Reject a missing, malformed, incompatible or unsafe receipt with
+a local protocol signal. A subsequent status query can recover current durable
+state while the original invocation's outcome remains unknown.
+
+Require one JSON object with unique keys, the exact field sets, supported
+versions, types, bounds and outcome relationships in the
+[receipt schema](data-contracts.md#original-scoring-receipt-v1). Treat fixed
+values as protocol tokens only in their validated fields. A matching token in
+a variable value or unrecognized output still goes through the credential
+echo guard. Keep the credential environment isolated and raw streams private.
+Use the typed command outcome for the saved handle and handle stderr
+independently of scoring success.

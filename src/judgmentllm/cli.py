@@ -19,6 +19,7 @@ from judgmentllm.cli_controls import (
     perform,
     present_auth_status,
     progress,
+    select_scoring_receipt,
 )
 from judgmentllm.config import RunSpecV2, RunSpecV3, RunSpecV4, load_run_spec
 from judgmentllm.lifecycle import (
@@ -322,8 +323,18 @@ def run_command(
     mock_no_retrieval: MockNoRetrievalOption = False,
     mock_no_reconciliation: MockNoReconciliationOption = False,
     json_output: JsonOption = False,
+    scoring_receipt: Annotated[
+        bool,
+        typer.Option(
+            "--scoring-receipt", help="Use the closed scoring receipt view with --json."
+        ),
+    ] = False,
 ) -> None:
     """Run live or managed bulk-live. Production bulk-live supports requests_per_minute only."""
+    if scoring_receipt and not json_output:
+        fail("usage", "--scoring-receipt requires --json.")
+        return
+    on_mode = select_scoring_receipt() if scoring_receipt else None
     perform(
         lambda: _run_config(
             config,
@@ -332,6 +343,7 @@ def run_command(
             mock=_mock(
                 mock_ledger, mock_fixture, mock_no_retrieval, mock_no_reconciliation
             ),
+            on_mode=on_mode,
         ),
         processing=True,
     )
@@ -466,11 +478,14 @@ def runs_start(
         Path, typer.Option("--store", help="Original local runtime store.")
     ],
     preparation_seal: Annotated[
-        str, typer.Option(help="Exact source_manifest_sha256 from preparation.")
-    ],
+        str | None,
+        typer.Option(
+            help="Check the original source_manifest_sha256. Optional for OpenAI grouped rubric runs."
+        ),
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Start or recover an admitted run using its original preparation seal."""
+    """Start or recover an eligible grouped preparation in its original store."""
     perform(
         lambda: start_grouped_decisions(
             run, store=store, preparation_seal=preparation_seal, progress=progress

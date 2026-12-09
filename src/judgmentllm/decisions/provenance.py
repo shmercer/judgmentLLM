@@ -660,6 +660,16 @@ def decisions_status(
     repository: Repository, manifest: ExecutableRunManifestV8
 ) -> DecisionsStatusV1:
     """Inspect indexed safe facts without reopening provider bodies or exports."""
+    from judgmentllm.execution.retry import (
+        explicit_retry_account_unverified,
+        pending_attempt_counts,
+    )
+
+    held = (
+        pending_attempt_counts(repository, manifest.run_id)[1]
+        if explicit_retry_account_unverified(manifest)
+        else 0
+    )
     totals = _Totals()
     artifacts = ArtifactStore(repository.run_directory(manifest.run_id), create=False)
     rows = repository.connection.execute(
@@ -787,7 +797,10 @@ def decisions_status(
                 )
                 latest = key if latest is None or key > latest else latest
     return detail.model_copy(
-        update={"provenance_manifest": latest[-1] if latest else None}
+        update={
+            "provenance_manifest": latest[-1] if latest else None,
+            "held_account_unverified_retries": held or None,
+        }
     )
 
 

@@ -50,7 +50,9 @@ from judgmentllm.batch_models import (
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_admission import (
     APPROVAL,
+    COMPARATIVE_SENDER,
     SENDER,
+    ComparativeSender,
     StudyAnchor,
     StudySender,
 )
@@ -854,13 +856,17 @@ def export_batch_audit(
                                 raise IntegrityError("batch cursor record is invalid")
                             raise IntegrityError("batch control record is invalid")
                         fields = cast(dict[str, object], fields)
-                        private_study = (
-                            openai and kind == "cursor" and entity in (APPROVAL, SENDER)
+                        private = (
+                            {
+                                APPROVAL: StudyAnchor,
+                                SENDER: StudySender,
+                                COMPARATIVE_SENDER: ComparativeSender,
+                            }.get(entity)
+                            if openai and kind == "cursor"
+                            else None
                         )
-                        if private_study:
-                            record = (
-                                StudyAnchor if entity == APPROVAL else StudySender
-                            ).model_validate_json(raw)
+                        if private is not None:
+                            record = private.model_validate_json(raw)
                         else:
                             record = _read_namespaced_control(
                                 manifest, kind, entity, fields, raw
@@ -901,7 +907,7 @@ def export_batch_audit(
                                 "batch control evidence encoding conflicts"
                             )
                         store.verify(repository.get_artifact(run_id, digest))
-                        if private_study:
+                        if private is not None:
                             continue
                         if isinstance(record, AnthropicBatchHTTPDiagnosticV1):
                             _verify_http_diagnostic(

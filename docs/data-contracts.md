@@ -10,6 +10,9 @@ preparation, CLI envelope 1 contains the caller's `run_id`, the resolved
 and in replies from an admitted start. The digest is the executable manifest's SHA-256. For
 comparative runs it matches the occurrence bundle's `source_manifest_sha256`.
 Run status and submission certainty use their existing fields and semantics.
+For grouped OpenAI rubric scoring, start and ordinary resume can use the
+registry seal directly. If the caller supplies an expected seal to start, it
+must match the original.
 
 Executable Decisions manifests 8–11 support an optional commitment to the resolved store path,
 the creation timestamp of the reserved run, and the device and file identifiers
@@ -38,9 +41,10 @@ Proof is unavailable if the filesystem cannot supply these identifiers.
 `runs prepare --preparation-identity` verifies that binding before reserving
 the run ID and again under ownership. The exact accepted preparation commits
 the identity in the `preparation_identity` field of the executable
-manifest. Bound rubric preparation requires this field. Optional identity
-fields remain omitted from historical manifests that lack them. The identity
-is covered by the same SHA-256 seal as the source bytes,
+manifest. Bound rubric preparation requires this field. OpenAI grouped rubric
+preparation generates it locally when a caller does not supply one. Historical
+manifests without the field retain their original encoding. The identity is
+covered by the same SHA-256 seal as the source bytes,
 resolved configuration and ordered initial transport attempts. The existing
 bound-start commitment still binds the run's registry creation timestamp and
 store objects. Bound start checks both commitments under executor ownership
@@ -59,8 +63,9 @@ digests are strings. An error carries no proof. The query reads neither
 original inputs nor provider credentials. A proof establishes the local
 preparation seal, including after an interrupted start with unresolved
 submissions. The ordinary checks for the original input files, ordered
-requests and execution still apply. Legacy receipts lacking a saved
-preparation identity remain candidate-only.
+requests and execution still apply. A receipt without a caller-saved identity
+cannot prove which prepare invocation committed. The OpenAI grouped rubric
+start workflow can use the committed run selected by its ID and store.
 
 This is evidence from a trusted local writer and filesystem. An
 identity-preserving rollback of the registry or volume to a valid sealed
@@ -426,6 +431,44 @@ configuration and its unset members are omitted as described below. Lists retain
 `model_validate()` and `model_validate_json()` validate loaded records, including
 score consistency. Original label scalars are preserved in `Level.source_label`;
 `Level.label` is the canonical string used by scores and probability records.
+
+## Original scoring receipt v1
+
+The opt-in `run --json --scoring-receipt` view uses the eight version-1
+control-envelope fields with `command` fixed to `run` and `artifacts` fixed to
+`{}`. All fields are required. The original `run_id` is nullable and, when
+present, is the locally generated lowercase UUIDv4 hex string. `run_status`
+and `status` use the existing state and command outcome enums. `error` is null
+on success. Otherwise it contains the existing error `category`, boolean
+`retryable`, and the fixed `message` `Scoring command did not complete. Inspect the original store.`
+
+`data` is a closed object with integer `schema_version: 1`, `mode` (`live`,
+`bulk_live`, or null), `task_kind` (`rubric`, `pairwise`, or null), and
+`counts`. A completed processing call includes the scope and a closed counts
+object with `planned_tasks`, `completed_tasks`, `failed_tasks`,
+`cancelled_tasks`, `blocked_tasks`, `pending_tasks`, `attempts`,
+`successful_results`, `unsuccessful_results`, and `unresolved_submissions`.
+Counts are nonnegative integers through 2^53−1. `planned_tasks` and
+`pending_tasks` are both null when the plan is unknown. With a known plan,
+`pending_tasks` equals the plan minus completed, failed and cancelled tasks,
+and includes blocked and unmaterialized tasks. Completed and failed task
+counts are bounded by their corresponding historical result counts. Each
+result belongs to a distinct task and attempt combination. Grouping can produce
+several results per attempt, and retries can produce several results per task.
+Each unresolved live submission belongs to a distinct attempt. Local
+cancellation can leave a task without a result. An `ok` receipt has no current
+failed, cancelled or blocked tasks. Completion describes materialized work,
+so the pending count follows the plan calculation even when work was filtered.
+
+When the original call fails without a valid summary, `task_kind`, `counts`,
+and `run_status` are null. `mode` is available once execution has selected it
+from the validated configuration. Inconsistent counts produce exit 1 with
+category `internal` and retain the verified original run ID.
+
+The receipt carries local identity and typed processing state. Provider/model
+strings, paths, provider rejections, usage, and arbitrary metadata are outside
+this view. The caller already owns the store path and submitted configuration.
+See the [CLI receipt view and exit codes](cli-spec.md#original-scoring-receipt).
 
 ## Assessment inputs
 
@@ -1296,14 +1339,21 @@ control can open a provider transport. Omission retains the historical scope.
 The existing prepared occurrence crosswalk and schema-1 pairwise result
 and R export contracts apply to these runs.
 
+An ordinary comparative submit returns the optional `create_receipt` in the
+existing Batch status result and CLI envelope data. It is the original screened
+accepted operation receipt, including the provider `remote_id`, local operation
+`instance_id` and `intent_sha256`. The sender's credential verifier is private
+to the store. Status inspection and unresolved submissions omit the receipt.
+
 The private OpenAI study approval adds the optional
 `limits.comparative_consent` marker for the comparative owner's charge and
 provider-retention consent. New comparative grants also bind the owner's
 `limits.max_spend_microusd` and the SHA-256 of the independent version-1
 packet as `comparative_budget_sha256`. Earlier approvals omit the budget fields
-and keep their canonical bytes and receipt-backed read scope. New comparative
-submit requires the original reviewed packet and owner limit. The private
-packet and grant stay outside published results and audit companions.
+and keep their canonical bytes and receipt-backed read scope. A new sealed
+comparative qualification submit requires the original reviewed packet and
+owner limit. The private packet and grant stay outside published results and
+audit companions.
 
 OpenAI generative Batch adds executable manifest 13, prepared request 10 (shared output commitment 4), typed OpenAI context/shard/source/ready/selection/admission facts and audit/report 2. SQLite schema 4, historical/mock manifest 12, normalized result/export schema 1 and CLI envelope 1 are unchanged. File bindings pin accepted job/input/role and Files id/purpose/strict byte size; only actual exact-size EOF exhausts a present source. [Record invariants](native-batch.md#pinned-source-bytes-and-real-eof).
 

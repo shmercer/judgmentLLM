@@ -153,6 +153,23 @@ if TYPE_CHECKING:
     from judgmentllm.execution.session import ExecutionWork
 
 
+if _stop_before := os.environ.get("DECISIONS_FIXTURE_STOP_BEFORE_ORDINAL"):
+    _original_next_work = ExecutionSession.next_work
+    _stop_before_ordinal = int(_stop_before)
+
+    def stop_before_ordinal(self: ExecutionSession) -> "ExecutionWork | None":
+        work = _original_next_work(self)
+        if work is not None:
+            request = self.repository.get_request(
+                self.run_id, work.prepared.request_uid
+            )
+            if request.scheduling_ordinal >= _stop_before_ordinal:
+                return None
+        return work
+
+    ExecutionSession.next_work = stop_before_ordinal  # pyright: ignore[reportAttributeAccessIssue]
+
+
 if _queued_schedule := os.environ.get("DECISIONS_FIXTURE_QUEUED_SCHEDULE"):
     _queued_schedule_path = Path(_queued_schedule)
     _original_boundary = ExecutionSession.boundary

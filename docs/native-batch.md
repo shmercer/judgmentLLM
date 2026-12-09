@@ -414,8 +414,8 @@ publication require separate authorization.
 The offline route accepts V3 `anthropic/messages` with `batch_native`, cache
 `off` and non-strict `text` or `auto` output. It uses locally validated text
 for rubric, grouped traits and pairwise work. Tier, account, bulk-live,
-sampling, explicit reasoning and prompt-cache overrides fail
-locally. The Sonnet 4.6 output-token bound is 128,000. Unknown models can be
+sampling and prompt-cache overrides fail locally. The Sonnet 4.6
+output-token bound is 128,000. Unknown models can be
 sealed offline with unknown serving capability. The route checks actual and
 loaded Anthropic 2.3.0 and HTTPX2 2.16.0 before constructing any client.
 Explicit native output is available for offline rubric and comparative preparation on
@@ -423,6 +423,10 @@ Explicit native output is available for offline rubric and comparative preparati
 `output_config.format` with a JSON Schema projection. Each frozen run binds
 one model, and local validation still applies to keyed result rows. See the
 [study preparation settings](anthropic.md#native-message-batches).
+On those exact native scopes, offline preparation can seal adaptive thinking
+controls and the three rubric explanation layouts. Both private submit paths
+retain their original scope of omitted reasoning and native output ordered
+together. [Anthropic Batch reasoning](reasoning-controls.md#anthropic-messages-native-batch-preparation-114-112)
 
 Public submit, refresh, collect, resume and remote cancel fail before opening a
 writer or constructing a client. Local preparation, status, stop and exports
@@ -449,8 +453,11 @@ Start with the [#39 comparative configs](../examples/study-native/sources/cj/REA
 Select `execution.mode: batch_native`, `prompt.structured_output: native`
 and `prompt.native_mechanism: anthropic.messages.output_config.format`.
 Keep independent grouping, cache OFF and output ordered together, with ties
-and explanations disabled. Omit tier, account, sampling and explicit reasoning
-controls. Use the archived 2,048 output cap to reproduce the study payload.
+and explanations disabled. Omit tier, account and sampling. Use the archived
+2,048 output cap and omit reasoning to reproduce the original study payload.
+Offline reasoning contrasts change only the requested control and its
+commitments. The criteria, winner-only schema and occurrence orientation
+stay fixed.
 
 `batch prepare` seals one keyed Messages request per occurrence. `batch crosswalk`
 exposes its original and presented order and initial attempt before collection.
@@ -961,6 +968,44 @@ existing interpretation.
 Manifest 13 records `native_comparative: true` for this scope. The field
 is absent for historical, text and rubric runs.
 
+#### Ordinary comparative submission and recovery
+
+An explicit `batch submit` or `submit_batch()` on one prepared comparative
+shard uses the configured `OPENAI_API_KEY` as the execution credential. The
+same command works noninteractively. It reconstructs and verifies the exact
+sealed upload before credential lookup, journals the sender and operation
+intents, and may upload one file and create one Batch job. An omitted output
+token cap stays omitted. Optional member, upload-byte and per-member output
+cap limits constrain the prepared workload. They provide no estimate or
+guarantee of charges. The fixed OpenAI origin, native Responses schema,
+cache-OFF policy and requested 30-day Files expiry apply.
+
+The initial submit checks that the I/O step limit fits the upload chunks,
+create request and minimum acknowledgment reads before recording the sender.
+A rejected limit can be increased for the first send. The actual acknowledgment
+streams can consume more steps. A send with uncertain acceptance still needs
+the original verified receipt for recovery.
+
+A successful ordinary submit returns the verified `create_receipt` and seal.
+Repeating submit returns the original receipt. This also works for a historical
+sealed comparative run with a verified original receipt, including when local
+status still shows zero accepted jobs after a crash. The runner verifies the
+historical approval, sender and receipts and projects the job locally. Local
+receipt recovery works after approval expiry and without credential lookup.
+When a consumed sender lacks a verified create receipt, ordinary submit leaves
+acceptance unresolved and returns partial completion without provider calls.
+
+Plain status stays offline. Status refresh, collect and resume on an ordinarily
+submitted job only read the verified original job and sources, using the same
+bearer under the fixed credential-scoped routing. Short wait requires a job
+already projected locally. Extended wait can project a verified create receipt
+before fixing its read scope on the first pass. The store retains a private
+keyed verifier for continuity across processes. A replacement key cannot prove
+continuity from OpenAI's Batch responses. Historical sealed remote controls
+retain the original sealed qualification path below. Scientific retry and
+comparative remote cancellation remain disabled.
+[Installed CLI and Python usage](cli-spec.md#ordinary-openai-responses-comparative-submit)
+
 #### OpenAI Responses comparative admission
 
 The [installed approval and submit commands](cli-spec.md#openai-responses-comparative-admission)
@@ -996,9 +1041,10 @@ The private budget issuer boundary has an offline synthetic fixture. The
 production issuer must independently authenticate and supply the immutable
 packet and expected digest for the exact job, backed by reviewed OpenAI
 Responses Batch token bounds, account-applicable rates and retention evidence.
-There is currently no such trusted production source. Comparative approval and
-new submit fail before credential access without it. Operator files, config and
-documentation supply no authority at this boundary. Receipt-backed reads use
+There is currently no such trusted production source. Approval and new submit
+through the sealed qualification path fail before credential access without it.
+Operator files, config and documentation supply no authority at this boundary.
+Receipt-backed reads use
 the original approval and receipts without consulting the issuer.
 
 One explicit submit consumes the sender and can forward one upload and one

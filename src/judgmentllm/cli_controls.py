@@ -17,7 +17,7 @@ from threading import Lock, Thread
 from typing import Any, Literal, TextIO, TypeVar, cast
 
 import typer
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 from typer import _click  # pyright: ignore[reportPrivateUsage]
 from typer.core import TyperCommand, TyperGroup
 
@@ -27,9 +27,17 @@ from judgmentllm._auth import (
 )
 from judgmentllm.auth import CredentialStatus, CredentialStatusV2
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.lifecycle_models import BatchProgressEventV1, ErrorCategory
+from judgmentllm.lifecycle_models import BatchProgressEventV1, ErrorCategory, RunSummary
 from judgmentllm.models import StrictModel, VersionedModel
 from judgmentllm.persistence.models import RunState
+from judgmentllm.scoring_control import (
+    ScoringControlEnvelopeV1,
+    ScoringControlError,
+    ScoringCounts,
+    ScoringMode,
+    ScoringReceiptV1,
+    ScoringRunId,
+)
 
 CommandOutcome = Literal["ok", "partial", "error"]
 _Model = TypeVar("_Model", bound=BaseModel)
@@ -86,6 +94,8 @@ class Invocation:
     machine: bool
     store: str | None = None
     run_id: str | None = None
+    scoring_receipt: bool = False
+    scoring_mode: ScoringMode | None = None
 
 
 _invocation: ContextVar[Invocation | None] = ContextVar("lifecycle_cli", default=None)
@@ -108,6 +118,10 @@ _USAGE = {
     "retry_account_unverified",
     "not_found",
 }
+_PROCESSING_EXITS = {"ok": 0, "partial": 3, "error": 1}
+_SCORING_RUN_ID = TypeAdapter(ScoringRunId)
+_SCORING_MODE = TypeAdapter(ScoringMode)
+_SCORING_ERROR_MESSAGE = "Scoring command did not complete. Inspect the original store."
 
 
 def _command_name(args: Sequence[str]) -> str:
@@ -161,6 +175,17 @@ def _current() -> Invocation:
     return invocation
 
 
+def select_scoring_receipt() -> Callable[[ScoringMode], None]:
+    """Use the closed scoring view and capture the mode selected by execution."""
+    invocation = _current()
+    invocation.scoring_receipt = True
+
+    def selected(mode: ScoringMode) -> None:
+        invocation.scoring_mode = _SCORING_MODE.validate_python(mode, strict=True)
+
+    return selected
+
+
 def diagnostic(category: str, message: str, *, progress: bool = False) -> None:
     """Write safe diagnostics separately from the stdout control response."""
     _write_diagnostic(_current(), category, message, progress=progress)
@@ -169,6 +194,8 @@ def diagnostic(category: str, message: str, *, progress: bool = False) -> None:
 def _write_diagnostic(
     invocation: Invocation, category: str, message: str, *, progress: bool = False
 ) -> None:
+    if invocation.scoring_receipt:
+        return
     if invocation.machine:
         _write_machine_stderr(
             Diagnostic(
@@ -184,6 +211,17 @@ def _write_diagnostic(
 
 def progress(event: ProgressEvent) -> None:
     invocation = _current()
+    if invocation.scoring_receipt:
+        if event.stage == "started" and invocation.run_id is None:
+            try:
+                invocation.run_id = _SCORING_RUN_ID.validate_python(
+                    event.run_id, strict=True
+                )
+            except ValidationError:
+                raise RuntimeError("Invalid original scoring identity.") from None
+        if event.run_id != invocation.run_id:
+            raise RuntimeError("Inconsistent original scoring identity.")
+        return
     invocation.run_id = event.run_id
     invocation.store = event.store
     messages = {
@@ -287,7 +325,7 @@ def _write_windows_diagnostic(fd: int, frame: bytes) -> None:
 
 
 def _emit(
-    envelope: ControlEnvelope,
+    envelope: ControlEnvelope | ScoringControlEnvelopeV1,
     code: int,
     *,
     human: Callable[[], None] | None = None,
@@ -334,6 +372,31 @@ def fail(
     code: int | None = None,
 ) -> None:
     invocation = _current()
+    exit_code = code if code is not None else (2 if category in _USAGE else 1)
+    if invocation.scoring_receipt:
+        _emit(
+            ScoringControlEnvelopeV1(
+                schema_version=1,
+                command="run",
+                status="error",
+                run_id=invocation.run_id,
+                run_status=None,
+                artifacts={},
+                data=ScoringReceiptV1(
+                    schema_version=1,
+                    mode=invocation.scoring_mode,
+                    task_kind=None,
+                    counts=None,
+                ),
+                error=ScoringControlError(
+                    category=category,
+                    message=_SCORING_ERROR_MESSAGE,
+                    retryable=retryable,
+                ),
+            ),
+            exit_code,
+        )
+        return
     run_id, state, artifacts, data = invocation.run_id, None, {}, {}
     if run_id is not None and invocation.command != "runs preparation-proof":
         try:
@@ -355,7 +418,7 @@ def fail(
             data=data,
             error=ControlError(category=category, message=message, retryable=retryable),
         ),
-        code if code is not None else (2 if category in _USAGE else 1),
+        exit_code,
     )
 
 
@@ -437,6 +500,54 @@ def present_auth_status(report: _AuthStatusReport) -> None:
     )
 
 
+def _present_scoring_receipt(result: BaseModel) -> None:
+    invocation = _current()
+    if (
+        not isinstance(result, RunSummary)
+        or result.batch is not None
+        or result.retry_operation_id is not None
+        or invocation.run_id is None
+        or result.run_id != invocation.run_id
+    ):
+        raise ValueError("Invalid original scoring summary.")
+    outcome = result.outcome
+    _emit(
+        ScoringControlEnvelopeV1(
+            schema_version=1,
+            command="run",
+            status=outcome,
+            run_id=invocation.run_id,
+            run_status=result.run_status,
+            artifacts={},
+            data=ScoringReceiptV1(
+                schema_version=1,
+                mode=invocation.scoring_mode,
+                task_kind=result.task_kind,
+                counts=ScoringCounts(
+                    planned_tasks=result.planned_tasks,
+                    completed_tasks=result.completed_tasks,
+                    failed_tasks=result.failed_tasks,
+                    cancelled_tasks=result.cancelled_tasks,
+                    blocked_tasks=result.blocked_tasks,
+                    pending_tasks=result.pending_tasks,
+                    attempts=result.attempts,
+                    successful_results=result.successful_results,
+                    unsuccessful_results=result.unsuccessful_results,
+                    unresolved_submissions=result.unresolved_submissions,
+                ),
+            ),
+            error=None
+            if outcome == "ok"
+            else ScoringControlError(
+                category="partial_completion" if outcome == "partial" else "execution",
+                message=_SCORING_ERROR_MESSAGE,
+                retryable=False,
+            ),
+        ),
+        _PROCESSING_EXITS[outcome],
+    )
+
+
 def perform(
     operation: Callable[[], _Model],
     *,
@@ -477,9 +588,9 @@ def perform(
             warnings.showwarning = safe_warning
             result = operation()
     except LifecycleError as error:
-        invocation = _current()
-        invocation.run_id = error.run_id or invocation.run_id
-        invocation.store = error.store or invocation.store
+        if not invocation.scoring_receipt:
+            invocation.run_id = error.run_id or invocation.run_id
+            invocation.store = error.store or invocation.store
         fail(error.category, error.message, retryable=error.retryable)
         return
     except KeyboardInterrupt:
@@ -512,6 +623,9 @@ def perform(
             _unexpected_message(),
         )
         return
+    if invocation.scoring_receipt:
+        _present_scoring_receipt(result)
+        return
     if present is not None:
         present(result)
         return
@@ -539,7 +653,7 @@ def perform(
     error = None
     if processing:
         outcome = cast(CommandOutcome, data.pop("outcome"))
-        code = {"ok": 0, "partial": 3, "error": 1}[outcome]
+        code = _PROCESSING_EXITS[outcome]
         if outcome != "ok":
             category = "partial_completion" if outcome == "partial" else "execution"
             message = (

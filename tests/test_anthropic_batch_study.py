@@ -41,7 +41,10 @@ EXPLANATION = "The synthetic essay supports this score."
 def _cli(
     directory: Path, *args: str, expected: int = 0, fixture: bool = False
 ) -> dict[str, Any]:
-    console = Path(sys.executable).with_name(
+    python = sys.executable
+    if not fixture:
+        python = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON", python)
+    console = Path(python).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
     assert console.is_file()

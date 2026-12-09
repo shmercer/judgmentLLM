@@ -48,8 +48,10 @@ outcomes, including any applicable checks awaiting a native runner.
 
 After the workflow and helper are on protected `main`, an authorized maintainer
 can manually run the **diagnostic** mode of **Extended CI** from `main` in
-`shmercer/judgmentllm`. Independently review both exact source commits before
-dispatch, including their tests, fixtures, build configuration and lockfiles.
+`shmercer/judgmentLLM`. The guard requires GitHub to report the ref as protected
+and checks the exact workflow path, branch and matching commit identities.
+Independently review both exact source commits before dispatch, including their
+tests, fixtures, build configuration and lockfiles.
 The protected workflow pins the repository and the reviewed pair for each
 profile. Adding another pair, test or shard requires a reviewed change on `main`.
 

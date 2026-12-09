@@ -21,6 +21,7 @@ from judgmentllm.anthropic_registry import (
     _profile_for,
     production_generation_capabilities,
 )
+from judgmentllm.batch_models import AnthropicBatchContextV1
 from judgmentllm.config import (
     GenerationSpec,
     NativeTransportMechanism,
@@ -473,6 +474,12 @@ def _request_policy(
     )
 
 
+def batch_authority_sha256(model: str) -> str:
+    return semantic_digest(
+        "anthropic-batch-authority-v1", AnthropicBatchContextV1(model=model)
+    )
+
+
 class OutputCommitmentV5(_TransportModel):
     """Production output commitment; canonical contract and projection stay V2/V2."""
 
@@ -499,11 +506,20 @@ class OutputCommitmentV5(_TransportModel):
 
     @model_validator(mode="after")
     def exact_representation(self) -> OutputCommitmentV5:
+        batch_authority = (
+            batch_authority_sha256(self.scope.model)
+            if self.scope.model is not None
+            else None
+        )
+        is_batch = self.context_sha256 == batch_authority
+        if is_batch != (self.selection.authority_sha256 == batch_authority):
+            raise ValueError("Anthropic Batch output identities differ")
         verify_policy_scope(
             self.reasoning_policy,
             self.scope,
             self.service_policy,
             self.selection.requested_mechanism,
+            anthropic_batch=is_batch,
         )
         raw = serialize_output_schema(self.contract)
         if (

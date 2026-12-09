@@ -11,7 +11,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -721,14 +721,14 @@ def _profile(
     if spec.provider == "anthropic" and isinstance(spec, RunSpecV3):
         if spec.execution.mode == "batch_native":
             from judgmentllm.anthropic_batch_transport import (
-                capabilities_for,
+                batch_capabilities,
                 require_anthropic_batch,
                 require_sdk,
             )
 
             require_anthropic_batch(spec)
             require_sdk()
-            return capabilities_for(spec.provider, spec.endpoint, spec.model)
+            return batch_capabilities(spec)
         _production_context(spec)
         from judgmentllm.providers.anthropic import (
             AnthropicAdapter,
@@ -1040,6 +1040,7 @@ async def _arun(
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
     mode: Literal["live", "bulk_live"] | None,
+    on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
 ) -> RunSummary:
     """Execute in this process until drained; cancellation preserves durable work."""
     with _errors():
@@ -1052,6 +1053,8 @@ async def _arun(
                 "unsupported_capability",
                 "execution.mode is unsupported by this entry point",
             )
+        if on_mode is not None:
+            on_mode(selected_mode)
         bulk = selected_mode == "bulk_live"
         if spec.provider in {"openai", "anthropic", "gemini", "vertex"}:
             _production_context(spec)
@@ -1282,9 +1285,17 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
     store: str | Path | None,
     progress: Progress,
     mock: MockExecutionOptions | None,
+    on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
 ) -> RunSummary:
     return asyncio.run(
-        _arun(config, store=store, progress=progress, mock=mock, mode=None)
+        _arun(
+            config,
+            store=store,
+            progress=progress,
+            mock=mock,
+            mode=None,
+            on_mode=on_mode,
+        )
     )
 
 
@@ -1338,7 +1349,7 @@ def prepare_grouped_decisions(
         ) as prepared:
             seal = prepared.manifest_sha256
         status = get_run(run_id, store=root)
-        if preparation_identity is not None and (
+        if (
             status.preparation is None
             or status.preparation.source_manifest_sha256 != seal
         ):
@@ -1392,14 +1403,18 @@ def start_grouped_decisions(
     run_id: str,
     *,
     store: str | Path,
-    preparation_seal: str,
+    preparation_seal: str | None = None,
     progress: Progress | None = None,
 ) -> RunSummary:
-    """Start or recover the exact original preparation under the supplied seal."""
+    """Start or recover a bound run. OpenAI rubric starts can omit the seal."""
     _no_event_loop("start_grouped_decisions")
     return asyncio.run(
         aresume_run(
-            run_id, store=store, progress=progress, _preparation_seal=preparation_seal
+            run_id,
+            store=store,
+            progress=progress,
+            _preparation_seal=preparation_seal,
+            _start_prepared=True,
         )
     )
 
@@ -1414,18 +1429,20 @@ async def aresume_run(
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
     _preparation_seal: str | None = None,
+    _start_prepared: bool = False,
 ) -> RunSummary:
     """Recover original work and optionally authorize one exact retry subset."""
+    start_prepared = _start_prepared or _preparation_seal is not None
     with _errors():
-        if _preparation_seal is None:
-            identifier, root, preserve = resolve_control_run(run_id, store, spec)
-        else:
+        if start_prepared:
             if store is None:
                 raise LifecycleError(
                     "validation", "bound start requires the original store"
                 )
             identifier, root, preserve = str(run_id), Path(store).resolve(), True
             require_store(root)
+        else:
+            identifier, root, preserve = resolve_control_run(run_id, store, spec)
     with _errors(identifier, root):
         # Inspect immutable identity without requiring original source files. The
         # execution/retry services perform complete source and context checks.
@@ -1449,10 +1466,13 @@ async def aresume_run(
                 if sealed is None
                 else isinstance(sealed, ExecutableRunManifestV8)
             )
-        if _preparation_seal is not None and (
+        if start_prepared and (
             not isinstance(sealed, ExecutableRunManifestV8)
             or sealed.bound_start_identity_sha256 is None
-            or _preparation_seal != run.manifest_sha256
+            or (
+                _preparation_seal is not None
+                and _preparation_seal != run.manifest_sha256
+            )
         ):
             raise LifecycleError(
                 "validation", "preparation seal does not match the original run"
@@ -1467,9 +1487,14 @@ async def aresume_run(
                 sealed.bound_start_identity_sha256 is not None
                 and _preparation_seal is None
             ):
-                raise LifecycleError(
-                    "validation", "use runs start with the original preparation seal"
-                )
+                if not sealed.public_grouped_rubric_start:
+                    raise LifecycleError(
+                        "validation",
+                        "use runs start with the original preparation seal",
+                    )
+                # The executor rechecks this exact seal and the original store and
+                # sources under ownership before any eligible attempt can dispatch.
+                _preparation_seal = run.manifest_sha256
         decisions_manifest = None
         if sealed is not None and sealed.schema_version in (12, 13, 14, 16):
             from judgmentllm.batch_models import BatchMockOptions
@@ -1517,7 +1542,9 @@ async def aresume_run(
                 ):
                     raise LifecycleError(
                         "validation",
-                        "use runs start with the original preparation seal",
+                        "bound Decisions preparation has no committed seal"
+                        if run.manifest_sha256 is None
+                        else "use runs start with the original preparation seal",
                     )
         if retry is not None and decisions_manifest is not None:
             require_explicit_retry_account(decisions_manifest)

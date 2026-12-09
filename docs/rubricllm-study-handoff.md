@@ -38,6 +38,13 @@ The first public Python/CLI alpha retains its separate
 
 ## Gates and acceptance criteria
 
+Installed R and ordinary Python/CLI callers share the
+[public execution intent contract](public-execution.md). The first backend
+slice covers grouped OpenAI Decisions rubric start and eligible resume in
+live and managed bulk-live. Pin the reviewed merged wheel before adopting
+that path in rubricLLM. Existing Batch seals and their recovery controls
+remain in effect while each Batch execution slice is reviewed.
+
 ### Gate A: begin R package engineering
 
 Pin the exact reviewed wheel built from a merged backend revision. Record the full source commit SHA, wheel filename and SHA-256, and the supported public contract and schema versions used by the wrapper. Check the installed executable offline against that pin and the required typed RunSpec versions, CLI commands and JSON response shapes, and normalized JSONL/R-friendly CSV and relevant audit schemas. Use existing strict R/jsonlite interoperability evidence for the supported workflows, including durable status/resume. Reopening Gemini V16 runs requires a V16-aware binary. The package version and CLI envelope version alone cannot establish support for that contract. Gate A covers offline R engineering with synthetic data. See the [Gemini V16 compatibility boundary](native-batch.md#gemini-developer-batch-synthetic-lifecycle).
@@ -63,7 +70,7 @@ contract and explicit new-upload authority.
 
 For [#144](https://github.com/shmercer/judgmentllm/issues/144) and
 [rubricLLM #30](https://github.com/shmercer/rubricLLM/issues/30), read the
-ordinary live OpenAI Decisions retry disposition from the installed CLI.
+OpenAI Decisions retry disposition for live and managed bulk-live from the installed CLI.
 Exit 2 with `error.category: retry_account_unverified` and
 `error.retryable: false` means the backend withheld the retry because the
 original account could not be verified. The wrapper can surface that disposition

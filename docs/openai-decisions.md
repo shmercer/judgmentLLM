@@ -34,11 +34,15 @@ execution:
     max_questions_per_request: 32
 ```
 
-`gpt-6-luna` is the currently documented model, not a catalog allowlist. Unknown
+`gpt-6-luna` is the documented model. Unknown
 IDs remain subject to validation and provider acceptance. Ordinary `validate`,
 `plan`, `templates preview`, `run`, `resume`, `runs status`, `results export` and
 `results provenance` use the same configuration. `run` can incur provider charges
-when an operator explicitly executes it; no such operation was part of PR C tests.
+when an operator explicitly executes it. An equivalent prepared rubric workflow
+uses `runs prepare` offline and then `runs start` or `resume` with the
+original run ID and store. The start command optionally checks a caller-supplied
+seal. [Grouped rubric CLI](cli-spec.md#grouped-decisions-rubric-preparation)
+
 Resume sizes the adapter's HTTP and response handoff capacity from the frozen
 run's `execution.concurrency`.
 
@@ -60,8 +64,9 @@ window. No token-count API call, truncation or transport fallback occurs.
 Caching is OFF only: the wire request sends
 `prompt_cache_options: {mode: explicit}` without breakpoints. Omission would enable
 implicit caching. Generation settings, explanations, ties, explicit tiers,
-semantic caching, native batches and managed bulk-live are rejected before
-credential resolution. Generic Responses/Chat options are not sent to Decisions.
+semantic caching and native batches are rejected before credential resolution.
+Managed bulk-live uses the same scoring requests, with an optional durable
+`requests_per_minute` limit. Production token limits are unavailable.
 See the [official Decisions guide](https://developers.openai.com/api/docs/guides/decisions)
 and [SDK reference](https://developers.openai.com/api/reference/python/resources/decisions/methods/create).
 
@@ -99,10 +104,12 @@ and are not labeled original raw responses.
 Minimal capture retains hashes and safe findings/attribution, without raw or
 replay answer payloads. Lost uncommitted answers remain unresolved. Neither a
 hash, process restart nor a timeout authorizes another assessment request.
-Ordinary live explicit retries fail closed with `retry_account_unverified`.
+Explicit retries in both live modes fail closed with `retry_account_unverified`.
 The sealed account scope records declared intent, and the adapter has no
 authoritative original-account proof. Previously committed attempts remain
-available for inspection and export. See the [public CLI retry disposition](cli-spec.md#explicit-subset-retries).
+available for inspection and export. An old unsent explicit retry remains
+held while resume recovers receipts and dispatches eligible first requests
+elsewhere in the same run. See the [public CLI retry disposition](cli-spec.md#explicit-subset-retries).
 
 An otherwise valid comparative Choice with omitted or null confidence remains
 `invalid` with `invalid_output` in canonical results. In full and minimal capture,

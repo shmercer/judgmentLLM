@@ -24,6 +24,7 @@ from judgmentllm.anthropic_batch_transport import (
     BATCH_ORIGIN,
     BATCH_PATH,
     batch_source_id,
+    require_anthropic_batch,
     require_sdk,
 )
 from judgmentllm.batch_models import (
@@ -100,6 +101,7 @@ from judgmentllm.persistence.ownership import (
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
+    _restore_context,  # pyright: ignore[reportPrivateUsage]
     preflight_run_write,
 )
 from judgmentllm.preparation.batch import members_for
@@ -1441,11 +1443,25 @@ def _carrier_binding(
     repository: ReadOnlyRepository,
     run_id: str,
     grant: FixtureServiceGrant | _CredentialAdmission,
+    *,
+    waiting: bool,
 ) -> tuple[ExecutableRunManifestV14, _FixtureBinding, bool, _CredentialGrant | None]:
     manifest = _carrier_manifest(repository, run_id)
     store = ArtifactStore(repository.run_directory(run_id), create=False)
     if manifest.native_comparative or store.reference_path(APPROVAL_REFERENCE).exists():
         raise IntegrityError("Anthropic study Batch requires its approved carrier")
+    settings = manifest.generation.settings
+    if settings is not None and settings.reasoning is not None:
+        raise IntegrityError(
+            "Anthropic Batch study reasoning is limited to offline preparation"
+        )
+    if (
+        not waiting
+        and manifest.task_kind == "rubric"
+        and manifest.execution.explanations
+    ):
+        spec, _ = _restore_context(repository, manifest, None)
+        require_anthropic_batch(spec, for_dispatch=True)
     digest = repository.get_manifest(run_id).artifact.sha256
     credential = None
     if isinstance(grant, FixtureServiceGrant):
@@ -1777,7 +1793,7 @@ async def _run_bound_control(
             first = (
                 None
                 if isinstance(grant, StudyBatchFixtureAdmission)
-                else _carrier_binding(inspection, run_id, grant)
+                else _carrier_binding(inspection, run_id, grant, waiting=waiting)
             )
             ownership = _FixtureOwnership(inspection, run_id)
             ownership.reserve()
@@ -1912,7 +1928,7 @@ async def _run_bound_control(
                         canonical_bytes(create.receipt), create.intent
                     )
             else:
-                locked = _carrier_binding(inspection, run_id, grant)
+                locked = _carrier_binding(inspection, run_id, grant, waiting=waiting)
                 if locked != first:
                     raise IntegrityError(
                         "Anthropic Batch binding changed under the run lock"

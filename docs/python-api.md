@@ -55,6 +55,17 @@ uses `examples/mock-pairwise.yaml`. See the [scale guide](scale-qualification.md
 for local storage and separate benchmark commands. These examples use synthetic
 inputs and the mock adapter. Phase5A OpenAI examples are documented separately in the [OpenAI guide](openai.md).
 
+For grouped OpenAI Decisions rubric scoring, call
+`judgmentllm.lifecycle.prepare_grouped_decisions(config, run_id=..., store=...)`
+to seal a local live or managed bulk-live run. Call
+`start_grouped_decisions(run_id, store=...)` or
+`resume_run(run_id, store=...)` to execute eligible attempts with the
+configured OpenAI credential. Start accepts an optional
+`preparation_seal` for an exact comparison with the original committed seal.
+The file-backed preparation can also take a caller-saved
+`preparation_identity` for proof of a lost prepare reply. See the
+[grouped rubric CLI contract](cli-spec.md#grouped-decisions-rubric-preparation).
+
 The top-level `judgmentllm` package and `judgmentllm.lifecycle` expose:
 
 ```text
@@ -190,15 +201,18 @@ three-attempt budget and persistent automatic backoff remain in force. A fresh
 retry can select a new mock fixture after earlier outcomes have committed;
 recovering an unfinished attempt requires its matching original fixture.
 
-For ordinary live OpenAI Decisions, `resume_run` and `aresume_run` reject
+For live and managed bulk-live OpenAI Decisions, `resume_run` and `aresume_run` reject
 `retry=` before credential lookup or authorization with a `LifecycleError`
 whose `category` is `retry_account_unverified` and `retryable` is false.
 That route has no authoritative original-account evidence. The lower-level
 `authorize_subset_retry` also rejects authorization on that route.
 Recovery can replay existing observations. When older prepared or claimed
 explicit retries are the only pending work, recovery raises the same error
-before activating the run. The send boundary also rejects those retries
-when other work is pending.
+before activating the run. With independent pending work, recovery leaves
+those retries unsent and processes eligible original requests. The partial
+summary and subsequent status expose the positive count as
+`decisions.held_account_unverified_retries`. Physical provenance retains the
+original attempt and submission identities.
 
 Normal resume never repeats completed judgments or invents missing outcomes.
 Uncertain acceptance is reconciled, and acknowledged missing observations require

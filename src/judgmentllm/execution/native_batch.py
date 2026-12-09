@@ -88,6 +88,7 @@ from judgmentllm.providers.protocol import ProviderResponse
 
 T = TypeVar("T")
 Fault = Callable[[str, str], None]
+_PAYLOAD_CHUNK_BYTES = 65_536
 
 
 class BudgetExhausted(Exception):
@@ -309,12 +310,16 @@ class InvocationBudget:
             self.closed = True
             raise BudgetExhausted
 
+    @staticmethod
+    def payload_steps(byte_length: int) -> int:
+        return (byte_length + _PAYLOAD_CHUNK_BYTES - 1) // _PAYLOAD_CHUNK_BYTES
+
     async def payload(self, raw: bytes) -> AsyncIterator[bytes]:
-        for position in range(0, len(raw), 65_536):
+        for position in range(0, len(raw), _PAYLOAD_CHUNK_BYTES):
 
             async def block(position: int = position) -> bytes:
                 await asyncio.sleep(0)
-                return raw[position : position + 65_536]
+                return raw[position : position + _PAYLOAD_CHUNK_BYTES]
 
             yield await self.call(block)
 

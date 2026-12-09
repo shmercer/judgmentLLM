@@ -383,6 +383,9 @@ class DecisionsStatusV1(PublicModel):
         "unavailable", "unknown", "partial", "reported", "not_applicable"
     ]
     provenance_manifest: str | None = None
+    held_account_unverified_retries: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
     diagnostics: tuple[DecisionsRejectionDiagnostic, ...] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

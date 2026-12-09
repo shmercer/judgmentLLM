@@ -133,12 +133,29 @@ Comparative scientific retry and remote cancellation remain disabled.
 [Comparative admission](native-batch.md#openai-responses-comparative-admission) ·
 [Receipt-backed comparative collection](native-batch.md#receipt-backed-comparative-collection)
 
-Anthropic PR4 Batch accepts omitted reasoning. A later Batch candidate must
-seal the exact explicit effort and mode with `ReasoningPolicyV1`, verify
-`output_config.effort` and `thinking.type` in the locked Batch POST and obtain
-independent serving evidence for that model, SDK/API, account, tier and
-output scope. Existing Haiku 5.5 and Sonnet 5.5 control facts do not establish
-Batch serving. The proposed Sonnet 4.6 Batch smoke exercises omission.
+### Anthropic Messages native Batch preparation (#114, #112)
+
+Offline V3 native-schema Batch preparation on `claude-haiku-5-5` and
+`claude-sonnet-5-5` uses the Messages controls above. Each supplied effort
+(`low`, `medium`, `high`, `xhigh`, or `max`) is sealed as
+`output_config.effort` alongside `output_config.format`. Explicit
+`mode: adaptive` seals `thinking.type: adaptive`. Omitted fields stay absent.
+The output commitment retains explicit intent in `ReasoningPolicyV1`. The
+sealed Batch capabilities list `adaptive` as the sole explicit mode.
+The output commitment's context and selection authority must agree on Batch
+identity before reasoning evidence is validated.
+Seals with omitted reasoning leave reasoning capability evidence absent.
+Haiku's documented default is `medium` and Sonnet's is `high`.
+The private wire probe and live Messages have separate mode contracts.
+
+The pinned SDK mock POST verifies the reconstructed request bytes for the
+rubric layouts and winner-only comparative scope. These requests are eligible
+for offline preparation. The existing carrier approvals still require
+omitted reasoning and native output ordered together. Independent serving
+evidence is pending for the exact model, SDK/API, account, tier, and output
+scope. [Anthropic Batch study settings](anthropic.md#native-message-batches)
+
+## Shared qualification and retention rules
 
 Documented reasoning syntax may fill unknown generation facts, but cannot widen
 reviewed numeric constraints. Capability augmentation intersects output/sampling

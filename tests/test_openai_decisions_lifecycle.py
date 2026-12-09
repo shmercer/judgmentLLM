@@ -200,12 +200,15 @@ def test_exact_endpoint_and_user_splitting(
         assert len({t.task_id for d in dependencies for t in d.request.tasks}) == count
 
 
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
 @pytest.mark.asyncio
 async def test_multi_criterion_orientation_and_legacy_pending_retry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
     base = pair_spec(tmp_path, criteria=13).model_dump()
+    base["execution"]["mode"] = mode
     spec = RunSpecV4.model_validate(
         {**base, "provider": "openai", "endpoint": "decisions", "model": "gpt-6-luna"}
     )
@@ -1023,7 +1026,13 @@ async def test_public_production_preflight_execution_and_mock_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import judgmentllm.providers.openai_decisions as module
-    from judgmentllm.lifecycle import LifecycleError, arun_live, validate_inputs
+    from judgmentllm.lifecycle import (
+        LifecycleError,
+        arun_live,
+        prepare_grouped_decisions,
+        start_grouped_decisions,
+        validate_inputs,
+    )
     from judgmentllm.lifecycle_models import MockExecutionOptions
     from judgmentllm.planning import validate_run
 
@@ -1056,13 +1065,31 @@ async def test_public_production_preflight_execution_and_mock_rejection(
     result = await arun_live(spec, store=tmp_path / "public")
     assert result.successful_results == 3 and len(forwarded) == len(constructed) == 1
 
+    config = tmp_path / "grouped.json"
+    config.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")
+    store = tmp_path / "bound"
+    prepared = prepare_grouped_decisions(config, run_id="001", store=store)
+    assert prepared.preparation is not None and len(forwarded) == len(constructed) == 1
+    started = await asyncio.to_thread(start_grouped_decisions, "001", store=store)
+    assert (
+        started.preparation == prepared.preparation and started.successful_results == 3
+    )
+    assert len(forwarded) == len(constructed) == 2
+
     def forbidden(*_args: Any) -> Any:
-        raise AssertionError("Mock controls reached credentials")
+        raise AssertionError("Offline operation reached credentials")
 
     monkeypatch.setattr(module, "_resolve_credentials", forbidden)
+    replayed = await aresume_run("001", store=store)
+    assert (
+        replayed.run_status == "completed"
+        and replayed.preparation == started.preparation
+    )
+    assert replayed.successful_results == 3 and replayed.decisions == started.decisions
+    assert replayed.submission_certainty == started.submission_certainty
     with pytest.raises(LifecycleError, match="mock controls"):
         await arun_live(spec, store=tmp_path / "rejected", mock=MockExecutionOptions())
-    assert len(forwarded) == len(constructed) == 1
+    assert len(forwarded) == 2 and len(constructed) == 3
     assert not (tmp_path / "rejected").exists()
 
 
