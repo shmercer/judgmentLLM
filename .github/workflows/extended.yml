@@ -132,9 +132,11 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && (inputs.mode != 'full' || inputs.base_sha != '' || inputs.head_sha != '')
     name: Targeted Extended diagnostic
     runs-on: windows-latest
-    timeout-minutes: 40
+    # Two 20-minute command budgets, process reaping, setup and scratch cleanup.
+    timeout-minutes: 70
     steps:
       - name: Require protected workflow control
+        timeout-minutes: 1
         shell: pwsh
         run: |
           if ($env:GITHUB_REPOSITORY -cne 'shmercer/judgmentllm' -or
@@ -145,15 +147,18 @@ jobs:
             throw 'Dispatch the diagnostic from protected main in shmercer/judgmentllm.'
           }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 5
         with:
           repository: shmercer/judgmentllm
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           set-safe-directory: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        timeout-minutes: 5
         with:
           python-version: '3.11'
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        timeout-minutes: 5
         with:
           version: '0.13.6'
           enable-cache: false

@@ -62,27 +62,34 @@ Python `3.11`. Enter these exact source SHAs:
 | `head_sha` | `ab413b73e582a5717940f0fc45819db7e8ea158b` |
 
 The single runner checks out and runs the base first, then attempts the head
-even if the base checkout, setup or test fails. Each leg gets a fresh, short
+even if the base checkout, setup or test fails. Each command runs in a private
+Windows job object. On timeout, the runner terminates that job and waits for
+its entire process tree to exit. It records the head as unattempted if base
+cleanup cannot be confirmed. The 70-minute job cap covers both 20-minute
+command budgets, runner setup, process cleanup and reporting. Each leg gets a fresh, short
 runner-local checkout, scratch directory and environment synced from its own
 lockfile. Both legs run
 `tests/test_batch_indexed_source.py::test_130_members_finish_repeated_same_default_fresh_collects`
-with the original assertions and 30-second child timeout. Source fetch and
-dependency installation use public GitHub and package endpoints. The test
-process uses the offline verification environment and synthetic fixtures.
+with the original assertions, 30-second child timeout and 180-second campaign
+budget. Source fetch and dependency installation use public GitHub and package
+endpoints. The test process uses the offline verification environment and
+synthetic fixtures.
 
 Read the `runner`, `source`, `pytest_elapsed` and `leg_finished` records in the
 job log for the control revision, runner and tool versions, source and lockfile
 identity, timing and outcome. Failure records identify the phase and include a
-bounded command output tail when available. The job fails if either leg fails
-or the selected test fails to record a pass. Cancellation or a runner failure
-can prevent a leg from producing a result. The logs are troubleshooting evidence
+bounded command output tail with scratch roots redacted when available. The job
+fails if either leg fails or the selected test fails to record a pass.
+Cancellation or a runner failure can prevent a leg from producing a result.
+The logs are troubleshooting evidence
 only. Required verification still comes from Standard, and full Extended runs
 remain available on the schedule or with the default `full` mode and blank SHAs.
 
 Pop!_OS checks can verify workflow syntax and routing, invalid input rejection
-and the synthetic test at a locally available revision. The native timing,
-runner image behavior and availability of both exact Git objects from GitHub
-require a hosted run after independent review.
+and the synthetic test at a locally available revision. Run the focused helper
+checks with `uv run --offline --no-sync pytest -q ci/test_targeted.py`. Native
+process ownership, timing, runner image behavior and availability of both exact
+Git objects from GitHub require a hosted run after independent review.
 
 ## GitHub security
 

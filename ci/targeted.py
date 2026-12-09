@@ -13,10 +13,12 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePath
 from tempfile import TemporaryDirectory, TemporaryFile
+from typing import Literal
 
 from ci.verify import PYTEST, ROOT, SERIAL, offline_environment
+from scripts.cli_process_windows import WindowsProcess, WindowsProcessCleanupError
 
 REPOSITORY = "https://github.com/shmercer/judgmentllm.git"
 PROFILE = "issue-183-collector-timeout"
@@ -29,6 +31,7 @@ NODE = (
     "test_130_members_finish_repeated_same_default_fresh_collects"
 )
 LOG_BYTES = 8192
+LegOutcome = Literal["passed", "failed", "cleanup_unconfirmed"]
 
 
 def validate_selection(inputs: Mapping[str, str]) -> None:
@@ -58,6 +61,13 @@ def report(event: str, **fields: str | int | float | None) -> None:
     )
 
 
+def redact_scratch_paths(detail: str, root: PurePath) -> str:
+    # Tracebacks and serialized diagnostics can double each Windows separator.
+    components = re.split(r"[\\/]", str(root))
+    pattern = r"[\\/]+".join(map(re.escape, components))
+    return re.sub(pattern, "<scratch>", detail, flags=re.I)
+
+
 def run_command(
     command: Sequence[str],
     cwd: Path,
@@ -66,38 +76,34 @@ def run_command(
     *,
     timeout: int,
     show_output: bool = False,
-) -> None:
-    def log_tail() -> None:
+) -> str:
+    with TemporaryFile(dir=scratch) as output:
+        process = WindowsProcess(
+            list(command), cwd, output, output, environment=environment
+        )
+        try:
+            code = process.wait(timeout)
+        finally:
+            # Even when the launcher exits, its descendants may still own files.
+            # close() reaps the private job before the next command or leg starts.
+            process.close()
         size = output.seek(0, os.SEEK_END)
         output.seek(max(0, size - LOG_BYTES))
         detail = output.read(LOG_BYTES).decode("utf-8", errors="replace")
-        for spelling in {str(scratch.parent.parent), scratch.parent.parent.as_posix()}:
-            detail = re.sub(re.escape(spelling), "<scratch>", detail, flags=re.I)
+    if show_output or code != 0:
+        detail = redact_scratch_paths(detail, scratch.parent.parent)
         report("command_output", tool=Path(command[0]).name, tail=detail)
-
-    with TemporaryFile(dir=scratch) as output:
-        try:
-            subprocess.run(
-                command,
-                cwd=cwd,
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                timeout=timeout,
-                check=True,
-            )
-        except subprocess.SubprocessError:
-            log_tail()
-            raise
-        if show_output:
-            log_tail()
+    if code is None:
+        raise subprocess.TimeoutExpired(command, timeout)
+    if code != 0:
+        raise subprocess.CalledProcessError(code, command)
+    return detail
 
 
-def run_leg(role: str, sha: str, directory: Path, git: str, uv: str) -> bool:
+def run_leg(role: str, sha: str, directory: Path, git: str, uv: str) -> LegOutcome:
     started = time.monotonic()
     phase = "checkout"
-    outcome = "failed"
+    outcome: LegOutcome = "failed"
     report("leg_started", role=role, commit=sha)
     try:
         source = directory / "s"
@@ -143,11 +149,11 @@ def run_leg(role: str, sha: str, directory: Path, git: str, uv: str) -> bool:
             scratch,
             timeout=60,
         )
-        actual = subprocess.check_output(
+        actual = run_command(
             [git, "rev-parse", "--verify", "HEAD"],
-            cwd=source,
-            env=git_environment,
-            text=True,
+            source,
+            git_environment,
+            scratch,
             timeout=30,
         ).strip()
         if actual != sha:
@@ -226,6 +232,14 @@ def run_leg(role: str, sha: str, directory: Path, git: str, uv: str) -> bool:
         report("leg_failure", role=role, phase=phase, exit_code=error.returncode)
     except subprocess.TimeoutExpired as error:
         report("leg_failure", role=role, phase=phase, timeout_seconds=error.timeout)
+    except WindowsProcessCleanupError:
+        outcome = "cleanup_unconfirmed"
+        report(
+            "leg_failure",
+            role=role,
+            phase=phase,
+            message="Could not confirm the private job is empty.",
+        )
     except OSError as error:
         report(
             "leg_failure",
@@ -252,7 +266,22 @@ def run_leg(role: str, sha: str, directory: Path, git: str, uv: str) -> bool:
         outcome=outcome,
         seconds=round(time.monotonic() - started, 2),
     )
-    return outcome == "passed"
+    return outcome
+
+
+def compare_sources(scratch: Path, git: str, uv: str) -> int:
+    base, head = SOURCES
+    base_outcome = run_leg(*base, scratch / "b", git, uv)
+    if base_outcome == "cleanup_unconfirmed":
+        report(
+            "leg_not_run",
+            role=head[0],
+            commit=head[1],
+            reason="Base process cleanup was unconfirmed.",
+        )
+        return 1
+    head_outcome = run_leg(*head, scratch / "h", git, uv)
+    return int((base_outcome, head_outcome) != ("passed", "passed"))
 
 
 def main() -> int:
@@ -304,12 +333,12 @@ def main() -> int:
         ).strip(),
     )
     drive = Path(os.environ["SystemDrive"] + "\\")
-    with TemporaryDirectory(prefix="jllm-", dir=drive) as scratch:
-        results = [
-            run_leg(role, sha, Path(scratch) / role[0], git, uv)
-            for role, sha in SOURCES
-        ]
-    return int(not all(results))
+    try:
+        with TemporaryDirectory(prefix="jllm-", dir=drive) as scratch:
+            return compare_sources(Path(scratch), git, uv)
+    except OSError as error:
+        report("scratch_error", error_type=type(error).__name__, errno=error.errno)
+        return 1
 
 
 if __name__ == "__main__":
