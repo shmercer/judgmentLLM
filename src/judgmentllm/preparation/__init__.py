@@ -83,7 +83,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV3,
     ExecutableRunManifestV4,
     ExecutableRunManifestV5,
-    ExecutableRunManifestV9,
+    ExecutableRunManifestV8,
     ExecutableRunManifestV12,
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
@@ -843,7 +843,7 @@ def _load_manifest(
         raise PreparationError("published manifest conflicts with its immutable object")
     if not unsealed and repository.get_manifest(run_id).artifact != identity:
         raise PreparationError("published manifest conflicts with the database seal")
-    if isinstance(manifest, ExecutableRunManifestV9):
+    if isinstance(manifest, ExecutableRunManifestV8):
         manifest.verify_bound_start_identity(repository.root, run.created_at)
     if isinstance(manifest, ExecutableRunManifestV15) and storage_schema != 4:
         raise PreparationError("Gemini Batch preparation requires schema 4")
@@ -1223,6 +1223,15 @@ def open_prepared_run(
             elif unsealed or use_frozen_snapshot:
                 stack.enter_context(ExecutorOwnership(repository, run_id))
             manifest = _load_manifest(repository, run_id, unsealed=unsealed)
+            if (
+                isinstance(manifest, ExecutableRunManifestV8)
+                and manifest.task_kind == "rubric"
+                and manifest.bound_start_identity_sha256 is not None
+                and (unsealed or use_frozen_snapshot)
+            ):
+                raise PreparationError(
+                    "bound rubric preparation requires a committed seal and unchanged originals"
+                )
             if gemini_batch and (
                 not isinstance(manifest, ExecutableRunManifestV15)
                 or manifest.batch_context.protocol != scope
@@ -1302,7 +1311,6 @@ def open_prepared_run(
                 capabilities = capability_resolver(current)
             profile = _revalidate_record(capabilities) if capabilities else None
             from judgmentllm.preparation.decisions import DecisionsPreparedRun
-            from judgmentllm.preparation.manifest import ExecutableRunManifestV8
 
             prepared_type = (
                 DecisionsPreparedRun

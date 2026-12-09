@@ -775,6 +775,12 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
     initial_transport_sha256: SHA256
     logical_task_count: int = Field(ge=0)
     presentation_count: int | None = Field(ge=0)
+    bound_start_identity_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    preparation_identity: PreparationIdentity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -818,7 +824,47 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
             self.pair_presentations is not None
         ) or roles.count("pair") != int(self.pairs is not None):
             raise ValueError("pair source differs from manifest")
+        if self.bound_start_identity_sha256 is not None:
+            if (
+                self.configuration_origin != "file"
+                or self.execution.request_grouping.mode != "auto"
+            ):
+                raise ValueError(
+                    "bound preparation requires a grouped configuration file"
+                )
+            if self.task_kind == "rubric":
+                if self.preparation_identity is None:
+                    raise ValueError(
+                        "bound rubric preparation requires a saved identity"
+                    )
+            elif (
+                type(self) is not ExecutableRunManifestV9
+                or self.pair_presentations is None
+                or self.execution.mode != "live"
+            ):
+                raise ValueError(
+                    "bound start requires grouped live OpenAI pair presentations"
+                )
+        elif self.preparation_identity is not None:
+            raise ValueError(
+                "preparation identity requires a bound Decisions preparation"
+            )
         return self
+
+    @property
+    def bound_rubric_preparation_only(self) -> bool:
+        return (
+            self.bound_start_identity_sha256 is not None
+            and self.task_kind == "rubric"
+            and type(self) is not ExecutableRunManifestV8
+        )
+
+    def verify_bound_start_identity(self, store: Path, run_created_at: str) -> None:
+        require_bound_start_identity(
+            store, run_created_at, self.bound_start_identity_sha256
+        )
+        if self.preparation_identity is not None:
+            require_preparation_identity(store, self.run_id, self.preparation_identity)
 
 
 class ExecutableRunManifestV9(ExecutableRunManifestV8):
@@ -830,12 +876,6 @@ class ExecutableRunManifestV9(ExecutableRunManifestV8):
     )
     limits: DecisionsLimitsV2  # pyright: ignore[reportIncompatibleVariableOverride]
     production_context: OpenAIDecisionsContextV1
-    bound_start_identity_sha256: SHA256 | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    preparation_identity: PreparationIdentity | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -855,30 +895,7 @@ class ExecutableRunManifestV9(ExecutableRunManifestV8):
             != semantic_digest("decisions-context-v1", self.production_context)
         ):
             raise ValueError("production Decisions context differs from manifest")
-        if self.bound_start_identity_sha256 is not None and (
-            type(self) is not ExecutableRunManifestV9
-            or self.configuration_origin != "file"
-            or self.task_kind != "pairwise"
-            or self.pair_presentations is None
-            or self.execution.mode != "live"
-            or self.execution.request_grouping.mode != "auto"
-        ):
-            raise ValueError(
-                "bound start requires grouped live OpenAI pair presentations"
-            )
-        if (
-            self.preparation_identity is not None
-            and self.bound_start_identity_sha256 is None
-        ):
-            raise ValueError("preparation identity requires bound Decisions start")
         return self
-
-    def verify_bound_start_identity(self, store: Path, run_created_at: str) -> None:
-        require_bound_start_identity(
-            store, run_created_at, self.bound_start_identity_sha256
-        )
-        if self.preparation_identity is not None:
-            require_preparation_identity(store, self.run_id, self.preparation_identity)
 
 
 class ExecutableRunManifestV10(ExecutableRunManifestV9):

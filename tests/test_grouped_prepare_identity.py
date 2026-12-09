@@ -14,12 +14,22 @@ from typing import IO, Any
 
 import pytest
 from test_bound_decisions_cli import config_for, occurrence_bundle, occurrences, refusal
+from test_decisions_lifecycle import native_spec
 from test_openai_decisions_processes import cli, control
 
-from judgmentllm.lifecycle import LifecycleError, prove_grouped_decisions_preparation
+from judgmentllm.config import RunSpecV4
+from judgmentllm.lifecycle import (
+    LifecycleError,
+    get_run,
+    grouped_decisions_preparation_identity,
+    prepare_grouped_decisions,
+    prove_grouped_decisions_preparation,
+    start_grouped_decisions,
+)
 from judgmentllm.persistence.hashing import bytes_digest
-from judgmentllm.preparation import store_identity
+from judgmentllm.preparation import prepare_run, store_identity
 from judgmentllm.preparation.freezing import PreparationError
+from judgmentllm.providers.ledger import MockAcceptanceLedger
 
 
 def _offline(
@@ -55,6 +65,166 @@ def _reject_proof(process: subprocess.CompletedProcess[str], category: str) -> N
     reply: dict[str, Any] = json.loads(process.stdout)
     assert reply["command"] == "runs preparation-proof"
     assert reply["data"] == reply["artifacts"] == {}
+
+
+@pytest.mark.parametrize(
+    "mode,change_config",
+    [("live", False), ("bulk_live", False), ("live", True)],
+    ids=["live", "bulk-live", "changed-config"],
+)
+def test_rubric_cli_proves_and_starts_original_preparation(
+    tmp_path: Path, mode: str, change_config: bool
+) -> None:
+    store = tmp_path / "store"
+    address = ("--run", "001", "--store", str(store))
+    options = ("--preparation-identity", _identity(tmp_path, *address))
+    spec = native_spec(tmp_path, traits=2, sources=2)
+    document = spec.model_dump(mode="json", exclude_unset=True)
+    document["execution"]["mode"] = mode
+    config = tmp_path / "scoring.json"
+    config.write_text(json.dumps(document), encoding="utf-8")
+    prepare = ("runs", "prepare", "--config", str(config), *address, *options)
+    lost = _offline(tmp_path, *prepare, crash="after_preparation_seal")
+    assert lost.returncode == 79 and not lost.stdout
+
+    proof = control(_offline(tmp_path, "runs", "preparation-proof", *address, *options))
+    assert proof["run_id"] == "001" and proof["artifacts"]["store"] == str(store)
+    assert proof["data"]["preparation_proof_version"] == 1
+    assert proof["data"]["preparation_identity"] == options[-1]
+    seal = proof["data"]["source_manifest_sha256"]
+    raw = Path(proof["artifacts"]["manifest"]).read_bytes()
+    assert bytes_digest(raw) == seal
+    manifest = json.loads(raw)
+    assert manifest["execution"]["mode"] == mode
+    assert manifest["preparation_identity"] == options[-1]
+    assert [trait["trait_id"] for trait in manifest["traits"]] == ["00", "01"]
+    assert [
+        [level["numeric_value"] for level in trait["categories"]]
+        for trait in manifest["traits"]
+    ] == [[1, 2, 7], [1, 2, 7]]
+    start = ("runs", "start", *address, "--preparation-seal", seal)
+    ledger = MockAcceptanceLedger(store / "mock-service.sqlite3")
+    assert ledger.acceptance_count() == 0
+
+    if change_config:
+        document["execution"]["mode"] = "bulk_live"
+        config.write_text(json.dumps(document), encoding="utf-8")
+        refusal(_offline(tmp_path, *start), "execution")
+        assert ledger.acceptance_count() == 0
+        assert get_run("001", store=store).results == 0
+        return
+
+    if mode == "live":
+        refusal(_offline(tmp_path, "resume", *address), "validation")
+        copied = tmp_path / "copied"
+        shutil.copytree(store, copied)
+        copy_address = ("--run", "001", "--store", str(copied))
+        _reject_proof(
+            _offline(tmp_path, "runs", "preparation-proof", *copy_address, *options),
+            "execution",
+        )
+        refusal(
+            _offline(
+                tmp_path, "runs", "start", *copy_address, "--preparation-seal", seal
+            ),
+            "execution",
+        )
+
+    started = control(_offline(tmp_path, *start))
+    assert started["run_id"] == "001" and started["run_status"] == "completed"
+    assert started["data"]["planned_tasks"] == started["data"]["results"] == 4
+    assert started["data"]["planned_requests"] == 2
+    assert started["data"]["decisions"]["known_invocations"] == 2
+    assert started["data"]["preparation"]["source_manifest_sha256"] == seal
+    assert ledger.acceptance_count() == 2
+
+
+def test_rubric_bound_start_keeps_unknown_acknowledgment_fenced(tmp_path: Path) -> None:
+    spec = native_spec(tmp_path, traits=2)
+    config = tmp_path / "scoring.json"
+    config.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")
+    store = tmp_path / "store"
+    address = ("--run", "001", "--store", str(store))
+    options = ("--preparation-identity", _identity(tmp_path, *address))
+    prepared = control(
+        _offline(
+            tmp_path, "runs", "prepare", "--config", str(config), *address, *options
+        )
+    )
+    seal = prepared["data"]["preparation"]["source_manifest_sha256"]
+    start = ("runs", "start", *address, "--preparation-seal", seal)
+    lost = _offline(tmp_path, *start, crash="after_submitting")
+    assert lost.returncode == 79 and not lost.stdout
+    proof = control(_offline(tmp_path, "runs", "preparation-proof", *address, *options))
+    assert proof["data"]["source_manifest_sha256"] == seal
+    replay = _offline(tmp_path, *start)
+    assert replay.returncode == 3
+    held = control(replay)["data"]
+    assert (
+        held["submission_certainty"]["unknown"] == held["unresolved_submissions"] == 1
+    )
+    assert held["recovery_required"] is True
+    assert held["attempts"] == 1 and held["results"] == held["retry_operations"] == 0
+    assert MockAcceptanceLedger(store / "mock-service.sqlite3").acceptance_count() == 0
+
+
+@pytest.mark.parametrize(
+    "provider,endpoint,model",
+    [
+        ("openai", "decisions", "gpt-6-luna"),
+        ("typesafe", "systemone", "jev-1.14.0"),
+        ("gemini", "decisions", "gemini-decision-1"),
+    ],
+)
+def test_production_rubric_proof_grants_local_preparation_only(
+    tmp_path: Path, provider: str, endpoint: str, model: str
+) -> None:
+    original = native_spec(tmp_path, traits=2)
+    spec = RunSpecV4.model_validate(
+        original.model_dump(exclude_unset=True)
+        | {"provider": provider, "endpoint": endpoint, "model": model}
+    )
+    config = tmp_path / "scoring.json"
+    config.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")
+    store = tmp_path / "store"
+    identity = grouped_decisions_preparation_identity("001", store=store)
+    with pytest.raises(LifecycleError):
+        prepare_grouped_decisions(config, run_id="001", store=store)
+    prepared = prepare_grouped_decisions(
+        config,
+        run_id="001",
+        store=store,
+        preparation_identity=identity.preparation_identity,
+    )
+    proof = prove_grouped_decisions_preparation(
+        "001", store=store, preparation_identity=identity.preparation_identity
+    )
+    assert prepared.preparation is not None
+    assert proof.source_manifest_sha256 == prepared.preparation.source_manifest_sha256
+    before = _files(store)
+    with pytest.raises(
+        LifecycleError, match="bound production rubric dispatch is unavailable"
+    ):
+        start_grouped_decisions(
+            "001", store=store, preparation_seal=proof.source_manifest_sha256
+        )
+    assert get_run("001", store=store).planned_requests == 1
+    assert _files(store) == before
+
+
+def test_legacy_rubric_candidate_cannot_acquire_a_binding(tmp_path: Path) -> None:
+    spec = native_spec(tmp_path, traits=2)
+    store = tmp_path / "store"
+    identity = grouped_decisions_preparation_identity("001", store=store)
+    with prepare_run(spec, store=store, run_id="001") as candidate:
+        seal = candidate.manifest_sha256
+    assert get_run("001", store=store).preparation is None
+    with pytest.raises(LifecycleError, match="seal does not commit"):
+        prove_grouped_decisions_preparation(
+            "001", store=store, preparation_identity=identity.preparation_identity
+        )
+    with pytest.raises(LifecycleError, match="preparation seal does not match"):
+        start_grouped_decisions("001", store=store, preparation_seal=seal)
 
 
 def test_lost_prepare_reply_proves_the_original_seal(tmp_path: Path) -> None:
