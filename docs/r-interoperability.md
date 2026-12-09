@@ -980,13 +980,17 @@ affected contracts through the [R verification lane](testing-guide.md#verify-aff
 The installed lifecycle check retains its 240-second deadline.
 
 The focused Issue #39 Gemini Batch test also reads actual native-schema
-grouped explanation exports from the installed console fixture. R/jsonlite
+grouped explanation exports from the installed console fixture with explicit
+`medium` thinking and `explanations_first` on `gemini-3.8-flash`. R/jsonlite
 checks ordered character labels, separate numeric codes, one physical usage
-record for twelve trait rows, attempt and request joins, and missing
-probabilities and expected scores.
+record for twelve trait rows, reported zero thinking tokens, attempt and request
+joins, and missing probabilities and expected scores. The synthetic fixture
+returns the explanation array in reverse trait order to exercise matching by
+ID. Provider-returned order remains unverified.
 
 The installed Gemini comparative fixture uses all 13 original #39 criteria in
-both orientations plus a repeat. R/jsonlite joins the crosswalk, canonical
+both orientations plus a repeat, including a run with explicit `minimal`
+thinking on `gemini-3.5-flash-lite`. R/jsonlite joins the crosswalk, canonical
 JSONL, lossless CSV and member evidence by attempt. It checks stable IDs,
 presented winners, invalid and errored outcomes, missing probabilities and
 confidence, and usage once per physical member across both jobs.

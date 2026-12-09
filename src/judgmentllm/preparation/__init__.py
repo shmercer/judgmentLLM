@@ -155,7 +155,12 @@ def _manifest(
 ) -> ExecutableManifest:
     assert not isinstance(spec, RunSpecV4)
     plan = plan_run(spec, capabilities=capabilities)
-    raw = canonical_bytes(spec)
+    if gemini_batch is not None:
+        from judgmentllm.gemini_batch_transport import batch_specification_bytes
+
+        raw = batch_specification_bytes(spec)
+    else:
+        raw = canonical_bytes(spec)
     identity = (
         builder.store.put(raw)
         if spec.capture == "full"
@@ -1087,10 +1092,16 @@ def _restore_context(
         if historical_wire is not None
         else canonical_bytes(spec)
     )
-    if (bytes_digest(raw), len(raw)) != (
-        manifest.specification.sha256,
-        manifest.specification.byte_length,
+    committed = (manifest.specification.sha256, manifest.specification.byte_length)
+    if (
+        isinstance(manifest, ExecutableRunManifestV15)
+        and (bytes_digest(raw), len(raw)) != committed
     ):
+        from judgmentllm.gemini_batch_transport import batch_specification_bytes
+
+        # Earlier Gemini Batch specifications used the canonical encoding.
+        raw = batch_specification_bytes(spec)
+    if (bytes_digest(raw), len(raw)) != committed:
         raise PreparationError("validated specification artifact differs from manifest")
     template: str | None = None
     for source in manifest.sources:
@@ -1274,10 +1285,19 @@ def open_prepared_run(
                 if manifest.native_comparative != is_native_comparative(current):
                     raise PreparationError("Anthropic Batch comparative scope differs")
             elif isinstance(manifest, ExecutableRunManifestV15):
-                from judgmentllm.gemini_batch_transport import is_native_comparative
+                from judgmentllm.gemini_batch_transport import (
+                    batch_generation_capabilities,
+                    is_native_comparative,
+                )
 
                 if manifest.native_comparative != is_native_comparative(current):
                     raise PreparationError("Gemini Batch comparative scope differs")
+                if manifest.generation.capabilities != batch_generation_capabilities(
+                    current
+                ):
+                    raise PreparationError(
+                        "Gemini Batch offline capability scope differs"
+                    )
             if capability_resolver is not None:
                 capabilities = capability_resolver(current)
             profile = _revalidate_record(capabilities) if capabilities else None

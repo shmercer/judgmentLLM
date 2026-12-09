@@ -594,7 +594,7 @@ def test_batch_auto_keeps_text(tmp_path: Path) -> None:
         pytest.param({"account_scope": "synthetic"}, "account overrides", id="account"),
         pytest.param(
             {"generation": GenerationSpec(reasoning=ReasoningSpec(effort="low"))},
-            r"generation\.reasoning",
+            "Gemini Batch reasoning requires exact native JSON Schema output",
             id="reasoning",
         ),
         pytest.param({"strict_capabilities": True}, "unverified", id="strict"),
@@ -3427,13 +3427,15 @@ def test_gemini_v15_reconstructs_before_publication(
     compile_member = gemini_batch_transport.compile_member
     first = True
 
-    def change_once(*args: Any, **kwargs: Any) -> tuple[bytes, bytes, bytes]:
+    def change_once(
+        *args: Any, **kwargs: Any
+    ) -> gemini_batch_transport.GeminiCompiledMember:
         nonlocal first
-        prompt, payload, row = compile_member(*args, **kwargs)
+        compiled = compile_member(*args, **kwargs)
         if first:
             first = False
-            return prompt, payload, b" " + row
-        return prompt, payload, row
+            return replace(compiled, row=b" " + compiled.row)
+        return compiled
 
     def force_early_shard(*args: Any, **kwargs: Any) -> tuple[int, int, str]:
         def split(_limits: object, members: int, _size: int, _row_size: int) -> bool:

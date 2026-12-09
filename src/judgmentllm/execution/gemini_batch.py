@@ -63,7 +63,7 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchSelectionV1,
     ScreenedBatchRow,
 )
-from judgmentllm.gemini_batch_transport import compile_member
+from judgmentllm.gemini_batch_transport import has_offline_controls
 from judgmentllm.gemini_transport import model_path
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.output_contracts import decode_assessment_output
@@ -88,7 +88,7 @@ from judgmentllm.persistence.native_batch import (
 )
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import open_prepared_run
-from judgmentllm.preparation.batch import members_for
+from judgmentllm.preparation.batch import members_for, reconstruct_gemini_member
 from judgmentllm.preparation.manifest import ExecutableRunManifestV16
 from judgmentllm.providers.batch_protocol import BatchAdapter
 from judgmentllm.providers.gemini_batch import (
@@ -330,8 +330,16 @@ class GeminiBatchSession(BatchSession):
             use_frozen_snapshot=use_frozen_snapshot,
             _gemini_owner_token=self.token,
         )
-        if self.prepared.manifest != self.manifest:
+        checked = self.prepared.spec
+        if self.prepared.manifest != self.manifest or not isinstance(
+            checked, RunSpecV3
+        ):
             raise IntegrityError("Gemini Batch seal changed during reopen")
+        if self.transport.live and has_offline_controls(checked):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Gemini Batch explicit thinking and separate explanation orders are offline only",
+            )
         self.io.read_ready()
 
     def bind_carrier(
@@ -862,13 +870,11 @@ class GeminiBatchSession(BatchSession):
             upload = self._intent(shard, "upload")
             if upload is None:
                 payload = b"".join(
-                    compile_member(
-                        prepared.spec,
+                    reconstruct_gemini_member(
+                        prepared,
+                        member,
                         prepared.dependency_for_request(member.request_uid).request,
-                        prepared._get,  # pyright: ignore[reportPrivateUsage]
-                        member_key=member.member_key,
-                        template=prepared.template,
-                    )[2]
+                    ).row
                     for member in members_for(prepared, shard.shard_id)
                 )
                 if (len(payload), bytes_digest(payload)) != (

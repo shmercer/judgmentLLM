@@ -73,6 +73,16 @@ class PreflightError(ValueError):
     """A requested structural plan cannot satisfy its declared constraints."""
 
 
+def _offline_generation_capabilities(
+    spec: RunSpecification,
+) -> GenerationCapabilities | None:
+    if spec.provider == "gemini" and spec.execution.mode == "batch_native":
+        from judgmentllm.gemini_batch_transport import batch_generation_capabilities
+
+        return batch_generation_capabilities(spec)
+    return None
+
+
 def validate_generation(
     spec: RunSpecification, *, capabilities: GenerationCapabilities | None = None
 ) -> ValidationReport:
@@ -86,6 +96,8 @@ def validate_generation(
         return ValidationReport()
     spec = _revalidate_record(spec)
     assert spec.generation is not None
+    if capabilities is None and spec.generation.reasoning is not None:
+        capabilities = _offline_generation_capabilities(spec)
     if capabilities is not None:
         capabilities = _revalidate_record(capabilities)
         if (capabilities.provider, capabilities.endpoint, capabilities.model) != (

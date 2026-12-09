@@ -1292,11 +1292,18 @@ V15 preparation and V16 execution-intent preparation accept RunSpec V3
 rubric scoring with the exact `gemini-3.5-flash-lite` and `gemini-3.8-flash`
 model IDs, `prompt.structured_output: native`, and
 `prompt.native_mechanism: gemini.generate_content.response_json_schema`.
-Use `output_order: together` and `grouping: independent` or `grouped`. Set
-`execution.explanations` to select scores with explanations. The original
-Issue #39 explanation templates request one sentence per trait. Use
-`execution.cache_policy: off` and omit reasoning, temperature, top-p, tier and
-account scope. Leave `strict_capabilities` false for offline preparation.
+Use `grouping: independent` or `grouped`. Score-only requests use
+`output_order: together`. With `execution.explanations: true`, `together`
+places each explanation in its score object. `scores_first` and
+`explanations_first` order the two required root arrays in the prompt and in
+the schema's `propertyOrdering`. Both arrays identify entries by `trait_id`.
+The original Issue #39 explanation templates request one sentence per trait.
+A separate template that includes `{{ exemplars }}` can use scored references
+with optional human rationales. With explicit thinking or a separate explanation
+order, the specification seal preserves exemplar annotation key order for exact
+reconstruction. Omitted-thinking `together` runs retain canonical specification
+encoding. Use `execution.cache_policy: off`, omit temperature, top-p, tier and
+account scope, and leave `strict_capabilities` false for offline preparation.
 
 The existing output commitment records unknown native support and a
 qualification probe for the exact model. Keyed upload rows carry
@@ -1310,9 +1317,34 @@ submission, including the exact model and request bytes.
 The Issue #39 fixture covers one grouped request and twelve independent
 requests for each output condition and model. It compares prompts and canonical
 schemas with the archived previews and checks the synthetic upload and keyed
-result lifecycle. This is offline admission. Serving and cache disposition for
-these combined conditions remain unverified. The existing remote credential
-admission applies.
+result lifecycle. The additional output orders and explicit thinking levels are
+available for local preparation and the private synthetic lifecycle. They fail
+public keyring admission before credential selection. Real returned property
+order, exact serving and cache behavior remain unverified for these conditions.
+
+### Offline thinking levels
+
+Use `generation.reasoning.effort` for the exact models above. `gemini-3.5-flash-lite`
+accepts `minimal`, `low`, `medium`, and `high`. `gemini-3.8-flash` accepts
+`low`, `medium`, and `high`. The documented defaults are `minimal` and
+`medium`, respectively. Omission leaves `thinkingConfig` absent. An explicit
+level, including the model's default, seals a distinct requested setting,
+request identity and JSONL row with the REST enum at
+`generationConfig.thinkingConfig.thinkingLevel`. The SDK carries the compiled
+file bytes. The seal records the requested controls and offline capability
+facts in its generation section. Reconstruction binds the explicit intent and
+REST enum in a version 1 Batch reasoning policy inside the V6 output commitment.
+The prepared member receipt and the shard's versioned membership digest bind
+that output commitment to the member key. Reopening and upload reconstruction
+compare the recomputed commitment even when the keyed request bytes match.
+Omission keeps the historical member and shard digest format and the original
+output commitment digest. An explicit output cap is limited to 65,536 tokens
+when a thinking level is set. Thinking modes,
+`none`, `xhigh`, `max`, budgets and thought summaries are outside this preparation
+scope.
+[Gemini thinking guide](https://aistudio.google.com/docs/thinking?generate-content=true) ·
+[GenerateContent API reference](https://aistudio.google.com/api-reference/generate-content) ·
+[Batch input file guide](https://aistudio.google.com/docs/batch-api#input-file)
 
 ### Native comparative preparation
 
@@ -1322,8 +1354,10 @@ and V16. Start with the [original #39 comparative configs](../examples/study-nat
 Use `execution.mode: batch_native`, `grouping: independent`, `output_order: together`,
 `structured_output: native` and `native_mechanism: gemini.generate_content.response_json_schema`.
 Use forced choice with explanations and ties disabled, cache policy `off` and
-non-strict capabilities. Omit tier, account scope, temperature, top-p and
-reasoning. The study's explicit 2,048-token cap is retained.
+non-strict capabilities. Omit tier, account scope, temperature and top-p.
+Omission is the original reasoning condition. The same documented thinking
+levels are available for separate offline forced-choice controls. The study's
+explicit 2,048-token cap is retained.
 
 Each keyed GenerateContent member sends one criterion and a JSON Schema with
 one required `winner_id` and the two presented essay aliases. The original

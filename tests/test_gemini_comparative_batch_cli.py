@@ -46,7 +46,7 @@ def test_preparation_is_offline_and_checks_scope(tmp_path: Path) -> None:
         {"execution": data["execution"] | {"tier": "standard"}},
         {"generation": data["generation"] | {"temperature": 0}},
         {"generation": data["generation"] | {"top_p": 1}},
-        {"generation": data["generation"] | {"reasoning": {"effort": "low"}}},
+        {"generation": data["generation"] | {"reasoning": {"effort": "none"}}},
         {"prompt": data["prompt"] | {"native_mechanism": None}},
     ):
         config.write_text(json.dumps(data | override), encoding="utf-8")
@@ -65,7 +65,10 @@ def test_preparation_is_offline_and_checks_scope(tmp_path: Path) -> None:
 
 
 def expected_rows(
-    model: str, schedule: list[dict[str, Any]], links: list[dict[str, Any]]
+    model: str,
+    schedule: list[dict[str, Any]],
+    links: list[dict[str, Any]],
+    effort: str | None = None,
 ) -> dict[str, bytes]:
     archived = {
         row["files"]["00.prompt.txt"]
@@ -121,6 +124,10 @@ def expected_rows(
                 "propertyOrdering": ["winner_id"],
             },
         }
+        if effort is not None:
+            body["generationConfig"]["thinkingConfig"] = {
+                "thinkingLevel": effort.upper()
+            }
         payload = json.dumps(body, ensure_ascii=True)
         key = link["member_key"]
         rows[key] = f'{{"key":"{key}","request":{payload}}}\n'.encode()
@@ -204,7 +211,9 @@ def response_rows(
     return rows, outcomes
 
 
-def exercise(root: Path, model: str, capture: str) -> tuple[dict[str, Any], Path]:
+def exercise(
+    root: Path, model: str, capture: str, *, effort: str | None = None
+) -> tuple[dict[str, Any], Path]:
     originals = jsonl(CJ / "pairs_demo.jsonl")
     reversals = jsonl(CJ / "pairs_reversal_demo.jsonl")
     repeat = originals[0] | {
@@ -219,6 +228,8 @@ def exercise(root: Path, model: str, capture: str) -> tuple[dict[str, Any], Path
     )
     config = root / "config.json"
     data = study_spec(model)
+    if effort is not None:
+        data["generation"]["reasoning"] = {"effort": effort}
     data["capture"] = capture
     data["pairs"]["path"] = str(pairs)
     config.write_text(json.dumps(data), encoding="utf-8")
@@ -245,7 +256,7 @@ def exercise(root: Path, model: str, capture: str) -> tuple[dict[str, Any], Path
     for field in ("pair_uid", "task_id", "request_uid", "member_key", "attempt_id"):
         assert len({row[field] for row in links}) == len(schedule)
     assert len({row["shard_id"] for row in links}) == 2
-    requests = expected_rows(model, schedule, links)
+    requests = expected_rows(model, schedule, links, effort)
     responses, outcomes = response_rows(links, model)
 
     for action in (
@@ -437,17 +448,20 @@ def test_installed_comparative_batch(tmp_path: Path, model: str, capture: str) -
 def test_r_consumes_native_comparative_batch(tmp_path: Path) -> None:
     rscript = shutil.which("Rscript")
     assert rscript is not None, "required local Rscript is unavailable"
-    report, crosswalk = exercise(tmp_path, MODELS[0], "full")
+    report, crosswalk = exercise(tmp_path, MODELS[0], "full", effort="minimal")
     code = """
 args <- commandArgs(TRUE)
 links <- jsonlite::fromJSON(args[[1]])$rows
 rows <- jsonlite::stream_in(file(args[[2]]), verbose = FALSE)
 tab <- read.csv(args[[3]], colClasses = "character", na.strings = "NA")
-members <- jsonlite::stream_in(file(args[[4]]), verbose = FALSE)$evidence
+audit <- jsonlite::stream_in(file(args[[4]]), verbose = FALSE)
+members <- audit$evidence
 j <- match(links$attempt_id, rows$attempt_id)
 i <- match(links$attempt_id, tab$attempt_id)
 m <- match(links$attempt_id, members$identity$attempt_id)
 stopifnot(nrow(rows) == 27L, nrow(tab) == 27L, nrow(members) == 27L,
+  length(audit$preparation$output_commitment_sha256) == 27L,
+  all(grepl("^[0-9a-f]{64}$", audit$preparation$output_commitment_sha256)),
   !anyNA(j), !anyNA(i), !anyNA(m), all(tab$run_id == "001"), "0001" %in% tab$pair_uid,
   identical(links$pair_uid, rows$pair_uid[j]), identical(links$pair_uid, tab$pair_uid[i]),
   identical(links$task_id, rows$task_id[j]),

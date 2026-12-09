@@ -504,12 +504,21 @@ def _request_policy(
     )
 
 
+class GeminiBatchReasoningPolicyV1(ReasoningPolicyV1):
+    """Explicit thinking for a compiled Batch file row, with its REST wire value."""
+
+    wire_protocol: Literal["gemini-developer-batch-rest-v1"] = (
+        "gemini-developer-batch-rest-v1"
+    )
+    thinking_level: str
+
+
 class OutputCommitmentV6(_TransportModel):
     """Production output commitment; canonical contract and projection stay V2/V2."""
 
     commitment_version: Literal[6] = 6
     renderer_version: Literal[3] = 3
-    reasoning_policy: ReasoningPolicyV1 | None = Field(
+    reasoning_policy: GeminiBatchReasoningPolicyV1 | ReasoningPolicyV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     service_policy: ServicePolicyV2 | None = Field(
@@ -530,12 +539,17 @@ class OutputCommitmentV6(_TransportModel):
 
     @model_validator(mode="after")
     def exact_representation(self) -> OutputCommitmentV6:
-        verify_policy_scope(
-            self.reasoning_policy,
-            self.scope,
-            self.service_policy,
-            self.selection.requested_mechanism,
-        )
+        if isinstance(self.reasoning_policy, GeminiBatchReasoningPolicyV1):
+            from judgmentllm.gemini_batch_transport import verify_batch_reasoning_policy
+
+            verify_batch_reasoning_policy(self, self.reasoning_policy)
+        else:
+            verify_policy_scope(
+                self.reasoning_policy,
+                self.scope,
+                self.service_policy,
+                self.selection.requested_mechanism,
+            )
         raw = serialize_output_schema(self.contract)
         if (
             self.service_policy is not None
@@ -721,6 +735,25 @@ def build_gemini_request_body(
     Typed sampling controls become floats in the SDK; the user's original
     numeric representations remain in the independent generation commitment.
     """
+    values = _gemini_request_values(
+        endpoint=endpoint,
+        model=model,
+        prompt=prompt,
+        output=output,
+        generation=generation,
+    )
+    return json.dumps(values, ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+
+def _gemini_request_values(
+    *,
+    endpoint: str,
+    model: str,
+    prompt: str,
+    output: OutputCommitmentV6,
+    generation: object,
+    batch: bool = False,
+) -> dict[str, object]:
     model_path(model)
     if (
         endpoint != "models.generate_content"
@@ -753,19 +786,33 @@ def build_gemini_request_body(
                 decode_assessment_output(output.projection.format_fragment_text),
             )
         )
-    controls = wire_controls(settings, output.reasoning_policy)
-    if controls:
-        config["thinkingConfig"] = {
-            # google-genai 2.34.0 retains this nested proto field spelling.
-            "thinking_level": controls["thinking_config"]["thinking_level"]
-        }
+    reasoning = output.reasoning_policy
+    if isinstance(reasoning, GeminiBatchReasoningPolicyV1):
+        if (
+            not batch
+            or settings is None
+            or settings.reasoning != reasoning.requested
+            or settings.temperature is not None
+            or settings.top_p is not None
+        ):
+            raise TransportIntegrityError()
+        config["thinkingConfig"] = {"thinkingLevel": reasoning.thinking_level}
+    else:
+        if batch and reasoning is not None:
+            raise TransportIntegrityError()
+        controls = wire_controls(settings, reasoning)
+        if controls:
+            config["thinkingConfig"] = {
+                # google-genai 2.34.0 retains this nested proto field spelling.
+                "thinking_level": controls["thinking_config"]["thinking_level"]
+            }
     values: dict[str, object] = {
         "contents": [{"parts": [{"text": prompt}], "role": "user"}],
     }
     if output.service_policy is not None:
         values["serviceTier"] = output.service_policy.wire_tier
     values["generationConfig"] = config
-    return json.dumps(values, ensure_ascii=True, allow_nan=False).encode("utf-8")
+    return values
 
 
 class TransportCommitmentV4(_TransportModel):
