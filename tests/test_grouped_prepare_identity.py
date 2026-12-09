@@ -171,12 +171,11 @@ def test_rubric_bound_start_keeps_unknown_acknowledgment_fenced(tmp_path: Path) 
 @pytest.mark.parametrize(
     "provider,endpoint,model",
     [
-        ("openai", "decisions", "gpt-6-luna"),
         ("typesafe", "systemone", "jev-1.14.0"),
         ("gemini", "decisions", "gemini-decision-1"),
     ],
 )
-def test_production_rubric_proof_grants_local_preparation_only(
+def test_other_production_rubric_proofs_remain_preparation_only(
     tmp_path: Path, provider: str, endpoint: str, model: str
 ) -> None:
     original = native_spec(tmp_path, traits=2)

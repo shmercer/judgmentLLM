@@ -10,6 +10,9 @@ preparation, CLI envelope 1 contains the caller's `run_id`, the resolved
 and in replies from an admitted start. The digest is the executable manifest's SHA-256. For
 comparative runs it matches the occurrence bundle's `source_manifest_sha256`.
 Run status and submission certainty use their existing fields and semantics.
+For grouped OpenAI rubric scoring, start and ordinary resume can use the
+registry seal directly. If the caller supplies an expected seal to start, it
+must match the original.
 
 Executable Decisions manifests 8–11 support an optional commitment to the resolved store path,
 the creation timestamp of the reserved run, and the device and file identifiers
@@ -38,9 +41,10 @@ Proof is unavailable if the filesystem cannot supply these identifiers.
 `runs prepare --preparation-identity` verifies that binding before reserving
 the run ID and again under ownership. The exact accepted preparation commits
 the identity in the `preparation_identity` field of the executable
-manifest. Bound rubric preparation requires this field. Optional identity
-fields remain omitted from historical manifests that lack them. The identity
-is covered by the same SHA-256 seal as the source bytes,
+manifest. Bound rubric preparation requires this field. OpenAI grouped rubric
+preparation generates it locally when a caller does not supply one. Historical
+manifests without the field retain their original encoding. The identity is
+covered by the same SHA-256 seal as the source bytes,
 resolved configuration and ordered initial transport attempts. The existing
 bound-start commitment still binds the run's registry creation timestamp and
 store objects. Bound start checks both commitments under executor ownership
@@ -59,8 +63,9 @@ digests are strings. An error carries no proof. The query reads neither
 original inputs nor provider credentials. A proof establishes the local
 preparation seal, including after an interrupted start with unresolved
 submissions. The ordinary checks for the original input files, ordered
-requests and execution still apply. Legacy receipts lacking a saved
-preparation identity remain candidate-only.
+requests and execution still apply. A receipt without a caller-saved identity
+cannot prove which prepare invocation committed. The OpenAI grouped rubric
+start workflow can use the committed run selected by its ID and store.
 
 This is evidence from a trusted local writer and filesystem. An
 identity-preserving rollback of the registry or volume to a valid sealed

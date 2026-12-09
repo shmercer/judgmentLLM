@@ -111,9 +111,31 @@ def explicit_retry_account_unverified(
     manifest: ExecutableManifest,
 ) -> TypeGuard[ExecutableRunManifestV9]:
     """Identify the sealed route without authoritative explicit retry account proof."""
+    return type(manifest) is ExecutableRunManifestV9
+
+
+def unsent_explicit_retry(attempt: AttemptRecord) -> bool:
     return (
-        type(manifest) is ExecutableRunManifestV9 and manifest.execution.mode == "live"
+        attempt.state in {"prepared", "claimed"}
+        and attempt.attempt_number > 1
+        and attempt.next_eligible_at is None
     )
+
+
+def pending_attempt_counts(repository: Repository, run_id: str) -> tuple[int, int]:
+    """Count pending attempts and the subset that are unsent explicit retries."""
+    pending, explicit = repository.connection.execute(
+        """
+        SELECT COUNT(*), COUNT(CASE WHEN state IN ('prepared', 'claimed')
+              AND attempt_number > 1 AND next_eligible_at IS NULL THEN 1 END)
+        FROM attempts
+        WHERE run_id=? AND state IN (
+            'prepared', 'claimed', 'submitting', 'acknowledged', 'response_saved', 'uncertain'
+        )
+        """,
+        (run_id,),
+    ).fetchone()
+    return int(pending), int(explicit)
 
 
 def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
@@ -121,7 +143,7 @@ def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
     if explicit_retry_account_unverified(manifest):
         raise LifecycleError(
             "retry_account_unverified",
-            "The original OpenAI Decisions account cannot be verified for explicit live retry.",
+            "The original OpenAI Decisions account cannot be verified for explicit retry.",
         )
 
 

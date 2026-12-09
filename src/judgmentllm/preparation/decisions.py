@@ -100,6 +100,7 @@ from judgmentllm.preparation.native import InitialTransportDigest
 from judgmentllm.preparation.session import PreparedRun, RequestDependency
 from judgmentllm.preparation.store_identity import (
     bound_start_identity_digest,
+    new_preparation_identity,
     require_bound_start_identity,
     require_preparation_identity,
 )
@@ -717,7 +718,7 @@ def prepare_decisions_run(
                     "bound preparation requires a grouped configuration file"
                 )
             if spec.task_kind == "rubric":
-                if preparation_identity is None:
+                if preparation_identity is None and route != ("openai", "decisions"):
                     raise PreparationError(
                         "bound rubric preparation requires a saved identity"
                     )
@@ -762,6 +763,8 @@ def prepare_decisions_run(
             pass
         else:
             raise PreparationError("run already exists; reopen original preparation")
+        if bound_start and spec.task_kind == "rubric" and preparation_identity is None:
+            preparation_identity = new_preparation_identity(repository.root, run_id)
         context = (
             context
             or MockDecisionsAdapter(

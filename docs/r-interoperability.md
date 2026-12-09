@@ -31,7 +31,7 @@ completeness check, including when `result_high_water_mark` is zero. Match
 against the consumer's own run-bound scientific mapping before selecting
 attempts for analysis. [Grouped Decisions occurrence contract](data-contracts.md#grouped-decisions-occurrence-crosswalk)
 
-For a bound grouped OpenAI Decisions run, choose and persist the string run
+For a bound grouped OpenAI Decisions comparative run, choose and persist the string run
 ID and absolute store before calling `runs prepare`. Check envelope version 1
 and `data$preparation$preparation_version == 1L` and retain the manifest digest.
 Match that digest and run ID in the occurrence bundle and compare the entire
@@ -92,6 +92,12 @@ The OpenAI Decisions fixture also decodes the installed CLI's
 selection in a fresh process. R checks the rejected retry against the exported
 original attempts for full and minimal capture, with physical usage counted
 once per original submission. [CLI retry contract](cli-spec.md#explicit-subset-retries)
+
+For a mixed OpenAI Decisions run with legacy unsent retries, read the optional
+`data$decisions$held_account_unverified_retries` count from resume or status.
+The physical companion retains the original attempt and submission IDs with
+`invocation_evidence = "not_started"` for held retries. Keep these distinct
+from uncertain invocations and select normalized results by attempt ID.
 
 
 ## PR B implementation
@@ -1014,6 +1020,13 @@ full Batch verification has no preview read bound. The rendered prompt command
 is available for that route. [CLI contract](cli-spec.md#offline-prepared-request-preview)
 
 ## RubricLLM M6A study handoff (2026-12-04)
+
+R scripts use the same explicit scoring, start, submit and eligible resume
+commands as other installed CLI callers. For grouped OpenAI Decisions rubric
+scoring, pass the original run ID and store to `runs start` or `runs resume`.
+The grouped #39 bulk-live fixture exercises offline preparation and installed
+start, then reads the canonical and physical evidence with R/jsonlite.
+[Public execution and remaining adoption work](public-execution.md)
 
 Offline R0 then R1 in the rubricLLM authoring/parity specification can proceed
 alongside backend qualification. Gate A pins the reviewed merged wheel, source

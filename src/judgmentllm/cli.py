@@ -478,11 +478,14 @@ def runs_start(
         Path, typer.Option("--store", help="Original local runtime store.")
     ],
     preparation_seal: Annotated[
-        str, typer.Option(help="Exact source_manifest_sha256 from preparation.")
-    ],
+        str | None,
+        typer.Option(
+            help="Check the original source_manifest_sha256. Optional for OpenAI grouped rubric runs."
+        ),
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Start or recover an admitted run using its original preparation seal."""
+    """Start or recover an eligible grouped preparation in its original store."""
     perform(
         lambda: start_grouped_decisions(
             run, store=store, preparation_seal=preparation_seal, progress=progress

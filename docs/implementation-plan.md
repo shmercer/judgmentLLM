@@ -947,6 +947,10 @@ resource, security and package checks. Include the paused SDK-export R fixture.
 
 ## Study-specific M5-S / M6A handoff (2026-12-04)
 
+The [#113 public-execution slice](public-execution.md) covers grouped OpenAI
+Decisions rubric scoring in live and managed bulk-live. Batch first-submit
+adoption and the installed R wheel pin follow as separate slices.
+
 The [study qualification specification](study-qualification.md) defines Gate B.
 It requires native Batch with native structured outputs on the six generative
 models, live rubric scoring on the three Decisions routes, documented cache

@@ -852,11 +852,19 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
         return self
 
     @property
+    def public_grouped_rubric_start(self) -> bool:
+        return (
+            self.bound_start_identity_sha256 is not None
+            and self.task_kind == "rubric"
+            and type(self) is ExecutableRunManifestV9
+        )
+
+    @property
     def bound_rubric_preparation_only(self) -> bool:
         return (
             self.bound_start_identity_sha256 is not None
             and self.task_kind == "rubric"
-            and type(self) is not ExecutableRunManifestV8
+            and type(self) not in (ExecutableRunManifestV8, ExecutableRunManifestV9)
         )
 
     def verify_bound_start_identity(self, store: Path, run_created_at: str) -> None:
