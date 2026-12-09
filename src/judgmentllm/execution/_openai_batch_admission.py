@@ -442,6 +442,12 @@ async def control_ordinary_comparative(
     if len(shards) != 1 or shards[0].context != manifest.batch_context:
         raise IntegrityError("OpenAI comparative Batch shard differs from its seal")
     shard = shards[0]
+    if (
+        session.budget.waiting
+        and session.budget.scheduled is None
+        and session.accepted_submission(shard.shard_id) is None
+    ):
+        return None
     _require_single_fact(session, COMPARATIVE_SENDER)
     sender = latest(
         repository,
@@ -506,7 +512,17 @@ async def control_ordinary_comparative(
         if session.prepared is None:
             session.open_sources(spec, use_frozen_snapshot)
         payload = session.shard_payload(shard)
-        session.budget.remaining()
+        budget = session.budget
+        budget.remaining()
+        # Each mutation needs one outer call, one streamed acknowledgment
+        # read and EOF. The bounded create JSON needs one payload step, and
+        # the final receipt guard requires a step still available.
+        minimum_steps = budget.payload_steps(len(payload)) + 8
+        if budget.options.max_io_steps - budget.steps < minimum_steps:
+            raise LifecycleError(
+                "validation",
+                f"OpenAI comparative Batch submit needs at least {minimum_steps} I/O steps",
+            )
         key = _resolve_credentials("openai")._api_key()
         nonce = secrets.token_hex(32)
         sender = ComparativeSender(

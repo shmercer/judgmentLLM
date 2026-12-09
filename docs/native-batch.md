@@ -958,6 +958,12 @@ cap limits constrain the prepared workload. They provide no estimate or
 guarantee of charges. The fixed OpenAI origin, native Responses schema,
 cache-OFF policy and requested 30-day Files expiry apply.
 
+The initial submit checks that the I/O step limit fits the upload chunks,
+create request and minimum acknowledgment reads before recording the sender.
+A rejected limit can be increased for the first send. The actual acknowledgment
+streams can consume more steps. A send with uncertain acceptance still needs
+the original verified receipt for recovery.
+
 A successful ordinary submit returns the verified `create_receipt` and seal.
 Repeating submit returns the original receipt. This also works for a historical
 sealed comparative run with a verified original receipt, including when local
@@ -969,7 +975,9 @@ acceptance unresolved and returns partial completion without provider calls.
 
 Plain status stays offline. Status refresh, collect and resume on an ordinarily
 submitted job only read the verified original job and sources, using the same
-bearer under the fixed credential-scoped routing. The store retains a private
+bearer under the fixed credential-scoped routing. Short wait requires a job
+already projected locally. Extended wait can project a verified create receipt
+before fixing its read scope on the first pass. The store retains a private
 keyed verifier for continuity across processes. A replacement key cannot prove
 continuity from OpenAI's Batch responses. Historical sealed remote controls
 retain the original sealed qualification path below. Scientific retry and

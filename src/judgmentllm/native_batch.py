@@ -739,7 +739,10 @@ async def _control(
                     limits=submit_limits,
                 )
                 if receipt is not None:
-                    session.recover_create_receipts()
+                    if not waiting or (
+                        scheduled is not None and scheduled.scope is None
+                    ):
+                        session.recover_create_receipts()
                     if action == "submit":
                         create_receipt = receipt
             elif (

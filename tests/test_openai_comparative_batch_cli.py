@@ -94,11 +94,14 @@ def prepare_comparative(
     *,
     capped: bool = True,
     capture: Literal["full", "minimal"] = "full",
+    pairs: Path | None = None,
 ) -> tuple[Path, str, Service]:
     data = study_config(model)
     data["capture"] = capture
     if not capped:
         del data["generation"]
+    if pairs is not None:
+        data["pairs"]["path"] = str(pairs)
     config = root / "config.json"
     config.write_text(json.dumps(data), encoding="utf-8")
     store = root / "store"
@@ -246,6 +249,202 @@ def test_ordinary_comparative_python_submit(
         and status.create_receipt.remote_id == "batch_1"
     )
     assert service.events() == POSTS
+
+
+@pytest.mark.parametrize(
+    "lose_create_ack", [False, True], ids=["accepted", "ambiguous"]
+)
+def test_ordinary_submit_io_budget_preserves_first_send(
+    tmp_path: Path, lose_create_ack: bool
+) -> None:
+    originals = CJ / "pairs_demo.jsonl"
+    first = records(originals)[0]
+    repeat = first | {
+        "pair_uid": "0001",
+        "source_pair_uid": first["pair_uid"],
+        "repetition_index": 1,
+    }
+    pairs = tmp_path / "pairs.jsonl"
+    pairs.write_bytes(
+        originals.read_bytes()
+        + (CJ / "pairs_reversal_demo.jsonl").read_bytes()
+        + canonical_bytes(repeat)
+        + b"\n"
+    )
+    store, seal, service = prepare_comparative(tmp_path, MODELS[0], pairs=pairs)
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    with ReadOnlyRepository(store) as repository:
+        (row,) = repository.connection.execute(
+            "SELECT record_json FROM batch_preparations"
+        )
+        shard = OpenAIBatchShardV1.model_validate_json(row[0])
+    assert shard.input.byte_length > 65_536
+    # The fixture streams one acknowledgment chunk plus EOF per mutation.
+    minimum = (shard.input.byte_length + 65_535) // 65_536 + 8
+    for steps in (1, minimum - 1):
+        invoke(
+            "submit",
+            *selection,
+            "--max-io-steps",
+            str(steps),
+            exit_code=2,
+            error_category="validation",
+            error_message=f"OpenAI comparative Batch submit needs at least {minimum} I/O steps",
+        )
+    assert service.events() == []
+    with ReadOnlyRepository(store) as repository:
+        for table in ("batch_facts", "batch_operations", "submissions"):
+            assert (
+                repository.connection.execute(f"SELECT * FROM {table}").fetchall() == []
+            )
+
+    service.set("lose_create_ack", lose_create_ack)
+    expected = 3 if lose_create_ack else 0
+    category = "partial_completion" if lose_create_ack else None
+    submitted = invoke(
+        "submit",
+        *selection,
+        "--max-io-steps",
+        str(minimum),
+        exit_code=expected,
+        error_category=category,
+    )
+    assert submitted["source_manifest_sha256"] == seal
+    assert service.events() == [("LOOKUP", "openai"), *POSTS]
+    service.set("lose_create_ack", False)
+    replay = invoke(
+        "submit", *selection, key="", exit_code=expected, error_category=category
+    )
+    assert replay == submitted
+    if lose_create_ack:
+        assert replay["batch"]["unresolved_operations"] == 1
+        assert replay["batch"]["accepted_jobs"] == 0
+        assert "create_receipt" not in replay
+    else:
+        assert replay["create_receipt"]["remote_id"] == "batch_1"
+    assert service.events() == [("LOOKUP", "openai"), *POSTS]
+    with service.connect() as db:
+        assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
+
+
+def test_ordinary_wait_requires_projected_acceptance_unless_extended(
+    tmp_path: Path,
+) -> None:
+    store, seal, service = prepare_comparative(tmp_path, MODELS[0])
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    service.set("initial_status", "in_progress")
+    invoke("submit", *selection, cut="create_receipt", exit_code=77)
+    service.set("comparative_read_only", True)
+    before = service.events()
+    assert before == [("LOOKUP", "openai"), *POSTS]
+
+    def evidence(table: str) -> list[tuple[Any, ...]]:
+        with ReadOnlyRepository(store) as repository:
+            return [
+                tuple(row)
+                for row in repository.connection.execute(
+                    f"SELECT * FROM {table} ORDER BY rowid"
+                )
+            ]
+
+    tables = (
+        "batch_operations",
+        "batch_facts",
+        "submissions",
+        "batches",
+        "batch_member_receipts",
+    )
+    prelude = {table: evidence(table) for table in tables}
+    with ReadOnlyRepository(store) as repository:
+        run = repository.run_directory("001")
+        (create,) = repository.connection.execute(
+            "SELECT instance_id FROM batch_operations WHERE kind='create'"
+        )
+    receipt = run / "batch/operations" / f"{create[0]}.json"
+    original = receipt.read_bytes()
+    assert json.loads(original)["remote_id"] == "batch_1"
+
+    short = invoke(
+        "collect",
+        *selection,
+        "--wait",
+        "--max-polls",
+        "1",
+        exit_code=3,
+        error_category="partial_completion",
+    )
+    assert short["source_manifest_sha256"] == seal
+    assert (
+        short["batch"]["accepted_jobs"] == 0
+        and short["batch"]["unresolved_operations"] == 1
+    )
+    assert service.events() == before
+    assert {table: evidence(table) for table in tables} == prelude
+    assert receipt.read_bytes() == original
+
+    extended = invoke(
+        "collect",
+        *selection,
+        "--wait",
+        "--wait-seconds",
+        "31",
+        exit_code=3,
+        error_category="partial_completion",
+    )
+    assert extended["source_manifest_sha256"] == seal
+    assert (
+        extended["batch"]["accepted_jobs"] == 1
+        and extended["batch"]["unresolved_operations"] == 0
+    )
+    assert extended["batch"]["missing_members"] == 13
+    assert evidence("batch_operations") == prelude["batch_operations"]
+    assert evidence("batch_member_receipts") == []
+    facts = evidence("batch_facts")
+    previous_facts = prelude["batch_facts"]
+    assert facts[: len(previous_facts)] == previous_facts
+    added_facts = facts[len(previous_facts) :]
+    assert {(row[2], row[3]) for row in added_facts if row[2] != "cursor"} == {
+        ("operation", create[0]),
+        ("status", create[0]),
+    }
+    assert all(
+        row[3].startswith("openai-diagnostic:")
+        for row in added_facts
+        if row[2] == "cursor"
+    )
+    assert receipt.read_bytes() == original
+    assert service.events()[len(before) :] == [
+        ("LOOKUP", "openai"),
+        ("GET", "/v1/batches/batch_1"),
+        ("SLEEP", "30"),
+        ("LOOKUP", "openai"),
+        ("GET", "/v1/batches/batch_1"),
+        ("SLEEP", "1.0"),
+    ]
+
+    with service.connect() as db:
+        db.execute(
+            "UPDATE jobs SET body=json_set(body,'$.status','completed','$.error_file_id',NULL)"
+        )
+        assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
+    before = service.events()
+    accepted = invoke("collect", *selection, "--wait", "--max-polls", "1")
+    assert (
+        accepted["batch"]["accepted_jobs"] == 1
+        and accepted["batch"]["missing_members"] == 0
+    )
+    assert service.events()[len(before) :] == [
+        ("LOOKUP", "openai"),
+        ("GET", "/v1/batches/batch_1"),
+        ("GET", "/v1/files/file-output_1"),
+        ("GET", "/v1/files/file-output_1/content"),
+        ("GET", "/v1/files/file-output_1"),
+    ]
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS
+    assert evidence("batch_operations") == prelude["batch_operations"]
+    assert receipt.read_bytes() == original
 
 
 @pytest.mark.skipif(

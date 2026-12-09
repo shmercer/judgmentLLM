@@ -632,7 +632,7 @@ def main() -> None:
                             reviewed_packet,
                         )
                     )
-                comparative_read_only = keyring and service.get("comparative_read_only")
+                comparative_read_only = service.get("comparative_read_only")
                 if comparative_read_only and "--wait-seconds" in options:
                     from judgmentllm import native_batch
 
