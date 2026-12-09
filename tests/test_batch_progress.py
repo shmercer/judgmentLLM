@@ -13,7 +13,16 @@ from typer.testing import CliRunner
 
 from judgmentllm import BatchProgressEventV1, prepare_batch, submit_batch
 from judgmentllm.cli import app
-from judgmentllm.cli_controls import batch_progress
+from judgmentllm.cli_controls import ControlEnvelope, batch_progress
+
+
+def fill_pipe(writer: int) -> None:
+    os.set_blocking(writer, False)
+    for chunk in (b"x" * 512, b"x"):
+        with pytest.raises(BlockingIOError):
+            while True:
+                os.write(writer, chunk)
+    os.set_blocking(writer, True)
 
 
 def test_progress_opt_in_preserves_cli_envelope_and_acceptance(tmp_path: Path) -> None:
@@ -73,17 +82,96 @@ def test_progress_discards_frames_under_pipe_backpressure(
     try:
         with os.fdopen(os.dup(writer), "w") as stream:
             monkeypatch.setattr(sys, "stderr", stream)
-            os.set_blocking(writer, False)
-            with pytest.raises(BlockingIOError):
-                while True:
-                    os.write(writer, b"x" * 512)
-            os.set_blocking(writer, True)
+            fill_pipe(writer)
             batch_progress(frame)
             assert os.get_blocking(writer)
             assert os.read(reader, 512) == b"x" * 512
     finally:
         os.close(writer)
         os.close(reader)
+
+
+@pytest.mark.parametrize(
+    ("pipe_state", "exit_code", "opt_in"),
+    [
+        ("closed", 2, True),
+        ("closed", 3, False),
+        ("full", 2, False),
+        ("full", 3, True),
+    ],
+)
+def test_stderr_pipe_failure_preserves_installed_control(
+    tmp_path: Path, pipe_state: str, exit_code: int, opt_in: bool
+) -> None:
+    if pipe_state == "full" and os.name != "posix":
+        pytest.skip("Nonblocking pipe fixture requires POSIX")
+    console = Path(sys.executable).with_name(
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    assert console.is_file()
+    store = tmp_path / "store"
+    if exit_code == 3:
+        prepare_batch(batch_spec(tmp_path), store=store, run_id="001")
+    args = [
+        str(console),
+        "batch",
+        "collect",
+        "--run",
+        "001",
+        "--store",
+        str(store),
+        "--wait",
+        "--json",
+    ]
+    if opt_in:
+        args.append("--progress-jsonl")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}
+    }
+    env.update(
+        HOME=str(tmp_path), USERPROFILE=str(tmp_path), PYTHONDONTWRITEBYTECODE="1"
+    )
+    healthy = subprocess.run(
+        args, cwd=tmp_path, env=env, capture_output=True, timeout=15, check=False
+    )
+    assert healthy.returncode == exit_code
+    records = [json.loads(line) for line in healthy.stderr.splitlines()]
+    assert any(record["event"] == "batch_progress" for record in records) == (
+        os.name == "posix" and opt_in
+    )
+    diagnostic = records[-1]
+    assert diagnostic["event"] == "diagnostic"
+    assert diagnostic["category"] == (
+        "not_found" if exit_code == 2 else "partial_completion"
+    )
+    assert len(healthy.stdout.splitlines()) == 1
+    envelope = ControlEnvelope.model_validate_json(healthy.stdout)
+    assert envelope.status == ("error" if exit_code == 2 else "partial")
+
+    reader, writer = os.pipe()
+    try:
+        if pipe_state == "closed":
+            os.close(reader)
+            reader = None
+        else:
+            fill_pipe(writer)
+        result = subprocess.run(
+            args,
+            cwd=tmp_path,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=writer,
+            timeout=15,
+            check=False,
+        )
+    finally:
+        os.close(writer)
+        if reader is not None:
+            os.close(reader)
+    assert result.returncode == exit_code
+    assert result.stdout == healthy.stdout
 
 
 @pytest.mark.r_interop

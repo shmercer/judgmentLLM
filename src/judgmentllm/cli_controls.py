@@ -13,6 +13,7 @@ from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
 from io import UnsupportedOperation
+from threading import Lock, Thread
 from typing import Any, Literal, TextIO, TypeVar, cast
 
 import typer
@@ -88,6 +89,7 @@ class Invocation:
 
 
 _invocation: ContextVar[Invocation | None] = ContextVar("lifecycle_cli", default=None)
+_stderr_pipe_lock = Lock()
 _LIFECYCLE = {
     "batch",
     "validate",
@@ -168,7 +170,7 @@ def _write_diagnostic(
     invocation: Invocation, category: str, message: str, *, progress: bool = False
 ) -> None:
     if invocation.machine:
-        typer.echo(
+        _write_machine_stderr(
             json.dumps(
                 Diagnostic(
                     event="progress" if progress else "diagnostic",
@@ -178,8 +180,8 @@ def _write_diagnostic(
                 ).model_dump(mode="json"),
                 ensure_ascii=True,
                 separators=(",", ":"),
-            ),
-            err=True,
+            )
+            + "\n"
         )
     else:
         typer.echo(message, err=True)
@@ -200,34 +202,73 @@ def progress(event: ProgressEvent) -> None:
 def batch_progress(event: BatchProgressEventV1) -> None:
     """Best-effort progress on stderr; a full pipe cannot hold up collection."""
     line = event.model_dump_json() + "\n"
-    frame = line.encode("ascii")
-    if len(frame) > 512:
+    if len(line.encode("ascii")) <= 512:
+        _write_machine_stderr(line, progress=True)
+
+
+def _write_machine_stderr(line: str, *, progress: bool = False) -> None:
+    """Keep stderr pressure and write errors out of the machine control result."""
+    stream = sys.stderr
+    if stream is None or stream.closed:
         return
     try:
-        fd = sys.stderr.fileno()
-    except (AttributeError, UnsupportedOperation):
-        # In-process CLI runners capture a text stream in memory.
-        typer.echo(line, nl=False, err=True)
-        return
-    if os.name != "posix":
-        return
-    try:
-        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+        try:
+            fd = stream.fileno()
+        except (AttributeError, UnsupportedOperation):
+            # In-process CLI runners capture a text stream in memory.
+            typer.echo(line, nl=False, err=True)
             return
+        pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
+        if progress and (os.name != "posix" or not pipe):
+            return
+        frame = line.encode("ascii")
+        if pipe and os.name == "posix":
+            _write_posix_stderr_pipe(fd, frame, progress=progress)
+        elif pipe:
+            _write_windows_diagnostic(fd, frame)
+        else:
+            # Bypass the text buffer so a failed write cannot retry at shutdown.
+            os.write(fd, frame)
+    except OSError:
+        pass
+
+
+def _write_posix_stderr_pipe(fd: int, frame: bytes, *, progress: bool) -> None:
+    with _stderr_pipe_lock:
         # Leave space for ordinary diagnostics when a pipe backs up.
-        if not select.select([], [fd], [], 0)[1]:
+        if progress and not select.select([], [fd], [], 0)[1]:
             return
         blocking = os.get_blocking(fd)
         if blocking:
             os.set_blocking(fd, False)
         try:
-            # One write within POSIX PIPE_BUF, so a full pipe drops the frame.
             os.write(fd, frame)
         finally:
             if blocking:
                 os.set_blocking(fd, True)
-    except OSError:
-        pass
+
+
+def _write_windows_diagnostic(fd: int, frame: bytes) -> None:
+    # Windows Python 3.11 has no nonblocking pipe writes. Allow one in-flight
+    # diagnostic and give it a bounded chance to reach a draining reader.
+    if not _stderr_pipe_lock.acquire(blocking=False):
+        return
+
+    def write() -> None:
+        try:
+            os.write(fd, frame)
+        except OSError:
+            pass
+        finally:
+            _stderr_pipe_lock.release()
+
+    writer = Thread(target=write, daemon=True)
+    try:
+        writer.start()
+    except RuntimeError:
+        _stderr_pipe_lock.release()
+        return
+    writer.join(timeout=0.1)
 
 
 def _emit(

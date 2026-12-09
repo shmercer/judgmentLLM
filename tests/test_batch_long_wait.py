@@ -151,6 +151,54 @@ async def test_long_wait_rejects_more_than_24_hours_before_opening(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wait_seconds", [None, 12, 90])
+async def test_started_observer_time_consumes_wait_budget(
+    accepted: Path, monkeypatch: pytest.MonkeyPatch, wait_seconds: float | None
+) -> None:
+    original = MockBatchAdapter.status
+    events: list[BatchProgressEventV1] = []
+    reads: list[float] = []
+    with batch_clock(monkeypatch) as clock:
+
+        def observe(event: BatchProgressEventV1) -> None:
+            events.append(event)
+            if event.stage == "started":
+                clock.advance(1)
+
+        async def late(
+            adapter: MockBatchAdapter, submission_id: str, remote_id: str
+        ) -> BatchStatusEvidenceV1:
+            reads.append(clock.time())
+            status = await original(adapter, submission_id, remote_id)
+            clock.advance(11)
+            return status
+
+        monkeypatch.setattr(MockBatchAdapter, "status", late)
+        result = await acollect_batch(
+            "001",
+            store=accepted,
+            wait=True,
+            wait_seconds=wait_seconds,
+            options=BatchControlOptionsV1(deadline_seconds=12),
+            progress=observe,
+        )
+        assert reads == [clock.start + 1]
+        assert clock.budgets[0].deadline == clock.start + 12
+    assert events[0].stage == "started" and events[0].elapsed_seconds == 0
+    assert events[-1].stage == ("deadline_expired" if wait_seconds == 12 else "partial")
+    assert events[-1].elapsed_seconds == 12
+    assert result.outcome == "partial" and result.batch.missing_members == 2
+    with ReadOnlyRepository(accepted) as repository:
+        assert (
+            repository.connection.execute(
+                "SELECT count(*) FROM batch_facts WHERE kind='status'"
+            ).fetchone()[0]
+            == 0
+        )
+    assert service_counts(accepted) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("report", [False, True])
 async def test_long_wait_stops_at_24_hours(
     accepted: Path, monkeypatch: pytest.MonkeyPatch, report: bool

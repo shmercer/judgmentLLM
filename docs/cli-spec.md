@@ -467,8 +467,10 @@ with integer `schema_version: 1`, `event` (`diagnostic` or `progress`), `categor
 safe `message`, and nullable `run_id`. Coarse progress categories are `started`,
 `prepared`, and `finished`. Emitted library warnings are translated to bounded safe
 `validation_warning` or `runtime_warning` diagnostics; warning-as-error filters
-remain enforced. Command failures appear both as a safe diagnostic and
-in the final stdout envelope. Empty stderr is valid for quiet successful queries.
+remain enforced. The stdout envelope and process exit report command failures.
+An available stderr also receives a safe diagnostic. A closed or backpressured
+stderr pipe can lose diagnostics. Empty stderr is valid for quiet successful
+queries.
 
 No prompt, explanation, fixture text, raw response, provider body, credential,
 traceback, or arbitrary exception/input representation is printed. Human mode
@@ -964,11 +966,13 @@ no result row. These are run-wide counts and may include a job accepted by
 another invocation. The iterator still operates within its original scoped
 receipts. A zero missing count can coexist with pending source proof.
 
-`started` precedes collection. While the event loop can run, the reporter
-emits at most one intermediate frame per 10 seconds, independently of polls
-and waits. `pending` gives the first or changed local snapshot from an extended
-pass that left actionable work. `heartbeat` means the latest snapshot is
-unchanged or still unavailable. It makes no claim about current provider state.
+`started` precedes collection. Elapsed time, the overall wait deadline and the
+first pass budget share the service-entry timestamp, before any observer runs.
+While the event loop can run, the reporter emits at most one intermediate frame
+per 10 seconds, independently of polls and waits. `pending` gives the first or
+changed local snapshot from an extended pass that left actionable work.
+`heartbeat` means the latest snapshot is unchanged or still unavailable. It
+makes no claim about current provider state.
 Ticks delayed by synchronous work are skipped. At most one terminal frame
 follows, after collection and owned cleanup, before the control response.
 

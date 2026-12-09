@@ -29,11 +29,16 @@ class BatchProgressReporter:
     """Keep a single timer and the last verified summary; perform no I/O reads."""
 
     def __init__(
-        self, callback: BatchProgress, *, wait: bool, wait_seconds: float | None
+        self,
+        callback: BatchProgress,
+        *,
+        entered: float,
+        wait: bool,
+        wait_seconds: float | None,
     ) -> None:
         self.callback = callback
         self.loop = asyncio.get_running_loop()
-        self.entered = self.loop.time()
+        self.entered = entered
         self.mode: BatchProgressMode = (
             "extended_wait"
             if wait_seconds is not None
@@ -50,7 +55,7 @@ class BatchProgressReporter:
         self.local: BatchProgressCountsV1 | None = None
         self.reported: BatchProgressCountsV1 | None = None
         self.emit("started")
-        self.timer = self.loop.call_later(_INTERVAL, self.tick)
+        self.timer = self.loop.call_at(entered + _INTERVAL, self.tick)
 
     def observe(self, status: BatchRunStatusV1) -> None:
         def count(value: int) -> int | None:

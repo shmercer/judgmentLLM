@@ -419,6 +419,7 @@ async def _control(
     openai_study_seal: str | None = None,
     openai_keyring_seal: str | None = None,
     scheduled: CollectWaitPass | None = None,
+    collection_entered: float | None = None,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._openai_batch_admission import (
         admit_study,
@@ -426,7 +427,11 @@ async def _control(
         study_seconds_remaining,
     )
 
-    entered = asyncio.get_running_loop().time()
+    entered = (
+        asyncio.get_running_loop().time()
+        if collection_entered is None
+        else collection_entered
+    )
     waiting = action == "wait"
     with _errors():
         if openai_keyring_seal is not None:
@@ -492,6 +497,10 @@ async def _control(
         identifier, root, preserve = resolve_run(run_id, store)
         if budget is None:
             budget = InvocationBudget(options or BatchControlOptionsV1())
+        if collection_entered is not None:
+            budget.deadline = min(
+                budget.deadline, entered + budget.options.deadline_seconds
+            )
     with (
         _errors(identifier, root),
         ReadOnlyRepository(
@@ -1198,6 +1207,7 @@ async def acollect_batch(
     **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     """Collect one pass, or schedule bounded accepted-job passes with an overall wait."""
+    entered = asyncio.get_running_loop().time()
     if wait_seconds is not None:
         if not wait:
             raise LifecycleError(
@@ -1207,13 +1217,20 @@ async def acollect_batch(
     async def collect(reporter: BatchProgressReporter | None) -> BatchRunStatusV1:
         if wait_seconds is not None:
             return await _wait_for_batch(
-                run_id, wait_seconds, reporter=reporter, **kwargs
+                run_id, wait_seconds, entered=entered, reporter=reporter, **kwargs
             )
-        return await _control("wait" if wait else "collect", run_id, **kwargs)
+        return await _control(
+            "wait" if wait else "collect",
+            run_id,
+            collection_entered=entered if reporter is not None else None,
+            **kwargs,
+        )
 
     if progress is None:
         return await collect(None)
-    reporter = BatchProgressReporter(progress, wait=wait, wait_seconds=wait_seconds)
+    reporter = BatchProgressReporter(
+        progress, entered=entered, wait=wait, wait_seconds=wait_seconds
+    )
     try:
         result = await collect(reporter)
     except (asyncio.CancelledError, KeyboardInterrupt):
@@ -1238,6 +1255,7 @@ async def _wait_for_batch(
     run_id: str | Path,
     wait_seconds: float,
     *,
+    entered: float,
     reporter: BatchProgressReporter | None = None,
     **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
@@ -1251,7 +1269,6 @@ async def _wait_for_batch(
         )
 
     loop = asyncio.get_running_loop()
-    entered = loop.time()
     if not 0 < wait_seconds <= MAX_COLLECT_WAIT_SECONDS:
         raise LifecycleError(
             "validation",
@@ -1277,9 +1294,17 @@ async def _wait_for_batch(
         reporter.deadline = deadline
     interval = max(_MIN_COLLECT_PASS_INTERVAL, options.poll_interval_seconds)
     scope: CollectWaitScope | None = None
+    first_pass_entry = entered if reporter is not None else None
     while True:
         scheduled = CollectWaitPass(deadline, scope=scope)
-        status = await _control("wait", run_id, scheduled=scheduled, **kwargs)
+        status = await _control(
+            "wait",
+            run_id,
+            scheduled=scheduled,
+            collection_entered=first_pass_entry,
+            **kwargs,
+        )
+        first_pass_entry = None
         if (
             status.outcome != "partial"
             or not scheduled.pending
