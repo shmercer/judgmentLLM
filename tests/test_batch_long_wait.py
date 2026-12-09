@@ -2,6 +2,7 @@
 
 import asyncio
 from itertools import pairwise
+from math import inf, nextafter
 from pathlib import Path
 
 import pytest
@@ -158,7 +159,8 @@ async def test_started_observer_time_consumes_wait_budget(
     original = MockBatchAdapter.status
     events: list[BatchProgressEventV1] = []
     reads: list[float] = []
-    with batch_clock(monkeypatch) as clock:
+    # Keep the whole-second display assertion independent of the host clock's origin.
+    with batch_clock(monkeypatch, origin=63.0) as clock:
 
         def observe(event: BatchProgressEventV1) -> None:
             events.append(event)
@@ -183,7 +185,7 @@ async def test_started_observer_time_consumes_wait_budget(
             progress=observe,
         )
         assert reads == [clock.start + 1]
-        assert clock.budgets[0].deadline == clock.start + 12
+        assert clock.time() == clock.budgets[0].deadline == clock.start + 12
     assert events[0].stage == "started" and events[0].elapsed_seconds == 0
     assert events[-1].stage == ("deadline_expired" if wait_seconds == 12 else "partial")
     assert events[-1].elapsed_seconds == 12
@@ -365,40 +367,51 @@ async def test_long_wait_can_reopen_after_idle_interruption(
 
 
 @pytest.mark.asyncio
-async def test_long_wait_rejects_evidence_returned_at_overall_deadline(
-    accepted: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("before_deadline", [True, False], ids=["before", "at"])
+async def test_long_wait_only_retains_evidence_returned_before_overall_deadline(
+    accepted: Path, monkeypatch: pytest.MonkeyPatch, before_deadline: bool
 ) -> None:
     original = MockBatchAdapter.status
     events: list[BatchProgressEventV1] = []
-    with batch_clock(monkeypatch) as clock:
+    sleeps: list[float] = []
+    # Adding 12 crosses a precision boundary and rounds the absolute deadline
+    # down. The elapsed subtraction can report 11 whole seconds at that deadline.
+    with batch_clock(monkeypatch, origin=nextafter(63.0, inf)) as clock:
 
-        async def late(
+        async def idle(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock.advance(seconds)
+
+        async def status_at_boundary(
             adapter: MockBatchAdapter, submission_id: str, remote_id: str
         ) -> BatchStatusEvidenceV1:
             status = await original(adapter, submission_id, remote_id)
-            clock.advance(10)
+            clock.advance(11.75)
             await asyncio.sleep(0)
             await asyncio.sleep(0)
-            clock.advance(2)
+            if not before_deadline:
+                clock.advance(0.25)
             return status
 
-        monkeypatch.setattr(MockBatchAdapter, "status", late)
+        monkeypatch.setattr(MockBatchAdapter, "status", status_at_boundary)
+        monkeypatch.setattr(native_batch, "sleep", idle)
         pending = await acollect_batch(
             "001", store=accepted, wait=True, wait_seconds=12, progress=events.append
         )
-        assert clock.budgets[0].deadline == clock.start + 12
-    assert pending.outcome == "partial" and pending.batch.missing_members == 2
+        assert clock.time() == clock.budgets[0].deadline == clock.start + 12
+    assert sleeps == ([0.25] if before_deadline else [])
+    assert pending.outcome == "partial"
+    assert pending.batch.missing_members == (0 if before_deadline else 2)
     assert [event.stage for event in events] == [
         "started",
         "heartbeat",
         "deadline_expired",
     ]
     assert events[1].local is None
+    assert events[1].elapsed_seconds == events[-1].elapsed_seconds == 11
     with ReadOnlyRepository(accepted) as repository:
         assert not executor_is_active(repository, "001")
-        assert (
-            repository.connection.execute(
-                "SELECT count(*) FROM batch_facts WHERE kind='status'"
-            ).fetchone()[0]
-            == 0
-        )
+        status_count = repository.connection.execute(
+            "SELECT count(*) FROM batch_facts WHERE kind='status'"
+        ).fetchone()[0]
+        assert status_count == int(before_deadline)
