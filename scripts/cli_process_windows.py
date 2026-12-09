@@ -1,4 +1,4 @@
-"""Windows process ownership for the test-only installed-CLI supervisor.
+"""Windows process ownership for installed-CLI tests and CI diagnostics.
 
 The private job receives a suspended launcher before any child can execute.
 Its descendants inherit membership. Durable registry PIDs are only compared
@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -138,6 +139,7 @@ def _api() -> Any:
     )
     _function(library, "OpenProcess", [dword, boolean, dword], handle)
     _function(library, "WaitForSingleObject", [handle, dword], dword)
+    _function(library, "GetExitCodeProcess", [handle, ctypes.POINTER(dword)], boolean)
     _function(library, "GetCurrentProcess", [], handle)
     _function(
         library,
@@ -186,8 +188,12 @@ def _error(message: str) -> OSError:
     return OSError(int(native.get_last_error()), message)
 
 
+class WindowsProcessCleanupError(OSError):
+    """The private job could not be confirmed empty."""
+
+
 class WindowsProcess:
-    """Retained native ownership of only this fixture's installed CLI tree."""
+    """Retained native ownership of a single launched process tree."""
 
     _api: Any
     _job: int | None
@@ -202,6 +208,8 @@ class WindowsProcess:
         cwd: Path,
         stdout: BinaryIO,
         stderr: BinaryIO,
+        *,
+        environment: Mapping[str, str] | None = None,
     ) -> None:
         if sys.platform != "win32":
             raise OSError("Windows process supervision requires Windows")
@@ -223,7 +231,7 @@ class WindowsProcess:
                 self._job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
             ):
                 raise _error("could not configure private fixture job")
-            self._launch(command, cwd, stdout, stderr)
+            self._launch(command, cwd, stdout, stderr, environment)
             if not self._api.AssignProcessToJobObject(self._job, self._process):
                 raise _error("could not bind suspended fixture launcher to private job")
             if self._api.ResumeThread(self._thread) == 0xFFFFFFFF:
@@ -238,7 +246,12 @@ class WindowsProcess:
             raise
 
     def _launch(
-        self, command: list[str], cwd: Path, stdout: BinaryIO, stderr: BinaryIO
+        self,
+        command: list[str],
+        cwd: Path,
+        stdout: BinaryIO,
+        stderr: BinaryIO,
+        environment: Mapping[str, str] | None,
     ) -> None:
         native_crt: Any = importlib.import_module("msvcrt")
 
@@ -289,6 +302,16 @@ class WindowsProcess:
             # Suspended launch closes the assignment race: even a venv console
             # launcher cannot start its interpreter until it belongs to our job.
             flags = 0x4 | 0x200 | 0x80000
+            environment_block = None
+            if environment is not None:
+                entries = [
+                    f"{key}={environment[key]}"
+                    for key in sorted(environment, key=str.upper)
+                ]
+                environment_block = ctypes.create_unicode_buffer(
+                    "\0".join(entries) + "\0"
+                )
+                flags |= 0x400  # CREATE_UNICODE_ENVIRONMENT
             if not self._api.CreateProcessW(
                 command[0],
                 arguments,
@@ -296,7 +319,7 @@ class WindowsProcess:
                 None,
                 True,
                 flags,
-                None,
+                environment_block,
                 str(cwd),
                 ctypes.byref(startup),
                 ctypes.byref(information),
@@ -329,6 +352,20 @@ class WindowsProcess:
     @property
     def exited(self) -> bool:
         return self._handle_exited(self._process)
+
+    def wait(self, timeout: int) -> int | None:
+        """Return the launcher's exit code, or None if it is still running."""
+        if self._process is None:
+            raise RuntimeError("the launched process handle is closed")
+        result = self._api.WaitForSingleObject(self._process, timeout * 1000)
+        if result == 258:  # WAIT_TIMEOUT
+            return None
+        if result != 0:
+            raise _error("could not wait for the owned launcher")
+        code = wintypes.DWORD()
+        if not self._api.GetExitCodeProcess(self._process, ctypes.byref(code)):
+            raise _error("could not read the owned launcher's exit code")
+        return code.value
 
     def owns(self, pid: int) -> bool:
         """Retain a live verified member; numeric IDs never authorize signals."""
@@ -385,6 +422,10 @@ class WindowsProcess:
         try:
             if self._job is not None:
                 self.terminate()
+        except OSError as error:
+            raise WindowsProcessCleanupError(
+                "could not confirm the private job is empty"
+            ) from error
         finally:
             for name in ("_owner", "_thread", "_process", "_job"):
                 handle = getattr(self, name)

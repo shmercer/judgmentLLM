@@ -11,9 +11,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from coverage import CoverageData
-from coverage.exceptions import DataError
-
 ROOT = Path(__file__).resolve().parents[1]
 ORDINARY = "not serial and not resource and not r_interop"
 SERIAL = "serial and not resource and not r_interop"
@@ -29,9 +26,14 @@ COVERAGE = ("--cov=judgmentllm", "--cov-branch", "--cov-report=")
 COVERAGE_REPORT = ("-m", "coverage", "report", "--fail-under=85")
 
 
-def offline_environment(scratch: Path) -> dict[str, str]:
+def offline_environment(
+    scratch: Path, *, python: str = sys.executable, cache: str | None = None
+) -> dict[str, str]:
     """Keep inherited credentials, test options and coverage data out of children."""
-    cache = subprocess.check_output(["uv", "cache", "dir"], cwd=ROOT, text=True).strip()
+    if cache is None:
+        cache = subprocess.check_output(
+            ["uv", "cache", "dir"], cwd=ROOT, text=True
+        ).strip()
     keys = (
         "PATH",
         "SystemRoot",
@@ -47,9 +49,7 @@ def offline_environment(scratch: Path) -> dict[str, str]:
     home.mkdir()
     return {
         **environment,
-        "PATH": str(Path(sys.executable).parent)
-        + os.pathsep
-        + environment.get("PATH", ""),
+        "PATH": str(Path(python).parent) + os.pathsep + environment.get("PATH", ""),
         "HOME": str(home),
         "USERPROFILE": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
@@ -70,6 +70,9 @@ def offline_environment(scratch: Path) -> dict[str, str]:
 
 
 def merge_coverage(output: Path, inputs: Sequence[Path]) -> None:
+    from coverage import CoverageData
+    from coverage.exceptions import DataError
+
     merged = CoverageData(basename=str(output))
     for path in inputs:
         if not path.is_file() or not path.stat().st_size:
@@ -91,6 +94,8 @@ def verify(
     *,
     shard: int | None = None,
 ) -> int:
+    from coverage.exceptions import DataError
+
     with TemporaryDirectory(prefix="jllm-") as directory:
         scratch = Path(directory).resolve()
         environment = offline_environment(scratch)
