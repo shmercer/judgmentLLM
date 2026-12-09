@@ -4,12 +4,40 @@ on:
   schedule:
     - cron: '17 8 * * 1'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Verification mode
+        type: choice
+        default: full
+        options: [full, diagnostic]
+      profile:
+        description: Diagnostic profile
+        type: choice
+        default: issue-183-collector-timeout
+        options: [issue-183-collector-timeout]
+      platform:
+        description: Diagnostic runner platform
+        type: choice
+        default: windows-latest
+        options: [windows-latest]
+      python:
+        description: Diagnostic Python version
+        type: choice
+        default: '3.11'
+        options: ['3.11']
+      base_sha:
+        description: Exact reviewed base commit for the diagnostic
+        type: string
+      head_sha:
+        description: Exact reviewed PR head commit for the diagnostic
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   native:
+    if: github.event_name == 'schedule' || (inputs.mode == 'full' && inputs.base_sha == '' && inputs.head_sha == '')
     name: Python ${{ matrix.platform.python }} on ${{ matrix.platform.os }} (${{ matrix.partition.name }})
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 180
@@ -56,6 +84,7 @@ jobs:
       - run: uv run --offline --no-sync python ci/verify.py ${{ matrix.partition.args }}
 
   r:
+    if: github.event_name == 'schedule' || (inputs.mode == 'full' && inputs.base_sha == '' && inputs.head_sha == '')
     name: R interoperability
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -79,6 +108,7 @@ jobs:
       - run: uv run --offline --no-sync python ci/verify.py r
 
   resources:
+    if: github.event_name == 'schedule' || (inputs.mode == 'full' && inputs.base_sha == '' && inputs.head_sha == '')
     name: Isolated resources
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -97,3 +127,42 @@ jobs:
           enable-cache: false
       - run: uv sync --locked --all-extras --group dev --python 3.11
       - run: uv run --offline --no-sync python ci/verify.py resources
+
+  diagnostic:
+    if: github.event_name == 'workflow_dispatch' && (inputs.mode != 'full' || inputs.base_sha != '' || inputs.head_sha != '')
+    name: Targeted Extended diagnostic
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Require protected workflow control
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne 'shmercer/judgmentllm' -or
+              $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_WORKFLOW_REF -cne 'shmercer/judgmentllm/.github/workflows/extended.yml@refs/heads/main' -or
+              $env:GITHUB_WORKFLOW_SHA -cne $env:GITHUB_SHA -or
+              $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
+            throw 'Dispatch the diagnostic from protected main in shmercer/judgmentllm.'
+          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: shmercer/judgmentllm
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          set-safe-directory: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.6'
+          enable-cache: false
+      - name: Compare the reviewed base and head
+        env:
+          DIAGNOSTIC_MODE: ${{ inputs.mode }}
+          DIAGNOSTIC_PROFILE: ${{ inputs.profile }}
+          DIAGNOSTIC_PLATFORM: ${{ inputs.platform }}
+          DIAGNOSTIC_PYTHON: ${{ inputs.python }}
+          DIAGNOSTIC_BASE_SHA: ${{ inputs.base_sha }}
+          DIAGNOSTIC_HEAD_SHA: ${{ inputs.head_sha }}
+        run: python -E -m ci.targeted
