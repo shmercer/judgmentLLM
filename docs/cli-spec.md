@@ -72,6 +72,29 @@ cannot establish which prepare invocation was accepted. The identity has
 no credential or start authority. The proof query uses no provider and
 leaves the store untouched. [Proof and rollback limits](data-contracts.md#grouped-decisions-preparation-proof-v1)
 
+## Grouped Decisions rubric preparation
+
+Use the same `runs prepare-identity`, `runs prepare` and
+`runs preparation-proof` sequence for a RunSpec V4 rubric with
+`execution.request_grouping.mode: auto`. Rubric prepare requires the saved
+`--preparation-identity`. The supported routes are OpenAI Decisions, TypeSafe
+Jev, Gemini Developer Decisions and `mock/synthetic`, subject to each route's
+existing configuration rules. Preparation preserves the requested `live` or
+`bulk_live` mode, ordered questions and every rubric level.
+
+Save the proof's seal with the original run ID, store and preparation identity.
+A legacy candidate found through status alone cannot be bound this way. Leave
+it available for inspection. Proof covers the original local seal and grants
+no provider submission or retry authority. Invocation counts cannot establish
+whether an earlier send was accepted.
+
+`runs start` accepts the exact bound seal for the stock `mock/synthetic` rubric
+route in both modes. Start reopens the original inputs under executor ownership.
+An ambiguous send remains unresolved unless the original operation can be
+reconciled. Replay neither resubmits that send nor creates a replacement run.
+Bound production rubric runs currently stop at verified local preparation.
+[Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
+
 ## Offline prepared-request preview
 
 ```console

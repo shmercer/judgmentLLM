@@ -421,7 +421,7 @@ def runs_prepare(
     ] = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Prepare grouped OpenAI V4 pair presentations offline."""
+    """Prepare grouped V4 rubric scoring or OpenAI pair presentations offline."""
     perform(
         lambda: prepare_grouped_decisions(
             config, run_id=run, store=store, preparation_identity=preparation_identity
@@ -470,7 +470,7 @@ def runs_start(
     ],
     json_output: JsonOption = False,
 ) -> None:
-    """Start or recover the exact sealed grouped OpenAI V4 run."""
+    """Start or recover an admitted run using its original preparation seal."""
     perform(
         lambda: start_grouped_decisions(
             run, store=store, preparation_seal=preparation_seal, progress=progress

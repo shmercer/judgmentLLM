@@ -88,7 +88,7 @@ from judgmentllm.preparation import (
     open_prepared_run,
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
-from judgmentllm.preparation.manifest import ExecutableRunManifestV9
+from judgmentllm.preparation.manifest import ExecutableRunManifestV8
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import (
     PreparedRequest,
@@ -173,9 +173,16 @@ class ExecutionSession:
             self.spec = self.prepared.spec
             manifest = self.prepared.manifest
             self.bound_start = (
-                isinstance(manifest, ExecutableRunManifestV9)
+                isinstance(manifest, ExecutableRunManifestV8)
                 and manifest.bound_start_identity_sha256 is not None
             )
+            if (
+                isinstance(manifest, ExecutableRunManifestV8)
+                and manifest.bound_rubric_preparation_only
+            ):
+                raise PreparationError(
+                    "bound production rubric dispatch is unavailable"
+                )
             if self.bound_start and preparation_seal != self.prepared.manifest_sha256:
                 raise PreparationError(
                     "bound Decisions start requires the original preparation seal"
@@ -829,7 +836,7 @@ class ExecutionSession:
             raise IntegrityError("payload changed before submission")
         if self.bound_start:
             manifest = self.prepared.manifest
-            assert isinstance(manifest, ExecutableRunManifestV9)
+            assert isinstance(manifest, ExecutableRunManifestV8)
             run = self.repository.get_run(self.run_id)
             manifest.verify_bound_start_identity(self.repository.root, run.created_at)
         if readiness is not None and not check_before_claim:

@@ -677,7 +677,7 @@ def prepare_decisions_run(
     if preparation_identity is not None:
         if not bound_start:
             raise PreparationError(
-                "preparation identity requires bound Decisions start"
+                "preparation identity requires a bound Decisions preparation"
             )
         require_preparation_identity(
             Path(store).resolve(), run_id, preparation_identity
@@ -711,17 +711,24 @@ def prepare_decisions_run(
             raise PreparationError("Decisions preparation requires RunSpec V4")
         _verify_bulk_policy(spec)
         route = spec.provider, spec.endpoint
-        if bound_start and (
-            origin is None
-            or route != ("openai", "decisions")
-            or spec.task_kind != "pairwise"
-            or spec.pair_presentations is None
-            or spec.execution.mode != "live"
-            or spec.execution.request_grouping.mode != "auto"
-        ):
-            raise PreparationError(
-                "bound start requires grouped live OpenAI pair presentations"
-            )
+        if bound_start:
+            if origin is None or spec.execution.request_grouping.mode != "auto":
+                raise PreparationError(
+                    "bound preparation requires a grouped configuration file"
+                )
+            if spec.task_kind == "rubric":
+                if preparation_identity is None:
+                    raise PreparationError(
+                        "bound rubric preparation requires a saved identity"
+                    )
+            elif (
+                route != ("openai", "decisions")
+                or spec.pair_presentations is None
+                or spec.execution.mode != "live"
+            ):
+                raise PreparationError(
+                    "bound start requires grouped live OpenAI pair presentations"
+                )
         if route in {("openai", "decisions"), TYPESAFE_ROUTE, GEMINI_DECISIONS_ROUTE}:
             if route == GEMINI_DECISIONS_ROUTE:
                 from judgmentllm.providers.gemini_decisions import (
@@ -991,8 +998,7 @@ def prepare_decisions_run(
             _checkpoint("manifest_published")
             for source in sources:
                 require_signature(Path(source.original_location), source.generation)
-            if isinstance(manifest, ExecutableRunManifestV9):
-                manifest.verify_bound_start_identity(repository.root, run.created_at)
+            manifest.verify_bound_start_identity(repository.root, run.created_at)
             repository.seal_run(
                 run_id, ManifestReference(artifact=artifact), decisions_spec=spec
             )

@@ -34,7 +34,7 @@ from judgmentllm.persistence.repository import (
 from judgmentllm.preparation import _is_gemini_batch_preparation, _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV2,
-    ExecutableRunManifestV9,
+    ExecutableRunManifestV8,
 )
 
 
@@ -259,7 +259,6 @@ def inspect_run(
         )
         summary = repository.summary(run_id)
         from judgmentllm.decisions.provenance import decisions_status
-        from judgmentllm.preparation.manifest import ExecutableRunManifestV8
 
         decisions = (
             decisions_status(repository, manifest)
@@ -368,7 +367,7 @@ def inspect_run(
     preparation = (
         DecisionsBoundPreparationV1(source_manifest_sha256=run.manifest_sha256)
         if run.manifest_sha256 is not None
-        and isinstance(manifest, ExecutableRunManifestV9)
+        and isinstance(manifest, ExecutableRunManifestV8)
         and manifest.bound_start_identity_sha256 is not None
         else None
     )

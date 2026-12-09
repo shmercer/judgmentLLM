@@ -1324,7 +1324,7 @@ def prepare_grouped_decisions(
     store: str | Path,
     preparation_identity: str | None = None,
 ) -> RunStatus:
-    """Seal an explicit OpenAI V4 comparative run locally, without dispatch."""
+    """Seal a grouped V4 rubric or supported OpenAI comparative run locally."""
     from judgmentllm.preparation.decisions import prepare_decisions_run
 
     root = Path(store).resolve()
@@ -1372,7 +1372,7 @@ def prove_grouped_decisions_preparation(
                 raise LifecycleError("validation", "preparation has no committed seal")
             manifest = _load_manifest(repository, run_id, unsealed=False)
             if (
-                type(manifest) is not ExecutableRunManifestV9
+                not isinstance(manifest, ExecutableRunManifestV8)
                 or manifest.preparation_identity != preparation_identity
             ):
                 raise LifecycleError(
@@ -1450,13 +1450,26 @@ async def aresume_run(
                 else isinstance(sealed, ExecutableRunManifestV8)
             )
         if _preparation_seal is not None and (
-            not isinstance(sealed, ExecutableRunManifestV9)
+            not isinstance(sealed, ExecutableRunManifestV8)
             or sealed.bound_start_identity_sha256 is None
             or _preparation_seal != run.manifest_sha256
         ):
             raise LifecycleError(
                 "validation", "preparation seal does not match the original run"
             )
+        if isinstance(sealed, ExecutableRunManifestV8):
+            if sealed.bound_rubric_preparation_only:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "bound production rubric dispatch is unavailable",
+                )
+            if (
+                sealed.bound_start_identity_sha256 is not None
+                and _preparation_seal is None
+            ):
+                raise LifecycleError(
+                    "validation", "use runs start with the original preparation seal"
+                )
         decisions_manifest = None
         if sealed is not None and sealed.schema_version in (12, 13, 14, 16):
             from judgmentllm.batch_models import BatchMockOptions
@@ -1493,6 +1506,11 @@ async def aresume_run(
                     )
                 assert isinstance(manifest, ExecutableRunManifestV9)
                 decisions_manifest = manifest
+                if manifest.bound_rubric_preparation_only:
+                    raise LifecycleError(
+                        "unsupported_capability",
+                        "bound production rubric dispatch is unavailable",
+                    )
                 if (
                     manifest.bound_start_identity_sha256 is not None
                     and _preparation_seal is None
