@@ -99,7 +99,9 @@ V3 `anthropic/messages` can prepare native Batch requests offline with cache
 schema. Explicit native output preparation for [#114](https://github.com/shmercer/judgmentllm/issues/114)
 supports `claude-haiku-5-5` and `claude-sonnet-5-5` in separate frozen runs.
 It accepts grouped or independent rubric scoring with optional explanations
-and `prompt.output_order: together`. The same models support
+and `prompt.output_order` set to `together`, `scores_first`, or
+`explanations_first`. The two separate layouts require rubric explanations.
+The same models support
 [offline native comparative preparation](native-batch.md#anthropic-messages-native-comparative-preparation)
 with independent, winner-only forced choices.
 
@@ -108,13 +110,25 @@ For a Batch copy of a study configuration, set `execution.mode: batch_native`,
 `execution.cache_policy: off`, and `strict_capabilities: false`, and omit
 `execution.tier` and `account_scope`. Set `prompt.structured_output: native`
 and `prompt.native_mechanism: anthropic.messages.output_config.format`.
-Omit optional reasoning, temperature and top-p. `templates preview --json`
-shows the canonical schema and native projection. `batch prepare` freezes the
+Keep temperature and top-p omitted. For an offline control contrast on these
+two models, set `generation.reasoning.effort` to `low`, `medium`, `high`,
+`xhigh`, or `max` and leave `mode` omitted or set it to `adaptive`. Either
+setting can also be specified alone. Omit the whole reasoning control for
+the original condition. Explicit `medium` on Haiku and explicit `high` on
+Sonnet have distinct request identities from omission.
+
+`templates preview --json` shows the provider-facing instructions and ordered
+native projection. `together` puts each explanation after its category label
+in the score entry. The separate layouts order the two root arrays and
+match entries by trait ID. This is evidence of the requested order in the
+prompt and schema. Returned property order requires a provider observation.
+`batch prepare` freezes the
 prompt and exact Messages request for each keyed member, with
 `output_config.format.type: json_schema` and `service_tier: standard_only`.
 Projection errors fail preparation. Local assessment validation still checks
 membership, labels and required explanations when synthetic results are replayed.
 
+Explicit reasoning and separate native rubric layouts are preparation-only.
 Public remote controls remain disabled. Serving eligibility and provider schema
 enforcement are unverified for these study scopes. Cache OFF isolates the
 offline preparation check. Study cache eligibility remains open under

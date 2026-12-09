@@ -46,7 +46,8 @@ def test_unsupported_native_comparative_preparation(tmp_path: Path) -> None:
         {"execution": baseline["execution"] | {"cache_policy": "auto"}},
         {"generation": {"max_output_tokens": CAP, "temperature": 0}},
         {"generation": {"max_output_tokens": CAP, "top_p": 1}},
-        {"generation": {"max_output_tokens": CAP, "reasoning": {"effort": "low"}}},
+        {"generation": {"max_output_tokens": CAP, "reasoning": {"effort": "none"}}},
+        {"generation": {"max_output_tokens": CAP, "reasoning": {"mode": "disabled"}}},
         {"prompt": baseline["prompt"] | {"native_mechanism": None}},
     ):
         config.write_text(json.dumps(baseline | override), encoding="utf-8")

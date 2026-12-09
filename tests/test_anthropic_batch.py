@@ -2574,7 +2574,6 @@ def test_read_only_repository_rejects_nonboolean_append_policy(tmp_path: Path) -
         "sampling",
         "native",
         "native_pairwise",
-        "native_separate_explanations",
         "strict",
         "tokens",
         "sdk",
@@ -2598,9 +2597,6 @@ def test_preparation_rejects_unqualified_controls_before_store_and_client(
         }
         if selection != "native":
             config["model"] = "claude-haiku-5-5"
-        if selection == "native_separate_explanations":
-            config["execution"]["explanations"] = True
-            config["prompt"]["output_order"] = "scores_first"
     elif selection in ("reasoning", "sampling", "tokens"):
         config["generation"] = {
             "reasoning": {"reasoning": {"effort": "low", "mode": "adaptive"}},
@@ -4346,10 +4342,17 @@ def test_synthetic_carrier_attempts_every_cleanup_and_preserves_cancellation(
 
     async def run() -> None:
         closing_adapter, release = asyncio.Event(), asyncio.Event()
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        close_entered: float | None = None
+        close_returned: float | None = None
 
         async def close_adapter(adapter: AnthropicBatchAdapter) -> None:
+            nonlocal close_entered, close_returned
             calls.append("adapter")
+            close_entered = loop.time() - started
             await original_adapter(adapter)
+            close_returned = loop.time() - started
             closing_adapter.set()
             if cancel:
                 await release.wait()
@@ -4368,8 +4371,28 @@ def test_synthetic_carrier_attempts_every_cleanup_and_preserves_cancellation(
                 await invocation
             return
         task = asyncio.create_task(invocation)
+        close_waiter = asyncio.create_task(closing_adapter.wait())
         try:
-            await asyncio.wait_for(closing_adapter.wait(), timeout=5)
+            done, _ = await asyncio.wait(
+                (close_waiter, task), timeout=5, return_when=asyncio.FIRST_COMPLETED
+            )
+            if task in done or close_waiter not in done:
+                phase = (
+                    f"close hook entered={close_entered!r}, "
+                    f"real close returned={close_returned!r} (seconds since start)"
+                )
+                if task in done:
+                    try:
+                        outcome = task.result()
+                    except (Exception, asyncio.CancelledError) as error:
+                        error.add_note(f"Carrier finished before cancellation. {phase}")
+                        raise
+                    pytest.fail(
+                        f"Carrier returned {outcome!r} before cancellation. {phase}"
+                    )
+                pytest.fail(
+                    f"Carrier still pending at the five-second deadline. {phase}"
+                )
             assert task.cancel("caller cancelled the synthetic carrier")
             await asyncio.sleep(0)
             assert not task.done()
@@ -4382,9 +4405,10 @@ def test_synthetic_carrier_attempts_every_cleanup_and_preserves_cancellation(
                 await task
         finally:
             release.set()
-            if not task.done():
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            for pending in (close_waiter, task):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(close_waiter, task, return_exceptions=True)
 
     monkeypatch.setattr(PreparedRun, "close", close_sources)
     monkeypatch.setattr(Repository, "clear_owner", clear_owner)

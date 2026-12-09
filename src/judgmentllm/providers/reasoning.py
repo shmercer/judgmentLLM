@@ -27,7 +27,10 @@ _GEMINI = ("gemini-3.5-flash-lite", "gemini-3.8-flash")
 
 
 def documented_controls(
-    spec: RunSpecification, scope: NativeProjectionScopeV1
+    spec: RunSpecification,
+    scope: NativeProjectionScopeV1,
+    *,
+    anthropic_batch: bool = False,
 ) -> ReasoningCapabilities | None:
     """Exact route/SDK facts; never infer support from a model family."""
     identity = (spec.provider, spec.endpoint, spec.model)
@@ -37,6 +40,7 @@ def documented_controls(
         getattr(spec.prompt, "native_mechanism", None),
         getattr(spec, "account_scope", None),
         spec.execution.tier,
+        anthropic_batch=anthropic_batch,
     )
 
 
@@ -46,6 +50,8 @@ def _documented_controls(
     mechanism: str | None,
     account_scope: str | None,
     requested_tier: str | None,
+    *,
+    anthropic_batch: bool = False,
 ) -> ReasoningCapabilities | None:
     if identity != (scope.provider, scope.endpoint, scope.model):
         raise ValueError("reasoning capability scope differs")
@@ -71,10 +77,9 @@ def _documented_controls(
         expected = ("anthropic", "2.3.0", "2026-10-21")
         api = "2026-10-21"
         efforts = ("low", "medium", "high", "xhigh", "max")
-        modes = (
-            "adaptive",
-            "disabled" if model == _ANTHROPIC[0] else "between_tools",
-        )
+        modes = ("adaptive",)
+        if not anthropic_batch:
+            modes += ("disabled" if model == _ANTHROPIC[0] else "between_tools",)
         restricted = modes[1:]
         default_effort = "medium" if model == _ANTHROPIC[0] else "high"
         default_mode = "adaptive"
@@ -142,6 +147,8 @@ def generation_capabilities(
     spec: RunSpecification,
     scope: NativeProjectionScopeV1,
     existing: GenerationCapabilities | None,
+    *,
+    anthropic_batch: bool = False,
 ) -> GenerationCapabilities | None:
     """Augment only requests involving the new control or conditional sampling.
 
@@ -155,7 +162,7 @@ def generation_capabilities(
         and settings.top_p is None
     ):
         return existing
-    facts = documented_controls(spec, scope)
+    facts = documented_controls(spec, scope, anthropic_batch=anthropic_batch)
     if facts is None:
         return existing
     data: dict[str, Any] = (
@@ -207,12 +214,12 @@ def generation_capabilities(
 
 
 def build_reasoning_policy(
-    spec: RunSpecV3, scope: NativeProjectionScopeV1
+    spec: RunSpecV3, scope: NativeProjectionScopeV1, *, anthropic_batch: bool = False
 ) -> ReasoningPolicyV1 | None:
     requested = spec.generation.reasoning if spec.generation else None
     if requested is None:
         return None
-    facts = documented_controls(spec, scope)
+    facts = documented_controls(spec, scope, anthropic_batch=anthropic_batch)
     if facts is None:
         raise ValueError("generation.reasoning support is unknown for the exact scope")
     return ReasoningPolicyV1(
@@ -266,6 +273,8 @@ def verify_policy_scope(
     scope: NativeProjectionScopeV1,
     service: ServicePolicyV2 | None,
     mechanism: str | None,
+    *,
+    anthropic_batch: bool = False,
 ) -> None:
     """Reconstruct frozen V1 facts; rehashed caller data cannot widen support."""
     if policy is None:
@@ -279,6 +288,7 @@ def verify_policy_scope(
         mechanism,
         service.account_scope,
         service.requested_tier,
+        anthropic_batch=anthropic_batch,
     )
     if facts is None or policy.capabilities != facts:
         raise ValueError("reasoning policy scope or interpretation differs")

@@ -720,14 +720,14 @@ def _profile(
     if spec.provider == "anthropic" and isinstance(spec, RunSpecV3):
         if spec.execution.mode == "batch_native":
             from judgmentllm.anthropic_batch_transport import (
-                capabilities_for,
+                batch_capabilities,
                 require_anthropic_batch,
                 require_sdk,
             )
 
             require_anthropic_batch(spec)
             require_sdk()
-            return capabilities_for(spec.provider, spec.endpoint, spec.model)
+            return batch_capabilities(spec)
         _production_context(spec)
         from judgmentllm.providers.anthropic import (
             AnthropicAdapter,
