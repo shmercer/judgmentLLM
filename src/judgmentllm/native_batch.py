@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
+from judgmentllm._batch_progress import BatchProgressReporter
 from judgmentllm._lifecycle_store import discover_store
 from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
 from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
@@ -48,7 +49,7 @@ from judgmentllm.lifecycle import (
     _errors,  # pyright: ignore[reportPrivateUsage]
     _no_event_loop,  # pyright: ignore[reportPrivateUsage]
 )
-from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
+from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySelection
 from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
@@ -1193,6 +1194,7 @@ async def acollect_batch(
     *,
     wait: bool = False,
     wait_seconds: float | None = None,
+    progress: BatchProgress | None = None,
     **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     """Collect one pass, or schedule bounded accepted-job passes with an overall wait."""
@@ -1201,12 +1203,43 @@ async def acollect_batch(
             raise LifecycleError(
                 "validation", "wait_seconds requires batch collect --wait"
             )
-        return await _wait_for_batch(run_id, wait_seconds, **kwargs)
-    return await _control("wait" if wait else "collect", run_id, **kwargs)
+
+    async def collect(reporter: BatchProgressReporter | None) -> BatchRunStatusV1:
+        if wait_seconds is not None:
+            return await _wait_for_batch(
+                run_id, wait_seconds, reporter=reporter, **kwargs
+            )
+        return await _control("wait" if wait else "collect", run_id, **kwargs)
+
+    if progress is None:
+        return await collect(None)
+    reporter = BatchProgressReporter(progress, wait=wait, wait_seconds=wait_seconds)
+    try:
+        result = await collect(reporter)
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        reporter.emit("interrupted")
+        raise
+    except LifecycleError as error:
+        reporter.emit(
+            "approval_expired" if error.reason == "batch_approval_expired" else "failed"
+        )
+        raise
+    except Exception:
+        reporter.emit("failed")
+        raise
+    else:
+        reporter.complete(result)
+        return result
+    finally:
+        reporter.timer.cancel()
 
 
 async def _wait_for_batch(
-    run_id: str | Path, wait_seconds: float, **kwargs: Unpack[BatchContinuationV1]
+    run_id: str | Path,
+    wait_seconds: float,
+    *,
+    reporter: BatchProgressReporter | None = None,
+    **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     if kwargs.get("anthropic_study_seal") is not None:
         from judgmentllm.execution._anthropic_batch_admission import (
@@ -1240,6 +1273,8 @@ async def _wait_for_batch(
     # Sleeping between passes keeps the run lock free between polling rounds.
     kwargs["options"] = options.model_copy(update={"max_polls": 1})
     deadline = entered + wait_seconds
+    if reporter is not None:
+        reporter.deadline = deadline
     interval = max(_MIN_COLLECT_PASS_INTERVAL, options.poll_interval_seconds)
     scope: CollectWaitScope | None = None
     while True:
@@ -1260,6 +1295,8 @@ async def _wait_for_batch(
             return status
         store = status.artifacts["store"]
         assert store is not None
+        if reporter is not None:
+            reporter.observe(status)
         with _errors(status.run_id, Path(store)):
             expiry = scheduled.approval_expires_at
             if expiry is not None:
@@ -1305,11 +1342,14 @@ def collect_batch(
     *,
     wait: bool = False,
     wait_seconds: float | None = None,
+    progress: BatchProgress | None = None,
     **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     _no_event_loop("collect_batch")
     return asyncio.run(
-        acollect_batch(run_id, wait=wait, wait_seconds=wait_seconds, **kwargs)
+        acollect_batch(
+            run_id, wait=wait, wait_seconds=wait_seconds, progress=progress, **kwargs
+        )
     )
 
 

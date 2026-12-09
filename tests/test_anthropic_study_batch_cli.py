@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from judgmentllm import BatchProgressEventV1
 from scripts.anthropic_batch_fixture import Service, write_case
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Private Linux store")
@@ -26,7 +27,12 @@ STUDY_EXPIRY = STUDY_NOW + timedelta(minutes=5)
 
 
 def cli(
-    root: Path, *args: str, mode: str = "fixture", fault: str = "", code: int = 0
+    root: Path,
+    *args: str,
+    mode: str = "fixture",
+    fault: str = "",
+    code: int = 0,
+    progress: list[BatchProgressEventV1] | None = None,
 ) -> dict[str, Any]:
     wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
     python = Path(wheel or sys.executable)
@@ -64,7 +70,11 @@ def cli(
     assert envelope["command"] == " ".join(args[:2])
     assert envelope["status"] == {0: "ok", 1: "error", 2: "error", 3: "partial"}[code]
     for line in result.stderr.splitlines():
-        assert json.loads(line)["event"] in {"diagnostic", "progress"}
+        event = json.loads(line)["event"]
+        if event == "batch_progress" and progress is not None:
+            progress.append(BatchProgressEventV1.model_validate_json(line))
+        else:
+            assert event in {"diagnostic", "progress"}
     return envelope
 
 
@@ -310,6 +320,7 @@ def test_installed_extended_wait_denies_expiry_or_a_changed_receipt_pin(
     if code == 2:
         service.set("study_now", (STUDY_EXPIRY - timedelta(seconds=15)).isoformat())
     before = service.events()
+    progress: list[BatchProgressEventV1] = []
     error = cli(
         tmp_path,
         "batch",
@@ -320,10 +331,14 @@ def test_installed_extended_wait_denies_expiry_or_a_changed_receipt_pin(
         "120",
         "--max-result-rows",
         "1",
+        "--progress-jsonl",
         fault=fault,
         code=code,
+        progress=progress,
     )["error"]
     assert error["category"] == ("validation" if code == 2 else "execution")
+    assert progress[0].stage == "started"
+    assert progress[-1].stage == ("approval_expired" if code == 2 else "failed")
     if code == 2:
         assert "approval has expired" in error["message"]
     after = service.events()[len(before) :]

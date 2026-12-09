@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import select
+import stat
 import sys
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
+from io import UnsupportedOperation
 from typing import Any, Literal, TextIO, TypeVar, cast
 
 import typer
@@ -22,7 +26,7 @@ from judgmentllm._auth import (
 )
 from judgmentllm.auth import CredentialStatus, CredentialStatusV2
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.lifecycle_models import ErrorCategory
+from judgmentllm.lifecycle_models import BatchProgressEventV1, ErrorCategory
 from judgmentllm.models import StrictModel, VersionedModel
 from judgmentllm.persistence.models import RunState
 
@@ -191,6 +195,39 @@ def progress(event: ProgressEvent) -> None:
         "finished": "Run processing finished.",
     }
     diagnostic(event.stage, messages[event.stage], progress=True)
+
+
+def batch_progress(event: BatchProgressEventV1) -> None:
+    """Best-effort progress on stderr; a full pipe cannot hold up collection."""
+    line = event.model_dump_json() + "\n"
+    frame = line.encode("ascii")
+    if len(frame) > 512:
+        return
+    try:
+        fd = sys.stderr.fileno()
+    except (AttributeError, UnsupportedOperation):
+        # In-process CLI runners capture a text stream in memory.
+        typer.echo(line, nl=False, err=True)
+        return
+    if os.name != "posix":
+        return
+    try:
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return
+        # Leave space for ordinary diagnostics when a pipe backs up.
+        if not select.select([], [fd], [], 0)[1]:
+            return
+        blocking = os.get_blocking(fd)
+        if blocking:
+            os.set_blocking(fd, False)
+        try:
+            # One write within POSIX PIPE_BUF, so a full pipe drops the frame.
+            os.write(fd, frame)
+        finally:
+            if blocking:
+                os.set_blocking(fd, True)
+    except OSError:
+        pass
 
 
 def _emit(

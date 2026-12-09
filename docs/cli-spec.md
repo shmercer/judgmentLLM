@@ -462,7 +462,7 @@ return `ok` while historical unsuccessful-result counts remain positive.
 
 ### Stderr JSONL and privacy
 
-In JSON mode every diagnostic/progress line on stderr is a separate JSON object
+In JSON mode each ordinary diagnostic or lifecycle progress line on stderr is a separate JSON object
 with integer `schema_version: 1`, `event` (`diagnostic` or `progress`), `category`,
 safe `message`, and nullable `run_id`. Coarse progress categories are `started`,
 `prepared`, and `finished`. Emitted library warnings are translated to bounded safe
@@ -931,6 +931,58 @@ study approval already expired at admission returns exit 2. Ctrl-C returns
 exit 130 after owned read cleanup. A fresh invocation can use the existing
 receipts and durable collection evidence while the original approval permits it.
 [Accepted-job contract and route limits](native-batch.md#extended-collection-wait)
+
+### Batch collection progress
+
+Add `--progress-jsonl` to `batch collect --json` to receive advisory
+`batch_progress` records on a POSIX stderr pipe. The option works for collect,
+short wait and extended wait. Without it, stderr keeps its existing format.
+Ordinary diagnostics can appear on the same pipe with their existing
+`diagnostic` event. Machine stdout still contains the single control envelope,
+and the process exit and the envelope remain authoritative.
+
+Each progress frame is one ASCII JSON object and LF, at most 512 bytes total.
+All fields are present. Fields marked nullable use JSON null for unavailable
+values. There are no caller-supplied identifiers, provider counters, arbitrary
+strings, paths, usage or costs in this version. Associate the stream with the
+original run through the invocation and its final envelope.
+
+| Field | Version 1 contract |
+|---|---|
+| `schema_version` | Integer `1`. |
+| `event` | Literal `batch_progress`. |
+| `mode` | `collect`, `wait`, or `extended_wait`. |
+| `stage` | `started`, `pending`, `heartbeat`, `settled`, `partial`, `deadline_expired`, `approval_expired`, `interrupted`, or `failed`. |
+| `elapsed_seconds` | Whole monotonic seconds since the collection service started, bounded to the signed 32-bit integer range. |
+| `wait_seconds` | Requested overall extended wait in seconds, finite and in `(0, 86400]`, or null. |
+| `local` | Null or an object with `prepared_jobs`, `accepted_jobs`, and `missing_members`. Each is a nullable nonnegative signed 32-bit integer. |
+
+`local` comes from a status summary the collector already obtained.
+`prepared_jobs` counts durable shards and `accepted_jobs` counts locally
+projected accepted submissions. `missing_members` counts local attempts with
+no result row. These are run-wide counts and may include a job accepted by
+another invocation. The iterator still operates within its original scoped
+receipts. A zero missing count can coexist with pending source proof.
+
+`started` precedes collection. While the event loop can run, the reporter
+emits at most one intermediate frame per 10 seconds, independently of polls
+and waits. `pending` gives the first or changed local snapshot from an extended
+pass that left actionable work. `heartbeat` means the latest snapshot is
+unchanged or still unavailable. It makes no claim about current provider state.
+Ticks delayed by synchronous work are skipped. At most one terminal frame
+follows, after collection and owned cleanup, before the control response.
+
+`settled`, `partial` and `failed` reflect the collection outcome. A partial
+extended wait at its overall deadline is `deadline_expired`. An observed study
+approval expiry is `approval_expired`. Per-pass limits and interrupted provider
+reads can still return `partial`. A handled caller interrupt is
+`interrupted`. Early CLI validation before collection and hard termination can
+leave the stream empty or without a terminal frame.
+
+Pipe writes are best effort and can drop frames under backpressure. There is
+no event backlog or flush wait. Capture stderr as a pipe for this feature.
+Windows and direct file or terminal redirection currently use the existing
+diagnostics only. [R consumption](r-interoperability.md#streaming-batch-collection-progress)
 
 ### OpenAI Responses study admission
 

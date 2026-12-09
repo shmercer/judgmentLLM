@@ -448,6 +448,7 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             retryable=error.retryable,
             run_id=error.run_id or run_id,
             store=error.store or (str(store) if store else None),
+            reason=error.reason,
         ) from None
     except Exception as error:
         category: ErrorCategory

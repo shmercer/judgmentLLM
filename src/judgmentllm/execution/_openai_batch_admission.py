@@ -186,7 +186,11 @@ def require_current(expires_at: datetime) -> None:
 def study_seconds_remaining(expires_at: datetime) -> float:
     remaining = (expires_at - datetime.now(UTC)).total_seconds()
     if remaining <= 0:
-        raise LifecycleError("validation", "OpenAI study Batch approval has expired")
+        raise LifecycleError(
+            "validation",
+            "OpenAI study Batch approval has expired",
+            reason="batch_approval_expired",
+        )
     return remaining
 
 

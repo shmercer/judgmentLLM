@@ -220,7 +220,11 @@ def _utc_expiry(expires_at: datetime) -> datetime:
 def study_seconds_remaining(expires_at: datetime) -> float:
     remaining = (_utc_expiry(expires_at) - datetime.now(UTC)).total_seconds()
     if remaining <= 0:
-        raise LifecycleError("validation", "Anthropic study Batch approval has expired")
+        raise LifecycleError(
+            "validation",
+            "Anthropic study Batch approval has expired",
+            reason="batch_approval_expired",
+        )
     return remaining
 
 

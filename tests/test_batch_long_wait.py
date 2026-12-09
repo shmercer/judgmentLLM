@@ -1,6 +1,7 @@
 """Extended collection through the normal service with synthetic jobs and clocks."""
 
 import asyncio
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from test_native_batch import batch_spec, mock_fixture, service_counts
 
 from judgmentllm import (
     BatchControlOptionsV1,
+    BatchProgressEventV1,
     BatchRunStatusV1,
     RetrySelection,
     acollect_batch,
@@ -46,6 +48,7 @@ def test_long_mock_wait_projects_saved_create_receipt(
 
     assert submit_batch("001", store=store, _fault=cut).outcome == "partial"
     assert get_batch_status("001", store=store).batch.accepted_jobs == 0
+    events: list[BatchProgressEventV1] = []
 
     async def wait() -> BatchRunStatusV1:
         with batch_clock(monkeypatch) as clock:
@@ -54,12 +57,17 @@ def test_long_mock_wait_projects_saved_create_receipt(
                 clock.advance(seconds)
 
             monkeypatch.setattr(native_batch, "sleep", idle)
-            return await acollect_batch("001", store=store, wait=True, wait_seconds=90)
+            return await acollect_batch(
+                "001", store=store, wait=True, wait_seconds=90, progress=events.append
+            )
 
     final = asyncio.run(wait())
     assert final.outcome == "ok" and not final.batch.recovery_required
     assert final.batch.accepted_jobs == 1 and final.batch.unresolved_operations == 0
     assert service_counts(store) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+    assert [event.stage for event in events] == ["started", "pending", "settled"]
+    local = events[-1].local
+    assert local is not None and local.accepted_jobs == 1
 
 
 @pytest.mark.asyncio
@@ -85,6 +93,7 @@ async def test_long_wait_excludes_retry_accepted_while_idle(
         failed = next(repo.iter_results("001"))
         assert failed.status == "invalid"
     retry = RetrySelection(task_ids=(failed.task_id,), operation_id="idle-retry")
+    events: list[BatchProgressEventV1] = []
     with batch_clock(monkeypatch) as clock:
 
         def cut(stage: str, _instance: str) -> None:
@@ -111,10 +120,14 @@ async def test_long_wait_excludes_retry_accepted_while_idle(
             mock=mock,
             wait=True,
             wait_seconds=99,
+            progress=events.append,
             options=BatchControlOptionsV1(poll_interval_seconds=35),
         )
     assert result.outcome == "partial" and result.batch.accepted_jobs == 2
     assert result.batch.missing_members == 1
+    local = events[-1].local
+    assert events[-1].stage == "partial"
+    assert local is not None and local.accepted_jobs == 2
     with ReadOnlyRepository(store) as repo:
         (child,) = repo.connection.execute(
             "SELECT submission_id FROM submissions s JOIN batch_preparations p "
@@ -138,12 +151,14 @@ async def test_long_wait_rejects_more_than_24_hours_before_opening(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("report", [False, True])
 async def test_long_wait_stops_at_24_hours(
-    accepted: Path, monkeypatch: pytest.MonkeyPatch
+    accepted: Path, monkeypatch: pytest.MonkeyPatch, report: bool
 ) -> None:
     duration, interval = 86_400, 25_200
     reads: list[float] = []
     sleeps: list[float] = []
+    events: list[BatchProgressEventV1] = []
     # This origin rounds both elapsed poll offsets and the final clipped sleep.
     with batch_clock(monkeypatch, origin=6_000.000000000008) as clock:
         deadline = clock.start + duration
@@ -160,6 +175,16 @@ async def test_long_wait_stops_at_24_hours(
             with ReadOnlyRepository(accepted) as repository:
                 assert not executor_is_active(repository, "001")
             sleeps.append(seconds)
+            if report:
+                wake = clock.time() + seconds
+                for _ in range(2):
+                    clock.advance(10)
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                clock.now = wake
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                return
             clock.advance(seconds)
 
         monkeypatch.setattr(MockBatchAdapter, "status", running)
@@ -169,6 +194,7 @@ async def test_long_wait_stops_at_24_hours(
             store=accepted,
             wait=True,
             wait_seconds=duration,
+            progress=events.append if report else None,
             options=BatchControlOptionsV1(
                 deadline_seconds=20, max_polls=30, poll_interval_seconds=interval
             ),
@@ -183,6 +209,29 @@ async def test_long_wait_stops_at_24_hours(
         )
     assert pending.outcome == "partial" and pending.batch.accepted_jobs == 1
     assert service_counts(accepted) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+    if report:
+        assert [event.stage for event in events[:3]] == [
+            "started",
+            "pending",
+            "heartbeat",
+        ]
+        assert events[-1].stage == "deadline_expired"
+        assert events[-1].elapsed_seconds == duration
+        beats = events[1:-1]
+        assert len(beats) == 3 * len(sleeps)
+        assert [beat.elapsed_seconds for beat in beats[:2]] == [10, 20]
+        assert all(
+            later.elapsed_seconds - earlier.elapsed_seconds >= 10
+            for earlier, later in pairwise(beats)
+        )
+        local = beats[0].local
+        assert local is not None
+        assert local.model_dump() == {
+            "prepared_jobs": 1,
+            "accepted_jobs": 1,
+            "missing_members": 2,
+        }
+        assert all(beat.local == local for beat in beats)
 
 
 @pytest.mark.asyncio
@@ -232,6 +281,7 @@ async def test_long_wait_can_reopen_after_idle_interruption(
     accepted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     idle = asyncio.Event()
+    events: list[BatchProgressEventV1] = []
 
     async def pause(_seconds: float) -> None:
         idle.set()
@@ -240,7 +290,13 @@ async def test_long_wait_can_reopen_after_idle_interruption(
     with monkeypatch.context() as patch:
         patch.setattr(native_batch, "sleep", pause)
         task = asyncio.create_task(
-            acollect_batch("001", store=accepted, wait=True, wait_seconds=300)
+            acollect_batch(
+                "001",
+                store=accepted,
+                wait=True,
+                wait_seconds=300,
+                progress=events.append,
+            )
         )
         try:
             await asyncio.wait_for(idle.wait(), timeout=5)
@@ -254,6 +310,7 @@ async def test_long_wait_can_reopen_after_idle_interruption(
     before = get_batch_status("001", store=accepted).batch
     assert before.accepted_jobs == 1 and before.recovery_required
     assert before.missing_members == 0 and not before.local_stop
+    assert [event.stage for event in events] == ["started", "interrupted"]
     final = await acollect_batch("001", store=accepted, wait=True)
     assert final.outcome == "ok" and not final.batch.recovery_required
     assert service_counts(accepted) == {"forwards": 2, "jobs": 1, "cancelled": 0}
@@ -264,19 +321,31 @@ async def test_long_wait_rejects_evidence_returned_at_overall_deadline(
     accepted: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     original = MockBatchAdapter.status
+    events: list[BatchProgressEventV1] = []
     with batch_clock(monkeypatch) as clock:
 
         async def late(
             adapter: MockBatchAdapter, submission_id: str, remote_id: str
         ) -> BatchStatusEvidenceV1:
             status = await original(adapter, submission_id, remote_id)
+            clock.advance(10)
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
             clock.advance(2)
             return status
 
         monkeypatch.setattr(MockBatchAdapter, "status", late)
-        pending = await acollect_batch("001", store=accepted, wait=True, wait_seconds=2)
-        assert clock.budgets[0].deadline == clock.start + 2
+        pending = await acollect_batch(
+            "001", store=accepted, wait=True, wait_seconds=12, progress=events.append
+        )
+        assert clock.budgets[0].deadline == clock.start + 12
     assert pending.outcome == "partial" and pending.batch.missing_members == 2
+    assert [event.stage for event in events] == [
+        "started",
+        "heartbeat",
+        "deadline_expired",
+    ]
+    assert events[1].local is None
     with ReadOnlyRepository(accepted) as repository:
         assert not executor_is_active(repository, "001")
         assert (

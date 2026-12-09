@@ -145,6 +145,8 @@ from judgmentllm.lifecycle import (
 )
 from judgmentllm.lifecycle_models import (
     ArtifactPaths,
+    BatchProgressCountsV1,
+    BatchProgressEventV1,
     ExecutionPlan,
     InputValidationReport,
     LifecycleError,
@@ -176,6 +178,8 @@ __all__ += [
     "LifecycleError",
     "MockExecutionOptions",
     "ProgressEvent",
+    "BatchProgressCountsV1",
+    "BatchProgressEventV1",
     "ResultManifest",
     "RetrySelection",
     "RunPage",
