@@ -44,7 +44,7 @@ of the original registry file or rolling back its volume. Keep the live store
 and its journal intact when reconciling an interrupted start.
 
 An existing run ID cannot be prepared again. An unsealed preparation cannot
-be started. Bound runs use `runs start` for execution and recovery. The
+be started. Bound comparative runs use `runs start` for execution and recovery. The
 ordinary `run` and `resume` entry points remain available for ordinary runs.
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
@@ -74,25 +74,33 @@ leaves the store untouched. [Proof and rollback limits](data-contracts.md#groupe
 
 ## Grouped Decisions rubric preparation
 
-Use the same `runs prepare-identity`, `runs prepare` and
-`runs preparation-proof` sequence for a RunSpec V4 rubric with
-`execution.request_grouping.mode: auto`. Rubric prepare requires the saved
-`--preparation-identity`. The supported routes are OpenAI Decisions, TypeSafe
-Jev, Gemini Developer Decisions and `mock/synthetic`, subject to each route's
-existing configuration rules. Preparation preserves the requested `live` or
-`bulk_live` mode, ordered questions and every rubric level.
+For a RunSpec V4 `openai/decisions` rubric with
+`execution.request_grouping.mode: auto`, use either `run --config FILE` or
+prepare and start in separate invocations:
 
-Save the proof's seal with the original run ID, store and preparation identity.
-A legacy candidate found through status alone cannot be bound this way. Leave
-it available for inspection. Proof covers the original local seal and grants
-no provider submission or retry authority. Invocation counts cannot establish
-whether an earlier send was accepted.
+```console
+judgmentllm runs prepare --config FILE --run RUN --store STORE --json
+judgmentllm runs start --run RUN --store STORE --json
+```
 
-`runs start` accepts the exact bound seal for the stock `mock/synthetic` rubric
-route in both modes. Start reopens the original inputs under executor ownership.
-An ambiguous send remains unresolved unless the original operation can be
-reconciled. Replay neither resubmits that send nor creates a replacement run.
-Bound production rubric runs currently stop at verified local preparation.
+Preparation seals the requested `live` or `bulk_live` mode, ordered questions
+and rubric levels without accessing credentials. Start uses the ordinary
+`OPENAI_API_KEY` credential and can incur charges. It reopens the original
+store, sealed preparation and unchanged inputs under executor ownership.
+`resume --run RUN --store STORE` can start or recover the same sealed run.
+These commands preserve original attempts and receipts. An ambiguous send
+stays unresolved unless the original operation can be reconciled. Untouched
+eligible requests can proceed.
+
+Use `--preparation-seal SHA256` on start to check an expected seal. To prove
+which preparation committed after a lost reply, save the identity from
+`runs prepare-identity` and pass it to prepare and `runs preparation-proof`.
+Omitting the option for OpenAI rubric preparation creates the identity in
+the sealed manifest. The other supported preparation routes require the
+caller-supplied preparation identity. Starts on `mock/synthetic` use the
+exact supplied seal. Bound TypeSafe Jev and Gemini Developer Decisions
+rubric runs support local preparation and proof.
+[Public execution and qualification](public-execution.md) ·
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
 ## Offline prepared-request preview
@@ -396,7 +404,7 @@ and interruption alone never authorize automatic resubmission. Authoritative
 nonacceptance discovered during recovery does not manufacture a prior normalized
 outcome for explicit subset retry.
 
-For ordinary live OpenAI Decisions, both `resume` and `runs resume` reject an
+For OpenAI Decisions in live and managed bulk-live, both `resume` and `runs resume` reject an
 explicit retry with exit 2, `error.category: retry_account_unverified`, and
 `error.retryable: false`. The original account cannot be verified from the
 durable record. A declared `account_scope`, a provider or project ID, and

@@ -11,7 +11,7 @@ import sys
 from collections import defaultdict
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from test_decisions_contracts import pair_spec
@@ -154,6 +154,7 @@ def _run(
     *,
     console: bool,
     study_probabilities: dict[str, list[float]] | None = None,
+    prepared_command: Literal["start", "resume"] | None = None,
 ) -> tuple[str, int]:
     root.mkdir()
     config = root / "run.json"
@@ -162,7 +163,21 @@ def _run(
     env, forward_log = _sdk_fixture(spec.provider, root)
     if study_probabilities is not None:
         env["DECISIONS_PARITY_STUDY_PROBABILITIES"] = json.dumps(study_probabilities)
-    if console:
+    preparation = None
+    if prepared_command is not None:
+        identity = ["--run", "001", "--store", str(store), "--json"]
+        prepared = _launch_offline(
+            root,
+            [_console(), "runs", "prepare", "--config", str(config), *identity],
+            env
+            | {"OPENAI_API_KEY": "", "DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP": "1"},
+        )
+        assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
+        preparation = json.loads(prepared.stdout)["data"]["preparation"]
+        assert not forward_log.exists()
+        assert not (root / "unexpected-credential-lookup").exists()
+        command = [_console(), "runs", prepared_command, *identity]
+    elif console:
         command = [
             _console(),
             "run",
@@ -176,9 +191,10 @@ def _run(
         command = ["--python", str(config), str(store)]
     result = _launch_offline(root, command, env)
     assert result.returncode == 0, (result.stdout, result.stderr)
-    return str(json.loads(result.stdout)["run_id"]), len(
-        forward_log.read_text().splitlines()
-    )
+    reply = json.loads(result.stdout)
+    if preparation is not None:
+        assert reply["run_id"] == "001" and reply["data"]["preparation"] == preparation
+    return str(reply["run_id"]), len(forward_log.read_text().splitlines())
 
 
 def _rows(path: Path) -> list[dict[str, Any]]:
@@ -500,7 +516,13 @@ def test_original_study_decisions_scores(
     ):
         root = tmp_path / condition
         run_id, forwards = _run(
-            config, root, console=True, study_probabilities=study_probabilities
+            config,
+            root,
+            console=True,
+            study_probabilities=study_probabilities,
+            prepared_command="resume"
+            if provider == "openai" and condition == "grouped"
+            else None,
         )
         assert forwards == len(sizes)
         trait_by_key = _check_study_wire(
@@ -601,7 +623,13 @@ def test_original_study_bulk_live_evidence_in_r(
     ):
         root = tmp_path / name
         run_id, forwards = _run(
-            config, root, console=True, study_probabilities=probabilities
+            config,
+            root,
+            console=True,
+            study_probabilities=probabilities,
+            prepared_command="start"
+            if provider == "openai" and name == "grouped"
+            else None,
         )
         assert forwards == len(sizes)
         wire_members = _check_study_wire(

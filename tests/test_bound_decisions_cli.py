@@ -13,9 +13,15 @@ from typing import IO, Any
 import pytest
 from test_decisions_contracts import pair_spec, presentation
 from test_openai_decisions_processes import cli, control
+from test_openai_decisions_sdk import spec_for
 
 from judgmentllm.config import RunSpecV4
-from judgmentllm.lifecycle import LifecycleError, get_run, prepare_grouped_decisions
+from judgmentllm.lifecycle import (
+    LifecycleError,
+    export_run_provenance,
+    get_run,
+    prepare_grouped_decisions,
+)
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.preparation import freezing
@@ -46,7 +52,7 @@ def config_for(
 
 
 def offline(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return cli(root, *args, deny_credential_lookup=True)
+    return cli(root, *args, key=None, deny_credential_lookup=True)
 
 
 def prepare(root: Path, config: Path, *identity: str) -> dict[str, Any]:
@@ -96,6 +102,200 @@ def refusal(process: subprocess.CompletedProcess[str], category: str) -> None:
     assert reply["schema_version"] == 1 and reply["status"] == "error"
     assert reply["error"]["category"] == category
     assert reply["error"]["retryable"] is False
+
+
+@pytest.mark.parametrize("bulk", [False, True], ids=["live", "bulk_live"])
+def test_grouped_rubric_start_uses_store_identity_and_normal_credentials(
+    tmp_path: Path, bulk: bool
+) -> None:
+    spec = spec_for(tmp_path / "inputs")
+    document = spec.model_dump(mode="json", exclude_unset=True)
+    if bulk:
+        document["execution"].update(
+            mode="bulk_live", bulk_limits={"requests_per_minute": 1}
+        )
+    config = tmp_path / "run.json"
+    config.write_bytes(canonical_bytes(document))
+    store = tmp_path / "store"
+    identity = ("--run", "001", "--store", str(store))
+    prepared = prepare(tmp_path, config, *identity)
+    control(offline(tmp_path, "runs", "status", *identity))
+    control(offline(tmp_path, "results", "provenance", *identity))
+    control(
+        offline(
+            tmp_path,
+            "templates",
+            "preview",
+            "--config",
+            str(config),
+            "--item-id",
+            "000",
+            "--trait",
+            "00",
+            "--prepared",
+        )
+    )
+    assert not (tmp_path / "forwarding.jsonl").exists()
+    start = ("runs", "start", *identity)
+    refusal(offline(tmp_path, *start, "--preparation-seal", "0" * 64), "validation")
+    copied = tmp_path / "copied"
+    shutil.copytree(store, copied)
+    refusal(
+        offline(tmp_path, "runs", "start", "--run", "001", "--store", str(copied)),
+        "execution",
+    )
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+    assert not (tmp_path / "forwarding.jsonl").exists()
+
+    call = cli(tmp_path, *start, filtered=False)
+    result = control(call)
+    assert call.returncode == 0 and result["run_status"] == "completed"
+    assert result["data"]["preparation"] == prepared["data"]["preparation"]
+    assert result["data"]["results"] == 3
+    assert result["data"]["decisions"]["known_invocations"] == 1
+    assert result["data"]["decisions"]["input_tokens"] == 120
+    assert [json.loads(line)["category"] for line in call.stderr.splitlines()] == [
+        "started",
+        "finished",
+    ]
+    forwarded = (tmp_path / "forwarding.jsonl").read_bytes()
+    (wire,) = [json.loads(line) for line in forwarded.splitlines()]
+    assert wire["path"] == "/v1/decisions" and len(wire["question_keys"]) == 3
+    with ReadOnlyRepository(store) as repository:
+        (row, *siblings) = repository.iter_results("001")
+        assert len(siblings) == 2 and all(
+            r.attempt_id == row.attempt_id for r in siblings
+        )
+        run_dir = repository.run_directory("001")
+    report = export_run_provenance("001", store=store)
+    physical = next(
+        f.artifact for f in report.manifest.files if f.name == "physical.jsonl"
+    )
+    assert physical.relative_path is not None
+    (attempt,) = (run_dir / physical.relative_path).read_bytes().splitlines()
+    reservation = json.loads(attempt).get("reservation")
+    if bulk:
+        assert reservation["receipt"]["limits"] == {"requests_per_minute": 1}
+        assert (
+            reservation["receipt"]["manifest_sha256"]
+            == prepared["data"]["preparation"]["source_manifest_sha256"]
+        )
+        assert reservation["receipt"]["attempt_id"] == row.attempt_id
+    else:
+        assert reservation is None
+
+    refusal(
+        offline(
+            tmp_path,
+            "resume",
+            *identity,
+            "--retry-task",
+            row.task_id,
+            "--retry-id",
+            "retry-001",
+            "--allow-completed",
+        ),
+        "retry_account_unverified",
+    )
+    resumed = control(offline(tmp_path, "resume", *identity))
+    assert resumed["run_status"] == "completed"
+    assert resumed["data"]["preparation"] == result["data"]["preparation"]
+    assert resumed["data"]["results"] == 3 and resumed["data"]["retry_operations"] == 0
+    assert resumed["data"]["decisions"]["input_tokens"] == 120
+    assert (tmp_path / "forwarding.jsonl").read_bytes() == forwarded
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+
+
+def test_grouped_rubric_resume_preserves_lost_send_and_preparation_proof(
+    tmp_path: Path,
+) -> None:
+    spec = spec_for(tmp_path / "inputs", sources=2, capture="minimal")
+    config = tmp_path / "run.json"
+    config.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")
+    store = tmp_path / "store"
+    identity = ("--run", "001", "--store", str(store))
+    selected = control(offline(tmp_path, "runs", "prepare-identity", *identity))
+    proof_identity = (
+        "--preparation-identity",
+        selected["data"]["preparation_identity"],
+    )
+    prepared = prepare(tmp_path, config, *identity, *proof_identity)
+    seal = prepared["data"]["preparation"]["source_manifest_sha256"]
+    with ReadOnlyRepository(store) as repository:
+        original = list(repository.iter_attempts("001"))
+    lost = cli(
+        tmp_path,
+        "runs",
+        "start",
+        *identity,
+        "--preparation-seal",
+        seal,
+        crash="after_submit",
+        filtered=False,
+    )
+    assert lost.returncode == 79 and lost.stdout == ""
+    before = (tmp_path / "forwarding.jsonl").read_bytes()
+    assert len(before.splitlines()) == 1
+    proof = control(
+        offline(tmp_path, "runs", "preparation-proof", *identity, *proof_identity)
+    )
+    assert proof["data"]["source_manifest_sha256"] == seal
+
+    recovered = control(cli(tmp_path, "resume", *identity, filtered=False))
+    assert recovered["run_status"] == "partial"
+    assert recovered["data"]["preparation"] == prepared["data"]["preparation"]
+    assert recovered["data"]["submission_certainty"]["unknown"] == 1
+    assert recovered["data"]["decisions"]["known_invocations"] == 1
+    assert recovered["data"]["results"] == 3
+    after = (tmp_path / "forwarding.jsonl").read_bytes()
+    assert after.startswith(before) and len(set(after.splitlines())) == 2
+    with ReadOnlyRepository(store) as repository:
+        assert [a.attempt_id for a in repository.iter_attempts("001")] == [
+            a.attempt_id for a in original
+        ]
+        assert {r.attempt_id for r in repository.iter_results("001")} == {
+            original[1].attempt_id
+        }
+    replay = control(offline(tmp_path, "runs", "start", *identity))
+    assert replay["run_status"] == "partial"
+    assert replay["data"]["preparation"] == recovered["data"]["preparation"]
+    assert replay["data"]["attempts"] == 2 and replay["data"]["retry_operations"] == 0
+    assert (
+        replay["data"]["submission_certainty"]
+        == recovered["data"]["submission_certainty"]
+    )
+    assert (tmp_path / "forwarding.jsonl").read_bytes() == after
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+
+
+@pytest.mark.parametrize("failure", ["unsealed", "token_limit"])
+def test_grouped_rubric_start_requires_a_supported_sealed_preparation(
+    tmp_path: Path, failure: str
+) -> None:
+    spec = spec_for(tmp_path / "inputs")
+    document = spec.model_dump(mode="json", exclude_unset=True)
+    if failure == "token_limit":
+        document["execution"].update(
+            mode="bulk_live", bulk_limits={"tokens_per_minute": 100}
+        )
+    config = tmp_path / "run.json"
+    config.write_bytes(canonical_bytes(document))
+    store = tmp_path / "store"
+    identity = ("--run", "001", "--store", str(store))
+    command = ("runs", "prepare", "--config", str(config), *identity)
+    if failure == "unsealed":
+        lost = cli(
+            tmp_path, *command, crash="manifest_published", deny_credential_lookup=True
+        )
+        assert lost.returncode == 79 and lost.stdout == ""
+        refusal(offline(tmp_path, "runs", "start", *identity), "validation")
+        refusal(offline(tmp_path, "resume", *identity), "validation")
+        assert get_run("001", store=store).preparation is None
+    else:
+        refusal(offline(tmp_path, *command), "execution")
+        assert not store.exists()
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+    assert not (tmp_path / "forwarding.jsonl").exists()
 
 
 @pytest.mark.parametrize("unavailable", [False, True], ids=["fallback", "unavailable"])

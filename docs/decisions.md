@@ -1,5 +1,17 @@
 # Recorded design decisions
 
+## Issue #113 public execution intent
+
+A user expresses intent to execute a supported operation by invoking ordinary
+scoring, start, submit or eligible resume with configured credentials. This
+also applies to scripts and installed R clients. The independent-verifier
+proposal is superseded for ordinary execution. Retain local preparation and
+recovery identity, route capabilities, and original account binding where
+required. Source-bound grants, consent and budget controls continue to govern
+delegated qualification tools. The first implementation covers grouped
+OpenAI Decisions rubric live and managed bulk-live. See the
+[gate inventory and follow-up slices](public-execution.md).
+
 ## Issue #61 PR C: independent production evidence and filtered replay
 
 Use additive production complete-response evidence2/acknowledgment3 rather than

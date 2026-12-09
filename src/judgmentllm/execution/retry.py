@@ -111,9 +111,7 @@ def explicit_retry_account_unverified(
     manifest: ExecutableManifest,
 ) -> TypeGuard[ExecutableRunManifestV9]:
     """Identify the sealed route without authoritative explicit retry account proof."""
-    return (
-        type(manifest) is ExecutableRunManifestV9 and manifest.execution.mode == "live"
-    )
+    return type(manifest) is ExecutableRunManifestV9
 
 
 def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
@@ -121,7 +119,7 @@ def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
     if explicit_retry_account_unverified(manifest):
         raise LifecycleError(
             "retry_account_unverified",
-            "The original OpenAI Decisions account cannot be verified for explicit live retry.",
+            "The original OpenAI Decisions account cannot be verified for explicit retry.",
         )
 
 

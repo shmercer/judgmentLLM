@@ -1,0 +1,72 @@
+# Public execution and delegated qualification
+
+An explicit user invocation of scoring, start, submit or an eligible resume
+expresses execution intent on a supported route. The same rule applies to
+scripts, public Python, the installed CLI and R callers of that CLI.
+Configured credentials select the provider account. Validation, planning,
+preview, preparation, local status and export are offline. A remote status
+refresh or collection is an explicit read of existing provider work.
+
+The first [#113 slice](https://github.com/shmercer/judgmentllm/issues/113)
+applies this rule to prepared OpenAI Decisions rubric runs in `live` and
+`bulk_live`, starting with the grouped #39 rubric. The ordinary scoring
+entry points already accept a runnable spec. For a grouped preparation, the
+original run ID and store select the committed run. The executor verifies the
+local seal and original inputs before sending. A caller can supply the seal as
+an additional identity check and can save a preparation identity to prove
+which prepare invocation committed after a lost reply. These are local
+identity checks. Execution needs the ordinary configured OpenAI credential
+and does not require an issuer, consent file or interactive confirmation.
+
+## Execution gates by route
+
+| Route | Current public boundary |
+| --- | --- |
+| Ordinary generative live and managed bulk-live | `run` and eligible `resume` use the configured credential on supported V3 routes. Route, SDK, model feature, tier, cache and schema checks still apply. Evidence for a particular native feature remains a capability requirement. |
+| OpenAI Decisions V4 | Ordinary `run` supports single and grouped requests in live and managed bulk-live. Prepared grouped rubric runs use `runs start` or eligible `resume`. The existing bound grouped comparative workflow uses its exact caller-supplied seal. Decisions native Batch and unverified options such as strict context admission remain unsupported. |
+| Gemini Developer Decisions and TypeSafe Jev | Ordinary live and managed bulk-live use each route's existing capabilities. Bound grouped rubric preparation still ends at local inspection. |
+| Managed bulk-live limits | The optional `requests_per_minute` cap is enforced against durable physical sends, including across restart. Production token limits fail closed without a supported token bound. OpenAI Decisions reports provider usage when available and has no enforceable monetary cap. |
+| Generic OpenAI generative Batch V13 | Supported Responses and Chat Completions configurations already expose public submit and eligible resume. The uploaded bytes, original job and result-source roles govern recovery. Explicit-cache Batch remote controls remain unsupported. |
+| Sealed OpenAI Responses study Batch V13 | The existing direct-rubric environment and keyring runners retain their one-job approvals. Comparative first submission is gated on the keyring runner and a budget issuer that is unavailable in ordinary installations. Comparative collection is receipt-backed and uses the original credential binding. |
+| Anthropic Messages Batch V14 | Local preparation and inspection are available. Remote controls remain closed in ordinary installations. The scoped study fixture requires the original admission, credential binding and receipts. A lost create acknowledgment without an authoritative receipt stays unresolved. |
+| Gemini Developer generative Batch | V15 is offline preparation. V16 seals the Developer lifecycle and has an existing keyring approval path for eligible rubric runs. Comparative V16 stays offline. Remote cancellation and scientific retry are unavailable. |
+| Vertex native Batch and Decisions native Batch | No public execution route. A live adapter or a preparation fixture supplies no Batch capability. |
+
+Recovery continues from the original durable attempts and receipts. A
+completed judgment or a send whose acceptance is uncertain cannot be sent
+again by repeating start or resume. OpenAI Decisions explicit subset retries
+fail closed in both modes because the adapter cannot verify continuity with
+the original provider account. A new invocation of ordinary scoring on a
+fresh run is a separate run. Preserve full/minimal capture and count usage
+once per physical invocation. The route guides describe evidence, diagnostics
+and recovery in detail. [Decisions](openai-decisions.md) ·
+[Native Batch](native-batch.md)
+
+## Follow-up slices
+
+- **OpenAI Responses Batch.** Extend ordinary first-submit intent to supported
+  study requests. Keep exact shard and upload identity, receipt-before-projection
+  recovery and original credential continuity for existing approved jobs.
+  Preserve existing approvals and audited budget commitments for those jobs.
+  Optional public limits need an enforceable bound. Comparative remote
+  cancellation, scientific retry and explicit caching need their own evidence.
+- **Anthropic Messages Batch.** Establish the public credential and receipt
+  contract for the supported study scope before enabling submit. Verify safe
+  collection and lost-acknowledgment behavior with the keyed synthetic fixture.
+- **Gemini Developer Batch.** Adopt ordinary command intent on an eligible
+  Developer route with exact File and Operation binding, preserving V15/V16
+  history and original keyring recovery. Comparative, remote-cancel and retry
+  capability need separate evidence. Vertex remains separately scoped.
+- **Installed R adoption.** Pin a reviewed, merged JudgmentLLM wheel by source
+  commit and wheel hash for each supported slice. Through `processx`, exercise
+  the same commands and failure categories from the installed R package.
+  Verify old receipts, immutable export cuts and actual R/jsonlite decoding
+  before advancing the package's supported route matrix.
+
+Repository qualification tools continue to use their scoped grants, exact
+source and account bindings, consent, deadlines and budgets for delegated
+or agent-operated calls. Those grants authorize a particular qualification
+activity. They are separate from ordinary installed scoring and from the
+evidence required to claim study readiness.
+[Study qualification](study-qualification.md#qualification-and-installed-r-acceptance) ·
+[R pin and study handoff](rubricllm-study-handoff.md)
