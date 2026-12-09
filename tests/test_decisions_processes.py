@@ -27,7 +27,8 @@ from judgmentllm.persistence.repository import Repository
 from judgmentllm.decisions.provenance import export_decisions_provenance
 from judgmentllm.providers.decisions_mock import MockDecisionsAdapter, DecisionsScenarioV1
 from judgmentllm.preparation import open_prepared_run
-store, config, target, mode = sys.argv[1:]
+store, config, target, mode, occurrence = sys.argv[1:]
+remaining = int(occurrence)
 spec = load_run_spec(config)
 def receiver(submission):
     with open(Path(store) / "receiver.jsonl", "a", encoding="utf-8") as stream:
@@ -37,8 +38,11 @@ def receiver(submission):
     if target == "receiver_before_acceptance":
         os._exit(73)
 def fault(stage, *_):
+    global remaining
     if stage == target:
-        os._exit(73)
+        remaining -= 1
+        if remaining == 0:
+            os._exit(73)
 scenario = DecisionsScenarioV1() if mode in {"retry", "retry_resume"} else DecisionsScenarioV1.model_validate({"members": {"01": {"outcome": "refusal"}}, "transport": "timeout_after" if mode == "uncertain" else "success"})
 adapter = MockDecisionsAdapter(Path(store) / "mock-service.sqlite3", scenario=scenario, receiver_observer=receiver, retrieval_available=mode != "unavailable", reconciliation_available=mode != "unavailable")
 if mode == "retry":
@@ -59,10 +63,24 @@ else:
 
 
 def run_child(
-    store: Path, config: Path, stage: str = "", mode: str = "normal"
+    store: Path,
+    config: Path,
+    stage: str = "",
+    mode: str = "normal",
+    *,
+    fault_occurrence: int = 1,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-c", CHILD, str(store), str(config), stage, mode],
+        [
+            sys.executable,
+            "-c",
+            CHILD,
+            str(store),
+            str(config),
+            stage,
+            mode,
+            str(fault_occurrence),
+        ],
         capture_output=True,
         text=True,
         timeout=30,
