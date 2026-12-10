@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 
 import judgmentllm
 from judgmentllm import get_run
+from judgmentllm._live_progress import LiveProgressReporter
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
 from judgmentllm.config import RunSpecV4
@@ -44,6 +45,33 @@ def _receive(fd: int, lines: int) -> list[bytes]:
         received += chunk
         assert len(received) <= lines * 512
     return received.splitlines(keepends=True)
+
+
+def test_bulk_progress_counts_commits_when_frames_are_dropped_or_throttled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr("judgmentllm._live_progress.monotonic", lambda: now)
+    frames: list[LiveProgressEventV1] = []
+
+    def sink(event: LiveProgressEventV1) -> None:
+        if event.local is not None and event.local.completed_tasks == 3:
+            raise OSError("synthetic sink failure")
+        frames.append(event)
+
+    reporter = LiveProgressReporter(sink)
+    reporter.emit("preparing")
+    reporter.bulk_started(1_000_000, 250_000, prior_debits=False)
+    reporter.after_bulk_result(3)
+    now += 1
+    reporter.after_bulk_result(2)
+    assert len(frames) == 2
+
+    now += 9
+    reporter.after_bulk_result(1)
+    assert len(frames) == 3
+    assert frames[-1].local is not None
+    assert frames[-1].local.completed_tasks == 6
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")
@@ -135,6 +163,7 @@ def test_installed_decisions_live_progress(
                         snapshot.local is not None
                         and snapshot.local.completed_tasks == 3
                     )
+                    assert not (tmp_path / "task-scan-after-result").exists()
                     assert child.poll() is None
                     assert not select.select([child.stdout], [], [], 0)[0]
                     early += intermediate
@@ -216,6 +245,7 @@ def test_installed_decisions_live_progress(
 
     events = _frames(early + stderr.splitlines(keepends=True))
     if stderr_mode == "streaming":
+        assert not (tmp_path / "task-scan-after-result").exists()
         assert [event.stage for event in events] == [
             "preparing",
             "executing",
@@ -224,15 +254,13 @@ def test_installed_decisions_live_progress(
         ]
         assert events[0].local is None
         if bulk:
-            for event, (completed, failed) in zip(
-                events[1:-1], [(None, None), (3, 0)], strict=True
-            ):
+            for event, completed in zip(events[1:-1], [None, 3], strict=True):
                 assert event.local is not None
                 assert event.local.model_dump() == {
                     "planned_tasks": 6,
                     "planned_requests": 2,
                     "completed_tasks": completed,
-                    "failed_tasks": failed,
+                    "failed_tasks": None,
                     "unresolved_submissions": None,
                 }
         else:
@@ -391,8 +419,7 @@ def test_installed_decisions_progress_preserves_non_success(
             snapshot = events[-2].local
             assert snapshot is not None
             assert (
-                snapshot.completed_tasks == completed
-                and snapshot.failed_tasks == failed
+                snapshot.completed_tasks == completed and snapshot.failed_tasks is None
             )
         assert len(forwarded.read_bytes().splitlines()) == 1
 

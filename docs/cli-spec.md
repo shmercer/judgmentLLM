@@ -1116,12 +1116,12 @@ physical request totals from the sealed plan and null outcome counts.
 Planned totals include work still awaiting dispatch.
 
 Grouped bulk-live can repeat `executing` at the first durable response result
-commit and at most once per ten seconds at later result commits. These
-snapshots carry persisted completed and failed logical task counts, with
-`unresolved_submissions` null. Frame timing depends on local result commits,
-so provider waits and rate limits can leave gaps. The milestone and counts
-describe local progress, including results from physical requests that
-returned out of order.
+commit and at most once per ten seconds at later result commits. The executor
+adds successful logical tasks from each newly committed result group to the
+running `completed_tasks` count. If the executor finds prior durable send
+reservations, `completed_tasks` is null. `failed_tasks` and
+`unresolved_submissions` are null in these frames. Frame timing depends on
+local result commits, so provider waits and rate limits can leave gaps.
 
 `settled`, `partial`, and `failed` reflect the existing run outcome after
 execution and adapter cleanup. When a run summary is available, `local`

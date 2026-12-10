@@ -1,9 +1,6 @@
 """Advisory progress for ordinary Decisions live and managed bulk-live runs."""
 
-from __future__ import annotations
-
 from time import monotonic
-from typing import TYPE_CHECKING
 
 from judgmentllm.lifecycle_models import (
     LiveProgress,
@@ -12,9 +9,6 @@ from judgmentllm.lifecycle_models import (
     LiveProgressStage,
     RunSummary,
 )
-
-if TYPE_CHECKING:
-    from judgmentllm.persistence.repository import Repository
 
 _MAX_COUNT = 2**31 - 1
 _SNAPSHOT_INTERVAL_SECONDS = 10
@@ -37,6 +31,7 @@ class LiveProgressReporter:
         self.entered: float | None = None
         self.planned_tasks: int | None = None
         self.planned_requests: int | None = None
+        self.completed_tasks: int | None = None
         self.next_snapshot = 0.0
 
     def emit(
@@ -71,38 +66,38 @@ class LiveProgressReporter:
                 ),
             )
 
-    def bulk_started(self, planned_tasks: int, planned_requests: int) -> None:
+    def bulk_started(
+        self, planned_tasks: int, planned_requests: int, *, prior_debits: bool
+    ) -> None:
         self.planned_tasks = _count(planned_tasks)
         self.planned_requests = _count(planned_requests)
-        self._bulk_snapshot(completed=None, failed=None)
+        # A fresh OpenAI Decisions bulk run has no earlier completions. Its
+        # successful tasks cannot be retried through this route.
+        self.completed_tasks = None if prior_debits else 0
+        self._bulk_snapshot(completed=None)
 
-    def after_bulk_result(self, repository: Repository, run_id: str) -> None:
-        """Sample task outcomes on the existing I/O thread after a durable commit."""
+    def after_bulk_result(self, completed: int) -> None:
+        """Account for one committed physical group on the ordered I/O thread."""
         try:
+            if self.completed_tasks is not None:
+                self.completed_tasks += completed
             now = monotonic()
             if now < self.next_snapshot:
                 return
             self.next_snapshot = now + _SNAPSHOT_INTERVAL_SECONDS
-            row = repository.connection.execute(
-                "SELECT COUNT(*) FILTER (WHERE state='complete'),"
-                "COUNT(*) FILTER (WHERE state IN ('invalid','refused','errored')) "
-                "FROM tasks WHERE run_id=?",
-                (run_id,),
-            ).fetchone()
-            if row is not None:
-                self._bulk_snapshot(completed=int(row[0]), failed=int(row[1]))
+            self._bulk_snapshot(completed=self.completed_tasks)
         except Exception:
-            # Snapshot reads are advisory too.
+            # Interim accounting and emission are advisory.
             pass
 
-    def _bulk_snapshot(self, *, completed: int | None, failed: int | None) -> None:
+    def _bulk_snapshot(self, *, completed: int | None) -> None:
         self.emit(
             "executing",
             LiveProgressCountsV1(
                 planned_tasks=self.planned_tasks,
                 planned_requests=self.planned_requests,
                 completed_tasks=_count(completed),
-                failed_tasks=_count(failed),
+                failed_tasks=None,
                 unresolved_submissions=None,
             ),
         )

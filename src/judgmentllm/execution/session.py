@@ -1272,7 +1272,10 @@ class ExecutionSession:
         if acknowledgment.observation_key != key:
             raise IntegrityError("observation differs from durable acknowledgment")
 
-    def process(self, work: ExecutionWork, response: ProviderResponse) -> None:
+    def process(
+        self, work: ExecutionWork, response: ProviderResponse
+    ) -> tuple[Result, ...]:
+        """Process a response and return only newly committed results."""
         assert self.prepared is not None
         self.verify_observation_key(work, response.observation_key)
         if isinstance(work.prepared, PreparedDecisionsRequestV1):
@@ -1539,7 +1542,7 @@ class ExecutionSession:
         with self.transaction():
             if vector_artifact is not None:
                 self.repository._register_artifact(self.run_id, vector_artifact)  # pyright: ignore[reportPrivateUsage]
-            self.repository.commit_results(
+            committed = self.repository.commit_results(
                 self.run_id,
                 work.attempt_id,
                 results,
@@ -1555,6 +1558,7 @@ class ExecutionSession:
             raise ProviderError(
                 "served tier is unknown; further submission requires review"
             )
+        return results if committed else ()
 
     def provenance(
         self, result: Result, work: ExecutionWork, raw_path: str | None

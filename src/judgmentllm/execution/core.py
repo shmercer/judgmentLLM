@@ -325,13 +325,17 @@ async def execute_run(
             manifest = session.prepared.manifest
             if isinstance(manifest, ExecutableRunManifestV8):
                 bulk_progress.bulk_started(
-                    manifest.logical_task_count, manifest.initial_transport_count
+                    manifest.logical_task_count,
+                    manifest.initial_transport_count,
+                    prior_debits=session.prior_debits,
                 )
 
         def process_with_progress(work: _Work, response: ProviderResponse) -> None:
-            session.process(work, response)
-            if bulk_progress is not None:
-                bulk_progress.after_bulk_result(session.repository, run_id)
+            results = session.process(work, response)
+            if bulk_progress is not None and results:
+                bulk_progress.after_bulk_result(
+                    sum(r.status == "complete" for r in results)
+                )
 
         process = session.process if bulk_progress is None else process_with_progress
         session.retry_policy = retry_policy
