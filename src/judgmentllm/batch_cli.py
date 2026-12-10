@@ -13,7 +13,7 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
 )
-from judgmentllm.cli_controls import LifecycleGroup, fail, perform
+from judgmentllm.cli_controls import LifecycleGroup, batch_progress, fail, perform
 from judgmentllm.config import load_run_spec
 from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
@@ -315,6 +315,13 @@ def register_commands(app: typer.Typer) -> None:
                 help="Require a prepared output cap at or below this per-member limit.",
             ),
         ] = None,
+        progress_jsonl: Annotated[
+            bool,
+            typer.Option(
+                "--progress-jsonl",
+                help="Stream bounded Batch progress on POSIX stderr (collect --json only).",
+            ),
+        ] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         name = ctx.command.name
@@ -326,6 +333,10 @@ def register_commands(app: typer.Typer) -> None:
             ):
                 raise LifecycleError(
                     "validation", "Submission limits require batch submit"
+                )
+            if progress_jsonl and (name != "collect" or not json_output):
+                raise LifecycleError(
+                    "validation", "--progress-jsonl requires batch collect --json"
                 )
             if wait and name != "collect":
                 raise LifecycleError("validation", "--wait requires batch collect")
@@ -443,7 +454,11 @@ def register_commands(app: typer.Typer) -> None:
             )
             if name == "collect":
                 return collect_batch(
-                    run, wait=wait, wait_seconds=wait_seconds, **arguments
+                    run,
+                    wait=wait,
+                    wait_seconds=wait_seconds,
+                    progress=batch_progress if progress_jsonl else None,
+                    **arguments,
                 )
             function = {
                 "submit": submit_batch,

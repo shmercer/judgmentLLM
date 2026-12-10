@@ -911,6 +911,24 @@ across at least three R pages) at a saved zero-result cut with source files
 removed. It checks the file-backed contract, not large-run preparation speed.
 
 
+### Streaming Batch collection progress
+
+A client launching `batch collect --json --progress-jsonl` on POSIX can
+drain its stderr pipe while the process runs and consume the single stdout
+envelope separately. Recognize `schema_version == 1` and
+`event == "batch_progress"`, then check the exact field names, allowed enum
+values and numeric bounds in the [CLI contract](cli-spec.md#batch-collection-progress)
+before displaying a frame. Treat the process invocation as the correlation
+scope. Use the final control envelope for the run ID, store, outcome and
+durable recovery information.
+
+Read bounded chunks and keep at most 511 bytes of a candidate line before
+its LF. Discard overlong lines through their delimiter, and ignore malformed,
+unknown or other event types for progress rendering. Render from the validated
+fields and keep only the latest displayed snapshot. Never display subprocess
+stderr verbatim. A missing frame needs no extra poll or retry. Drain both
+streams and check the original process exit.
+
 ## M5 PR3 OpenAI Batch acceptance
 
 For a saved V2 audit, invoke `results provenance --bundle-id BUNDLE_ID --json`

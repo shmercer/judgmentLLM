@@ -33,10 +33,12 @@ from judgmentllm.decisions.transport import (
     render_question,
     serialize_request,
 )
+from judgmentllm.execution import ExecutionReport
 from judgmentllm.models import ResponseItem
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
 from judgmentllm.persistence.models import IntegrityError, ManifestReference
+from judgmentllm.persistence.receipts import read_receipt
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import PreparationError, open_prepared_run, prepare_run
 from judgmentllm.preparation.decisions import DecisionsPreparedRun
@@ -318,13 +320,34 @@ def test_override_survives_fresh_process_receipt_recovery_and_rejects_tampering(
         assert isinstance(prepared.manifest, ExecutableRunManifestV8)
         manifest_sha = prepared.manifest_sha256
         requests = prepared.manifest.initial_transport_count
-    crash = run_child(store, config, "after_receipt")
+    expected_results = 3 if kind == "rubric" else 12
+    assert requests == (1 if kind == "rubric" else 4)
+    # Replay a durable receipt without cutting off any sibling's acceptance.
+    crash = run_child(store, config, "after_receipt", fault_occurrence=requests)
     assert crash.returncode == 73, crash.stderr
+    entries = (store / "receiver.jsonl").read_text().splitlines()
+    assert len(entries) == len(set(entries)) == requests
+    with Repository(store) as repository:
+        submissions = tuple(repository.iter_submissions("001"))
+        assert {s.submission_id for s in submissions} == {
+            json.loads(entry) for entry in entries
+        }
+        artifacts = ArtifactStore(repository.run_directory("001"), create=False)
+        assert all(
+            s.certainty == "accepted"
+            and read_receipt(artifacts, s.submission_id) is not None
+            for s in submissions
+        )
+        assert repository.summary("001").results == expected_results - 3
     for _ in range(2):
         recovered = run_child(store, config)
         assert recovered.returncode == 0, recovered.stderr
-    entries = (store / "receiver.jsonl").read_text().splitlines()
-    assert len(entries) == len(set(entries)) == requests
+        report = ExecutionReport.model_validate_json(recovered.stdout)
+        assert report.worker_count == spec.execution.concurrency
+        assert report.summary.results == expected_results
+        assert report.summary.unresolved_submissions == 0
+        assert not report.recovery_required
+        assert (store / "receiver.jsonl").read_text().splitlines() == entries
     with open_prepared_run("001", store=store) as reopened:
         assert isinstance(reopened, DecisionsPreparedRun)
         assert reopened.manifest_sha256 == manifest_sha
@@ -348,7 +371,7 @@ def test_override_survives_fresh_process_receipt_recovery_and_rejects_tampering(
         open_prepared_run("001", store=store)
     with Repository(store) as repository:
         assert repository.get_run("001").manifest_sha256 == manifest_sha
-        assert repository.summary("001").results == (3 if kind == "rubric" else 12)
+        assert repository.summary("001").results == expected_results
     assert (store / "receiver.jsonl").read_text().splitlines() == entries
 
 

@@ -18,13 +18,14 @@ from judgmentllm.decisions.records import (
     GeminiDecisionsLimitsV4,
     TypeSafeDecisionsLimitsV3,
 )
-from judgmentllm.models import ID, StrictModel
+from judgmentllm.models import ID, StrictModel, VersionedModel
 from judgmentllm.output_commitments import SchemaSelectionV2
 from judgmentllm.persistence.models import SHA256, ExecutionModel, RunState
 from judgmentllm.planning import CapabilityProfile, ValidationIssue
 from judgmentllm.preparation.store_identity import PreparationIdentity
 
 Count = Annotated[int, Field(ge=0)]
+ProgressCount = Annotated[int, Field(ge=0, le=2**31 - 1)]
 
 ErrorCategory = Literal[
     "usage",
@@ -50,6 +51,7 @@ class LifecycleError(RuntimeError):
         retryable: bool = False,
         run_id: str | None = None,
         store: str | None = None,
+        reason: Literal["batch_approval_expired"] | None = None,
     ) -> None:
         super().__init__(message)
         self.category: ErrorCategory = category
@@ -57,6 +59,7 @@ class LifecycleError(RuntimeError):
         self.retryable = retryable
         self.run_id = run_id
         self.store = store
+        self.reason: Literal["batch_approval_expired"] | None = reason
 
 
 class PublicModel(StrictModel):
@@ -97,6 +100,44 @@ class ProgressEvent(ExecutionModel):
 
 
 Progress = Callable[[ProgressEvent], None]
+
+
+class BatchProgressCountsV1(PublicModel):
+    """Counts from an existing verified local Batch status summary."""
+
+    prepared_jobs: ProgressCount | None
+    accepted_jobs: ProgressCount | None
+    missing_members: ProgressCount | None
+
+
+BatchProgressStage = Literal[
+    "started",
+    "pending",
+    "heartbeat",
+    "settled",
+    "partial",
+    "deadline_expired",
+    "approval_expired",
+    "interrupted",
+    "failed",
+]
+BatchProgressMode = Literal["collect", "wait", "extended_wait"]
+
+
+class BatchProgressEventV1(VersionedModel):
+    """Bounded, advisory Batch collection frame, scoped to one invocation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    event: Literal["batch_progress"] = "batch_progress"
+    mode: BatchProgressMode
+    stage: BatchProgressStage
+    elapsed_seconds: ProgressCount
+    wait_seconds: Annotated[float, Field(gt=0, le=86400)] | None
+    local: BatchProgressCountsV1 | None
+
+
+BatchProgress = Callable[[BatchProgressEventV1], None]
 
 
 class InputValidationReport(ExecutionModel):

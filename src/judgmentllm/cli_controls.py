@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
+import select
+import stat
 import sys
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass
+from io import UnsupportedOperation
+from threading import Lock, Thread
 from typing import Any, Literal, TextIO, TypeVar, cast
 
 import typer
@@ -22,7 +27,7 @@ from judgmentllm._auth import (
 )
 from judgmentllm.auth import CredentialStatus, CredentialStatusV2
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.lifecycle_models import ErrorCategory, RunSummary
+from judgmentllm.lifecycle_models import BatchProgressEventV1, ErrorCategory, RunSummary
 from judgmentllm.models import StrictModel, VersionedModel
 from judgmentllm.persistence.models import RunState
 from judgmentllm.scoring_control import (
@@ -94,6 +99,7 @@ class Invocation:
 
 
 _invocation: ContextVar[Invocation | None] = ContextVar("lifecycle_cli", default=None)
+_stderr_pipe_lock = Lock()
 _LIFECYCLE = {
     "batch",
     "validate",
@@ -191,18 +197,13 @@ def _write_diagnostic(
     if invocation.scoring_receipt:
         return
     if invocation.machine:
-        typer.echo(
-            json.dumps(
-                Diagnostic(
-                    event="progress" if progress else "diagnostic",
-                    category=category,
-                    message=message,
-                    run_id=invocation.run_id,
-                ).model_dump(mode="json"),
-                ensure_ascii=True,
-                separators=(",", ":"),
-            ),
-            err=True,
+        _write_machine_stderr(
+            Diagnostic(
+                event="progress" if progress else "diagnostic",
+                category=category,
+                message=message,
+                run_id=invocation.run_id,
+            )
         )
     else:
         typer.echo(message, err=True)
@@ -229,6 +230,98 @@ def progress(event: ProgressEvent) -> None:
         "finished": "Run processing finished.",
     }
     diagnostic(event.stage, messages[event.stage], progress=True)
+
+
+def batch_progress(event: BatchProgressEventV1) -> None:
+    """Best-effort progress on stderr; a full pipe cannot hold up collection."""
+    _write_machine_stderr(event)
+
+
+def _stderr_frame(record: Diagnostic | BatchProgressEventV1) -> bytes:
+    if isinstance(record, Diagnostic):
+        line = json.dumps(
+            record.model_dump(mode="json"), ensure_ascii=True, separators=(",", ":")
+        )
+    else:
+        line = record.model_dump_json()
+    return (line + "\n").encode("ascii")
+
+
+def _write_machine_stderr(record: Diagnostic | BatchProgressEventV1) -> None:
+    """Keep stderr pressure and write errors out of the machine control result."""
+    stream = sys.stderr
+    if stream is None or stream.closed:
+        return
+    progress = isinstance(record, BatchProgressEventV1)
+    frame = _stderr_frame(record)
+    if progress and len(frame) > 512:
+        return
+    try:
+        try:
+            fd = stream.fileno()
+        except (AttributeError, UnsupportedOperation):
+            # In-process CLI runners capture a text stream in memory.
+            typer.echo(frame.decode("ascii"), nl=False, err=True)
+            return
+        pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
+        if progress and (os.name != "posix" or not pipe):
+            return
+        if pipe and os.name == "posix":
+            if (
+                len(frame) > select.PIPE_BUF
+                and isinstance(record, Diagnostic)
+                and record.run_id is not None
+            ):
+                frame = _stderr_frame(record.model_copy(update={"run_id": None}))
+            _write_posix_stderr_pipe(fd, frame, progress=progress)
+        elif pipe:
+            _write_windows_diagnostic(fd, frame)
+        else:
+            # Bypass the text buffer so a failed write cannot retry at shutdown.
+            os.write(fd, frame)
+    except OSError:
+        pass
+
+
+def _write_posix_stderr_pipe(fd: int, frame: bytes, *, progress: bool) -> None:
+    # Nonblocking pipe writes within PIPE_BUF either write the whole frame or fail.
+    if len(frame) > select.PIPE_BUF:
+        return
+    with _stderr_pipe_lock:
+        # Leave space for ordinary diagnostics when a pipe backs up.
+        if progress and not select.select([], [fd], [], 0)[1]:
+            return
+        blocking = os.get_blocking(fd)
+        if blocking:
+            os.set_blocking(fd, False)
+        try:
+            os.write(fd, frame)
+        finally:
+            if blocking:
+                os.set_blocking(fd, True)
+
+
+def _write_windows_diagnostic(fd: int, frame: bytes) -> None:
+    # Windows Python 3.11 has no nonblocking pipe writes. Allow one in-flight
+    # diagnostic and give it a bounded chance to reach a draining reader.
+    if not _stderr_pipe_lock.acquire(blocking=False):
+        return
+
+    def write() -> None:
+        try:
+            os.write(fd, frame)
+        except OSError:
+            pass
+        finally:
+            _stderr_pipe_lock.release()
+
+    writer = Thread(target=write, daemon=True)
+    try:
+        writer.start()
+    except RuntimeError:
+        _stderr_pipe_lock.release()
+        return
+    writer.join(timeout=0.1)
 
 
 def _emit(
