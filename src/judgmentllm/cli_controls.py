@@ -110,6 +110,7 @@ _LIFECYCLE = {
     "results",
     "auth",
     "providers",
+    "installed-identity",
 }
 _USAGE = {
     "usage",

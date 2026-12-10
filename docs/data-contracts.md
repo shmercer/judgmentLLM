@@ -1,5 +1,39 @@
 # Data contracts and scoring semantics
 
+## Installed backend identity v1
+
+`installed-identity --json` returns these fields in `data`.
+
+| Field | Contract |
+|---|---|
+| `installed_identity_version` | Integer `1`, the schema of this identity record. |
+| `package_version` | The installed JudgmentLLM version string. |
+| `package_payload_sha256` | A 64-character lowercase hexadecimal digest of the wheel's recorded `judgmentllm/` payload. |
+| `named_batch_audit_verification` | An object with integer `schema_version: 1` and `audit_schema_versions: [1, 2, 3, 4]`. |
+
+The payload digest uses the wheel installer’s `RECORD` metadata. The version-1
+hash input is `[1, "judgmentllm-wheel-payload-v1", files]`, where `files` maps
+packaged `judgmentllm/` paths to their `sha256=...` values from `RECORD`. Use
+compact UTF-8 JSON with sorted object keys, no ASCII escaping, and SHA-256.
+Installer-added bytecode without hashes, console launchers and distribution
+metadata fall outside the digest. The digest is stable across installation
+locations and rebuilds that preserve the recorded package paths and bytes.
+
+Named Batch audit verification protocol 1 refers to the local
+`results provenance --bundle-id` verifier for audit schema 1 (native mock V12),
+2 (OpenAI V13), 3 (Anthropic V14), and 4 (Gemini Developer V16). It reopens the
+named cut against the original store, checks the seal and retained companions,
+and applies the route's additional evidence checks. OpenAI V2 also requires the
+[registered original publication cut](native-batch.md#verify-a-saved-openai-batch-audit).
+The protocol advertises which formats the executable can verify. The verifier
+still determines whether each particular store and bundle pass those checks.
+
+The fingerprint identifies the packaged file hashes declared by the build.
+Use the external [distribution audit](distribution-policy.md) to associate it
+with a reviewed source commit, source archive and exact wheel SHA-256. Verifying
+the original wheel, installed file integrity, dependency versions, or the
+trustworthiness of the executable requires separate evidence.
+
 ## Grouped Decisions bound preparation v1
 
 For a sealed grouped V4 rubric preparation or grouped OpenAI V4 comparative
