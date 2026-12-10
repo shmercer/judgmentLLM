@@ -28,6 +28,7 @@ from judgmentllm._lifecycle_store import (
     resolve_control_run,
     resolve_run,
 )
+from judgmentllm._live_progress import LiveProgressReporter
 from judgmentllm.config import (
     ConfigurationError,
     RunSpec,
@@ -71,6 +72,7 @@ from judgmentllm.lifecycle_models import (
     GeminiDecisionsExecutionPlanV3,
     InputValidationReport,
     LifecycleError,
+    LiveProgress,
     MockExecutionOptions,
     Progress,
     ProgressEvent,
@@ -1041,6 +1043,7 @@ async def _arun(
     mock: MockExecutionOptions | None = None,
     mode: Literal["live", "bulk_live"] | None,
     on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
+    live_progress: LiveProgressReporter | None = None,
 ) -> RunSummary:
     """Execute in this process until drained; cancellation preserves durable work."""
     with _errors():
@@ -1055,6 +1058,13 @@ async def _arun(
             )
         if on_mode is not None:
             on_mode(selected_mode)
+        if not (
+            selected_mode == "live"
+            and isinstance(spec, RunSpecV4)
+            and (spec.provider, spec.endpoint, spec.task_kind)
+            == ("openai", "decisions", "rubric")
+        ):
+            live_progress = None
         bulk = selected_mode == "bulk_live"
         if spec.provider in {"openai", "anthropic", "gemini", "vertex"}:
             _production_context(spec)
@@ -1130,6 +1140,8 @@ async def _arun(
     try:
         with _errors(run_id, root):
             _progress(progress, "started", run_id, root)
+            if live_progress is not None:
+                live_progress.emit("preparing")
             # Source preparation stays on its own thread. Shield cancellation until
             # its durable writes and ownership release finish; never orphan a writer.
             preparation = asyncio.create_task(
@@ -1159,6 +1171,8 @@ async def _arun(
                     preparation.exception()
                 raise
             _progress(progress, "prepared", run_id, root)
+            if live_progress is not None:
+                live_progress.emit("executing")
             executor_closes = bulk
             await execute_run(run_id, store=root, adapter=adapter, spec=spec)
             result = _summary(run_id, root)
@@ -1286,17 +1300,32 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
     progress: Progress,
     mock: MockExecutionOptions | None,
     on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
+    progress_jsonl: LiveProgress | None = None,
 ) -> RunSummary:
-    return asyncio.run(
-        _arun(
-            config,
-            store=store,
-            progress=progress,
-            mock=mock,
-            mode=None,
-            on_mode=on_mode,
+    reporter = LiveProgressReporter(progress_jsonl) if progress_jsonl else None
+    try:
+        result = asyncio.run(
+            _arun(
+                config,
+                store=store,
+                progress=progress,
+                mock=mock,
+                mode=None,
+                on_mode=on_mode,
+                live_progress=reporter,
+            )
         )
-    )
+    except KeyboardInterrupt:
+        if reporter is not None:
+            reporter.emit("interrupted")
+        raise
+    except Exception:
+        if reporter is not None:
+            reporter.emit("failed")
+        raise
+    if reporter is not None:
+        reporter.complete(result)
+    return result
 
 
 def grouped_decisions_preparation_identity(

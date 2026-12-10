@@ -1085,6 +1085,44 @@ and zero accepted jobs. Preparation emits at most four frames, with no timer or 
 updates. CLI argument errors before service entry can leave the stream empty.
 The channels for diagnostics and the final stdout envelope stay the same.
 
+### Decisions live progress
+
+Use `judgmentllm run --config FILE --store STORE --json --progress-jsonl`
+for ordinary V4 OpenAI Decisions rubric execution in `live` mode. The
+option uses the same [bounded POSIX stderr pipe](#batch-collection-progress)
+as Batch progress. Other execution routes, scoring receipts, Windows, and
+direct stderr redirection keep their existing output. Ordinary diagnostic and
+coarse lifecycle records retain their existing format. The final stdout
+envelope and process exit remain authoritative.
+
+Every `live_progress` frame is an ASCII JSON object followed by LF, at most
+512 bytes total. It has exactly six fields.
+
+| Field | Version 1 contract |
+|---|---|
+| `schema_version` | Integer `1`. |
+| `event` | Literal `live_progress`. |
+| `mode` | Literal `live`. |
+| `stage` | `preparing`, `executing`, `settled`, `partial`, `failed`, or `interrupted`. |
+| `elapsed_seconds` | Whole monotonic seconds since `preparing`, bounded to the nonnegative signed 32-bit integer range. |
+| `local` | Null or an object with `planned_tasks`, `planned_requests`, `completed_tasks`, `failed_tasks`, and `unresolved_submissions`. Each count is null when unavailable or outside the nonnegative signed 32-bit integer range. |
+
+`preparing` marks entry to local source preparation after configuration and
+adapter preflight. `executing` follows durable preparation and precedes entry
+to the executor. It gives no evidence of provider dispatch or acceptance.
+`settled`, `partial`, and `failed` reflect the existing run outcome after
+execution and adapter cleanup. When a run summary is available, `local`
+copies its planned logical tasks, planned physical requests, completed and
+failed logical tasks, and unresolved submissions. Other frames carry null
+`local`. An exception after preparation starts can emit `failed` with null
+counts. A handled keyboard interrupt can emit `interrupted`.
+
+The reporter emits at most three transitions, with no periodic or per-request
+updates. It can drop frames when the pipe is full or closed. Early validation
+failures and hard termination can leave some or all frames absent. Use the
+invocation and final envelope to recover the original run identity and store.
+The advisory frames contain only the fields above.
+
 ### OpenAI Responses study admission
 
 For a cache-OFF V13 native rubric run on an exact study model, the store owner
