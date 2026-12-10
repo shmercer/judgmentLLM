@@ -18,20 +18,77 @@ from judgmentllm import (
 from judgmentllm.batch_models import (
     AnthropicBatchHTTPDiagnosticV1,
     BatchDiagnosticV1,
+    BatchOperationIntentV1,
     BatchStopV1,
 )
 from judgmentllm.execution.batch_exports import (
     BatchControlProvenanceV1,
     export_batch_audit,
 )
+from judgmentllm.execution.openai_batch_audit import (
+    _verify_openai_audit_metadata,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence import artifacts
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
-from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError
 from judgmentllm.persistence.native_batch import fact, record_stop
 from judgmentllm.persistence.ownership import ExecutorOwnership
-from judgmentllm.persistence.repository import Repository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import prepare_run
+
+
+def test_openai_audit_verifies_canonical_metadata_with_registered_bounds(
+    prepared_batch: tuple[RunSpecV2, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, root = prepared_batch
+    records = (
+        ("control receipt", BatchStopV1(run_id="001", kind="stop")),
+        (
+            "operation intent",
+            BatchOperationIntentV1(
+                run_id="001",
+                shard_id="synthetic-shard",
+                logical_id="a" * 64,
+                instance_id="b" * 64,
+                sequence=1,
+                kind="upload",
+                service_id="synthetic",
+                manifest_sha256="c" * 64,
+                payload_sha256="d" * 64,
+                owner_token="synthetic",
+            ),
+        ),
+    )
+    with Repository(root) as repository:
+        store = ArtifactStore(
+            repository.run_directory("001"), create=False, bounded_reads=True
+        )
+        registered: list[tuple[str, ArtifactIdentity, int]] = []
+        for label, record in records:
+            payload = canonical_bytes(record)
+            artifact = store.put(payload, "application/json")
+            repository.register_artifact("001", artifact)
+            registered.append((label, artifact, len(payload)))
+
+    opened: list[tuple[Path, int | None]] = []
+    open_regular = artifacts.open_regular_file
+
+    def observe(path: Path, *, byte_length: int | None = None) -> object:
+        opened.append((path, byte_length))
+        return open_regular(path, byte_length=byte_length)
+
+    monkeypatch.setattr(artifacts, "open_regular_file", observe)
+    with ReadOnlyRepository(root, preserve_files=True) as repository:
+        for label, artifact, size in registered:
+            _verify_openai_audit_metadata(
+                repository, store, "001", artifact.sha256, size, label
+            )
+    assert opened == [
+        (store.root / (artifact.relative_path or ""), size)
+        for _, artifact, size in registered
+    ]
 
 
 def test_native_audit_rejects_an_ordinary_manifest(

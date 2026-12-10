@@ -288,6 +288,9 @@ must fit within 4 MiB and match a registered object before parsing. The
 handoff bounds parsed metadata files and audit JSONL records at 4 MiB, and
 quoted audit CSV records at 8 MiB. Whole companion files and crosswalks
 are verified incrementally.
+For OpenAI audits, the handoff checks the registered JSON media type and
+canonical byte length of control receipts and operation intents before
+verifying their retained bytes.
 
 If the file is absent, `batch crosswalk --file --destination DIRECTORY`
 with the same explicit bundle ID can stage and publish the exact JSONL in a
