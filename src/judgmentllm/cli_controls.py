@@ -168,6 +168,8 @@ def _command_name(args: Sequence[str]) -> str:
             ("runs", "cancel"),
             ("results", "export"),
             ("results", "provenance"),
+            ("results", "publish-decisions"),
+            ("results", "open-decisions"),
         }:
             return " ".join(args[:2])
         return args[0]
@@ -413,7 +415,11 @@ def fail(
         )
         return
     run_id, state, artifacts, data = invocation.run_id, None, {}, {}
-    if run_id is not None and invocation.command != "runs preparation-proof":
+    if run_id is not None and invocation.command not in {
+        "runs preparation-proof",
+        "results publish-decisions",
+        "results open-decisions",
+    }:
         try:
             run_id, state, artifacts, data = _parts(
                 _get_run_status(run_id, store=invocation.store, control_preflight=True)

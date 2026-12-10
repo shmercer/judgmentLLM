@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import socket
+import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
 from test_decisions_lifecycle import native_spec
+from typer.testing import CliRunner
 
+from judgmentllm.cli import app
 from judgmentllm.config import RunSpecV4
 from judgmentllm.decisions.provenance import export_decisions_provenance
 from judgmentllm.decisions.transport import PreparedDecisionsRequestV2
 from judgmentllm.execution import execute_run, recover_run
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import prepare_run
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
@@ -135,6 +141,118 @@ async def test_sdk_lifecycle_and_versioned_provenance(
         assert len(bodies) == 1
     finally:
         await adapter.aclose()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Decisions file handoff")
+@pytest.mark.asyncio
+async def test_decisions_handoff_console_keeps_original_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = spec_for(tmp_path, capture="minimal")
+    store = tmp_path / "store"
+    with prepare_run(spec, store=store, run_id="001") as prepared:
+        seal = prepared.manifest_sha256
+        directory = prepared.repository.run_directory("001")
+    runner = CliRunner()
+    options = ["--run", "001", "--store", str(store), "--json"]
+    rejected = runner.invoke(app, ["results", "publish-decisions", *options])
+    assert rejected.exit_code == 2
+    assert json.loads(rejected.stdout)["error"]["category"] == "validation"
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=envelope(json.loads(request.content)))
+
+    adapter = OpenAIDecisionsAdapter(
+        spec.model, http_transport=httpx2.MockTransport(reply)
+    )
+    try:
+        await asyncio.wait_for(
+            execute_run("001", store=store, spec=spec, adapter=adapter), timeout=15
+        )
+    finally:
+        await adapter.aclose()
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    def execution_rows() -> tuple[Any, ...]:
+        with Repository(store) as repo:
+            return (
+                repo.get_run("001"),
+                tuple(repo.iter_results("001")),
+                tuple(repo.iter_attempts("001")),
+                tuple(repo.connection.execute("SELECT * FROM usage_revisions")),
+                tuple(
+                    repo.connection.execute(
+                        "SELECT * FROM events WHERE kind!='artifact_registered'"
+                    )
+                ),
+            )
+
+    original = execution_rows()
+    published = runner.invoke(app, ["results", "publish-decisions", *options])
+    assert published.exit_code == 0, published.output
+    assert execution_rows() == original
+    control = json.loads(published.stdout)
+    assert len(published.stdout.encode()) < 4096
+    pin = control["data"]["handoff_sha256"]
+    receipt_path = Path(control["artifacts"]["handoff"])
+    assert bytes_digest(receipt_path.read_bytes()) == pin
+    receipt = json.loads(receipt_path.read_bytes())
+    assert (
+        receipt["run_id"],
+        receipt["source_manifest_sha256"],
+        receipt["result_rows"],
+    ) == ("001", seal, 3)
+    manifest_path = directory / receipt["provenance_manifest"]["relative_path"]
+    bundle = json.loads(manifest_path.read_bytes())
+    assert bundle["result_high_water_mark"] == receipt["result_high_water_mark"]
+    physical_path = directory / bundle["files"][2]["artifact"]["relative_path"]
+    physical = json.loads(physical_path.read_bytes())
+    usage = physical["selected_usage"]
+    assert physical["physical_provenance_version"] == 2
+    assert (usage["input_tokens"], usage["output_tokens"], usage["reported_cost"]) == (
+        120,
+        4,
+        None,
+    )
+
+    def no_registry(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("reopening a handoff must not connect to SQLite")
+
+    monkeypatch.setattr(sqlite3, "connect", no_registry)
+    open_args = ["results", "open-decisions", *options, "--handoff-sha256"]
+    reopened = runner.invoke(app, [*open_args, pin])
+    assert reopened.exit_code == 0, reopened.output
+    assert json.loads(reopened.stdout) == {
+        **control,
+        "command": "results open-decisions",
+    }
+    missing = runner.invoke(app, [*open_args, "0" * 64])
+    assert missing.exit_code == 1 and json.loads(missing.stdout)["artifacts"] == {}
+    copy = tmp_path / "copied-store"
+    shutil.copytree(store, copy)
+    wrong_store = runner.invoke(
+        app,
+        [
+            "results",
+            "open-decisions",
+            "--run",
+            "001",
+            "--store",
+            str(copy),
+            "--handoff-sha256",
+            pin,
+            "--json",
+        ],
+    )
+    assert wrong_store.exit_code == 1
+    assert json.loads(wrong_store.stdout)["artifacts"] == {}
+    saved = physical_path.with_suffix(".saved")
+    physical_path.rename(saved)
+    try:
+        unavailable = runner.invoke(app, [*open_args, pin])
+        assert unavailable.exit_code == 1 and not physical_path.exists()
+    finally:
+        saved.rename(physical_path)
 
 
 @pytest.mark.parametrize(

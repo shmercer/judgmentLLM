@@ -1123,3 +1123,19 @@ a variable value or unrecognized output still goes through the credential
 echo guard. Keep the credential environment isolated and raw streams private.
 Use the typed command outcome for the saved handle and handle stderr
 independently of scoring success.
+
+### Reading a published grouped Decisions cut
+
+Use `results publish-decisions` as an explicit export step with the original run
+ID and store. Save the returned `data$handoff_sha256` with the handle. In a
+fresh session, use `results open-decisions --handoff-sha256` with the saved
+digest and check the exit status, command, schema versions and exact run ID.
+The control envelope identifies the receipt file. Verify its digest before
+decoding, then verify the SHA-256 and byte length of the same JSONL bytes you
+parse with `jsonlite::fromJSON(..., simplifyVector = FALSE)`.
+
+Keep all canonical rubric outcomes and each labeled probability distribution.
+Use the question companion's task ID and physical identity to join results
+with usage. Count `selected_usage` once per physical submission, preserving
+null counters and cost. The saved cut remains usable after the scoring process
+exits. [Handoff contract](data-contracts.md#grouped-decisions-result-handoff-v1)

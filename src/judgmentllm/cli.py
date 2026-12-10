@@ -39,8 +39,10 @@ from judgmentllm.lifecycle import (
     get_run,
     grouped_decisions_preparation_identity,
     list_runs,
+    open_decisions_results,
     prepare_grouped_decisions,
     prove_grouped_decisions_preparation,
+    publish_decisions_results,
     resume_run,
     start_grouped_decisions,
     validate_inputs,
@@ -220,7 +222,7 @@ def templates_preview(
 
 
 runs_app = typer.Typer(help="Inspect durable local runs without contacting providers.")
-results_app = typer.Typer(help="Publish immutable all-attempt result exports.")
+results_app = typer.Typer(help="Publish and reopen immutable local result exports.")
 app.add_typer(runs_app, name="runs")
 app.add_typer(results_app, name="results")
 auth_app = typer.Typer(help="Inspect credential configuration strictly offline.")
@@ -627,6 +629,31 @@ def results_provenance(
         if include_occurrences:
             fail("validation", "--include-occurrences cannot be used with --bundle-id")
         perform(lambda: export_batch_provenance(run, store=store, bundle_id=bundle_id))
+
+
+@results_app.command("publish-decisions")
+def results_publish_decisions(
+    run: RunOption,
+    store: Annotated[Path, typer.Option(help="Original local run store.")],
+    json_output: JsonOption = False,
+) -> None:
+    """Publish a settled grouped OpenAI Decisions rubric result and usage cut offline."""
+    perform(lambda: publish_decisions_results(run, store=store))
+
+
+@results_app.command("open-decisions")
+def results_open_decisions(
+    run: RunOption,
+    store: Annotated[Path, typer.Option(help="Original local run store.")],
+    handoff_sha256: Annotated[
+        str, typer.Option(help="Exact digest saved from results publish-decisions.")
+    ],
+    json_output: JsonOption = False,
+) -> None:
+    """Verify a pinned Decisions publication without opening the run registry."""
+    perform(
+        lambda: open_decisions_results(run, store=store, handoff_sha256=handoff_sha256)
+    )
 
 
 # Register explicit online diagnostics; ordinary auth status remains offline.
