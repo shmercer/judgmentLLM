@@ -1388,6 +1388,16 @@ original synthetic service context. Resume accepts the existing explicit
 exports dispatch from mock manifest 12 or OpenAI manifest 13 without weakening ordinary mode gates. See
 [native-batch signatures, recovery and audit contracts](native-batch.md).
 
+`get_batch_result_cut(run_id, *, store, bundle_id, reader_sha256,
+audit_manifest_sha256=None, crosswalk_store=None)` returns a
+[`BatchResultCutV1`](data-contracts.md#verified-comparative-batch-result-cut).
+It verifies a published comparative audit and an existing version-1 crosswalk
+using a pinned non-editable installation. Save the result-cut reference
+separately from any preparation or acceptance reference. To supply a missing
+crosswalk, call `export_batch_crosswalk(run_id, store=store,
+bundle_id=bundle_id, destination=directory)` explicitly and pass that directory
+as `crosswalk_store` to the reader.
+
 
 ## M5 PR3 OpenAI generative Batch
 

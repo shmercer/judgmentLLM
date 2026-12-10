@@ -195,7 +195,10 @@ from judgmentllm.batch_models import (  # noqa: E402
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
 )
-from judgmentllm.execution.batch_crosswalk import BatchCrosswalkFileV1  # noqa: E402
+from judgmentllm.execution.batch_crosswalk import (  # noqa: E402
+    BatchCrosswalkFileV1,
+    BatchResultCutV1,
+)
 from judgmentllm.native_batch import (  # noqa: E402
     acancel_batch,
     acollect_batch,
@@ -207,6 +210,7 @@ from judgmentllm.native_batch import (  # noqa: E402
     export_batch_crosswalk,
     export_batch_provenance,
     get_batch_crosswalk,
+    get_batch_result_cut,
     get_batch_status,
     poll_batch,
     prepare_batch,
@@ -221,6 +225,7 @@ __all__ += [
     "BatchMockOptions",
     "BatchOccurrenceCrosswalkV1",
     "BatchCrosswalkFileV1",
+    "BatchResultCutV1",
     "BatchRunStatusV1",
     "BatchSubmitLimitsV1",
     "prepare_batch",
@@ -228,6 +233,7 @@ __all__ += [
     "asubmit_batch",
     "get_batch_status",
     "get_batch_crosswalk",
+    "get_batch_result_cut",
     "export_batch_crosswalk",
     "poll_batch",
     "apoll_batch",

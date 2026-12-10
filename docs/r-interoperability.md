@@ -992,8 +992,14 @@ outcome. Retain the original reference and use the CLI's wait controls within
 the caller's subprocess deadline.
 [Ordinary submit and receipt](cli-spec.md#ordinary-openai-responses-comparative-submit)
 
-At a partial or settled cut, use the V2 `results provenance` bundle and
-`batch crosswalk --file --bundle-id` for the same saved cut. Join `results.jsonl`
+At a partial or settled cut, verify the published V2
+`results provenance` bundle and its existing crosswalk together with
+[`batch result-cut`](cli-spec.md#verify-a-comparative-batch-result-cut).
+Save that result-cut reference separately from the preparation or submission
+reference. Pin the same verified installed payload and exact manifest digest
+when reopening it. If the crosswalk needs to be exported, use
+`batch crosswalk --file --bundle-id` with an explicit separate `--destination`.
+Join `results.jsonl`
 and `results_r.csv` to the crosswalk by run and attempt ID. Join `members.jsonl`
 by run and `preparation.member_key` to retain physical member provenance and null
 evidence for unread members. The `jobs.jsonl` and `operations.jsonl` companions

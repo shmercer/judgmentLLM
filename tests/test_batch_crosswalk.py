@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -13,17 +14,27 @@ import pytest
 from test_native_batch import mock_fixture, service_counts
 
 from judgmentllm import (
+    BatchControlOptionsV1,
     BatchLimitsV1,
     BatchMockOptions,
+    BatchResultCutV1,
     RetrySelection,
+    collect_batch,
     export_batch_crosswalk,
     export_batch_provenance,
     get_batch_crosswalk,
+    get_batch_result_cut,
+    native_batch,
     prepare_batch,
     resume_batch,
+    submit_batch,
 )
 from judgmentllm.batch_models import BatchOccurrenceLink
 from judgmentllm.execution import batch_crosswalk
+from judgmentllm.installed_identity import (
+    InstalledIdentityV1,
+    NamedBatchAuditVerificationV1,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError
@@ -364,6 +375,168 @@ def test_file_crosswalk_rejects_run_directory_outside_registry(
     assert durable_files(store) == before
 
 
+def test_result_cut_handoff_keeps_partial_and_settled_references(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    destination = tmp_path / "research"
+    destination.mkdir()
+    mock = mock_fixture(
+        tmp_path,
+        reverse_results=True,
+        rows=[{"winner": "first"}, {"winner": "first"}, {"outcome": "invalid"}],
+    )
+    prepared = prepare_batch(
+        configuration(tmp_path), store=store, run_id="001", mock=mock
+    )
+    assert prepared.source_manifest_sha256 is not None
+    original = get_batch_crosswalk("001", store=store)
+    accepted = submit_batch("001", store=store, mock=mock)
+    assert accepted.batch.accepted_jobs == 1
+    partial = collect_batch(
+        "001", store=store, mock=mock, options=BatchControlOptionsV1(max_result_rows=1)
+    )
+    assert partial.batch.missing_members == 2
+    partial_audit = export_batch_provenance("001", store=store)
+    reader = InstalledIdentityV1(
+        package_version="0.1.0a3",
+        package_payload_sha256="a" * 64,
+        named_batch_audit_verification=NamedBatchAuditVerificationV1(
+            audit_schema_versions=(1, 2, 3, 4)
+        ),
+    )
+    monkeypatch.setattr(native_batch, "read_installed_identity", lambda: reader)
+
+    def read(
+        bundle_id: str,
+        *,
+        reader_sha256: str = reader.package_payload_sha256,
+        manifest_sha256: str | None = None,
+        external: bool = True,
+    ) -> BatchResultCutV1:
+        return get_batch_result_cut(
+            "001",
+            store=store,
+            bundle_id=bundle_id,
+            reader_sha256=reader_sha256,
+            audit_manifest_sha256=manifest_sha256,
+            crosswalk_store=destination if external else None,
+        )
+
+    bundle = partial_audit.manifest.bundle_id
+    partial_sha = bytes_digest(Path(partial_audit.manifest_path).read_bytes())
+    before = durable_files(store)
+    with pytest.raises(LifecycleError, match="integrity"):
+        read(prepared.source_manifest_sha256)
+    with pytest.raises(LifecycleError, match="existing crosswalk artifact"):
+        read(bundle, external=False)
+    for overlapping in (store / "runs", tmp_path):
+        with pytest.raises(LifecycleError, match="must be separate"):
+            export_batch_crosswalk(
+                "001", store=store, bundle_id=bundle, destination=overlapping
+            )
+    with monkeypatch.context() as settings:
+        settings.setattr(tempfile, "tempdir", str(store))
+        with pytest.raises(LifecycleError, match="scratch must be outside"):
+            read(bundle)
+        with pytest.raises(LifecycleError, match="scratch must be outside"):
+            export_batch_crosswalk(
+                "001", store=store, bundle_id=bundle, destination=destination
+            )
+
+    exported = export_batch_crosswalk(
+        "001", store=store, bundle_id=bundle, destination=destination
+    )
+    path = Path(exported.artifacts["crosswalk"])
+    expected = b"".join(canonical_bytes(row) + b"\n" for row in original.rows)
+    assert path.is_relative_to(destination) and path.read_bytes() == expected
+    assert durable_files(store) == before
+
+    saved = read(bundle, manifest_sha256=partial_sha)
+    assert saved.crosswalk == exported and saved.reader == reader
+    assert saved.audit_manifest == partial_audit.manifest
+    assert saved.crosswalk.source_manifest_sha256 == prepared.source_manifest_sha256
+    assert prepared.source_manifest_sha256 == accepted.source_manifest_sha256
+    assert resume_batch("001", store=store, mock=mock).batch.missing_members == 0
+    settled_audit = export_batch_provenance("001", store=store)
+    before = durable_files(store)
+    research_files = durable_files(destination)
+    assert read(bundle, manifest_sha256=partial_sha) == saved
+    settled = read(settled_audit.manifest.bundle_id)
+    assert settled.audit_manifest == settled_audit.manifest
+    assert settled.audit_manifest.bundle_id != saved.audit_manifest.bundle_id
+    assert settled.crosswalk.file == saved.crosswalk.file
+    assert settled.crosswalk.audit != saved.crosswalk.audit
+    assert (
+        settled.crosswalk.source_manifest_sha256
+        == saved.crosswalk.source_manifest_sha256
+    )
+
+    def outcomes(report: BatchResultCutV1) -> dict[str, tuple[str, str | None]]:
+        results = next(
+            f for f in report.audit_manifest.files if f.name == "results.jsonl"
+        )
+        run = Path(report.artifacts["audit_manifest"]).parents[2]
+        assert results.artifact.relative_path is not None
+        payload = (run / results.artifact.relative_path).read_bytes()
+        assert bytes_digest(payload) == results.artifact.sha256
+        rows = [
+            PairwiseResult.model_validate_json(line) for line in payload.splitlines()
+        ]
+        assert len(rows) == results.rows
+        links = {row.attempt_id: row for row in original.rows}
+        for row in rows:
+            link = links[row.attempt_id]
+            assert (row.pair_uid, tuple(row.presented_order)) == (
+                link.pair_uid,
+                link.presented_order,
+            )
+        return {row.pair_uid: (row.status, row.winner_id) for row in rows}
+
+    assert outcomes(saved) == {"03": ("invalid", None)}
+    assert outcomes(settled) == {
+        "01": ("complete", "001"),
+        "02": ("complete", "002"),
+        "03": ("invalid", None),
+    }
+    with pytest.raises(LifecycleError, match="pinned Batch result reader"):
+        read(bundle, reader_sha256="b" * 64)
+    with pytest.raises(LifecycleError, match="pinned manifest"):
+        read(bundle, manifest_sha256="b" * 64)
+    assert durable_files(store) == before
+    assert durable_files(destination) == research_files
+
+    # A conflicting external artifact is never overwritten.
+    path.write_bytes(expected + b"\n")
+    research_files = durable_files(destination)
+    with pytest.raises(LifecycleError, match="integrity"):
+        read(bundle)
+    with pytest.raises(LifecycleError, match="integrity"):
+        export_batch_crosswalk(
+            "001", store=store, bundle_id=bundle, destination=destination
+        )
+    assert durable_files(destination) == research_files
+    assert durable_files(store) == before
+    path.write_bytes(expected)
+
+    result_file = next(
+        f for f in partial_audit.manifest.files if f.name == "results.jsonl"
+    )
+    assert result_file.artifact.relative_path is not None
+    result_path = (
+        Path(partial_audit.manifest_path).parents[2]
+        / result_file.artifact.relative_path
+    )
+    for artifact in (result_path, Path(partial_audit.manifest_path)):
+        content = artifact.read_bytes()
+        artifact.unlink()
+        before = durable_files(store)
+        with pytest.raises(LifecycleError, match="integrity"):
+            read(bundle)
+        assert durable_files(store) == before
+        artifact.write_bytes(content)
+
+
 @pytest.mark.r_interop
 def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None:
     config = configuration(tmp_path)
@@ -400,17 +573,27 @@ def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None
     }
     home = tmp_path / "empty-home"
     home.mkdir()
-    env.update(HOME=str(home), USERPROFILE=str(home), PYTHONDONTWRITEBYTECODE="1")
+    env.update(
+        HOME=str(home),
+        USERPROFILE=str(home),
+        TMPDIR=str(tmp_path),
+        TEMP=str(tmp_path),
+        TMP=str(tmp_path),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
 
-    def cli(*args: str) -> bytes:
-        completed = subprocess.run(
-            [str(console), *args, "--run", "001", "--store", str(store), "--json"],
+    def launch(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [str(console), *args, "--json"],
             cwd=tmp_path,
             env=env,
             capture_output=True,
             timeout=300,
             check=False,
         )
+
+    def cli(*args: str) -> bytes:
+        completed = launch(*args, "--run", "001", "--store", str(store))
         assert completed.returncode == 0, completed.stderr.decode(errors="replace")
         assert completed.stderr == b"" and len(completed.stdout.splitlines()) == 1
         return completed.stdout
@@ -427,7 +610,18 @@ def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None
     assert cut["source_manifest_sha256"] == seal
     assert cut["result_high_water_mark"] == cut["member_receipt_count"] == 0
 
-    stdout = cli("batch", "crosswalk", "--file", "--bundle-id", bundle)
+    destination = tmp_path / "research"
+    destination.mkdir()
+    before = durable_files(store)
+    stdout = cli(
+        "batch",
+        "crosswalk",
+        "--file",
+        "--bundle-id",
+        bundle,
+        "--destination",
+        str(destination),
+    )
     assert len(stdout) < 4096
     report = json.loads(stdout)
     data = report["data"]
@@ -436,6 +630,7 @@ def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None
     manifest = Path(audit["data"]["manifest_path"])
     assert data["audit"]["manifest_sha256"] == bytes_digest(manifest.read_bytes())
     path = Path(report["artifacts"]["crosswalk"])
+    assert path.is_relative_to(destination)
     assert path.stat().st_size == data["file"]["byte_length"] > 8 * 1024**2
     with path.open("rb") as stream:
         assert (
@@ -443,6 +638,72 @@ def test_installed_oversized_file_crosswalk_at_empty_cut(tmp_path: Path) -> None
         )
     assert path.name == data["file"]["sha256"]
     assert not (store / "mock-batch-service.sqlite3").exists()
+
+    installed = launch("installed-identity")
+    identity = json.loads(installed.stdout)
+    cut_options = (
+        "batch",
+        "result-cut",
+        "--bundle-id",
+        bundle,
+        "--audit-manifest-sha256",
+        data["audit"]["manifest_sha256"],
+        "--crosswalk-store",
+        str(destination),
+    )
+    if installed.returncode == 0:
+        assert installed.stderr == b""
+        cut_stdout = cli(
+            *cut_options, "--reader-sha256", identity["data"]["package_payload_sha256"]
+        )
+        assert len(cut_stdout) < 8192
+        verified = json.loads(cut_stdout)
+        assert (
+            verified["command"] == "batch result-cut" and verified["run_status"] is None
+        )
+        assert verified["data"]["reader"] == identity["data"]
+        assert verified["artifacts"]["crosswalk"] == str(path)
+        assert verified["data"]["audit_manifest"] == audit["data"]["manifest"]
+        assert verified["data"]["crosswalk"] == data | {
+            "schema_version": report["schema_version"],
+            "run_id": "001",
+            "artifacts": report["artifacts"],
+        }
+        refused = launch(
+            *cut_options,
+            "--run",
+            "001",
+            "--store",
+            str(store),
+            "--reader-sha256",
+            "0" * 64,
+        )
+        assert refused.returncode == 2
+        refusal = json.loads(refused.stdout)
+        assert (
+            refusal["artifacts"] == refusal["data"] == {}
+            and refusal["run_status"] is None
+        )
+        assert "pinned Batch result reader" in refusal["error"]["message"]
+    else:
+        # Editable development installs can run the legacy R gate and must
+        # explicitly refuse to attest to an installed wheel payload.
+        assert installed.returncode == 2
+        assert identity["error"]["category"] == "unsupported_capability"
+        refused = launch(
+            *cut_options,
+            "--run",
+            "001",
+            "--store",
+            str(store),
+            "--reader-sha256",
+            "a" * 64,
+        )
+        assert refused.returncode == 2
+        refusal = json.loads(refused.stdout)
+        assert refusal["command"] == "batch result-cut" and refusal["data"] == {}
+        assert refusal["error"] == identity["error"]
+    assert durable_files(store) == before
 
     control = tmp_path / "crosswalk-control.json"
     control.write_bytes(stdout)

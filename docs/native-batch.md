@@ -263,6 +263,27 @@ Crosswalk staging needs disk space for a complete crosswalk in the run
 directory. The control response size is independent of row count and
 includes the run ID and local artifact path.
 
+### Read an already published comparative result cut
+
+Use [`batch result-cut`](cli-spec.md#verify-a-comparative-batch-result-cut) or
+`get_batch_result_cut` with the exact bundle ID and the reviewed installed
+reader payload digest. These use the canonical named-audit verifier and
+stream the sealed membership to derive the exact expected crosswalk digest,
+length and row count. They verify the existing file at that identity. Missing
+or mismatched audit evidence, missing or damaged crosswalk files, and absent
+or mismatched installed build identity fail the handoff. Results and
+companions remain in their original files. Verification can use temporary
+disk for a preserved registry snapshot and the existing OpenAI audit checks.
+
+If the file is absent, `batch crosswalk --file --destination DIRECTORY`
+with the same explicit bundle ID can stage and publish the exact JSONL in a
+separate researcher-owned directory. Pass that directory as `--crosswalk-store`
+when verifying. The explicit export uses immutable content-addressed
+publication. Repeating it can reuse an identical object, and conflicting
+bytes at the target path cause an error. Both operations read the original
+registry and audit evidence without writing to the execution store. Use
+temporary storage outside that store for verification scratch.
+
 ### Wait for accepted jobs
 
 `batch collect --wait` and `collect_batch(..., wait=True)` (also
