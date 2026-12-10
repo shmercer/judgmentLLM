@@ -382,6 +382,31 @@ additive versions; historical synthetic contracts remain exact. Normalized/R
 schema 1, SQLite3 and the existing R assertions remain unchanged. Live
 qualification, Jev/Gemini integration and release remain deferred.
 
+## Grouped Decisions result handoff v1
+
+The handoff is a canonical JSON object stored as an immutable content object
+under the original run directory. The digest in the trusted publication reply
+is the SHA-256 of the exact receipt bytes. Save it with the original run ID and
+store. The receipt commits to the store generation and source manifest seal,
+Decisions provenance bundle ID and manifest bytes, and the result, usage and
+event high-water marks of that bundle.
+
+The `results` descriptor and `result_rows` identify the registered canonical
+rubric JSONL export at that result cut. `provenance_manifest` identifies the
+existing Decisions V2 manifest with the descriptors for `questions.jsonl`
+(rows V1) and `physical.jsonl` (rows V2).
+Descriptor paths are relative to the original run directory and carry an
+exact SHA-256 and byte length. Resolve them from the run directory that
+contains the receipt's `objects` tree. File schemas and order stay unchanged.
+The receipt is capped at 16 KiB, manifest metadata at 1 MiB per file, and
+each handed-off JSONL file at 16 MiB. These caps apply to the handoff; existing
+standalone export sizes and execution limits retain their own contracts.
+
+Open requires the digest saved from publication and the original store
+generation. It verifies the sealed manifest and the exact retained regular
+files by digest and length, with bounded reads. It attests to the saved cut.
+Consumers must verify the receipt and the same file bytes they parse.
+[CLI commands](cli-spec.md#grouped-decisions-result-handoff)
 
 ## Implemented PR B boundary
 
