@@ -1,5 +1,6 @@
 """Test-only interception around the ordinary installed CLI and actual SDK."""
 
+import asyncio
 import json
 import os
 import socket
@@ -130,6 +131,20 @@ def respond(request: httpx2.Request) -> httpx2.Response:
 
 
 def mock_transport(**_kwargs: Any) -> httpx2.MockTransport:
+    if os.environ.get("DECISIONS_FIXTURE_GATE_CONCURRENT") == "1":
+        started = 0
+
+        async def gated(request: httpx2.Request) -> httpx2.Response:
+            nonlocal started
+            started += 1
+            release = ROOT / f"release-{started}"
+            response = respond(request)
+            async with asyncio.timeout(20):
+                while not release.exists():
+                    await asyncio.sleep(0.01)
+            return response
+
+        return httpx2.MockTransport(gated)
     return httpx2.MockTransport(respond)
 
 

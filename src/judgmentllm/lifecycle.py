@@ -1059,10 +1059,13 @@ async def _arun(
         if on_mode is not None:
             on_mode(selected_mode)
         if not (
-            selected_mode == "live"
-            and isinstance(spec, RunSpecV4)
+            isinstance(spec, RunSpecV4)
             and (spec.provider, spec.endpoint, spec.task_kind)
             == ("openai", "decisions", "rubric")
+            and (
+                selected_mode == "live"
+                or spec.execution.request_grouping.mode == "auto"
+            )
         ):
             live_progress = None
         bulk = selected_mode == "bulk_live"
@@ -1171,10 +1174,16 @@ async def _arun(
                     preparation.exception()
                 raise
             _progress(progress, "prepared", run_id, root)
-            if live_progress is not None:
+            if live_progress is not None and not bulk:
                 live_progress.emit("executing")
             executor_closes = bulk
-            await execute_run(run_id, store=root, adapter=adapter, spec=spec)
+            await execute_run(
+                run_id,
+                store=root,
+                adapter=adapter,
+                spec=spec,
+                bulk_progress=live_progress if bulk else None,
+            )
             result = _summary(run_id, root)
             _progress(progress, "finished", run_id, root)
             return result

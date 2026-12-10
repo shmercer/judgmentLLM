@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import ParamSpec, TypeVar
+from typing import TYPE_CHECKING, ParamSpec, TypeVar
 
 from pydantic import Field
 
@@ -32,6 +32,7 @@ from judgmentllm.persistence.models import (
     ExecutionSummary,
     IntegrityError,
 )
+from judgmentllm.preparation.manifest import ExecutableRunManifestV8
 from judgmentllm.providers import (
     ProviderAcknowledgment,
     ProviderAdapter,
@@ -48,6 +49,9 @@ from judgmentllm.providers.protocol import (
     TypeSafeRejectionCancelled,
     TypeSafeRequestRejected,
 )
+
+if TYPE_CHECKING:
+    from judgmentllm._live_progress import LiveProgressReporter
 
 
 @dataclass
@@ -84,6 +88,7 @@ async def execute_run(
     fault: Fault | None = None,
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
     preparation_seal: str | None = None,
+    bulk_progress: LiveProgressReporter | None = None,
 ) -> ExecutionReport:
     """Execute/recover prepared work and durable eligible retry operations.
 
@@ -316,6 +321,19 @@ async def execute_run(
                 session.spec.execution.bulk_limits,
                 prior_debits=session.prior_debits,
             )
+        if bulk_progress is not None and session.prepared is not None:
+            manifest = session.prepared.manifest
+            if isinstance(manifest, ExecutableRunManifestV8):
+                bulk_progress.bulk_started(
+                    manifest.logical_task_count, manifest.initial_transport_count
+                )
+
+        def process_with_progress(work: _Work, response: ProviderResponse) -> None:
+            session.process(work, response)
+            if bulk_progress is not None:
+                bulk_progress.after_bulk_result(session.repository, run_id)
+
+        process = session.process if bulk_progress is None else process_with_progress
         session.retry_policy = retry_policy
         count = session.concurrency
         pending: asyncio.Queue[_Work | None] = asyncio.Queue(maxsize=2 * count)
@@ -340,7 +358,7 @@ async def execute_run(
                 tier is not None
                 and (tier.requires_tier_review or tier.outcome == "unexpected")
             ):
-                await call(session.process, work, response)
+                await call(process, work, response)
             else:
                 await responses.put((work, response))
                 result_high = max(result_high, responses.qsize())
@@ -505,7 +523,7 @@ async def execute_run(
                 if item is None:
                     finished += 1
                 else:
-                    await call(session.process, *item)
+                    await call(process, *item)
                     cancellation_work.pop(item[0].submission_id, None)
 
         async def stop_on_failure(

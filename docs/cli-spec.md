@@ -1088,8 +1088,9 @@ The channels for diagnostics and the final stdout envelope stay the same.
 ### Decisions live progress
 
 Use `judgmentllm run --config FILE --store STORE --json --progress-jsonl`
-for ordinary V4 OpenAI Decisions rubric execution in `live` mode. The
-option uses the same [bounded POSIX stderr pipe](#batch-collection-progress)
+for ordinary V4 OpenAI Decisions rubric execution in `live` mode or in
+`bulk_live` with automatic request grouping. The option uses the same
+[bounded POSIX stderr pipe](#batch-collection-progress)
 as Batch progress. Other execution routes, scoring receipts, Windows, and
 direct stderr redirection keep their existing output. Ordinary diagnostic and
 coarse lifecycle records retain their existing format. The final stdout
@@ -1102,23 +1103,35 @@ Every `live_progress` frame is an ASCII JSON object followed by LF, at most
 |---|---|
 | `schema_version` | Integer `1`. |
 | `event` | Literal `live_progress`. |
-| `mode` | Literal `live`. |
+| `mode` | Literal `live` for both supported execution modes. |
 | `stage` | `preparing`, `executing`, `settled`, `partial`, `failed`, or `interrupted`. |
 | `elapsed_seconds` | Whole monotonic seconds since `preparing`, bounded to the nonnegative signed 32-bit integer range. |
 | `local` | Null or an object with `planned_tasks`, `planned_requests`, `completed_tasks`, `failed_tasks`, and `unresolved_submissions`. Each count is null when unavailable or outside the nonnegative signed 32-bit integer range. |
 
 `preparing` marks entry to local source preparation after configuration and
-adapter preflight. `executing` follows durable preparation and precedes entry
-to the executor. It gives no evidence of provider dispatch or acceptance.
+adapter preflight. `executing` follows durable preparation. In `live` mode it
+precedes the executor call and carries null `local`. In grouped `bulk_live`
+it first marks executor entry before workers start, with logical task and
+physical request totals from the sealed plan and null outcome counts.
+Planned totals include work still awaiting dispatch.
+
+Grouped bulk-live can repeat `executing` at the first durable response result
+commit and at most once per ten seconds at later result commits. These
+snapshots carry persisted completed and failed logical task counts, with
+`unresolved_submissions` null. Frame timing depends on local result commits,
+so provider waits and rate limits can leave gaps. The milestone and counts
+describe local progress, including results from physical requests that
+returned out of order.
+
 `settled`, `partial`, and `failed` reflect the existing run outcome after
 execution and adapter cleanup. When a run summary is available, `local`
 copies its planned logical tasks, planned physical requests, completed and
-failed logical tasks, and unresolved submissions. Other frames carry null
-`local`. An exception after preparation starts can emit `failed` with null
-counts. A handled keyboard interrupt can emit `interrupted`.
+failed logical tasks, and unresolved physical submissions. An exception after
+preparation starts can emit `failed` with null counts. A handled keyboard
+interrupt can emit `interrupted`.
 
-The reporter emits at most three transitions, with no periodic or per-request
-updates. It can drop frames when the pipe is full or closed. Early validation
+Ordinary `live` emits at most three transitions. The reporter can drop frames
+when the pipe is full or closed. Early validation
 failures and hard termination can leave some or all frames absent. Use the
 invocation and final envelope to recover the original run identity and store.
 The advisory frames contain only the fields above.

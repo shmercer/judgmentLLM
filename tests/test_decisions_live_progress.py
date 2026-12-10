@@ -7,7 +7,7 @@ import subprocess
 import sys
 from importlib.metadata import distribution
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 import pytest
 from test_batch_progress import fill_pipe
@@ -19,13 +19,51 @@ import judgmentllm
 from judgmentllm import get_run
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
+from judgmentllm.config import RunSpecV4
 from judgmentllm.lifecycle_models import LiveProgressEventV1
 
 
+def _bulk(spec: RunSpecV4, concurrency: int = 1) -> RunSpecV4:
+    return spec.model_copy(
+        update={
+            "execution": spec.execution.model_copy(
+                update={"mode": "bulk_live", "concurrency": concurrency}
+            )
+        }
+    )
+
+
+def _receive(fd: int, lines: int) -> list[bytes]:
+    received = b""
+    deadline = monotonic() + 15
+    while received.count(b"\n") < lines or not received.endswith(b"\n"):
+        remaining = deadline - monotonic()
+        assert remaining > 0 and select.select([fd], [], [], remaining)[0]
+        chunk = os.read(fd, 4096)
+        assert chunk
+        received += chunk
+        assert len(received) <= lines * 512
+    return received.splitlines(keepends=True)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")
-@pytest.mark.parametrize("stderr_mode", ["streaming", "full", "closed", "file"])
-def test_installed_decisions_live_progress(tmp_path: Path, stderr_mode: str) -> None:
-    spec = spec_for(tmp_path / "inputs", sources=1, maximum=3)
+@pytest.mark.parametrize(
+    "bulk,stderr_mode",
+    [
+        (False, "streaming"),
+        (False, "file"),
+        (True, "streaming"),
+        (True, "full"),
+        (True, "closed"),
+    ],
+)
+def test_installed_decisions_live_progress(
+    tmp_path: Path, bulk: bool, stderr_mode: str
+) -> None:
+    requests = 2 if bulk else 1
+    spec = spec_for(tmp_path / "inputs", sources=requests, maximum=3)
+    if bulk:
+        spec = _bulk(spec, concurrency=2)
     config = tmp_path / "private-config.json"
     config.write_text(spec.model_dump_json(), encoding="utf-8")
     store = tmp_path / "private-store"
@@ -54,7 +92,11 @@ def test_installed_decisions_live_progress(tmp_path: Path, stderr_mode: str) -> 
     }
     early: list[bytes] = []
     if stderr_mode == "streaming":
-        env["DECISIONS_FIXTURE_GATE_RESPONSE"] = "1"
+        env[
+            "DECISIONS_FIXTURE_GATE_CONCURRENT"
+            if bulk
+            else "DECISIONS_FIXTURE_GATE_RESPONSE"
+        ] = "1"
         with subprocess.Popen(
             args,
             cwd=tmp_path,
@@ -66,20 +108,8 @@ def test_installed_decisions_live_progress(tmp_path: Path, stderr_mode: str) -> 
         ) as child:
             try:
                 assert child.stdout is not None and child.stderr is not None
-                received = b""
-                deadline = monotonic() + 15
                 # Two coarse lifecycle records and two advisory frames precede execution.
-                while received.count(b"\n") < 4:
-                    remaining = deadline - monotonic()
-                    assert (
-                        remaining > 0
-                        and select.select([child.stderr], [], [], remaining)[0]
-                    )
-                    chunk = os.read(child.stderr.fileno(), 4096)
-                    assert chunk
-                    received += chunk
-                    assert len(received) <= 4 * 512
-                early = received.splitlines(keepends=True)
+                early = _receive(child.stderr.fileno(), 4)
                 assert [event.stage for event in _frames(early)] == [
                     "preparing",
                     "executing",
@@ -87,7 +117,31 @@ def test_installed_decisions_live_progress(tmp_path: Path, stderr_mode: str) -> 
                 assert child.poll() is None
                 assert not select.select([child.stdout], [], [], 0)[0]
                 assert len(list(store.rglob("manifest.json"))) == 1
-                stdout, stderr = child.communicate(input=b"g", timeout=30)
+                if bulk:
+                    forwards = tmp_path / "forwarding.jsonl"
+                    deadline = monotonic() + 15
+                    while (
+                        not forwards.exists() or forwards.read_bytes().count(b"\n") < 2
+                    ):
+                        assert child.poll() is None and monotonic() < deadline
+                        sleep(0.01)
+                    # Both physical requests reached the SDK transport while neither
+                    # could finish. One committed group must be visible before the other returns.
+                    (tmp_path / "release-1").touch()
+                    intermediate = _receive(child.stderr.fileno(), 1)
+                    (snapshot,) = _frames(intermediate)
+                    assert snapshot.stage == "executing"
+                    assert (
+                        snapshot.local is not None
+                        and snapshot.local.completed_tasks == 3
+                    )
+                    assert child.poll() is None
+                    assert not select.select([child.stdout], [], [], 0)[0]
+                    early += intermediate
+                    (tmp_path / "release-2").touch()
+                stdout, stderr = child.communicate(
+                    input=None if bulk else b"g", timeout=30
+                )
             finally:
                 if child.poll() is None:
                     child.kill()
@@ -143,17 +197,10 @@ def test_installed_decisions_live_progress(tmp_path: Path, stderr_mode: str) -> 
     envelope = ControlEnvelope.model_validate_json(stdout)
     assert envelope.command == "run" and envelope.status == "ok"
     assert envelope.error is None and envelope.run_status == "completed"
-    assert envelope.run_id is not None
-    status = get_run(envelope.run_id, store=store)
-    assert envelope.artifacts == status.artifacts.model_dump()
-    assert envelope.data == {
-        **status.model_dump(
-            mode="json", exclude={"schema_version", "run_id", "run_status", "artifacts"}
-        ),
-        "retry_operation_id": None,
-    }
-    assert status.requests == status.attempts == 1 and status.results == 3
-    assert len((tmp_path / "forwarding.jsonl").read_bytes().splitlines()) == 1
+    _assert_summary(envelope, store)
+    assert envelope.data["requests"] == envelope.data["attempts"] == requests
+    assert envelope.data["results"] == requests * 3
+    assert len((tmp_path / "forwarding.jsonl").read_bytes().splitlines()) == requests
     origin = Path((tmp_path / "import-origin.txt").read_text())
     assert origin == Path(judgmentllm.__file__).resolve()
     direct_url = distribution("judgmentllm").read_text("direct_url.json")
@@ -172,14 +219,29 @@ def test_installed_decisions_live_progress(tmp_path: Path, stderr_mode: str) -> 
         assert [event.stage for event in events] == [
             "preparing",
             "executing",
+            *(["executing"] if bulk else []),
             "settled",
         ]
-        assert all(event.local is None for event in events[:-1])
+        assert events[0].local is None
+        if bulk:
+            for event, (completed, failed) in zip(
+                events[1:-1], [(None, None), (3, 0)], strict=True
+            ):
+                assert event.local is not None
+                assert event.local.model_dump() == {
+                    "planned_tasks": 6,
+                    "planned_requests": 2,
+                    "completed_tasks": completed,
+                    "failed_tasks": failed,
+                    "unresolved_submissions": None,
+                }
+        else:
+            assert events[1].local is None
         assert events[-1].local is not None
         assert events[-1].local.model_dump() == {
-            "planned_tasks": 3,
-            "planned_requests": 1,
-            "completed_tasks": 3,
+            "planned_tasks": requests * 3,
+            "planned_requests": requests,
+            "completed_tasks": requests * 3,
             "failed_tasks": 0,
             "unresolved_submissions": 0,
         }
@@ -187,6 +249,20 @@ def test_installed_decisions_live_progress(tmp_path: Path, stderr_mode: str) -> 
         assert elapsed == sorted(elapsed)
     else:
         assert events == []
+
+
+def _assert_summary(envelope: ControlEnvelope, store: Path) -> None:
+    assert envelope.run_id is not None
+    status = get_run(envelope.run_id, store=store)
+    assert status.executor_active is False
+    assert envelope.run_status == status.run_status
+    assert envelope.artifacts == status.artifacts.model_dump()
+    assert envelope.data == {
+        **status.model_dump(
+            mode="json", exclude={"schema_version", "run_id", "run_status", "artifacts"}
+        ),
+        "retry_operation_id": None,
+    }
 
 
 def _frames(lines: list[bytes]) -> list[LiveProgressEventV1]:
@@ -210,7 +286,7 @@ def _frames(lines: list[bytes]) -> list[LiveProgressEventV1]:
 
 
 def test_progress_option_preserves_quiet_and_other_modes(tmp_path: Path) -> None:
-    spec = spec_for(tmp_path / "inputs", sources=1, maximum=3)
+    spec = _bulk(spec_for(tmp_path / "inputs", sources=1, maximum=3))
     config = tmp_path / "run.json"
     config.write_text(spec.model_dump_json(), encoding="utf-8")
     command = ("run", "--config", str(config), "--store")
@@ -239,61 +315,98 @@ def test_progress_option_preserves_quiet_and_other_modes(tmp_path: Path) -> None
     )
     assert control(receipt)["status"] == "ok" and receipt.stderr == ""
 
-    bulk = spec.model_dump(mode="json", exclude_unset=True)
-    bulk["execution"].update(mode="bulk_live", concurrency=1)
-    config.write_text(json.dumps(bulk), encoding="utf-8")
+    single = _bulk(spec_for(tmp_path / "single-inputs", maximum=None))
+    config.write_text(single.model_dump_json(), encoding="utf-8")
     unsupported = cli(
         tmp_path,
         *command,
-        str(tmp_path / "bulk"),
+        str(tmp_path / "single"),
         "--progress-jsonl",
         filtered=False,
         offline_auth=True,
     )
-    assert control(unsupported)["data"]["results"] == 3
+    data = control(unsupported)["data"]
+    assert data["results"] == data["requests"] == 3
     assert unsupported.stderr and "live_progress" not in unsupported.stderr
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")
-@pytest.mark.parametrize("preparation_fails", [True, False])
+@pytest.mark.parametrize(
+    "bulk,stop_before", [(False, None), (False, 1), (True, 1), (True, 0)]
+)
 def test_installed_decisions_progress_preserves_non_success(
-    tmp_path: Path, preparation_fails: bool
+    tmp_path: Path, bulk: bool, stop_before: int | None
 ) -> None:
     inputs = tmp_path / "inputs"
     spec = spec_for(inputs, sources=2, maximum=3)
+    if bulk:
+        spec = _bulk(spec)
     config = tmp_path / "run.json"
     config.write_text(spec.model_dump_json(), encoding="utf-8")
-    if preparation_fails:
+    if stop_before is None:
         (inputs / "responses.jsonl").write_text('{"text":"private-invalid"}\n')
+    store = tmp_path / "store"
     result = cli(
         tmp_path,
         "run",
         "--config",
         str(config),
         "--store",
-        str(tmp_path / "store"),
+        str(store),
         "--progress-jsonl",
-        filtered=False,
+        filtered=bulk,
         offline_auth=True,
-        stop_before_ordinal=1,
+        stop_before_ordinal=stop_before,
     )
     assert len(result.stdout.splitlines()) == 1
     envelope = ControlEnvelope.model_validate_json(result.stdout)
     events = _frames(result.stderr.encode().splitlines(keepends=True))
     forwarded = tmp_path / "forwarding.jsonl"
-    if preparation_fails:
+    if stop_before is None:
         assert result.returncode == 1 and envelope.status == "error"
         assert envelope.error is not None and envelope.error.category == "execution"
         assert [event.stage for event in events] == ["preparing", "failed"]
         assert events[-1].local is None and not forwarded.exists()
+        return
+
+    _assert_summary(envelope, store)
+    assert envelope.error is not None
+    if stop_before == 0:
+        assert result.returncode == 1 and envelope.status == "error"
+        assert envelope.error.category == "execution"
+        assert [event.stage for event in events] == ["preparing", "executing", "failed"]
+        assert not forwarded.exists()
+        completed = failed = 0
     else:
         assert result.returncode == 3 and envelope.status == "partial"
+        assert envelope.error.category == "partial_completion"
         assert [event.stage for event in events] == [
             "preparing",
             "executing",
+            *(["executing"] if bulk else []),
             "partial",
         ]
-        assert events[-1].local is not None
-        assert events[-1].local.planned_tasks == 6
-        assert events[-1].local.completed_tasks == envelope.data["completed_tasks"] == 3
+        completed, failed = (2, 1) if bulk else (3, 0)
+        if bulk:
+            snapshot = events[-2].local
+            assert snapshot is not None
+            assert (
+                snapshot.completed_tasks == completed
+                and snapshot.failed_tasks == failed
+            )
         assert len(forwarded.read_bytes().splitlines()) == 1
+
+    assert envelope.data["results"] == stop_before * 3
+    assert envelope.data["successful_results"] == completed
+    assert envelope.data["unsuccessful_results"] == failed
+    assert envelope.data["pending_tasks"] == 6 - completed - failed
+    assert events[-1].local is not None
+    expected = {
+        "planned_tasks": 6,
+        "planned_requests": 2,
+        "completed_tasks": completed,
+        "failed_tasks": failed,
+        "unresolved_submissions": 0,
+    }
+    assert events[-1].local.model_dump() == expected
+    assert {field: envelope.data[field] for field in expected} == expected
