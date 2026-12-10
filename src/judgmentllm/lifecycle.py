@@ -1381,7 +1381,7 @@ def prepare_grouped_decisions(
     store: str | Path,
     preparation_identity: str | None = None,
 ) -> RunStatus:
-    """Seal a grouped V4 rubric or supported OpenAI comparative run locally."""
+    """Seal an eligible V4 rubric or OpenAI comparative run locally."""
     from judgmentllm.preparation.decisions import prepare_decisions_run
 
     root = Path(store).resolve()
@@ -1533,7 +1533,7 @@ async def aresume_run(
                 sealed.bound_start_identity_sha256 is not None
                 and _preparation_seal is None
             ):
-                if not sealed.public_grouped_rubric_start:
+                if not sealed.public_bound_rubric_start:
                     raise LifecycleError(
                         "validation",
                         "use runs start with the original preparation seal",
@@ -1739,7 +1739,7 @@ def export_run_provenance(
 
 
 def publish_decisions_results(run_id: str, *, store: Path) -> DecisionsHandoffReportV1:
-    """Publish a settled original grouped rubric result cut and its usage evidence."""
+    """Publish a settled original OpenAI rubric cut and its usage evidence."""
     with _errors(run_id, store):
         return publish_decisions_handoff(run_id, store=store)
 

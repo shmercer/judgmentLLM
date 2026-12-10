@@ -476,7 +476,7 @@ def runs_prepare(
     ] = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Prepare grouped V4 rubric scoring or OpenAI pair presentations offline."""
+    """Prepare eligible V4 Decisions rubric or grouped OpenAI pair scoring offline."""
     perform(
         lambda: prepare_grouped_decisions(
             config, run_id=run, store=store, preparation_identity=preparation_identity
@@ -523,12 +523,12 @@ def runs_start(
     preparation_seal: Annotated[
         str | None,
         typer.Option(
-            help="Check the original source_manifest_sha256. Optional for OpenAI grouped rubric runs."
+            help="Check the original source_manifest_sha256. Optional for OpenAI rubric runs."
         ),
     ] = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Start or recover an eligible grouped preparation in its original store."""
+    """Start or recover an eligible Decisions preparation in its original store."""
     perform(
         lambda: start_grouped_decisions(
             run, store=store, preparation_seal=preparation_seal, progress=progress
@@ -638,7 +638,7 @@ def results_publish_decisions(
     store: Annotated[Path, typer.Option(help="Original local run store.")],
     json_output: JsonOption = False,
 ) -> None:
-    """Publish a settled grouped OpenAI Decisions rubric result and usage cut offline."""
+    """Publish a settled OpenAI Decisions rubric result and usage cut offline."""
     perform(lambda: publish_decisions_results(run, store=store))
 
 

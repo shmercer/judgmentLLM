@@ -55,16 +55,17 @@ uses `examples/mock-pairwise.yaml`. See the [scale guide](scale-qualification.md
 for local storage and separate benchmark commands. These examples use synthetic
 inputs and the mock adapter. Phase5A OpenAI examples are documented separately in the [OpenAI guide](openai.md).
 
-For grouped OpenAI Decisions rubric scoring, call
+For OpenAI Decisions rubric scoring, call
 `judgmentllm.lifecycle.prepare_grouped_decisions(config, run_id=..., store=...)`
-to seal a local live or managed bulk-live run. Call
+to seal a local live or managed bulk-live run. The file's
+`execution.request_grouping.mode` selects `auto` or explicit `single`. Call
 `start_grouped_decisions(run_id, store=...)` or
 `resume_run(run_id, store=...)` to execute eligible attempts with the
 configured OpenAI credential. Start accepts an optional
 `preparation_seal` for an exact comparison with the original committed seal.
 The file-backed preparation can also take a caller-saved
 `preparation_identity` for proof of a lost prepare reply. See the
-[grouped rubric CLI contract](cli-spec.md#grouped-decisions-rubric-preparation).
+[rubric CLI contract](cli-spec.md#grouped-decisions-rubric-preparation).
 
 The top-level `judgmentllm` package and `judgmentllm.lifecycle` expose:
 

@@ -18,12 +18,17 @@ which prepare invocation committed after a lost reply. These are local
 identity checks. Execution needs the ordinary configured OpenAI credential
 and does not require an issuer, consent file or interactive confirmation.
 
+The same bound rubric workflow accepts explicit single-question scoring in
+`live` and `bulk_live`. On Linux with the existing handoff filesystem support,
+the original store can publish and reopen a pinned settled result and usage cut.
+[Preparation and handoff commands](cli-spec.md#grouped-decisions-rubric-preparation)
+
 ## Execution gates by route
 
 | Route | Current public boundary |
 | --- | --- |
 | Ordinary generative live and managed bulk-live | `run` and eligible `resume` use the configured credential on supported V3 routes. Route, SDK, model feature, tier, cache and schema checks still apply. Evidence for a particular native feature remains a capability requirement. |
-| OpenAI Decisions V4 | Ordinary `run` supports single and grouped requests in live and managed bulk-live. Prepared grouped rubric runs use `runs start` or eligible `resume`. The existing bound grouped comparative workflow uses its exact caller-supplied seal. Decisions native Batch and unverified options such as strict context admission remain unsupported. |
+| OpenAI Decisions V4 | Ordinary `run` supports single and grouped requests in live and managed bulk-live. Prepared rubric runs in either grouping mode use `runs start` or eligible `resume`. The existing bound grouped comparative workflow uses its exact caller-supplied seal. Decisions native Batch and unverified options such as strict context admission remain unsupported. |
 | Gemini Developer Decisions and TypeSafe Jev | Ordinary live and managed bulk-live use each route's existing capabilities. Bound grouped rubric preparation still ends at local inspection. |
 | Managed bulk-live limits | The optional `requests_per_minute` cap is enforced against durable physical sends, including across restart. Production token limits fail closed without a supported token bound. OpenAI Decisions reports provider usage when available and has no enforceable monetary cap. |
 | Generic OpenAI generative Batch V13 | Supported Responses and Chat Completions configurations already expose public submit and eligible resume. The uploaded bytes, original job and result-source roles govern recovery. Explicit-cache Batch remote controls remain unsupported. |

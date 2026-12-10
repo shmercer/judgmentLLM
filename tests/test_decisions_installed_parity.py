@@ -420,7 +420,7 @@ def _original_study(
             provider=provider,
             endpoint=endpoint,
             model=model,
-            execution={"concurrency": 1},
+            execution={"concurrency": 1, "request_grouping": {"mode": "single"}},
         )
     )
     traits = [trait.trait_id for trait in rubric.traits]
@@ -510,6 +510,7 @@ def test_original_study_decisions_scores(
         traits
     )
     keyed_questions: list[list[str]] = []
+    openai_questions: list[list[dict[str, Any]]] = []
     for condition, config, sizes in (
         ("single", spec, [1] * 12),
         ("grouped", _grouped(spec, 12), [12]),
@@ -520,15 +521,16 @@ def test_original_study_decisions_scores(
             root,
             console=True,
             study_probabilities=study_probabilities,
-            prepared_command="resume"
-            if provider == "openai" and condition == "grouped"
-            else None,
+            prepared_command="resume" if provider == "openai" else None,
         )
         assert forwards == len(sizes)
-        trait_by_key = _check_study_wire(
-            _rows(root / "wire.jsonl"), config, essay["text"], context, sizes
-        )
+        wire = _rows(root / "wire.jsonl")
+        trait_by_key = _check_study_wire(wire, config, essay["text"], context, sizes)
         keyed_questions.append(list(trait_by_key))
+        if provider == "openai":
+            openai_questions.append(
+                [question for call in wire for question in call["body"]["questions"]]
+            )
 
         store = root / "store"
         export = export_run_results(run_id, store=store)
@@ -589,6 +591,70 @@ def test_original_study_decisions_scores(
         )
         assert bundle.totals.input_tokens == 120 * forwards
     assert keyed_questions[0] == keyed_questions[1]
+    if provider == "openai":
+        assert openai_questions[0] == openai_questions[1]
+
+
+def _open_study_handoff(
+    root: Path, run_id: str, store: Path, env: dict[str, str]
+) -> dict[str, Any]:
+    def call(
+        command: str, *options: str, at: Path = store
+    ) -> subprocess.CompletedProcess[str]:
+        scope = ["--run", run_id, "--store", str(at), "--json"]
+        return _launch_offline(
+            root, [_console(), "results", command, *scope, *options], env
+        )
+
+    def handoff(command: str, *options: str) -> dict[str, Any]:
+        result = call(command, *options)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        control = json.loads(result.stdout)
+        assert (
+            control["schema_version"] == 1
+            and control["command"] == f"results {command}"
+        )
+        assert control["run_id"] == run_id == "001"
+        return control
+
+    copy = root / "copied-store"
+    shutil.copytree(store, copy)
+    rejected = call("publish-decisions", at=copy)
+    assert rejected.returncode == 1 and json.loads(rejected.stdout)["artifacts"] == {}
+    published = handoff("publish-decisions")
+    assert published["data"]["handoff_version"] == 1
+    pin = published["data"]["handoff_sha256"]
+    before = {path: path.read_bytes() for path in store.rglob("*") if path.is_file()}
+    reopened = handoff("open-decisions", "--handoff-sha256", pin)
+    assert reopened == {**published, "command": "results open-decisions"}
+    assert before == {
+        path: path.read_bytes() for path in store.rglob("*") if path.is_file()
+    }
+    receipt_path = Path(reopened["artifacts"]["handoff"])
+    receipt_bytes = receipt_path.read_bytes()
+    assert sha256(receipt_bytes).hexdigest() == pin
+    receipt = json.loads(receipt_bytes)
+    directory = receipt_path.parents[2]
+
+    def verified_file(descriptor: dict[str, Any]) -> Path:
+        path = directory / descriptor["relative_path"]
+        raw = path.read_bytes()
+        assert len(raw) == descriptor["byte_length"]
+        assert sha256(raw).hexdigest() == descriptor["sha256"]
+        return path
+
+    provenance_path = verified_file(receipt["provenance_manifest"])
+    manifest = json.loads(provenance_path.read_bytes())
+    assert receipt["source_manifest_sha256"] == manifest["source_manifest_sha256"]
+    assert receipt["result_high_water_mark"] == manifest["result_high_water_mark"] == 12
+    for file in manifest["files"]:
+        if file["name"] in {"questions.jsonl", "physical.jsonl"}:
+            verified_file(file["artifact"])
+    return {
+        "handoff_sha256": pin,
+        "provenance": {"run_directory": str(directory), "manifest": manifest},
+        "canonical": {"files": [{"path": str(verified_file(receipt["results"]))}]},
+    }
 
 
 @pytest.mark.r_interop
@@ -627,9 +693,7 @@ def test_original_study_bulk_live_evidence_in_r(
             root,
             console=True,
             study_probabilities=probabilities,
-            prepared_command="start"
-            if provider == "openai" and name == "grouped"
-            else None,
+            prepared_command="start" if provider == "openai" else None,
         )
         assert forwards == len(sizes)
         wire_members = _check_study_wire(
@@ -637,12 +701,23 @@ def test_original_study_bulk_live_evidence_in_r(
         )
         scope = ["--run", run_id, "--store", str(root / "store"), "--json"]
         env, forward_log = _sdk_fixture(provider, root)
+        if provider == "openai":
+            env.pop("OPENAI_API_KEY")
+            env["DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP"] = "1"
         before = forward_log.read_bytes()
+        if provider == "openai" and name == "single" and sys.platform == "linux":
+            report["runs"][name] = _open_study_handoff(
+                root, run_id, root / "store", env
+            ) | {"wire_keys": list(wire_members)}
+            assert forward_log.read_bytes() == before
+            assert not (root / "unexpected-credential-lookup").exists()
+            continue
         provenance = _launch_offline(
             root, [_console(), "results", "provenance", *scope], env
         )
         assert provenance.returncode == 0, (provenance.stdout, provenance.stderr)
         bundle = json.loads(provenance.stdout)["data"]
+        bundle["run_directory"] = str(Path(bundle["manifest_path"]).parents[1])
         cut = str(bundle["manifest"]["result_high_water_mark"])
         canonical = _launch_offline(
             root,

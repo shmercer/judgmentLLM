@@ -36,7 +36,7 @@ read_jsonl <- function(path) {
 read_evidence <- function(run, sizes) {
   provenance <- field(run, "provenance")
   manifest <- field(provenance, "manifest")
-  root <- dirname(dirname(field(provenance, "manifest_path")))
+  root <- field(provenance, "run_directory")
   companion <- function(name) {
     entry <- Filter(function(file) identical(field(file, "name"), name), field(manifest, "files"))[[1]]
     rows <- read_jsonl(file.path(root, field(field(entry, "artifact"), "relative_path")))
@@ -62,6 +62,12 @@ read_evidence <- function(run, sizes) {
   members <- vapply(questions, attempt_id, "")
   stopifnot(!anyDuplicated(attempts), setequal(attempts, members),
             identical(as.integer(table(factor(members, levels = attempts))), sizes))
+  if (provider == "openai") {
+    for (key in c("request_uid", "submission_id")) {
+      stopifnot(!anyDuplicated(vapply(physical, function(p) field(field(p, "identity"), key), "")))
+    }
+    stopifnot(!anyDuplicated(vapply(physical, field, "", "observation_id")))
+  }
   names(physical) <- attempts
   tasks <- vapply(questions, function(q) field(field(q, "question"), "task_id"), "")
   stopifnot(!anyDuplicated(tasks), setequal(tasks, vapply(rows, field, "", "task_id")))
