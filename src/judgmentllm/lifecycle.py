@@ -1044,6 +1044,7 @@ async def _arun(
     mode: Literal["live", "bulk_live"] | None,
     on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
     live_progress: LiveProgressReporter | None = None,
+    grouped_progress_only: bool = False,
 ) -> RunSummary:
     """Execute in this process until drained; cancellation preserves durable work."""
     with _errors():
@@ -1063,8 +1064,8 @@ async def _arun(
             and (spec.provider, spec.endpoint, spec.task_kind)
             == ("openai", "decisions", "rubric")
             and (
-                selected_mode == "live"
-                or spec.execution.request_grouping.mode == "auto"
+                spec.execution.request_grouping.mode == "auto"
+                or (selected_mode == "live" and not grouped_progress_only)
             )
         ):
             live_progress = None
@@ -1310,6 +1311,7 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
     mock: MockExecutionOptions | None,
     on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
     progress_jsonl: LiveProgress | None = None,
+    grouped_progress_only: bool = False,
 ) -> RunSummary:
     reporter = LiveProgressReporter(progress_jsonl) if progress_jsonl else None
     try:
@@ -1322,6 +1324,7 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
                 mode=None,
                 on_mode=on_mode,
                 live_progress=reporter,
+                grouped_progress_only=grouped_progress_only,
             )
         )
     except KeyboardInterrupt:

@@ -525,8 +525,11 @@ exit 3. Plain `--json` still returns the standard run summary. Use the store
 selected for the invocation together with the returned `run_id` for subsequent
 status or export. Status describes the store at the time of inspection.
 
-Receipt mode suppresses application progress, warning and diagnostic records on
-stderr. Command errors carry a fixed message, category and retryability on
+Receipt mode keeps stderr quiet by default. The explicit
+[`--progress-jsonl` opt-in](#decisions-live-progress) can add advisory frames
+for grouped OpenAI Decisions rubric runs on a POSIX stderr pipe. Receipt mode
+always suppresses ordinary lifecycle, warning and diagnostic records.
+Command errors carry a fixed message, category and retryability on
 stdout. A failure before a valid original summary is available has null state
 and counts and retains the original generated run ID if observed. A malformed
 summary produces exit 1 with category `internal`. Argument parsing and help
@@ -1091,10 +1094,23 @@ Use `judgmentllm run --config FILE --store STORE --json --progress-jsonl`
 for ordinary V4 OpenAI Decisions rubric execution in `live` mode or in
 `bulk_live` with automatic request grouping. The option uses the same
 [bounded POSIX stderr pipe](#batch-collection-progress)
-as Batch progress. Other execution routes, scoring receipts, Windows, and
-direct stderr redirection keep their existing output. Ordinary diagnostic and
-coarse lifecycle records retain their existing format. The final stdout
-envelope and process exit remain authoritative.
+as Batch progress. Ordinary diagnostic and coarse lifecycle records retain
+their existing format. Other execution routes, Windows, and direct stderr
+redirection emit no advisory frames.
+
+Add `--scoring-receipt` to select the closed stdout receipt alongside the
+same advisory frames. With both options, the frames require
+`execution.request_grouping.mode: auto` in either `live` or `bulk_live`.
+The stdout receipt and exit status remain authoritative for the outcome and
+original run identity even if the stderr pipe closes or drops frames.
+
+Probe the same executable with `judgmentllm --capabilities`. This offline
+command exits 0 and writes one JSON array of protocol identifiers to stdout.
+The identifier `openai-decisions-grouped-rubric-scoring-receipt-progress-v1`
+advertises this combination on POSIX. This build returns an empty array on
+Windows. Clients should require a successful JSON probe containing the exact
+identifier before enabling the combination. Package versions and the
+presence of both flags in help are insufficient to detect it.
 
 Every `live_progress` frame is an ASCII JSON object followed by LF, at most
 512 bytes total. It has exactly six fields.
