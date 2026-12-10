@@ -16,6 +16,7 @@ from judgmentllm.cli_controls import (
     _AuthStatusReport,  # pyright: ignore[reportPrivateUsage]
     diagnostic,
     fail,
+    live_progress,
     perform,
     present_auth_status,
     progress,
@@ -336,10 +337,20 @@ def run_command(
             "--scoring-receipt", help="Use the closed scoring receipt view with --json."
         ),
     ] = False,
+    progress_jsonl: Annotated[
+        bool,
+        typer.Option(
+            "--progress-jsonl",
+            help="Stream bounded OpenAI Decisions rubric live progress on POSIX stderr (requires --json).",
+        ),
+    ] = False,
 ) -> None:
     """Run live or managed bulk-live. Production bulk-live supports requests_per_minute only."""
     if scoring_receipt and not json_output:
         fail("usage", "--scoring-receipt requires --json.")
+        return
+    if progress_jsonl and not json_output:
+        fail("usage", "--progress-jsonl requires --json.")
         return
     on_mode = select_scoring_receipt() if scoring_receipt else None
     perform(
@@ -351,6 +362,9 @@ def run_command(
                 mock_ledger, mock_fixture, mock_no_retrieval, mock_no_reconciliation
             ),
             on_mode=on_mode,
+            progress_jsonl=live_progress
+            if progress_jsonl and not scoring_receipt
+            else None,
         ),
         processing=True,
     )

@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -109,6 +110,9 @@ def respond(request: httpx2.Request) -> httpx2.Response:
         answers.append(answer)
     if os.environ.get("DECISIONS_FIXTURE_FILTER") == "1":
         answers.insert(1, {"name": CANARY, "type": "refusal"})
+    if os.environ.get("DECISIONS_FIXTURE_GATE_RESPONSE") == "1":
+        if sys.stdin.buffer.read(1) != b"g":
+            raise AssertionError("Missing parent release for synthetic response")
     return httpx2.Response(
         200,
         json=dict(

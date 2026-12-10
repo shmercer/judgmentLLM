@@ -143,6 +143,36 @@ class BatchProgressEventV1(VersionedModel):
 BatchProgress = Callable[[BatchProgressEventV1], None]
 
 
+class LiveProgressCountsV1(PublicModel):
+    """Counts from the final persisted live run summary."""
+
+    planned_tasks: ProgressCount | None
+    planned_requests: ProgressCount | None
+    completed_tasks: ProgressCount | None
+    failed_tasks: ProgressCount | None
+    unresolved_submissions: ProgressCount | None
+
+
+LiveProgressStage = Literal[
+    "preparing", "executing", "settled", "partial", "failed", "interrupted"
+]
+
+
+class LiveProgressEventV1(VersionedModel):
+    """Bounded, advisory live progress frame, scoped to one invocation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    event: Literal["live_progress"] = "live_progress"
+    mode: Literal["live"] = "live"
+    stage: LiveProgressStage
+    elapsed_seconds: ProgressCount
+    local: LiveProgressCountsV1 | None
+
+
+LiveProgress = Callable[[LiveProgressEventV1], None]
+
+
 class InputValidationReport(ExecutionModel):
     """Complete input validation with bounded, safe issue reporting."""
 

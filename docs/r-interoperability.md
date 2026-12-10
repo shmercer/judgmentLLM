@@ -936,6 +936,17 @@ durable recovery information.
 Use `prepared` to display locally sealed preparation. Provider dispatch is
 a separate invocation. Collect-only consumers may ignore the new mode.
 
+`run --json --progress-jsonl` also uses this framing for ordinary OpenAI
+Decisions rubric live execution. Recognize `event == "live_progress"` and
+`mode == "live"`, then validate the [live fields and stages](cli-spec.md#decisions-live-progress).
+Use `executing` to show entry to local execution after durable preparation.
+Use the final stdout envelope and exit for the outcome and original run
+identity. Scoring receipt invocations keep stderr quiet.
+
+Stderr must be a POSIX pipe for these advisory frames. A launcher can expose
+a socket pair as captured stderr. If it does, route stderr through a POSIX
+pipe and keep stdout and the command's exit status separate.
+
 Read bounded chunks and keep at most 511 bytes of a candidate line before
 its LF. Discard overlong lines through their delimiter, and ignore malformed,
 unknown or other event types for progress rendering. Render from the validated

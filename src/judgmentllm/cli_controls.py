@@ -27,7 +27,12 @@ from judgmentllm._auth import (
 )
 from judgmentllm.auth import CredentialStatus, CredentialStatusV2
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.lifecycle_models import BatchProgressEventV1, ErrorCategory, RunSummary
+from judgmentllm.lifecycle_models import (
+    BatchProgressEventV1,
+    ErrorCategory,
+    LiveProgressEventV1,
+    RunSummary,
+)
 from judgmentllm.models import StrictModel, VersionedModel
 from judgmentllm.persistence.models import RunState
 from judgmentllm.scoring_control import (
@@ -238,7 +243,14 @@ def batch_progress(event: BatchProgressEventV1) -> None:
     _write_machine_stderr(event)
 
 
-def _stderr_frame(record: Diagnostic | BatchProgressEventV1) -> bytes:
+def live_progress(event: LiveProgressEventV1) -> None:
+    """Best-effort live progress on the same bounded stderr channel as Batch."""
+    _write_machine_stderr(event)
+
+
+def _stderr_frame(
+    record: Diagnostic | BatchProgressEventV1 | LiveProgressEventV1,
+) -> bytes:
     if isinstance(record, Diagnostic):
         line = json.dumps(
             record.model_dump(mode="json"), ensure_ascii=True, separators=(",", ":")
@@ -248,12 +260,14 @@ def _stderr_frame(record: Diagnostic | BatchProgressEventV1) -> bytes:
     return (line + "\n").encode("ascii")
 
 
-def _write_machine_stderr(record: Diagnostic | BatchProgressEventV1) -> None:
+def _write_machine_stderr(
+    record: Diagnostic | BatchProgressEventV1 | LiveProgressEventV1,
+) -> None:
     """Keep stderr pressure and write errors out of the machine control result."""
     stream = sys.stderr
     if stream is None or stream.closed:
         return
-    progress = isinstance(record, BatchProgressEventV1)
+    progress = not isinstance(record, Diagnostic)
     frame = _stderr_frame(record)
     if progress and len(frame) > 512:
         return
