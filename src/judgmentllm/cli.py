@@ -660,7 +660,7 @@ def results_publish_decisions(
     store: Annotated[Path, typer.Option(help="Original local run store.")],
     json_output: JsonOption = False,
 ) -> None:
-    """Publish a settled OpenAI Decisions rubric result and usage cut offline."""
+    """Publish a comparative V5 or settled OpenAI Decisions rubric cut offline."""
     perform(lambda: publish_decisions_results(run, store=store))
 
 

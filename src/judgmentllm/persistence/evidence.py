@@ -27,7 +27,7 @@ from judgmentllm.evidence.reasoning import (
 )
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -448,7 +448,9 @@ def _reference(submission_id: str) -> str:
 
 def _read(store: ArtifactStore, path: str, model: type[ModelT]) -> ModelT | None:
     try:
-        with store.reference_path(path).open("rb") as stream:
+        with open_regular_file(
+            store.reference_path(path), max_bytes=_MAX_RECEIPT_BYTES
+        ) as stream:
             data = stream.read(_MAX_RECEIPT_BYTES + 1)
     except FileNotFoundError:
         return None
@@ -630,7 +632,9 @@ def prepare_evidence_commit(
         )
     receipt = parse_evidence_receipt(canonical_bytes(receipt))
     identity = receipt.identity
-    store = ArtifactStore(repository.run_directory(identity.run_id), create=False)
+    store = ArtifactStore(
+        repository.run_directory(identity.run_id), create=False, bounded_reads=True
+    )
     published = read_evidence_receipt(store, identity.submission_id)
     if published != receipt:
         raise IntegrityError("published evidence receipt does not match")
@@ -816,7 +820,9 @@ def get_evidence_for_submission(
     ).fetchone()
     if row is None:
         return None
-    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
     receipt = read_evidence_receipt(store, submission_id)
     if (
         receipt is None
@@ -975,7 +981,9 @@ def usage_revision_history(
                         source_version=row["source_version"],
                     )
                     store = ArtifactStore(
-                        repository.run_directory(run_id), create=False
+                        repository.run_directory(run_id),
+                        create=False,
+                        bounded_reads=True,
                     )
                     if (
                         _read(

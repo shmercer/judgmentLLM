@@ -150,14 +150,22 @@ judgmentllm results open-decisions --run RUN --store STORE --handoff-sha256 SHA2
 ```
 
 Pass the string run ID and original store from the scoring handle. Publication
-is an explicit offline export for settled OpenAI Decisions V4 rubric runs in
+is an explicit offline export. For a sealed V4 comparative Decisions run with
+explicit pair presentations, it publishes the current V5 occurrence and
+provenance bundle together with canonical JSONL at that bundle's result
+high-water mark. It supports zero-result, partial and complete cuts. The full
+sealed occurrence schedule is present in each cut. Save the returned digest
+alongside the original run ID, store and executable manifest seal. It selects
+the same cut even after the run advances.
+
+Rubric publication accepts settled OpenAI Decisions V4 rubric runs in
 `live` or `bulk_live`. It accepts automatic grouping and explicit single
 grouping sealed by `runs prepare` in the original store. It requires a
 normalized result for every original question and one physical row per original request.
 Unsuccessful results, including invalid ordered answers, are retained. A run
 with unresolved sends or missing original results is ineligible.
 
-Publication uses the existing Decisions provenance V2 and canonical JSONL
+Rubric publication uses the existing Decisions provenance V2 and canonical JSONL
 exporters. It checks the physical and question rows against the sealed original
 transport commitments within the provenance read snapshot. It selects the result
 high-water mark from that cut and verifies the question links to the normalized
@@ -168,13 +176,14 @@ run's execution records.
 
 On success, save `data.handoff_sha256` alongside the run handle. Both commands
 return a version-1 control envelope with the run ID, null `run_status`,
-`data.handoff_version: 1`, and the single `artifacts.handoff` file path. This
-control response contains no assessment or physical rows. Reopen uses the
-saved digest and original store, verifies the referenced files locally, and
-does not open SQLite or publish anything. Any verification failure returns an
-error without file paths. This command is available on Linux with procfs and
+`data.handoff_version` (2 for comparative V5, 1 for rubric V2), and the single
+`artifacts.handoff` file path. Reopen uses the saved digest and original store,
+verifies the referenced files locally, and works on a read-only store without
+opening SQLite or publishing anything. A verification error returns no artifact
+paths. The handoff commands are available on Linux with procfs and
 store/registry file creation identity, including ext4.
-[Receipt and limits](data-contracts.md#grouped-decisions-result-handoff-v1)
+[Rubric receipt and limits](data-contracts.md#grouped-decisions-result-handoff-v1) ·
+[Comparative receipt](data-contracts.md#comparative-decisions-result-handoff-v2)
 
 ## Offline prepared-request preview
 

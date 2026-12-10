@@ -14,7 +14,7 @@ from typing import Literal, cast
 from pydantic import Field, field_validator, model_validator
 
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -321,7 +321,7 @@ def read_acknowledgment(
     """Read verified immutable acknowledged identities for conservative recovery."""
     path = store.reference_path(_acknowledgment_path(submission_id))
     try:
-        with path.open("rb") as stream:
+        with open_regular_file(path, max_bytes=65536) as stream:
             encoded = stream.read(65537)
     except FileNotFoundError:
         return None
@@ -388,7 +388,7 @@ def read_receipt(store: ArtifactStore, submission_id: str) -> ResponseReceipt | 
     """Verify an existing named receipt and retained bytes; absent means absent."""
     path = store.reference_path(_relative_path(submission_id))
     try:
-        with path.open("rb") as stream:
+        with open_regular_file(path, max_bytes=65536) as stream:
             # Metadata is intentionally bounded, including when a sidecar was
             # corrupted. No response bytes occur inside this representation.
             encoded = stream.read(65537)

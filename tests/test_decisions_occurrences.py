@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import builtins
+import io
 import json
+import os
 import subprocess
-from collections.abc import Generator
+import sys
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fixture_artifacts import snapshot
 from test_bulk_live_sdk import _console  # pyright: ignore[reportPrivateUsage]
 from test_decisions_contracts import pair_spec, presentation
 from test_decisions_lifecycle import native_spec
 from test_decisions_processes import run_child
+from typer.testing import CliRunner
 
+from judgmentllm.cli import app
+from judgmentllm.decisions import provenance
+from judgmentllm.execution import execute_run
+from judgmentllm.execution.exports import export_run
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
 from judgmentllm.persistence.presentations import iter_presentations
@@ -26,8 +36,10 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     parse_executable_manifest,
 )
+from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
 
 _PROVENANCE = ("results", "provenance", "--run", "001")
+_PUBLISH = ("results", "publish-decisions", "--run", "001")
 _ORIGINAL = ["001", "002"]
 
 
@@ -242,6 +254,327 @@ def _check_cuts(root: Path, capture: str) -> tuple[Path, Path, Path]:
 
 def test_installed_decisions_occurrence_cuts(tmp_path: Path) -> None:
     _check_cuts(tmp_path, "full")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+@pytest.mark.parametrize("cache", ["current", "occurrences", "physical"])
+def test_fresh_comparative_handoff_checks_cached_companions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache: str
+) -> None:
+    _prepare(tmp_path, "minimal")
+    store = tmp_path / "store"
+    occurrences = provenance._occurrence_rows  # pyright: ignore[reportPrivateUsage]
+    physical = provenance.physical_rows
+
+    def reversed_schedule(
+        repository: Repository,
+        manifest: ExecutableRunManifestV8,
+        artifacts: ArtifactStore,
+    ) -> Iterator[provenance.DecisionsOccurrenceV1]:
+        yield from reversed(list(occurrences(repository, manifest, artifacts)))
+
+    def different_physical_state(
+        repository: Repository,
+        manifest: ExecutableRunManifestV8,
+        usage_high: int,
+        *,
+        event_cut: int | None = None,
+    ) -> Iterator[provenance.PhysicalProvenanceV1]:
+        rows = physical(repository, manifest, usage_high, event_cut=event_cut)
+        yield next(rows).model_copy(update={"state": "resolved"})
+        yield from rows
+
+    # The fixture publisher sees a different projection at the same cursor.
+    # Reordering or changing a state keeps the companion counts unchanged.
+    with monkeypatch.context() as patch:
+        if cache == "occurrences":
+            patch.setattr(provenance, "_occurrence_rows", reversed_schedule)
+        elif cache == "physical":
+            patch.setattr(provenance, "physical_rows", different_physical_state)
+        cached = provenance.export_decisions_provenance(
+            "001", store=store, include_occurrences=True
+        )
+    reference = Path(cached.manifest_path)
+    original = reference.read_bytes()
+    reply = CliRunner().invoke(app, [*_PUBLISH, "--store", str(store), "--json"])
+    envelope = json.loads(reply.stdout)
+    if cache == "current":
+        assert reply.exit_code == 0, reply.output
+        assert envelope["data"]["handoff_version"] == 2
+    else:
+        assert isinstance(reply.exception, SystemExit)
+        assert envelope["error"]["category"] == "execution"
+        assert not envelope.get("artifacts")
+        with Repository(store) as repository:
+            assert (
+                repository.connection.execute(
+                    "SELECT count(*) FROM exports"
+                ).fetchone()[0]
+                == 0
+            )
+    assert reference.read_bytes() == original
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+@pytest.mark.parametrize(
+    "boundary", ["reference", "companion", "export", "metadata_limit", "export_length"]
+)
+def test_comparative_publication_rejects_invalid_files_before_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    _, directory = _prepare(tmp_path, "minimal")
+    store = tmp_path / "store"
+    cached = provenance.export_decisions_provenance(
+        "001", store=store, include_occurrences=True
+    )
+    if boundary == "companion":
+        companion = cached.manifest.files[2].artifact
+        assert companion.relative_path is not None
+        path = directory / companion.relative_path
+    elif boundary in ("export", "export_length"):
+        path = Path(export_run("001", store=store).artifact_path)
+    else:
+        path = Path(cached.manifest_path)
+    path.unlink()
+    if boundary == "metadata_limit":
+        with path.open("wb") as stream:
+            stream.truncate(1_048_577)
+    elif boundary == "export_length":
+        path.write_bytes(b"\n")
+    else:
+        path.mkdir()
+
+    _guard_content_open(monkeypatch, path)
+    reply = CliRunner().invoke(app, [*_PUBLISH, "--store", str(store), "--json"])
+    assert isinstance(reply.exception, SystemExit)
+    envelope = json.loads(reply.stdout)
+    assert envelope["error"]["category"] == "execution"
+    assert not envelope.get("artifacts")
+
+
+def _guard_content_open(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    def guard_open(open_file: Any) -> Any:
+        def guarded(file: Any, *args: Any, **kwargs: Any) -> Any:
+            assert not isinstance(file, (str, Path)) or Path(file) != path, (
+                "publication opened the file before rejecting its metadata"
+            )
+            return open_file(file, *args, **kwargs)
+
+        return guarded
+
+    monkeypatch.setattr(builtins, "open", guard_open(builtins.open))
+    monkeypatch.setattr(io, "open", guard_open(io.open))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "family, location",
+    [
+        ("transports", "reference"),
+        ("transports", "object"),
+        ("transports", "oversized"),
+        ("acknowledgments", "reference"),
+        ("acknowledgments", "object"),
+        ("decisions-outcomes", "reference"),
+        ("decisions-outcomes", "object"),
+        ("evidence", "reference"),
+        ("receipts", "object"),
+    ],
+)
+async def test_republishing_comparative_cut_rejects_unexpected_receipt_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, location: str
+) -> None:
+    _, directory = _prepare(tmp_path, "minimal")
+    store = tmp_path / "store"
+    await execute_run(
+        "001", store=store, adapter=MockDecisionsAdapter(store / "mock-service.sqlite3")
+    )
+    runner = CliRunner()
+    options = ["--store", str(store), "--json"]
+    published = runner.invoke(app, [*_PUBLISH, *options])
+    assert published.exit_code == 0, published.output
+    report = json.loads(published.stdout)
+    assert report["data"]["handoff_version"] == 2
+
+    path = sorted((directory / family).glob("*.json"))[0]
+    if location == "object":
+        digest = sha256(path.read_bytes()).hexdigest()
+        path = directory / "objects" / digest[:2] / digest
+    path.unlink()
+    if location == "oversized":
+        with path.open("wb") as stream:
+            stream.truncate(1_048_577)
+    else:
+        path.mkdir()
+    _guard_content_open(monkeypatch, path)
+
+    failed = runner.invoke(app, [*_PUBLISH, *options])
+    assert failed.exit_code != 0
+    envelope = json.loads(failed.stdout)
+    assert envelope["error"]["category"] == "execution"
+    assert not envelope.get("artifacts")
+
+    reopened = runner.invoke(
+        app,
+        [
+            "results",
+            "open-decisions",
+            "--run",
+            "001",
+            *options,
+            "--handoff-sha256",
+            report["data"]["handoff_sha256"],
+        ],
+    )
+    assert reopened.exit_code == 0, reopened.output
+    assert json.loads(reopened.stdout)["artifacts"] == report["artifacts"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+def test_installed_comparative_handoff_reopens_saved_cuts(tmp_path: Path) -> None:
+    config, directory = _prepare(tmp_path, "minimal")
+    store = tmp_path / "store"
+
+    def publish(mark: int, usage: int) -> tuple[str, dict[str, Any], dict[str, Path]]:
+        report = _console(tmp_path, "results", "publish-decisions", "--run", "001")
+        path = Path(report["artifacts"]["handoff"])
+        digest = report["data"]["handoff_sha256"]
+        receipt = json.loads(path.read_bytes())
+        assert report["data"]["handoff_version"] == receipt["handoff_version"] == 2
+        assert sha256(path.read_bytes()).hexdigest() == digest
+        assert receipt["run_id"] == "001"
+        assert (
+            receipt["source_manifest_sha256"]
+            == sha256((directory / "manifest.json").read_bytes()).hexdigest()
+        )
+        assert receipt["result_high_water_mark"] == receipt["result_rows"] == mark
+        assert receipt["usage_high_water_mark"] == usage
+        bundle_path = directory / receipt["provenance_manifest"]["relative_path"]
+        bundle = json.loads(bundle_path.read_bytes())
+        assert bundle["provenance_manifest_version"] == 5
+        for field in (
+            "bundle_id",
+            "run_id",
+            "source_manifest_sha256",
+            "result_high_water_mark",
+            "usage_high_water_mark",
+            "event_high_water_mark",
+        ):
+            assert receipt[field] == bundle[field]
+        files = {
+            file["name"]: directory / file["artifact"]["relative_path"]
+            for file in bundle["files"]
+        }
+        files["bundle"] = bundle_path
+        files["results"] = directory / receipt["results"]["relative_path"]
+        physical = _lines(files["physical.jsonl"])
+        assert sum(row["selected_usage"] is not None for row in physical) == usage
+        assert len(_lines(files["results"])) == mark
+        return digest, receipt, files
+
+    def reopen(digest: str, run: str = "001", *, ok: bool = True) -> dict[str, Any]:
+        report = _console(
+            tmp_path,
+            "results",
+            "open-decisions",
+            "--run",
+            run,
+            "--handoff-sha256",
+            digest,
+            ok=ok,
+        )
+        if not ok:
+            assert report["status"] == "error" and not report.get("artifacts")
+        return report
+
+    zero, _, zero_files = publish(0, 0)
+    schedule = _check_schedule(zero_files)
+    child = run_child(store, config, "after_result")
+    assert child.returncode == 73, child.stderr
+    partial, partial_receipt, partial_files = publish(2, 1)
+    assert _check_schedule(partial_files) == schedule
+    assert {row["status"] for row in _lines(partial_files["results"])} == {
+        "complete",
+        "refused",
+    }
+
+    resumed = run_child(store, config)
+    assert resumed.returncode == 0, resumed.stderr
+    complete, complete_receipt, complete_files = publish(12, 8)
+    assert _check_schedule(complete_files) == schedule
+    assert len({zero, partial, complete}) == 3
+    assert len((store / "receiver.jsonl").read_bytes().splitlines()) == 8
+
+    artifacts = ArtifactStore(directory, create=False)
+    inconsistent = [
+        {"source_manifest_sha256": "f" * 64},
+        {"run_id": "002"},
+        {"event_high_water_mark": complete_receipt["event_high_water_mark"]},
+        {"provenance_manifest": complete_receipt["provenance_manifest"]},
+        {"results": complete_receipt["results"]},
+    ]
+    invalid = [
+        artifacts.put(
+            canonical_bytes({**partial_receipt, **change}), "application/json"
+        ).sha256
+        for change in inconsistent
+    ]
+    for name in ("run.json", "responses.jsonl", "presentations.jsonl"):
+        (tmp_path / name).unlink()
+    before = snapshot(store)
+    paths = [store, *store.rglob("*")]
+    modes = [path.stat().st_mode for path in paths]
+    try:
+        for path in reversed(paths):
+            path.chmod(0o500 if path.is_dir() else 0o400)
+        if os.geteuid() != 0:
+            assert not os.access(store, os.W_OK)
+        for digest in (zero, partial, complete):
+            report = reopen(digest)
+            assert report["data"]["handoff_sha256"] == digest
+            assert report["data"]["handoff_version"] == 2
+        for digest in (*invalid, "0" * 64):
+            reopen(digest, ok=False)
+        reopen(partial, "002", ok=False)
+        # --bundle-id remains the native Batch selector.
+        _console(
+            tmp_path,
+            *_PROVENANCE,
+            "--bundle-id",
+            partial_receipt["bundle_id"],
+            ok=False,
+        )
+        assert snapshot(store) == before
+    finally:
+        for path, mode in zip(paths, modes, strict=True):
+            path.chmod(mode)
+
+    receipt_path = directory / "objects" / partial[:2] / partial
+    seal = partial_receipt["source_manifest_sha256"]
+    for path in (
+        receipt_path,
+        directory / "manifest.json",
+        directory / "objects" / seal[:2] / seal,
+        *partial_files.values(),
+        directory / "decisions-provenance" / f"{partial_receipt['bundle_id']}.json",
+    ):
+        raw = path.read_bytes()
+        path.write_bytes(raw + b"corrupt")
+        try:
+            reopen(partial, ok=False)
+            assert path.read_bytes() == raw + b"corrupt"
+        finally:
+            path.write_bytes(raw)
+    occurrence_path = partial_files["occurrences.jsonl"]
+    detached = tmp_path / "detached-occurrences.jsonl"
+    occurrence_path.rename(detached)
+    try:
+        reopen(partial, ok=False)
+        assert not occurrence_path.exists()
+    finally:
+        detached.rename(occurrence_path)
+    assert snapshot(store) == before
 
 
 def test_installed_decisions_occurrences_require_explicit_presentations(

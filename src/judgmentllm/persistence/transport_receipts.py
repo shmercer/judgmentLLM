@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from judgmentllm import decisions_types, gemini_types, vertex_types
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import ArtifactIdentity, ArtifactIntegrityError
 
@@ -68,7 +68,7 @@ def read_transport_commitment(
 
     path = store.reference_path(transport_reference(attempt_id))
     try:
-        with path.open("rb") as stream:
+        with open_regular_file(path, max_bytes=_MAX_RECEIPT_BYTES) as stream:
             raw = stream.read(_MAX_RECEIPT_BYTES + 1)
     except FileNotFoundError:
         return None
