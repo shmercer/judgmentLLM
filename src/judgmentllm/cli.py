@@ -1,5 +1,7 @@
 """Offline command-line tools backed by the public library functions."""
 
+import json
+import os
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -66,6 +68,10 @@ app.add_typer(templates_app, name="templates")
 
 _register_batch_commands(app)
 
+_SCORING_RECEIPT_PROGRESS = (
+    "openai-decisions-grouped-rubric-scoring-receipt-progress-v1"
+)
+
 
 @app.callback(invoke_without_command=True)
 def main(
@@ -73,10 +79,21 @@ def main(
     version: Annotated[
         bool, typer.Option("--version", help="Show the package version.", is_eager=True)
     ] = False,
+    capabilities: Annotated[
+        bool,
+        typer.Option(
+            "--capabilities", help="List optional CLI protocol identifiers as JSON."
+        ),
+    ] = False,
 ) -> None:
     """Show package information and available options."""
     if version:
         typer.echo(f"judgmentllm {__version__}")
+        raise typer.Exit()
+    if capabilities:
+        typer.echo(
+            json.dumps([_SCORING_RECEIPT_PROGRESS] if os.name == "posix" else [])
+        )
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
         typer.echo(ctx.get_help())
@@ -341,7 +358,8 @@ def run_command(
         bool,
         typer.Option(
             "--progress-jsonl",
-            help="Stream OpenAI Decisions rubric live and grouped bulk-live progress on POSIX stderr (requires --json).",
+            help="Stream OpenAI Decisions rubric live and grouped bulk-live progress "
+            "on POSIX stderr with --json. Progress with a scoring receipt requires grouping.",
         ),
     ] = False,
 ) -> None:
@@ -363,8 +381,9 @@ def run_command(
             ),
             on_mode=on_mode,
             progress_jsonl=live_progress
-            if progress_jsonl and not scoring_receipt
+            if progress_jsonl and (not scoring_receipt or os.name == "posix")
             else None,
+            grouped_progress_only=scoring_receipt,
         ),
         processing=True,
     )

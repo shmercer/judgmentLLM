@@ -943,7 +943,12 @@ Decisions rubric live and grouped managed bulk-live execution. Recognize
 Use the first `executing` to show entry to local execution after durable
 preparation. Later `executing` frames can update grouped bulk-live counts.
 Use the final stdout envelope and exit for the outcome and original run
-identity. Scoring receipt invocations keep stderr quiet.
+identity. To opt in alongside a scoring receipt, run the same executable with
+`--capabilities` first. On exit 0, require a JSON array containing
+`openai-decisions-grouped-rubric-scoring-receipt-progress-v1` and an ordinary
+V4 OpenAI Decisions rubric configuration with automatic request grouping in
+`live` or `bulk_live`. Then pass both `--scoring-receipt` and
+`--progress-jsonl`. Without the capability, use the quiet receipt invocation.
 
 Stderr must be a POSIX pipe for these advisory frames. A launcher can expose
 a socket pair as captured stderr. If it does, route stderr through a POSIX

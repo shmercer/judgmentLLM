@@ -10,6 +10,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+from pydantic import JsonValue
 from test_batch_progress import fill_pipe
 from test_openai_decisions_processes import HOOK, OFFLINE_LAUNCHER, cli, control
 from test_openai_decisions_sdk import spec_for
@@ -22,6 +23,7 @@ from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
 from judgmentllm.config import RunSpecV4
 from judgmentllm.lifecycle_models import LiveProgressEventV1
+from judgmentllm.scoring_control import ScoringControlEnvelopeV1
 
 
 def _bulk(spec: RunSpecV4, concurrency: int = 1) -> RunSpecV4:
@@ -75,6 +77,7 @@ def test_bulk_progress_counts_commits_when_frames_are_dropped_or_throttled(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")
+@pytest.mark.parametrize("receipt", [False, True], ids=["standard", "receipt"])
 @pytest.mark.parametrize(
     "bulk,stderr_mode",
     [
@@ -86,7 +89,7 @@ def test_bulk_progress_counts_commits_when_frames_are_dropped_or_throttled(
     ],
 )
 def test_installed_decisions_live_progress(
-    tmp_path: Path, bulk: bool, stderr_mode: str
+    tmp_path: Path, bulk: bool, stderr_mode: str, receipt: bool
 ) -> None:
     requests = 2 if bulk else 1
     spec = spec_for(tmp_path / "inputs", sources=requests, maximum=3)
@@ -111,6 +114,7 @@ def test_installed_decisions_live_progress(
         str(store),
         "--json",
         "--progress-jsonl",
+        *(["--scoring-receipt"] if receipt else []),
     ]
     env = {
         "HOME": str(tmp_path),
@@ -136,8 +140,8 @@ def test_installed_decisions_live_progress(
         ) as child:
             try:
                 assert child.stdout is not None and child.stderr is not None
-                # Two coarse lifecycle records and two advisory frames precede execution.
-                early = _receive(child.stderr.fileno(), 4)
+                # Standard output mode also emits two coarse stderr records.
+                early = _receive(child.stderr.fileno(), 2 if receipt else 4)
                 assert [event.stage for event in _frames(early)] == [
                     "preparing",
                     "executing",
@@ -190,11 +194,9 @@ def test_installed_decisions_live_progress(
             )
         stdout, stderr = result.stdout, path.read_bytes()
         assert result.returncode == 0, stderr
-        assert [json.loads(line)["category"] for line in stderr.splitlines()] == [
-            "started",
-            "prepared",
-            "finished",
-        ]
+        assert [json.loads(line)["category"] for line in stderr.splitlines()] == (
+            [] if receipt else ["started", "prepared", "finished"]
+        )
     else:
         reader, writer = os.pipe()
         try:
@@ -222,13 +224,15 @@ def test_installed_decisions_live_progress(
             if reader is not None:
                 os.close(reader)
 
-    assert len(stdout.splitlines()) == 1
-    envelope = ControlEnvelope.model_validate_json(stdout)
+    envelope, counts = _run_control(stdout, store, bulk=bulk, receipt=receipt)
     assert envelope.command == "run" and envelope.status == "ok"
     assert envelope.error is None and envelope.run_status == "completed"
-    _assert_summary(envelope, store)
-    assert envelope.data["requests"] == envelope.data["attempts"] == requests
-    assert envelope.data["results"] == requests * 3
+    assert counts["attempts"] == requests
+    assert counts["successful_results"] == requests * 3
+    if isinstance(envelope, ControlEnvelope):
+        _assert_summary(envelope, store)
+        assert counts["requests"] == requests
+        assert counts["results"] == requests * 3
     assert len((tmp_path / "forwarding.jsonl").read_bytes().splitlines()) == requests
     origin = Path((tmp_path / "import-origin.txt").read_text())
     assert origin == Path(judgmentllm.__file__).resolve()
@@ -243,7 +247,7 @@ def test_installed_decisions_live_progress(
     else:
         assert origin.is_relative_to(Path(sys.prefix).resolve())
 
-    events = _frames(early + stderr.splitlines(keepends=True))
+    events = _frames(early + stderr.splitlines(keepends=True), receipt=receipt)
     if stderr_mode == "streaming":
         assert not (tmp_path / "task-scan-after-result").exists()
         assert [event.stage for event in events] == [
@@ -293,10 +297,36 @@ def _assert_summary(envelope: ControlEnvelope, store: Path) -> None:
     }
 
 
-def _frames(lines: list[bytes]) -> list[LiveProgressEventV1]:
+def _run_control(
+    stdout: str | bytes, store: Path, *, bulk: bool, receipt: bool
+) -> tuple[ControlEnvelope | ScoringControlEnvelopeV1, dict[str, JsonValue]]:
+    assert len(stdout.splitlines()) == 1
+    if not receipt:
+        envelope = ControlEnvelope.model_validate_json(stdout)
+        return envelope, envelope.data
+
+    scoring = ScoringControlEnvelopeV1.model_validate_json(stdout)
+    assert scoring.data.mode == ("bulk_live" if bulk else "live")
+    assert scoring.artifacts == {}
+    if scoring.run_status is None:
+        return scoring, {}
+    assert scoring.data.task_kind == "rubric"
+    assert scoring.run_id is not None and scoring.data.counts is not None
+    status = get_run(scoring.run_id, store=store)
+    assert status.executor_active is False
+    assert scoring.run_status == status.run_status
+    counts = scoring.data.counts.model_dump()
+    assert counts == status.model_dump(include=set(counts))
+    return scoring, counts
+
+
+def _frames(lines: list[bytes], *, receipt: bool = False) -> list[LiveProgressEventV1]:
     frames: list[LiveProgressEventV1] = []
     for line in lines:
-        if json.loads(line)["event"] == "live_progress":
+        event = json.loads(line)["event"]
+        if receipt:
+            assert event == "live_progress"
+        if event == "live_progress":
             assert line.isascii() and line.endswith(b"\n") and len(line) <= 512
             assert b"private-" not in line and b"gpt-6-luna" not in line
             frame = LiveProgressEventV1.model_validate_json(line)
@@ -336,7 +366,6 @@ def test_progress_option_preserves_quiet_and_other_modes(tmp_path: Path) -> None
         tmp_path,
         *command,
         str(tmp_path / "receipt"),
-        "--progress-jsonl",
         "--scoring-receipt",
         filtered=False,
         offline_auth=True,
@@ -358,12 +387,51 @@ def test_progress_option_preserves_quiet_and_other_modes(tmp_path: Path) -> None
     assert unsupported.stderr and "live_progress" not in unsupported.stderr
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+def test_receipt_progress_stays_quiet_for_single_requests(
+    tmp_path: Path, bulk: bool
+) -> None:
+    spec = spec_for(tmp_path / "inputs", maximum=None)
+    if bulk:
+        spec = _bulk(spec)
+    config = tmp_path / "run.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    store = tmp_path / "store"
+    result = cli(
+        tmp_path,
+        "run",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--progress-jsonl",
+        "--scoring-receipt",
+        filtered=False,
+        offline_auth=True,
+    )
+    assert result.returncode == 0 and result.stderr == ""
+    envelope, counts = _run_control(result.stdout, store, bulk=bulk, receipt=True)
+    assert envelope.status == "ok" and counts["attempts"] == 3
+
+
+def test_receipt_progress_capability() -> None:
+    result = CliRunner().invoke(app, ["--capabilities"])
+    expected = (
+        ["openai-decisions-grouped-rubric-scoring-receipt-progress-v1"]
+        if os.name == "posix"
+        else []
+    )
+    assert result.exit_code == 0 and result.stderr == ""
+    assert json.loads(result.stdout) == expected
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")
+@pytest.mark.parametrize("receipt", [False, True], ids=["standard", "receipt"])
 @pytest.mark.parametrize(
     "bulk,stop_before", [(False, None), (False, 1), (True, 1), (True, 0)]
 )
 def test_installed_decisions_progress_preserves_non_success(
-    tmp_path: Path, bulk: bool, stop_before: int | None
+    tmp_path: Path, bulk: bool, stop_before: int | None, receipt: bool
 ) -> None:
     inputs = tmp_path / "inputs"
     spec = spec_for(inputs, sources=2, maximum=3)
@@ -382,13 +450,13 @@ def test_installed_decisions_progress_preserves_non_success(
         "--store",
         str(store),
         "--progress-jsonl",
+        *(["--scoring-receipt"] if receipt else []),
         filtered=bulk,
         offline_auth=True,
         stop_before_ordinal=stop_before,
     )
-    assert len(result.stdout.splitlines()) == 1
-    envelope = ControlEnvelope.model_validate_json(result.stdout)
-    events = _frames(result.stderr.encode().splitlines(keepends=True))
+    envelope, counts = _run_control(result.stdout, store, bulk=bulk, receipt=receipt)
+    events = _frames(result.stderr.encode().splitlines(keepends=True), receipt=receipt)
     forwarded = tmp_path / "forwarding.jsonl"
     if stop_before is None:
         assert result.returncode == 1 and envelope.status == "error"
@@ -397,7 +465,6 @@ def test_installed_decisions_progress_preserves_non_success(
         assert events[-1].local is None and not forwarded.exists()
         return
 
-    _assert_summary(envelope, store)
     assert envelope.error is not None
     if stop_before == 0:
         assert result.returncode == 1 and envelope.status == "error"
@@ -423,10 +490,12 @@ def test_installed_decisions_progress_preserves_non_success(
             )
         assert len(forwarded.read_bytes().splitlines()) == 1
 
-    assert envelope.data["results"] == stop_before * 3
-    assert envelope.data["successful_results"] == completed
-    assert envelope.data["unsuccessful_results"] == failed
-    assert envelope.data["pending_tasks"] == 6 - completed - failed
+    assert counts["successful_results"] == completed
+    assert counts["unsuccessful_results"] == failed
+    assert counts["pending_tasks"] == 6 - completed - failed
+    if isinstance(envelope, ControlEnvelope):
+        _assert_summary(envelope, store)
+        assert counts["results"] == stop_before * 3
     assert events[-1].local is not None
     expected = {
         "planned_tasks": 6,
@@ -436,4 +505,6 @@ def test_installed_decisions_progress_preserves_non_success(
         "unresolved_submissions": 0,
     }
     assert events[-1].local.model_dump() == expected
-    assert {field: envelope.data[field] for field in expected} == expected
+    if receipt:
+        del expected["planned_requests"]
+    assert {field: counts[field] for field in expected} == expected
