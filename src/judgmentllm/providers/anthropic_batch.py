@@ -187,7 +187,7 @@ class AnthropicBatchAdapter:
         fixture_transport: object | None = None,
         fixture_workspace: _FixtureWorkspace | None = None,
         _credential_grant: _CredentialGrant | None = None,
-        _fixture_result_limits: tuple[int, int] | None = None,
+        _result_limits: tuple[int, int] | None = None,
         _check_fixture_approval: Callable[[], None] | None = None,
     ) -> None:
         if _credential_grant is not None:
@@ -201,7 +201,7 @@ class AnthropicBatchAdapter:
                         "Anthropic Batch credential fixture requires MockTransport"
                     )
         self._context = context
-        self.max_record_bytes, self.max_source_bytes = _fixture_result_limits or (
+        self.max_record_bytes, self.max_source_bytes = _result_limits or (
             context.limits.max_record_bytes,
             context.max_source_bytes,
         )

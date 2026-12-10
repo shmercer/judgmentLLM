@@ -990,6 +990,13 @@ fresh installed CLI approval, submit and wait processes into this R consumer.
 It checks full-capture Haiku 5.5 and minimal-capture Sonnet 5.5 using the
 synthetic study policy and pinned SDK transport.
 
+The ordinary Haiku fixture runs prepare, submit, collect and audit export in
+fresh installed processes with a configured synthetic key. R/jsonlite reads
+the original job receipt, one #39 rubric result and its R CSV and physical
+usage companion. It verifies the leading-zero run ID, original item and trait,
+attempt, category, missing probabilities and once-per-member usage.
+[Ordinary Haiku fixture](../tests/test_anthropic_ordinary_haiku_batch.py)
+
 The Anthropic native comparative check uses the original #39 criteria with
 both presentations and an intentional repeat. After a bounded partial wait
 and fresh-process recovery, R/jsonlite streams the saved audit's file-backed

@@ -428,9 +428,9 @@ controls and the three rubric explanation layouts. Both private submit paths
 retain their original scope of omitted reasoning and native output ordered
 together. [Anthropic Batch reasoning](reasoning-controls.md#anthropic-messages-native-batch-preparation-114-112)
 
-Public submit, refresh, collect, resume and remote cancel fail before opening a
-writer or constructing a client. Local preparation, status, stop and exports
-remain available.
+Public remote controls are available for the
+[ordinary Haiku scope](#ordinary-haiku-submission-and-collection). Other V14
+scopes support local preparation, status, stop and exports.
 Both V14 resume entry points inspect the registry without changing its files,
 including when the original SHM is absent. Dispatch checks the registry's
 immutable provider identity against a private snapshot that can tolerate an
@@ -544,7 +544,7 @@ interpreter in its non-editable installation and run
 console from fresh processes outside the checkout and uses a separate
 synthetic service ledger. The R cases require actual Rscript and jsonlite.
 
-Production dispatch remains closed. A production decision needs an independent
+Delegated production dispatch remains closed. A delegated production decision needs an independent
 Batch-specific issuer that can attest the exact selected item's account and
 routing, both models' eligibility for native output in Messages Batch, a price
 and input/output accounting basis for the approved single-job spend ceiling,
@@ -553,7 +553,37 @@ It must explicitly authorize the single create and receipt-backed reads.
 The study's synchronous pilot consent, a provider-only credential lookup,
 or a Batch processing expiry timestamp supplies none of this authority.
 
-#### Haiku local keyring approval fixture
+### Ordinary Haiku submission and collection
+
+An explicit `batch submit` or `submit_batch()` can send one V14 shard containing
+one independent, score-only rubric member on `claude-haiku-5-5`. The seal must
+use native `anthropic.messages.output_config.format`, cache off, omitted
+reasoning and an explicit `max_output_tokens` of at most 2,048. The original
+prepared body must fit 100,000 bytes. The route uses the pinned SDK and API
+version at `api.anthropic.com` with a workspace-scoped `ANTHROPIC_API_KEY`.
+The existing guarded transport omits the workspace header and disables retries
+and redirects. [Claude key scope](https://platform.claude.com/docs/en/manage-claude/api-keys#select-a-workspace), [structured output compatibility](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#feature-compatibility)
+
+The private sender record binds the original owner, seal, shard and credential
+before the create intent and POST. The existing named create receipt pins the
+original provider job and timestamps before acceptance is projected. Repeating
+submit can return that receipt using just the store. Missing acknowledgment
+leaves the send unresolved. Status refresh, collect and recovery-only resume
+use the same credential and the pinned job and result source. Each pass keeps
+the existing screening, keyed member accounting and EOF checks with a 64 KiB
+record limit and a 1 MiB source limit. The 30-second, 1,024-I/O-step,
+30-poll and 128-row ceilings bound each invocation. These limits constrain
+local work and transport. Anthropic documents a 29-day Batch result availability
+window and excludes Message Batches from zero data retention.
+[Claude Batch retention](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
+
+Remote cancellation, scientific retry, frozen-snapshot execution and the wider
+Haiku and Sonnet preparation matrix remain outside this ordinary route. The
+installed synthetic test reuses the original #39 condition and #140 reference
+payload. Account-specific serving and billing remain unqualified.
+[CLI contract](cli-spec.md#ordinary-haiku-messages-batch)
+
+### Haiku local keyring approval fixture
 
 The private issuer seam for #114/#140 also accepts a distinct one-job policy
 for one independently scored, score-only native rubric row on

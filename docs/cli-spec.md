@@ -1204,6 +1204,26 @@ integrity or processing failures return exit 1. Preserve the original run
 reference on partial completion or interruption. Comparative remote
 cancellation and scientific retry remain disabled. [Comparative Batch contract](native-batch.md#receipt-backed-comparative-collection)
 
+## Ordinary Haiku Messages Batch
+
+Prepare one native-schema, cache-off, independent score-only rubric request
+for `claude-haiku-5-5`. Set an explicit `generation.max_output_tokens` of at
+most 2,048 and leave reasoning omitted. With a workspace-scoped
+`ANTHROPIC_API_KEY` configured,
+`batch submit --run ID --store STORE --json` or `submit_batch()` expresses the
+user's execution intent. On acceptance, save `data.create_receipt` and
+`data.source_manifest_sha256`. The receipt includes the original `remote_id`,
+`instance_id`, `created_at` and `expires_at`. Repeating submit can recover it
+locally. Lost acknowledgment returns exit 3 and leaves acceptance unresolved.
+
+Plain `batch status` is offline. `batch status --refresh`, `batch collect`
+(including `--wait`) and `batch resume` use the original configured key for
+bounded reads of the original job. They can project an acceptance saved just
+before interruption. Preserve the run and store on exit 3 and invoke collection
+again to continue. Remote cancel, scientific retry, snapshot execution and the
+OpenAI comparative submit-limit flags are unsupported on this route.
+[Route and invocation limits](native-batch.md#ordinary-haiku-submission-and-collection)
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission
