@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import tempfile
 from collections.abc import Iterator
+from contextlib import closing
 from hashlib import file_digest
 from itertools import zip_longest
 from pathlib import Path
@@ -24,9 +25,10 @@ from judgmentllm.execution.batch_exports import (
     BatchOperationProvenanceV1,
     OpenAIBatchControlProvenanceV1,
     OpenAIBatchJobProvenanceV1,
+    audit_lines,
     write_audit_results,
 )
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -48,14 +50,17 @@ def _openai_audit_rows(
     model: type[_AuditRow],
 ) -> Iterator[_AuditRow]:
     jsonl, cells = name + ".jsonl", name + ".csv"
-    counts = {file.name: file.rows for file in bundle.files}
+    files = {file.name: file for file in bundle.files}
     fields = tuple(model.model_fields)
     count = 0
     with (
-        paths[jsonl].open("rb") as source,
-        paths[cells].open(encoding="utf-8", newline="") as cell_stream,
+        closing(audit_lines(paths[jsonl], files[jsonl])) as source,
+        closing(audit_lines(paths[cells], files[cells])) as cell_stream,
     ):
-        reader = csv.reader(cell_stream, strict=True)
+        reader = (
+            next(csv.reader((line.decode("utf-8"),), strict=True))
+            for line in cell_stream
+        )
         if tuple(next(reader, ())) != fields:
             raise IntegrityError("OpenAI Batch audit companion header differs")
         for line, cell_row in zip_longest(source, reader):
@@ -69,7 +74,7 @@ def _openai_audit_rows(
                 raise IntegrityError("OpenAI Batch audit companion encoding differs")
             count += 1
             yield record
-    if count != counts[jsonl] or count != counts[cells]:
+    if count != files[jsonl].rows or count != files[cells].rows:
         raise IntegrityError("OpenAI Batch audit companion row count differs")
 
 
@@ -217,8 +222,22 @@ def _verify_openai_audit_member(
         raise IntegrityError(
             "OpenAI Batch audit member receipt differs from its observation"
         )
-    store.read(repository.get_artifact(run_id, bridge["receipt_sha256"]))
-    store.verify(evidence.retained)
+    if store.bounded_reads:
+        receipt = repository.get_registered_artifact(run_id, bridge["receipt_sha256"])
+        if receipt.byte_length != len(raw) or store.verify(receipt) is None:
+            raise IntegrityError("OpenAI Batch audit receipt differs from registration")
+        retained = repository.get_registered_artifact(run_id, evidence.retained.sha256)
+        if (retained.relative_path, retained.byte_length) != (
+            evidence.retained.relative_path,
+            evidence.retained.byte_length,
+        ):
+            raise IntegrityError(
+                "OpenAI Batch audit retained member differs from registration"
+            )
+        store.verify(retained)
+    else:
+        store.read(repository.get_artifact(run_id, bridge["receipt_sha256"]))
+        store.verify(evidence.retained)
 
 
 def _verify_openai_audit_controls(
@@ -362,6 +381,8 @@ def verify_named_openai(
     manifest: ExecutableRunManifestV13,
     bundle: BatchAuditManifestV2,
     paths: dict[str, Path],
+    *,
+    scratch_directory: Path | None = None,
 ) -> None:
     run_id, cut = bundle.run_id, bundle.cut
     connection = repository.connection
@@ -441,14 +462,18 @@ def verify_named_openai(
     _verify_openai_audit_operations(repository, bundle, paths)
     # The normalized views use the same streaming serializers as publication.
     # Stage one expected file at a time outside the original run store.
-    with tempfile.TemporaryDirectory(prefix="judgmentllm-audit-") as temporary:
+    with tempfile.TemporaryDirectory(
+        prefix="judgmentllm-audit-", dir=scratch_directory
+    ) as temporary:
         for file in bundle.files:
             if file.name.startswith("results"):
                 path = Path(temporary) / file.name
                 count = write_audit_results(
                     repository, run_id, cut, manifest.task_kind, path
                 )
-                with path.open("rb") as stream:
+                with open_regular_file(
+                    path, byte_length=file.artifact.byte_length
+                ) as stream:
                     digest = file_digest(stream, "sha256").hexdigest()
                 if (count, digest) != (file.rows, file.artifact.sha256):
                     raise IntegrityError(

@@ -1,7 +1,7 @@
 """Publish or verify a sealed comparative membership stream."""
 
 from collections.abc import Generator, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
@@ -22,6 +22,7 @@ from judgmentllm.execution.batch_exports import (
     BatchAuditReportV3,
     BatchAuditReportV4,
     BatchMemberProvenanceV1,
+    audit_lines,
     export_batch_audit,
 )
 from judgmentllm.installed_identity import InstalledIdentityV1
@@ -99,27 +100,29 @@ def _audit_members(
     path = store.verify(file.artifact)
     if path is None:
         raise IntegrityError("Batch audit member file was not retained")
-    digest = sha256()
-    length = count = 0
-    with path.open("rb") as stream:
+    count = 0
+    with closing(audit_lines(path, file)) as stream:
         for line in stream:
-            digest.update(line)
-            length += len(line)
             count += 1
             yield model.model_validate_json(line).preparation
-    if (digest.hexdigest(), length, count) != (
-        file.artifact.sha256,
-        file.artifact.byte_length,
-        file.rows,
-    ):
+    if count != file.rows:
         raise IntegrityError("Batch audit member file differs from its commitment")
 
 
 def publish_batch_crosswalk(
-    run_id: str, root: Path, *, bundle_id: str | None, destination: Path | None = None
+    run_id: str,
+    root: Path,
+    *,
+    bundle_id: str | None,
+    destination: Path | None = None,
+    scratch_directory: Path | None = None,
 ) -> BatchCrosswalkFileV1:
     crosswalk, _ = _batch_crosswalk(
-        run_id, root, bundle_id=bundle_id, directory=destination
+        run_id,
+        root,
+        bundle_id=bundle_id,
+        directory=destination,
+        scratch_directory=scratch_directory,
     )
     return crosswalk
 
@@ -130,6 +133,7 @@ def read_batch_result_cut(
     *,
     bundle_id: str,
     reader: InstalledIdentityV1,
+    scratch_directory: Path,
     audit_manifest_sha256: str | None,
     crosswalk_store: Path | None,
 ) -> BatchResultCutV1:
@@ -138,6 +142,7 @@ def read_batch_result_cut(
         root,
         bundle_id=bundle_id,
         directory=crosswalk_store,
+        scratch_directory=scratch_directory,
         read_only=True,
         audit_manifest_sha256=audit_manifest_sha256,
     )
@@ -161,6 +166,7 @@ def _batch_crosswalk(
     *,
     bundle_id: str | None,
     directory: Path | None,
+    scratch_directory: Path | None,
     read_only: bool = False,
     audit_manifest_sha256: str | None = None,
 ) -> tuple[BatchCrosswalkFileV1, _AuditReport | None]:
@@ -174,15 +180,25 @@ def _batch_crosswalk(
         if not directory.is_dir():
             raise LifecycleError("validation", "crosswalk directory must already exist")
     with ExitStack() as staging:
-        with ReadOnlyRepository(root, preserve_files=True) as repository:
+        with ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch_directory
+        ) as repository:
             repository.connection.execute("BEGIN")
-            store = ArtifactStore(repository.run_directory(run_id), create=False)
+            store = ArtifactStore(
+                repository.run_directory(run_id),
+                create=False,
+                bounded_reads=scratch_directory is not None,
+            )
             if store.root == root or not store.root.is_relative_to(root):
                 raise IntegrityError(
                     "Batch crosswalk run directory is outside its registry root"
                 )
             manifest = _load_manifest(
-                repository, run_id, unsealed=False, allow_v12_posix_read=True
+                repository,
+                run_id,
+                unsealed=False,
+                allow_v12_posix_read=True,
+                registered_manifest=scratch_directory is not None,
             )
             if (
                 not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15)
@@ -191,13 +207,19 @@ def _batch_crosswalk(
                 raise LifecycleError(
                     "validation", "crosswalk requires a sealed pairwise Batch run"
                 )
-            seal = repository.get_manifest(run_id).artifact.sha256
+            seal = repository.get_run(run_id).manifest_sha256
+            assert seal is not None
             audit = None
             saved = None
             members = None
             through = None
             if bundle_id is not None:
-                saved = export_batch_audit(run_id, root, bundle_id=bundle_id)
+                saved = export_batch_audit(
+                    run_id,
+                    root,
+                    bundle_id=bundle_id,
+                    scratch_directory=scratch_directory,
+                )
                 bundle = saved.manifest
                 digest = bytes_digest(canonical_bytes(bundle))
                 if (
@@ -216,7 +238,6 @@ def _batch_crosswalk(
                     raise IntegrityError(
                         "Batch crosswalk audit cut differs from the seal"
                     )
-                store.verify(repository.get_artifact(run_id, digest))
                 files = {file.name: file for file in bundle.files}
                 shard_count = files["jobs.jsonl"].rows
                 member_file = files["members.jsonl"]
@@ -253,7 +274,9 @@ def _batch_crosswalk(
                     yield canonical_bytes(row) + b"\n"
 
             output = (
-                store if directory is None else ArtifactStore(directory, create=False)
+                store
+                if directory is None
+                else ArtifactStore(directory, create=False, bounded_reads=True)
             )
             staged = None
             if read_only:

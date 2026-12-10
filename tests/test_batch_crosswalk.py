@@ -30,14 +30,15 @@ from judgmentllm import (
     submit_batch,
 )
 from judgmentllm.batch_models import BatchOccurrenceLink
-from judgmentllm.execution import batch_crosswalk
+from judgmentllm.execution import batch_crosswalk, batch_exports
 from judgmentllm.installed_identity import (
     InstalledIdentityV1,
     NamedBatchAuditVerificationV1,
 )
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence import artifacts
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
-from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.results import PairwiseResult
 
@@ -375,8 +376,21 @@ def test_file_crosswalk_rejects_run_directory_outside_registry(
     assert durable_files(store) == before
 
 
+@pytest.fixture
+def pinned_reader(monkeypatch: pytest.MonkeyPatch) -> InstalledIdentityV1:
+    reader = InstalledIdentityV1(
+        package_version="0.1.0a3",
+        package_payload_sha256="a" * 64,
+        named_batch_audit_verification=NamedBatchAuditVerificationV1(
+            audit_schema_versions=(1, 2, 3, 4)
+        ),
+    )
+    monkeypatch.setattr(native_batch, "read_installed_identity", lambda: reader)
+    return reader
+
+
 def test_result_cut_handoff_keeps_partial_and_settled_references(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_reader: InstalledIdentityV1
 ) -> None:
     store = tmp_path / "store"
     destination = tmp_path / "research"
@@ -398,14 +412,7 @@ def test_result_cut_handoff_keeps_partial_and_settled_references(
     )
     assert partial.batch.missing_members == 2
     partial_audit = export_batch_provenance("001", store=store)
-    reader = InstalledIdentityV1(
-        package_version="0.1.0a3",
-        package_payload_sha256="a" * 64,
-        named_batch_audit_verification=NamedBatchAuditVerificationV1(
-            audit_schema_versions=(1, 2, 3, 4)
-        ),
-    )
-    monkeypatch.setattr(native_batch, "read_installed_identity", lambda: reader)
+    reader = pinned_reader
 
     def read(
         bundle_id: str,
@@ -535,6 +542,166 @@ def test_result_cut_handoff_keeps_partial_and_settled_references(
             read(bundle)
         assert durable_files(store) == before
         artifact.write_bytes(content)
+
+
+def test_result_cut_selects_scratch_before_any_default_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_reader: InstalledIdentityV1
+) -> None:
+    store = tmp_path / "store"
+    destination = tmp_path / "research"
+    destination.mkdir()
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    bundle = export_batch_provenance("001", store=store).manifest.bundle_id
+
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.chdir(store)
+    make_temporary = tempfile.TemporaryDirectory
+    parents: list[Path] = []
+
+    def unexpected_default_probe() -> str:
+        pytest.fail("verification must not probe Python's default scratch directory")
+
+    def tracked_temporary(
+        *, prefix: str, dir: str | Path | None = None
+    ) -> tempfile.TemporaryDirectory[str]:
+        assert dir is not None
+        parent = Path(dir).resolve()
+        assert not parent.is_relative_to(store)
+        parents.append(parent)
+        return make_temporary(prefix=prefix, dir=parent)
+
+    monkeypatch.setattr(tempfile, "gettempdir", unexpected_default_probe)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", tracked_temporary)
+    # An open registry keeps its WAL and SHM available for preserved inspection.
+    with Repository(store) as repository:
+        directory = repository.run_directory("001")
+        assert (store / "registry.sqlite3-wal").is_file()
+        before = durable_files(store)
+        exported = export_batch_crosswalk(
+            directory, bundle_id=bundle, destination=destination
+        )
+        read = get_batch_result_cut(
+            "001",
+            store=store,
+            bundle_id=bundle,
+            crosswalk_store=destination,
+            reader_sha256=pinned_reader.package_payload_sha256,
+        )
+        assert read.crosswalk == exported and parents
+        assert durable_files(store) == before
+
+
+@pytest.mark.parametrize("input_file", ["seal", "audit", "members", "crosswalk"])
+def test_result_cut_requires_regular_input_files(
+    tmp_path: Path, pinned_reader: InstalledIdentityV1, input_file: str
+) -> None:
+    store = tmp_path / "store"
+    destination = tmp_path / "research"
+    destination.mkdir()
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    audit = export_batch_provenance("001", store=store)
+    bundle = audit.manifest.bundle_id
+    walk = export_batch_crosswalk(
+        "001", store=store, bundle_id=bundle, destination=destination
+    )
+    directory = Path(audit.manifest_path).parents[2]
+    member = next(
+        file.artifact for file in audit.manifest.files if file.name == "members.jsonl"
+    )
+    assert member.relative_path is not None
+    path = {
+        "seal": directory / "manifest.json",
+        "audit": Path(audit.manifest_path),
+        "members": directory / member.relative_path,
+        "crosswalk": Path(walk.artifacts["crosswalk"]),
+    }[input_file]
+    path.rename(tmp_path / "retained")
+    path.mkdir()
+    before = durable_files(store)
+    with pytest.raises(LifecycleError, match="integrity"):
+        get_batch_result_cut(
+            "001",
+            store=store,
+            bundle_id=bundle,
+            crosswalk_store=destination,
+            reader_sha256=pinned_reader.package_payload_sha256,
+        )
+    assert path.is_dir() and durable_files(store) == before
+
+
+def test_result_cut_checks_companion_registration_before_opening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_reader: InstalledIdentityV1
+) -> None:
+    store = tmp_path / "store"
+    destination = tmp_path / "research"
+    destination.mkdir()
+    prepare_batch(configuration(tmp_path), store=store, run_id="001")
+    audit = export_batch_provenance("001", store=store)
+    bundle = audit.manifest.bundle_id
+    export_batch_crosswalk(
+        "001", store=store, bundle_id=bundle, destination=destination
+    )
+    member = next(
+        file.artifact for file in audit.manifest.files if file.name == "members.jsonl"
+    )
+    registered = Repository.get_registered_artifact
+    verify = artifacts.ArtifactStore.verify
+
+    def mismatched_registration(
+        repo: Repository, run_id: str, digest: str
+    ) -> ArtifactIdentity:
+        identity = registered(repo, run_id, digest)
+        if digest == member.sha256:
+            return identity.model_copy(update={"byte_length": identity.byte_length + 1})
+        return identity
+
+    def inspect_file(
+        artifact_store: artifacts.ArtifactStore, identity: ArtifactIdentity
+    ) -> Path | None:
+        assert identity.sha256 != member.sha256
+        return verify(artifact_store, identity)
+
+    monkeypatch.setattr(Repository, "get_registered_artifact", mismatched_registration)
+    monkeypatch.setattr(batch_exports.ArtifactStore, "verify", inspect_file)
+    before = durable_files(store)
+    with pytest.raises(LifecycleError) as rejected:
+        get_batch_result_cut(
+            "001",
+            store=store,
+            bundle_id=bundle,
+            crosswalk_store=destination,
+            reader_sha256=pinned_reader.package_payload_sha256,
+        )
+    assert isinstance(rejected.value.__context__, IntegrityError)
+    assert "differs from registration" in str(rejected.value.__context__)
+    assert durable_files(store) == before
+
+
+def test_named_audit_reads_large_companions_in_bounded_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(batch_exports, "BATCH_METADATA_MAX_BYTES", 16)
+    store = artifacts.ArtifactStore(tmp_path)
+    row = b'{"label":"001"}\n'
+    artifact = store.put(row * 3)
+    file = batch_exports.BatchAuditFileV1(
+        name="members.jsonl", artifact=artifact, rows=3
+    )
+    path = store.verify(artifact)
+    assert path is not None
+    assert tuple(batch_exports.audit_lines(path, file)) == (row,) * 3
+
+    larger = store.put(b'{"label":"long benign label"}\n')
+    path = store.verify(larger)
+    assert path is not None
+    with pytest.raises(IntegrityError, match="oversized record"):
+        next(
+            batch_exports.audit_lines(
+                path, file.model_copy(update={"artifact": larger})
+            )
+        )
 
 
 @pytest.mark.r_interop

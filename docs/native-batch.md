@@ -274,6 +274,20 @@ or mismatched audit evidence, missing or damaged crosswalk files, and absent
 or mismatched installed build identity fail the handoff. Results and
 companions remain in their original files. Verification can use temporary
 disk for a preserved registry snapshot and the existing OpenAI audit checks.
+The handoff checks scratch directory candidates by filesystem metadata before
+creating a temporary file. The chosen directory is outside the execution
+store and is passed explicitly to both the registry snapshot and audit
+verification. A configured temporary directory inside the execution store
+causes the command to fail.
+
+The reader checks regular-file type and committed length before reading
+retained artifacts. It checks companion lengths and locations against their
+registry entries before scanning bytes. The fixed run manifest is checked
+against its sealed registration before parsing. The named audit reference
+must fit within 4 MiB and match a registered object before parsing. The
+handoff bounds parsed metadata files and audit JSONL records at 4 MiB, and
+quoted audit CSV records at 8 MiB. Whole companion files and crosswalks
+are verified incrementally.
 
 If the file is absent, `batch crosswalk --file --destination DIRECTORY`
 with the same explicit bundle ID can stage and publish the exact JSONL in a

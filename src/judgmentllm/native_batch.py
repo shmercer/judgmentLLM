@@ -343,16 +343,21 @@ def export_batch_crosswalk(
     with _errors():
         if bundle_id is not None and not re.fullmatch(r"[0-9a-f]{64}", bundle_id):
             raise LifecycleError("validation", "bundle ID must be a SHA-256 digest")
-        if destination is not None:
+        scratch = None
+        if destination is not None or bundle_id is not None:
             reference = Path(run_id)
             root = (
                 reference.resolve().parent.parent
                 if store is None and reference.is_absolute()
                 else discover_store(store)
             )
-            _require_separate_batch_scratch(root)
+            scratch = _batch_verification_scratch(root)
         identifier, root = resolve_run_for_inspection(
-            run_id, store, allow_v12_posix_read=True, preserve_files=True
+            run_id,
+            store,
+            allow_v12_posix_read=True,
+            preserve_files=True,
+            scratch_directory=scratch,
         )
     with _errors(identifier, root):
         return publish_batch_crosswalk(
@@ -360,22 +365,46 @@ def export_batch_crosswalk(
             root,
             bundle_id=bundle_id,
             destination=Path(destination) if destination is not None else None,
+            scratch_directory=scratch,
         )
 
 
-def _require_separate_batch_scratch(root: Path) -> None:
-    # Check configured candidates before tempfile probes their writability.
+def _batch_verification_scratch(root: Path) -> Path:
+    # tempfile.gettempdir() probes by writing a file. Select by metadata only
+    # and pass the approved directory explicitly to every scratch writer.
     configured = (
-        (os.fsdecode(tempfile.tempdir),)
-        if tempfile.tempdir is not None
-        else tuple(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP"))
+        [
+            Path(value).resolve()
+            for name in ("TMPDIR", "TEMP", "TMP")
+            if (value := os.environ.get(name))
+        ]
+        if tempfile.tempdir is None
+        else [Path(os.fsdecode(tempfile.tempdir)).resolve()]
     )
-    if any(
-        path and Path(path).resolve().is_relative_to(root) for path in configured
-    ) or Path(tempfile.gettempdir()).resolve().is_relative_to(root):
+    if any(path.is_relative_to(root) for path in configured):
         raise LifecycleError(
             "validation", "verification scratch must be outside the execution store"
         )
+    if os.name == "nt":
+        defaults = [
+            Path(value) / "Temp"
+            for name in ("LOCALAPPDATA", "SystemRoot")
+            if (value := os.environ.get(name))
+        ]
+    else:
+        defaults = [Path("/tmp"), Path("/var/tmp"), Path("/usr/tmp")]
+    for candidate in (*configured, root.parent, *defaults):
+        path = candidate.resolve()
+        if (
+            not path.is_relative_to(root)
+            and path.is_dir()
+            and os.access(path, os.W_OK | os.X_OK)
+        ):
+            return path
+    raise LifecycleError(
+        "validation",
+        "no verification scratch directory outside the execution store is available",
+    )
 
 
 def get_batch_result_cut(
@@ -405,13 +434,14 @@ def get_batch_result_cut(
                 "installed build differs from the pinned Batch result reader",
             )
         root = Path(store).resolve()
-        _require_separate_batch_scratch(root)
+        scratch = _batch_verification_scratch(root)
     with _errors(run_id, root):
         return read_batch_result_cut(
             run_id,
             root,
             bundle_id=bundle_id,
             reader=reader,
+            scratch_directory=scratch,
             audit_manifest_sha256=audit_manifest_sha256,
             crosswalk_store=Path(crosswalk_store)
             if crosswalk_store is not None
