@@ -52,6 +52,7 @@ from judgmentllm.transport import _contract
 
 BATCH_PATH = "/v1/messages/batches"
 BATCH_ORIGIN = "https://api.anthropic.com"
+HAIKU_SENDER = "anthropic-ordinary-haiku-sender"
 ANTHROPIC_BATCH_NATIVE_MODELS = frozenset({"claude-haiku-5-5", "claude-sonnet-5-5"})
 
 

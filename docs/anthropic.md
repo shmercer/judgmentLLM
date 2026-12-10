@@ -129,11 +129,12 @@ Projection errors fail preparation. Local assessment validation still checks
 membership, labels and required explanations when synthetic results are replayed.
 
 Explicit reasoning and separate native rubric layouts are preparation-only.
-Public remote controls remain disabled. Serving eligibility and provider schema
-enforcement are unverified for these study scopes. Cache OFF isolates the
-offline preparation check. Study cache eligibility remains open under
+Ordinary submit and receipt-backed collection cover one independent,
+score-only Haiku 5.5 member with omitted reasoning and at most 2,048 explicit
+output tokens. Serving and provider schema enforcement have offline evidence
+only. Study cache eligibility remains open under
 [#57](https://github.com/shmercer/judgmentllm/issues/57). See
-[the Anthropic Batch route](native-batch.md#anthropic-messages-batch-m5-pr4).
+[the ordinary Haiku Batch route](native-batch.md#ordinary-haiku-submission-and-collection).
 
 The private Batch carrier screens decoded assessment text for credential
 echoes in both capture modes. It discards cookie-setting headers and screens

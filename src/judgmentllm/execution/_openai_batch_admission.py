@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import AwareDatetime, Field, ValidationError, model_validator
 
 from judgmentllm._auth import _resolve_credentials
+from judgmentllm.batch_models import BatchCredentialSenderV1 as ComparativeSender
 from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
@@ -128,12 +129,6 @@ class StudyAnchor(EvidenceModel):
 
 class StudySender(StudyAnchor):
     owner_token: ID
-
-
-class ComparativeSender(EvidenceModel):
-    owner_token: ID
-    nonce: SHA256 = Field(repr=False)
-    key_mac: SHA256 = Field(repr=False)
 
 
 def has_study_approval(repository: Repository, run_id: str) -> bool:

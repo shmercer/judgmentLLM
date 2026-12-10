@@ -1368,6 +1368,12 @@ private control evidence in the existing schema-4 artifact store. Audit 3
 verifies these references and their capture mode when reopening a named cut.
 The 11 companions retain their existing formats. [Anthropic evidence contract](native-batch.md#anthropic-messages-batch-m5-pr4).
 
+Ordinary Haiku submit returns the existing typed Anthropic create receipt in
+`BatchRunStatusV1.create_receipt`, including provider creation and expiry timestamps.
+The private sender commitment stays in the run store. Normalized results and
+audit 3 use the original operation and keyed member evidence.
+[Ordinary Haiku scope](native-batch.md#ordinary-haiku-submission-and-collection)
+
 Manifest 14 records `native_comparative: true` for the exact Haiku and Sonnet
 offline comparative scope. The field is omitted on text and rubric seals.
 The standard prepared occurrence crosswalk and schema-1 winner, probability

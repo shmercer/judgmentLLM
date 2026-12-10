@@ -50,6 +50,8 @@ def signed_policy(seal: str, policy: dict[str, Any]) -> dict[str, Any]:
 
 def haiku_case(
     root: Path,
+    *,
+    capture: str = "full",
 ) -> tuple[Service, tuple[str, ...], tuple[str, ...], Path, dict[str, Any]]:
     source = (
         ROOT
@@ -66,12 +68,12 @@ def haiku_case(
     )
     spec["execution"]["mode"] = "batch_native"
     spec["generation"] = {"max_output_tokens": 2048}
-    spec["capture"] = "full"
+    spec["capture"] = capture
     spec["output_path"] = str(root / "output")
     config = root / "config.json"
     config.write_text(json.dumps(spec), encoding="utf-8")
     service, scope, approval, run = prepare_study(
-        root, config, HAIKU, "full", max_members=1
+        root, config, HAIKU, capture, max_members=1
     )
     repo = ReadOnlyRepository(root / "store")
     with repo:

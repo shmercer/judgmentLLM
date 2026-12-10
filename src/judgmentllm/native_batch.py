@@ -157,6 +157,30 @@ async def _run_anthropic_study(
     )
 
 
+def _anthropic_control_status(
+    identifier: str, root: Path, budget: InvocationBudget, result: BoundBatchOutcome
+) -> BatchRunStatusV1:
+    status = _batch_status(identifier, root, preserve_files=True)
+    outcome = result.outcome
+    if status.outcome == "error" or (budget.waiting and status.batch.conflicts):
+        outcome = "error"
+    collection = status.collection
+    if collection is not None and result.selection_pending:
+        codes = set(collection.codes)
+        if result.collection_budget_unfit:
+            codes.add("collection_budget_unfit")
+        collection = collection.model_copy(
+            update={"selection_pending": True, "codes": tuple(sorted(codes))}
+        )
+    return status.model_copy(
+        update={
+            "outcome": outcome,
+            "collection": collection,
+            "create_receipt": result.create_receipt,
+        }
+    )
+
+
 def _admit_gemini_fixture(context: GeminiBatchExecutionContextV1) -> GeminiBatchAdapter:
     raise LifecycleError(
         "unsupported_capability", "Gemini Batch remote controls are disabled"
@@ -612,21 +636,7 @@ async def _control(
                 budget=budget,
                 fault=_fault,
             )
-            status = _batch_status(identifier, root, preserve_files=True)
-            outcome = result.outcome
-            if status.outcome == "error" or (budget.waiting and status.batch.conflicts):
-                outcome = "error"
-            collection = status.collection
-            if collection is not None and result.selection_pending:
-                codes = set(collection.codes)
-                if result.collection_budget_unfit:
-                    codes.add("collection_budget_unfit")
-                collection = collection.model_copy(
-                    update={"selection_pending": True, "codes": tuple(sorted(codes))}
-                )
-            return status.model_copy(
-                update={"outcome": outcome, "collection": collection}
-            )
+            return _anthropic_control_status(identifier, root, budget, result)
     if isinstance(manifest, ExecutableRunManifestV16):
         with _errors(identifier, root):
             if action in ("cancel", "stop"):
@@ -662,6 +672,33 @@ async def _control(
     anthropic_adapter = None
     if isinstance(manifest, ExecutableRunManifestV14):
         with _errors(identifier, root):
+            from judgmentllm.execution.anthropic_batch import (
+                control_ordinary_haiku,
+                ordinary_haiku_scope,
+            )
+
+            if ordinary_haiku_scope(manifest):
+                ordinary_budget = budget
+                if action in ("collect", "resume"):
+                    ordinary_budget = InvocationBudget(budget.options, waiting=True)
+                    ordinary_budget.deadline = min(
+                        ordinary_budget.deadline, budget.deadline
+                    )
+                original = await control_ordinary_haiku(
+                    action,
+                    identifier,
+                    root,
+                    ordinary_budget,
+                    spec=spec,
+                    unsupported_controls=mock is not None
+                    or retry is not None
+                    or use_frozen_snapshot,
+                    fault=_fault,
+                )
+                if original is not None:
+                    return _anthropic_control_status(
+                        identifier, root, ordinary_budget, original
+                    )
             if waiting or manifest.native_comparative:
                 raise LifecycleError(
                     "unsupported_capability",

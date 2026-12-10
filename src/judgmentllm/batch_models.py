@@ -161,6 +161,14 @@ class BatchOperationIntentV1(EvidenceModel):
         return self
 
 
+class BatchCredentialSenderV1(EvidenceModel):
+    """Private owner and keyed credential verifier for an ordinary original send."""
+
+    owner_token: ID
+    nonce: SHA256 = Field(repr=False)
+    key_mac: SHA256 = Field(repr=False)
+
+
 class BatchFenceV1(EvidenceModel):
     service_id: ID
     instance_id: SHA256
@@ -287,8 +295,8 @@ class BatchRunStatusV1(EvidenceModel):
     collection: OpenAIBatchCollectionV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    create_receipt: BatchOperationReceiptV1 | None = Field(
-        default=None, exclude_if=lambda value: value is None
+    create_receipt: AnthropicBatchCreateReceiptV1 | BatchOperationReceiptV1 | None = (
+        Field(default=None, exclude_if=lambda value: value is None)
     )
 
 

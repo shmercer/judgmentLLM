@@ -143,10 +143,35 @@ async def advance_wait_clock(seconds: float) -> None:
     StudyClock.current += timedelta(seconds=seconds)
 
 
+async def ordinary_forward(request: httpx2.Request) -> httpx2.Response:
+    assert request.headers.get_list("authorization") == [
+        "Bearer synthetic-anthropic-carrier-alpha-key"
+    ]
+    assert not request.headers.get_list("anthropic-workspace-id")
+    response = await service.request(request)
+    if fault == "lost_ack":
+        assert request.method == "POST"
+        await response.aclose()
+        raise httpx2.ReadError("synthetic lost acceptance")
+    return response
+
+
+def ordinary_transport(*, retries: int, trust_env: bool) -> httpx2.MockTransport:
+    assert retries == 0 and not trust_env
+    return httpx2.MockTransport(ordinary_forward)
+
+
 sys.addaudithook(audit)
 with ExitStack() as stack:
+    ordinary = mode in ("ordinary", "ordinary-replaced")
     stack.enter_context(fixture["installed"](service, admit_legacy=False))
-    stack.enter_context(patch.object(httpx2, "AsyncHTTPTransport", forbidden))
+    stack.enter_context(
+        patch.object(
+            httpx2,
+            "AsyncHTTPTransport",
+            ordinary_transport if mode == "ordinary" else forbidden,
+        )
+    )
     keyring_bus = forbidden
     if mode == "keyring":
         openai_fixture = runpy.run_path(
@@ -187,7 +212,7 @@ with ExitStack() as stack:
         stack.enter_context(
             patch.object(AnthropicBatchSession, "freeze_wait_jobs", drift_wait_receipt)
         )
-    if mode != "closed":
+    if mode != "closed" and not ordinary:
         StudyClock.current = datetime.fromisoformat(service.get("study_now"))
         stack.enter_context(
             patch.object(_anthropic_batch_admission, "datetime", StudyClock)

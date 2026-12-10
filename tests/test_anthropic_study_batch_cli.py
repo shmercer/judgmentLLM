@@ -51,8 +51,20 @@ def cli(
     env = {"HOME": str(root), "TMPDIR": str(root), "PATH": os.defpath}
     if mode == "ambient":
         env["ANTHROPIC_API_KEY"] = "synthetic-anthropic-ambient"
+    elif mode in ("ordinary", "ordinary-replaced"):
+        env["ANTHROPIC_API_KEY"] = (
+            "synthetic-anthropic-carrier-alpha-key"
+            if mode == "ordinary"
+            else "synthetic-anthropic-replaced-key"
+        )
     result = subprocess.run(
-        command, cwd=root, env=env, capture_output=True, text=True, timeout=60
+        command,
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert not (root / "forbidden-io").exists()
     for marker in (
