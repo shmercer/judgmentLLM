@@ -2372,10 +2372,14 @@ def test_gemini_v15_prepare_and_reopen(
     original_store = ArtifactStore.__init__
 
     def check_store(
-        self: ArtifactStore, root: str | Path, *, create: bool = True
+        self: ArtifactStore,
+        root: str | Path,
+        *,
+        create: bool = True,
+        bounded_reads: bool = False,
     ) -> None:
         assert not create
-        original_store(self, root, create=create)
+        original_store(self, root, create=create, bounded_reads=bounded_reads)
 
     monkeypatch.setattr(Repository, "__init__", _deny_v15_effect)
     monkeypatch.setattr(ExecutorOwnership, "__init__", _deny_v15_effect)

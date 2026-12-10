@@ -251,6 +251,37 @@ with the original run seal and exact byte identity. Use `--bundle-id` with
 The Python equivalent is `export_batch_crosswalk(RUN, store=STORE,
 bundle_id=BUNDLE_ID)`, with the bundle ID optional.
 
+Add `--destination DIRECTORY` to `--file` to use an existing researcher-owned
+directory outside the execution store. The same descriptor and immutable
+object layout apply there. This works for preparation crosswalks and named
+audit cuts.
+
+## Verify a comparative Batch result cut
+
+```console
+judgmentllm batch result-cut --run RUN --store STORE --bundle-id BUNDLE_ID --reader-sha256 PAYLOAD_SHA256 --json
+```
+
+Use the bundle ID of an already published comparative Batch audit. A saved
+preparation or acceptance reference supplies the original run and seal.
+Save the successful result-cut response separately to identify the collected
+snapshot. A partial cut stays partial when the run later settles.
+
+Query `installed-identity --json` on the same executable and use the reviewed
+`package_payload_sha256` as the reader pin. On reopening a saved cut, also pass
+its `data.crosswalk.audit.manifest_sha256` as `--audit-manifest-sha256`.
+The [result-cut envelope](data-contracts.md#verified-comparative-batch-result-cut)
+contains file descriptors. It reads the existing crosswalk from the run
+directory, or from an explicit `--crosswalk-store DIRECTORY`.
+
+If the crosswalk is absent, explicitly export it into a separate existing
+directory and then point the reader there.
+
+```console
+judgmentllm batch crosswalk --run RUN --store STORE --bundle-id BUNDLE_ID --file --destination DIRECTORY --json
+judgmentllm batch result-cut --run RUN --store STORE --bundle-id BUNDLE_ID --reader-sha256 PAYLOAD_SHA256 --crosswalk-store DIRECTORY --json
+```
+
 ## Managed bulk-live
 
 `judgmentllm run --config FILE` selects `live` or `bulk_live` from the

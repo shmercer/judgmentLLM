@@ -62,12 +62,16 @@ def require_store(store: Path) -> None:
 
 
 def _directory_id(
-    directory: Path, root: Path, reader: Callable[[Path], ReadOnlyRepository]
+    directory: Path,
+    root: Path,
+    reader: Callable[[Path], ReadOnlyRepository],
+    *,
+    registered_manifest: bool = False,
 ) -> str:
     path = directory / "manifest.json"
     if path.is_symlink():
         raise LifecycleError("validation", "run directory manifest is invalid")
-    if path.is_file():
+    if not registered_manifest and path.is_file():
         data = parse_json(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise LifecycleError("validation", "run directory manifest is invalid")
@@ -100,13 +104,19 @@ def resolve_run(
     *,
     allow_v12_posix_read: bool = False,
     preserve_files: bool = False,
+    scratch_directory: Path | None = None,
 ) -> tuple[str, Path]:
     identifier, root, _ = _resolve_run(
         run_id,
         store,
         spec,
         allow_v12_posix_read,
-        partial(ReadOnlyRepository, preserve_files=preserve_files),
+        partial(
+            ReadOnlyRepository,
+            preserve_files=preserve_files,
+            scratch_directory=scratch_directory,
+        ),
+        registered_manifest=scratch_directory is not None,
     )
     return identifier, root
 
@@ -139,6 +149,8 @@ def _resolve_run(
     spec: RunSpecification | None,
     allow_v12_posix_read: bool,
     reader: Callable[[Path], ReadOnlyRepository],
+    *,
+    registered_manifest: bool = False,
 ) -> tuple[str, Path, str]:
     # Existing IDs are arbitrary stable strings, including path-like strings.
     # With an explicit store, an exact registry identity takes precedence.
@@ -160,7 +172,9 @@ def _resolve_run(
         if store is not None and Path(store).resolve() != root:
             raise LifecycleError("validation", "run directory and store disagree")
         require_store(root)
-        identifier = _directory_id(directory, root, reader)
+        identifier = _directory_id(
+            directory, root, reader, registered_manifest=registered_manifest
+        )
         with reader(root) as repository:
             if repository.run_directory(identifier) != directory:
                 raise LifecycleError("validation", "run directory identity disagrees")
@@ -171,6 +185,7 @@ def _resolve_run(
                     identifier,
                     unsealed=False,
                     allow_v12_posix_read=allow_v12_posix_read,
+                    registered_manifest=registered_manifest,
                 )
         return identifier, root, run.provider
     root = discover_store(store, spec)

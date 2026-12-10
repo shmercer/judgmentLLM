@@ -101,6 +101,7 @@ class Invocation:
     run_id: str | None = None
     scoring_receipt: bool = False
     scoring_mode: ScoringMode | None = None
+    inspect_on_error: bool = True
 
 
 _invocation: ContextVar[Invocation | None] = ContextVar("lifecycle_cli", default=None)
@@ -138,6 +139,7 @@ def _command_name(args: Sequence[str]) -> str:
         in {
             "prepare",
             "crosswalk",
+            "result-cut",
             "approve-anthropic-submit",
             "approve-gemini-submit",
             "approve-openai-submit",
@@ -415,11 +417,16 @@ def fail(
         )
         return
     run_id, state, artifacts, data = invocation.run_id, None, {}, {}
-    if run_id is not None and invocation.command not in {
-        "runs preparation-proof",
-        "results publish-decisions",
-        "results open-decisions",
-    }:
+    if (
+        run_id is not None
+        and invocation.inspect_on_error
+        and invocation.command
+        not in {
+            "runs preparation-proof",
+            "results publish-decisions",
+            "results open-decisions",
+        }
+    ):
         try:
             run_id, state, artifacts, data = _parts(
                 _get_run_status(run_id, store=invocation.store, control_preflight=True)
@@ -575,9 +582,11 @@ def perform(
     processing: bool = False,
     validation: bool = False,
     present: Callable[[_Model], None] | None = None,
+    inspect_on_error: bool = True,
 ) -> None:
     """Call one public service and present its typed outcome without interpretation of judgments."""
     invocation = _current()
+    invocation.inspect_on_error = inspect_on_error
     seen_warnings: set[str] = set()
 
     def safe_warning(

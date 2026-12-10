@@ -38,7 +38,7 @@ from judgmentllm.config import (
 from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.output_commitments import resolve_schema_selection
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.generation import build_generation_commitment
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -806,6 +806,7 @@ def _load_manifest(
     *,
     unsealed: bool,
     allow_v12_posix_read: bool = False,
+    registered_manifest: bool = False,
 ) -> ExecutableManifest:
     directory = repository.run_directory(run_id)
     fixed = directory / "manifest.json"
@@ -813,9 +814,29 @@ def _load_manifest(
         raise PreparationError(
             "no complete published manifest; incomplete preparation requires a new run"
         )
-    store = ArtifactStore(directory, create=False)
+    store = ArtifactStore(directory, create=False, bounded_reads=registered_manifest)
     try:
-        raw = fixed.read_bytes()
+        if registered_manifest:
+            from judgmentllm.persistence.native_batch import BATCH_METADATA_MAX_BYTES
+
+            sealed = repository.get_run(run_id).manifest_sha256
+            if sealed is None:
+                raise PreparationError("run has no sealed manifest")
+            identity = repository.get_registered_artifact(run_id, sealed)
+            with open_regular_file(
+                fixed,
+                byte_length=identity.byte_length,
+                max_bytes=BATCH_METADATA_MAX_BYTES,
+            ) as stream:
+                raw = stream.read(identity.byte_length + 1)
+            if len(raw) != identity.byte_length or bytes_digest(raw) != sealed:
+                raise PreparationError(
+                    "published manifest differs from its registered identity"
+                )
+            if store.verify(identity) is None:
+                raise PreparationError("published manifest lacks its retained object")
+        else:
+            raw = fixed.read_bytes()
         manifest = parse_executable_manifest(raw)
     except (ValueError, OSError):
         raise PreparationError("published manifest is invalid or incomplete") from None
@@ -844,11 +865,16 @@ def _load_manifest(
         raise PreparationError(
             "published manifest identity or encoding is inconsistent"
         )
-    identity = repository.get_artifact(run_id, bytes_digest(raw))
-    if store.read(identity) != raw:
-        raise PreparationError("published manifest conflicts with its immutable object")
-    if not unsealed and repository.get_manifest(run_id).artifact != identity:
-        raise PreparationError("published manifest conflicts with the database seal")
+    if not registered_manifest:
+        identity = repository.get_artifact(run_id, bytes_digest(raw))
+        if store.read(identity) != raw:
+            raise PreparationError(
+                "published manifest conflicts with its immutable object"
+            )
+        if not unsealed and repository.get_manifest(run_id).artifact != identity:
+            raise PreparationError(
+                "published manifest conflicts with the database seal"
+            )
     if isinstance(manifest, ExecutableRunManifestV8):
         manifest.verify_bound_start_identity(repository.root, run.created_at)
     if isinstance(manifest, ExecutableRunManifestV15) and storage_schema != 4:

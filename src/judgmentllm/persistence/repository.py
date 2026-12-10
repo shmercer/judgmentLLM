@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
@@ -25,7 +26,7 @@ from judgmentllm.batch_models import (
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.io import Result, revalidate_result
 from judgmentllm.persistence import evidence as evidence_store
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.evidence import (
     EvidenceReceipt,
     UsageRevision,
@@ -587,14 +588,18 @@ class Repository:
 
     def get_artifact(self, run_id: str, sha256: str) -> ArtifactIdentity:
         """Load an immutable identity and verify any bytes promised retained."""
+        identity = self.get_registered_artifact(run_id, sha256)
+        if identity.relative_path is not None:
+            ArtifactStore(self.run_directory(run_id), create=False).verify(identity)
+        return identity
+
+    def get_registered_artifact(self, run_id: str, sha256: str) -> ArtifactIdentity:
+        """Read an identity from the registry before opening its file."""
         row = self._one(
             "SELECT sha256,byte_length,media_type,relative_path FROM artifacts WHERE run_id=? AND sha256=?",
             (run_id, sha256),
         )
-        identity = ArtifactIdentity.model_validate(dict(row))
-        if identity.relative_path is not None:
-            ArtifactStore(self.run_directory(run_id), create=False).verify(identity)
-        return identity
+        return ArtifactIdentity.model_validate(dict(row))
 
     def iter_artifacts(self, run_id: str) -> Iterator[ArtifactIdentity]:
         """Traverse registered identities without loading every artifact at once."""
@@ -1423,6 +1428,7 @@ class ReadOnlyRepository(Repository):
         preserve_files: bool = False,
         allow_wal_appends: bool = False,
         verify_registry: Callable[[os.stat_result], None] | None = None,
+        scratch_directory: Path | None = None,
     ) -> None:
         if type(busy_timeout_ms) is not int or busy_timeout_ms < 0:
             raise ValueError("busy timeout must be a nonnegative integer")
@@ -1439,6 +1445,7 @@ class ReadOnlyRepository(Repository):
         self._database = database
         self._wal = database.with_name(database.name + "-wal")
         self._allow_wal_appends = allow_wal_appends
+        self._scratch_directory = scratch_directory
         has_wal = (
             self._wal.exists() if verify_registry is None else self._wal_entry_exists()
         )
@@ -1491,6 +1498,8 @@ class ReadOnlyRepository(Repository):
             self.connection.execute("PRAGMA query_only=ON")
             self.connection.execute("PRAGMA foreign_keys=ON")
             self.connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            if scratch_directory is not None:
+                self.connection.execute("PRAGMA temp_store=MEMORY")
             self.connection.execute("BEGIN")
             verify(self.connection)
             self.connection.execute("ROLLBACK")
@@ -1522,7 +1531,16 @@ class ReadOnlyRepository(Repository):
         )
         try:
             before = tuple(file_signature(path) for path in paths)
-            temporary = tempfile.TemporaryDirectory(prefix="judgmentllm-readonly-")
+            bounded = self._scratch_directory is not None
+            if bounded:
+                for path in paths:
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        raise IntegrityError(
+                            "read-only registry input must be a regular file"
+                        )
+            temporary = tempfile.TemporaryDirectory(
+                prefix="judgmentllm-readonly-", dir=self._scratch_directory
+            )
             self._inspection_snapshot = temporary
             target = Path(temporary.name) / self._database.name
             for path, original in zip(paths, before, strict=True):
@@ -1531,10 +1549,16 @@ class ReadOnlyRepository(Repository):
                         "read-only registry cannot contain symbolic links"
                     )
                 with (
-                    path.open("rb") as source,
+                    (
+                        open_regular_file(path, byte_length=original[2])
+                        if bounded
+                        else path.open("rb")
+                    ) as source,
                     (Path(temporary.name) / path.name).open("xb") as destination,
                 ):
-                    if path == self._wal and self._allow_wal_appends:
+                    if bounded or (path == self._wal and self._allow_wal_appends):
+                        if verify_registry is not None and path == self._database:
+                            verify_registry(os.fstat(source.fileno()))
                         remaining = original[2]
                         while remaining:
                             chunk = source.read(min(remaining, 65_536))

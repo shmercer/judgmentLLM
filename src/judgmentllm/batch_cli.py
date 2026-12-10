@@ -28,6 +28,7 @@ from judgmentllm.native_batch import (
     collect_batch,
     export_batch_crosswalk,
     get_batch_crosswalk,
+    get_batch_result_cut,
     get_batch_status,
     poll_batch,
     prepare_batch,
@@ -58,17 +59,61 @@ def register_commands(app: typer.Typer) -> None:
             str | None,
             typer.Option(help="Use the membership of this saved Batch audit."),
         ] = None,
+        destination: Annotated[
+            Path | None,
+            typer.Option(
+                help="Write JSONL to an existing directory outside the store."
+            ),
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         """Read sealed comparative occurrence and Batch member identities offline."""
         if file:
             perform(
-                lambda: export_batch_crosswalk(run, store=store, bundle_id=bundle_id)
+                lambda: export_batch_crosswalk(
+                    run, store=store, bundle_id=bundle_id, destination=destination
+                ),
+                inspect_on_error=destination is None,
             )
         elif bundle_id is not None:
             fail("validation", "--bundle-id requires --file")
+        elif destination is not None:
+            fail("validation", "--destination requires --file")
         else:
             perform(lambda: get_batch_crosswalk(run, store=store))
+
+    @group.command("result-cut")
+    def result_cut(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option("--store")],
+        bundle_id: Annotated[
+            str, typer.Option(help="ID of the published Batch audit.")
+        ],
+        reader_sha256: Annotated[
+            str, typer.Option(help="Pinned installed wheel payload SHA-256.")
+        ],
+        audit_manifest_sha256: Annotated[
+            str | None,
+            typer.Option(help="Exact audit manifest SHA-256 for a saved cut."),
+        ] = None,
+        crosswalk_store: Annotated[
+            Path | None,
+            typer.Option(help="Read the crosswalk from this separate directory."),
+        ] = None,
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Verify a named comparative Batch result cut and existing crosswalk offline."""
+        perform(
+            lambda: get_batch_result_cut(
+                run,
+                store=store,
+                bundle_id=bundle_id,
+                reader_sha256=reader_sha256,
+                audit_manifest_sha256=audit_manifest_sha256,
+                crosswalk_store=crosswalk_store,
+            ),
+            inspect_on_error=False,
+        )
 
     @group.command("prepare")
     def prepare(

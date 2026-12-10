@@ -181,7 +181,8 @@ Its `data` has `crosswalk_file_version: 1`, `row_schema:
 "batch-occurrence-link-v1"`, `source_manifest_sha256`,
 `presentation_version`, `row_count`, `file` and `audit`.
 The `file` artifact identity has `sha256`, `byte_length`, `media_type`
-(`application/x-ndjson`) and `relative_path` under the original run directory.
+(`application/x-ndjson`) and `relative_path` under the original run directory
+or the explicitly supplied `--destination` directory.
 The file has one UTF-8 JSON object per LF-terminated line. Each object has
 exactly the version-1 inline row fields and follows the same committed order.
 Verify the byte length and SHA-256 over the file as written, and check the
@@ -205,6 +206,32 @@ or a complete object whose descriptor was never returned. Successfully
 repeating an export of the same membership gives the same file identity.
 The inline crosswalk, run manifests, registry, normalized results and saved
 audits retain their existing formats.
+
+### Verified comparative Batch result cut
+
+`batch result-cut --json` returns a version-1 control envelope with
+`run_id`, null `run_status`, and these fields in `data`.
+
+| Field | Contract |
+|---|---|
+| `result_cut_version` | Integer `1`. |
+| `reader` | The installed backend identity v1. Its payload digest equals the requested reader pin. |
+| `audit_manifest` | The verified, existing native Batch audit manifest, with its original schema version, explicit bundle ID, cut watermarks, and companion file identities and counts. |
+| `crosswalk` | The existing version-1 file descriptor. Its `audit` binds the membership to the bundle ID, exact audit manifest SHA-256 and cut. |
+
+The envelope's `artifacts.store`, `artifacts.audit_manifest` and
+`artifacts.crosswalk` give local absolute paths. Audit companion paths are
+relative to the original run directory containing `batch/audits/`. The
+crosswalk path may refer to an explicitly supplied separate directory.
+The result-cut response carries only metadata. Read the existing result and
+audit files by their declared byte identities. Join normalized results to
+the crosswalk by run and attempt ID, and audit members by run and member key.
+
+Save the run and seal from preparation or acceptance. Separately save the
+bundle ID, exact audit manifest SHA-256 and reviewed reader identity from
+successful cut verification. Two cuts may share the same crosswalk bytes
+and source seal while having different audit identities and result watermarks.
+A zero-result audit can prove an empty cut, including its prepared membership.
 
 ## Comparative live occurrence crosswalk
 

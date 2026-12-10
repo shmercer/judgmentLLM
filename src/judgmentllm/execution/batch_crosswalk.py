@@ -1,7 +1,7 @@
-"""Publish a sealed comparative membership stream, optionally at a saved audit."""
+"""Publish or verify a sealed comparative membership stream."""
 
 from collections.abc import Generator, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
@@ -13,9 +13,19 @@ from judgmentllm.execution.batch_exports import (
     AnthropicBatchMemberProvenanceV1,
     BatchAuditCutV1,
     BatchAuditFileV1,
+    BatchAuditManifestV1,
+    BatchAuditManifestV2,
+    BatchAuditManifestV3,
+    BatchAuditManifestV4,
+    BatchAuditReportV1,
+    BatchAuditReportV2,
+    BatchAuditReportV3,
+    BatchAuditReportV4,
     BatchMemberProvenanceV1,
+    audit_lines,
     export_batch_audit,
 )
+from judgmentllm.installed_identity import InstalledIdentityV1
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -40,6 +50,11 @@ from judgmentllm.preparation.manifest import (
 )
 from judgmentllm.presentation import PresentationVersion
 
+_AuditReport = (
+    BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4
+)
+_CROSSWALK_MEDIA_TYPE = "application/x-ndjson"
+
 
 class BatchCrosswalkAuditV1(ExecutionModel):
     bundle_id: SHA256
@@ -61,6 +76,22 @@ class BatchCrosswalkFileV1(ExecutionModel):
     artifacts: dict[Literal["crosswalk"], str]
 
 
+class BatchResultCutV1(ExecutionModel):
+    """A named comparative audit and verified membership for one installed reader."""
+
+    result_cut_version: Literal[1] = 1
+    run_id: ID
+    reader: InstalledIdentityV1
+    audit_manifest: (
+        BatchAuditManifestV1
+        | BatchAuditManifestV2
+        | BatchAuditManifestV3
+        | BatchAuditManifestV4
+    )
+    crosswalk: BatchCrosswalkFileV1
+    artifacts: dict[Literal["store", "audit_manifest", "crosswalk"], str]
+
+
 def _audit_members(
     store: ArtifactStore,
     file: BatchAuditFileV1,
@@ -69,35 +100,105 @@ def _audit_members(
     path = store.verify(file.artifact)
     if path is None:
         raise IntegrityError("Batch audit member file was not retained")
-    digest = sha256()
-    length = count = 0
-    with path.open("rb") as stream:
+    count = 0
+    with closing(audit_lines(path, file)) as stream:
         for line in stream:
-            digest.update(line)
-            length += len(line)
             count += 1
             yield model.model_validate_json(line).preparation
-    if (digest.hexdigest(), length, count) != (
-        file.artifact.sha256,
-        file.artifact.byte_length,
-        file.rows,
-    ):
+    if count != file.rows:
         raise IntegrityError("Batch audit member file differs from its commitment")
 
 
 def publish_batch_crosswalk(
-    run_id: str, root: Path, *, bundle_id: str | None
+    run_id: str,
+    root: Path,
+    *,
+    bundle_id: str | None,
+    destination: Path | None = None,
+    scratch_directory: Path | None = None,
 ) -> BatchCrosswalkFileV1:
+    crosswalk, _ = _batch_crosswalk(
+        run_id,
+        root,
+        bundle_id=bundle_id,
+        directory=destination,
+        scratch_directory=scratch_directory,
+    )
+    return crosswalk
+
+
+def read_batch_result_cut(
+    run_id: str,
+    root: Path,
+    *,
+    bundle_id: str,
+    reader: InstalledIdentityV1,
+    scratch_directory: Path,
+    audit_manifest_sha256: str | None,
+    crosswalk_store: Path | None,
+) -> BatchResultCutV1:
+    crosswalk, audit = _batch_crosswalk(
+        run_id,
+        root,
+        bundle_id=bundle_id,
+        directory=crosswalk_store,
+        scratch_directory=scratch_directory,
+        read_only=True,
+        audit_manifest_sha256=audit_manifest_sha256,
+    )
+    assert audit is not None
+    return BatchResultCutV1(
+        run_id=run_id,
+        reader=reader,
+        audit_manifest=audit.manifest,
+        crosswalk=crosswalk,
+        artifacts={
+            "store": str(root),
+            "audit_manifest": audit.manifest_path,
+            "crosswalk": crosswalk.artifacts["crosswalk"],
+        },
+    )
+
+
+def _batch_crosswalk(
+    run_id: str,
+    root: Path,
+    *,
+    bundle_id: str | None,
+    directory: Path | None,
+    scratch_directory: Path | None,
+    read_only: bool = False,
+    audit_manifest_sha256: str | None = None,
+) -> tuple[BatchCrosswalkFileV1, _AuditReport | None]:
+    if directory is not None:
+        directory = directory.resolve()
+        if directory.is_relative_to(root) or root.is_relative_to(directory):
+            raise LifecycleError(
+                "validation",
+                "crosswalk directory must be separate from the execution store",
+            )
+        if not directory.is_dir():
+            raise LifecycleError("validation", "crosswalk directory must already exist")
     with ExitStack() as staging:
-        with ReadOnlyRepository(root, preserve_files=True) as repository:
+        with ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch_directory
+        ) as repository:
             repository.connection.execute("BEGIN")
-            store = ArtifactStore(repository.run_directory(run_id), create=False)
+            store = ArtifactStore(
+                repository.run_directory(run_id),
+                create=False,
+                bounded_reads=scratch_directory is not None,
+            )
             if store.root == root or not store.root.is_relative_to(root):
                 raise IntegrityError(
                     "Batch crosswalk run directory is outside its registry root"
                 )
             manifest = _load_manifest(
-                repository, run_id, unsealed=False, allow_v12_posix_read=True
+                repository,
+                run_id,
+                unsealed=False,
+                allow_v12_posix_read=True,
+                registered_manifest=scratch_directory is not None,
             )
             if (
                 not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15)
@@ -106,13 +207,29 @@ def publish_batch_crosswalk(
                 raise LifecycleError(
                     "validation", "crosswalk requires a sealed pairwise Batch run"
                 )
-            seal = repository.get_manifest(run_id).artifact.sha256
+            seal = repository.get_run(run_id).manifest_sha256
+            assert seal is not None
             audit = None
+            saved = None
             members = None
             through = None
             if bundle_id is not None:
-                bundle = export_batch_audit(run_id, root, bundle_id=bundle_id).manifest
+                saved = export_batch_audit(
+                    run_id,
+                    root,
+                    bundle_id=bundle_id,
+                    scratch_directory=scratch_directory,
+                )
+                bundle = saved.manifest
                 digest = bytes_digest(canonical_bytes(bundle))
+                if (
+                    audit_manifest_sha256 is not None
+                    and audit_manifest_sha256 != digest
+                ):
+                    raise LifecycleError(
+                        "execution",
+                        "saved Batch audit differs from the pinned manifest",
+                    )
                 if (
                     bundle.cut.source_manifest_sha256 != seal
                     or semantic_digest("native-batch-audit-v1", [run_id, bundle.cut])
@@ -121,7 +238,6 @@ def publish_batch_crosswalk(
                     raise IntegrityError(
                         "Batch crosswalk audit cut differs from the seal"
                     )
-                store.verify(repository.get_artifact(run_id, digest))
                 files = {file.name: file for file in bundle.files}
                 shard_count = files["jobs.jsonl"].rows
                 member_file = files["members.jsonl"]
@@ -157,10 +273,40 @@ def publish_batch_crosswalk(
                     count += 1
                     yield canonical_bytes(row) + b"\n"
 
-            staged = staging.enter_context(
-                store.staged_stream(chunks(), "application/x-ndjson")
+            output = (
+                store
+                if directory is None
+                else ArtifactStore(directory, create=False, bounded_reads=True)
             )
-        identity = staged.identity
+            staged = None
+            if read_only:
+                # Crosswalk objects are unregistered. Derive the exact expected
+                # identity from the verified cut before trusting any existing file.
+                digest = sha256()
+                length = 0
+                for chunk in chunks():
+                    digest.update(chunk)
+                    length += len(chunk)
+                checksum = digest.hexdigest()
+                relative_path = f"objects/{checksum[:2]}/{checksum}"
+                identity = ArtifactIdentity(
+                    sha256=checksum,
+                    byte_length=length,
+                    media_type=_CROSSWALK_MEDIA_TYPE,
+                    relative_path=relative_path,
+                )
+                path = output.root / relative_path
+                if not path.exists() and not path.is_symlink():
+                    raise LifecycleError(
+                        "not_found",
+                        "verified cut requires an existing crosswalk artifact",
+                    )
+                output.verify(identity)
+            else:
+                staged = staging.enter_context(
+                    output.staged_stream(chunks(), _CROSSWALK_MEDIA_TYPE)
+                )
+                identity = staged.identity
         assert identity.relative_path is not None
         report = BatchCrosswalkFileV1(
             run_id=run_id,
@@ -169,8 +315,9 @@ def publish_batch_crosswalk(
             row_count=count,
             file=identity,
             audit=audit,
-            artifacts={"crosswalk": str(store.root / identity.relative_path)},
+            artifacts={"crosswalk": str(output.root / identity.relative_path)},
         )
         # Finish all evidence and snapshot checks before linking the object.
-        staged.publish()
-        return report
+        if staged is not None:
+            staged.publish()
+        return report, saved

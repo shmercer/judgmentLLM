@@ -5,9 +5,11 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import stat
 import tempfile
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
+from io import BufferedReader
 from pathlib import Path
 
 # Shared M1 validation also rejects mutations of frozen model copies.
@@ -43,6 +45,39 @@ def _file_digest(path: Path) -> tuple[str, int]:
             digest.update(chunk)
             length += len(chunk)
     return digest.hexdigest(), length
+
+
+@contextmanager
+def open_regular_file(
+    path: Path, *, byte_length: int | None = None, max_bytes: int | None = None
+) -> Generator[BufferedReader]:
+    """Check regular-file type and length before reading any content."""
+
+    def check(info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode):
+            raise ArtifactIntegrityError("retained input must be a regular file")
+        if byte_length is not None and info.st_size != byte_length:
+            raise ArtifactIntegrityError(
+                "retained input differs from its committed byte length"
+            )
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise ArtifactIntegrityError("retained input exceeds its byte limit")
+
+    def opener(name: str, flags: int) -> int:
+        return os.open(
+            name, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        )
+
+    before = path.lstat()
+    check(before)
+    with open(path, "rb", opener=opener) as stream:
+        opened = os.fstat(stream.fileno())
+        check(opened)
+        if opened.st_size != before.st_size or (
+            before.st_ino and not os.path.samestat(before, opened)
+        ):
+            raise ArtifactIntegrityError("retained input changed while opening")
+        yield stream
 
 
 class StagedArtifact:
@@ -96,8 +131,11 @@ class ArtifactStore:
     or temporary file, never a deliberately overwritten earlier object.
     """
 
-    def __init__(self, root: str | Path, *, create: bool = True) -> None:
+    def __init__(
+        self, root: str | Path, *, create: bool = True, bounded_reads: bool = False
+    ) -> None:
         self.root = Path(root).resolve()
+        self.bounded_reads = bounded_reads
         if not create:
             try:
                 if not self.root.is_dir():
@@ -175,7 +213,11 @@ class ArtifactStore:
         try:
             digest = hashlib.sha256()
             length = 0
-            with path.open("rb") as stream:
+            with (
+                open_regular_file(path, byte_length=identity.byte_length)
+                if self.bounded_reads
+                else path.open("rb")
+            ) as stream:
                 while chunk := stream.read(
                     min(1024 * 1024, identity.byte_length - length + 1)
                 ):
@@ -195,15 +237,23 @@ class ArtifactStore:
             )
         return path
 
-    def read(self, identity: ArtifactIdentity) -> bytes:
+    def read(
+        self, identity: ArtifactIdentity, *, max_bytes: int | None = None
+    ) -> bytes:
         """Read verified retained bytes; hash-only content cannot be reconstructed."""
+        if max_bytes is not None and identity.byte_length > max_bytes:
+            raise ArtifactIntegrityError("retained input exceeds its byte limit")
         path = self.verify(identity)
         if path is None:
             raise ArtifactIntegrityError(
                 "artifact bytes were intentionally not retained"
             )
         try:
-            with path.open("rb") as stream:
+            with (
+                open_regular_file(path, byte_length=identity.byte_length)
+                if self.bounded_reads
+                else path.open("rb")
+            ) as stream:
                 data = stream.read(identity.byte_length + 1)
         except OSError:
             raise ArtifactIntegrityError(

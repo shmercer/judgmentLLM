@@ -263,6 +263,44 @@ Crosswalk staging needs disk space for a complete crosswalk in the run
 directory. The control response size is independent of row count and
 includes the run ID and local artifact path.
 
+### Read an already published comparative result cut
+
+Use [`batch result-cut`](cli-spec.md#verify-a-comparative-batch-result-cut) or
+`get_batch_result_cut` with the exact bundle ID and the reviewed installed
+reader payload digest. These use the canonical named-audit verifier and
+stream the sealed membership to derive the exact expected crosswalk digest,
+length and row count. They verify the existing file at that identity. Missing
+or mismatched audit evidence, missing or damaged crosswalk files, and absent
+or mismatched installed build identity fail the handoff. Results and
+companions remain in their original files. Verification can use temporary
+disk for a preserved registry snapshot and the existing OpenAI audit checks.
+The handoff checks scratch directory candidates by filesystem metadata before
+creating a temporary file. The chosen directory is outside the execution
+store and is passed explicitly to both the registry snapshot and audit
+verification. A configured temporary directory inside the execution store
+causes the command to fail.
+
+The reader checks regular-file type and committed length before reading
+retained artifacts. It checks companion lengths and locations against their
+registry entries before scanning bytes. The fixed run manifest is checked
+against its sealed registration before parsing. The named audit reference
+must fit within 4 MiB and match a registered object before parsing. The
+handoff bounds parsed metadata files and audit JSONL records at 4 MiB, and
+quoted audit CSV records at 8 MiB. Whole companion files and crosswalks
+are verified incrementally.
+For OpenAI audits, the handoff checks the registered JSON media type and
+canonical byte length of control receipts and operation intents before
+verifying their retained bytes.
+
+If the file is absent, `batch crosswalk --file --destination DIRECTORY`
+with the same explicit bundle ID can stage and publish the exact JSONL in a
+separate researcher-owned directory. Pass that directory as `--crosswalk-store`
+when verifying. The explicit export uses immutable content-addressed
+publication. Repeating it can reuse an identical object, and conflicting
+bytes at the target path cause an error. Both operations read the original
+registry and audit evidence without writing to the execution store. Use
+temporary storage outside that store for verification scratch.
+
 ### Wait for accepted jobs
 
 `batch collect --wait` and `collect_batch(..., wait=True)` (also
@@ -1389,6 +1427,11 @@ links at the original cut. Member receipts must match observations recorded
 by the event high-water mark, and retained rows must match the screened source
 commitment. Synthetic evidence establishes no serving compatibility or
 activation authority.
+
+The internal Gemini audit distinguishes missing or unreadable members, unsafe
+content, length mismatches, and digest mismatches. The public
+`results provenance --bundle-id` command reports these as
+`durable run integrity or storage operation failed`.
 
 ### Explicit native rubric output
 

@@ -13,7 +13,7 @@ from judgmentllm.batch_models import (
     BatchStopV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
@@ -58,30 +58,60 @@ def register(repository: Repository, run_id: str, identity: ArtifactIdentity) ->
             raise IntegrityError("batch artifact registration conflicts")
 
 
+BATCH_METADATA_MAX_BYTES = 4_194_304
+
+
 def read_reference(
-    repository: Repository, run_id: str, reference: str, model: type[T]
+    repository: Repository,
+    run_id: str,
+    reference: str,
+    model: type[T],
+    *,
+    registered: bool = False,
 ) -> T | None:
-    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=registered
+    )
     path = store.reference_path(reference)
     if not path.exists():
         return None
     if path.is_symlink():
         raise IntegrityError("batch receipt reference is invalid")
-    with path.open("rb") as stream:
-        raw = stream.read(4_194_305)
-    if len(raw) > 4_194_304:
+    with (
+        open_regular_file(path, max_bytes=BATCH_METADATA_MAX_BYTES)
+        if registered
+        else path.open("rb")
+    ) as stream:
+        raw = stream.read(BATCH_METADATA_MAX_BYTES + 1)
+    if len(raw) > BATCH_METADATA_MAX_BYTES:
         raise IntegrityError("batch metadata receipt exceeds its bound")
+    digest = bytes_digest(raw)
+    identity = ArtifactIdentity(
+        sha256=digest,
+        byte_length=len(raw),
+        media_type="application/json",
+        relative_path=f"objects/{digest[:2]}/{digest}",
+    )
+    if registered:
+        try:
+            commitment = repository.get_registered_artifact(run_id, digest)
+        except NotFoundError:
+            raise IntegrityError(
+                "batch metadata reference has no registration"
+            ) from None
+        if (commitment.byte_length, commitment.relative_path) != (
+            identity.byte_length,
+            identity.relative_path,
+        ):
+            raise IntegrityError(
+                "batch metadata reference differs from its registration"
+            )
+        store.verify(commitment)
     value = model.model_validate_json(raw)
     if canonical_bytes(value) != raw:
         raise IntegrityError("batch receipt encoding conflicts")
-    store.verify(
-        ArtifactIdentity(
-            sha256=bytes_digest(raw),
-            byte_length=len(raw),
-            media_type="application/json",
-            relative_path=f"objects/{bytes_digest(raw)[:2]}/{bytes_digest(raw)}",
-        )
-    )
+    if not registered:
+        store.verify(identity)
     return value
 
 

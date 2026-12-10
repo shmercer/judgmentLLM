@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import csv
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import closing
 from hashlib import sha256
 from itertools import islice, zip_longest
 from pathlib import Path
@@ -70,14 +71,25 @@ from judgmentllm.gemini_batch_models import (
 )
 from judgmentllm.io import export_results_csv, write_results_jsonl
 from judgmentllm.output_contracts import decode_assessment_output
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
     semantic_digest,
 )
-from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError, RunState
-from judgmentllm.persistence.native_batch import latest, read_reference, register, rows
+from judgmentllm.persistence.models import (
+    ArtifactIdentity,
+    IntegrityError,
+    NotFoundError,
+    RunState,
+)
+from judgmentllm.persistence.native_batch import (
+    BATCH_METADATA_MAX_BYTES,
+    latest,
+    read_reference,
+    register,
+    rows,
+)
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
@@ -108,6 +120,39 @@ class BatchAuditFileV1(EvidenceModel):
     name: str
     artifact: ArtifactIdentity
     rows: int = Field(ge=0)
+
+
+def audit_lines(path: Path, file: BatchAuditFileV1) -> Generator[bytes]:
+    """Read bounded companion records and verify the streamed bytes."""
+    remaining = file.artifact.byte_length
+    limit = BATCH_METADATA_MAX_BYTES
+    if file.name.endswith(".csv"):
+        # CSV quoting can double JSON cell quotes. Cells contain escaped newlines.
+        limit = 2 * limit
+    digest = sha256()
+    with open_regular_file(path, byte_length=remaining) as source:
+        while remaining:
+            line = source.readline(min(remaining, limit) + 1)
+            if not line.endswith(b"\n") or len(line) > min(remaining, limit):
+                raise IntegrityError(
+                    "Batch audit contains an incomplete or oversized record"
+                )
+            remaining -= len(line)
+            digest.update(line)
+            yield line
+        if source.read(1) or digest.hexdigest() != file.artifact.sha256:
+            raise IntegrityError("Batch audit bytes differ from the registered file")
+
+
+def _read_audit_metadata(
+    repository: Repository, store: ArtifactStore, run_id: str, digest: str
+) -> bytes:
+    if not store.bounded_reads:
+        return store.read(repository.get_artifact(run_id, digest))
+    return store.read(
+        repository.get_registered_artifact(run_id, digest),
+        max_bytes=BATCH_METADATA_MAX_BYTES,
+    )
 
 
 class BatchAuditCutV1(EvidenceModel):
@@ -471,9 +516,15 @@ def _openai_audit_cut_state(cut: BatchAuditCutV1) -> str:
 
 
 def export_batch_audit(
-    run_id: str, root: Path, *, bundle_id: str | None = None
+    run_id: str,
+    root: Path,
+    *,
+    bundle_id: str | None = None,
+    scratch_directory: Path | None = None,
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
-    with ReadOnlyRepository(root, preserve_files=bundle_id is not None) as inspection:
+    with ReadOnlyRepository(
+        root, preserve_files=bundle_id is not None, scratch_directory=scratch_directory
+    ) as inspection:
         if bundle_id is None:
             preflight_run_write(inspection, run_id, gemini_execution=True)
         manifest = _load_manifest(
@@ -481,6 +532,7 @@ def export_batch_audit(
             run_id,
             unsealed=False,
             allow_v12_posix_read=bundle_id is not None,
+            registered_manifest=scratch_directory is not None,
         )
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("batch audit requires a native batch manifest")
@@ -496,7 +548,10 @@ def export_batch_audit(
             if openai
             else BatchAuditManifestV1
         )
-        store = ArtifactStore(inspection.run_directory(run_id), create=False)
+        bounded = scratch_directory is not None
+        store = ArtifactStore(
+            inspection.run_directory(run_id), create=False, bounded_reads=bounded
+        )
         if gemini:
             from judgmentllm.execution.gemini_batch import (
                 reject_unbound_developer_scope,
@@ -506,11 +561,18 @@ def export_batch_audit(
         if bundle_id is not None:
             if openai or gemini:
                 inspection.connection.execute("BEGIN")
+            verify_named = (
+                type(manifest) is ExecutableRunManifestV12
+                or openai
+                or anthropic
+                or gemini
+            )
             bundle = read_reference(
                 inspection,
                 run_id,
                 f"batch/audits/{bundle_id}.json",
                 bundle_model,
+                registered=verify_named and bounded,
             )
             if (
                 bundle is None
@@ -518,14 +580,12 @@ def export_batch_audit(
                 or bundle.run_id != run_id
             ):
                 raise IntegrityError("batch audit bundle identity differs")
-            verify_named = (
-                type(manifest) is ExecutableRunManifestV12
-                or openai
-                or anthropic
-                or gemini
-            )
             if verify_named:
-                seal = inspection.get_manifest(run_id).artifact.sha256
+                seal = (
+                    inspection.get_run(run_id).manifest_sha256
+                    if bounded
+                    else inspection.get_manifest(run_id).artifact.sha256
+                )
                 if bundle.cut.source_manifest_sha256 != seal:
                     raise IntegrityError("batch audit cut differs from the run seal")
                 if (
@@ -534,7 +594,8 @@ def export_batch_audit(
                 ):
                     raise IntegrityError("batch audit cut differs from the bundle ID")
                 digest = bytes_digest(canonical_bytes(bundle))
-                store.read(inspection.get_artifact(run_id, digest))
+                if not bounded:
+                    store.read(inspection.get_artifact(run_id, digest))
                 if (
                     openai
                     and not inspection.connection.execute(
@@ -553,20 +614,39 @@ def export_batch_audit(
                     raise IntegrityError("batch audit companion set differs")
             retained_files: dict[str, Path] = {}
             for file in bundle.files:
+                if verify_named and bounded:
+                    try:
+                        registered = inspection.get_registered_artifact(
+                            run_id, file.artifact.sha256
+                        )
+                    except NotFoundError:
+                        raise IntegrityError(
+                            "Batch audit companion has no registration"
+                        ) from None
+                    if (registered.relative_path, registered.byte_length) != (
+                        file.artifact.relative_path,
+                        file.artifact.byte_length,
+                    ):
+                        raise IntegrityError(
+                            "Batch audit companion differs from registration"
+                        )
                 retained = store.verify(file.artifact)
                 if verify_named and retained is None:
                     raise IntegrityError(
                         "batch audit companion bytes were not retained"
                     )
                 if openai and retained is not None:
-                    registered = inspection.get_artifact(run_id, file.artifact.sha256)
-                    if (registered.relative_path, registered.byte_length) != (
-                        file.artifact.relative_path,
-                        file.artifact.byte_length,
-                    ):
-                        raise IntegrityError(
-                            "OpenAI Batch audit companion differs from registration"
+                    if not bounded:
+                        registered = inspection.get_artifact(
+                            run_id, file.artifact.sha256
                         )
+                        if (registered.relative_path, registered.byte_length) != (
+                            file.artifact.relative_path,
+                            file.artifact.byte_length,
+                        ):
+                            raise IntegrityError(
+                                "OpenAI Batch audit companion differs from registration"
+                            )
                     retained_files[file.name] = retained
             if isinstance(manifest, ExecutableRunManifestV13):
                 from judgmentllm.execution.openai_batch_audit import verify_named_openai
@@ -577,6 +657,7 @@ def export_batch_audit(
                     manifest,
                     cast(BatchAuditManifestV2, bundle),
                     retained_files,
+                    scratch_directory=scratch_directory,
                 )
             if anthropic:
                 _verify_named_http_diagnostics(
@@ -1005,7 +1086,7 @@ def _verify_named_http_diagnostics(
         diagnostic = AnthropicBatchHTTPDiagnosticV1.model_validate_json(raw)
         if (
             canonical_bytes(diagnostic) != raw.encode()
-            or store.read(repository.get_artifact(bundle.run_id, digest))
+            or _read_audit_metadata(repository, store, bundle.run_id, digest)
             != raw.encode()
         ):
             raise IntegrityError("Anthropic Batch HTTP diagnostic encoding differs")
@@ -1058,7 +1139,7 @@ def _verify_http_diagnostic(
         if row is None:
             raise IntegrityError("Anthropic Batch HTTP diagnostic lacks its intent")
         intent = BatchOperationIntentV1.model_validate_json(
-            store.read(repository.get_artifact(run_id, row[0]))
+            _read_audit_metadata(repository, store, run_id, row[0])
         )
         if (
             intent.run_id != run_id
@@ -1074,7 +1155,9 @@ def _verify_http_diagnostic(
     if record.body is not None:
         if (record.body.relative_path is not None) != (
             capture == "full"
-        ) or repository.get_artifact(run_id, record.body.sha256) != record.body:
+        ) or repository.get_registered_artifact(
+            run_id, record.body.sha256
+        ) != record.body:
             raise IntegrityError("Anthropic Batch HTTP diagnostic retention differs")
         store.verify(record.body)
     if record.headers_sha256 is not None:
@@ -1085,7 +1168,7 @@ def _verify_http_diagnostic(
         if row is None:
             raise IntegrityError("Anthropic Batch HTTP diagnostic lacks its headers")
         header = AnthropicBatchHTTPDiagnosticV1.model_validate_json(
-            store.read(repository.get_artifact(run_id, record.headers_sha256))
+            _read_audit_metadata(repository, store, run_id, record.headers_sha256)
         )
         common = (
             "call_id",
@@ -1120,7 +1203,7 @@ def _gemini_fact_at(
     ).fetchone()
     if row is None:
         raise IntegrityError("Gemini Batch audit lacks associated evidence")
-    return store.read(repository.get_artifact(run_id, row[0]))
+    return _read_audit_metadata(repository, store, run_id, row[0])
 
 
 def _verify_gemini_control(
@@ -1166,7 +1249,7 @@ def _verify_gemini_control(
             or shard_id is not None
             and parsed.shard_id != shard_id
             or bytes_digest(canonical_bytes(parsed)) != row[1]
-            or store.read(repository.get_artifact(run_id, row[1]))
+            or _read_audit_metadata(repository, store, run_id, row[1])
             != canonical_bytes(parsed)
         ):
             raise IntegrityError("Gemini Batch audit intent differs")
@@ -1373,7 +1456,7 @@ def _verify_gemini_control(
             record.manifest_sha256 != seal
             or record.sequence != preceding + 1
             or shard is None
-            or store.read(repository.get_artifact(run_id, shard[0]))
+            or _read_audit_metadata(repository, store, run_id, shard[0])
             != shard[1].encode()
             or blocked is not None
             or (
@@ -1412,7 +1495,7 @@ def _verify_named_gemini_controls(
         (bundle.run_id, bundle.cut.fact_high_water_mark),
     )
     count = 0
-    with path.open("rb") as source:
+    with closing(audit_lines(path, companion)) as source:
         for line, row in zip_longest(source, facts):
             if line is None or row is None:
                 raise IntegrityError("Gemini Batch named audit control set differs")
@@ -1429,8 +1512,8 @@ def _verify_named_gemini_controls(
                 )
                 != tuple(row)
                 or bytes_digest(record) != control.receipt_sha256
-                or store.read(
-                    repository.get_artifact(bundle.run_id, control.receipt_sha256)
+                or _read_audit_metadata(
+                    repository, store, bundle.run_id, control.receipt_sha256
                 )
                 != record
             ):
@@ -1511,6 +1594,8 @@ def _read_gemini_audit_member(
 ) -> None:
     from judgmentllm.execution.gemini_batch import read_retained_member
 
+    if store.bounded_reads:
+        store.verify(evidence.retained)
     try:
         _, (_, response, reported, _, exact) = read_retained_member(
             store, evidence.retained, evidence.member_key, fixture=fixture
@@ -1628,7 +1713,7 @@ def _verify_gemini_member_at_cut(
             "batch-observation-v1",
             [member.member_key, "output" if evidence.kind == "response" else "error"],
         )
-        or store.read(repository.get_artifact(run_id, digest)) != raw
+        or _read_audit_metadata(repository, store, run_id, digest) != raw
     ):
         raise IntegrityError("Gemini Batch audit member observation bridge differs")
     accepted = _gemini_fact_at(
@@ -1710,7 +1795,7 @@ def _verify_named_gemini_members(
     path = store.verify(companion.artifact)
     assert path is not None
     count = receipts = 0
-    with path.open("rb") as source:
+    with closing(audit_lines(path, companion)) as source:
         for line, prepared in zip_longest(
             source, _sealed_gemini_members(repository, manifest)
         ):
