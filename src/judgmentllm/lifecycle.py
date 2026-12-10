@@ -11,7 +11,7 @@ import os
 import sqlite3
 import tempfile
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Coroutine, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
@@ -1318,20 +1318,30 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
     progress_jsonl: LiveProgress | None = None,
     grouped_progress_only: bool = False,
 ) -> RunSummary:
+    return _run_with_live_progress(
+        lambda reporter: _arun(
+            config,
+            store=store,
+            progress=progress,
+            mock=mock,
+            mode=None,
+            on_mode=on_mode,
+            live_progress=reporter,
+            grouped_progress_only=grouped_progress_only,
+        ),
+        progress_jsonl,
+    )
+
+
+def _run_with_live_progress(
+    operation: Callable[
+        [LiveProgressReporter | None], Coroutine[None, None, RunSummary]
+    ],
+    progress_jsonl: LiveProgress | None,
+) -> RunSummary:
     reporter = LiveProgressReporter(progress_jsonl) if progress_jsonl else None
     try:
-        result = asyncio.run(
-            _arun(
-                config,
-                store=store,
-                progress=progress,
-                mock=mock,
-                mode=None,
-                on_mode=on_mode,
-                live_progress=reporter,
-                grouped_progress_only=grouped_progress_only,
-            )
-        )
+        result = asyncio.run(operation(reporter))
     except KeyboardInterrupt:
         if reporter is not None:
             reporter.emit("interrupted")
@@ -1451,17 +1461,20 @@ def start_grouped_decisions(
     store: str | Path,
     preparation_seal: str | None = None,
     progress: Progress | None = None,
+    progress_jsonl: LiveProgress | None = None,
 ) -> RunSummary:
     """Start or recover a bound run. OpenAI rubric starts can omit the seal."""
     _no_event_loop("start_grouped_decisions")
-    return asyncio.run(
-        aresume_run(
+    return _run_with_live_progress(
+        lambda reporter: aresume_run(
             run_id,
             store=store,
             progress=progress,
             _preparation_seal=preparation_seal,
             _start_prepared=True,
-        )
+            _bound_progress=reporter,
+        ),
+        progress_jsonl,
     )
 
 
@@ -1476,6 +1489,7 @@ async def aresume_run(
     mock: MockExecutionOptions | None = None,
     _preparation_seal: str | None = None,
     _start_prepared: bool = False,
+    _bound_progress: LiveProgressReporter | None = None,
 ) -> RunSummary:
     """Recover original work and optionally authorize one exact retry subset."""
     start_prepared = _start_prepared or _preparation_seal is not None
@@ -1657,6 +1671,18 @@ async def aresume_run(
             executor_closes = (
                 sealed is not None and sealed.execution.mode == "bulk_live"
             )
+            live_progress = (
+                _bound_progress
+                if _bound_progress is not None
+                and isinstance(sealed, ExecutableRunManifestV8)
+                and sealed.public_bound_rubric_start
+                and sealed.execution.request_grouping.mode == "auto"
+                else None
+            )
+            if live_progress is not None:
+                live_progress.emit("preparing")
+                if not executor_closes:
+                    live_progress.emit("executing")
             await recover_run(
                 identifier,
                 store=root,
@@ -1664,6 +1690,7 @@ async def aresume_run(
                 spec=spec,
                 use_frozen_snapshot=use_frozen_snapshot,
                 preparation_seal=_preparation_seal,
+                bulk_progress=live_progress if executor_closes else None,
             )
             result = _summary(
                 identifier,

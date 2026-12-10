@@ -950,6 +950,16 @@ V4 OpenAI Decisions rubric configuration with automatic request grouping in
 `live` or `bulk_live`. Then pass both `--scoring-receipt` and
 `--progress-jsonl`. Without the capability, use the quiet receipt invocation.
 
+For a bound OpenAI Decisions rubric prepared with automatic request grouping in
+`live` or `bulk_live`, look for
+`openai-decisions-grouped-rubric-bound-start-progress-v1` in the same executable's
+successful capability probe. Add `--progress-jsonl` to the existing
+`runs start --json` invocation with the saved run ID and store and, if supplied,
+the original seal. Display the same validated `live_progress` frames. Use the
+stdout envelope and exit status for the outcome and the existing bound recovery
+procedure if the envelope is lost. When the capability is absent, use the same
+start invocation with `--json` alone.
+
 Stderr must be a POSIX pipe for these advisory frames. A launcher can expose
 a socket pair as captured stderr. If it does, route stderr through a POSIX
 pipe and keep stdout and the command's exit status separate.

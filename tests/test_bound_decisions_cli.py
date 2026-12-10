@@ -306,18 +306,16 @@ def test_single_rubric_recovers_original_attempts_after_lost_send(
     assert not (tmp_path / "forwarding.jsonl").exists()
 
     start = ("runs", "start", *identity, "--preparation-seal", seal)
-    assert (
-        control(
-            cli(
-                tmp_path,
-                *start,
-                filtered=False,
-                offline_auth=True,
-                stop_before_ordinal=1,
-            )
-        )["data"]["successful_results"]
-        == 1
+    first_start = cli(
+        tmp_path,
+        *start,
+        "--progress-jsonl",
+        filtered=False,
+        offline_auth=True,
+        stop_before_ordinal=1,
     )
+    assert control(first_start)["data"]["successful_results"] == 1
+    assert "live_progress" not in first_start.stderr
     with ReadOnlyRepository(store) as repository:
         original_ids = [a.attempt_id for a in repository.iter_attempts("001")]
         (original_result,) = repository.iter_results("001")
@@ -490,7 +488,9 @@ def test_lost_forwarding_reply_stays_unknown_on_original_attempt(
     assert lost_status["data"]["submission_certainty"]["unknown"] == 1
     assert lost_status["data"]["recovery_required"] is True
     for _ in range(2):
-        recovered = control(offline(tmp_path, *start))
+        replay = offline(tmp_path, *start, "--progress-jsonl")
+        assert "live_progress" not in replay.stderr
+        recovered = control(replay)
         assert recovered["status"] == recovered["run_status"] == "partial"
         assert recovered["data"]["preparation"] == prepared["data"]["preparation"]
         assert recovered["data"]["unresolved_submissions"] == 1

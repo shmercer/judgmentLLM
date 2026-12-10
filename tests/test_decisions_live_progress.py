@@ -12,6 +12,7 @@ from time import monotonic, sleep
 import pytest
 from pydantic import JsonValue
 from test_batch_progress import fill_pipe
+from test_bound_decisions_cli import offline, prepare
 from test_openai_decisions_processes import HOOK, OFFLINE_LAUNCHER, cli, control
 from test_openai_decisions_sdk import spec_for
 from typer.testing import CliRunner
@@ -23,6 +24,7 @@ from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
 from judgmentllm.config import RunSpecV4
 from judgmentllm.lifecycle_models import LiveProgressEventV1
+from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.scoring_control import ScoringControlEnvelopeV1
 
 
@@ -77,7 +79,7 @@ def test_bulk_progress_counts_commits_when_frames_are_dropped_or_throttled(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")
-@pytest.mark.parametrize("receipt", [False, True], ids=["standard", "receipt"])
+@pytest.mark.parametrize("entrypoint", ["standard", "receipt", "bound-start"])
 @pytest.mark.parametrize(
     "bulk,stderr_mode",
     [
@@ -89,8 +91,13 @@ def test_bulk_progress_counts_commits_when_frames_are_dropped_or_throttled(
     ],
 )
 def test_installed_decisions_live_progress(
-    tmp_path: Path, bulk: bool, stderr_mode: str, receipt: bool
+    tmp_path: Path, bulk: bool, stderr_mode: str, entrypoint: str
 ) -> None:
+    receipt = entrypoint == "receipt"
+    bound = entrypoint == "bound-start"
+    coarse_stages = [] if receipt else ["started", "finished"]
+    if entrypoint == "standard":
+        coarse_stages.insert(1, "prepared")
     requests = 2 if bulk else 1
     spec = spec_for(tmp_path / "inputs", sources=requests, maximum=3)
     if bulk:
@@ -98,6 +105,15 @@ def test_installed_decisions_live_progress(
     config = tmp_path / "private-config.json"
     config.write_text(spec.model_dump_json(), encoding="utf-8")
     store = tmp_path / "private-store"
+    store_args = ("--store", str(store))
+    command = ("run", "--config", str(config), *store_args)
+    preparation = None
+    if bound:
+        identity = ("--run", "001", *store_args)
+        prepared = prepare(tmp_path, config, *identity)
+        preparation = prepared["data"]["preparation"]
+        seal = preparation["source_manifest_sha256"]
+        command = ("runs", "start", *identity, "--preparation-seal", seal)
     console = Path(sys.executable).with_name("judgmentllm")
     assert console.is_file()
     args = [
@@ -107,11 +123,7 @@ def test_installed_decisions_live_progress(
         str(OFFLINE_LAUNCHER.resolve()),
         str((HOOK / "sitecustomize.py").resolve()),
         str(console),
-        "run",
-        "--config",
-        str(config),
-        "--store",
-        str(store),
+        *command,
         "--json",
         "--progress-jsonl",
         *(["--scoring-receipt"] if receipt else []),
@@ -140,8 +152,7 @@ def test_installed_decisions_live_progress(
         ) as child:
             try:
                 assert child.stdout is not None and child.stderr is not None
-                # Standard output mode also emits two coarse stderr records.
-                early = _receive(child.stderr.fileno(), 2 if receipt else 4)
+                early = _receive(child.stderr.fileno(), 2 + len(coarse_stages[:-1]))
                 assert [event.stage for event in _frames(early)] == [
                     "preparing",
                     "executing",
@@ -149,14 +160,17 @@ def test_installed_decisions_live_progress(
                 assert child.poll() is None
                 assert not select.select([child.stdout], [], [], 0)[0]
                 assert len(list(store.rglob("manifest.json"))) == 1
+                forwards = tmp_path / "forwarding.jsonl"
+                deadline = monotonic() + 15
+                while (
+                    not forwards.exists()
+                    or forwards.read_bytes().count(b"\n") < requests
+                ):
+                    assert child.poll() is None and monotonic() < deadline
+                    sleep(0.01)
+                assert child.poll() is None
+                assert not select.select([child.stdout], [], [], 0)[0]
                 if bulk:
-                    forwards = tmp_path / "forwarding.jsonl"
-                    deadline = monotonic() + 15
-                    while (
-                        not forwards.exists() or forwards.read_bytes().count(b"\n") < 2
-                    ):
-                        assert child.poll() is None and monotonic() < deadline
-                        sleep(0.01)
                     # Both physical requests reached the SDK transport while neither
                     # could finish. One committed group must be visible before the other returns.
                     (tmp_path / "release-1").touch()
@@ -194,9 +208,9 @@ def test_installed_decisions_live_progress(
             )
         stdout, stderr = result.stdout, path.read_bytes()
         assert result.returncode == 0, stderr
-        assert [json.loads(line)["category"] for line in stderr.splitlines()] == (
-            [] if receipt else ["started", "prepared", "finished"]
-        )
+        assert [
+            json.loads(line)["category"] for line in stderr.splitlines()
+        ] == coarse_stages
     else:
         reader, writer = os.pipe()
         try:
@@ -225,7 +239,8 @@ def test_installed_decisions_live_progress(
                 os.close(reader)
 
     envelope, counts = _run_control(stdout, store, bulk=bulk, receipt=receipt)
-    assert envelope.command == "run" and envelope.status == "ok"
+    assert envelope.command == ("runs start" if bound else "run")
+    assert envelope.status == "ok"
     assert envelope.error is None and envelope.run_status == "completed"
     assert counts["attempts"] == requests
     assert counts["successful_results"] == requests * 3
@@ -233,6 +248,9 @@ def test_installed_decisions_live_progress(
         _assert_summary(envelope, store)
         assert counts["requests"] == requests
         assert counts["results"] == requests * 3
+    if bound:
+        assert preparation is not None
+        assert envelope.run_id == "001" and counts["preparation"] == preparation
     assert len((tmp_path / "forwarding.jsonl").read_bytes().splitlines()) == requests
     origin = Path((tmp_path / "import-origin.txt").read_text())
     assert origin == Path(judgmentllm.__file__).resolve()
@@ -414,15 +432,143 @@ def test_receipt_progress_stays_quiet_for_single_requests(
     assert envelope.status == "ok" and counts["attempts"] == 3
 
 
-def test_receipt_progress_capability() -> None:
+def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["--capabilities"])
     expected = (
-        ["openai-decisions-grouped-rubric-scoring-receipt-progress-v1"]
+        [
+            "openai-decisions-grouped-rubric-scoring-receipt-progress-v1",
+            "openai-decisions-grouped-rubric-bound-start-progress-v1",
+        ]
         if os.name == "posix"
         else []
     )
     assert result.exit_code == 0 and result.stderr == ""
     assert json.loads(result.stdout) == expected
+    help_result = CliRunner().invoke(app, ["runs", "start", "--help"])
+    assert help_result.exit_code == 0 and "--progress-jsonl" in help_result.stdout
+    store = tmp_path / "absent"
+    human = CliRunner().invoke(
+        app,
+        ["runs", "start", "--run", "001", "--store", str(store), "--progress-jsonl"],
+    )
+    assert human.exit_code == 2 and "--progress-jsonl requires --json" in human.stderr
+    assert not store.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")
+@pytest.mark.parametrize("bulk", [False, True], ids=["live", "bulk_live"])
+def test_bound_start_progress_recovers_original_attempts(
+    tmp_path: Path, bulk: bool
+) -> None:
+    spec = spec_for(tmp_path / "inputs", sources=2, maximum=3)
+    if bulk:
+        spec = _bulk(spec)
+    config = tmp_path / "private-config.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    store = tmp_path / "private-store"
+    identity = ("--run", "001", "--store", str(store))
+    selected = control(offline(tmp_path, "runs", "prepare-identity", *identity))
+    saved = ("--preparation-identity", selected["data"]["preparation_identity"])
+    prepared = prepare(tmp_path, config, *identity, *saved)
+    proof_args = ("runs", "preparation-proof", *identity, *saved)
+    proof = offline(tmp_path, *proof_args)
+    seal = control(proof)["data"]["source_manifest_sha256"]
+    start = ("runs", "start", *identity, "--preparation-seal", seal)
+    opt_in = (*start, "--progress-jsonl")
+    invalid = offline(
+        tmp_path,
+        "runs",
+        "start",
+        *identity,
+        "--preparation-seal",
+        "0" * 64,
+        "--progress-jsonl",
+    )
+    assert invalid.returncode == 2 and not _frames(
+        invalid.stderr.encode().splitlines(keepends=True)
+    )
+    manifest = Path(prepared["artifacts"]["manifest"])
+    sealed_bytes = manifest.read_bytes()
+    with ReadOnlyRepository(store) as repository:
+        original_attempts = list(repository.iter_attempts("001"))
+    lost = cli(
+        tmp_path, *opt_in, crash="after_submit", filtered=False, offline_auth=True
+    )
+    assert lost.returncode == 79 and lost.stdout == ""
+    assert [
+        e.stage for e in _frames(lost.stderr.encode().splitlines(keepends=True))
+    ] == [
+        "preparing",
+        "executing",
+    ]
+    log = tmp_path / "forwarding.jsonl"
+    before = log.read_bytes()
+    assert len(before.splitlines()) == 1
+
+    recovered = cli(tmp_path, *opt_in, filtered=False, offline_auth=True)
+    envelope = control(recovered)
+    assert recovered.returncode == 3 and envelope["command"] == "runs start"
+    assert envelope["run_id"] == "001" and envelope["run_status"] == "partial"
+    data = envelope["data"]
+    assert data["preparation"] == prepared["data"]["preparation"]
+    assert data["submission_certainty"]["unknown"] == 1
+    assert data["decisions"]["known_invocations"] == 1
+    assert data["decisions"]["input_tokens"] is None
+    assert data["results"] == 3 and data["retry_operations"] == 0
+    events = _frames(recovered.stderr.encode().splitlines(keepends=True))
+    assert [e.stage for e in events] == [
+        "preparing",
+        "executing",
+        *(["executing"] if bulk else []),
+        "partial",
+    ]
+    if bulk:
+        assert all(
+            e.local is not None and e.local.completed_tasks is None
+            for e in events[1:-1]
+        )
+    assert events[-1].local is not None
+    assert events[-1].local.completed_tasks == 3
+    assert events[-1].local.unresolved_submissions == 1
+    forwarded = log.read_bytes()
+    forwarded_lines = forwarded.splitlines()
+    assert forwarded.startswith(before)
+    assert len(forwarded_lines) == len(set(forwarded_lines)) == 2
+
+    # Reopening the same partial run must preserve all protected artifacts.
+    run_dir = manifest.parent
+    artifacts = {p: p.read_bytes() for p in run_dir.rglob("*") if p.is_file()}
+    assert list((run_dir / "receipts").glob("*.json"))
+    quiet = offline(tmp_path, *start)
+    replay = offline(tmp_path, *opt_in)
+    assert quiet.returncode == replay.returncode == 3
+    assert [json.loads(line)["category"] for line in quiet.stderr.splitlines()] == [
+        "started",
+        "finished",
+        "partial_completion",
+    ]
+    assert [
+        line
+        for line in replay.stderr.splitlines()
+        if json.loads(line)["event"] != "live_progress"
+    ] == quiet.stderr.splitlines()
+    quiet_result, replay_result = control(quiet), control(replay)
+    # A start can refresh the run's status timestamp.
+    for result in (envelope, quiet_result, replay_result):
+        result["data"].pop("updated_at")
+    assert quiet_result == replay_result == envelope
+    assert log.read_bytes() == forwarded
+    assert {p: p.read_bytes() for p in run_dir.rglob("*") if p.is_file()} == artifacts
+    assert manifest.read_bytes() == sealed_bytes
+    assert offline(tmp_path, *proof_args).stdout == proof.stdout
+    with ReadOnlyRepository(store) as repository:
+        assert [a.attempt_id for a in repository.iter_attempts("001")] == [
+            a.attempt_id for a in original_attempts
+        ]
+        assert {r.attempt_id for r in repository.iter_results("001")} == {
+            original_attempts[1].attempt_id
+        }
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")

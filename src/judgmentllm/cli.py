@@ -73,6 +73,7 @@ _register_batch_commands(app)
 _SCORING_RECEIPT_PROGRESS = (
     "openai-decisions-grouped-rubric-scoring-receipt-progress-v1"
 )
+_BOUND_START_PROGRESS = "openai-decisions-grouped-rubric-bound-start-progress-v1"
 
 
 @app.callback(invoke_without_command=True)
@@ -94,7 +95,11 @@ def main(
         raise typer.Exit()
     if capabilities:
         typer.echo(
-            json.dumps([_SCORING_RECEIPT_PROGRESS] if os.name == "posix" else [])
+            json.dumps(
+                [_SCORING_RECEIPT_PROGRESS, _BOUND_START_PROGRESS]
+                if os.name == "posix"
+                else []
+            )
         )
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
@@ -527,11 +532,28 @@ def runs_start(
         ),
     ] = None,
     json_output: JsonOption = False,
+    progress_jsonl: Annotated[
+        bool,
+        typer.Option(
+            "--progress-jsonl",
+            help="Stream grouped OpenAI Decisions rubric live and bulk-live progress "
+            "on POSIX stderr with --json.",
+        ),
+    ] = False,
 ) -> None:
     """Start or recover an eligible Decisions preparation in its original store."""
+    if progress_jsonl and not json_output:
+        fail("usage", "--progress-jsonl requires --json.")
+        return
     perform(
         lambda: start_grouped_decisions(
-            run, store=store, preparation_seal=preparation_seal, progress=progress
+            run,
+            store=store,
+            preparation_seal=preparation_seal,
+            progress=progress,
+            progress_jsonl=live_progress
+            if progress_jsonl and os.name == "posix"
+            else None,
         ),
         processing=True,
     )

@@ -125,6 +125,10 @@ These commands preserve original attempts and receipts. An ambiguous send
 stays unresolved unless the original operation can be reconciled. Untouched
 eligible requests can proceed.
 
+For automatic grouping in either mode, add
+[`--progress-jsonl`](#decisions-live-progress) to `runs start --json` to
+receive advisory progress on a POSIX stderr pipe.
+
 Use `--preparation-seal SHA256` on start to check an expected seal. To prove
 which preparation committed after a lost reply, save the identity from
 `runs prepare-identity` and pass it to prepare and `runs preparation-proof`.
@@ -1184,13 +1188,20 @@ same advisory frames. With both options, the frames require
 The stdout receipt and exit status remain authoritative for the outcome and
 original run identity even if the stderr pipe closes or drops frames.
 
+For an already prepared V4 OpenAI Decisions rubric with automatic request
+grouping in `live` or `bulk_live`, use
+`judgmentllm runs start --run RUN --store STORE --json --progress-jsonl`.
+This streams the same advisory frames when starting or recovering the original
+run. The usual diagnostics and version-1 stdout control envelope still apply.
+
 Probe the same executable with `judgmentllm --capabilities`. This offline
 command exits 0 and writes one JSON array of protocol identifiers to stdout.
 The identifier `openai-decisions-grouped-rubric-scoring-receipt-progress-v1`
-advertises this combination on POSIX. This build returns an empty array on
-Windows. Clients should require a successful JSON probe containing the exact
-identifier before enabling the combination. Package versions and the
-presence of both flags in help are insufficient to detect it.
+advertises the ordinary scoring receipt combination on POSIX.
+`openai-decisions-grouped-rubric-bound-start-progress-v1` advertises the
+bound start option on POSIX. This build returns an empty array on Windows.
+Clients should require a successful JSON probe containing the exact identifier
+for their command before opting in.
 
 Every `live_progress` frame is an ASCII JSON object followed by LF, at most
 512 bytes total. It has exactly six fields.
@@ -1204,9 +1215,10 @@ Every `live_progress` frame is an ASCII JSON object followed by LF, at most
 | `elapsed_seconds` | Whole monotonic seconds since `preparing`, bounded to the nonnegative signed 32-bit integer range. |
 | `local` | Null or an object with `planned_tasks`, `planned_requests`, `completed_tasks`, `failed_tasks`, and `unresolved_submissions`. Each count is null when unavailable or outside the nonnegative signed 32-bit integer range. |
 
-`preparing` marks entry to local source preparation after configuration and
-adapter preflight. `executing` follows durable preparation. In `live` mode it
-precedes the executor call and carries null `local`. In grouped `bulk_live`
+`preparing` marks entry to local source preparation for ordinary `run`.
+For `runs start` it marks entry to reopening the original durable preparation
+for execution or recovery. `executing` follows durable preparation. In `live`
+mode it precedes the executor call and carries null `local`. In grouped `bulk_live`
 it first marks executor entry before workers start, with logical task and
 physical request totals from the sealed plan and null outcome counts.
 Planned totals include work still awaiting dispatch.
@@ -1226,8 +1238,8 @@ failed logical tasks, and unresolved physical submissions. An exception after
 preparation starts can emit `failed` with null counts. A handled keyboard
 interrupt can emit `interrupted`.
 
-Ordinary `live` emits at most three transitions. The reporter can drop frames
-when the pipe is full or closed. Early validation
+In `live` mode either command emits at most three transitions. The reporter can
+drop frames when the pipe is full or closed. Early validation
 failures and hard termination can leave some or all frames absent. Use the
 invocation and final envelope to recover the original run identity and store.
 The advisory frames contain only the fields above.
