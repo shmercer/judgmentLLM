@@ -1428,6 +1428,10 @@ by the event high-water mark, and retained rows must match the screened source
 commitment. Synthetic evidence establishes no serving compatibility or
 activation authority.
 
+When reopening through `results provenance --bundle-id`, Gemini reports missing
+or unreadable members, unsafe content, length mismatches and digest mismatches
+separately.
+
 ### Explicit native rubric output
 
 V15 preparation and V16 execution-intent preparation accept RunSpec V3

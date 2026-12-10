@@ -1594,7 +1594,8 @@ def _read_gemini_audit_member(
 ) -> None:
     from judgmentllm.execution.gemini_batch import read_retained_member
 
-    store.verify(evidence.retained)
+    if store.bounded_reads:
+        store.verify(evidence.retained)
     try:
         _, (_, response, reported, _, exact) = read_retained_member(
             store, evidence.retained, evidence.member_key, fixture=fixture
