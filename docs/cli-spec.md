@@ -123,6 +123,39 @@ rubric runs support local preparation and proof.
 [Public execution and qualification](public-execution.md) ·
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
+### Grouped Decisions result handoff
+
+```console
+judgmentllm results publish-decisions --run RUN --store STORE --json
+judgmentllm results open-decisions --run RUN --store STORE --handoff-sha256 SHA256 --json
+```
+
+Pass the string run ID and original store from the scoring handle. Publication
+is an explicit offline export for settled OpenAI Decisions V4 rubric runs with
+automatic grouping in `live` or `bulk_live`. It requires a normalized result
+for every original question and one physical row per original request.
+Unsuccessful results, including invalid ordered answers, are retained. A run
+with unresolved sends or missing original results is ineligible.
+
+Publication uses the existing Decisions provenance V2 and canonical JSONL
+exporters. It checks the physical and question rows against the sealed original
+transport commitments within the provenance read snapshot. It selects the result
+high-water mark from that cut and verifies the question links to the normalized
+results and physical usage before issuing a handoff. If publication stops before
+issuing a handoff, any completed ordinary exports remain available. An explicit
+repeat can issue a fresh pin for the same cut. Publication does not change the
+run's execution records.
+
+On success, save `data.handoff_sha256` alongside the run handle. Both commands
+return a version-1 control envelope with the run ID, null `run_status`,
+`data.handoff_version: 1`, and the single `artifacts.handoff` file path. This
+control response contains no assessment or physical rows. Reopen uses the
+saved digest and original store, verifies the referenced files locally, and
+does not open SQLite or publish anything. Any verification failure returns an
+error without file paths. This command is available on Linux with procfs and
+store/registry file creation identity, including ext4.
+[Receipt and limits](data-contracts.md#grouped-decisions-result-handoff-v1)
+
 ## Offline prepared-request preview
 
 ```console
