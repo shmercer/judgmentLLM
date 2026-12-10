@@ -1428,9 +1428,10 @@ by the event high-water mark, and retained rows must match the screened source
 commitment. Synthetic evidence establishes no serving compatibility or
 activation authority.
 
-When reopening through `results provenance --bundle-id`, Gemini reports missing
-or unreadable members, unsafe content, length mismatches and digest mismatches
-separately.
+The internal Gemini audit distinguishes missing or unreadable members, unsafe
+content, length mismatches, and digest mismatches. The public
+`results provenance --bundle-id` command reports these as
+`durable run integrity or storage operation failed`.
 
 ### Explicit native rubric output
 
