@@ -931,6 +931,11 @@ before displaying a frame. Treat the process invocation as the correlation
 scope. Use the final control envelope for the run ID, store, outcome and
 durable recovery information.
 
+`batch prepare --json --progress-jsonl` uses the same framing with
+`mode == "prepare"` and the [preparation stage values](cli-spec.md#batch-preparation-progress).
+Use `prepared` to display locally sealed preparation. Provider dispatch is
+a separate invocation. Collect-only consumers may ignore the new mode.
+
 Read bounded chunks and keep at most 511 bytes of a candidate line before
 its LF. Discard overlong lines through their delimiter, and ignore malformed,
 unknown or other event types for progress rendering. Render from the validated

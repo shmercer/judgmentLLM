@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, cast
 
 import yaml
 
@@ -405,6 +405,8 @@ def prepare_run(
     | None = None,
     _batch_adapter: BatchAdapter | None = None,
     _gemini_execution: bool = False,
+    _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
+    | None = None,
 ) -> PreparedRun:
     """Freeze, validate, index and seal a new run under exclusive OS ownership.
 
@@ -630,6 +632,8 @@ def prepare_run(
                         frozen.commitment.byte_length,
                     )
             builder.criterion_ids = {c.trait_id for c in spec.criteria}
+            if _batch_phase is not None:
+                _batch_phase("indexing_inputs")
             builder.index(spec.input, "response")
             if spec.pairs is not None:
                 builder.index(spec.pairs, "pair")
@@ -673,6 +677,8 @@ def prepare_run(
                 assert isinstance(
                     manifest, NativeBatchManifest | ExecutableRunManifestV15
                 )
+                if _batch_phase is not None:
+                    _batch_phase("building_shards")
                 shard_count, member_count, digest = preseal_batches(
                     builder, spec, template, manifest, _batch_adapter, _checkpoint
                 )

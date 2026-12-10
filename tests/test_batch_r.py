@@ -161,6 +161,7 @@ def test_r_consumes_installed_gemini_v15_prepare(tmp_path: Path) -> None:
             "--store",
             str(tmp_path / "store"),
             "--json",
+            *(["--progress-jsonl"] if os.name == "posix" else []),
         ],
         cwd=tmp_path,
         env=env,
@@ -172,6 +173,8 @@ def test_r_consumes_installed_gemini_v15_prepare(tmp_path: Path) -> None:
     assert len(prepared.stdout.splitlines()) == 1
     output = tmp_path / "prepare.json"
     output.write_bytes(prepared.stdout)
+    progress = tmp_path / "prepare-progress.jsonl"
+    progress.write_bytes(prepared.stderr)
     r_env = env | {
         key: os.environ[key]
         for key in ("HOME", "USERPROFILE", "R_USER")
@@ -184,7 +187,8 @@ def test_r_consumes_installed_gemini_v15_prepare(tmp_path: Path) -> None:
             "-e",
             """
             if (!requireNamespace("jsonlite", quietly = TRUE)) stop("jsonlite is required")
-            envelope <- jsonlite::fromJSON(commandArgs(TRUE)[[1L]], simplifyVector = FALSE)
+            args <- commandArgs(TRUE)
+            envelope <- jsonlite::fromJSON(args[[1L]], simplifyVector = FALSE)
             stopifnot(identical(envelope$schema_version, 1L),
               identical(envelope$command, "batch prepare"), identical(envelope$run_id, "001"),
               identical(envelope$status, "ok"), identical(envelope$data$batch$jobs, 1L),
@@ -198,8 +202,28 @@ def test_r_consumes_installed_gemini_v15_prepare(tmp_path: Path) -> None:
               identical(seal$batch_context$protocol, "gemini-developer-batch-preparation-v1"),
               identical(seal$batch_shard_count, 1L), identical(seal$batch_member_count, 2L),
               is.null(seal$capabilities), grepl("^[0-9a-f]{64}$", seal$batch_index_sha256))
+            if (identical(args[[3L]], "posix")) {
+              lines <- readLines(args[[2L]])
+              frames <- lapply(lines, jsonlite::fromJSON, simplifyVector = FALSE)
+              is_progress <- vapply(frames, function(frame)
+                identical(frame$event, "batch_progress"), TRUE)
+              stopifnot(all(nchar(lines[is_progress], type = "bytes") < 512L))
+              frames <- frames[is_progress]
+              stopifnot(identical(vapply(frames, function(frame) frame$stage, ""),
+                c("started", "indexing_inputs", "building_shards", "prepared")))
+              for (frame in frames) {
+                stopifnot(identical(frame$schema_version, 1L), identical(frame$mode, "prepare"),
+                  is.integer(frame$elapsed_seconds), is.null(frame$wait_seconds))
+              }
+              stopifnot(all(vapply(frames[1:3], function(frame) is.null(frame$local), TRUE)),
+                identical(frames[[4L]]$local$prepared_jobs, envelope$data$batch$jobs),
+                identical(frames[[4L]]$local$accepted_jobs, 0L),
+                identical(frames[[4L]]$local$missing_members, envelope$data$batch$missing_members))
+            }
             """,
             str(output),
+            str(progress),
+            os.name,
         ],
         cwd=tmp_path,
         env=r_env,

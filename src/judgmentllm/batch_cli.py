@@ -85,14 +85,24 @@ def register_commands(app: typer.Typer) -> None:
                 "--enable-remote", help="Seal Gemini execution intent offline."
             ),
         ] = False,
+        progress_jsonl: Annotated[
+            bool,
+            typer.Option(
+                "--progress-jsonl",
+                help="Stream bounded Batch preparation progress on POSIX stderr (requires --json).",
+            ),
+        ] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
+        if progress_jsonl and not json_output:
+            fail("validation", "--progress-jsonl requires batch prepare --json")
         perform(
             lambda: prepare_batch(
                 config,
                 store=store,
                 run_id=run,
                 enable_remote=enable_remote,
+                progress=batch_progress if progress_jsonl else None,
                 mock=BatchMockOptions(
                     ledger_path=mock_ledger,
                     fixture_path=mock_fixture,

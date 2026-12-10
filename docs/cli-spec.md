@@ -1012,7 +1012,9 @@ receipts and durable collection evidence while the original approval permits it.
 
 Add `--progress-jsonl` to `batch collect --json` to receive advisory
 `batch_progress` records on a POSIX stderr pipe. The option works for collect,
-short wait and extended wait. Without it, stderr keeps its existing format.
+short wait and extended wait. `batch prepare --json --progress-jsonl` uses
+the same channel for [local preparation](#batch-preparation-progress).
+Without the option, stderr keeps its existing format.
 Ordinary diagnostics can appear on the same pipe with their existing
 `diagnostic` event. Machine stdout still contains the single control envelope,
 and the process exit and the envelope remain authoritative.
@@ -1027,13 +1029,13 @@ original run through the invocation and its final envelope.
 |---|---|
 | `schema_version` | Integer `1`. |
 | `event` | Literal `batch_progress`. |
-| `mode` | `collect`, `wait`, or `extended_wait`. |
-| `stage` | `started`, `pending`, `heartbeat`, `settled`, `partial`, `deadline_expired`, `approval_expired`, `interrupted`, or `failed`. |
-| `elapsed_seconds` | Whole monotonic seconds since the collection service started, bounded to the signed 32-bit integer range. |
+| `mode` | `prepare`, `collect`, `wait`, or `extended_wait`. |
+| `stage` | Collection uses `started`, `pending`, `heartbeat`, `settled`, `partial`, `deadline_expired`, `approval_expired`, `interrupted`, and `failed`. Preparation uses `started`, `indexing_inputs`, `building_shards`, `prepared`, `interrupted`, and `failed`. |
+| `elapsed_seconds` | Whole monotonic seconds since the service started, bounded to the signed 32-bit integer range. |
 | `wait_seconds` | Requested overall extended wait in seconds, finite and in `(0, 86400]`, or null. |
 | `local` | Null or an object with `prepared_jobs`, `accepted_jobs`, and `missing_members`. Each is a nullable nonnegative signed 32-bit integer. |
 
-`local` comes from a status summary the collector already obtained.
+`local` comes from a status summary the service already obtained.
 `prepared_jobs` counts durable shards and `accepted_jobs` counts locally
 projected accepted submissions. `missing_members` counts local attempts with
 no result row. These are run-wide counts and may include a job accepted by
@@ -1061,6 +1063,27 @@ Pipe writes are best effort and can drop frames under backpressure. There is
 no event backlog or flush wait. Capture stderr as a pipe for this feature.
 Windows and direct file or terminal redirection currently use the existing
 diagnostics only. [R consumption](r-interoperability.md#streaming-batch-collection-progress)
+
+### Batch preparation progress
+
+`batch prepare --json --progress-jsonl` emits fixed phase transitions on
+the same bounded, best-effort stderr pipe as collection. `mode` is
+`prepare` and `wait_seconds` is always null.
+
+| Stage | Meaning |
+|---|---|
+| `started` | Entered the offline preparation service before loading and checking the configuration. |
+| `indexing_inputs` | Started indexing the assessment sources. Rendering checks follow indexing. |
+| `building_shards` | Started forming the deterministic Batch shards. |
+| `prepared` | The local manifest is sealed and the final local status was read successfully. Provider dispatch is a separate operation. |
+| `failed`, `interrupted` | The service raised an error or handled a caller interrupt. Read the final control envelope and process exit for the outcome. |
+
+`local` is null until `prepared`, when it carries the existing local status
+counts. The control envelope keeps the existing `run_status` vocabulary.
+For example, a newly sealed mock Batch can have `run_status: "submitted"`
+and zero accepted jobs. Preparation emits at most four frames, with no timer or per-row
+updates. CLI argument errors before service entry can leave the stream empty.
+The channels for diagnostics and the final stdout envelope stay the same.
 
 ### OpenAI Responses study admission
 

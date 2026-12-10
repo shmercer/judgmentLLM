@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
 
-from judgmentllm._batch_progress import BatchProgressReporter
+from judgmentllm._batch_progress import BatchProgressReporter, preparation_progress
 from judgmentllm._lifecycle_store import discover_store
 from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
 from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
@@ -209,9 +209,10 @@ def prepare_batch(
     run_id: str | None = None,
     mock: BatchMockOptions | None = None,
     enable_remote: bool = False,
+    progress: BatchProgress | None = None,
 ) -> BatchRunStatusV1:
-    """Freeze all members and deterministic shards without a remote mutation."""
-    with _errors():
+    """Freeze all members and shards offline, with optional advisory progress."""
+    with _errors(), preparation_progress(progress) as report:
         spec = _checked_spec(spec_or_path)
         if enable_remote and spec.provider != "gemini":
             raise ValueError("only Gemini Batch accepts execution preparation intent")
@@ -282,9 +283,13 @@ def prepare_batch(
             exhaustive_rendering=True,
             _batch_adapter=adapter,
             _gemini_execution=enable_remote,
+            _batch_phase=(lambda stage: report(stage, None)) if report else None,
         ):
             pass
-        return get_batch_status(identifier, store=root)
+        status = get_batch_status(identifier, store=root)
+        if report is not None:
+            report("prepared", status)
+        return status
 
 
 def get_batch_status(
