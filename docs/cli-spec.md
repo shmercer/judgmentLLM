@@ -1,5 +1,25 @@
 # Command-line interface
 
+## Installed backend identity
+
+```console
+judgmentllm installed-identity --json
+```
+
+Run this on the same installed executable you will use for
+`results provenance --run RUN --store STORE --bundle-id BUNDLE_ID --json`.
+It requires only local wheel metadata. It opens no run store and uses no
+credentials or provider services.
+
+Success returns exit `0` and a version-1 control envelope with command
+`installed-identity`, status `ok`, null run fields, empty `artifacts`, and
+null `error`. The [identity fields](data-contracts.md#installed-backend-identity-v1)
+are in `data`. Compare the payload digest with the reviewed value and require
+the named-audit protocol and audit schema version your client supports.
+If identity metadata is unavailable or invalid, including in editable installs,
+the command returns exit `2`, `unsupported_capability`, and empty `data`.
+Treat a missing command as an unidentified backend as well.
+
 ## Grouped OpenAI Decisions preparation and start
 
 ```console

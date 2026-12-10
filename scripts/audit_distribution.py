@@ -62,6 +62,7 @@ def audit(source: Path, output: Path) -> dict[str, Any]:
         "Distribution evidence must be outside the checkout"
     )
     sys.path.insert(0, str(source))
+    from scripts.smoke_install import run as run_installed
     from scripts.smoke_install import smoke_install
     from scripts.source_snapshot import stage, verify_source
 
@@ -243,12 +244,30 @@ def audit(source: Path, output: Path) -> dict[str, Any]:
         ],
         clean,
     )
+    installed_identities: list[dict[str, Any]] = []
     for name, artifact in (("wheel", wheel), ("sdist", sdist)):
         installation = output / ("installed-" + name)
         installation.mkdir()
         smoke_install(
             uv, artifact, constraints, installation, offline=True, locked_project=clean
         )
+        console = (
+            installation / "venv/Scripts/judgmentllm.exe"
+            if os.name == "nt"
+            else installation / "venv/bin/judgmentllm"
+        )
+        identity = json.loads(
+            run_installed(
+                [str(console), "installed-identity", "--json"], cwd=installation
+            )
+        )
+        assert (
+            identity["command"] == "installed-identity" and identity["status"] == "ok"
+        )
+        installed_identities.append(identity["data"])
+    assert installed_identities[0] == installed_identities[1], (
+        "Wheel and sdist installations report different build identities"
+    )
     report = {
         "source_commit": commit,
         "source_archive_sha256": manifest["archive_sha256"],
@@ -258,6 +277,7 @@ def audit(source: Path, output: Path) -> dict[str, Any]:
         "rebuilt_wheel": measure(rebuilt),
         "runtime_members_identical": True,
         "isolated_installs": ["wheel", "sdist"],
+        "installed_identity": installed_identities[0],
         "twine_strict": "passed",
         "passed": True,
     }

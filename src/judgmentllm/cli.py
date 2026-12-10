@@ -22,6 +22,7 @@ from judgmentllm.cli_controls import (
     select_scoring_receipt,
 )
 from judgmentllm.config import RunSpecV2, RunSpecV3, RunSpecV4, load_run_spec
+from judgmentllm.installed_identity import read_installed_identity
 from judgmentllm.lifecycle import (
     LifecycleError,
     MockExecutionOptions,
@@ -239,6 +240,12 @@ MockNoReconciliationOption = Annotated[
         help="Disable authoritative mock submission reconciliation.",
     ),
 ]
+
+
+@app.command("installed-identity")
+def installed_identity(json_output: JsonOption = False) -> None:
+    """Report installed build identity and offline named Batch audit compatibility."""
+    perform(read_installed_identity)
 
 
 @auth_app.command("status")

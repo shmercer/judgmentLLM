@@ -42,6 +42,8 @@ runtime assets and original study evidence retain their byte checks.
 
 `report.json` records the exact source/archive identities, complete member lists,
 file counts, uncompressed totals, compressed bytes and artifact SHA-256 digests.
+It also records the [installed backend identity](cli-spec.md#installed-backend-identity)
+returned by both isolated installs. The audit requires these identities to match.
 The serial distribution regression runs the same audit. Its size measurements
 are evidence, not an arbitrary release size ceiling. Review source-checkout
 coverage and the required R/resource/hosted evidence independently of packaging.

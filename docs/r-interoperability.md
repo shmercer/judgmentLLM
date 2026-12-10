@@ -875,6 +875,15 @@ mappings and absent fabricated probabilities. No normalized CSV/JSONL/R schema c
 
 ## M5 PR2 native batch
 
+Before verifying a named Batch audit, query the selected executable with
+`installed-identity --json`. Require exit `0`, the expected versions in the
+control envelope and identity record, the reviewed package payload digest, and
+support for the saved audit's schema under the named-verification protocol.
+Then invoke `results provenance --bundle-id` on that same executable and check
+its outcome for the original store and bundle. Keep the distribution audit
+with the reviewed wheel to link the payload digest to its source commit and
+wheel SHA-256. [Installed backend identity](cli-spec.md#installed-backend-identity)
+
 The existing seventh strict gate sources `examples/batch_cli_interoperability.R`.
 R launches installed separate CLI processes outside the checkout for prepare,
 submit, status, partial collect, resume/recovery and export. It checks envelopes,

@@ -1,0 +1,132 @@
+"""The offline CLI reports wheel metadata and fails closed without it."""
+
+import json
+from importlib import metadata
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from judgmentllm import __version__, installed_identity
+from judgmentllm.cli import app
+from judgmentllm.cli_controls import ControlEnvelope
+from judgmentllm.installed_identity import InstalledIdentityV1
+
+_HASH = "sha256=" + "A" * 43
+_PACKAGE_RECORDS = (
+    f"judgmentllm/__init__.py,{_HASH},100",
+    f"judgmentllm/cli.py,{_HASH},100",
+    f"judgmentllm/installed_identity.py,{_HASH},100",
+    f"judgmentllm/execution/batch_exports.py,{_HASH},100",
+    f"judgmentllm/templates/rubric.jinja2,{_HASH},100",
+)
+
+
+@pytest.fixture
+def distribution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    info = tmp_path / f"judgmentllm-{__version__}.dist-info"
+    info.mkdir()
+    (info / "WHEEL").write_text("Wheel-Version: 1.0\n", encoding="utf-8")
+    (info / "METADATA").write_text(f"Version: {__version__}\n", encoding="utf-8")
+    (info / "RECORD").write_text("\n".join(_PACKAGE_RECORDS), encoding="utf-8")
+
+    def installed_distribution(name: str) -> metadata.Distribution:
+        assert name == "judgmentllm"
+        return metadata.Distribution.at(info)
+
+    monkeypatch.setattr(metadata, "distribution", installed_distribution)
+    monkeypatch.setattr(
+        installed_identity,
+        "__file__",
+        str(tmp_path / "judgmentllm/installed_identity.py"),
+    )
+    return info
+
+
+def test_installed_identity_uses_only_packaged_hashes(distribution: Path) -> None:
+    runner = CliRunner()
+    arguments = ["installed-identity", "--json"]
+    first = runner.invoke(app, arguments)
+    assert (first.exit_code, first.stderr) == (0, "")
+    envelope = ControlEnvelope.model_validate_json(first.stdout)
+    assert (envelope.command, envelope.status, envelope.error) == (
+        "installed-identity",
+        "ok",
+        None,
+    )
+    assert (envelope.run_id, envelope.run_status, envelope.artifacts) == (
+        None,
+        None,
+        {},
+    )
+    identity = InstalledIdentityV1.model_validate_json(json.dumps(envelope.data))
+    assert identity.package_version == __version__
+    assert identity.named_batch_audit_verification.audit_schema_versions == (1, 2, 3, 4)
+
+    record = distribution / "RECORD"
+    installer_rows = ("../../../bin/judgmentllm,,", "judgmentllm/__pycache__/cli.pyc,,")
+    record.write_text(
+        "\r\n".join((*installer_rows, *reversed(_PACKAGE_RECORDS))), encoding="utf-8"
+    )
+    assert runner.invoke(app, arguments).stdout == first.stdout
+
+    changed = _PACKAGE_RECORDS[-1].replace("sha256=A", "sha256=B")
+    record.write_text("\n".join((*_PACKAGE_RECORDS[:-1], changed)), encoding="utf-8")
+    result = runner.invoke(app, arguments)
+    assert result.exit_code == 0
+    changed_data = ControlEnvelope.model_validate_json(result.stdout).data
+    assert changed_data.pop("package_payload_sha256") != identity.package_payload_sha256
+    assert changed_data == identity.model_dump(
+        mode="json", exclude={"package_payload_sha256"}
+    )
+
+
+@pytest.mark.parametrize(
+    "fault", ["absent", "editable", "unhashed", "malformed", "shadowed", "unresolved"]
+)
+def test_installed_identity_fails_closed(
+    distribution: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    record = distribution / "RECORD"
+    if fault == "absent":
+        record.unlink()
+    elif fault == "editable":
+        record.write_text(f"_judgmentllm.pth,{_HASH},100", encoding="utf-8")
+    elif fault == "unhashed":
+        record.write_text(
+            "\n".join(_PACKAGE_RECORDS).replace(_HASH, ""), encoding="utf-8"
+        )
+    elif fault == "malformed":
+        record.write_text(
+            "\n".join((*_PACKAGE_RECORDS, '"sensitive marker')), encoding="utf-8"
+        )
+    elif fault == "shadowed":
+        monkeypatch.setattr(
+            installed_identity, "__file__", "shadowed/installed_identity.py"
+        )
+    else:
+        identity_path = distribution.parent / "judgmentllm/installed_identity.py"
+        original_resolve = Path.resolve
+
+        def resolve(path: Path, strict: bool = False) -> Path:
+            if path == identity_path:
+                raise RuntimeError("Unresolved package path with sensitive marker")
+            return original_resolve(path, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", resolve)
+
+    result = CliRunner().invoke(app, ["installed-identity", "--json"])
+    assert result.exit_code == 2
+    envelope = ControlEnvelope.model_validate_json(result.stdout)
+    assert envelope.command == "installed-identity" and envelope.status == "error"
+    assert envelope.data == {} and envelope.artifacts == {}
+    assert (
+        envelope.error is not None
+        and envelope.error.category == "unsupported_capability"
+    )
+    assert envelope.error.message == (
+        "Installed build identity is unavailable. Use a non-editable "
+        "JudgmentLLM wheel installation with its build metadata intact."
+    )
+    assert envelope.error.retryable is False
+    assert "sensitive marker" not in result.output

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from judgmentllm import __version__
+from judgmentllm.installed_identity import InstalledIdentityV1
 from scripts import smoke_install as smoke
 
 
@@ -53,6 +54,11 @@ def test_committed_distribution_manifest_and_isolated_installs(tmp_path: Path) -
     report = json.loads((output / "report.json").read_text())
     assert report["passed"] and report["runtime_members_identical"]
     assert report["isolated_installs"] == ["wheel", "sdist"]
+    identity = InstalledIdentityV1.model_validate_json(
+        json.dumps(report["installed_identity"])
+    )
+    assert identity.package_version == __version__
+    assert identity.named_batch_audit_verification.audit_schema_versions == (1, 2, 3, 4)
 
 
 @pytest.mark.parametrize("offline", [False, True])
