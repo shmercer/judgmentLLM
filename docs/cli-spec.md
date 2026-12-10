@@ -92,11 +92,24 @@ cannot establish which prepare invocation was accepted. The identity has
 no credential or start authority. The proof query uses no provider and
 leaves the store untouched. [Proof and rollback limits](data-contracts.md#grouped-decisions-preparation-proof-v1)
 
-## Grouped Decisions rubric preparation
+<a id="grouped-decisions-rubric-preparation"></a>
 
-For a RunSpec V4 `openai/decisions` rubric with
-`execution.request_grouping.mode: auto`, use either `run --config FILE` or
-prepare and start in separate invocations:
+## Decisions rubric preparation
+
+For a RunSpec V4 `openai/decisions` rubric, use
+`execution.request_grouping.mode: auto` to group eligible questions. For
+independent scoring, configure one question per physical request explicitly:
+
+```yaml
+execution:
+  mode: live
+  request_grouping:
+    mode: single
+```
+
+`bulk_live` accepts the same grouping setting. Use `run --config FILE` or
+prepare and start in separate invocations. Bound independent scoring requires
+the explicit `single` setting in the configuration file.
 
 ```console
 judgmentllm runs prepare --config FILE --run RUN --store STORE --json
@@ -123,7 +136,9 @@ rubric runs support local preparation and proof.
 [Public execution and qualification](public-execution.md) ·
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
-### Grouped Decisions result handoff
+<a id="grouped-decisions-result-handoff"></a>
+
+### Decisions result handoff
 
 ```console
 judgmentllm results publish-decisions --run RUN --store STORE --json
@@ -131,9 +146,10 @@ judgmentllm results open-decisions --run RUN --store STORE --handoff-sha256 SHA2
 ```
 
 Pass the string run ID and original store from the scoring handle. Publication
-is an explicit offline export for settled OpenAI Decisions V4 rubric runs with
-automatic grouping in `live` or `bulk_live`. It requires a normalized result
-for every original question and one physical row per original request.
+is an explicit offline export for settled OpenAI Decisions V4 rubric runs in
+`live` or `bulk_live`. It accepts automatic grouping and explicit single
+grouping sealed by `runs prepare` in the original store. It requires a
+normalized result for every original question and one physical row per original request.
 Unsuccessful results, including invalid ordered answers, are retained. A run
 with unresolved sends or missing original results is ineligible.
 

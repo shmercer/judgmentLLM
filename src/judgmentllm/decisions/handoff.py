@@ -329,7 +329,7 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
         ):
             raise LifecycleError(
                 "unsupported_capability",
-                "handoff requires a grouped OpenAI Decisions rubric run",
+                "handoff requires an OpenAI Decisions rubric run",
             )
         if (
             run.manifest_sha256 is None
@@ -343,14 +343,18 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
             directory, "manifest.json", run.manifest_sha256, _METADATA_LIMIT
         )
         manifest = _load_manifest(repository, run_id, unsealed=False)
-    if (
-        type(manifest) is not ExecutableRunManifestV9
-        or manifest.execution.request_grouping.mode != "auto"
-    ):
+    if type(manifest) is not ExecutableRunManifestV9:
         raise LifecycleError(
             "unsupported_capability",
-            "handoff requires a grouped OpenAI Decisions rubric run",
+            "handoff requires an OpenAI Decisions rubric run",
         )
+    if manifest.execution.request_grouping.mode == "single":
+        if not manifest.public_bound_rubric_start:
+            raise LifecycleError(
+                "unsupported_capability",
+                "single-question handoff requires bound Decisions preparation",
+            )
+        manifest.verify_bound_start_identity(root, run.created_at)
     provenance = export_decisions_provenance(
         run_id,
         store=root,

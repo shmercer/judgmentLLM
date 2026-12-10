@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import IO, Any
 
@@ -25,6 +26,7 @@ from judgmentllm.lifecycle import (
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.preparation import freezing
+from judgmentllm.results import RubricResult
 
 
 def config_for(
@@ -265,6 +267,100 @@ def test_grouped_rubric_resume_preserves_lost_send_and_preparation_proof(
         == recovered["data"]["submission_certainty"]
     )
     assert (tmp_path / "forwarding.jsonl").read_bytes() == after
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+
+
+def test_single_rubric_recovers_original_attempts_after_lost_send(
+    tmp_path: Path,
+) -> None:
+    spec = spec_for(tmp_path / "inputs", maximum=None)
+    document = spec.model_dump(mode="json", exclude_unset=True)
+    document["execution"].update(mode="bulk_live")
+    document["execution"].pop("request_grouping")
+    config = tmp_path / "run.json"
+    config.write_bytes(canonical_bytes(document))
+    store = tmp_path / "store"
+    identity = ("--run", "001", "--store", str(store))
+    prepare_args = ("runs", "prepare", "--config", str(config), *identity)
+    refusal(offline(tmp_path, *prepare_args), "execution")
+    assert not store.exists()
+
+    document["execution"]["request_grouping"] = {"mode": "single"}
+    config.write_bytes(canonical_bytes(document))
+    selected = control(offline(tmp_path, "runs", "prepare-identity", *identity))
+    saved = ("--preparation-identity", selected["data"]["preparation_identity"])
+    lost_prepare = cli(
+        tmp_path,
+        *prepare_args,
+        *saved,
+        crash="after_preparation_seal",
+        key=None,
+        deny_credential_lookup=True,
+    )
+    assert lost_prepare.returncode == 79 and not lost_prepare.stdout
+    proof = control(offline(tmp_path, "runs", "preparation-proof", *identity, *saved))
+    seal = proof["data"]["source_manifest_sha256"]
+    manifest = json.loads(Path(proof["artifacts"]["manifest"]).read_bytes())
+    assert manifest["execution"]["request_grouping"]["mode"] == "single"
+    assert manifest["initial_transport_count"] == manifest["logical_task_count"] == 3
+    assert not (tmp_path / "forwarding.jsonl").exists()
+
+    start = ("runs", "start", *identity, "--preparation-seal", seal)
+    assert (
+        control(
+            cli(
+                tmp_path,
+                *start,
+                filtered=False,
+                offline_auth=True,
+                stop_before_ordinal=1,
+            )
+        )["data"]["successful_results"]
+        == 1
+    )
+    with ReadOnlyRepository(store) as repository:
+        original_ids = [a.attempt_id for a in repository.iter_attempts("001")]
+        (original_result,) = repository.iter_results("001")
+    lost_send = cli(
+        tmp_path,
+        *start,
+        crash="after_submit",
+        filtered=False,
+        offline_auth=True,
+    )
+    assert lost_send.returncode == 79 and not lost_send.stdout
+
+    resumed = control(
+        cli(tmp_path, "resume", *identity, filtered=False, offline_auth=True)
+    )
+    assert resumed["run_status"] == "partial" and resumed["run_id"] == "001"
+    assert resumed["data"]["preparation"]["source_manifest_sha256"] == seal
+    assert (
+        resumed["data"]["successful_results"]
+        == resumed["data"]["decisions"]["known_invocations"]
+        == 2
+    )
+    assert resumed["data"]["decisions"]["input_tokens"] is None
+    assert resumed["data"]["submission_certainty"]["unknown"] == 1
+    assert resumed["data"]["retry_operations"] == 0
+    with ReadOnlyRepository(store) as repository:
+        attempts = list(repository.iter_attempts("001"))
+        assert [a.attempt_id for a in attempts] == original_ids
+        assert [a.state for a in attempts] == ["normalized", "uncertain", "normalized"]
+        first, third = repository.iter_results("001")
+        assert first == original_result and third.attempt_id == original_ids[2]
+        assert isinstance(first, RubricResult) and isinstance(third, RubricResult)
+        assert first.primary_score == third.primary_score == pytest.approx(5.15)
+
+    replay = control(offline(tmp_path, *start))
+    assert replay["data"]["unresolved_submissions"] == 1
+    refusal(
+        offline(tmp_path, "results", "publish-decisions", *identity),
+        "validation" if sys.platform == "linux" else "unsupported_capability",
+    )
+    forwards = (tmp_path / "forwarding.jsonl").read_bytes().splitlines()
+    assert len(forwards) == len(set(forwards)) == 3
+    assert all(len(json.loads(line)["question_keys"]) == 1 for line in forwards)
     assert not (tmp_path / "unexpected-credential-lookup").exists()
 
 

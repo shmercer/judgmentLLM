@@ -825,12 +825,13 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
         ) or roles.count("pair") != int(self.pairs is not None):
             raise ValueError("pair source differs from manifest")
         if self.bound_start_identity_sha256 is not None:
-            if (
-                self.configuration_origin != "file"
-                or self.execution.request_grouping.mode != "auto"
+            if self.configuration_origin != "file" or (
+                self.execution.request_grouping.mode == "single"
+                and not self.public_bound_rubric_start
             ):
                 raise ValueError(
-                    "bound preparation requires a grouped configuration file"
+                    "bound preparation requires a configuration file with auto grouping "
+                    "or single grouping for an OpenAI Decisions rubric"
                 )
             if self.task_kind == "rubric":
                 if self.preparation_identity is None:
@@ -852,7 +853,7 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
         return self
 
     @property
-    def public_grouped_rubric_start(self) -> bool:
+    def public_bound_rubric_start(self) -> bool:
         return (
             self.bound_start_identity_sha256 is not None
             and self.task_kind == "rubric"

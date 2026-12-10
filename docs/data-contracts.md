@@ -36,15 +36,16 @@ trustworthiness of the executable requires separate evidence.
 
 ## Grouped Decisions bound preparation v1
 
-For a sealed grouped V4 rubric preparation or grouped OpenAI V4 comparative
-preparation, CLI envelope 1 contains the caller's `run_id`, the resolved
+For a sealed grouped V4 Decisions rubric, explicit single-question OpenAI V4
+rubric, or grouped OpenAI V4 comparative preparation, CLI envelope 1 contains
+the caller's `run_id`, the resolved
 `artifacts.store`, and
 `data.preparation` with `preparation_version: 1` and
 `source_manifest_sha256`. The field is available in prepare and status replies
 and in replies from an admitted start. The digest is the executable manifest's SHA-256. For
 comparative runs it matches the occurrence bundle's `source_manifest_sha256`.
 Run status and submission certainty use their existing fields and semantics.
-For grouped OpenAI rubric scoring, start and ordinary resume can use the
+For OpenAI rubric scoring in either grouping mode, start and resume can use the
 registry seal directly. If the caller supplies an expected seal to start, it
 must match the original.
 
@@ -75,7 +76,7 @@ Proof is unavailable if the filesystem cannot supply these identifiers.
 `runs prepare --preparation-identity` verifies that binding before reserving
 the run ID and again under ownership. The exact accepted preparation commits
 the identity in the `preparation_identity` field of the executable
-manifest. Bound rubric preparation requires this field. OpenAI grouped rubric
+manifest. Bound rubric preparation requires this field. OpenAI rubric
 preparation generates it locally when a caller does not supply one. Historical
 manifests without the field retain their original encoding. The identity is
 covered by the same SHA-256 seal as the source bytes,
@@ -98,7 +99,7 @@ original inputs nor provider credentials. A proof establishes the local
 preparation seal, including after an interrupted start with unresolved
 submissions. The ordinary checks for the original input files, ordered
 requests and execution still apply. A receipt without a caller-saved identity
-cannot prove which prepare invocation committed. The OpenAI grouped rubric
+cannot prove which prepare invocation committed. The OpenAI rubric
 start workflow can use the committed run selected by its ID and store.
 
 This is evidence from a trusted local writer and filesystem. An
@@ -382,7 +383,9 @@ additive versions; historical synthetic contracts remain exact. Normalized/R
 schema 1, SQLite3 and the existing R assertions remain unchanged. Live
 qualification, Jev/Gemini integration and release remain deferred.
 
-## Grouped Decisions result handoff v1
+<a id="grouped-decisions-result-handoff-v1"></a>
+
+## Decisions result handoff v1
 
 The handoff is a canonical JSON object stored as an immutable content object
 under the original run directory. The digest in the trusted publication reply
@@ -390,6 +393,11 @@ is the SHA-256 of the exact receipt bytes. Save it with the original run ID and
 store. The receipt commits to the store generation and source manifest seal,
 Decisions provenance bundle ID and manifest bytes, and the result, usage and
 event high-water marks of that bundle.
+
+Explicit independent scoring uses the same receipt and file schemas as grouped
+scoring. Its original sealed transport index has one physical request per
+logical question. Publication verifies the bound store identity and joins usage
+to each original physical request at the settled cut.
 
 The `results` descriptor and `result_rows` identify the registered canonical
 rubric JSONL export at that result cut. `provenance_manifest` identifies the

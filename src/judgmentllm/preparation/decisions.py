@@ -713,9 +713,18 @@ def prepare_decisions_run(
         _verify_bulk_policy(spec)
         route = spec.provider, spec.endpoint
         if bound_start:
-            if origin is None or spec.execution.request_grouping.mode != "auto":
+            single_openai_rubric = (
+                spec.task_kind == "rubric"
+                and route == ("openai", "decisions")
+                and "request_grouping" in spec.execution.model_fields_set
+            )
+            if origin is None or (
+                spec.execution.request_grouping.mode == "single"
+                and not single_openai_rubric
+            ):
                 raise PreparationError(
-                    "bound preparation requires a grouped configuration file"
+                    "bound preparation requires a configuration file with auto grouping "
+                    "or explicit single grouping for an OpenAI Decisions rubric"
                 )
             if spec.task_kind == "rubric":
                 if preparation_identity is None and route != ("openai", "decisions"):

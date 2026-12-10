@@ -39,9 +39,13 @@ IDs remain subject to validation and provider acceptance. Ordinary `validate`,
 `plan`, `templates preview`, `run`, `resume`, `runs status`, `results export` and
 `results provenance` use the same configuration. `run` can incur provider charges
 when an operator explicitly executes it. An equivalent prepared rubric workflow
-uses `runs prepare` offline and then `runs start` or `resume` with the
-original run ID and store. The start command optionally checks a caller-supplied
-seal. [Grouped rubric CLI](cli-spec.md#grouped-decisions-rubric-preparation)
+uses `runs prepare` offline and then `runs start` or `resume` with the original
+run ID and store. Use an explicit `execution.request_grouping.mode: single`
+for bound independent scoring. The start command optionally checks a
+caller-supplied seal. On Linux, publish and reopen the settled original results
+with `results publish-decisions` and `results open-decisions`.
+[Rubric CLI](cli-spec.md#grouped-decisions-rubric-preparation) ·
+[Verified handoff](cli-spec.md#grouped-decisions-result-handoff)
 
 Resume sizes the adapter's HTTP and response handoff capacity from the frozen
 run's `execution.concurrency`.
