@@ -24,6 +24,8 @@ from judgmentllm import (
 from judgmentllm.batch_models import AnthropicBatchCreateReceiptV1
 from judgmentllm.execution import anthropic_batch
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.repository import ReadOnlyRepository
 from scripts.anthropic_batch_fixture import installed
 
 
@@ -205,6 +207,38 @@ def test_ordinary_haiku_recovery_requires_the_committed_acknowledgment(
                     control("001", store=store)
             resolver.assert_not_called()
         assert get_batch_status("001", store=store).batch.accepted_jobs == 0
+    assert service.events() == [("POST", BATCH)]
+
+
+def test_ordinary_haiku_recovers_committed_receipt_before_publication(
+    tmp_path: Path,
+) -> None:
+    service, sealed, _, run, _ = haiku_case(tmp_path)
+    scope = sealed[:-2]
+    ordinary(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="after_ordinary_create_binding",
+        code=77,
+    )
+    store = tmp_path / "store"
+    assert get_batch_status("001", store=store).batch.accepted_jobs == 0
+    assert not list((run / "batch/operations").glob("*.json"))
+    assert service.events() == [("POST", BATCH)]
+    binding = json.loads(
+        (run / "batch/anthropic-ordinary-haiku-create.json").read_bytes()
+    )
+    with ReadOnlyRepository(store) as repository:
+        artifact = repository.get_artifact("001", binding["receipt_sha256"])
+        retained = ArtifactStore(run, create=False).read(artifact)
+
+    recovered = cli(tmp_path, "batch", "submit", *scope, mode="closed")["data"]
+    assert recovered["create_receipt"] == json.loads(retained)
+    assert recovered["batch"]["accepted_jobs"] == 1
+    (published,) = (run / "batch/operations").glob("*.json")
+    assert published.read_bytes() == retained
     assert service.events() == [("POST", BATCH)]
 
 

@@ -567,9 +567,10 @@ and redirects. [Claude key scope](https://platform.claude.com/docs/en/manage-cla
 One SQLite transaction commits the private sender binding, create intent and
 submission journal before the POST. An interruption before this commit leaves
 the initial submit available. After commit, uncertainty blocks a second send.
-After screening the acknowledgment, the executor commits its binding to that
-sender and intent before publishing the named create receipt. Repeating submit
-can return the bound original job and timestamps using just the store. A receipt
+After screening the acknowledgment, the executor commits the exact receipt bytes
+with their binding to that sender and intent. If the process stops before the named
+receipt is published, recovery uses the committed bytes. Repeating submit can
+return the bound original job and timestamps using just the store. A receipt
 without its valid binding cannot authorize recovery. Earlier ordinary preview
 stores without this evidence remain available for local inspection. Status
 refresh, collect and recovery-only resume
