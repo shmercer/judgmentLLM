@@ -234,7 +234,7 @@ def progress(event: ProgressEvent) -> None:
 
 
 def batch_progress(event: BatchProgressEventV1) -> None:
-    """Best-effort progress on stderr; a full pipe cannot hold up collection."""
+    """Best-effort Batch progress on stderr, even under pipe backpressure."""
     _write_machine_stderr(event)
 
 

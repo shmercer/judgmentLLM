@@ -112,6 +112,9 @@ class BatchProgressCountsV1(PublicModel):
 
 BatchProgressStage = Literal[
     "started",
+    "indexing_inputs",
+    "building_shards",
+    "prepared",
     "pending",
     "heartbeat",
     "settled",
@@ -121,11 +124,11 @@ BatchProgressStage = Literal[
     "interrupted",
     "failed",
 ]
-BatchProgressMode = Literal["collect", "wait", "extended_wait"]
+BatchProgressMode = Literal["prepare", "collect", "wait", "extended_wait"]
 
 
 class BatchProgressEventV1(VersionedModel):
-    """Bounded, advisory Batch collection frame, scoped to one invocation."""
+    """Bounded, advisory Batch progress frame, scoped to one invocation."""
 
     model_config = ConfigDict(frozen=True)
 

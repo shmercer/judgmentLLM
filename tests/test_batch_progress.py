@@ -1,4 +1,4 @@
-"""Versioned Batch progress through CLI controls and a streamed R subprocess."""
+"""Versioned Batch progress through CLI controls and streaming subprocesses."""
 
 import json
 import os
@@ -6,13 +6,19 @@ import select
 import shutil
 import subprocess
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from test_native_batch import batch_spec, mock_fixture, service_counts
 from typer.testing import CliRunner
 
-from judgmentllm import BatchProgressEventV1, prepare_batch, submit_batch
+from judgmentllm import (
+    BatchProgressEventV1,
+    get_batch_status,
+    prepare_batch,
+    submit_batch,
+)
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope, Diagnostic, batch_progress
 
@@ -24,6 +30,198 @@ def fill_pipe(writer: int) -> None:
             while True:
                 os.write(writer, chunk)
     os.set_blocking(writer, True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX progress pipe")
+def test_installed_prepare_streams_before_sealing(tmp_path: Path) -> None:
+    console = Path(sys.executable).with_name("judgmentllm")
+    assert console.is_file()
+    spec = batch_spec(tmp_path, responses=257, traits=3, grouped=True)
+    spec = spec.model_copy(update={"model": "private-model-marker"})
+    spec.input.path.write_text(
+        spec.input.path.read_text(encoding="utf-8").replace(
+            "Synthetic response.", "private-assessment-marker"
+        ),
+        encoding="utf-8",
+    )
+    config = tmp_path / "private-config-marker.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    store = tmp_path / "private-store-marker"
+    run_id = "001-private-run-marker"
+    # Gate once inside real shard construction so a buffered writer cannot pass
+    # just because the parent happened to be scheduled before the CLI exited.
+    child_code = """
+import runpy
+import sys
+from pathlib import Path
+from judgmentllm import preparation
+
+def checkpoint(stage, source_id=None):
+    if stage == "after_batch_member_preparation" and not Path("in-shards").exists():
+        Path("in-shards").touch()
+        if sys.stdin.buffer.read(1) != b"g":
+            raise RuntimeError("missing parent release")
+
+preparation._checkpoint = checkpoint
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    args = [
+        "batch",
+        "prepare",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--run",
+        run_id,
+        "--mock-max-members",
+        "128",
+        "--json",
+    ]
+    env = {"HOME": str(tmp_path), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"}
+    with subprocess.Popen(
+        [sys.executable, "-c", child_code, str(console), *args, "--progress-jsonl"],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    ) as child:
+        try:
+            assert child.stdin is not None
+            assert child.stdout is not None and child.stderr is not None
+            early: list[bytes] = []
+            for _ in range(3):
+                assert select.select([child.stderr], [], [], 15)[0]
+                early.append(child.stderr.readline(513))
+            assert child.poll() is None
+            assert not select.select([child.stdout], [], [], 0)[0]
+            assert not list(store.rglob("manifest.json"))
+            child.stdin.write(b"g")
+            stdout, stderr = child.communicate(timeout=30)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+    assert child.returncode == 0, stderr
+    assert (tmp_path / "in-shards").is_file()
+    frames = early + stderr.splitlines(keepends=True)
+    assert all(
+        line.isascii() and line.endswith(b"\n") and len(line) <= 512 for line in frames
+    )
+    assert b"private-" not in b"".join(frames)
+    events = [BatchProgressEventV1.model_validate_json(line) for line in frames]
+    assert [event.stage for event in events] == [
+        "started",
+        "indexing_inputs",
+        "building_shards",
+        "prepared",
+    ]
+    assert all(
+        event.mode == "prepare" and event.wait_seconds is None for event in events
+    )
+    assert all(event.local is None for event in events[:-1])
+    elapsed = [event.elapsed_seconds for event in events]
+    assert elapsed == sorted(elapsed)
+
+    assert len(stdout.splitlines()) == 1
+    envelope = ControlEnvelope.model_validate_json(stdout)
+    status = get_batch_status(run_id, store=store)
+    assert envelope.command == "batch prepare"
+    assert envelope.status == "ok" and envelope.error is None
+    assert envelope.run_id == run_id and envelope.run_status == status.run_status
+    # The existing local run state and provider acceptance have different meanings.
+    assert status.run_status == "submitted"
+    assert envelope.artifacts == status.artifacts
+    assert envelope.data == status.model_dump(
+        mode="json", exclude={"schema_version", "run_id", "run_status", "artifacts"}
+    )
+    manifest = status.artifacts["manifest"]
+    assert manifest is not None
+    assert (
+        status.source_manifest_sha256 == sha256(Path(manifest).read_bytes()).hexdigest()
+    )
+    assert status.batch.jobs == 3 and status.batch.missing_members == 257
+    assert events[-1].local is not None
+    assert events[-1].local.model_dump() == {
+        "prepared_jobs": 3,
+        "accepted_jobs": 0,
+        "missing_members": 257,
+    }
+    assert service_counts(store) == {"forwards": 0, "jobs": 0, "cancelled": 0}
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_prepare_progress_preserves_errors_and_option_scope(
+    tmp_path: Path, unsupported: bool
+) -> None:
+    spec = batch_spec(tmp_path)
+    if unsupported:
+        spec = spec.model_copy(update={"provider": "private-unsupported-route"})
+    else:
+        spec.input.path.write_text(
+            '{"text":"private-invalid-record"}\n', encoding="utf-8"
+        )
+    config = tmp_path / "private-config-marker.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    store = tmp_path / "private-store-marker"
+    command = ["batch", "prepare", "--config", str(config), "--store", str(store)]
+    runner = CliRunner()
+    human = runner.invoke(app, [*command, "--progress-jsonl"])
+    assert human.exit_code == 2 and "batch_progress" not in human.stderr
+    assert not store.exists()
+    # Remove the incomplete store between calls to compare the same error path.
+    plain = runner.invoke(app, [*command, "--json"])
+    if store.exists():
+        shutil.rmtree(store)
+    opted = runner.invoke(app, [*command, "--json", "--progress-jsonl"])
+    assert plain.exit_code == opted.exit_code == (2 if unsupported else 1)
+    assert plain.stdout == opted.stdout
+    frames = opted.stderr.splitlines(keepends=True)
+    assert frames[-1] == plain.stderr
+    assert "private-" not in "".join(frames)
+    expected = (
+        ["started", "failed"]
+        if unsupported
+        else ["started", "indexing_inputs", "failed"]
+    )
+    assert [
+        BatchProgressEventV1.model_validate_json(line).stage for line in frames[:-1]
+    ] == expected
+    if unsupported:
+        assert not store.exists()
+        console = Path(sys.executable).with_name(
+            "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+        )
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}
+        }
+        env.update(
+            HOME=str(tmp_path), USERPROFILE=str(tmp_path), PYTHONDONTWRITEBYTECODE="1"
+        )
+        stderr = tmp_path / "stderr.jsonl"
+        with stderr.open("wb") as redirected:
+            suppressed = subprocess.run(
+                [str(console), *command, "--json", "--progress-jsonl"],
+                cwd=tmp_path,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=redirected,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        assert suppressed.returncode == plain.exit_code
+        assert suppressed.stdout == plain.stdout
+        assert stderr.read_text(encoding="ascii") == plain.stderr
+        assert not store.exists()
+    else:
+        assert not list(store.rglob("manifest.json"))
+        assert service_counts(store) == {"forwards": 0, "jobs": 0, "cancelled": 0}
 
 
 def test_progress_opt_in_preserves_cli_envelope_and_acceptance(tmp_path: Path) -> None:

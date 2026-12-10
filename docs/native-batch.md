@@ -375,9 +375,17 @@ provider work. The waiter uses the same polling cadence, accepted receipt
 scope, deadline and approval checks with or without reporting.
 [Frame contract](cli-spec.md#batch-collection-progress)
 
-Preparation, upload, submission, individual downloads, validation and import
-stages, provider counters, ordinary live and managed bulk-live remain follow-up
-work.
+### Preparation progress
+
+`prepare_batch(..., progress=callback)` uses the same typed advisory frames.
+The synchronous callback should return promptly. The service emits a fixed
+sequence of local phase transitions, and `prepared` follows the durable seal
+and existing status read. The callback runs without a timer, extra status read,
+or provider work. Exceptions from observers are ignored.
+[Preparation frame contract](cli-spec.md#batch-preparation-progress)
+
+Upload, submission, individual downloads, collection validation and import,
+provider counters, ordinary live and managed bulk-live remain follow-up work.
 
 ## Contract-first acceptance
 
