@@ -937,9 +937,11 @@ Use `prepared` to display locally sealed preparation. Provider dispatch is
 a separate invocation. Collect-only consumers may ignore the new mode.
 
 `run --json --progress-jsonl` also uses this framing for ordinary OpenAI
-Decisions rubric live execution. Recognize `event == "live_progress"` and
-`mode == "live"`, then validate the [live fields and stages](cli-spec.md#decisions-live-progress).
-Use `executing` to show entry to local execution after durable preparation.
+Decisions rubric live and grouped managed bulk-live execution. Recognize
+`event == "live_progress"` and `mode == "live"`, then validate the
+[live fields and stages](cli-spec.md#decisions-live-progress).
+Use the first `executing` to show entry to local execution after durable
+preparation. Later `executing` frames can update grouped bulk-live counts.
 Use the final stdout envelope and exit for the outcome and original run
 identity. Scoring receipt invocations keep stderr quiet.
 

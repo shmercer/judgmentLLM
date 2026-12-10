@@ -144,7 +144,7 @@ BatchProgress = Callable[[BatchProgressEventV1], None]
 
 
 class LiveProgressCountsV1(PublicModel):
-    """Counts from the final persisted live run summary."""
+    """Planned and locally persisted live run counts."""
 
     planned_tasks: ProgressCount | None
     planned_requests: ProgressCount | None

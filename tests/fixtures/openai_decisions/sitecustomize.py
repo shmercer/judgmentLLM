@@ -1,5 +1,6 @@
 """Test-only interception around the ordinary installed CLI and actual SDK."""
 
+import asyncio
 import json
 import os
 import socket
@@ -20,6 +21,7 @@ ROOT = Path(os.environ["DECISIONS_FIXTURE_ROOT"])
 FORWARDING = ROOT / "forwarding.jsonl"
 CANARY = "UNSAFE_WIRE_CANARY"
 CHOICE_CONFIDENCE = os.environ.get("DECISIONS_FIXTURE_CHOICE_CONFIDENCE") == "1"
+GATE_CONCURRENT = os.environ.get("DECISIONS_FIXTURE_GATE_CONCURRENT") == "1"
 
 
 def offline_credentials(_provider: str) -> SimpleNamespace:
@@ -130,12 +132,32 @@ def respond(request: httpx2.Request) -> httpx2.Response:
 
 
 def mock_transport(**_kwargs: Any) -> httpx2.MockTransport:
+    if GATE_CONCURRENT:
+        started = 0
+
+        async def gated(request: httpx2.Request) -> httpx2.Response:
+            nonlocal started
+            started += 1
+            release = ROOT / f"release-{started}"
+            response = respond(request)
+            async with asyncio.timeout(20):
+                while not release.exists():
+                    await asyncio.sleep(0.01)
+            return response
+
+        return httpx2.MockTransport(gated)
     return httpx2.MockTransport(respond)
 
 
 httpx2.AsyncHTTPTransport = mock_transport  # type: ignore[assignment]
 _original_checkpoint = ExecutionSession.checkpoint
 _seen_checkpoints = 0
+
+
+def detect_task_scan(statement: str) -> None:
+    sql = statement.upper()
+    if "FROM TASKS WHERE RUN_ID=" in sql and "AND TASK_ID=" not in sql:
+        (ROOT / "task-scan-after-result").touch()
 
 
 def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
@@ -147,6 +169,11 @@ def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
         ):
             os._exit(79)
     _original_checkpoint(self, stage, *args)
+    if GATE_CONCURRENT and stage == "after_result":
+        self.repository.connection.set_trace_callback(detect_task_scan)
+    elif GATE_CONCURRENT and stage == "before_final_status":
+        # The existing terminal status is allowed to summarize the whole run.
+        self.repository.connection.set_trace_callback(None)
 
 
 ExecutionSession.checkpoint = checkpoint  # pyright: ignore[reportAttributeAccessIssue]

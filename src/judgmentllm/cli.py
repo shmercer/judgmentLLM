@@ -341,7 +341,7 @@ def run_command(
         bool,
         typer.Option(
             "--progress-jsonl",
-            help="Stream bounded OpenAI Decisions rubric live progress on POSIX stderr (requires --json).",
+            help="Stream OpenAI Decisions rubric live and grouped bulk-live progress on POSIX stderr (requires --json).",
         ),
     ] = False,
 ) -> None:
