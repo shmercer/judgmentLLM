@@ -138,11 +138,13 @@ Unsuccessful results, including invalid ordered answers, are retained. A run
 with unresolved sends or missing original results is ineligible.
 
 Publication uses the existing Decisions provenance V2 and canonical JSONL
-exporters. It selects the result high-water mark from the provenance cut and
-verifies the question links to the normalized results and physical usage before
-issuing a handoff. If publication stops before issuing a handoff, any completed
-ordinary exports remain available. An explicit repeat can issue a fresh pin
-for the same cut. Publication does not change the run's execution records.
+exporters. It checks the physical and question rows against the sealed original
+transport commitments within the provenance read snapshot. It selects the result
+high-water mark from that cut and verifies the question links to the normalized
+results and physical usage before issuing a handoff. If publication stops before
+issuing a handoff, any completed ordinary exports remain available. An explicit
+repeat can issue a fresh pin for the same cut. Publication does not change the
+run's execution records.
 
 On success, save `data.handoff_sha256` alongside the run handle. Both commands
 return a version-1 control envelope with the run ID, null `run_status`,

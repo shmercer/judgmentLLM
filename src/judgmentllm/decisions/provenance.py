@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import os
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
@@ -1035,8 +1035,16 @@ def export_decisions_provenance(
     store: str | Path,
     include_occurrences: bool = False,
     fault: Callable[[str], None] | None = None,
+    verify_initial_membership: Callable[
+        [Iterator[DecisionsCommitmentV1], ArtifactIdentity, ArtifactIdentity], None
+    ]
+    | None = None,
 ) -> DecisionsProvenanceReportV1 | DecisionsProvenanceReportV2:
-    """Publish the companions and their immutable reference from one read cut."""
+    """Publish the companions and their immutable reference from one read cut.
+
+    The optional handoff verifier consumes the sealed initial commitments and
+    checks the question and physical JSONL artifacts within that same cut.
+    """
 
     def checkpoint(stage: str) -> None:
         if fault is not None:
@@ -1067,6 +1075,17 @@ def export_decisions_provenance(
             else legacy_manifest_type
         )
         artifacts = ArtifactStore(repository.run_directory(run_id), create=False)
+
+        def verify_membership(
+            files: Sequence[CompanionFileV1 | OccurrenceFileV1],
+        ) -> None:
+            if verify_initial_membership is not None:
+                verify_initial_membership(
+                    iter_initial_decisions_commitments(repository, manifest, artifacts),
+                    files[0].artifact,
+                    files[2].artifact,
+                )
+
         repository.connection.execute("PRAGMA query_only=ON")
         repository.connection.execute("BEGIN")
         try:
@@ -1097,6 +1116,7 @@ def export_decisions_provenance(
                     if include_occurrences:
                         for _ in _occurrence_rows(repository, manifest, artifacts):
                             pass
+                    verify_membership(existing.manifest.files)
                     return existing
             totals = _Totals()
             with tempfile.TemporaryDirectory(
@@ -1184,6 +1204,7 @@ def export_decisions_provenance(
                         )
                     )
                     checkpoint("after_provenance_artifact")
+                verify_membership(files)
         finally:
             repository.connection.execute("ROLLBACK")
             repository.connection.execute("PRAGMA query_only=OFF")

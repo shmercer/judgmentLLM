@@ -8,6 +8,7 @@ import shutil
 import socket
 import sqlite3
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +19,19 @@ from typer.testing import CliRunner
 
 from judgmentllm.cli import app
 from judgmentllm.config import RunSpecV4
+from judgmentllm.decisions import provenance
 from judgmentllm.decisions.provenance import export_decisions_provenance
-from judgmentllm.decisions.transport import PreparedDecisionsRequestV2
+from judgmentllm.decisions.transport import (
+    DecisionsCommitmentV1,
+    PreparedDecisionsRequestV2,
+)
 from judgmentllm.execution import execute_run, recover_run
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import prepare_run
+from judgmentllm.preparation.manifest import ExecutableRunManifestV8
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
 from judgmentllm.results import RubricResult
 
@@ -144,9 +151,10 @@ async def test_sdk_lifecycle_and_versioned_provenance(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux Decisions file handoff")
+@pytest.mark.parametrize("permuted", [False, True], ids=["ordered", "permuted"])
 @pytest.mark.asyncio
 async def test_decisions_handoff_console_keeps_original_cut(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, permuted: bool
 ) -> None:
     spec = spec_for(tmp_path, capture="minimal")
     store = tmp_path / "store"
@@ -160,7 +168,10 @@ async def test_decisions_handoff_console_keeps_original_cut(
     assert json.loads(rejected.stdout)["error"]["category"] == "validation"
 
     def reply(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, json=envelope(json.loads(request.content)))
+        body = envelope(json.loads(request.content))
+        if permuted:
+            body["answers"].reverse()
+        return httpx2.Response(200, json=body)
 
     adapter = OpenAIDecisionsAdapter(
         spec.model, http_transport=httpx2.MockTransport(reply)
@@ -188,6 +199,22 @@ async def test_decisions_handoff_console_keeps_original_cut(
             )
 
     original = execution_rows()
+    completed_checks: list[str] = []
+    original_commitments = provenance.iter_initial_decisions_commitments
+
+    def observe_commitments(
+        repository: Repository,
+        manifest: ExecutableRunManifestV8,
+        artifacts: ArtifactStore,
+    ) -> Iterator[DecisionsCommitmentV1]:
+        assert repository.connection.in_transaction
+        assert repository.connection.execute("PRAGMA query_only").fetchone()[0] == 1
+        yield from original_commitments(repository, manifest, artifacts)
+        completed_checks.append(manifest.run_id)
+
+    monkeypatch.setattr(
+        provenance, "iter_initial_decisions_commitments", observe_commitments
+    )
     published = runner.invoke(app, ["results", "publish-decisions", *options])
     assert published.exit_code == 0, published.output
     assert execution_rows() == original
@@ -205,6 +232,11 @@ async def test_decisions_handoff_console_keeps_original_cut(
     manifest_path = directory / receipt["provenance_manifest"]["relative_path"]
     bundle = json.loads(manifest_path.read_bytes())
     assert bundle["result_high_water_mark"] == receipt["result_high_water_mark"]
+    result_path = directory / receipt["results"]["relative_path"]
+    status = "invalid" if permuted else "complete"
+    assert [
+        json.loads(row)["status"] for row in result_path.read_bytes().splitlines()
+    ] == [status] * 3
     physical_path = directory / bundle["files"][2]["artifact"]["relative_path"]
     physical = json.loads(physical_path.read_bytes())
     usage = physical["selected_usage"]
@@ -214,6 +246,13 @@ async def test_decisions_handoff_console_keeps_original_cut(
         4,
         None,
     )
+
+    republished = runner.invoke(app, ["results", "publish-decisions", *options])
+    assert republished.exit_code == 0, republished.output
+    fresh_path = Path(json.loads(republished.stdout)["artifacts"]["handoff"])
+    assert json.loads(fresh_path.read_bytes())["bundle_id"] == receipt["bundle_id"]
+    assert completed_checks == ["001", "001"]
+    assert execution_rows() == original
 
     def no_registry(*_args: Any, **_kwargs: Any) -> Any:
         pytest.fail("reopening a handoff must not connect to SQLite")

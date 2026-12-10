@@ -1130,9 +1130,13 @@ Use `results publish-decisions` as an explicit export step with the original run
 ID and store. Save the returned `data$handoff_sha256` with the handle. In a
 fresh session, use `results open-decisions --handoff-sha256` with the saved
 digest and check the exit status, command, schema versions and exact run ID.
-The control envelope identifies the receipt file. Verify its digest before
-decoding, then verify the SHA-256 and byte length of the same JSONL bytes you
-parse with `jsonlite::fromJSON(..., simplifyVector = FALSE)`.
+The control envelope identifies the receipt file. Verify its SHA-256 against
+the saved digest before decoding it. Then verify the exact provenance manifest
+bytes against the SHA-256 and byte length in `receipt$provenance_manifest`
+before parsing the manifest or using its file descriptors. Verify the exact
+JSONL bytes against the result descriptor in the receipt and the question and
+physical descriptors in the verified manifest. Parse those same verified bytes
+with `jsonlite::fromJSON(..., simplifyVector = FALSE)`.
 
 Keep all canonical rubric outcomes and each labeled probability distribution.
 Use the question companion's task ID and physical identity to join results

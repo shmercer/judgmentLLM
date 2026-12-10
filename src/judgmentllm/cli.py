@@ -237,6 +237,7 @@ StoreOption = Annotated[
 RunOption = Annotated[
     str, typer.Option("--run", help="Original run ID or absolute run directory.")
 ]
+HandoffRunOption = Annotated[str, typer.Option("--run", help="Original run ID.")]
 JsonOption = Annotated[
     bool, typer.Option("--json", help="Emit one version-1 JSON control object.")
 ]
@@ -633,7 +634,7 @@ def results_provenance(
 
 @results_app.command("publish-decisions")
 def results_publish_decisions(
-    run: RunOption,
+    run: HandoffRunOption,
     store: Annotated[Path, typer.Option(help="Original local run store.")],
     json_output: JsonOption = False,
 ) -> None:
@@ -643,7 +644,7 @@ def results_publish_decisions(
 
 @results_app.command("open-decisions")
 def results_open_decisions(
-    run: RunOption,
+    run: HandoffRunOption,
     store: Annotated[Path, typer.Option(help="Original local run store.")],
     handoff_sha256: Annotated[
         str, typer.Option(help="Exact digest saved from results publish-decisions.")

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Iterator
 from contextlib import ExitStack
+from functools import partial
+from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
@@ -17,6 +20,7 @@ from judgmentllm.decisions.provenance import (
     QuestionProvenanceV1,
     export_decisions_provenance,
 )
+from judgmentllm.decisions.transport import DecisionsCommitmentV1
 from judgmentllm.execution.exports import export_run
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID, StrictModel
@@ -173,6 +177,47 @@ def _verify_provenance(
     return bundle.files[0], bundle.files[2]
 
 
+def _verify_initial_membership(
+    directory: Path,
+    commitments: Iterator[DecisionsCommitmentV1],
+    questions_file: ArtifactIdentity,
+    physical_file: ArtifactIdentity,
+) -> None:
+    physical_rows = BytesIO(_read_object(directory, physical_file, _ROWS_LIMIT))
+    question_rows = BytesIO(_read_object(directory, questions_file, _ROWS_LIMIT))
+    for commitment in commitments:
+        if (line := next(physical_rows, None)) is None:
+            raise IntegrityError("Decisions handoff lacks an original physical row")
+        physical = PhysicalProvenanceV2.model_validate_json(line)
+        if (
+            physical.identity != commitment.identity
+            or physical.commitment_sha256 != commitment.commitment_sha256
+            or physical.transport_receipt_sha256
+            != bytes_digest(canonical_bytes(commitment))
+        ):
+            raise IntegrityError("Decisions handoff physical row differs from the seal")
+        for member in commitment.questions:
+            if (line := next(question_rows, None)) is None:
+                raise IntegrityError("Decisions handoff lacks an original question row")
+            question = QuestionProvenanceV1.model_validate_json(line)
+            if (
+                question.identity != commitment.identity
+                or question.question != member
+                or question.source_record_id != commitment.source_record_id
+                or question.shared_input_sha256 != commitment.shared_input_sha256
+                or question.parent_commitment_sha256
+                != commitment.parent_commitment_sha256
+            ):
+                raise IntegrityError(
+                    "Decisions handoff question row differs from the seal"
+                )
+    # Exhaustion verifies the index digest and counts in the sealed manifest.
+    if next(physical_rows, None) is not None or next(question_rows, None) is not None:
+        raise IntegrityError(
+            "Decisions handoff contains rows outside the original seal"
+        )
+
+
 def _verify_links(
     directory: Path,
     receipt: DecisionsHandoffV1,
@@ -306,7 +351,11 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
             "unsupported_capability",
             "handoff requires a grouped OpenAI Decisions rubric run",
         )
-    provenance = export_decisions_provenance(run_id, store=root).manifest
+    provenance = export_decisions_provenance(
+        run_id,
+        store=root,
+        verify_initial_membership=partial(_verify_initial_membership, directory),
+    ).manifest
     if (
         type(provenance) is not DecisionsProvenanceManifestV2
         or provenance.source_manifest_sha256 != run.manifest_sha256
