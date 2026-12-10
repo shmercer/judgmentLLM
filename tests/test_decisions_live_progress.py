@@ -5,6 +5,7 @@ import os
 import select
 import subprocess
 import sys
+from importlib.metadata import distribution
 from pathlib import Path
 from time import monotonic
 
@@ -14,6 +15,7 @@ from test_openai_decisions_processes import HOOK, OFFLINE_LAUNCHER, cli, control
 from test_openai_decisions_sdk import spec_for
 from typer.testing import CliRunner
 
+import judgmentllm
 from judgmentllm import get_run
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
@@ -152,9 +154,18 @@ def test_installed_decisions_live_progress(tmp_path: Path, stderr_mode: str) -> 
     }
     assert status.requests == status.attempts == 1 and status.results == 3
     assert len((tmp_path / "forwarding.jsonl").read_bytes().splitlines()) == 1
-    assert Path((tmp_path / "import-origin.txt").read_text()).is_relative_to(
-        Path(sys.prefix)
+    origin = Path((tmp_path / "import-origin.txt").read_text())
+    assert origin == Path(judgmentllm.__file__).resolve()
+    direct_url = distribution("judgmentllm").read_text("direct_url.json")
+    editable = (
+        direct_url is not None
+        and json.loads(direct_url).get("dir_info", {}).get("editable") is True
     )
+    if editable:
+        checkout = Path(__file__).resolve().parents[1]
+        assert origin == checkout / "src/judgmentllm/__init__.py"
+    else:
+        assert origin.is_relative_to(Path(sys.prefix).resolve())
 
     events = _frames(early + stderr.splitlines(keepends=True))
     if stderr_mode == "streaming":
