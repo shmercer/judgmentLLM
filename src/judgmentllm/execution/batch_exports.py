@@ -13,7 +13,7 @@ from typing import Literal, cast
 from pydantic import Field, field_validator
 
 from judgmentllm._gemini_batch_wire import BatchWireError
-from judgmentllm.anthropic_batch_transport import batch_source_id
+from judgmentllm.anthropic_batch_transport import HAIKU_SENDER, batch_source_id
 from judgmentllm.batch_models import (
     AnthropicBatchAdmissionV1,
     AnthropicBatchCancelObservedV1,
@@ -24,6 +24,7 @@ from judgmentllm.batch_models import (
     AnthropicBatchSelectionV1,
     AnthropicBatchShardV1,
     AnthropicBatchStatusV1,
+    BatchCredentialSenderV1,
     BatchCursorV1,
     BatchDiagnosticV1,
     BatchMemberReceiptV1,
@@ -865,6 +866,8 @@ def export_batch_audit(
                             if openai and kind == "cursor"
                             else None
                         )
+                        if anthropic and kind == "cursor" and entity == HAIKU_SENDER:
+                            private = BatchCredentialSenderV1
                         if private is not None:
                             record = private.model_validate_json(raw)
                         else:

@@ -918,8 +918,12 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 self.repository.transition(
                     "submission", self.run_id, instance, "submitting"
                 )
+            self.bind_intent(intent)
         self.checkpoint("after_batch_intent", instance)
         return intent
+
+    def bind_intent(self, intent: BatchOperationIntentV1) -> None:
+        """Register any route-specific binding in the intent transaction."""
 
     async def submit(self) -> None:
         if stopped(self.repository, self.run_id):

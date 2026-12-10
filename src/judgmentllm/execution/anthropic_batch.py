@@ -26,6 +26,7 @@ from judgmentllm._auth import _resolve_credentials  # pyright: ignore[reportPriv
 from judgmentllm.anthropic_batch_transport import (
     BATCH_ORIGIN,
     BATCH_PATH,
+    HAIKU_SENDER,
     batch_source_id,
     require_anthropic_batch,
     require_sdk,
@@ -136,7 +137,7 @@ _READY = "anthropic-ready:"
 _ADMISSION = "anthropic-admission:"
 _FIXTURE_BINDING = "batch/carrier-binding.json"
 _STUDY_CREATE_BINDING = "batch/anthropic-study-create.json"
-_HAIKU_SENDER = "batch/anthropic-ordinary-haiku-sender.json"
+_HAIKU_CREATE_BINDING = "batch/anthropic-ordinary-haiku-create.json"
 _Receipt = TypeVar("_Receipt", bound=EvidenceModel)
 _FAILED = {
     "collection_no_progress",
@@ -260,6 +261,7 @@ class AnthropicBatchSession(BatchSession):
             self.adapter.publish_diagnostic = self.publish_diagnostic
             self.adapter.cancel_job = self.cancel_job
             self._study_submit_carrier = _study_submit_carrier
+            self.ordinary_sender: BatchCredentialSenderV1 | None = None
             self.selection_pending = False
             self.collection_budget_unfit = False
         except BaseException:
@@ -407,9 +409,36 @@ class AnthropicBatchSession(BatchSession):
             )
         super().accept_receipt(intent, receipt)
 
+    def bind_intent(self, intent: BatchOperationIntentV1) -> None:
+        sender = self.ordinary_sender
+        if sender is not None:
+            if intent.kind != "create" or intent.owner_token != sender.owner_token:
+                raise IntegrityError("Haiku Batch create differs from its sender")
+            self.write_fact("cursor", HAIKU_SENDER, sender)
+            self.checkpoint("before_ordinary_create_commit", intent.instance_id)
+
     def publish_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
     ) -> ArtifactIdentity:
+        sender = self.ordinary_sender
+        if sender is not None:
+            if (
+                not isinstance(receipt, AnthropicBatchCreateReceiptV1)
+                or intent.kind != "create"
+                or intent.owner_token != sender.owner_token
+                or sender != _haiku_sender(self.repository, self.run_id)
+            ):
+                raise IntegrityError(
+                    "Haiku Batch acknowledgment differs from its sender"
+                )
+            proof = _CreateBinding.for_create(
+                bytes_digest(canonical_bytes(sender)), intent, receipt
+            )
+            with self.repository.execution_transaction(self.run_id, self.token):
+                artifact = put(
+                    self.repository, self.run_id, proof, reference=_HAIKU_CREATE_BINDING
+                )
+                register(self.repository, self.run_id, artifact)
         if self._study_submit_carrier is not None:
             if (
                 not isinstance(receipt, AnthropicBatchCreateReceiptV1)
@@ -421,7 +450,7 @@ class AnthropicBatchSession(BatchSession):
                 )
             # Commit the acknowledgment's carrier before the ordinary named
             # receipt can become recoverable. Waiters never issue this proof.
-            proof = _StudyCreateBinding.for_create(
+            proof = _CreateBinding.for_create(
                 self._study_submit_carrier, intent, receipt
             )
             with self.repository.execution_transaction(self.run_id, self.token):
@@ -1315,7 +1344,7 @@ class _StudyCredentialBinding(_FixtureBinding):
     tag: SHA256
 
 
-class _StudyCreateBinding(EvidenceModel):
+class _CreateBinding(EvidenceModel):
     carrier_sha256: SHA256
     intent_sha256: SHA256
     receipt_sha256: SHA256
@@ -1326,7 +1355,7 @@ class _StudyCreateBinding(EvidenceModel):
         carrier_sha256: str,
         intent: BatchOperationIntentV1,
         receipt: AnthropicBatchCreateReceiptV1,
-    ) -> _StudyCreateBinding:
+    ) -> _CreateBinding:
         return cls(
             carrier_sha256=carrier_sha256,
             intent_sha256=bytes_digest(canonical_bytes(intent)),
@@ -1544,6 +1573,49 @@ def _registered_evidence(
         ArtifactStore(repository.run_directory(run_id), create=False).read(artifact)
         == raw
     )
+
+
+def _haiku_sender(
+    repository: Repository, run_id: str
+) -> BatchCredentialSenderV1 | None:
+    return latest(
+        repository,
+        run_id,
+        "cursor",
+        HAIKU_SENDER,
+        BatchCredentialSenderV1,
+        require_retained=True,
+    )
+
+
+def _verify_haiku_create_binding(
+    repository: ReadOnlyRepository,
+    run_id: str,
+    sender: BatchCredentialSenderV1 | None,
+    create: _FixtureCreate | None,
+) -> None:
+    proof = read_reference(repository, run_id, _HAIKU_CREATE_BINDING, _CreateBinding)
+    if create is None:
+        if sender is not None or proof is not None:
+            raise IntegrityError("Haiku Batch binding lacks its original intent")
+        return
+    if sender is None or create.intent.owner_token != sender.owner_token:
+        raise IntegrityError("Haiku Batch create differs from its original sender")
+    if proof is None and create.receipt is None:
+        return
+    if (
+        proof is None
+        or proof.carrier_sha256 != bytes_digest(canonical_bytes(sender))
+        or proof.intent_sha256 != bytes_digest(canonical_bytes(create.intent))
+        or (
+            create.receipt is not None
+            and proof.receipt_sha256 != bytes_digest(canonical_bytes(create.receipt))
+        )
+        or not _registered_evidence(repository, run_id, proof)
+    ):
+        raise IntegrityError(
+            "Haiku Batch acknowledgment lacks its committed create binding"
+        )
 
 
 def _study_stopped(repository: ReadOnlyRepository, run_id: str) -> bool:
@@ -1842,9 +1914,11 @@ async def control_ordinary_haiku(
             shard, remote_id = _fixture_shard(inspection, manifest)
             if shard.input.byte_length > 100_000:
                 raise ValueError("ordinary Haiku Batch exceeds its request byte bound")
-            sender = read_reference(
-                inspection, run_id, _HAIKU_SENDER, BatchCredentialSenderV1
-            )
+            if store.reference_path(f"batch/{HAIKU_SENDER}.json").exists():
+                raise IntegrityError(
+                    "Haiku Batch sender predates atomic create binding"
+                )
+            sender = _haiku_sender(inspection, run_id)
             has_intent = (
                 inspection.connection.execute(
                     "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1", (run_id,)
@@ -1861,15 +1935,8 @@ async def control_ordinary_haiku(
                 waiting=has_intent,
                 bound=sender is not None,
             )
+            _verify_haiku_create_binding(inspection, run_id, sender, create)
             receipt = None if create is None else create.receipt
-            if create is not None and (
-                sender is None
-                or create.intent.owner_token != sender.owner_token
-                or not _registered_evidence(inspection, run_id, sender)
-            ):
-                raise IntegrityError(
-                    "Haiku Batch create differs from its original sender"
-                )
             scheduled = budget.scheduled
             if (
                 scheduled is not None
@@ -1914,7 +1981,7 @@ async def control_ordinary_haiku(
                 key_mac = hmac.digest(
                     key.encode("ascii"),
                     canonical_bytes(
-                        [_HAIKU_SENDER, run_id, seal, shard.shard_id, nonce]
+                        [HAIKU_SENDER, run_id, seal, shard.shard_id, nonce]
                     ),
                     "sha256",
                 ).hex()
@@ -1948,20 +2015,11 @@ async def control_ordinary_haiku(
                     payload = session.shard_payload(shard)
                     adapter._screen_control_evidence(payload)  # pyright: ignore[reportPrivateUsage]
                     await adapter._execution_client()  # pyright: ignore[reportPrivateUsage]
-                    sender_artifact = put(
-                        session.repository,
-                        run_id,
-                        BatchCredentialSenderV1(
-                            owner_token=session.token,
-                            nonce=nonce,
-                            key_mac=key_mac,
-                        ),
-                        reference=_HAIKU_SENDER,
+                    session.ordinary_sender = BatchCredentialSenderV1(
+                        owner_token=session.token,
+                        nonce=nonce,
+                        key_mac=key_mac,
                     )
-                    with session.repository.execution_transaction(
-                        run_id, session.token
-                    ):
-                        register(session.repository, run_id, sender_artifact)
                     received = await session.submit_shard(shard, payload)
                     if not isinstance(received, AnthropicBatchCreateReceiptV1):
                         return BoundBatchOutcome("partial")
@@ -2092,13 +2150,13 @@ async def _run_bound_control(
                     if create.receipt is None:
                         return BoundBatchOutcome("partial")
                     assert retained is not None
-                    expected = _StudyCreateBinding.for_create(
+                    expected = _CreateBinding.for_create(
                         bytes_digest(canonical_bytes(retained)),
                         create.intent,
                         create.receipt,
                     )
                     proof = read_reference(
-                        inspection, run_id, _STUDY_CREATE_BINDING, _StudyCreateBinding
+                        inspection, run_id, _STUDY_CREATE_BINDING, _CreateBinding
                     )
                     if proof != expected or not _registered_evidence(
                         inspection, run_id, expected

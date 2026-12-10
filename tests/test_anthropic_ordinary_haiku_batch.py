@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx2
 import pytest
@@ -14,8 +15,15 @@ from test_anthropic_study_batch_cli import BATCH, HAIKU, cli, store_bytes
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_responses_batch_study import archived_previews as archived_previews
 
-from judgmentllm import export_batch_provenance, resume_batch, submit_batch
+from judgmentllm import (
+    export_batch_provenance,
+    get_batch_status,
+    resume_batch,
+    submit_batch,
+)
 from judgmentllm.batch_models import AnthropicBatchCreateReceiptV1
+from judgmentllm.execution import anthropic_batch
+from judgmentllm.lifecycle_models import LifecycleError
 from scripts.anthropic_batch_fixture import installed
 
 
@@ -118,15 +126,86 @@ def test_ordinary_haiku_recovers_original_receipt_and_collects(
         assert KEY not in raw and hashlib.sha256(KEY).hexdigest().encode() not in raw
 
 
-def test_ordinary_haiku_never_sends_again_after_lost_create_ack(tmp_path: Path) -> None:
+def test_ordinary_haiku_precommit_interruption_can_submit(tmp_path: Path) -> None:
+    service, sealed, _, _, _ = haiku_case(tmp_path)
+    scope = sealed[:-2]
+    ordinary(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="before_ordinary_create_commit",
+        code=77,
+    )
+    assert service.events() == []
+    pending = get_batch_status("001", store=tmp_path / "store")
+    assert pending.batch.accepted_jobs == pending.batch.unresolved_operations == 0
+    submitted = ordinary(tmp_path, "batch", "submit", *scope)
+    assert submitted["data"]["create_receipt"]["outcome"] == "accepted"
+    assert service.events() == [("POST", BATCH)]
+
+
+@pytest.mark.parametrize(
+    ("fault", "code", "posts"), [("after_batch_intent", 77, 0), ("lost_ack", 3, 1)]
+)
+def test_ordinary_haiku_never_sends_again_after_create_commit(
+    tmp_path: Path, fault: str, code: int, posts: int
+) -> None:
     service, sealed, _, run, _ = haiku_case(tmp_path)
     scope = sealed[:-2]
-    ordinary(tmp_path, "batch", "submit", *scope, fault="lost_ack", code=3)
+    ordinary(tmp_path, "batch", "submit", *scope, fault=fault, code=code)
     for verb in ("submit", "resume", "collect"):
         response = cli(tmp_path, "batch", verb, *scope, mode="closed", code=3)
         assert response["data"]["batch"]["unresolved_operations"] == 1
-    assert service.events() == [("POST", BATCH)]
+    assert service.events() == [("POST", BATCH)] * posts
     assert not list((run / "batch/operations").glob("*.json"))
+
+
+def test_ordinary_haiku_recovery_requires_the_committed_acknowledgment(
+    tmp_path: Path,
+) -> None:
+    service, sealed, _, run, _ = haiku_case(tmp_path)
+    scope = sealed[:-2]
+    ordinary(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="after_batch_operation_receipt",
+        code=77,
+    )
+    (receipt,) = (run / "batch/operations").glob("*.json")
+    proof_path = run / "batch/anthropic-ordinary-haiku-create.json"
+    assert (
+        json.loads(proof_path.read_bytes())["receipt_sha256"]
+        == hashlib.sha256(receipt.read_bytes()).hexdigest()
+    )
+    read_reference = anthropic_batch.read_reference
+    store = tmp_path / "store"
+
+    for missing in (True, False):
+
+        def read_binding(*args: Any, missing: bool = missing, **kwargs: Any) -> Any:
+            proof = read_reference(*args, **kwargs)
+            if args[2] == "batch/anthropic-ordinary-haiku-create.json":
+                assert proof is not None
+                return (
+                    None
+                    if missing
+                    else proof.model_copy(update={"intent_sha256": "0" * 64})
+                )
+            return proof
+
+        with (
+            patch.object(anthropic_batch, "read_reference", side_effect=read_binding),
+            patch.object(anthropic_batch, "_resolve_credentials") as resolver,
+        ):
+            for control in (submit_batch, resume_batch):
+                with pytest.raises(LifecycleError, match="durable run integrity"):
+                    control("001", store=store)
+            resolver.assert_not_called()
+        assert get_batch_status("001", store=store).batch.accepted_jobs == 0
+    assert service.events() == [("POST", BATCH)]
 
 
 def test_ordinary_haiku_python_submit_and_resume(

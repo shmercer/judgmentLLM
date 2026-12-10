@@ -564,11 +564,15 @@ version at `api.anthropic.com` with a workspace-scoped `ANTHROPIC_API_KEY`.
 The existing guarded transport omits the workspace header and disables retries
 and redirects. [Claude key scope](https://platform.claude.com/docs/en/manage-claude/api-keys#select-a-workspace), [structured output compatibility](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#feature-compatibility)
 
-The private sender record binds the original owner, seal, shard and credential
-before the create intent and POST. The existing named create receipt pins the
-original provider job and timestamps before acceptance is projected. Repeating
-submit can return that receipt using just the store. Missing acknowledgment
-leaves the send unresolved. Status refresh, collect and recovery-only resume
+One SQLite transaction commits the private sender binding, create intent and
+submission journal before the POST. An interruption before this commit leaves
+the initial submit available. After commit, uncertainty blocks a second send.
+After screening the acknowledgment, the executor commits its binding to that
+sender and intent before publishing the named create receipt. Repeating submit
+can return the bound original job and timestamps using just the store. A receipt
+without its valid binding cannot authorize recovery. Earlier ordinary preview
+stores without this evidence remain available for local inspection. Status
+refresh, collect and recovery-only resume
 use the same credential and the pinned job and result source. Each pass keeps
 the existing screening, keyed member accounting and EOF checks with a 64 KiB
 record limit and a 1 MiB source limit. The 30-second, 1,024-I/O-step,
