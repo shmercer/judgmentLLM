@@ -78,6 +78,7 @@ def export_run(
     na_string: str = "NA",
     fault: ExportFault | None = None,
     max_artifact_bytes: int | None = None,
+    decisions_manifest_max_bytes: int | None = None,
 ) -> ExportReport:
     """Stream a fixed all-attempt snapshot and publish once without provider access.
 
@@ -103,7 +104,12 @@ def export_run(
             fault(stage)
 
     with ReadOnlyRepository(store) as inspection:
-        preflight_run_write(inspection, run_id, gemini_execution=True)
+        preflight_run_write(
+            inspection,
+            run_id,
+            gemini_execution=True,
+            decisions_manifest_max_bytes=decisions_manifest_max_bytes,
+        )
     with Repository(store) as repository:
         run = repository.get_run(run_id)
         maximum = repository.connection.execute(

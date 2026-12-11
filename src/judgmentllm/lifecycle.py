@@ -1768,7 +1768,7 @@ def export_run_provenance(
 
 
 def publish_decisions_results(run_id: str, *, store: Path) -> DecisionsHandoffReport:
-    """Publish a comparative V5 cut or a settled OpenAI Decisions rubric cut."""
+    """Publish a comparative V5 cut or a settled Decisions rubric cut."""
     with _errors(run_id, store):
         return publish_decisions_handoff(run_id, store=store)
 

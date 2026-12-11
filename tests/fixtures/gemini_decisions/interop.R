@@ -7,6 +7,7 @@ read_jsonl <- function(path) {
 }
 
 for (name in names(runs)) {
+  rejected <- name %in% c("rejection", "bound-rejection")
   run <- runs[[name]]
   rows <- read_jsonl(run$canonical$files[[1]]$path)
   r <- read.csv(run$r$files[[1]]$path, colClasses = "character")
@@ -15,8 +16,9 @@ for (name in names(runs)) {
   for (row in rows) {
     stopifnot(row$provider == "gemini", row$endpoint == "decisions",
               row$model == "gemini-decision-1", is.null(row$input_tokens))
-    if (name == "rejection") {
-      stopifnot(row$status == "errored")
+    if (rejected) {
+      stopifnot(row$status == "errored", row$error_kind == "transport_not_submitted",
+                is.null(row$primary_score), is.null(row$probabilities), is.null(row$confidence))
     } else if (name == "oversized-integer") {
       if (row$status == "complete") {
         stopifnot(row$primary_score == 7, row$provider_expected_index == 2,
@@ -50,13 +52,16 @@ for (name in names(runs)) {
   stopifnot(bundle$provenance_manifest_version == 4L, length(questions) == length(rows),
             length(physical) == c(rubric = 2L, pairwise = 4L, rejection = 1L, refusal = 2L,
                                   "oversized-integer" = 1L, "bound-grouped" = 1L,
-                                  "bound-independent" = 3L)[[name]])
+                                  "bound-independent" = 3L, "bound-rejection" = 1L)[[name]])
   for (attempt in physical) {
     stopifnot(attempt$limits$context_fit == "unverified",
               attempt$limits$max_context_tokens == 262144L,
               attempt$limits$local_body_bytes == 262144L)
-    if (name == "rejection") {
+    if (rejected) {
       stopifnot(attempt$rejection$reason == "max_tokens_exceeded",
+                attempt$state == "confirmed_not_submitted",
+                attempt$selected_usage$observation_kind == "invocation",
+                is.null(attempt$observation_id),
                 is.null(attempt$complete_response_evidence),
                 is.null(attempt$selected_usage$input_tokens))
     } else if (name == "refusal" && attempt$selected_usage$observation_kind == "refusal") {
@@ -95,20 +100,61 @@ for (name in names(runs)) {
               identical(bundle$source_manifest_sha256, seal),
               identical(r$trait_id, c("00", "01", "02")), all(r$item_id == "000"))
     for (reply in list(run$start, run$status)) {
-      stopifnot(identical(reply$run_id, "001"), identical(reply$run_status, "completed"),
+      stopifnot(identical(reply$run_id, "001"),
+                identical(reply$run_status, if (rejected) "partial" else "completed"),
                 identical(reply$artifacts$store, run$proof$artifacts$store),
                 identical(reply$data$preparation$source_manifest_sha256, seal),
-                reply$data$successful_results == 3L,
-                reply$data$decisions$known_invocations == length(physical),
-                reply$data$decisions$input_tokens == 120L * length(physical))
+                reply$data$successful_results == if (rejected) 0L else 3L,
+                reply$data$decisions$known_invocations == length(physical))
+      if (rejected) {
+        stopifnot(is.null(reply$data$decisions$input_tokens))
+      } else {
+        stopifnot(reply$data$decisions$input_tokens == 120L * length(physical))
+      }
     }
     for (row in rows) {
       question <- Filter(function(q) identical(q$identity$attempt_id, row$attempt_id) &&
                            identical(q$question$task_id, row$task_id), questions)
       attempt <- Filter(function(a) identical(a$identity$attempt_id, row$attempt_id), physical)
       stopifnot(identical(row$run_id, "001"), identical(row$manifest_sha256, seal),
-                length(question) == 1L, length(attempt) == 1L,
-                identical(attempt[[1]]$complete_response_evidence$request_uid, row$request_uid))
+                length(question) == 1L, length(attempt) == 1L)
+      if (rejected) {
+        stopifnot(identical(attempt[[1]]$rejection$request_uid, row$request_uid),
+                  identical(question[[1]]$identity, attempt[[1]]$identity),
+                  is.null(question[[1]]$observation_id), is.null(question[[1]]$answer))
+      } else {
+        stopifnot(identical(attempt[[1]]$complete_response_evidence$request_uid, row$request_uid))
+      }
+    }
+    if (Sys.info()[["sysname"]] == "Linux") {
+      receipt <- run$receipt
+      stopifnot(run$handoff$schema_version == 1L,
+                run$handoff$command == "results open-decisions",
+                run$handoff$data$handoff_version == 3L, receipt$handoff_version == 3L,
+                identical(receipt$run_id, "001"),
+                identical(receipt$source_manifest_sha256, seal),
+                receipt$result_rows == length(rows),
+                receipt$usage_high_water_mark == length(physical))
+      for (field in c("bundle_id", "result_high_water_mark", "usage_high_water_mark",
+                      "event_high_water_mark")) {
+        stopifnot(identical(receipt[[field]], bundle[[field]]))
+      }
+      reopened_rows <- read_jsonl(run$cut$results)
+      reopened_questions <- read_jsonl(run$cut[["questions.jsonl"]])
+      reopened_physical <- read_jsonl(run$cut[["physical.jsonl"]])
+      stopifnot(identical(reopened_rows, rows), identical(reopened_questions, questions),
+                identical(reopened_physical, physical),
+                length(unique(vapply(reopened_physical, function(x) x$identity$submission_id,
+                                     character(1)))) == length(reopened_physical),
+                all(vapply(reopened_physical, function(x) is.null(x$selected_usage$reported_cost),
+                           logical(1))))
+      if (rejected) {
+        stopifnot(all(vapply(reopened_physical, function(x) is.null(x$selected_usage$input_tokens),
+                             logical(1))))
+      } else {
+        stopifnot(sum(vapply(reopened_physical, function(x) x$selected_usage$input_tokens,
+                             numeric(1))) == length(physical) * 120L)
+      }
     }
   }
 }

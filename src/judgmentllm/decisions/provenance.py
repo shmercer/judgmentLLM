@@ -860,6 +860,23 @@ def _question_rows(
                 )
         elif physical.observation_id is not None:
             raise IntegrityError("committed Decisions response lacks named outcomes")
+        if (
+            isinstance(physical, PhysicalProvenanceV4)
+            and physical.rejection is not None
+            and repository.connection.execute(
+                "SELECT 1 FROM results WHERE run_id=? AND attempt_id=? "
+                "AND (failure_submission_id IS NOT ? OR observation_id IS NOT NULL) LIMIT 1",
+                (
+                    manifest.run_id,
+                    physical.identity.attempt_id,
+                    physical.identity.submission_id,
+                ),
+            ).fetchone()
+            is not None
+        ):
+            raise IntegrityError(
+                "Gemini Decisions rejection differs from the result links"
+            )
         maximum = repository.connection.execute(
             "SELECT max(result_seq) FROM results WHERE run_id=? AND attempt_id=?",
             (manifest.run_id, physical.identity.attempt_id),
@@ -1076,6 +1093,7 @@ def export_decisions_provenance(
     include_occurrences: bool = False,
     verify_cached_snapshot: bool = False,
     max_companion_bytes: int | None = None,
+    decisions_manifest_max_bytes: int | None = None,
     fault: Callable[[str], None] | None = None,
     verify_initial_membership: Callable[
         [Iterator[DecisionsCommitmentV1], ArtifactIdentity, ArtifactIdentity], None
@@ -1095,13 +1113,21 @@ def export_decisions_provenance(
             fault(stage)
 
     with ReadOnlyRepository(store) as inspection:
-        preflight_run_write(inspection, run_id)
+        preflight_run_write(
+            inspection,
+            run_id,
+            decisions_manifest_max_bytes=decisions_manifest_max_bytes,
+        )
     with Repository(store) as repository:
         manifest = _load_manifest(
             repository,
             run_id,
             unsealed=False,
-            registered_manifest=max_companion_bytes is not None,
+            registered_manifest=(
+                max_companion_bytes is not None
+                or decisions_manifest_max_bytes is not None
+            ),
+            max_manifest_bytes=decisions_manifest_max_bytes,
         )
         if not isinstance(manifest, ExecutableRunManifestV8):
             raise ValueError("Decisions provenance requires a frozen V4 run")

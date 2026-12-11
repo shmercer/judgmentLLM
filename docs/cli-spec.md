@@ -166,8 +166,8 @@ Bound Gemini rubric runs require the sealed start command for recovery.
 Plain `resume`, explicit subset retries, changed inputs or configuration,
 frozen-snapshot execution and native Batch are unavailable for these runs.
 Use ordinary status, export and provenance commands on the original run.
-The [verified result handoff](#grouped-decisions-result-handoff) covers
-eligible comparative runs and settled OpenAI rubric runs.
+Use the [verified result handoff](#grouped-decisions-result-handoff) to save
+and reopen a settled Gemini rubric cut from that bound run.
 The existing bound start progress stream applies to grouped OpenAI rubric runs.
 [Public execution and qualification](public-execution.md) ·
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
@@ -197,7 +197,16 @@ normalized result for every original question and one physical row per original 
 Unsuccessful results, including invalid ordered answers, are retained. A run
 with unresolved sends or missing original results is ineligible.
 
-Rubric publication uses the existing Decisions provenance V2 and canonical JSONL
+Gemini Developer Decisions V4 rubric publication requires a bound V11 run
+prepared with automatic grouping or explicit single grouping in `live` or
+`bulk_live`. Every original question must have its terminal result from
+a resolved response or a definitive transport rejection bound to the
+original invocation. Attributable invalid results remain in the cut.
+Both commands use the original store and require no
+credentials. Gemini binds V4 provenance, including the provider's physical
+usage and evidence, and canonical results at their selected high-water marks.
+
+Rubric publication uses the existing Decisions provenance and canonical JSONL
 exporters. It checks the physical and question rows against the sealed original
 transport commitments within the provenance read snapshot. It selects the result
 high-water mark from that cut and verifies the question links to the normalized
@@ -208,14 +217,16 @@ run's execution records.
 
 On success, save `data.handoff_sha256` alongside the run handle. Both commands
 return a version-1 control envelope with the run ID, null `run_status`,
-`data.handoff_version` (2 for comparative V5, 1 for rubric V2), and the single
+`data.handoff_version` (1 for OpenAI rubric V2, 2 for comparative V5,
+3 for Gemini rubric V4), and the single
 `artifacts.handoff` file path. Reopen uses the saved digest and original store,
 verifies the referenced files locally, and works on a read-only store without
 opening SQLite or publishing anything. A verification error returns no artifact
 paths. The handoff commands are available on Linux with procfs and
 store/registry file creation identity, including ext4.
 [Rubric receipt and limits](data-contracts.md#grouped-decisions-result-handoff-v1) ·
-[Comparative receipt](data-contracts.md#comparative-decisions-result-handoff-v2)
+[Comparative receipt](data-contracts.md#comparative-decisions-result-handoff-v2) ·
+[Gemini rubric receipt](data-contracts.md#gemini-decisions-rubric-result-handoff-v3)
 
 ## Offline prepared-request preview
 

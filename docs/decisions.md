@@ -12,6 +12,13 @@ delegated qualification tools. The first implementation covers grouped
 OpenAI Decisions rubric live and managed bulk-live. See the
 [gate inventory and follow-up slices](public-execution.md).
 
+The Gemini rubric result handoff extends the existing sealed-membership
+and result-link checks with the route's native V4 physical provenance.
+A separate receipt version identifies that provenance to consumers.
+Any future Jev handoff can reuse that verification flow once its bound
+original-run and settlement contracts are established.
+[Gemini rubric handoff](data-contracts.md#gemini-decisions-rubric-result-handoff-v3)
+
 ## Issue #61 PR C: independent production evidence and filtered replay
 
 Use additive production complete-response evidence2/acknowledgment3 rather than
