@@ -14,7 +14,7 @@ import runpy
 import socket
 import sqlite3
 import sys
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, tzinfo
 from email.parser import BytesParser
@@ -26,6 +26,7 @@ from unittest.mock import patch
 
 import httpx2
 
+from judgmentllm.persistence.hashing import canonical_bytes
 from judgmentllm.persistence.repository import ReadOnlyRepository
 
 
@@ -654,6 +655,44 @@ def main() -> None:
                         patch.object(native_batch, "sleep", advance_wait)
                     )
 
+                drift = service.get("create_reference_drift")
+                replace_create_reference: Callable[[], None] | None = None
+                original_create_receipt = (
+                    _openai_batch_admission._original_create_receipt  # pyright: ignore[reportPrivateUsage]
+                )
+
+                def verify_then_replace(
+                    session: OpenAIBatchSession, *args: Any, **kwargs: Any
+                ) -> Any:
+                    nonlocal replace_create_reference
+                    receipt = original_create_receipt(session, *args, **kwargs)
+                    assert receipt is not None and receipt.remote_id == "batch_1"
+
+                    def replace() -> None:
+                        forged = receipt.model_copy(update={"remote_id": "batch_other"})
+                        artifact = session.store.put(
+                            canonical_bytes(forged), "application/json"
+                        )
+                        name = session.receipt_reference(receipt.instance_id)
+                        session.store.reference_path(name).unlink()
+                        session.store.publish_reference(artifact, name)
+
+                    if drift == "after_verification":
+                        replace()
+                    else:
+                        assert drift == "after_lookup"
+                        replace_create_reference = replace
+                    return receipt
+
+                if drift:
+                    stack.enter_context(
+                        patch.object(
+                            _openai_batch_admission,
+                            "_original_create_receipt",
+                            verify_then_replace,
+                        )
+                    )
+
                 def lookup(provider: str) -> Any:
                     if keyring:
                         forbidden()
@@ -662,7 +701,10 @@ def main() -> None:
                             "INSERT INTO events(method,path) VALUES ('LOOKUP',?)",
                             (provider,),
                         )
-                    return _auth._resolve_credentials(provider)  # pyright: ignore[reportPrivateUsage]
+                    credentials = _auth._resolve_credentials(provider)  # pyright: ignore[reportPrivateUsage]
+                    if replace_create_reference is not None:
+                        replace_create_reference()
+                    return credentials
 
                 def forbidden(*args: Any, **kwargs: Any) -> Any:
                     (root / "forbidden-io").touch()

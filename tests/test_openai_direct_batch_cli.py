@@ -20,6 +20,7 @@ from test_openai_responses_batch_study import (
     records,
 )
 
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 
@@ -388,3 +389,88 @@ def test_installed_ordinary_direct_lost_ack(tmp_path: Path, lost: str) -> None:
         )
         assert data["batch"]["accepted_jobs"] == 0 and "create_receipt" not in data
     assert service.events() == before
+
+
+@pytest.mark.parametrize("drift", ["after_verification", "after_lookup"])
+def test_installed_direct_create_reference_drift(tmp_path: Path, drift: str) -> None:
+    store, service, _ = prepare(tmp_path, grouped=False)
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, cut="create_receipt", exit_code=77)
+    run = run_directory(store)
+    with ReadOnlyRepository(store) as repository:
+        (instance_id,) = repository.connection.execute(
+            "SELECT instance_id FROM batch_operations WHERE kind='create'"
+        ).fetchone()
+    name = f"batch/operations/{instance_id}.json"
+    path = run / name
+    original = path.read_bytes()
+    before = service.events()
+    service.set("create_reference_drift", drift)
+    lookup = drift == "after_lookup"
+    invoke(
+        "status",
+        *selection,
+        "--refresh",
+        exit_code=3 if lookup else 1,
+        error_category="partial_completion" if lookup else "execution",
+    )
+    assert json.loads(path.read_bytes())["remote_id"] == "batch_other"
+    assert service.events() == before + ([("LOOKUP", "openai")] if lookup else [])
+    with ReadOnlyRepository(store) as repository:
+        assert repository.get_submission("001", instance_id).remote_id == (
+            "batch_1" if lookup else None
+        )
+    service.set("create_reference_drift", None)
+    path.unlink()
+    artifacts = ArtifactStore(run, create=False)
+    artifacts.publish_reference(artifacts.put(original, "application/json"), name)
+    assert invoke("submit", *selection, key="")["create_receipt"] == json.loads(
+        original
+    )
+    assert invoke("submit", *selection, key="")["create_receipt"] == json.loads(
+        original
+    )
+    assert service.events() == before + ([("LOOKUP", "openai")] if lookup else [])
+    with ReadOnlyRepository(store) as repository:
+        (registered,) = repository.connection.execute(
+            "SELECT receipt_sha256 FROM batch_facts WHERE kind='operation' AND entity_id=?",
+            (instance_id,),
+        )
+        assert registered[0] == bytes_digest(original)
+
+
+@pytest.mark.parametrize("metadata", ["manifest", "shard", "operation"])
+def test_installed_direct_rejects_mismatched_job_metadata(
+    tmp_path: Path, metadata: str
+) -> None:
+    store, service, _ = prepare(tmp_path, grouped=False)
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection)
+    with service.connect() as db:
+        (raw,) = db.execute("SELECT body FROM jobs WHERE id='batch_1'").fetchone()
+        job = json.loads(raw)
+        job["metadata"][f"judgmentllm_{metadata}"] = "wrong"
+        db.execute("UPDATE jobs SET body=? WHERE id='batch_1'", (json.dumps(job),))
+    before = service.events()
+    result = invoke(
+        "resume", *selection, exit_code=3, error_category="partial_completion"
+    )
+    assert result["batch"]["accepted_jobs"] == 1
+    assert service.events() == before + [
+        ("LOOKUP", "openai"),
+        ("GET", "/v1/batches/batch_1"),
+    ]
+    with ReadOnlyRepository(store) as repository:
+        assert (
+            repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE kind='status' OR entity_id LIKE 'openai-ready:%'"
+            ).fetchone()
+            is None
+        )
+        assert list(repository.iter_results("001")) == []
+    with service.connect() as db:
+        db.execute("UPDATE jobs SET body=? WHERE id='batch_1'", (raw,))
+    invoke("status", *selection, "--refresh")
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS

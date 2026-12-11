@@ -166,12 +166,28 @@ def ordinary_direct_scope(
     repository: Repository,
     manifest: ExecutableRunManifestV13,
     spec: RunSpecification | None,
+    *,
+    polling: bool,
 ) -> bool:
     if (
         manifest.task_kind != "rubric"
         or manifest.batch_context.endpoint != "responses"
         or manifest.batch_context.model not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
         or manifest.execution.cache_policy != "off"
+    ):
+        return False
+    # A store-only refresh predates the ordinary direct sender. Minimal
+    # Python-origin text runs have no retrievable RunSpec or direct sender.
+    if (
+        polling
+        and spec is None
+        and manifest.capture == "minimal"
+        and manifest.configuration_origin == "python"
+        and repository.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? LIMIT 1",
+            (manifest.run_id, DIRECT_SENDER),
+        ).fetchone()
+        is None
     ):
         return False
     # The V13 manifest predates a run-level native rubric marker. Classify
@@ -651,6 +667,8 @@ async def control_ordinary_responses(
     receipt = _original_create_receipt(
         session, shard, intents, allow_missing=True, direct=direct
     )
+    if receipt is not None and direct:
+        session.recover_verified_create(intents[-1], receipt)
     if receipt is not None and not submitting:
         assert sender is not None
         session.budget.remaining()

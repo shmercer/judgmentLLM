@@ -225,6 +225,9 @@ class OpenAIBatchSession(BatchSession):
             self.study_can_send = False
             self.ordinary_can_send = False
             self.study_expires_at: datetime | None = None
+            self.verified_direct_create: (
+                tuple[BatchOperationIntentV1, BatchOperationReceiptV1] | None
+            ) = None
         except BaseException:
             self.close()
             raise
@@ -274,6 +277,38 @@ class OpenAIBatchSession(BatchSession):
         self.check_diagnostic_storage()
         if self.study_expires_at is not None:
             require_current(self.study_expires_at)
+        if self.verified_direct_create is not None:
+            self._require_create_reference(*self.verified_direct_create)
+
+    def _require_create_reference(
+        self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
+    ) -> None:
+        if (
+            read_reference(
+                self.repository,
+                self.run_id,
+                self.receipt_reference(intent.instance_id),
+                BatchOperationReceiptV1,
+            )
+            != receipt
+        ):
+            raise IntegrityError("OpenAI direct Batch create receipt changed")
+
+    def recover_verified_create(
+        self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
+    ) -> None:
+        """Project only the exact receipt verified by ordinary direct admission."""
+        self.repository.require_owner(self.run_id, self.token)
+        submission = self.repository.get_submission(self.run_id, intent.instance_id)
+        if self.create_intent(submission) != intent:
+            raise IntegrityError("OpenAI direct Batch create intent changed")
+        self._require_create_reference(intent, receipt)
+        if submission.state in ("submitting", "uncertain"):
+            self._project_recovered_create(submission, intent, receipt)
+        elif submission.certainty != "accepted":
+            raise IntegrityError("OpenAI direct Batch create is not recoverable")
+        self.verified_direct_create = (intent, receipt)
+        self.check_forward()
 
     @contextmanager
     def diagnostic_boundary(self) -> Generator[None]:
@@ -454,6 +489,11 @@ class OpenAIBatchSession(BatchSession):
         self, submission: SubmissionRecord
     ) -> tuple[BatchOperationIntentV1, BatchOperationReceiptV1]:
         intent, receipt = self.accepted_create(submission)
+        if (
+            self.verified_direct_create is not None
+            and (intent, receipt) != self.verified_direct_create
+        ):
+            raise IntegrityError("OpenAI direct Batch accepted create changed")
         self.verify_create_binding(intent)
         return intent, receipt
 
@@ -534,6 +574,7 @@ class OpenAIBatchSession(BatchSession):
                 if (
                     self.study_expires_at is not None
                     or self.manifest.native_comparative
+                    or self.verified_direct_create is not None
                 ):
                     status = await self.budget.call(
                         lambda: self.adapter.status(

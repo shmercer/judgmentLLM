@@ -663,7 +663,9 @@ async def _control(
             and anthropic_study_seal is None
             and action != "stop"
             and not has_study_approval(repository, identifier)
-            and ordinary_direct_scope(repository, manifest, spec)
+            and ordinary_direct_scope(
+                repository, manifest, spec, polling=action == "poll"
+            )
         )
         ordinary_responses = ordinary_comparative or ordinary_direct
         if submit_limits is not None and not (
@@ -916,8 +918,9 @@ async def _control(
                     direct=ordinary_direct,
                 )
                 if receipt is not None:
-                    if not waiting or (
-                        scheduled is not None and scheduled.scope is None
+                    if not ordinary_direct and (
+                        not waiting
+                        or (scheduled is not None and scheduled.scope is None)
                     ):
                         session.recover_create_receipts()
                     if action == "submit":

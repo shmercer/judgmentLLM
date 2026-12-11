@@ -1201,7 +1201,11 @@ The initial explicit submit verifies the prepared bytes and journals one
 sender before upload and create. The original sender binds the same bearer
 to the store instance, run, manifest and shard. Recovery verifies the
 retained upload and create intents, receipts and job projection before any
-provider read. An accepted receipt saved before projection can be recovered
+provider read. Recovery projects the verified create receipt under executor
+ownership and checks its named reference before credential selection and
+forwarding. Job refresh checks the original manifest, shard and create
+operation in the provider's metadata before admitting result sources.
+An accepted receipt saved before projection can be recovered
 locally by repeating submit, even with credentials absent. Lost acceptance
 without a retained create receipt remains partial across processes. An
 upload alone cannot authorize create after interruption. Cancel and
