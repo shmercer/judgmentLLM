@@ -1622,6 +1622,24 @@ inconsistent durable evidence. Both states return null for `acceptance` and
 `create_proof_sha256`. The optional collection echo uses the same field name.
 [CLI usage](cli-spec.md#original-anthropic-batch-create-proof)
 
+### Original OpenAI Batch create proof v1
+
+For an ordinary direct OpenAI Responses rubric batch,
+`batch create-proof --json` uses the same version-1 envelope and acceptance
+fields. `create_receipt` is the original OpenAI Batch operation receipt.
+Its `remote_id` is the accepted Batch job and its operation instance ID
+equals `submission_id`. The receipt's `intent_sha256` commits the original
+create intent, including the prepared shard and request payload digest.
+
+The digest uses canonical JSON for
+`[1, "openai-batch-create-proof-v1", acceptance]` and is stable across
+projection and collection. A retained verified acceptance may precede
+local job projection. `unresolved` means there is no verified acceptance.
+`mismatch` covers conflicting evidence, including a missing original
+receipt for a projected accepted job, a changed seal, or an expected proof
+disagreement. In both states `acceptance` and `create_proof_sha256` are null.
+[CLI usage](cli-spec.md#original-openai-batch-create-proof)
+
 Gemini Developer Batch manifests 15 and 16 record `native_comparative: true`
 for the exact offline comparative scope. The field is omitted on text and
 rubric seals. The existing prepared occurrence crosswalk, schema-1 pairwise

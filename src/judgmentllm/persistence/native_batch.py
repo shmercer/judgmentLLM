@@ -68,9 +68,11 @@ def read_reference(
     model: type[T],
     *,
     registered: bool = False,
+    bounded_reads: bool = False,
 ) -> T | None:
+    bounded = registered or bounded_reads
     store = ArtifactStore(
-        repository.run_directory(run_id), create=False, bounded_reads=registered
+        repository.run_directory(run_id), create=False, bounded_reads=bounded
     )
     path = store.reference_path(reference)
     if not path.exists():
@@ -79,7 +81,7 @@ def read_reference(
         raise IntegrityError("batch receipt reference is invalid")
     with (
         open_regular_file(path, max_bytes=BATCH_METADATA_MAX_BYTES)
-        if registered
+        if bounded
         else path.open("rb")
     ) as stream:
         raw = stream.read(BATCH_METADATA_MAX_BYTES + 1)

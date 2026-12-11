@@ -26,6 +26,7 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
+    OpenAIBatchCreateProofV1,
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution.batch_crosswalk import (
@@ -316,8 +317,11 @@ def get_batch_create_proof(
     store: str | Path,
     manifest_sha256: str,
     expected_create_proof_sha256: str | None = None,
-) -> AnthropicBatchCreateProofV1:
-    """Read the original ordinary Anthropic create from the exact sealed run."""
+) -> AnthropicBatchCreateProofV1 | OpenAIBatchCreateProofV1:
+    """Read the original ordinary create from the exact sealed run."""
+    from judgmentllm.execution._openai_batch_admission import (
+        read_ordinary_direct_create_proof,
+    )
     from judgmentllm.execution.anthropic_batch import read_ordinary_create_proof
 
     with _errors():
@@ -332,6 +336,10 @@ def get_batch_create_proof(
         )
         with repository:
             repository.connection.execute("BEGIN")
+            if repository.get_run(run_id).provider == "openai":
+                return read_ordinary_direct_create_proof(
+                    repository, run_id, manifest_sha256, expected_create_proof_sha256
+                )
             return read_ordinary_create_proof(
                 repository, run_id, manifest_sha256, expected_create_proof_sha256
             )
@@ -594,8 +602,10 @@ async def _control(
     collection_entered: float | None = None,
 ) -> BatchRunStatusV1:
     from judgmentllm.execution._openai_batch_admission import (
+        CREATE_EVIDENCE_ERRORS,
         admit_study,
         control_ordinary_responses,
+        create_proof_mismatch,
         has_study_approval,
         ordinary_direct_scope,
         require_legacy_openai_scope,
@@ -622,7 +632,7 @@ async def _control(
             ):
                 raise LifecycleError(
                     "validation",
-                    "Create proof requires ordinary Anthropic Batch collection",
+                    "Create proof requires ordinary Anthropic or OpenAI direct Batch collection",
                 )
         if openai_keyring_seal is not None:
             if openai_study_seal is not None:
@@ -700,7 +710,7 @@ async def _control(
         preflight_run_write(repository, identifier, gemini_execution=True)
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if expected_create_proof_sha256 is not None and not isinstance(
-            manifest, ExecutableRunManifestV14
+            manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
         ):
             raise LifecycleError(
                 "unsupported_capability",
@@ -726,6 +736,13 @@ async def _control(
                 repository, manifest, spec, polling=action == "poll"
             )
         )
+        if expected_create_proof_sha256 is not None and not (
+            ordinary_direct or isinstance(manifest, ExecutableRunManifestV14)
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Create proof requires ordinary Anthropic or OpenAI direct Batch collection",
+            )
         ordinary_responses = ordinary_comparative or ordinary_direct
         if submit_limits is not None and not (
             ordinary_responses and action == "submit"
@@ -926,7 +943,8 @@ async def _control(
 
             if mock is not None:
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
-            require_sdk()
+            if expected_create_proof_sha256 is None:
+                require_sdk()
             adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
             adapter.reconcile_uploads = not (
                 comparative or ordinary_direct
@@ -946,6 +964,7 @@ async def _control(
     status = None
     receipt = None
     create_receipt = None
+    verified_create_proof_sha256 = None
     with (
         _errors(identifier, root),
         session_type(identifier, root, adapter, budget, _fault) as session,
@@ -970,15 +989,22 @@ async def _control(
                     )
             elif ordinary_responses:
                 assert isinstance(session, OpenAIBatchSession)
-                receipt = await control_ordinary_responses(
-                    session,
-                    submitting=action == "submit",
-                    spec=spec,
-                    use_frozen_snapshot=use_frozen_snapshot,
-                    limits=submit_limits,
-                    direct=ordinary_direct,
-                )
+                try:
+                    receipt = await control_ordinary_responses(
+                        session,
+                        submitting=action == "submit",
+                        spec=spec,
+                        use_frozen_snapshot=use_frozen_snapshot,
+                        limits=submit_limits,
+                        direct=ordinary_direct,
+                        expected_create_proof_sha256=expected_create_proof_sha256,
+                    )
+                except CREATE_EVIDENCE_ERRORS:
+                    if expected_create_proof_sha256 is not None:
+                        raise create_proof_mismatch() from None
+                    raise
                 if receipt is not None:
+                    verified_create_proof_sha256 = expected_create_proof_sha256
                     if not ordinary_direct and (
                         not waiting
                         or (scheduled is not None and scheduled.scope is None)
@@ -1110,6 +1136,12 @@ async def _control(
                 session, (OpenAIBatchSession, AnthropicBatchSession)
             ):
                 await budget.close_reader(session.adapter)
+        if verified_create_proof_sha256 is not None:
+            assert isinstance(session, OpenAIBatchSession)
+            try:
+                session.check_forward()
+            except CREATE_EVIDENCE_ERRORS:
+                raise create_proof_mismatch() from None
         if waiting:
             status = _batch_status(identifier, root)
     if status is None:
@@ -1155,7 +1187,11 @@ async def _control(
     else:
         outcome = "partial" if partial else "ok"
     return status.model_copy(
-        update={"outcome": outcome, "create_receipt": create_receipt}
+        update={
+            "outcome": outcome,
+            "create_receipt": create_receipt,
+            "create_proof_sha256": verified_create_proof_sha256,
+        }
     )
 
 

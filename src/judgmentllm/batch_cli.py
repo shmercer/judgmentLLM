@@ -59,7 +59,7 @@ def register_commands(app: typer.Typer) -> None:
         ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Verify the original ordinary Anthropic Batch create receipt offline."""
+        """Verify the original ordinary Batch create receipt offline."""
         perform(
             lambda: get_batch_create_proof(
                 run,
@@ -402,7 +402,7 @@ def register_commands(app: typer.Typer) -> None:
         ] = False,
         expected_create_proof_sha256: Annotated[
             str | None,
-            typer.Option(help="Bind collection to the saved Anthropic create proof."),
+            typer.Option(help="Bind collection to the saved original create proof."),
         ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:

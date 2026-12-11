@@ -1069,10 +1069,13 @@ def _restore_context(
     manifest: ExecutableManifest,
     supplied: RunSpecification | None,
     historical_wire: HistoricalWire | None = None,
+    *,
+    read_only: bool = False,
 ) -> tuple[RunSpecification, str | None]:
     store = ArtifactStore(
         repository.run_directory(manifest.run_id),
-        create=not isinstance(manifest, ExecutableRunManifestV15),
+        create=not read_only and not isinstance(manifest, ExecutableRunManifestV15),
+        bounded_reads=read_only,
     )
     if manifest.capture == "full":
         frozen = (

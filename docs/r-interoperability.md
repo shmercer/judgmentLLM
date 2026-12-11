@@ -1072,11 +1072,12 @@ receipt and the canonical and CSV companions from an explicitly verified V2
 cut. It joins the original job, attempt and request IDs and checks categorical
 scores, explanations, missing probabilities and one physical usage record.
 
-Save the original store, run ID, manifest seal and create receipt together.
-Backend controls verify the original store and journal before any read. An R
-workflow that must compare an independently saved receipt before collection
-needs an offline create-proof command and a collect-time expected-proof
-check for this route. Named V2 audit verification selects a result cut.
+Save the original store, run ID, manifest seal and create proof together.
+Call `batch create-proof` without credentials, then pass the saved
+`create_proof_sha256` as an expected proof on collection. Verify the digest
+echo before attaching a locally saved receipt to a collection outcome.
+Named V2 audit verification selects a result cut.
+[Original OpenAI create proof](cli-spec.md#original-openai-batch-create-proof)
 
 ## M5 PR4 Anthropic Batch acceptance
 

@@ -615,6 +615,54 @@ class AnthropicBatchCreateProofV1(EvidenceModel):
         return self
 
 
+class OpenAIBatchCreateIdentityV1(EvidenceModel):
+    """The original ordinary OpenAI create receipt and its exact scope."""
+
+    run_id: ID
+    source_manifest_sha256: SHA256
+    shard_id: ID
+    submission_id: SHA256
+    create_receipt: BatchOperationReceiptV1
+
+    @model_validator(mode="after")
+    def receipt_matches_submission(self) -> Self:
+        if (
+            self.submission_id != self.create_receipt.instance_id
+            or self.create_receipt.outcome != "accepted"
+        ):
+            raise ValueError("acceptance differs from the original create receipt")
+        return self
+
+    @property
+    def sha256(self) -> str:
+        return semantic_digest("openai-batch-create-proof-v1", self)
+
+
+class OpenAIBatchCreateProofV1(EvidenceModel):
+    """Offline verification of an ordinary direct OpenAI Batch create."""
+
+    proof_version: Literal[1] = 1
+    run_id: ID
+    source_manifest_sha256: SHA256
+    state: Literal["accepted", "unresolved", "mismatch"]
+    acceptance: OpenAIBatchCreateIdentityV1 | None = None
+    create_proof_sha256: SHA256 | None = None
+
+    @model_validator(mode="after")
+    def proof_matches_state(self) -> Self:
+        acceptance = self.acceptance
+        if self.state == "accepted":
+            if acceptance is None or (
+                acceptance.run_id,
+                acceptance.source_manifest_sha256,
+                acceptance.sha256,
+            ) != (self.run_id, self.source_manifest_sha256, self.create_proof_sha256):
+                raise ValueError("acceptance differs from the create proof")
+        elif acceptance is not None or self.create_proof_sha256 is not None:
+            raise ValueError("unverified create proof cannot carry an acceptance")
+        return self
+
+
 class AnthropicBatchReadyV1(EvidenceModel):
     record_type: Literal["anthropic_batch_ready_v1"] = "anthropic_batch_ready_v1"
     shard_id: ID
