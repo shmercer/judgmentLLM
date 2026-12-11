@@ -135,8 +135,40 @@ which preparation committed after a lost reply, save the identity from
 Omitting the option for OpenAI rubric preparation creates the identity in
 the sealed manifest. The other supported preparation routes require the
 caller-supplied preparation identity. Starts on `mock/synthetic` use the
-exact supplied seal. Bound TypeSafe Jev and Gemini Developer Decisions
-rubric runs support local preparation and proof.
+exact supplied seal. Bound TypeSafe Jev rubric runs support local preparation
+and proof.
+
+### Gemini Decisions bound rubric start and recovery
+
+For RunSpec V4 `gemini/decisions` with model `gemini-decision-1` and
+`task_kind: rubric`, the same offline preparation and proof commands support
+explicit `auto` or `single` grouping in `live` and `bulk_live`. Save the
+caller-issued preparation identity and verify the proof in the original store
+before the first start. Use its exact `data.source_manifest_sha256`.
+
+```console
+judgmentllm runs start --run RUN --store STORE --preparation-seal SHA256 --json
+```
+
+Start checks the seal, the original store and unchanged sources and settings
+before forwarding through the pinned Gemini Developer Decisions SDK. The seal
+binds the declared credential source and any account scope. Each process uses
+its configured Gemini Developer credential. Account continuity across
+processes is unverified.
+
+If the process exits before returning its reply, inspect `runs status` and
+repeat the same sealed start. It can recover retained receipts and dispatch
+eligible original attempts that never crossed the send boundary. Completed
+attempts retain their original results and usage. A send without sufficient
+local acknowledgment evidence stays unresolved and cannot be sent again.
+
+Bound Gemini rubric runs require the sealed start command for recovery.
+Plain `resume`, explicit subset retries, changed inputs or configuration,
+frozen-snapshot execution and native Batch are unavailable for these runs.
+Use ordinary status, export and provenance commands on the original run.
+The [verified result handoff](#grouped-decisions-result-handoff) covers
+eligible comparative runs and settled OpenAI rubric runs.
+The existing bound start progress stream applies to grouped OpenAI rubric runs.
 [Public execution and qualification](public-execution.md) ·
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 

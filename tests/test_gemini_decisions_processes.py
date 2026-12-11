@@ -67,14 +67,21 @@ def cli(
     fault: str = "",
     json_output: bool = True,
     console: Path | None = None,
+    credentials: bool | None = None,
+    store: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = fixture_environment(root, scenario, fault)
     trace_flag = "JLLM_GEMINI_DECISIONS_TRACE_ASYNCIO"
     if os.environ.get(trace_flag) == "1":
         env[trace_flag] = "1"
     diagnostics = args[0] in {"auth", "providers"}
-    if diagnostics or args[0] == "run" or "--retry-task" in args:
+    if credentials is True or (
+        credentials is None
+        and (diagnostics or args[0] == "run" or "--retry-task" in args)
+    ):
         env["GOOGLE_API_KEY"] = "SYNTHETIC_CLI_GEMINI_KEY"
+    if credentials is False:
+        env["JLLM_GEMINI_DECISIONS_DENY_CREDENTIAL_LOOKUP"] = "1"
     if console is None:
         console = Path(sys.executable).with_name(
             "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
@@ -83,7 +90,7 @@ def cli(
         [
             str(console),
             *args,
-            *(["--store", str(root / "store")] if not diagnostics else []),
+            *(["--store", str(store or root / "store")] if not diagnostics else []),
             *(["--json"] if json_output else []),
         ],
         env=env,
@@ -94,6 +101,7 @@ def cli(
     assert "GEMINI_UNSAFE_CANARY" not in result.stdout + result.stderr
     assert "SYNTHETIC_CLI_GEMINI_KEY" not in result.stdout + result.stderr
     assert "Error in sitecustomize" not in result.stderr
+    assert not (root / "unexpected-credential-lookup").exists()
     if trace_flag in env and result.returncode == 1:
         print(result.stderr, file=sys.stderr, end="")
     return result

@@ -39,7 +39,11 @@ from judgmentllm.preparation import (
     open_prepared_run,
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
-from judgmentllm.preparation.manifest import ExecutableManifest, ExecutableRunManifestV9
+from judgmentllm.preparation.manifest import (
+    ExecutableManifest,
+    ExecutableRunManifestV9,
+    ExecutableRunManifestV11,
+)
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import ProviderAdapter
 from judgmentllm.providers.batch_protocol import BatchAdapter
@@ -111,7 +115,10 @@ def explicit_retry_account_unverified(
     manifest: ExecutableManifest,
 ) -> TypeGuard[ExecutableRunManifestV9]:
     """Identify the sealed route without authoritative explicit retry account proof."""
-    return type(manifest) is ExecutableRunManifestV9
+    return type(manifest) is ExecutableRunManifestV9 or (
+        type(manifest) is ExecutableRunManifestV11
+        and manifest.bound_gemini_rubric_start
+    )
 
 
 def unsent_explicit_retry(attempt: AttemptRecord) -> bool:
@@ -139,11 +146,12 @@ def pending_attempt_counts(repository: Repository, run_id: str) -> tuple[int, in
 
 
 def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
-    """Enforce the ordinary OpenAI Decisions account-proof boundary."""
+    """Enforce the account-proof boundary before authorizing explicit retries."""
     if explicit_retry_account_unverified(manifest):
+        provider = "Gemini" if type(manifest) is ExecutableRunManifestV11 else "OpenAI"
         raise LifecycleError(
             "retry_account_unverified",
-            "The original OpenAI Decisions account cannot be verified for explicit retry.",
+            f"The original {provider} Decisions account cannot be verified for explicit retry.",
         )
 
 

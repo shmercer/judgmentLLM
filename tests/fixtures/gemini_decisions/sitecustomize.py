@@ -13,7 +13,11 @@ from typing import Any
 
 import httpx2
 
+import judgmentllm.preparation as preparation
 from judgmentllm.execution.session import ExecutionSession
+from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.providers import gemini_decisions
 
 root = Path(os.environ["JLLM_GEMINI_DECISIONS_ROOT"])
 fault = os.environ["JLLM_GEMINI_DECISIONS_FAULT"]
@@ -22,6 +26,15 @@ scenario = os.environ["JLLM_GEMINI_DECISIONS_SCENARIO"]
 
 def forbidden(*_args: Any, **_kwargs: Any) -> Any:
     raise AssertionError("Provider sockets are blocked in the CLI fixture")
+
+
+def reject_credential_lookup(_provider: str) -> Any:
+    (root / "unexpected-credential-lookup").touch()
+    raise AssertionError("Offline command attempted credential lookup")
+
+
+if os.environ.get("JLLM_GEMINI_DECISIONS_DENY_CREDENTIAL_LOOKUP") == "1":
+    gemini_decisions._resolve_credentials = reject_credential_lookup  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
 
 
 socket.getaddrinfo = forbidden
@@ -77,6 +90,33 @@ def respond(request: httpx2.Request) -> httpx2.Response:
     )
     assert request.headers["x-goog-api-key"] == "SYNTHETIC_CLI_GEMINI_KEY"
     assert len(request.content) < 262_144
+    if "--preparation-seal" in sys.argv:
+        run_id = sys.argv[sys.argv.index("--run") + 1]
+        seal = sys.argv[sys.argv.index("--preparation-seal") + 1]
+        with ReadOnlyRepository(root / "store") as repository:
+            assert repository.get_run(run_id).manifest_sha256 == seal
+            (submission,) = [
+                row
+                for row in repository.iter_submissions(run_id)
+                if row.payload_sha256 == bytes_digest(request.content)
+            ]
+            assert (
+                submission.state == "submitting" and submission.attempt_id is not None
+            )
+            attempt = repository.get_attempt(run_id, submission.attempt_id)
+        with (root / "bound-forwards.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "request_uid": attempt.request_uid,
+                        "attempt_id": submission.attempt_id,
+                        "submission_id": submission.submission_id,
+                        "correlation_id": submission.correlation_id,
+                    }
+                )
+                + "\n"
+            )
     with (root / "forwards").open("a", encoding="utf-8") as stream:
         stream.write("decisions\n")
     if fault == "forward":
@@ -178,3 +218,15 @@ def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
 
 
 ExecutionSession.checkpoint = checkpoint  # pyright: ignore[reportAttributeAccessIssue]
+
+
+_preparation_checkpoint = preparation._checkpoint  # pyright: ignore[reportPrivateUsage]
+
+
+def preparation_checkpoint(stage: str, source_id: str | None = None) -> None:
+    if stage == fault:
+        os._exit(79)
+    _preparation_checkpoint(stage, source_id)
+
+
+preparation._checkpoint = preparation_checkpoint  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]

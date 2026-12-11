@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from test_decisions_contracts import pair_spec
 from test_decisions_lifecycle import native_spec
+from test_gemini_bound_rubric_cli import RUN, prepare_bound, rubric_spec
 from test_gemini_decisions import gemini_spec
 from test_gemini_decisions_processes import HOOK, cli, config_path, control
 
@@ -26,29 +27,56 @@ def test_strict_gemini_exports_in_real_r(tmp_path: Path) -> None:
         "Required for strict local Gemini Decisions R acceptance"
     )
     exports: dict[str, dict[str, Any]] = {}
-    for name in ("rubric", "pairwise", "rejection", "refusal", "oversized-integer"):
+    for name in (
+        "rubric",
+        "pairwise",
+        "rejection",
+        "refusal",
+        "oversized-integer",
+        "bound-grouped",
+        "bound-independent",
+    ):
         root = tmp_path / name
-        spec = gemini_spec(
-            pair_spec(root / "input", criteria=2)
-            if name == "pairwise"
-            else native_spec(
-                root / "input", traits=2 if name == "oversized-integer" else 3
+        binding = {}
+        if name.startswith("bound-"):
+            grouped = name == "bound-grouped"
+            spec = rubric_spec(root, grouped=grouped, mode="bulk_live", traits=3)
+            identity, proof = prepare_bound(root, spec, lose_reply=True)
+            result = control(
+                cli(
+                    root,
+                    "runs",
+                    "start",
+                    *RUN,
+                    "--preparation-seal",
+                    proof["data"]["source_manifest_sha256"],
+                    credentials=True,
+                )
             )
-        )
-        result = control(
-            cli(
-                root,
-                "run",
-                "--config",
-                config_path(root, spec),
-                scenario={
-                    "rubric": "filtered",
-                    "rejection": "context",
-                    "refusal": "200-refusal",
-                    "oversized-integer": "oversized-integer",
-                }.get(name, "clean"),
+            status = control(cli(root, "runs", "status", *RUN, credentials=False))
+            binding = dict(identity=identity, proof=proof, start=result, status=status)
+        else:
+            spec = gemini_spec(
+                pair_spec(root / "input", criteria=2)
+                if name == "pairwise"
+                else native_spec(
+                    root / "input", traits=2 if name == "oversized-integer" else 3
+                )
             )
-        )
+            result = control(
+                cli(
+                    root,
+                    "run",
+                    "--config",
+                    config_path(root, spec),
+                    scenario={
+                        "rubric": "filtered",
+                        "rejection": "context",
+                        "refusal": "200-refusal",
+                        "oversized-integer": "oversized-integer",
+                    }.get(name, "clean"),
+                )
+            )
         run_id = result["run_id"]
         selection = ("--run", run_id)
         if name in ("rubric", "refusal"):
@@ -67,6 +95,7 @@ def test_strict_gemini_exports_in_real_r(tmp_path: Path) -> None:
                 "decisions",
             ]
         exports[name] = {
+            **binding,
             "canonical": control(cli(root, "results", "export", *selection))["data"],
             "csv": control(
                 cli(root, "results", "export", *selection, "--format", "csv")

@@ -65,6 +65,15 @@ cannot prove prepare acceptance. [Lost prepare reply](cli-spec.md#recovering-a-l
 
 ## PR E Gemini Decisions
 
+For a bound `gemini-decision-1` rubric run, use the same preparation proof and
+seal checks in either grouping mode, and pass the verified digest to
+`runs start --preparation-seal` for initial execution and recovery. Match the
+original run ID, store, preparation identity and seal as character strings.
+Read usage from physical attempts and match canonical score rows by original
+run, task and attempt IDs. Installed R wrappers must explicitly adopt the
+route before advertising this lifecycle.
+[Bound Gemini CLI lifecycle](cli-spec.md#gemini-decisions-bound-rubric-start-and-recovery)
+
 The strict local Gemini test reads installed CLI JSONL, lossless CSV,
 R audit CSV and versioned provenance through R/jsonlite. It covers leading-zero
 IDs, score and confidence values, independent grouped retry ancestry, unequal

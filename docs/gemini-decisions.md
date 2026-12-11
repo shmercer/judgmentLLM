@@ -60,10 +60,20 @@ These tolerances are local validation rules.
 
 ## Recovery and SDK compatibility
 
+For recovery-safe rubric scoring, use
+[bound preparation and sealed start](cli-spec.md#gemini-decisions-bound-rubric-start-and-recovery)
+in live or managed bulk-live. It supports automatic grouping and explicit
+single-question scoring. A repeated sealed start can recover retained results
+and send eligible original attempts that never crossed the send boundary.
+Uncertain sends remain unresolved. Bound runs use their original store and
+proof seal on every start and permit no explicit subset retries. These
+contracts have synthetic offline evidence. Live qualification is separate.
+
 Valid named siblings survive missing or invalid answers, including numbers
 outside the supported range. Usage is counted once per physical attempt when
 reported. An acknowledged HTTP 200 safety response with empty answers produces
-refusals. Select an acknowledged refusal with `resume --retry-task` and a fresh
+refusals. For ordinary unbound runs, select an acknowledged refusal with
+`resume --retry-task` and a fresh
 `--retry-id` to create a new attempt for that question. A conclusive HTTP 400
 safety or validation response produces a terminal rejection receipt. When a complete 400 identifies
 a context limit, run, status and resume advise starting a new run with fewer

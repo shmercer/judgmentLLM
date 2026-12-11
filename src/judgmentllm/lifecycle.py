@@ -1463,7 +1463,7 @@ def start_grouped_decisions(
     progress: Progress | None = None,
     progress_jsonl: LiveProgress | None = None,
 ) -> RunSummary:
-    """Start or recover a bound run. OpenAI rubric starts can omit the seal."""
+    """Start or recover with the original seal. OpenAI rubric can use the registry seal."""
     _no_event_loop("start_grouped_decisions")
     return _run_with_live_progress(
         lambda reporter: aresume_run(
@@ -1547,6 +1547,8 @@ async def aresume_run(
                 sealed.bound_start_identity_sha256 is not None
                 and _preparation_seal is None
             ):
+                if retry is not None and sealed.bound_gemini_rubric_start:
+                    require_explicit_retry_account(sealed)
                 if not sealed.public_bound_rubric_start:
                     raise LifecycleError(
                         "validation",
