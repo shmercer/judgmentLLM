@@ -1062,6 +1062,22 @@ pending and row-limited collection, fresh-process recovery from the original
 receipt and replay of the partial audit after settlement.
 [OpenAI comparative Batch scope](native-batch.md#receipt-backed-comparative-collection)
 
+### Ordinary Responses direct rubric acceptance
+
+The [installed CLI/R gate](../tests/test_openai_direct_batch_cli.py) covers
+grouped Luna with medium reasoning and explanations first, and independent
+Terra with high/pro reasoning and scores first. Both use strict native output,
+cache OFF and two scored exemplars. R/jsonlite consumes the returned create
+receipt and the canonical and CSV companions from an explicitly verified V2
+cut. It joins the original job, attempt and request IDs and checks categorical
+scores, explanations, missing probabilities and one physical usage record.
+
+Save the original store, run ID, manifest seal and create receipt together.
+Backend controls verify the original store and journal before any read. An R
+workflow that must compare an independently saved receipt before collection
+needs an offline create-proof command and a collect-time expected-proof
+check for this route. Named V2 audit verification selects a result cut.
+
 ## M5 PR4 Anthropic Batch acceptance
 
 The existing seventh installed gate also exercises a full-capture grouped

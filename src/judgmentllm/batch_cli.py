@@ -353,14 +353,15 @@ def register_commands(app: typer.Typer) -> None:
         max_members: Annotated[
             int | None,
             typer.Option(
-                min=1, help="Limit prepared members for ordinary comparative submit."
+                min=1,
+                help="Limit prepared members for ordinary OpenAI Responses submit.",
             ),
         ] = None,
         max_input_bytes: Annotated[
             int | None,
             typer.Option(
                 min=1,
-                help="Limit prepared upload bytes for ordinary comparative submit.",
+                help="Limit prepared upload bytes for ordinary OpenAI Responses submit.",
             ),
         ] = None,
         max_output_tokens: Annotated[

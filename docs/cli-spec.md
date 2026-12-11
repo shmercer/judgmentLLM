@@ -1404,9 +1404,10 @@ The advisory frames contain only the fields above.
 
 ### OpenAI Responses study admission
 
-For a cache-OFF V13 native rubric run on an exact study model, the store owner
-records one approval in an owner-only Linux store. Prepare and inspect the run
-offline, then use the SHA-256 of its existing `manifest.json`. Supply the
+To use sealed study controls for a cache-OFF V13 native rubric run on an exact
+study model, the store owner records one approval in an owner-only Linux store.
+Prepare and inspect the run offline, then use the SHA-256 of its
+`manifest.json`. Supply the
 approved credential through `OPENAI_API_KEY` in the operator's environment.
 `--credential-selector` names that source. It never takes a key value. The
 owner must verify that the credential selects the intended project on its own.
@@ -1464,6 +1465,37 @@ locked or missing item ends the invocation locally. A consumed submit or
 missing original create receipt also ends the invocation locally. Every provider
 request, including a collection read, requires the exact approval to be current.
 See the [scope and approval packet](native-batch.md#openai-responses-local-keyring-handoff).
+
+### Ordinary OpenAI Responses direct rubric submit
+
+Prepare one cache-OFF V13 rubric shard for exact `gpt-6-luna` or
+`gpt-6.1-terra` on Responses. Use `structured_output: native` with
+`openai.responses.text.format`, grouped or independent scoring, and an explicit
+`generation.max_output_tokens`. Leave `temperature` and `top_p` omitted.
+The original configuration may include supported reasoning, scored exemplars
+and rubric explanation order. The explicit submit uses the configured
+`OPENAI_API_KEY` and can run noninteractively.
+
+```console
+judgmentllm batch prepare --config CONFIG --run ID --store STORE --json
+judgmentllm batch submit --run ID --store STORE --json
+judgmentllm batch status --run ID --store STORE --json
+judgmentllm batch collect --run ID --store STORE --wait --json
+judgmentllm results provenance --run ID --store STORE --json
+judgmentllm results provenance --run ID --store STORE --bundle-id BUNDLE_ID --json
+```
+
+The ordinary comparative submit limits also apply to this route. Save
+`data.source_manifest_sha256` and `data.create_receipt` from the successful
+submit. Repeating submit on the original store can recover a retained receipt
+without credentials. If acceptance is uncertain and there is no verified
+receipt, exit 3 leaves the original operation unresolved. Plain status stays
+offline. Status refresh, collect and resume verify the original receipt
+before using the original bearer for bounded reads. Keep the original store,
+run and source configuration for continuation. A run with a committed study
+approval uses the original sealed controls. See the
+[ordinary rubric contract](native-batch.md#ordinary-direct-rubric-submission-and-recovery)
+and [named V2 audit verification](native-batch.md#verify-a-saved-openai-batch-audit).
 
 ### Ordinary OpenAI Responses comparative submit
 

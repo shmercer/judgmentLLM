@@ -19,6 +19,7 @@ from judgmentllm.batch_models import (
     member_receipt_model,
     shard_model,
 )
+from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
 from judgmentllm.config import RunSpecification
 from judgmentllm.models import ResponseItem
 from judgmentllm.output_commitments import SchemaSelectionV2
@@ -38,6 +39,7 @@ from judgmentllm.persistence.models import (
 from judgmentllm.persistence.native_batch import put, read_reference, register, rows
 from judgmentllm.planning import PlannedRequest, plan_record, stable_id
 from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
@@ -382,13 +384,26 @@ def reconstruct(
     rendered = prepared.render_attempt(dependency)
     from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 
-    if (
-        isinstance(prepared.manifest, ExecutableRunManifestV14)
-        and prepared.manifest.batch_context.model == "claude-sonnet-5-5"
-        and prepared.manifest.task_kind == "rubric"
-        and prepared.manifest.capture == "full"
+    manifest = prepared.manifest
+    openai_direct = (
+        isinstance(manifest, ExecutableRunManifestV13)
+        and manifest.task_kind == "rubric"
+        and manifest.batch_context.endpoint == "responses"
+        and manifest.batch_context.model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+        and manifest.execution.cache_policy == "off"
+        and isinstance(rendered, RenderedProductionPromptV1)
+        and rendered.output_commitment.selection.policy == "native"
+    )
+    sonnet_direct = (
+        isinstance(manifest, ExecutableRunManifestV14)
+        and manifest.batch_context.model == "claude-sonnet-5-5"
+        and manifest.task_kind == "rubric"
         and isinstance(rendered, RenderedAnthropicPromptV1)
         and rendered.output_commitment.selection.policy == "native"
+    )
+    if (
+        (openai_direct or sonnet_direct)
+        and manifest.capture == "full"
         and prepared.spec.exemplars
         and bytes_digest(rendered.text.encode("utf-8")) != member.prompt.sha256
     ):

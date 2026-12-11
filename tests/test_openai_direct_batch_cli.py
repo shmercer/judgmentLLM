@@ -1,0 +1,390 @@
+"""Installed synthetic ordinary OpenAI Responses rubric Batch and R gate."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from openai_batch_fixture import Service
+from test_openai_responses_batch_study import (
+    MECHANISM,
+    PACKAGE,
+    cli,
+    companion,
+    records,
+)
+
+from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+
+POSTS = [("POST", "/v1/files"), ("POST", "/v1/batches")]
+EXPLANATION = "Synthetic café"
+
+
+def run_directory(store: Path) -> Path:
+    with ReadOnlyRepository(store) as repository:
+        return repository.run_directory("001")
+
+
+def prepare(root: Path, *, grouped: bool) -> tuple[Path, Service, dict[str, Any]]:
+    sources = PACKAGE / "sources/rubric"
+    rubric = yaml.safe_load((sources / "rubric_12_traits.yaml").read_text())
+    if not grouped:
+        rubric["traits"] = rubric["traits"][:1]
+    traits = [trait["trait_id"] for trait in rubric["traits"]]
+    responses = root / "responses.csv"
+    responses.write_text("item_id,text\n0001,A synthetic argument.\n", encoding="utf-8")
+    source = (
+        "all_12_score_explanation.txt" if grouped else "one_trait_score_explanation.txt"
+    )
+    prompt = root / "prompt.txt"
+    prompt.write_text(
+        (sources / "prompts" / source)
+        .read_text(encoding="utf-8")
+        .replace("{{ rubric }}", "{{ rubric }}\n\n{{ exemplars }}", 1),
+        encoding="utf-8",
+    )
+    model = "gpt-6-luna" if grouped else "gpt-6.1-terra"
+    order = "explanations_first" if grouped else "scores_first"
+    reasoning = {"effort": "medium"} if grouped else {"effort": "high", "mode": "pro"}
+    exemplars = [
+        dict(
+            schema_version=1,
+            exemplar_id=exemplar_id,
+            text=f"Synthetic reference {exemplar_id}.",
+            scores=dict.fromkeys(traits, score),
+        )
+        for exemplar_id, score in (("001", "1"), ("002", "2"))
+    ]
+    config = root / "scoring.json"
+    config.write_text(
+        json.dumps(
+            dict(
+                schema_version=3,
+                task_kind="rubric",
+                provider="openai",
+                endpoint="responses",
+                model=model,
+                input=str(responses),
+                rubric=rubric,
+                exemplars=exemplars,
+                execution=dict(
+                    mode="batch_native",
+                    grouping="grouped" if grouped else "independent",
+                    explanations=True,
+                    cache_policy="off",
+                ),
+                prompt=dict(
+                    file=str(prompt),
+                    structured_output="native",
+                    native_mechanism=MECHANISM,
+                    output_order=order,
+                ),
+                generation=dict(max_output_tokens=8192, reasoning=reasoning),
+                capture="full",
+                strict_capabilities=False,
+            )
+        ),
+        encoding="utf-8",
+    )
+    store = root / "store"
+    store.mkdir(mode=0o700)
+    selection = ("--run", "001", "--store", str(store))
+    service = Service(root / "service.sqlite")
+    cli(
+        root,
+        "batch",
+        "prepare",
+        *selection,
+        "--config",
+        str(config),
+        study=True,
+        key="",
+    )
+    prepared = cli(root, "results", "provenance", *selection)
+    (job,) = records(companion(prepared, "jobs.jsonl"))
+    (member,) = records(companion(prepared, "members.jsonl"))
+    assert job["remote_id"] is None and member["evidence"] is None
+    output = {
+        "scores": [{"trait_id": trait, "category_label": "0"} for trait in traits],
+        "explanations": [{"trait_id": trait, "text": EXPLANATION} for trait in traits],
+    }
+    keys = ("explanations", "scores") if grouped else ("scores", "explanations")
+    assert prepared["manifest"]["schema_version"] == 2
+    run = run_directory(store)
+    wire = (run / job["preparation"]["input"]["relative_path"]).read_bytes()
+    row = json.loads(wire)
+    body = row["body"]
+    native = body["text"]["format"]
+    assert (
+        row["url"] == "/v1/responses"
+        and row["custom_id"] == member["preparation"]["member_key"]
+    )
+    assert bytes_digest(wire) == member["preparation"]["row_sha256"]
+    assert (body["model"], body["reasoning"], body["max_output_tokens"]) == (
+        model,
+        reasoning,
+        8192,
+    )
+    assert body["prompt_cache_options"] == {"mode": "explicit"}
+    assert body["store"] is False and not {"temperature", "top_p"} & body.keys()
+    assert native["strict"] is True and tuple(native["schema"]["properties"]) == keys
+    rendered = (run / member["preparation"]["prompt"]["relative_path"]).read_text(
+        encoding="utf-8"
+    )
+    assert rendered.index("Exemplar 001") < rendered.index("Exemplar 002")
+    for score in ("1", "2"):
+        assert f'": "{score}"' in rendered
+    with service.connect() as db:
+        db.execute(
+            "INSERT INTO outputs VALUES (?,?)",
+            (
+                row["custom_id"],
+                json.dumps({key: output[key] for key in keys}, ensure_ascii=False),
+            ),
+        )
+    assert service.events() == []
+    return store, service, prepared
+
+
+@pytest.mark.parametrize("grouped", [True, False], ids=["luna", "terra"])
+@pytest.mark.r_interop
+def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> None:
+    rscript = shutil.which("Rscript")
+    assert rscript is not None, "Required local Rscript is unavailable"
+    store, service, prepared = prepare(tmp_path, grouped=grouped)
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    seal = prepared["manifest"]["cut"]["source_manifest_sha256"]
+    for limit in ("--max-input-bytes", "--max-output-tokens"):
+        invoke(
+            "submit", *selection, limit, "1", exit_code=2, error_category="validation"
+        )
+    assert service.events() == []
+    if grouped:
+        invoke("submit", *selection, cut="create_receipt", exit_code=77)
+        assert invoke("status", *selection, key="")["batch"]["accepted_jobs"] == 0
+        with ReadOnlyRepository(store) as repository:
+            (upload,), (create,) = repository.connection.execute(
+                "SELECT instance_id FROM batch_operations ORDER BY rowid"
+            ).fetchall()
+        directory = run_directory(store) / "batch" / "operations"
+        path = directory / f"{create}.json"
+        raw = path.read_bytes()
+        try:
+            path.write_bytes((directory / f"{upload}.json").read_bytes())
+            invoke(
+                "collect", *selection, key="", exit_code=1, error_category="execution"
+            )
+        finally:
+            path.write_bytes(raw)
+        assert service.events() == [("LOOKUP", "openai"), *POSTS]
+        submitted = invoke("submit", *selection, key="", full_envelope=True)
+    else:
+        submitted = invoke(
+            "submit", *selection, "--max-members", "1", full_envelope=True
+        )
+    data = submitted["data"]
+    receipt = data["create_receipt"]
+    assert receipt["remote_id"] == "batch_1" and data["source_manifest_sha256"] == seal
+    assert invoke("submit", *selection, key="")["create_receipt"] == receipt
+    with service.connect() as db:
+        assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
+        ((wire,),) = db.execute(
+            "SELECT body FROM files WHERE purpose='batch'"
+        ).fetchall()
+    (job,) = records(companion(prepared, "jobs.jsonl"))
+    assert bytes_digest(wire) == job["preparation"]["input"]["sha256"]
+    service.set(
+        "comparative_read_only", True
+    )  # Trap the generic mutation/reconciliation path.
+    before = service.events()
+    with Repository(store) as repository:
+        repository.connection.execute("UPDATE batches SET remote_id='batch_other'")
+    try:
+        invoke(
+            "status",
+            *selection,
+            "--refresh",
+            key="",
+            exit_code=1,
+            error_category="execution",
+        )
+    finally:
+        with Repository(store) as repository:
+            repository.connection.execute("UPDATE batches SET remote_id='batch_1'")
+    if grouped:
+        copied = tmp_path / "copied-store"
+        shutil.copytree(store, copied)
+        invoke(
+            "collect",
+            "--run",
+            "001",
+            "--store",
+            str(copied),
+            key="",
+            exit_code=1,
+            error_category="execution",
+        )
+    assert service.events() == before
+    invoke(
+        "status",
+        *selection,
+        "--refresh",
+        key="synthetic-replacement-key",
+        exit_code=2,
+        error_category="validation",
+    )
+    assert service.events() == [*before, ("LOOKUP", "openai")]
+    invoke("status", *selection, "--refresh")
+    partial_result = invoke(
+        "collect",
+        *selection,
+        "--wait",
+        exit_code=3,
+        error_category="partial_completion",
+    )
+    assert partial_result["batch"]["missing_members"] == 0
+    assert partial_result["batch"]["recovery_required"]
+    assert not invoke("resume", *selection)["batch"]["recovery_required"]
+    final = cli(tmp_path, "results", "provenance", *selection)
+    invoke("resume", *selection)
+    replay = cli(tmp_path, "results", "provenance", *selection)
+    for name in ("members.jsonl", "results.jsonl", "operations.jsonl"):
+        assert (
+            companion(replay, name).read_bytes() == companion(final, name).read_bytes()
+        )
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS
+    assert ("GET", "/v1/batches") not in service.events()
+
+    for cut in (prepared, final):
+        verified = cli(
+            tmp_path,
+            "results",
+            "provenance",
+            *selection,
+            "--bundle-id",
+            cut["manifest"]["bundle_id"],
+        )
+        assert verified["manifest"] == cut["manifest"]
+    assert records(companion(prepared, "results.jsonl")) == []
+    assert records(companion(prepared, "operations.jsonl")) == []
+    (first_member,) = records(companion(prepared, "members.jsonl"))
+    (final_member,) = records(companion(final, "members.jsonl"))
+    assert final_member["preparation"] == first_member["preparation"]
+    with ReadOnlyRepository(store) as repository:
+        (private,) = repository.connection.execute(
+            "SELECT record_json FROM batch_facts WHERE entity_id='openai-direct-sender'"
+        ).fetchone()
+    controls = companion(final, "controls.jsonl").read_bytes()
+    for field in ("nonce", "key_mac", "store_sha256"):
+        assert json.loads(private)[field].encode() not in controls
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            for credential in (b"synthetic-batch-key", b"synthetic-replacement-key"):
+                assert (
+                    credential not in content
+                    and bytes_digest(credential).encode() not in content
+                )
+
+    envelope = tmp_path / "submission.json"
+    envelope.write_text(json.dumps(submitted), encoding="utf-8")
+    script = """
+args <- commandArgs(TRUE)
+read_jsonl <- function(path) lapply(readLines(path, encoding = "UTF-8"),
+                                  jsonlite::fromJSON, simplifyVector = FALSE)
+submission <- jsonlite::read_json(args[1])
+jobs <- read_jsonl(args[2])
+operations <- read_jsonl(args[3])
+members <- read_jsonl(args[4])
+results <- read_jsonl(args[5])
+csv <- read.csv(args[6], colClasses = "character", na.strings = "NA", encoding = "UTF-8")
+receipt <- submission$data$create_receipt
+expected <- as.integer(args[7])
+stopifnot(submission$run_id == "001", submission$command == "batch submit",
+  length(jobs) == 1L, length(operations) == 2L, length(members) == 1L,
+  identical(receipt[sort(names(receipt))], operations[[2L]]$receipt),
+  receipt$remote_id == jobs[[1L]]$remote_id, receipt$instance_id == jobs[[1L]]$submission_id,
+  length(results) == expected, nrow(csv) == expected,
+  all(csv$run_id == "001"), all(csv$item_id == "0001"),
+  all(csv$manifest_sha256 == submission$data$source_manifest_sha256),
+  all(csv$status == "complete"), all(csv$category_label == "0"),
+  all(as.numeric(csv$numeric_category_value) == 0), all(is.na(csv$probabilities_json)),
+  all(csv$explanation == "Synthetic caf\u00e9"),
+  all(csv$model == args[8]), all(csv$mode == "batch_native"))
+physical <- members[[1L]]$evidence
+stopifnot(physical$usage$total_tokens == 30L, is.null(physical$usage$reported_cost),
+  physical$identity$submission_id == receipt$instance_id)
+for (i in seq_along(results)) {
+  row <- results[[i]]
+  coding <- jsonlite::fromJSON(csv$resolved_levels_json[i])
+  stopifnot(identical(coding$label, c("0", "1", "2")),
+    identical(as.numeric(coding$numeric_value), c(0, 1, 2)),
+    is.null(row$probabilities), row$trait_id == csv$trait_id[i],
+    row$task_id == csv$task_id[i], row$explanation == csv$explanation[i],
+    row$attempt_id == csv$attempt_id[i], row$attempt_id == physical$identity$attempt_id,
+    row$request_uid == csv$request_uid[i], row$request_uid == physical$identity$request_uid)
+}
+"""
+    result = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            "-e",
+            script,
+            str(envelope),
+            *(
+                str(companion(final, name))
+                for name in (
+                    "jobs.jsonl",
+                    "operations.jsonl",
+                    "members.jsonl",
+                    "results.jsonl",
+                    "results_r.csv",
+                )
+            ),
+            "12" if grouped else "1",
+            "gpt-6-luna" if grouped else "gpt-6.1-terra",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+
+
+@pytest.mark.parametrize("lost", ["upload", "create"])
+def test_installed_ordinary_direct_lost_ack(tmp_path: Path, lost: str) -> None:
+    store, service, _ = prepare(tmp_path, grouped=False)
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    service.set(f"lose_{lost}_ack", True)
+    invoke("submit", *selection, exit_code=3, error_category="partial_completion")
+    before = service.events()
+    assert before == [("LOOKUP", "openai"), *(POSTS if lost == "create" else POSTS[:1])]
+    service.set(f"lose_{lost}_ack", False)
+    service.set("comparative_read_only", True)
+    for command, extra in (
+        ("submit", ()),
+        ("status", ("--refresh",)),
+        ("collect", ("--wait",)),
+        ("resume", ()),
+    ):
+        data = invoke(
+            command,
+            *selection,
+            *extra,
+            key="",
+            exit_code=3,
+            error_category="partial_completion",
+        )
+        assert data["batch"]["accepted_jobs"] == 0 and "create_receipt" not in data
+    assert service.events() == before

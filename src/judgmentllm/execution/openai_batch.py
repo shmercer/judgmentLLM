@@ -223,7 +223,7 @@ class OpenAIBatchSession(BatchSession):
             self.selection_progress = False
             self.collection_budget_unfit = False
             self.study_can_send = False
-            self.comparative_can_send = False
+            self.ordinary_can_send = False
             self.study_expires_at: datetime | None = None
         except BaseException:
             self.close()
@@ -296,7 +296,7 @@ class OpenAIBatchSession(BatchSession):
     ) -> BatchOperationReceiptV1 | None:
         if self.manifest.native_comparative and (
             kind not in ("upload", "create")
-            or not (self.study_can_send or self.comparative_can_send)
+            or not (self.study_can_send or self.ordinary_can_send)
         ):
             return None
         if self.study_expires_at is not None:
@@ -317,7 +317,7 @@ class OpenAIBatchSession(BatchSession):
             )
         if (
             self.study_expires_at is None
-            and not self.comparative_can_send
+            and not self.ordinary_can_send
             and requires_study_approval(self.manifest, self.prepared.spec)
         ):
             raise LifecycleError(

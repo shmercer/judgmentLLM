@@ -829,7 +829,11 @@ def test_installed_keyring_stops_on_uncertain_acceptance(
 def test_installed_study_admission_denies_before_upload(tmp_path: Path) -> None:
     service, scope, seal = small_study(tmp_path, responses=2)
     sealed = (*scope, "--openai-study-seal", seal)
-    for arguments in (scope, sealed, (*scope, "--openai-study-seal", "0" * 64)):
+    for arguments in (
+        (*scope, "--max-members", "1"),
+        sealed,
+        (*scope, "--openai-study-seal", "0" * 64),
+    ):
         cli(tmp_path, "batch", "submit", *arguments, study=True, exit_code=2)
     for limits in (
         approval(seal),
