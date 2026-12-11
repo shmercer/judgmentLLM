@@ -6,6 +6,7 @@ import builtins
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Generator, Iterator
@@ -574,6 +575,280 @@ def test_installed_comparative_handoff_reopens_saved_cuts(tmp_path: Path) -> Non
         assert not occurrence_path.exists()
     finally:
         detached.rename(occurrence_path)
+    assert snapshot(store) == before
+
+
+_OFFLINE_HANDOFF_GUARD = """
+import os
+import sys
+from pathlib import Path
+
+source = Path(os.environ["CHECK_SOURCE"])
+publish = "publish-decisions" in sys.argv
+occupy = os.environ.get("OCCUPY_DESTINATION")
+
+def forbid(*args, **kwargs):
+    os._exit(91)
+
+def audit(event, args):
+    if event == "sqlite3.connect":
+        database = args[0]
+        if not publish or not database.endswith("?mode=ro") or ".decisions-cut-" not in database:
+            forbid()
+        if occupy:
+            Path(occupy).mkdir()
+    if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto"):
+        forbid()
+    if event == "open" and isinstance(args[0], str):
+        flags = args[2]
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+            if Path(args[0]).resolve().is_relative_to(source):
+                forbid()
+
+sys.addaudithook(audit)
+from judgmentllm import _auth
+_auth._resolve_credentials = _auth._inspect_credentials = forbid
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
+    config, directory = _prepare(tmp_path, "minimal")
+    store = tmp_path / "store"
+    output = tmp_path / "exports"
+    output.mkdir()
+    (tmp_path / "sitecustomize.py").write_text(_OFFLINE_HANDOFF_GUARD, encoding="utf-8")
+    seal = sha256((directory / "manifest.json").read_bytes()).hexdigest()
+
+    def call(
+        command: str,
+        destination: Path,
+        *options: str,
+        source: Path = store,
+        ok: bool = True,
+        occupy: bool = False,
+    ) -> dict[str, Any]:
+        before = snapshot(source)
+        paths = [source, *source.rglob("*")]
+        modes = [path.stat().st_mode for path in paths]
+        try:
+            for path in reversed(paths):
+                path.chmod(0o500 if path.is_dir() else 0o400)
+            before_entries = {
+                path: (path.stat().st_mtime_ns, path.stat().st_ctime_ns)
+                for path in paths
+            }
+            if os.geteuid() != 0:
+                assert not os.access(source, os.W_OK)
+            child = subprocess.run(
+                [
+                    str(Path(sys.executable).with_name("judgmentllm")),
+                    "results",
+                    command,
+                    "--run",
+                    "001",
+                    "--store",
+                    str(source),
+                    "--destination",
+                    str(destination),
+                    "--json",
+                    *options,
+                ],
+                cwd=tmp_path,
+                env={
+                    "HOME": str(tmp_path),
+                    "TMPDIR": str(source),
+                    "CHECK_SOURCE": str(source),
+                    "PYTHONPATH": str(tmp_path),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+                | ({"OCCUPY_DESTINATION": str(destination)} if occupy else {}),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert child.returncode != 91, "CLI crossed the offline read boundary"
+            assert "Error in sitecustomize" not in child.stderr
+            assert (child.returncode == 0) is ok, (child.stdout, child.stderr)
+            assert snapshot(source) == before
+            assert set(source.rglob("*")) == set(paths[1:])
+            assert all(
+                (path.stat().st_mtime_ns, path.stat().st_ctime_ns) == times
+                for path, times in before_entries.items()
+            )
+        finally:
+            for path, mode in zip(paths, modes, strict=True):
+                path.chmod(mode)
+        report = json.loads(child.stdout)
+        if not ok:
+            assert report["status"] == "error" and not report.get("artifacts")
+        return report
+
+    def publish(
+        name: str, mark: int, usage: int
+    ) -> tuple[str, dict[str, Any], dict[str, Path]]:
+        destination = output / name
+        report = call("publish-decisions", destination)
+        path = Path(report["artifacts"]["handoff"])
+        digest = report["data"]["handoff_sha256"]
+        assert path == destination / "objects" / digest[:2] / digest
+        assert sha256(path.read_bytes()).hexdigest() == digest
+        receipt = json.loads(path.read_bytes())
+        assert receipt["handoff_version"] == report["data"]["handoff_version"] == 2
+        assert receipt["run_id"] == "001" and receipt["source_manifest_sha256"] == seal
+
+        def verify(descriptor: dict[str, Any]) -> Path:
+            retained = destination / descriptor["relative_path"]
+            content = retained.read_bytes()
+            assert (sha256(content).hexdigest(), len(content)) == (
+                descriptor["sha256"],
+                descriptor["byte_length"],
+            )
+            return retained
+
+        bundle_path = verify(receipt["provenance_manifest"])
+        bundle = json.loads(bundle_path.read_bytes())
+        assert bundle["provenance_manifest_version"] == 5
+        assert all(
+            bundle[field] == receipt[field]
+            for field in (
+                "run_id",
+                "source_manifest_sha256",
+                "bundle_id",
+                "result_high_water_mark",
+                "usage_high_water_mark",
+                "event_high_water_mark",
+            )
+        )
+        files = {file["name"]: verify(file["artifact"]) for file in bundle["files"]}
+        files["results"] = verify(receipt["results"])
+        assert receipt["result_high_water_mark"] == receipt["result_rows"] == mark
+        assert receipt["usage_high_water_mark"] == usage
+        assert len(_lines(files["results"])) == mark
+        assert (
+            sum(
+                row["selected_usage"] is not None
+                for row in _lines(files["physical.jsonl"])
+            )
+            == usage
+        )
+        assert set(snapshot(destination)) == {
+            str(file.relative_to(destination))
+            for file in (*files.values(), path, bundle_path)
+        } | {
+            f"objects/{seal[:2]}/{seal}",
+            f"decisions-provenance/{bundle['bundle_id']}.json",
+        }
+        assert destination.stat().st_mode & 0o077 == 0
+        return digest, receipt, files
+
+    zero, zero_receipt, zero_files = publish("zero", 0, 0)
+    schedule = _check_schedule(zero_files)
+    # The crash leaves the committed result in WAL.
+    child = run_child(store, config, "after_result")
+    assert child.returncode == 73, child.stderr
+    assert (store / "registry.sqlite3-wal").stat().st_size > 0
+    partial, partial_receipt, partial_files = publish("partial", 2, 1)
+    child = run_child(store, config)
+    assert child.returncode == 0, child.stderr
+    complete, complete_receipt, complete_files = publish("complete", 12, 8)
+    assert _check_schedule(partial_files) == _check_schedule(complete_files) == schedule
+    assert {row["status"] for row in _lines(partial_files["results"])} == {
+        "complete",
+        "refused",
+    }
+    assert (
+        zero_receipt["event_high_water_mark"]
+        < partial_receipt["event_high_water_mark"]
+        < complete_receipt["event_high_water_mark"]
+    )
+    assert len((store / "receiver.jsonl").read_bytes().splitlines()) == 8
+
+    legacy = _console(tmp_path, *_PUBLISH)
+    legacy_receipt = json.loads(Path(legacy["artifacts"]["handoff"]).read_bytes())
+    assert legacy_receipt == complete_receipt | {
+        "store_identity": legacy_receipt["store_identity"]
+    }
+    copied = tmp_path / "copied"
+    shutil.copytree(store, copied)
+    for name in ("run.json", "responses.jsonl", "presentations.jsonl"):
+        (tmp_path / name).unlink()
+
+    before = snapshot(output)
+    for name, digest in (("zero", zero), ("partial", partial), ("complete", complete)):
+        report = call("open-decisions", output / name, "--handoff-sha256", digest)
+        assert report["data"]["handoff_sha256"] == digest
+    for destination, digest in (
+        (output / "partial", complete),
+        (output / "absent", partial),
+    ):
+        call("open-decisions", destination, "--handoff-sha256", digest, ok=False)
+    call(
+        "open-decisions",
+        output / "partial",
+        "--handoff-sha256",
+        partial,
+        source=copied,
+        ok=False,
+    )
+    assert snapshot(output) == before
+
+    occurrence = partial_files["occurrences.jsonl"]
+    absent = tmp_path / "detached"
+    occurrence.rename(absent)
+    occurrence.symlink_to(absent)
+    call("open-decisions", output / "partial", "--handoff-sha256", partial, ok=False)
+    occurrence.unlink()
+    call("open-decisions", output / "partial", "--handoff-sha256", partial, ok=False)
+    absent.rename(occurrence)
+    assert snapshot(output) == before
+
+    fixed = directory / "manifest.json"
+    raw = fixed.read_bytes()
+    fixed.unlink()
+    try:
+        call("publish-decisions", output / "unsealed", ok=False)
+        call(
+            "open-decisions", output / "partial", "--handoff-sha256", partial, ok=False
+        )
+    finally:
+        fixed.write_bytes(raw)
+
+    alias = tmp_path / "alias"
+    alias.symlink_to(directory, target_is_directory=True)
+    empty = output / "empty"
+    empty.mkdir()
+    for destination in (
+        store,
+        store / "new",
+        tmp_path,
+        alias / "new",
+        empty,
+        output / "partial",
+    ):
+        call("publish-decisions", destination, ok=False)
+    assert not list(empty.iterdir())
+    race = output / "race"
+    failure = call("publish-decisions", race, occupy=True, ok=False)
+    assert failure["error"]["category"] == "validation"
+    assert race.is_dir() and not list(race.iterdir())
+    race.rmdir()
+    assert snapshot(output) == before
+    assert set(output.iterdir()) == {
+        output / name for name in ("zero", "partial", "complete", "empty")
+    }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+def test_separate_comparative_handoff_requires_grouping(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    with prepare_run(pair_spec(tmp_path, maximum=None), store=store, run_id="001"):
+        pass
+    before = snapshot(store)
+    destination = tmp_path / "outside"
+    reply = _console(tmp_path, *_PUBLISH, "--destination", str(destination), ok=False)
+    assert reply["error"]["category"] == "unsupported_capability"
+    assert not destination.exists()
     assert snapshot(store) == before
 
 

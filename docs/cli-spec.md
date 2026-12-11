@@ -207,6 +207,27 @@ sealed occurrence schedule is present in each cut. Save the returned digest
 alongside the original run ID, store and executable manifest seal. It selects
 the same cut even after the run advances.
 
+For a separate publication of an automatically grouped V4 comparative cut,
+choose a new directory outside the original execution store.
+
+```console
+judgmentllm results publish-decisions --run RUN --store STORE --destination CUT --json
+judgmentllm results open-decisions --run RUN --store STORE --destination CUT --handoff-sha256 SHA256 --json
+```
+
+The destination's parent must already exist. Paths must be unambiguous and
+separate from the original store. Publication rejects symlinks, overlapping
+paths, and existing destinations, including empty directories. It publishes
+the complete cut as a private directory using an atomic no-replace rename.
+Use a parent you control on a Linux filesystem that supports that operation.
+Publication reads the registered cut through a private SQLite snapshot staged
+beside the destination. SQLite does not touch the original database or its
+coordination files. If the registry changes while its snapshot is being
+copied, retry the explicit publication. Reopen uses no SQLite connection and
+requires the exact saved digest, original store, and destination. Omit the
+destination only for an explicit in-store publication or to reopen a cut
+previously published there.
+
 Rubric publication accepts settled OpenAI Decisions V4 rubric runs in
 `live` or `bulk_live`. It accepts automatic grouping and explicit single
 grouping sealed by `runs prepare` in the original store. It requires a
