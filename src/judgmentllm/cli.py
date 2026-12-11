@@ -481,7 +481,7 @@ def runs_prepare(
     ] = None,
     json_output: JsonOption = False,
 ) -> None:
-    """Prepare eligible V4 Decisions rubric or grouped OpenAI pair scoring offline."""
+    """Prepare eligible V4 Decisions rubric or grouped comparative scoring offline."""
     perform(
         lambda: prepare_grouped_decisions(
             config, run_id=run, store=store, preparation_identity=preparation_identity

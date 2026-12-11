@@ -195,6 +195,37 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             answers[key].update(
                 score=2, confidence=1, probabilities={"0": 0, "1": 0, "2": 1}
             )
+        if scenario in {"bound-comparative", "bound-comparative-filtered"}:
+            assert body["model"] == "gemini-decision-1" and question["type"] == "choice"
+            ordinal = (
+                2
+                if scenario == "bound-comparative-filtered"
+                else len((root / "forwards").read_text().splitlines()) - 1
+            )
+            assert len(body["questions"]) == 3
+            # Wire values from pairwiseLLM #387, with a separate explicit-null case.
+            first, second, winner, confidence = (
+                (0.5, 0.5, "essay_01", 0.5),
+                (0.5, 0.5, "essay_02", 0.5000002),
+                (0.72, 0.28, "essay_01", 0.7200002),
+            )[i]
+            if ordinal >= 2 and i == 0:
+                first, second, winner, confidence = (
+                    0.5000004,
+                    0.4999996,
+                    "essay_02",
+                    0.5,
+                )
+            answers[key] = dict(
+                type="choice",
+                choice=winner,
+                confidence=confidence,
+                probabilities={"essay_02": second, "essay_01": first},
+            )
+            if ordinal == 2 and i == 2:
+                del answers[key]["confidence"]
+            if ordinal == 3 and i == 2:
+                answers[key]["confidence"] = None
     result = dict(
         answers=dict(reversed(tuple(answers.items()))),
         usage={"total_input_tokens": 120, "total_output_tokens": 0},

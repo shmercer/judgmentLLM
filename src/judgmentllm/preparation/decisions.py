@@ -732,14 +732,20 @@ def prepare_decisions_run(
                     raise PreparationError(
                         "bound rubric preparation requires a saved identity"
                     )
-            elif (
-                route != ("openai", "decisions")
-                or spec.pair_presentations is None
-                or spec.execution.mode != "live"
-            ):
-                raise PreparationError(
-                    "bound start requires grouped live OpenAI pair presentations"
-                )
+            else:
+                if (
+                    route not in {("openai", "decisions"), GEMINI_DECISIONS_ROUTE}
+                    or spec.pair_presentations is None
+                    or spec.execution.mode != "live"
+                ):
+                    raise PreparationError(
+                        "bound comparative start requires grouped live OpenAI or "
+                        "Gemini Decisions with explicit pair presentations"
+                    )
+                if route == GEMINI_DECISIONS_ROUTE and preparation_identity is None:
+                    raise PreparationError(
+                        "bound Gemini comparative preparation requires a saved identity"
+                    )
         if route in {("openai", "decisions"), TYPESAFE_ROUTE, GEMINI_DECISIONS_ROUTE}:
             if route == GEMINI_DECISIONS_ROUTE:
                 from judgmentllm.providers.gemini_decisions import (

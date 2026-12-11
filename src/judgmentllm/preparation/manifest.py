@@ -840,14 +840,21 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
                     raise ValueError(
                         "bound rubric preparation requires a saved identity"
                     )
-            elif (
-                type(self) is not ExecutableRunManifestV9
-                or self.pair_presentations is None
-                or self.execution.mode != "live"
-            ):
-                raise ValueError(
-                    "bound start requires grouped live OpenAI pair presentations"
-                )
+            else:
+                if (
+                    type(self)
+                    not in (ExecutableRunManifestV9, ExecutableRunManifestV11)
+                    or self.pair_presentations is None
+                    or self.execution.mode != "live"
+                ):
+                    raise ValueError(
+                        "bound comparative start requires grouped live OpenAI or "
+                        "Gemini Decisions with explicit pair presentations"
+                    )
+                if self.requires_bound_seal and self.preparation_identity is None:
+                    raise ValueError(
+                        "bound Gemini comparative preparation requires a saved identity"
+                    )
         elif self.preparation_identity is not None:
             raise ValueError(
                 "preparation identity requires a bound Decisions preparation"
@@ -864,10 +871,13 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
 
     @property
     def requires_bound_rubric_seal(self) -> bool:
+        return self.task_kind == "rubric" and self.requires_bound_seal
+
+    @property
+    def requires_bound_seal(self) -> bool:
         return (
             type(self) in (ExecutableRunManifestV10, ExecutableRunManifestV11)
             and self.bound_start_identity_sha256 is not None
-            and self.task_kind == "rubric"
         )
 
     def verify_bound_start_identity(self, store: Path, run_created_at: str) -> None:

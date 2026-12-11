@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from test_decisions_contracts import pair_spec
 from test_decisions_lifecycle import native_spec
+from test_gemini_bound_comparative_cli import comparative_spec
 from test_gemini_bound_rubric_cli import RUN, handoff_files, prepare_bound, rubric_spec
 from test_gemini_decisions import gemini_spec
 from test_gemini_decisions_processes import HOOK, cli, config_path, control
@@ -37,12 +38,17 @@ def test_strict_gemini_exports_in_real_r(tmp_path: Path) -> None:
         "bound-grouped",
         "bound-independent",
         "bound-rejection",
+        "bound-pairwise",
     ):
         root = tmp_path / name
         binding = {}
         if name.startswith("bound-"):
             grouped = name != "bound-independent"
-            spec = rubric_spec(root, grouped=grouped, mode="bulk_live", traits=3)
+            spec = (
+                comparative_spec(root)
+                if name == "bound-pairwise"
+                else rubric_spec(root, grouped=grouped, mode="bulk_live", traits=3)
+            )
             identity, proof = prepare_bound(root, spec, lose_reply=True)
             result = control(
                 cli(
@@ -53,12 +59,15 @@ def test_strict_gemini_exports_in_real_r(tmp_path: Path) -> None:
                     "--preparation-seal",
                     proof["data"]["source_manifest_sha256"],
                     credentials=True,
-                    scenario="context" if name == "bound-rejection" else "clean",
+                    scenario={
+                        "bound-rejection": "context",
+                        "bound-pairwise": "bound-comparative",
+                    }.get(name, "clean"),
                 )
             )
             status = control(cli(root, "runs", "status", *RUN, credentials=False))
             binding = dict(identity=identity, proof=proof, start=result, status=status)
-            if sys.platform == "linux":
+            if sys.platform == "linux" and name != "bound-pairwise":
                 published = control(
                     cli(root, "results", "publish-decisions", *RUN, credentials=False)
                 )
@@ -137,9 +146,16 @@ def test_strict_gemini_exports_in_real_r(tmp_path: Path) -> None:
                     "r",
                 )
             )["data"],
-            "provenance": control(cli(root, "results", "provenance", *selection))[
-                "data"
-            ],
+            "provenance": control(
+                cli(
+                    root,
+                    "results",
+                    "provenance",
+                    *selection,
+                    *(["--include-occurrences"] if name == "bound-pairwise" else []),
+                    credentials=False,
+                )
+            )["data"],
         }
     path = tmp_path / "exports.json"
     path.write_text(json.dumps(exports), encoding="utf-8")

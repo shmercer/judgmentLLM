@@ -1391,7 +1391,7 @@ def prepare_grouped_decisions(
     store: str | Path,
     preparation_identity: str | None = None,
 ) -> RunStatus:
-    """Seal an eligible V4 rubric or OpenAI comparative run locally."""
+    """Seal an eligible V4 Decisions rubric or grouped comparative run locally."""
     from judgmentllm.preparation.decisions import prepare_decisions_run
 
     root = Path(store).resolve()
@@ -1542,7 +1542,7 @@ async def aresume_run(
                 sealed.bound_start_identity_sha256 is not None
                 and _preparation_seal is None
             ):
-                if retry is not None and sealed.requires_bound_rubric_seal:
+                if retry is not None and sealed.requires_bound_seal:
                     require_explicit_retry_account(sealed)
                 if not sealed.public_bound_rubric_start:
                     raise LifecycleError(
