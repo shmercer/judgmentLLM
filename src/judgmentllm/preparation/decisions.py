@@ -706,6 +706,13 @@ def prepare_decisions_run(
             if isinstance(spec_or_path, RunSpecV4)
             else Path(spec_or_path).resolve()
         )
+        # Retain the unguarded pre-discovery check. Guarded preparation binds
+        # the root bytes read by the loader below.
+        initial_root = (
+            _memory_source(origin)[1:]
+            if origin is not None and expected_binding is None
+            else None
+        )
         discovered: dict[str, tuple[FileSignature, str]] = {}
 
         def discover(path: Path) -> object:
@@ -851,7 +858,7 @@ def prepare_decisions_run(
             )
             builder.discovered = discovered
             if origin is not None:
-                builder.initial_root = discovered[str(origin)]
+                builder.initial_root = initial_root or discovered[str(origin)]
                 spec = _load_run_spec(origin, document_reader=builder.document)
                 assert isinstance(spec, RunSpecV4)
                 for frozen in builder.sources:

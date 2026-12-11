@@ -103,11 +103,18 @@ For a RunSpec V4 file, the opt-in plan returns `data.preparation_binding`
 with `binding_version: 1`, `provider`, `endpoint`, and `config_sha256`.
 Check the provider and endpoint against the route you intend to use before
 saving preparation intent. Pass your expected route and the plan's exact
-digest to `runs prepare`. Supply all three expectation options together. A
-mismatch or stale digest returns exit `2` with error category `validation`
-before prepare reserves the run ID or writes preparation state. You can
-correct the configuration or expectation and prepare with the same unused run
-ID and saved identity. Planning uses an isolated temporary store.
+digest to `runs prepare`. Supply all three expectation options together.
+If the initial capture differs from the expected route or digest, prepare
+returns exit `2` with category `validation` before reserving the run ID.
+After that refusal, correct the configuration or expectation and prepare with
+the same unused run ID and saved identity.
+
+Source verification continues after reservation. A later source-integrity
+failure returns exit `1` with category `execution` and can leave the run in
+`created` without a seal. Keep the original record and inspect it with
+`runs status`. Use `runs preparation-proof` with the saved identity to verify
+a committed seal. A reserved run ID remains taken even when the proof reports
+a missing seal. Planning uses an isolated temporary store.
 [Binding fields and scope](data-contracts.md#decisions-preparation-binding-v1)
 
 <a id="grouped-decisions-rubric-preparation"></a>

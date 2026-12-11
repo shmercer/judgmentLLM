@@ -151,6 +151,59 @@ def test_verified_prepare_rejects_mismatch_and_stale_bytes(tmp_path: Path) -> No
     assert not (tmp_path / "forwards").exists()
 
 
+def test_bound_prepare_source_change_leaves_an_unsealed_run(tmp_path: Path) -> None:
+    config = Path(config_path(tmp_path, comparative_spec(tmp_path)))
+    original = config.read_bytes()
+    selected = control(
+        cli(tmp_path, "runs", "prepare-identity", *RUN, credentials=False)
+    )
+    identity = ("--preparation-identity", selected["data"]["preparation_identity"])
+    prepare = (
+        "runs",
+        "prepare",
+        *RUN,
+        *identity,
+        "--config",
+        str(config),
+        "--expect-provider",
+        "gemini",
+        "--expect-endpoint",
+        "decisions",
+        "--expect-config-sha256",
+    )
+
+    refusal(
+        cli(
+            tmp_path,
+            *prepare,
+            bytes_digest(original),
+            credentials=False,
+            fault="change_config_during_freeze",
+        ),
+        "execution",
+    )
+    assert config.read_bytes() == original + b"\n"
+
+    status = control(cli(tmp_path, "runs", "status", *RUN, credentials=False))
+    assert status["run_id"] == "001" and status["run_status"] == "created"
+    assert "preparation" not in status["data"]
+    proof = cli(
+        tmp_path, "runs", "preparation-proof", *RUN, *identity, credentials=False
+    )
+    refusal(proof, "validation")
+    assert (
+        json.loads(proof.stdout)["error"]["message"]
+        == "preparation has no committed seal"
+    )
+
+    refusal(
+        cli(tmp_path, *prepare, bytes_digest(config.read_bytes()), credentials=False),
+        "execution",
+    )
+    assert control(cli(tmp_path, "runs", "status", *RUN, credentials=False)) == status
+    assert not (tmp_path / "forwards").exists()
+
+
 def test_comparative_recovers_the_original_grouped_workset(tmp_path: Path) -> None:
     spec = comparative_spec(tmp_path)
     selected, proof = prepare_bound(tmp_path, spec, lose_reply=True)

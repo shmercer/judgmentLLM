@@ -1138,13 +1138,19 @@ values must be `gemini` and `decisions`. Require a 64-character lowercase
 hexadecimal `config_sha256` and pass it together with those expected route
 strings as the three `runs prepare` expectation options.
 
-Keep the run ID as a string. A stale binding or route mismatch returns exit 2
-with category `validation` and leaves the run ID available. After a corrected
-plan, use the same original run ID, store, and preparation identity for local
-prepare. Continue to verify the existing preparation proof and occurrence
-schedule before start. If the prepare reply is lost, reconcile via the proof
-query with the saved identity. The installed CLI test passes the public plan,
-error, and proof envelopes through an actual R/jsonlite process.
+Keep the run ID as a string. If the initial capture differs from the expected
+route or digest, prepare returns exit 2 with category `validation` before
+reserving the run ID. After this refusal, use a corrected plan and the same
+unused run ID, store, and preparation identity.
+
+A later source-integrity error returns exit 1 with category `execution` and
+can leave a reserved run in `created` without a seal. Keep the original record
+and query `runs status` on the original store.
+If the reply is lost or the outcome is uncertain, reconcile via
+`runs preparation-proof` with the saved identity. A reserved ID remains taken
+when the proof reports a missing seal. Require the existing proof and match the
+occurrence schedule before start. The installed CLI test passes the public
+plan, error, and proof envelopes through an actual R/jsonlite process.
 [CLI commands](cli-spec.md#verify-the-route-before-preparing)
 
 ## Prepared-request inspection from installed R clients

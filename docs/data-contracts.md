@@ -87,6 +87,11 @@ The digest covers the root file. Referenced sources are still captured and
 verified by preparation and committed in the existing seal. All existing route
 eligibility, preparation identity, proof, and start checks also apply.
 
+An initial route or digest mismatch returns `validation` before reserving
+the run ID. A source-integrity failure during verification after reservation
+returns `execution` and can leave a `created` record without a committed seal.
+That record retains its run ID and cannot produce a preparation proof.
+
 Plans without the binding option omit the field. Preparation without
 expectations uses the existing contract. A binding carries no execution authority.
 [CLI commands](cli-spec.md#verify-the-route-before-preparing)
