@@ -5,17 +5,23 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
+import sys
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import httpx2
 
+from judgmentllm import preparation
 from judgmentllm.execution.session import ExecutionSession
+from judgmentllm.providers import typesafe_decisions
 
 root = Path(os.environ["JLLM_TYPESAFE_FIXTURE_ROOT"])
 fault = os.environ["JLLM_TYPESAFE_FIXTURE_FAULT"]
 scenario = os.environ["JLLM_TYPESAFE_FIXTURE_RESPONSE"]
+record_wire = scenario.startswith("bound_")
+scenario = scenario.removeprefix("bound_")
 
 
 def forbidden(*_args: Any, **_kwargs: Any) -> Any:
@@ -24,6 +30,36 @@ def forbidden(*_args: Any, **_kwargs: Any) -> Any:
 
 socket.getaddrinfo = forbidden
 socket.create_connection = forbidden
+_connect = socket.socket.connect
+_connect_ex = socket.socket.connect_ex
+
+
+def connect(sock: socket.socket, address: Any) -> Any:
+    if sock.family != socket.AF_UNIX:
+        forbidden()
+    return _connect(sock, address)
+
+
+def connect_ex(sock: socket.socket, address: Any) -> Any:
+    if sock.family != socket.AF_UNIX:
+        forbidden()
+    return _connect_ex(sock, address)
+
+
+socket.socket.connect = connect  # type: ignore[assignment]
+socket.socket.connect_ex = connect_ex  # type: ignore[assignment]
+
+
+def reject_credentials(_provider: str) -> Any:
+    (root / "unexpected-credential-lookup").touch()
+    raise AssertionError("Offline Jev command attempted credential lookup")
+
+
+if os.environ.get("JLLM_TYPESAFE_FIXTURE_DENY_CREDENTIALS") == "1":
+    typesafe_decisions._resolve_credentials = reject_credentials  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+
+if sys.argv[1:3] == ["results", "open-decisions"]:
+    sqlite3.connect = forbidden  # type: ignore[assignment]
 
 if scenario == "legacy_score_precision":
     from judgmentllm.providers import typesafe_decisions_response
@@ -46,12 +82,33 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             400,
             content=b'{"detail":{"error_type":"max_tokens_exceeded","message":"UNSAFE_JEV_CANARY"}}',
         )
+    if scenario == "conflicting_rejection":
+        return httpx2.Response(
+            400,
+            json={
+                "code": "bad_request",
+                "detail": {"error_type": "max_tokens_exceeded"},
+            },
+        )
+    if scenario == "overloaded":
+        return httpx2.Response(529, json={"detail": "overloaded"})
     if scenario == "model_conflict":
         return httpx2.Response(
             200,
             content=b'{"model":"UNSAFE_JEV_CANARY","answers":{},"usage":{"input_tokens":120}}',
         )
     body = json.loads(request.content)
+    if record_wire:
+        assert request.headers.get_list("authorization") == [
+            f"Bearer {os.environ['TYPESAFE_API_KEY']}"
+        ]
+        with (root / "wire.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    dict(url=str(request.url), body=body, keys=list(body["questions"]))
+                )
+                + "\n"
+            )
     answers: dict[str, dict[str, Any]] = {}
     for i, (key, question) in enumerate(body["questions"].items()):
         answers[key] = (
@@ -146,3 +203,14 @@ def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
 
 
 ExecutionSession.checkpoint = checkpoint  # pyright: ignore[reportAttributeAccessIssue]
+
+_preparation_checkpoint = preparation._checkpoint  # pyright: ignore[reportPrivateUsage]
+
+
+def preparation_checkpoint(stage: str, source_id: str | None = None) -> None:
+    if stage == fault:
+        os._exit(79)
+    _preparation_checkpoint(stage, source_id)
+
+
+preparation._checkpoint = preparation_checkpoint  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]

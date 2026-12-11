@@ -67,6 +67,8 @@ def cli(
     response: str = "filtered",
     key: str | None = None,
     json_output: bool = True,
+    store: Path | None = None,
+    deny_credentials: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = {
         key: os.environ[key]
@@ -89,6 +91,7 @@ def cli(
         JLLM_TYPESAFE_FIXTURE_ROOT=str(root),
         JLLM_TYPESAFE_FIXTURE_FAULT=fault,
         JLLM_TYPESAFE_FIXTURE_RESPONSE=response,
+        JLLM_TYPESAFE_FIXTURE_DENY_CREDENTIALS="1" if deny_credentials else "0",
     )
     if key is not None:
         env["TYPESAFE_API_KEY"] = key
@@ -102,7 +105,7 @@ def cli(
             str(console),
             *args,
             "--store",
-            str(root / "store"),
+            str(store if store is not None else root / "store"),
             *(["--json"] if json_output else []),
         ],
         env=env,
@@ -112,6 +115,7 @@ def cli(
     )
     assert "UNSAFE_JEV_CANARY" not in result.stdout + result.stderr
     assert "Error in sitecustomize" not in result.stderr
+    assert not (root / "unexpected-credential-lookup").exists()
     return result
 
 

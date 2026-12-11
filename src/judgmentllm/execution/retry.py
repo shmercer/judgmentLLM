@@ -42,7 +42,6 @@ from judgmentllm.preparation import (
 from judgmentllm.preparation.manifest import (
     ExecutableManifest,
     ExecutableRunManifestV9,
-    ExecutableRunManifestV11,
 )
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
 from judgmentllm.providers import ProviderAdapter
@@ -116,8 +115,8 @@ def explicit_retry_account_unverified(
 ) -> TypeGuard[ExecutableRunManifestV9]:
     """Identify the sealed route without authoritative explicit retry account proof."""
     return type(manifest) is ExecutableRunManifestV9 or (
-        type(manifest) is ExecutableRunManifestV11
-        and manifest.bound_gemini_rubric_start
+        isinstance(manifest, ExecutableRunManifestV9)
+        and manifest.requires_bound_rubric_seal
     )
 
 
@@ -148,7 +147,9 @@ def pending_attempt_counts(repository: Repository, run_id: str) -> tuple[int, in
 def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
     """Enforce the account-proof boundary before authorizing explicit retries."""
     if explicit_retry_account_unverified(manifest):
-        provider = "Gemini" if type(manifest) is ExecutableRunManifestV11 else "OpenAI"
+        provider = {"typesafe": "TypeSafe Jev", "gemini": "Gemini", "openai": "OpenAI"}[
+            manifest.generation.provider
+        ]
         raise LifecycleError(
             "retry_account_unverified",
             f"The original {provider} Decisions account cannot be verified for explicit retry.",

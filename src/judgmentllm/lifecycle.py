@@ -1538,16 +1538,11 @@ async def aresume_run(
                 "validation", "preparation seal does not match the original run"
             )
         if isinstance(sealed, ExecutableRunManifestV8):
-            if sealed.bound_rubric_preparation_only:
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "bound production rubric dispatch is unavailable",
-                )
             if (
                 sealed.bound_start_identity_sha256 is not None
                 and _preparation_seal is None
             ):
-                if retry is not None and sealed.bound_gemini_rubric_start:
+                if retry is not None and sealed.requires_bound_rubric_seal:
                     require_explicit_retry_account(sealed)
                 if not sealed.public_bound_rubric_start:
                     raise LifecycleError(
@@ -1593,11 +1588,6 @@ async def aresume_run(
                     )
                 assert isinstance(manifest, ExecutableRunManifestV9)
                 decisions_manifest = manifest
-                if manifest.bound_rubric_preparation_only:
-                    raise LifecycleError(
-                        "unsupported_capability",
-                        "bound production rubric dispatch is unavailable",
-                    )
                 if (
                     manifest.bound_start_identity_sha256 is not None
                     and _preparation_seal is None

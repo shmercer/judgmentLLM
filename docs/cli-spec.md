@@ -135,8 +135,7 @@ which preparation committed after a lost reply, save the identity from
 Omitting the option for OpenAI rubric preparation creates the identity in
 the sealed manifest. The other supported preparation routes require the
 caller-supplied preparation identity. Starts on `mock/synthetic` use the
-exact supplied seal. Bound TypeSafe Jev rubric runs support local preparation
-and proof.
+exact supplied seal.
 
 ### Gemini Decisions bound rubric start and recovery
 
@@ -172,6 +171,24 @@ The existing bound start progress stream applies to grouped OpenAI rubric runs.
 [Public execution and qualification](public-execution.md) ·
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
+### TypeSafe Jev bound rubric start and recovery
+
+For RunSpec V4 `typesafe/systemone` with `model: jev-1.14.0` and
+`task_kind: rubric`, the same prepare, proof and sealed start commands support
+automatic and explicit single-question grouping in `live` and `bulk_live`.
+Save the caller-issued preparation identity before prepare. Pass the original
+run ID, store and proof's `data.source_manifest_sha256` to `runs start
+--preparation-seal SHA256` for execution and recovery. Proof and status are
+local queries. Start verifies the sealed store and unchanged originals before
+the TypeSafe SDK forwards using the process's `TYPESAFE_API_KEY` on the
+sealed System One route.
+
+Account continuity across processes is unverified. Recovery can use committed
+receipts and dispatch untouched eligible requests. A send without sufficient
+complete-response or definitive rejection evidence stays unresolved. Explicit
+subset retry is unavailable on these bound rubric runs. Use the same sealed
+start after an interrupted execution. [TypeSafe route contract](typesafe-decisions.md)
+
 <a id="grouped-decisions-result-handoff"></a>
 
 ### Decisions result handoff
@@ -206,6 +223,12 @@ Both commands use the original store and require no
 credentials. Gemini binds V4 provenance, including the provider's physical
 usage and evidence, and canonical results at their selected high-water marks.
 
+Jev rubric publication requires a bound V10 run with all original attempts
+settled. Version 4 of the handoff binds canonical results and version 3 of
+Decisions provenance, which contains question rows V1 and Jev physical rows
+V3. Each original named result and its physical usage keep their original
+identities, including invalid grouped members and definitive rejections.
+
 Rubric publication uses the existing Decisions provenance and canonical JSONL
 exporters. It checks the physical and question rows against the sealed original
 transport commitments within the provenance read snapshot. It selects the result
@@ -218,7 +241,7 @@ run's execution records.
 On success, save `data.handoff_sha256` alongside the run handle. Both commands
 return a version-1 control envelope with the run ID, null `run_status`,
 `data.handoff_version` (1 for OpenAI rubric V2, 2 for comparative V5,
-3 for Gemini rubric V4), and the single
+3 for Gemini rubric V4, 4 for Jev rubric V3), and the single
 `artifacts.handoff` file path. Reopen uses the saved digest and original store,
 verifies the referenced files locally, and works on a read-only store without
 opening SQLite or publishing anything. A verification error returns no artifact
@@ -226,7 +249,8 @@ paths. The handoff commands are available on Linux with procfs and
 store/registry file creation identity, including ext4.
 [Rubric receipt and limits](data-contracts.md#grouped-decisions-result-handoff-v1) ·
 [Comparative receipt](data-contracts.md#comparative-decisions-result-handoff-v2) ·
-[Gemini rubric receipt](data-contracts.md#gemini-decisions-rubric-result-handoff-v3)
+[Gemini rubric receipt](data-contracts.md#gemini-decisions-rubric-result-handoff-v3) ·
+[Jev rubric receipt](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)
 
 ## Offline prepared-request preview
 

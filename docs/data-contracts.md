@@ -472,6 +472,29 @@ result links. The existing 16 KiB receipt, 1 MiB metadata and 16 MiB per
 companion or result artifact limits apply. Consumers verify the exact bytes
 they parse. [CLI commands](cli-spec.md#grouped-decisions-result-handoff)
 
+## TypeSafe Jev rubric result handoff v4
+
+Version 4 has the settled rubric receipt fields and bounds of version 3. Its
+source seal is a bound V10 `typesafe/systemone` rubric run for `jev-1.14.0`.
+The provenance descriptor requires manifest V3, question rows V1 and physical
+rows V3. Publication verifies all original ordered question and physical
+members, ties the result vector to the recorded response, and binds the
+result, usage and event high-water marks. An accepted response may have
+unsuccessful members. A definitive transport rejection links to the original
+submission and its committed `errored` rows with a null observation and
+named answer. An unresolved send or missing original result prevents
+publication.
+
+Canonical `provider_expected_index` retains the native Score `score`.
+`expected_value` uses the rubric's numeric codes and the reported
+probabilities. The modal label and its numeric value retain their separate
+fields. Provider-supplied `confidence` is preserved independently in its
+own field. Physical V3 keeps usage once per invocation and leaves unavailable
+counters and cost null. Open verifies the saved digest, store generation,
+seal, companions and result links without opening SQLite. The existing
+16 KiB receipt, 1 MiB metadata and 16 MiB companion or result limits apply.
+[CLI commands](cli-spec.md#grouped-decisions-result-handoff)
+
 ## Implemented PR B boundary
 
 `RunSpecV4` now admits the strict immutable `RequestGroupingSpecV1` single/auto

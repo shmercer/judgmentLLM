@@ -843,6 +843,11 @@ def _question_rows(
         if results and physical.observation_id
         else None
     )
+    bound_jev = (
+        isinstance(manifest, ExecutableRunManifestV10)
+        and manifest.requires_bound_rubric_seal
+        and isinstance(physical, PhysicalProvenanceV3)
+    )
     if results:
         if vector is not None:
             _verify_registered_receipt(repository, artifacts, manifest.run_id, vector)
@@ -854,6 +859,12 @@ def _question_rows(
                 != tuple(semantic_digest("normalized-result", r) for r in results)
                 or tuple(a.key for a in vector.answers)
                 != tuple(q.key for q in commitment.questions)
+                or bound_jev
+                and (
+                    physical.complete_response_evidence is None
+                    or vector.response_sha256
+                    != physical.complete_response_evidence.response_sha256
+                )
             ):
                 raise IntegrityError(
                     "Decisions outcome attribution differs from committed results"
@@ -861,7 +872,8 @@ def _question_rows(
         elif physical.observation_id is not None:
             raise IntegrityError("committed Decisions response lacks named outcomes")
         if (
-            isinstance(physical, PhysicalProvenanceV4)
+            isinstance(physical, (PhysicalProvenanceV3, PhysicalProvenanceV4))
+            and (bound_jev or isinstance(physical, PhysicalProvenanceV4))
             and physical.rejection is not None
             and repository.connection.execute(
                 "SELECT 1 FROM results WHERE run_id=? AND attempt_id=? "
@@ -874,9 +886,7 @@ def _question_rows(
             ).fetchone()
             is not None
         ):
-            raise IntegrityError(
-                "Gemini Decisions rejection differs from the result links"
-            )
+            raise IntegrityError("Decisions rejection differs from the result links")
         maximum = repository.connection.execute(
             "SELECT max(result_seq) FROM results WHERE run_id=? AND attempt_id=?",
             (manifest.run_id, physical.identity.attempt_id),
