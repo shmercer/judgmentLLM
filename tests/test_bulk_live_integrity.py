@@ -227,6 +227,7 @@ def _damage_row(
         ("count", "journal counts differ"),
         ("size", "duplicated or oversized"),
         ("reference", "reference differs"),
+        ("reference-length", "retained input differs from its committed byte length"),
         ("binding", "differs from the sealed submission"),
         ("owner", "lacks its owned debit transaction"),
     ],
@@ -261,9 +262,11 @@ async def test_reopen_rejects_corrupt_reservation_journal(
                 "UPDATE artifacts SET byte_length=? WHERE sha256=?",
                 (1_048_577, artifact.sha256),
             )
-        elif damage == "reference":
+        elif damage in ("reference", "reference-length"):
             reference.unlink()
-            reference.write_bytes(raw + b"\n")
+            reference.write_bytes(
+                raw[:-1] + b" " if damage == "reference" else raw + b"\n"
+            )
         elif damage == "binding":
             receipt = BulkReservation.model_validate_json(raw)
             new_receipt = BulkReservation.model_validate(
