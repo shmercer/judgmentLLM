@@ -26,6 +26,7 @@ from judgmentllm.config import (
 from judgmentllm.decisions.records import (
     GEMINI_DECISIONS_ROUTE,
     TYPESAFE_ROUTE,
+    DecisionsPreparationBindingV1,
     GeminiDecisionsContextV1,
     PairPresentationInputV1,
     PreparedPairPresentationV1,
@@ -658,6 +659,10 @@ class DecisionsPreparedRun(PreparedRun):
             pass
 
 
+class PreparationBindingMismatch(PreparationError):
+    """The captured configuration does not satisfy the caller's expectations."""
+
+
 def prepare_decisions_run(
     spec_or_path: RunSpecV4 | str | Path,
     *,
@@ -667,6 +672,7 @@ def prepare_decisions_run(
     context: DecisionsContext | None = None,
     bound_start: bool = False,
     preparation_identity: str | None = None,
+    expected_binding: DecisionsPreparationBindingV1 | None = None,
 ) -> DecisionsPreparedRun:
     from judgmentllm.preparation import (
         _checkpoint,  # pyright: ignore[reportPrivateUsage]
@@ -675,6 +681,12 @@ def prepare_decisions_run(
     )
     from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
 
+    if expected_binding is not None:
+        if not bound_start or isinstance(spec_or_path, RunSpecV4):
+            raise PreparationError(
+                "preparation binding requires bound file preparation"
+            )
+        expected_binding = _revalidate_record(expected_binding)
     if preparation_identity is not None:
         if not bound_start:
             raise PreparationError(
@@ -683,7 +695,8 @@ def prepare_decisions_run(
         require_preparation_identity(
             Path(store).resolve(), run_id, preparation_identity
         )
-    _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
+    if expected_binding is None:
+        _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
     # Direct preparation historically initialized the registry before validation.
     repository = None if bound_start else Repository(store)
     prepared: DecisionsPreparedRun | None = None
@@ -693,11 +706,25 @@ def prepare_decisions_run(
             if isinstance(spec_or_path, RunSpecV4)
             else Path(spec_or_path).resolve()
         )
-        initial = _memory_source(origin) if origin else None
+        # Retain the unguarded pre-discovery check. Guarded preparation binds
+        # the root bytes read by the loader below.
+        initial_root = (
+            _memory_source(origin)[1:]
+            if origin is not None and expected_binding is None
+            else None
+        )
         discovered: dict[str, tuple[FileSignature, str]] = {}
 
         def discover(path: Path) -> object:
+            if not discovered and path != origin:
+                raise PreparationError("configuration path changed during discovery")
             content, generation, digest = _memory_source(path)
+            if (
+                not discovered
+                and expected_binding is not None
+                and digest != expected_binding.config_sha256
+            ):
+                raise PreparationBindingMismatch("configuration SHA-256 differs")
             first = discovered.setdefault(str(path), (generation, digest))
             if first != (generation, digest):
                 raise PreparationError("source changed during initial discovery")
@@ -712,6 +739,12 @@ def prepare_decisions_run(
             raise PreparationError("Decisions preparation requires RunSpec V4")
         _verify_bulk_policy(spec)
         route = spec.provider, spec.endpoint
+        # The loader parsed the same captured bytes whose digest was checked.
+        # The builder checks this discovery record again before sealing.
+        if expected_binding is not None:
+            if route != (expected_binding.provider, expected_binding.endpoint):
+                raise PreparationBindingMismatch("provider or endpoint differs")
+            _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
         if bound_start:
             explicit_single_rubric = (
                 spec.task_kind == "rubric"
@@ -824,11 +857,9 @@ def prepare_decisions_run(
                 record_reader=read_record,
             )
             builder.discovered = discovered
-            if initial is not None:
-                builder.initial_root = initial[1], initial[2]
-                spec = _load_run_spec(
-                    cast(Path, origin), document_reader=builder.document
-                )
+            if origin is not None:
+                builder.initial_root = initial_root or discovered[str(origin)]
+                spec = _load_run_spec(origin, document_reader=builder.document)
                 assert isinstance(spec, RunSpecV4)
                 for frozen in builder.sources:
                     builder.register(frozen)

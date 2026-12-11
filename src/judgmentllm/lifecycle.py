@@ -52,6 +52,7 @@ from judgmentllm.decisions.provenance import (
 from judgmentllm.decisions.records import (
     GEMINI_DECISIONS_ROUTE,
     TYPESAFE_ROUTE,
+    DecisionsPreparationBindingV1,
     GeminiDecisionsContextV1,
     TypeSafeDecisionsContextV1,
 )
@@ -871,12 +872,19 @@ def estimate_run(
     spec_or_path: RunSpecification | str | Path,
     *,
     capabilities: CapabilityProfile | None = None,
+    include_preparation_binding: bool = False,
 ) -> ExecutionPlan | DecisionsExecutionPlanV1:
     """Prepare once privately and derive exact counts without a task product."""
     from judgmentllm.cache_advisory import cache_advisory_report
 
     with _errors():
         spec = _checked_spec(spec_or_path)
+        if include_preparation_binding and (
+            not isinstance(spec_or_path, (str, Path)) or not isinstance(spec, RunSpecV4)
+        ):
+            raise LifecycleError(
+                "validation", "a preparation binding requires a RunSpec V4 file"
+            )
         _require_presentation(spec)
         profile = _profile(spec, capabilities)
         with (
@@ -891,6 +899,23 @@ def estimate_run(
             ) as prepared,
         ):
             manifest = prepared.manifest
+            binding = None
+            if include_preparation_binding:
+                configuration = next(
+                    (s for s in manifest.sources if s.role == "configuration"), None
+                )
+                if (
+                    not isinstance(manifest, ExecutableRunManifestV8)
+                    or configuration is None
+                ):
+                    raise LifecycleError(
+                        "validation", "a preparation binding requires a RunSpec V4 file"
+                    )
+                binding = DecisionsPreparationBindingV1(
+                    provider=prepared.spec.provider,
+                    endpoint=prepared.spec.endpoint,
+                    config_sha256=configuration.raw_sha256,
+                )
             responses = sum(
                 s.record_count for s in manifest.sources if s.role == "response"
             )
@@ -903,7 +928,8 @@ def estimate_run(
                     )
 
                     return GeminiDecisionsExecutionPlanV3(
-                        task_kind=spec.task_kind,
+                        preparation_binding=binding,
+                        task_kind=manifest.task_kind,
                         response_count=responses,
                         pair_count=pairs,
                         source_count=len(manifest.sources),
@@ -924,7 +950,8 @@ def estimate_run(
                     )
                 if isinstance(manifest, ExecutableRunManifestV10):
                     return TypeSafeDecisionsExecutionPlanV2(
-                        task_kind=spec.task_kind,
+                        preparation_binding=binding,
+                        task_kind=manifest.task_kind,
                         response_count=responses,
                         pair_count=pairs,
                         source_count=len(manifest.sources),
@@ -934,7 +961,8 @@ def estimate_run(
                         limits=manifest.limits,
                     )
                 return DecisionsExecutionPlanV1(
-                    task_kind=spec.task_kind,
+                    preparation_binding=binding,
+                    task_kind=manifest.task_kind,
                     response_count=responses,
                     pair_count=pairs,
                     source_count=len(manifest.sources),
@@ -1390,19 +1418,30 @@ def prepare_grouped_decisions(
     run_id: str,
     store: str | Path,
     preparation_identity: str | None = None,
+    expected_binding: DecisionsPreparationBindingV1 | None = None,
 ) -> RunStatus:
     """Seal an eligible V4 Decisions rubric or grouped comparative run locally."""
-    from judgmentllm.preparation.decisions import prepare_decisions_run
+    from judgmentllm.preparation.decisions import (
+        PreparationBindingMismatch,
+        prepare_decisions_run,
+    )
 
     root = Path(store).resolve()
     with _errors(run_id, root):
-        with prepare_decisions_run(
-            config,
-            store=root,
-            run_id=run_id,
-            bound_start=True,
-            preparation_identity=preparation_identity,
-        ) as prepared:
+        try:
+            prepared = prepare_decisions_run(
+                config,
+                store=root,
+                run_id=run_id,
+                bound_start=True,
+                preparation_identity=preparation_identity,
+                expected_binding=expected_binding,
+            )
+        except PreparationBindingMismatch as error:
+            raise LifecycleError(
+                "validation", f"{error} from the expected preparation binding"
+            ) from None
+        with prepared:
             seal = prepared.manifest_sha256
         status = get_run(run_id, store=root)
         if (

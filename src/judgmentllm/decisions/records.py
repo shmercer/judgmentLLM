@@ -10,15 +10,40 @@ from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from judgmentllm.decisions._base import DecisionsModel
 from judgmentllm.google_sdk import GOOGLE_SDK_RUNTIME
 from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
-from judgmentllm.models import ID, PairTask, PairwiseCriterion, ResolvedLevel, Trait
+from judgmentllm.models import (
+    ID,
+    PairTask,
+    PairwiseCriterion,
+    ResolvedLevel,
+    StrictModel,
+    Trait,
+)
 from judgmentllm.persistence.models import SHA256
 from judgmentllm.persistence.sources import PairStructure
 from judgmentllm.planning import stable_id
+
+
+class DecisionsPreparationBindingV1(StrictModel):
+    """Expected route and SHA-256 of the exact root configuration bytes."""
+
+    model_config = ConfigDict(frozen=True)
+
+    binding_version: Literal[1] = 1
+    provider: ID
+    endpoint: ID
+    config_sha256: SHA256
+
+    @field_validator("binding_version", mode="before")
+    @classmethod
+    def exact_version(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("binding_version must be integer 1")
+        return value
 
 
 class PresentationMemberV1(DecisionsModel):
