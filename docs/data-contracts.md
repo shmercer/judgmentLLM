@@ -1567,9 +1567,11 @@ audit 3 use the original operation and keyed member evidence.
 [Ordinary Sonnet scope](native-batch.md#ordinary-sonnet-submission-and-collection)
 
 Manifest 14 records `native_comparative: true` for the exact Haiku and Sonnet
-offline comparative scope. The field is omitted on text and rubric seals.
-The standard prepared occurrence crosswalk and schema-1 winner, probability
-and confidence fields apply to the keyed comparative outcomes.
+native comparative scope. The field is omitted on text and rubric seals.
+The bounded ordinary comparative path reuses the same typed create receipt,
+prepared occurrence crosswalk and schema-1 outcomes. Only the winner is
+supplied by the native schema. Probability and confidence fields stay null.
+[Ordinary comparative scope](native-batch.md#ordinary-comparative-submission-and-collection)
 
 Gemini Developer Batch manifests 15 and 16 record `native_comparative: true`
 for the exact offline comparative scope. The field is omitted on text and

@@ -1099,6 +1099,17 @@ The joins preserve leading-zero IDs, explicit winners, missing probabilities
 and confidence, and unsuccessful attempts with missing scores.
 [Comparative fixture](../tests/test_anthropic_comparative_batch_cli.py)
 
+The ordinary public comparative fixture uses separate CLI processes on
+both exact Messages models with a configured synthetic key. With a
+non-editable wheel, it pins the installed reader and reopens named partial
+and final cuts with `batch result-cut`. R/jsonlite joins the verified
+crosswalk, canonical JSONL, R CSV and member usage by their original IDs.
+The R CSV supplies presented `ID1` and `ID2` and the observed `better_id`
+for `pairwiseLLM::build_bt_data()`. Keep the cut and crosswalk alongside
+that derived table. Installed public R adoption and live qualification
+have separate acceptance gates.
+[Ordinary comparative fixture](../tests/test_anthropic_ordinary_comparative_batch.py)
+
 ## Gemini Developer Batch synthetic acceptance
 
 The installed CLI/R lifecycle check includes grouped full-capture and

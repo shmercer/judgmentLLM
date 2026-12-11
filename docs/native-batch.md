@@ -475,9 +475,10 @@ retain their original scope of omitted reasoning and native output ordered
 together. [Anthropic Batch reasoning](reasoning-controls.md#anthropic-messages-native-batch-preparation-114-112)
 
 Public remote controls are available for the
-[ordinary Haiku scope](#ordinary-haiku-submission-and-collection) and the
-[ordinary Sonnet rubric scope](#ordinary-sonnet-submission-and-collection). Other V14
-scopes support local preparation, status, stop and exports.
+[ordinary Haiku rubric scope](#ordinary-haiku-submission-and-collection),
+[ordinary Sonnet rubric scope](#ordinary-sonnet-submission-and-collection) and
+[ordinary comparative scope](#ordinary-comparative-submission-and-collection).
+Other V14 scopes support local preparation, status, stop and exports.
 Both V14 resume entry points inspect the registry without changing its files,
 including when the original SHM is absent. Dispatch checks the registry's
 immutable provider identity against a private snapshot that can tolerate an
@@ -532,8 +533,7 @@ usage locally before the stream reopens. Cursor advancement still requires
 the stream. Older unfinished comparative prefixes containing a dispute fail
 closed on replay because they lack that commitment. The committed prefix
 remains available for audit.
-Public remote controls return `unsupported_capability`.
-[Installed CLI and R checks](../tests/test_anthropic_comparative_batch_cli.py)
+[Private installed CLI and R checks](../tests/test_anthropic_comparative_batch_cli.py)
 
 ### Submission, cancellation and recovery
 
@@ -649,7 +649,7 @@ and reasoning controls. The sealed body preserves requested values and omissions
 When reopening a full-capture seal, the original retained prompt preserves the
 order of keys in exemplar mappings.
 The exact V14 Messages endpoint, Standard-only wire tier, SDK and API versions
-apply. Comparative and text-schema preparations stay local.
+apply. Text-schema preparations stay local.
 
 Submit, status refresh, collect and resume use the same create, receipt, key
 and invocation bounds as [ordinary Haiku](#ordinary-haiku-submission-and-collection).
@@ -666,6 +666,35 @@ and a 2,048-token cap. It checks the bytes of the forwarded prompt and schema,
 the original receipt and the keyed scores and usage after collection resumes.
 Provider serving, returned explanation order and billing require separate live
 evidence. [Installed CLI and R checks](../tests/test_anthropic_ordinary_sonnet_batch.py)
+
+### Ordinary comparative submission and collection
+
+The ordinary path admits one original V14 native comparative shard on
+`claude-haiku-5-5` or `claude-sonnet-5-5`. Prepare independent forced choices
+with the [native winner schema](#anthropic-messages-native-comparative-preparation),
+cache off and an explicit output cap of at most 2,048 tokens per member. The
+shard must contain 1–27 members and at most 100,000 request bytes. The member
+limit covers the 13 archived criteria in both orientations plus one repeat.
+The request preserves omitted reasoning and the validated explicit effort
+and adaptive settings exactly as sealed.
+
+One explicit submit checks the original config and sources before resolving
+the workspace-scoped `ANTHROPIC_API_KEY`. It uses the same atomic sender
+binding, create journal and committed acknowledgment as the
+[ordinary Haiku rubric path](#ordinary-haiku-submission-and-collection).
+Repeating submit can return the original receipt from the store. With no
+committed acknowledgment, acceptance stays unresolved. Refresh, collect and
+resume use the original key and the pinned job and source, with the same
+invocation, record and source limits as the ordinary rubric paths. Remote
+cancel, scientific retry and frozen-snapshot execution are outside this scope.
+
+Collection uses the comparative model, member and Messages response-ID bindings
+described above. It retains the established usage and result evidence once
+per accepted physical member. Use a named audit and its file-backed crosswalk
+to verify a partial or settled result cut. Serving, account eligibility and
+billing still require separate qualification.
+[CLI lifecycle](cli-spec.md#ordinary-anthropic-comparative-messages-batch) ·
+[Installed CLI and R checks](../tests/test_anthropic_ordinary_comparative_batch.py)
 
 ### Haiku local keyring approval fixture
 

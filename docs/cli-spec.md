@@ -1573,6 +1573,34 @@ partial completion. `batch collect --wait --progress-jsonl --json` writes
 progress to stderr and the single outcome envelope to stdout.
 [Route and invocation limits](native-batch.md#ordinary-sonnet-submission-and-collection)
 
+## Ordinary Anthropic comparative Messages Batch
+
+Use a V3 native comparative configuration for `claude-haiku-5-5` or
+`claude-sonnet-5-5` with the
+[original criteria and bounded settings](native-batch.md#ordinary-comparative-submission-and-collection).
+Keep the original config, inputs and store. Configure the workspace-scoped
+`ANTHROPIC_API_KEY` in the process environment.
+
+```console
+judgmentllm batch prepare --config FILE --run ID --store STORE --json
+judgmentllm batch submit --run ID --store STORE --json
+judgmentllm batch status --run ID --store STORE --refresh --json
+judgmentllm batch collect --run ID --store STORE --json
+judgmentllm batch resume --run ID --store STORE --json
+```
+
+Save `data.create_receipt` and `data.source_manifest_sha256` from submit.
+On exit 3, resume the original run and job. If acceptance is uncertain
+and the acknowledgment was never committed, subsequent controls leave the
+create unresolved. The original credential is required for remote reads.
+Plain status and preparation crosswalks are offline.
+
+Use `results provenance` to publish a named audit, then export its crosswalk
+with `batch crosswalk --file --bundle-id BUNDLE_ID`. Open that immutable cut
+using the installed [result-cut verifier](#verify-a-comparative-batch-result-cut).
+The audit companions contain the original occurrences and attempts, observed
+winners, and per-member usage. A partial cut retains its original watermark.
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission

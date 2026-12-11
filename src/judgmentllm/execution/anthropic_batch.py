@@ -30,6 +30,7 @@ from judgmentllm.anthropic_batch_transport import (
     SONNET_SENDER,
     batch_capabilities,
     batch_source_id,
+    is_native_comparative,
     require_anthropic_batch,
     require_sdk,
 )
@@ -1934,14 +1935,25 @@ def ordinary_batch_scope(
 ) -> OrdinaryBatchScope | None:
     settings = manifest.generation.settings
     if (
-        manifest.task_kind != "rubric"
-        or manifest.batch_shard_count != 1
+        manifest.batch_shard_count != 1
         or settings is None
         or settings.max_output_tokens is None
     ):
         return None
+    model = manifest.batch_context.model
+    if manifest.native_comparative:
+        # The original #39 witness covers 13 criteria in both orientations
+        # and one repeat. Keep this envelope separate from direct rubric.
+        if (
+            1 <= manifest.batch_member_count <= 27
+            and settings.max_output_tokens <= 2048
+        ):
+            return {"claude-haiku-5-5": _HAIKU, "claude-sonnet-5-5": _SONNET}.get(model)
+        return None
+    if manifest.task_kind != "rubric":
+        return None
     if (
-        manifest.batch_context.model == "claude-haiku-5-5"
+        model == "claude-haiku-5-5"
         and manifest.execution.grouping == "independent"
         and not manifest.execution.explanations
         and manifest.batch_member_count == 1
@@ -1950,7 +1962,7 @@ def ordinary_batch_scope(
     ):
         return _HAIKU
     if (
-        manifest.batch_context.model == "claude-sonnet-5-5"
+        model == "claude-sonnet-5-5"
         and 1 <= manifest.batch_member_count <= 128
         and settings.max_output_tokens <= 8192
     ):
@@ -2058,13 +2070,14 @@ async def control_ordinary_batch(
                         f"{scope.name} Batch originals differ from the seal"
                     )
                 frozen, _ = _restore_context(inspection, manifest, spec)
-                # The private study carrier and ordinary Haiku keep their
-                # existing restrictions on reasoning and explanation layout.
-                frozen = require_anthropic_batch(frozen, for_dispatch=scope == _HAIKU)
+                frozen = require_anthropic_batch(
+                    frozen,
+                    for_dispatch=scope == _HAIKU and not manifest.native_comparative,
+                )
                 if (frozen.model, frozen.task_kind) != (
                     manifest.batch_context.model,
-                    "rubric",
-                ):
+                    manifest.task_kind,
+                ) or is_native_comparative(frozen) != manifest.native_comparative:
                     raise IntegrityError(
                         "ordinary Anthropic Batch specification differs from its seal"
                     )

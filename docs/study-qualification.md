@@ -297,11 +297,13 @@ admission change and separate exact-job operational authorization and live
 qualification remain open.
 [OpenAI comparative Batch scope](native-batch.md#receipt-backed-comparative-collection)
 
-The Anthropic Messages slice for #159 checks the same archived #39 comparison
-scope on Haiku 5.5 and Sonnet 5.5 through installed offline preparation and the
-sealed synthetic study fixture. It retains the original job and member
-identities across collection and resumes. Public remote controls remain gated.
-[Anthropic comparative Batch scope](native-batch.md#anthropic-messages-native-comparative-preparation)
+The Anthropic Messages slice for #159 adds bounded ordinary comparative
+submission and receipt-backed reads on Haiku 5.5 and Sonnet 5.5. Installed
+synthetic checks use an original #39 criterion with original, reversed
+and repeated occurrences. The original job receipt and named audit cut
+bind the results for R consumption. Independent review, installed public R
+adoption and actual provider qualification remain separate.
+[Anthropic comparative Batch scope](native-batch.md#ordinary-comparative-submission-and-collection)
 
 Gemini Developer GenerateContent can prepare the original #39 comparisons
 offline for `gemini-3.5-flash-lite` and `gemini-3.8-flash`. The installed
@@ -312,8 +314,9 @@ scope has no keyring or remote operation admission.
 
 OpenAI has scoped offline Batch compilers for strict native output and explicit
 caching on the exact Responses study models. Anthropic V14 prepares native
-rubric output for `claude-haiku-5-5` and `claude-sonnet-5-5` and keeps public
-remote controls disabled. See the native Batch route notes for Gemini
+rubric output for `claude-haiku-5-5` and `claude-sonnet-5-5` with the
+[bounded public controls](native-batch.md#anthropic-messages-batch-m5-pr4).
+See the native Batch route notes for Gemini
 Developer. The current Batch contexts bind a single model. Each frozen model
 context needs its own qualification. The installed-CLI parity fixture added
 by #117 covers synthetic generative live and managed bulk-live with text

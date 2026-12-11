@@ -233,12 +233,15 @@ def test_ordinary_sonnet_exports_in_r(
     assert process.returncode == 0, process.stderr
 
 
-@pytest.mark.parametrize("scope_kind", ["text", "comparative", "other_model"])
+@pytest.mark.parametrize("scope_kind", ["text", "over_cap_comparative", "other_model"])
 def test_ordinary_sonnet_rejects_unsupported_scope_before_dispatch(
     tmp_path: Path, scope_kind: str
 ) -> None:
-    spec = study_spec(SONNET) if scope_kind == "comparative" else independent_spec()
-    if scope_kind != "comparative":
+    if scope_kind == "over_cap_comparative":
+        spec = study_spec(SONNET)
+        spec["generation"]["max_output_tokens"] = 2049
+    else:
+        spec = independent_spec()
         spec["prompt"].update(structured_output="text", native_mechanism=None)
     if scope_kind == "other_model":
         spec["model"] = "claude-sonnet-4-6"
