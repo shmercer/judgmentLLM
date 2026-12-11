@@ -20,7 +20,7 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, Protocol, TypeVar
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from judgmentllm._auth import _resolve_credentials  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.anthropic_batch_transport import (
@@ -36,6 +36,8 @@ from judgmentllm.anthropic_batch_transport import (
 from judgmentllm.batch_models import (
     AnthropicBatchAdmissionV1,
     AnthropicBatchCancelObservedV1,
+    AnthropicBatchCreateIdentityV1,
+    AnthropicBatchCreateProofV1,
     AnthropicBatchCreateReceiptV1,
     AnthropicBatchHTTPDiagnosticV1,
     AnthropicBatchInterruption,
@@ -259,6 +261,7 @@ class AnthropicBatchSession(BatchSession):
         _reserved_ownership: _FixtureOwnership | None = None,
         _study_submit_carrier: str | None = None,
         _ordinary_scope: OrdinaryBatchScope | None = None,
+        _expected_create: AnthropicBatchCreateIdentityV1 | None = None,
     ):
         if not isinstance(adapter, AnthropicBatchAdapter):
             raise IntegrityError("Anthropic Batch session requires its route adapter")
@@ -280,6 +283,7 @@ class AnthropicBatchSession(BatchSession):
             self.adapter.cancel_job = self.cancel_job
             self._study_submit_carrier = _study_submit_carrier
             self._ordinary_scope = _ordinary_scope
+            self._expected_create = _expected_create
             self.ordinary_sender: BatchCredentialSenderV1 | None = None
             self.selection_pending = False
             self.collection_budget_unfit = False
@@ -561,6 +565,16 @@ class AnthropicBatchSession(BatchSession):
             or self._job_is_shared(shard.shard_id, receipt.remote_id)
         ):
             raise IntegrityError("Anthropic Batch job differs from the accepted create")
+        if self._expected_create is not None and self._expected_create != (
+            AnthropicBatchCreateIdentityV1(
+                run_id=self.run_id,
+                source_manifest_sha256=self.manifest_sha256,
+                shard_id=shard.shard_id,
+                submission_id=submission.submission_id,
+                create_receipt=receipt,
+            )
+        ):
+            raise _create_proof_mismatch()
         return AcceptedJob(
             submission.submission_id,
             receipt.remote_id,
@@ -573,6 +587,13 @@ class AnthropicBatchSession(BatchSession):
         if submission is None or submission.remote_id != intent.remote_id:
             raise IntegrityError("Anthropic Batch cancel differs from accepted job")
         return self._job(self._shard(intent.shard_id), submission)[0]
+
+    def verify_expected_create(self, shard: BatchShardV1) -> None:
+        if self._expected_create is not None:
+            submission = self.accepted_submission(shard.shard_id)
+            if submission is None:
+                raise _create_proof_mismatch()
+            self._job(shard, submission)
 
     async def reconcile_operation(self, intent: BatchOperationIntentV1) -> None:
         if intent.kind != "cancel":
@@ -1927,6 +1948,7 @@ class BoundBatchOutcome:
     selection_pending: bool = False
     collection_budget_unfit: bool = False
     create_receipt: AnthropicBatchCreateReceiptV1 | None = None
+    create_proof_sha256: str | None = None
 
 
 def ordinary_batch_scope(
@@ -1958,6 +1980,133 @@ def ordinary_batch_scope(
     return None
 
 
+def _has_other_carrier(store: ArtifactStore) -> bool:
+    return any(
+        store.reference_path(name).exists()
+        for name in (APPROVAL_REFERENCE, _FIXTURE_BINDING, _STUDY_CREATE_BINDING)
+    )
+
+
+def _read_ordinary_create(
+    repository: ReadOnlyRepository,
+    manifest: ExecutableRunManifestV14,
+    seal: str,
+    scope: OrdinaryBatchScope,
+    adapter: AnthropicBatchAdapter,
+) -> tuple[
+    AnthropicBatchShardV1,
+    BatchCredentialSenderV1 | None,
+    _FixtureCreate | None,
+    AnthropicBatchCreateReceiptV1 | None,
+]:
+    run_id = manifest.run_id
+    shard, remote_id = _fixture_shard(repository, manifest)
+    if shard.input.byte_length > 100_000:
+        raise ValueError(f"ordinary {scope.name} Batch exceeds its request byte bound")
+    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    if store.reference_path(f"batch/{scope.sender_entity}.json").exists():
+        raise IntegrityError(
+            f"{scope.name} Batch sender predates atomic create binding"
+        )
+    sender = _ordinary_sender(repository, run_id, scope)
+    has_intent = (
+        repository.connection.execute(
+            "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1", (run_id,)
+        ).fetchone()
+        is not None
+    )
+    create = _fixture_create(
+        repository,
+        seal,
+        shard,
+        remote_id,
+        adapter,
+        waiting=has_intent,
+        bound=sender is not None,
+    )
+    receipt = _bound_ordinary_receipt(
+        repository, run_id, sender, create, adapter, scope
+    )
+    return shard, sender, create, receipt
+
+
+def _create_proof_mismatch() -> LifecycleError:
+    return LifecycleError(
+        "validation",
+        "Original Anthropic Batch create proof does not match",
+        reason="batch_create_proof_mismatch",
+    )
+
+
+def read_ordinary_create_proof(
+    repository: ReadOnlyRepository,
+    run_id: str,
+    seal: str,
+    expected_sha256: str | None,
+) -> AnthropicBatchCreateProofV1:
+    """Reuse ordinary create verification without reserving ownership or recovering."""
+    unresolved = AnthropicBatchCreateProofV1(
+        run_id=run_id, source_manifest_sha256=seal, state="unresolved"
+    )
+    mismatch = unresolved.model_copy(update={"state": "mismatch"})
+    require_storage(repository)
+    run = repository.get_run(run_id)
+    if run.provider != "anthropic":
+        raise LifecycleError(
+            "unsupported_capability", "Create proof requires ordinary Anthropic Batch"
+        )
+    if run.manifest_sha256 != seal:
+        return mismatch
+    try:
+        manifest = _load_manifest(
+            repository, run_id, unsealed=False, registered_manifest=True
+        )
+        scope = (
+            ordinary_batch_scope(manifest)
+            if isinstance(manifest, ExecutableRunManifestV14)
+            else None
+        )
+        store = ArtifactStore(repository.run_directory(run_id), create=False)
+        if (
+            not isinstance(manifest, ExecutableRunManifestV14)
+            or scope is None
+            or _has_other_carrier(store)
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Create proof requires ordinary Anthropic Batch",
+            )
+        shard, _, create, receipt = _read_ordinary_create(
+            repository,
+            manifest,
+            seal,
+            scope,
+            AnthropicBatchAdapter(manifest.batch_context),
+        )
+    except (IntegrityError, NotFoundError, ValidationError, BatchEvidenceWithheld):
+        return mismatch
+    if receipt is None:
+        return unresolved
+    assert create is not None
+    acceptance = AnthropicBatchCreateIdentityV1(
+        run_id=run_id,
+        source_manifest_sha256=seal,
+        shard_id=shard.shard_id,
+        submission_id=create.intent.instance_id,
+        create_receipt=receipt,
+    )
+    commitment = acceptance.sha256
+    if expected_sha256 is not None and commitment != expected_sha256:
+        return mismatch
+    return AnthropicBatchCreateProofV1(
+        run_id=run_id,
+        source_manifest_sha256=seal,
+        state="accepted",
+        acceptance=acceptance,
+        create_proof_sha256=commitment,
+    )
+
+
 async def control_ordinary_batch(
     action: Literal["submit", "poll", "collect", "wait", "resume", "cancel", "stop"],
     run_id: str,
@@ -1968,9 +2117,11 @@ async def control_ordinary_batch(
     spec: RunSpecification | None,
     unsupported_controls: bool,
     fault: Fault | None,
+    expected_create_proof_sha256: str | None = None,
 ) -> BoundBatchOutcome | None:
     """Send one explicit original create or read that same job and no others."""
     ownership = None
+    verified_create_proof_sha256 = None
     submitting = action == "submit"
     try:
         inspection = ReadOnlyRepository(
@@ -1982,14 +2133,7 @@ async def control_ordinary_batch(
             manifest = _carrier_manifest(inspection, run_id)
             seal = inspection.get_manifest(run_id).artifact.sha256
             store = ArtifactStore(inspection.run_directory(run_id), create=False)
-            if any(
-                store.reference_path(name).exists()
-                for name in (
-                    APPROVAL_REFERENCE,
-                    _FIXTURE_BINDING,
-                    _STUDY_CREATE_BINDING,
-                )
-            ):
+            if _has_other_carrier(store):
                 return None  # The existing carrier still owns this run.
             if ordinary_batch_scope(manifest) != scope:
                 raise IntegrityError(f"ordinary {scope.name} Batch scope changed")
@@ -2008,35 +2152,33 @@ async def control_ordinary_batch(
                 raise ValueError(
                     f"ordinary {scope.name} Batch exceeds its invocation bounds"
                 )
-            shard, remote_id = _fixture_shard(inspection, manifest)
-            if shard.input.byte_length > 100_000:
-                raise ValueError(
-                    f"ordinary {scope.name} Batch exceeds its request byte bound"
-                )
-            if store.reference_path(f"batch/{scope.sender_entity}.json").exists():
-                raise IntegrityError(
-                    f"{scope.name} Batch sender predates atomic create binding"
-                )
-            sender = _ordinary_sender(inspection, run_id, scope)
-            has_intent = (
-                inspection.connection.execute(
-                    "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1", (run_id,)
-                ).fetchone()
-                is not None
-            )
             adapter = AnthropicBatchAdapter(manifest.batch_context)
-            create = _fixture_create(
-                inspection,
-                seal,
-                shard,
-                remote_id,
-                adapter,
-                waiting=has_intent,
-                bound=sender is not None,
-            )
-            receipt = _bound_ordinary_receipt(
-                inspection, run_id, sender, create, adapter, scope
-            )
+            try:
+                shard, sender, create, receipt = _read_ordinary_create(
+                    inspection, manifest, seal, scope, adapter
+                )
+            except (
+                IntegrityError,
+                NotFoundError,
+                ValidationError,
+                BatchEvidenceWithheld,
+            ):
+                if expected_create_proof_sha256 is not None:
+                    raise _create_proof_mismatch() from None
+                raise
+            expected_create = None
+            if expected_create_proof_sha256 is not None:
+                if receipt is None or create is None:
+                    raise _create_proof_mismatch()
+                expected_create = AnthropicBatchCreateIdentityV1(
+                    run_id=run_id,
+                    source_manifest_sha256=seal,
+                    shard_id=shard.shard_id,
+                    submission_id=create.intent.instance_id,
+                    create_receipt=receipt,
+                )
+                if expected_create.sha256 != expected_create_proof_sha256:
+                    raise _create_proof_mismatch()
             scheduled = budget.scheduled
             if (
                 scheduled is not None
@@ -2124,6 +2266,7 @@ async def control_ordinary_batch(
             fault,
             _reserved_ownership=ownership,
             _ordinary_scope=scope,
+            _expected_create=expected_create,
         )
         with session:
             try:
@@ -2153,6 +2296,8 @@ async def control_ordinary_batch(
                     session.accept_receipt(create.intent, receipt)
                 if submitting:
                     return BoundBatchOutcome("ok", create_receipt=receipt)
+                session.verify_expected_create(shard)
+                verified_create_proof_sha256 = expected_create_proof_sha256
                 outcome: Literal["ok", "partial", "error"] = "ok"
                 if action == "poll":
                     await session.poll()
@@ -2168,7 +2313,10 @@ async def control_ordinary_batch(
                 if outcome != "partial":
                     session.finish()
                 return BoundBatchOutcome(
-                    outcome, session.selection_pending, session.collection_budget_unfit
+                    outcome,
+                    session.selection_pending,
+                    session.collection_budget_unfit,
+                    create_proof_sha256=verified_create_proof_sha256,
                 )
             except asyncio.CancelledError as error:
                 budget.latch_wait_cancellation(error)
@@ -2178,7 +2326,9 @@ async def control_ordinary_batch(
     except (BatchEvidenceWithheld, BudgetExhausted, TimeoutError, OSError):
         if budget.scheduled is not None:
             budget.scheduled.interrupted = True
-        return BoundBatchOutcome("partial")
+        return BoundBatchOutcome(
+            "partial", create_proof_sha256=verified_create_proof_sha256
+        )
     finally:
         if ownership is not None:
             ownership.release()

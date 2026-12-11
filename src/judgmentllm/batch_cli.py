@@ -27,6 +27,7 @@ from judgmentllm.native_batch import (
     cancel_batch,
     collect_batch,
     export_batch_crosswalk,
+    get_batch_create_proof,
     get_batch_crosswalk,
     get_batch_result_cut,
     get_batch_status,
@@ -47,6 +48,27 @@ def register_commands(app: typer.Typer) -> None:
         cls=LifecycleGroup, help="Offline native batch preparation and durable control."
     )
     app.add_typer(group, name="batch")
+
+    @group.command("create-proof")
+    def create_proof(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option("--store")],
+        manifest_sha256: Annotated[str, typer.Option(help="Exact preparation seal.")],
+        expected_create_proof_sha256: Annotated[
+            str | None, typer.Option(help="Verify this saved create proof commitment.")
+        ] = None,
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Verify the original ordinary Anthropic Batch create receipt offline."""
+        perform(
+            lambda: get_batch_create_proof(
+                run,
+                store=store,
+                manifest_sha256=manifest_sha256,
+                expected_create_proof_sha256=expected_create_proof_sha256,
+            ),
+            inspect_on_error=False,
+        )
 
     @group.command("crosswalk")
     def crosswalk(
@@ -377,11 +399,22 @@ def register_commands(app: typer.Typer) -> None:
                 help="Stream bounded Batch progress on POSIX stderr (collect --json only).",
             ),
         ] = False,
+        expected_create_proof_sha256: Annotated[
+            str | None,
+            typer.Option(help="Bind collection to the saved Anthropic create proof."),
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if expected_create_proof_sha256 is not None and name not in (
+                "collect",
+                "resume",
+            ):
+                raise LifecycleError(
+                    "validation", "Create proof requires batch collect or resume"
+                )
             if name != "submit" and any(
                 value is not None
                 for value in (max_members, max_input_bytes, max_output_tokens)
@@ -491,6 +524,7 @@ def register_commands(app: typer.Typer) -> None:
                 if _mock_supplied(ctx)
                 else None,
                 options=options,
+                expected_create_proof_sha256=expected_create_proof_sha256,
                 retry=retry,
                 gemini_keyring_seal=gemini_keyring_seal,
                 anthropic_study_seal=anthropic_study_seal,
@@ -523,7 +557,11 @@ def register_commands(app: typer.Typer) -> None:
             }[str(name)]
             return function(run, **arguments)
 
-        perform(run_control, processing=True)
+        perform(
+            run_control,
+            processing=True,
+            inspect_on_error=expected_create_proof_sha256 is None,
+        )
 
     for name in ("submit", "status", "collect", "resume", "cancel"):
         group.command(name)(control)

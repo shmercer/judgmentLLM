@@ -15,7 +15,12 @@ import httpx2
 
 import judgmentllm
 from judgmentllm import _gemini_batch_keyring, native_batch
-from judgmentllm.execution import _anthropic_batch_admission
+from judgmentllm.batch_models import (
+    AnthropicBatchCreateReceiptV1,
+    BatchOperationIntentV1,
+    BatchOperationReceiptV1,
+)
+from judgmentllm.execution import _anthropic_batch_admission, anthropic_batch
 from judgmentllm.execution._anthropic_batch_admission import (
     HaikuStudyKeyringPolicyV1,
     StudyBatchFixtureAdmission,
@@ -161,6 +166,17 @@ def ordinary_transport(*, retries: int, trust_env: bool) -> httpx2.MockTransport
     return httpx2.MockTransport(ordinary_forward)
 
 
+original_operation_receipt = AnthropicBatchSession.operation_receipt
+
+
+def drift_create_proof_job(
+    session: AnthropicBatchSession, intent: BatchOperationIntentV1
+) -> BatchOperationReceiptV1 | None:
+    receipt = original_operation_receipt(session, intent)
+    assert isinstance(receipt, AnthropicBatchCreateReceiptV1)
+    return receipt.model_copy(update={"expires_at": "2030-01-03T00:00:00Z"})
+
+
 sys.addaudithook(audit)
 with ExitStack() as stack:
     ordinary = mode in ("ordinary", "ordinary-replaced")
@@ -197,6 +213,17 @@ with ExitStack() as stack:
         patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
     )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if fault == "forbid_ordinary_auth":
+        stack.enter_context(
+            patch.object(anthropic_batch, "_resolve_credentials", forbidden)
+        )
+        stack.enter_context(patch.object(anthropic_batch, "require_sdk", forbidden))
+    if fault == "drift_create_proof_job":
+        stack.enter_context(
+            patch.object(
+                AnthropicBatchSession, "operation_receipt", drift_create_proof_job
+            )
+        )
     if fault == "elapsed_preflight":
         stack.enter_context(
             patch.object(native_batch, "resolve_run", resolve_after_elapsed)

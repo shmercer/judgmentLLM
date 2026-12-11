@@ -188,6 +188,8 @@ __all__ += [
 ]
 
 from judgmentllm.batch_models import (  # noqa: E402
+    AnthropicBatchCreateIdentityV1,
+    AnthropicBatchCreateProofV1,
     BatchControlOptionsV1,
     BatchLimitsV1,
     BatchMockOptions,
@@ -209,6 +211,7 @@ from judgmentllm.native_batch import (  # noqa: E402
     collect_batch,
     export_batch_crosswalk,
     export_batch_provenance,
+    get_batch_create_proof,
     get_batch_crosswalk,
     get_batch_result_cut,
     get_batch_status,
@@ -220,6 +223,8 @@ from judgmentllm.native_batch import (  # noqa: E402
 )
 
 __all__ += [
+    "AnthropicBatchCreateIdentityV1",
+    "AnthropicBatchCreateProofV1",
     "BatchControlOptionsV1",
     "BatchLimitsV1",
     "BatchMockOptions",
@@ -232,6 +237,7 @@ __all__ += [
     "submit_batch",
     "asubmit_batch",
     "get_batch_status",
+    "get_batch_create_proof",
     "get_batch_crosswalk",
     "get_batch_result_cut",
     "export_batch_crosswalk",

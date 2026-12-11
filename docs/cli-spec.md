@@ -1573,6 +1573,34 @@ partial completion. `batch collect --wait --progress-jsonl --json` writes
 progress to stderr and the single outcome envelope to stdout.
 [Route and invocation limits](native-batch.md#ordinary-sonnet-submission-and-collection)
 
+### Original Anthropic Batch create proof
+
+Use the original run ID, store and preparation seal for ordinary Haiku or
+Sonnet. Save `data.acceptance` and `data.create_proof_sha256` when
+`data.state` is `accepted`.
+
+```bash
+judgmentllm batch create-proof --run ID --store STORE --manifest-sha256 SEAL --json
+judgmentllm batch create-proof --run ID --store STORE --manifest-sha256 SEAL --expected-create-proof-sha256 PROOF --json
+judgmentllm batch collect --run ID --store STORE --expected-create-proof-sha256 PROOF --json
+```
+
+The read exits 0 with a versioned `accepted`, `unresolved` or `mismatch` state.
+It can verify a committed acknowledgment before acceptance appears in status,
+and works offline without credentials. The optional expected digest compares
+the accepted identity to a previously saved proof. Both `collect` (including
+`--wait`) and `resume` accept the same option. They reject an unverifiable
+commitment before credential lookup or provider reads and return exit 2 for a
+proof mismatch. A bound collection outcome echoes `data.create_proof_sha256`
+after checking the job it will use. Verify this echo before attaching a saved
+receipt to the outcome. A local interruption before the job check can return
+a partial outcome without an echo.
+
+Use `get_batch_create_proof()` for the offline Python read and
+`expected_create_proof_sha256` on the Python collection or resume functions.
+Use `results provenance --bundle-id` for an explicitly named audit cut.
+[Proof fields and commitment](data-contracts.md#original-anthropic-batch-create-proof-v1)
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission

@@ -1566,6 +1566,25 @@ audit 3 use the original operation and keyed member evidence.
 [Ordinary Haiku scope](native-batch.md#ordinary-haiku-submission-and-collection) ·
 [Ordinary Sonnet scope](native-batch.md#ordinary-sonnet-submission-and-collection)
 
+### Original Anthropic Batch create proof v1
+
+`batch create-proof --json` uses the CLI envelope's `run_id` and returns
+`proof_version: 1`, `source_manifest_sha256`, `state`, `acceptance` and
+`create_proof_sha256` in `data`. An accepted proof's `acceptance` contains
+`schema_version: 1`, the exact `run_id`, `source_manifest_sha256`, `shard_id`,
+`submission_id` and `create_receipt`. The typed original receipt contains the provider job ID in
+`remote_id` and the original creation and expiry timestamps. The submission ID
+is the receipt's operation instance ID.
+
+The commitment is the semantic SHA-256 of the acceptance object, using
+canonical JSON for `[1, "anthropic-batch-create-proof-v1", acceptance]`.
+It is stable across local projection, collection and audit publication.
+`unresolved` means the store has no verified committed acceptance.
+`mismatch` identifies a seal or expected commitment disagreement or
+inconsistent durable evidence. Both states return null for `acceptance` and
+`create_proof_sha256`. The optional collection echo uses the same field name.
+[CLI usage](cli-spec.md#original-anthropic-batch-create-proof)
+
 Manifest 14 records `native_comparative: true` for the exact Haiku and Sonnet
 offline comparative scope. The field is omitted on text and rubric seals.
 The standard prepared occurrence crosswalk and schema-1 winner, probability
