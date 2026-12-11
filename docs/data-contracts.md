@@ -36,8 +36,8 @@ trustworthiness of the executable requires separate evidence.
 
 ## Grouped Decisions bound preparation v1
 
-For a sealed grouped V4 Decisions rubric, explicit single-question OpenAI V4
-rubric, or grouped OpenAI V4 comparative preparation, CLI envelope 1 contains
+For a sealed grouped V4 Decisions rubric, explicit single-question OpenAI or
+Gemini V4 rubric, or grouped OpenAI V4 comparative preparation, CLI envelope 1 contains
 the caller's `run_id`, the resolved
 `artifacts.store`, and
 `data.preparation` with `preparation_version: 1` and
@@ -47,7 +47,10 @@ comparative runs it matches the occurrence bundle's `source_manifest_sha256`.
 Run status and submission certainty use their existing fields and semantics.
 For OpenAI rubric scoring in either grouping mode, start and resume can use the
 registry seal directly. If the caller supplies an expected seal to start, it
-must match the original.
+must match the original. For Gemini rubric scoring in either grouping mode,
+the caller must supply the original seal to `runs start` for execution and recovery.
+The V11 manifest, registry attempt identities and physical receipts use their
+existing encodings.
 
 Executable Decisions manifests 8–11 support an optional commitment to the resolved store path,
 the creation timestamp of the reserved run, and the device and file identifiers

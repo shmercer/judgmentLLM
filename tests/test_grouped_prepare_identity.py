@@ -168,20 +168,13 @@ def test_rubric_bound_start_keeps_unknown_acknowledgment_fenced(tmp_path: Path) 
     assert MockAcceptanceLedger(store / "mock-service.sqlite3").acceptance_count() == 0
 
 
-@pytest.mark.parametrize(
-    "provider,endpoint,model",
-    [
-        ("typesafe", "systemone", "jev-1.14.0"),
-        ("gemini", "decisions", "gemini-decision-1"),
-    ],
-)
-def test_other_production_rubric_proofs_remain_preparation_only(
-    tmp_path: Path, provider: str, endpoint: str, model: str
+def test_typesafe_production_rubric_proof_remains_preparation_only(
+    tmp_path: Path,
 ) -> None:
     original = native_spec(tmp_path, traits=2)
     spec = RunSpecV4.model_validate(
         original.model_dump(exclude_unset=True)
-        | {"provider": provider, "endpoint": endpoint, "model": model}
+        | {"provider": "typesafe", "endpoint": "systemone", "model": "jev-1.14.0"}
     )
     config = tmp_path / "scoring.json"
     config.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")

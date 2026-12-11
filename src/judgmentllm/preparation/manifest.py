@@ -827,11 +827,13 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
         if self.bound_start_identity_sha256 is not None:
             if self.configuration_origin != "file" or (
                 self.execution.request_grouping.mode == "single"
-                and not self.public_bound_rubric_start
+                and not (
+                    self.public_bound_rubric_start or self.bound_gemini_rubric_start
+                )
             ):
                 raise ValueError(
                     "bound preparation requires a configuration file with auto grouping "
-                    "or single grouping for an OpenAI Decisions rubric"
+                    "or single grouping for an OpenAI or Gemini Decisions rubric"
                 )
             if self.task_kind == "rubric":
                 if self.preparation_identity is None:
@@ -861,11 +863,20 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
         )
 
     @property
+    def bound_gemini_rubric_start(self) -> bool:
+        return (
+            type(self) is ExecutableRunManifestV11
+            and self.bound_start_identity_sha256 is not None
+            and self.task_kind == "rubric"
+        )
+
+    @property
     def bound_rubric_preparation_only(self) -> bool:
         return (
             self.bound_start_identity_sha256 is not None
             and self.task_kind == "rubric"
             and type(self) not in (ExecutableRunManifestV8, ExecutableRunManifestV9)
+            and not self.bound_gemini_rubric_start
         )
 
     def verify_bound_start_identity(self, store: Path, run_created_at: str) -> None:

@@ -49,7 +49,8 @@ for (name in names(runs)) {
   questions <- read_jsonl(bundle_file("questions.jsonl"))
   stopifnot(bundle$provenance_manifest_version == 4L, length(questions) == length(rows),
             length(physical) == c(rubric = 2L, pairwise = 4L, rejection = 1L, refusal = 2L,
-                                  "oversized-integer" = 1L)[[name]])
+                                  "oversized-integer" = 1L, "bound-grouped" = 1L,
+                                  "bound-independent" = 3L)[[name]])
   for (attempt in physical) {
     stopifnot(attempt$limits$context_fit == "unverified",
               attempt$limits$max_context_tokens == 262144L,
@@ -84,6 +85,31 @@ for (name in names(runs)) {
     retried <- Filter(function(x) !is.null(x$parent_commitment_sha256), questions)
     stopifnot(length(refused) == 3L, length(retried) == 1L, retried[[1]]$status == "complete",
               retried[[1]]$question$key %in% vapply(refused, function(x) x$question$key, character(1)))
+  } else if (startsWith(name, "bound-")) {
+    seal <- run$proof$data$source_manifest_sha256
+    stopifnot(run$proof$command == "runs preparation-proof",
+              identical(run$proof$data$preparation_proof_version, 1L),
+              identical(run$identity$data$preparation_identity, run$proof$data$preparation_identity),
+              identical(run$proof$run_id, "001"), identical(run$identity$run_id, "001"),
+              identical(run$proof$artifacts$store, run$identity$artifacts$store),
+              identical(bundle$source_manifest_sha256, seal),
+              identical(r$trait_id, c("00", "01", "02")), all(r$item_id == "000"))
+    for (reply in list(run$start, run$status)) {
+      stopifnot(identical(reply$run_id, "001"), identical(reply$run_status, "completed"),
+                identical(reply$artifacts$store, run$proof$artifacts$store),
+                identical(reply$data$preparation$source_manifest_sha256, seal),
+                reply$data$successful_results == 3L,
+                reply$data$decisions$known_invocations == length(physical),
+                reply$data$decisions$input_tokens == 120L * length(physical))
+    }
+    for (row in rows) {
+      question <- Filter(function(q) identical(q$identity$attempt_id, row$attempt_id) &&
+                           identical(q$question$task_id, row$task_id), questions)
+      attempt <- Filter(function(a) identical(a$identity$attempt_id, row$attempt_id), physical)
+      stopifnot(identical(row$run_id, "001"), identical(row$manifest_sha256, seal),
+                length(question) == 1L, length(attempt) == 1L,
+                identical(attempt[[1]]$complete_response_evidence$request_uid, row$request_uid))
+    }
   }
 }
 cat("Gemini Decisions interoperability passed\n")
