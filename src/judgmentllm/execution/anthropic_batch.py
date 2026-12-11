@@ -275,6 +275,15 @@ class AnthropicBatchSession(BatchSession):
                 run_id, root, adapter, budget, fault, _reserved_ownership
             )
         try:
+            if (
+                _reserved_ownership is None
+                and isinstance(self.manifest, ExecutableRunManifestV14)
+                and ordinary_batch_scope(self.manifest) == _HAIKU_DIRECT
+                and _has_ordinary_binding(
+                    self.repository, run_id, self.store, _HAIKU_DIRECT
+                )
+            ):
+                raise IntegrityError("Ordinary Haiku Batch owns this run")
             self.status_model = AnthropicBatchStatusV1
             self.use_adapter(adapter)
             self._study_submit_carrier = _study_submit_carrier
@@ -1702,6 +1711,16 @@ def _ordinary_sender(
     )
 
 
+def _has_ordinary_binding(
+    repository: Repository, run_id: str, store: ArtifactStore, scope: OrdinaryBatchScope
+) -> bool:
+    return (
+        store.reference_path(scope.create_binding).exists()
+        or store.reference_path(f"batch/{scope.sender_entity}.json").exists()
+        or _ordinary_sender(repository, run_id, scope) is not None
+    )
+
+
 def _bound_ordinary_receipt(
     repository: Repository,
     run_id: str,
@@ -2229,6 +2248,15 @@ async def control_ordinary_batch(
                 return None  # The existing carrier still owns this run.
             if ordinary_batch_scope(manifest) != scope:
                 raise IntegrityError(f"ordinary {scope.name} Batch scope changed")
+            if (
+                scope == _HAIKU_DIRECT
+                and expected_create_proof_sha256 is None
+                and "ANTHROPIC_API_KEY" not in os.environ
+                and not _has_ordinary_binding(inspection, run_id, store, scope)
+            ):
+                # A fresh or historical fixture run has no ordinary sender.
+                # Only the private fixture admission can claim this fallback.
+                return None
             if action in ("cancel", "stop") or unsupported_controls:
                 raise LifecycleError(
                     "unsupported_capability",

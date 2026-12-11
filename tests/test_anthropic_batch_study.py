@@ -250,6 +250,8 @@ def _exercise(
     fixture = "ordinary-cli" if model == MODELS[1] else "cli"
     submitted = _cli(directory, "batch", "submit", *select, fixture=fixture)
     assert submitted["data"]["batch"]["accepted_jobs"] == 1
+    if model == MODELS[0]:
+        assert submitted["data"].get("create_receipt") is None
     assert bytes_digest(service.body()) == shard.input.sha256
     assert json.loads(service.body())["requests"] == payloads
 

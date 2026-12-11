@@ -626,6 +626,11 @@ original attempt. The route uses the pinned SDK and API version at
 The existing guarded transport omits the workspace header and disables retries
 and redirects. [Claude key scope](https://platform.claude.com/docs/en/manage-claude/api-keys#select-a-workspace), [structured output compatibility](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#feature-compatibility)
 
+When `ANTHROPIC_API_KEY` is absent, expanded Haiku scopes without an ordinary
+sender binding can use the historical synthetic transport through private
+fixture admission. An ordinary sender binding keeps recovery on the original
+public route.
+
 One SQLite transaction commits the private sender binding, create intent and
 submission journal before the POST. An interruption before this commit leaves
 the initial submit available. After commit, uncertainty blocks a second send.
