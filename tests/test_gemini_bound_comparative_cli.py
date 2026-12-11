@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fixture_artifacts import snapshot
-from test_bound_decisions_cli import occurrences
+from test_bound_decisions_cli import config_for, occurrences, refusal
 from test_decisions_contracts import pair_spec
 from test_gemini_bound_rubric_cli import RUN, prepare_bound
 from test_gemini_decisions import gemini_spec
@@ -19,6 +20,7 @@ from judgmentllm.config import RunSpecV4
 from judgmentllm.decisions.outcomes import read_outcomes
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.evidence import read_evidence_receipt
+from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.receipts import read_acknowledgment
 from judgmentllm.persistence.repository import ReadOnlyRepository
 
@@ -39,6 +41,114 @@ def occurrence_bundle(root: Path) -> dict[str, Any]:
             credentials=False,
         )
     )
+
+
+def test_verified_prepare_rejects_mismatch_and_stale_bytes(tmp_path: Path) -> None:
+    gemini = Path(config_path(tmp_path, comparative_spec(tmp_path)))
+    openai = config_for(tmp_path / "openai-input")
+    store = tmp_path / "store"
+
+    def plan(config: Path, provider: str) -> str:
+        reply = control(
+            cli(
+                tmp_path,
+                "plan",
+                "--config",
+                str(config),
+                "--preparation-binding",
+                credentials=False,
+            )
+        )
+        digest = bytes_digest(config.read_bytes())
+        assert reply["command"] == "plan" and reply["run_id"] is None
+        assert reply["data"]["preparation_binding"] == {
+            "binding_version": 1,
+            "provider": provider,
+            "endpoint": "decisions",
+            "config_sha256": digest,
+        }
+        return digest
+
+    openai_digest = plan(openai, "openai")
+    original = plan(gemini, "gemini")
+    legacy = control(cli(tmp_path, "plan", "--config", str(gemini), credentials=False))
+    assert "preparation_binding" not in legacy["data"] and not store.exists()
+
+    def prepare(
+        config: Path, endpoint: str, digest: str, *identity: str
+    ) -> subprocess.CompletedProcess[str]:
+        return cli(
+            tmp_path,
+            "runs",
+            "prepare",
+            *RUN,
+            "--config",
+            str(config),
+            *identity,
+            "--expect-provider",
+            "gemini",
+            "--expect-endpoint",
+            endpoint,
+            "--expect-config-sha256",
+            digest,
+            credentials=False,
+        )
+
+    # A valid OpenAI config and its exact digest still cannot satisfy Gemini admission.
+    refusal(prepare(openai, "decisions", openai_digest), "validation")
+    assert not store.exists()
+    selected = control(
+        cli(tmp_path, "runs", "prepare-identity", *RUN, credentials=False)
+    )
+    identity = ("--preparation-identity", selected["data"]["preparation_identity"])
+    before = snapshot(store)
+
+    refusal(prepare(gemini, "responses", original, *identity), "validation")
+    refusal(prepare(gemini, "decisions", "bad digest", *identity), "validation")
+    refusal(
+        cli(
+            tmp_path,
+            "runs",
+            "prepare",
+            *RUN,
+            *identity,
+            "--config",
+            str(gemini),
+            "--expect-provider",
+            "gemini",
+            credentials=False,
+        ),
+        "validation",
+    )
+    # Even a byte-only edit to the same valid route invalidates a saved plan.
+    gemini.write_bytes(gemini.read_bytes() + b"\n")
+    stale = prepare(gemini, "decisions", original, *identity)
+    refusal(stale, "validation")
+    assert json.loads(stale.stdout)["data"] == {}
+    assert snapshot(store) == before and not (store / "runs").exists()
+    assert not (tmp_path / "forwards").exists()
+
+    current = plan(gemini, "gemini")
+    assert current != original
+    prepared = control(prepare(gemini, "decisions", current, *identity))
+    proof = control(
+        cli(tmp_path, "runs", "preparation-proof", *RUN, *identity, credentials=False)
+    )
+    assert prepared["run_id"] == proof["run_id"] == "001"
+    assert prepared["run_status"] == "submitted"
+    assert prepared["data"]["decisions"]["known_invocations"] == 0
+    assert (
+        prepared["data"]["preparation"]["source_manifest_sha256"]
+        == proof["data"]["source_manifest_sha256"]
+    )
+    manifest = json.loads(Path(proof["artifacts"]["manifest"]).read_bytes())
+    assert (
+        next(s for s in manifest["sources"] if s["role"] == "configuration")[
+            "raw_sha256"
+        ]
+        == current
+    )
+    assert not (tmp_path / "forwards").exists()
 
 
 def test_comparative_recovers_the_original_grouped_workset(tmp_path: Path) -> None:

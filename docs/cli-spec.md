@@ -92,6 +92,24 @@ cannot establish which prepare invocation was accepted. The identity has
 no credential or start authority. The proof query uses no provider and
 leaves the store untouched. [Proof and rollback limits](data-contracts.md#grouped-decisions-preparation-proof-v1)
 
+### Verify the route before preparing
+
+```console
+judgmentllm plan --config FILE --preparation-binding --json
+judgmentllm runs prepare --config FILE --run RUN --store STORE --preparation-identity ID --expect-provider gemini --expect-endpoint decisions --expect-config-sha256 SHA256 --json
+```
+
+For a RunSpec V4 file, the opt-in plan returns `data.preparation_binding`
+with `binding_version: 1`, `provider`, `endpoint`, and `config_sha256`.
+Check the provider and endpoint against the route you intend to use before
+saving preparation intent. Pass your expected route and the plan's exact
+digest to `runs prepare`. Supply all three expectation options together. A
+mismatch or stale digest returns exit `2` with error category `validation`
+before prepare reserves the run ID or writes preparation state. You can
+correct the configuration or expectation and prepare with the same unused run
+ID and saved identity. Planning uses an isolated temporary store.
+[Binding fields and scope](data-contracts.md#decisions-preparation-binding-v1)
+
 <a id="grouped-decisions-rubric-preparation"></a>
 
 ## Decisions rubric preparation

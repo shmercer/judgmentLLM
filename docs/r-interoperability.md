@@ -1126,6 +1126,27 @@ presented winners, invalid and errored outcomes, missing probabilities and
 confidence, and usage once per physical member across both jobs.
 [Comparative fixture](../tests/test_gemini_comparative_batch_cli.py)
 
+## Checking a Decisions route before prepare
+
+Use the same installed executable for `plan --config FILE --preparation-binding
+--json` and `runs prepare`. Require exit 0, envelope version 1, command `plan`,
+status `ok`, and `data$preparation_binding$binding_version` equal to `1L` when
+decoded with `jsonlite::fromJSON(..., simplifyVector = FALSE)`. Compare the
+binding's provider and endpoint strings to the intended route before saving
+caller-side preparation intent. For grouped Gemini comparative work, the
+values must be `gemini` and `decisions`. Require a 64-character lowercase
+hexadecimal `config_sha256` and pass it together with those expected route
+strings as the three `runs prepare` expectation options.
+
+Keep the run ID as a string. A stale binding or route mismatch returns exit 2
+with category `validation` and leaves the run ID available. After a corrected
+plan, use the same original run ID, store, and preparation identity for local
+prepare. Continue to verify the existing preparation proof and occurrence
+schedule before start. If the prepare reply is lost, reconcile via the proof
+query with the saved identity. The installed CLI test passes the public plan,
+error, and proof envelopes through an actual R/jsonlite process.
+[CLI commands](cli-spec.md#verify-the-route-before-preparing)
+
 ## Prepared-request inspection from installed R clients
 
 Read `templates preview --prepared --json` with

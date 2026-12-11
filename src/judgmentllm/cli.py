@@ -25,11 +25,13 @@ from judgmentllm.cli_controls import (
     select_scoring_receipt,
 )
 from judgmentllm.config import RunSpecV2, RunSpecV3, RunSpecV4, load_run_spec
+from judgmentllm.decisions.records import DecisionsPreparationBindingV1
 from judgmentllm.installed_identity import read_installed_identity
 from judgmentllm.lifecycle import (
     LifecycleError,
     MockExecutionOptions,
     RetrySelection,
+    RunStatus,
     RunSummary,
     _run_config,  # pyright: ignore[reportPrivateUsage]
     cancel_run,
@@ -342,9 +344,20 @@ def validate_command(
 
 
 @app.command("plan")
-def plan_command(config: ConfigOption, json_output: JsonOption = False) -> None:
+def plan_command(
+    config: ConfigOption,
+    json_output: JsonOption = False,
+    preparation_binding: Annotated[
+        bool,
+        typer.Option(
+            help="Include the resolved V4 route and exact configuration SHA-256."
+        ),
+    ] = False,
+) -> None:
     """Count exact tasks/requests and retain unknown token or price estimates."""
-    perform(lambda: estimate_run(config))
+    perform(
+        lambda: estimate_run(config, include_preparation_binding=preparation_binding)
+    )
 
 
 @app.command("run")
@@ -480,13 +493,46 @@ def runs_prepare(
         typer.Option(help="Saved public identity from runs prepare-identity."),
     ] = None,
     json_output: JsonOption = False,
+    expect_provider: Annotated[
+        str | None, typer.Option(help="Expected provider from the preparation binding.")
+    ] = None,
+    expect_endpoint: Annotated[
+        str | None, typer.Option(help="Expected endpoint from the preparation binding.")
+    ] = None,
+    expect_config_sha256: Annotated[
+        str | None,
+        typer.Option(
+            help="Expected configuration SHA-256. Supply all three expectations together."
+        ),
+    ] = None,
 ) -> None:
     """Prepare eligible V4 Decisions rubric or grouped comparative scoring offline."""
-    perform(
-        lambda: prepare_grouped_decisions(
-            config, run_id=run, store=store, preparation_identity=preparation_identity
-        )
+    guarded = any(
+        value is not None
+        for value in (expect_provider, expect_endpoint, expect_config_sha256)
     )
+
+    def operation() -> RunStatus:
+        binding = (
+            DecisionsPreparationBindingV1.model_validate(
+                dict(
+                    provider=expect_provider,
+                    endpoint=expect_endpoint,
+                    config_sha256=expect_config_sha256,
+                )
+            )
+            if guarded
+            else None
+        )
+        return prepare_grouped_decisions(
+            config,
+            run_id=run,
+            store=store,
+            preparation_identity=preparation_identity,
+            expected_binding=binding,
+        )
+
+    perform(operation, inspect_on_error=not guarded)
 
 
 @runs_app.command("prepare-identity")

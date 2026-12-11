@@ -16,9 +16,52 @@ from test_decisions_lifecycle import native_spec
 from test_gemini_bound_comparative_cli import comparative_spec
 from test_gemini_bound_rubric_cli import RUN, handoff_files, prepare_bound, rubric_spec
 from test_gemini_decisions import gemini_spec
-from test_gemini_decisions_processes import HOOK, cli, config_path, control
+from test_gemini_decisions_processes import (
+    HOOK,
+    cli,
+    config_path,
+    control,
+    fixture_environment,
+)
 
 from judgmentllm.persistence.repository import Repository
+
+
+@pytest.mark.r_interop
+@pytest.mark.serial
+def test_r_uses_the_installed_prepare_binding(tmp_path: Path) -> None:
+    rscript = shutil.which("Rscript")
+    assert rscript is not None, "Required for strict local Decisions R acceptance"
+    config = config_path(tmp_path, comparative_spec(tmp_path))
+    console = Path(sys.executable).with_name(
+        "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+    )
+    checked = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            str(HOOK / "prepare_binding.R"),
+            str(console),
+            config,
+            str(tmp_path / "store"),
+        ],
+        env=fixture_environment(tmp_path, "clean", "")
+        | {
+            "JLLM_GEMINI_DECISIONS_DENY_CREDENTIAL_LOOKUP": "1",
+            **{
+                key: os.environ[key]
+                for key in ("R_LIBS", "R_LIBS_USER")
+                if key in os.environ
+            },
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+    assert "Decisions prepare binding passed" in checked.stdout
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+    assert not (tmp_path / "forwards").exists()
 
 
 @pytest.mark.r_interop

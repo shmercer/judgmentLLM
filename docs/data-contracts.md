@@ -66,6 +66,31 @@ questions, level order and numeric coding. For comparison the
 [occurrence crosswalk](#grouped-decisions-occurrence-crosswalk) is the public
 ordered schedule, including its initial attempt IDs.
 
+## Decisions preparation binding v1
+
+`plan --preparation-binding --json` adds `data.preparation_binding` to the
+successful version-1 plan envelope for a RunSpec V4 file.
+
+| Field | Contract |
+|---|---|
+| `binding_version` | Integer `1`. |
+| `provider` | The effective provider string, for example `gemini`. |
+| `endpoint` | The effective endpoint string, for example `decisions`. |
+| `config_sha256` | The SHA-256 of the exact root configuration file bytes captured in that plan, encoded as 64 lowercase hexadecimal characters. |
+
+All three `runs prepare` expectation options are required when any is supplied.
+Preparation compares the strings to the resolved route and the digest to the
+captured configuration bytes used to load the specification before any run
+reservation. The existing source verification carries that capture into the
+sealed preparation. A change to file formatting alone changes the digest.
+The digest covers the root file. Referenced sources are still captured and
+verified by preparation and committed in the existing seal. All existing route
+eligibility, preparation identity, proof, and start checks also apply.
+
+Plans without the binding option omit the field. Preparation without
+expectations uses the existing contract. A binding carries no execution authority.
+[CLI commands](cli-spec.md#verify-the-route-before-preparing)
+
 ## Grouped Decisions preparation proof v1
 
 `runs prepare-identity` returns `data.preparation_identity_version: 1` and an

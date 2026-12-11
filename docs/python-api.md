@@ -67,11 +67,18 @@ The file-backed preparation can also take a caller-saved
 `preparation_identity` for proof of a lost prepare reply. See the
 [rubric CLI contract](cli-spec.md#grouped-decisions-rubric-preparation).
 
+For a RunSpec V4 file, `estimate_run(config, include_preparation_binding=True)`
+returns a native plan with a `preparation_binding`. Compare its provider and
+endpoint to your intended route, then pass the binding as `expected_binding`
+to `prepare_grouped_decisions`. The binding checks the route and the exact
+root configuration bytes before run reservation.
+[Preparation binding contract](data-contracts.md#decisions-preparation-binding-v1)
+
 The top-level `judgmentllm` package and `judgmentllm.lifecycle` expose:
 
 ```text
 validate_inputs(spec_or_path, *, capabilities=None, exhaustive_rendering=False) -> InputValidationReport
-estimate_run(spec_or_path, *, capabilities=None) -> ExecutionPlan
+estimate_run(spec_or_path, *, capabilities=None, include_preparation_binding=False) -> ExecutionPlan | DecisionsExecutionPlanV1
 run_live(spec_or_path, *, store=None, progress=None, mock=None) -> RunSummary
 arun_live(spec_or_path, *, store=None, progress=None, mock=None) -> RunSummary
 run_bulk_live(spec_or_path, *, store=None, progress=None, mock=None) -> RunSummary
