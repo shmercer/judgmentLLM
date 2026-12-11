@@ -57,8 +57,10 @@ from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_admission import (
     APPROVAL,
     COMPARATIVE_SENDER,
+    DIRECT_SENDER,
     SENDER,
     ComparativeSender,
+    DirectSender,
     StudyAnchor,
     StudySender,
 )
@@ -947,6 +949,7 @@ def export_batch_audit(
                                 APPROVAL: StudyAnchor,
                                 SENDER: StudySender,
                                 COMPARATIVE_SENDER: ComparativeSender,
+                                DIRECT_SENDER: DirectSender,
                             }.get(entity)
                             if openai and kind == "cursor"
                             else None

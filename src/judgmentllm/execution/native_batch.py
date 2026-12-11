@@ -585,33 +585,41 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             receipt = self.adapter.decode_receipt(canonical_bytes(receipt), intent)
             if receipt.outcome != "accepted":
                 continue
-            # The receipt reference can survive a crash before its database fact.
-            projected = latest(
-                self.repository,
-                self.run_id,
-                "operation",
-                intent.instance_id,
-                model,
-                require_retained=True,
+            self._project_recovered_create(submission, intent, receipt)
+
+    def _project_recovered_create(
+        self,
+        submission: SubmissionRecord,
+        intent: BatchOperationIntentV1,
+        receipt: BatchOperationReceiptV1,
+    ) -> None:
+        # The receipt reference can survive a crash before its database fact.
+        projected = latest(
+            self.repository,
+            self.run_id,
+            "operation",
+            intent.instance_id,
+            operation_receipt_model(self.manifest.batch_context, intent.kind),
+            require_retained=True,
+        )
+        if (
+            projected is not None
+            or (submission.correlation_id, submission.payload_sha256)
+            != (intent.instance_id, intent.payload_sha256)
+            or (
+                submission.remote_id is not None
+                and submission.remote_id != receipt.remote_id
             )
-            if (
-                projected is not None
-                or (submission.correlation_id, submission.payload_sha256)
-                != (intent.instance_id, intent.payload_sha256)
-                or (
-                    submission.remote_id is not None
-                    and submission.remote_id != receipt.remote_id
-                )
-                or self.accepted_submission(intent.shard_id) is not None
-            ):
-                raise IntegrityError(
-                    "saved create receipt conflicts with durable job evidence"
-                )
-            self.assert_create_projection_consistent(intent, receipt)
-            self.verify_create_binding(intent)
-            self.budget.reconcile_step()
-            artifact = put(self.repository, self.run_id, receipt)
-            self.project_receipt(intent, receipt, artifact)
+            or self.accepted_submission(intent.shard_id) is not None
+        ):
+            raise IntegrityError(
+                "saved create receipt conflicts with durable job evidence"
+            )
+        self.assert_create_projection_consistent(intent, receipt)
+        self.verify_create_binding(intent)
+        self.budget.reconcile_step()
+        artifact = put(self.repository, self.run_id, receipt)
+        self.project_receipt(intent, receipt, artifact)
 
     def accept_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1

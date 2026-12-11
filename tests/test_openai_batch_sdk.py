@@ -59,6 +59,79 @@ def test_round_trip(
     ]
 
 
+def test_store_only_refresh_fences_a_sender_committed_before_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.config import validate_run_spec
+    from judgmentllm.execution import _openai_batch_admission as admission
+    from judgmentllm.execution.openai_batch import OpenAIBatchSession
+    from judgmentllm.lifecycle_models import LifecycleError
+    from judgmentllm.persistence.models import OwnerInfo
+    from judgmentllm.persistence.native_batch import fact
+    from judgmentllm.persistence.ownership import ExecutorOwnership
+    from judgmentllm.persistence.repository import Repository
+    from judgmentllm.providers import openai_batch
+
+    data = specification(tmp_path, capture="minimal").model_dump(mode="json")
+    data["prompt"].update(
+        structured_output="native", native_mechanism="openai.responses.text.format"
+    )
+    data["generation"] = {"max_output_tokens": 256}
+
+    store = tmp_path / "store"
+    prepare_batch(validate_run_spec(data), store=store, run_id="001")
+    acquire = ExecutorOwnership.acquire
+
+    def acquire_after_sender(refresh: ExecutorOwnership) -> OwnerInfo:
+        # Model a concurrent submit interrupted after journaling its sender.
+        # It commits and releases the real lock before refresh acquires it.
+        with Repository(store) as repository:
+            submit = ExecutorOwnership(repository, "001")
+            token = acquire(submit).token
+            try:
+                fact(
+                    repository,
+                    "001",
+                    token,
+                    "cursor",
+                    admission.DIRECT_SENDER,
+                    admission.DirectSender(
+                        owner_token=token,
+                        nonce="0" * 64,
+                        key_mac="1" * 64,
+                        store_sha256=admission._direct_store_identity(repository),  # pyright: ignore[reportPrivateUsage]
+                    ),
+                )
+            finally:
+                submit.release()
+        return acquire(refresh)
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("refresh entered generic recovery, credential lookup, or transport")
+
+    monkeypatch.setattr(ExecutorOwnership, "acquire", acquire_after_sender)
+    monkeypatch.setattr(OpenAIBatchSession, "recover_operations", forbidden)
+    monkeypatch.setattr(admission, "_resolve_credentials", forbidden)
+    monkeypatch.setattr(openai_batch, "_resolve_credentials", forbidden)
+    monkeypatch.setattr(openai_batch.OpenAIBatchAdapter, "client", forbidden)
+    with pytest.raises(
+        LifecycleError, match="requires its verified original settings"
+    ) as error:
+        poll_batch("001", store=store)
+    assert error.value.category == "validation"
+    with ReadOnlyRepository(store) as repository:
+        assert (
+            repository.connection.execute(
+                "SELECT entity_id FROM batch_facts"
+            ).fetchone()[0]
+            == admission.DIRECT_SENDER
+        )
+        assert (
+            repository.connection.execute("SELECT 1 FROM batch_operations").fetchone()
+            is None
+        )
+
+
 @pytest.mark.parametrize("mismatch", ["metadata", "loaded"])
 def test_actual_sdk_guard_precedes_credentials_store_and_wire(
     tmp_path: Any, monkeypatch: Any, mismatch: Any

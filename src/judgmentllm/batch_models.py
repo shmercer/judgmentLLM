@@ -46,7 +46,7 @@ class BatchControlOptionsV1(EvidenceModel):
 
 
 class BatchSubmitLimitsV1(EvidenceModel):
-    """Optional workload limits for one ordinary OpenAI comparative submit."""
+    """Optional workload limits for one ordinary OpenAI Responses submit."""
 
     max_members: int | None = Field(default=None, gt=0)
     max_input_bytes: int | None = Field(default=None, gt=0)

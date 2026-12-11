@@ -16,6 +16,7 @@ from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_admission import (
     APPROVAL,
     COMPARATIVE_SENDER,
+    DIRECT_SENDER,
     SENDER,
 )
 from judgmentllm.execution.batch_exports import (
@@ -282,9 +283,16 @@ def _verify_openai_audit_controls(
         raise IntegrityError("OpenAI Batch audit fact boundary differs from the cut")
     original = connection.execute(
         "SELECT fact_seq,kind,entity_id,receipt_sha256,record_json FROM batch_facts "
-        "WHERE run_id=? AND fact_seq<=? AND NOT (kind='cursor' AND entity_id IN (?,?,?)) "
+        "WHERE run_id=? AND fact_seq<=? AND NOT (kind='cursor' AND entity_id IN (?,?,?,?)) "
         "ORDER BY fact_seq",
-        (run_id, cut.fact_high_water_mark, APPROVAL, SENDER, COMPARATIVE_SENDER),
+        (
+            run_id,
+            cut.fact_high_water_mark,
+            APPROVAL,
+            SENDER,
+            COMPARATIVE_SENDER,
+            DIRECT_SENDER,
+        ),
     )
     controls = _openai_audit_rows(
         bundle, paths, "controls", OpenAIBatchControlProvenanceV1

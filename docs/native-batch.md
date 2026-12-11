@@ -1233,11 +1233,45 @@ exercises public approval, submit and receipt-backed recovery, and verifies
 one upload and one create for the entire run. Exact provider serving
 qualification, independent operational approval and any paid run remain open.
 
+### Ordinary direct rubric submission and recovery
+
+The ordinary Responses rubric route admits one original cache-OFF V13 shard
+with strict native output on exact `gpt-6-luna` or `gpt-6.1-terra`. It accepts
+grouped and independent scoring, the existing supported reasoning controls,
+and the original explanation order and scored exemplars. Submit requires an
+explicit output cap and omitted sampling. The caller can apply the existing
+optional submit workload limits before the first send. The study collection
+bounds apply to ordinary direct rubric controls.
+
+The initial explicit submit verifies the prepared bytes and journals one
+sender before upload and create. The original sender binds the same bearer
+to the store instance, run, manifest and shard. Recovery verifies the
+retained upload and create intents, receipts and job projection before any
+provider read. Recovery projects the verified create receipt under executor
+ownership and checks its named reference before credential selection and
+forwarding. Job refresh checks the original manifest, shard and create
+operation in the provider's metadata before admitting result sources.
+Store-only refresh of a minimal Python-origin run checks for a direct
+sender under executor ownership before dispatch. If a direct sender exists,
+supply the original RunSpec for receipt-backed refresh.
+An accepted receipt saved before projection can be recovered
+locally by repeating submit, even with credentials absent. Lost acceptance
+without a retained create receipt remains partial across processes. An
+upload alone cannot authorize create after interruption. Cancel and
+scientific retry are disabled for the ordinary route. Study approvals and
+their original sealed controls continue to apply to approved study jobs.
+
+Publish a V2 provenance audit for a selected state and reopen it by explicit
+bundle ID. The verified cut retains its original members, job, operations
+and results even after later collection. A grouped request contributes one
+physical usage record across replay and scoring fan-out.
+[CLI usage](cli-spec.md#ordinary-openai-responses-direct-rubric-submit)
+
 ### OpenAI Responses study approval
 
 For [#134](https://github.com/shmercer/judgmentLLM/issues/134), native rubric
-submission on the two exact Responses study models requires the original
-[owner approval and manifest seal](cli-spec.md#openai-responses-study-admission).
+submission with sealed study controls on the two exact Responses models uses
+the original [owner approval and manifest seal](cli-spec.md#openai-responses-study-admission).
 The installed CLI reconstructs the frozen request before credential lookup and
 checks the private Linux store, one original shard, expiry, request count, upload
 bytes and explicit output-token limit per member. Direct rubric approval also

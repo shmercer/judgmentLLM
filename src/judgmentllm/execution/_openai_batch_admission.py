@@ -1,4 +1,4 @@
-"""Owner approval and single-sender binding for a sealed Responses study job."""
+"""Single-sender binding and private approval for OpenAI Responses Batch."""
 
 from __future__ import annotations
 
@@ -41,6 +41,9 @@ from judgmentllm.persistence.native_batch import (
     rows,
     stopped,
 )
+from judgmentllm.preparation import _restore_context
+from judgmentllm.preparation.batch import iter_verified_batch_shards
+from judgmentllm.preparation.freezing import PreparationError, regular_file_stat
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 
 if TYPE_CHECKING:
@@ -52,6 +55,7 @@ if TYPE_CHECKING:
 APPROVAL = "openai-study-approval"
 SENDER = "openai-study-sender"
 COMPARATIVE_SENDER = "openai-comparative-sender"
+DIRECT_SENDER = "openai-direct-sender"
 REFERENCE = "batch/openai-study-approval.json"
 SELECTOR = "OPENAI_API_KEY"
 KEYRING_SELECTOR = "provider=openai"
@@ -131,6 +135,10 @@ class StudySender(StudyAnchor):
     owner_token: ID
 
 
+class DirectSender(ComparativeSender):
+    store_sha256: SHA256
+
+
 def has_study_approval(repository: Repository, run_id: str) -> bool:
     return (
         repository.connection.execute(
@@ -142,6 +150,29 @@ def has_study_approval(repository: Repository, run_id: str) -> bool:
     )
 
 
+def _has_direct_sender(repository: Repository, run_id: str) -> bool:
+    return (
+        repository.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? LIMIT 1",
+            (run_id, DIRECT_SENDER),
+        ).fetchone()
+        is not None
+    )
+
+
+def require_legacy_openai_scope(repository: Repository, run_id: str) -> None:
+    """Check original dispatch authority under executor ownership."""
+    if has_study_approval(repository, run_id):
+        raise LifecycleError(
+            "validation", "OpenAI study Batch requires its original seal"
+        )
+    if _has_direct_sender(repository, run_id):
+        raise LifecycleError(
+            "validation",
+            "OpenAI direct rubric Batch requires its verified original settings",
+        )
+
+
 def requires_study_approval(
     manifest: ExecutableRunManifestV13, spec: RunSpecification
 ) -> bool:
@@ -151,6 +182,61 @@ def requires_study_approval(
         and (manifest.task_kind == "rubric" or manifest.native_comparative)
         and isinstance(spec, RunSpecV3)
         and spec.prompt.structured_output == "native"
+    )
+
+
+def ordinary_direct_scope(
+    repository: Repository,
+    manifest: ExecutableRunManifestV13,
+    spec: RunSpecification | None,
+    *,
+    polling: bool,
+) -> bool:
+    if (
+        manifest.task_kind != "rubric"
+        or manifest.batch_context.endpoint != "responses"
+        or manifest.batch_context.model not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+        or manifest.execution.cache_policy != "off"
+    ):
+        return False
+    # Minimal Python-origin runs have no stored RunSpec. For store-only
+    # refresh, the owned legacy gate checks the sender before dispatch.
+    if (
+        polling
+        and spec is None
+        and manifest.capture == "minimal"
+        and manifest.configuration_origin == "python"
+    ):
+        return False
+    # The V13 manifest predates a run-level native rubric marker. Classify
+    # using the verified RunSpec rather than admitting by model alone.
+    try:
+        frozen, _ = _restore_context(
+            repository, manifest, spec if manifest.capture == "minimal" else None
+        )
+    except OSError:
+        # Use the same durable-storage diagnostic as reopening a prepared run.
+        raise PreparationError(
+            "prepared source or manifest validation failed"
+        ) from None
+    return requires_study_approval(manifest, frozen)
+
+
+def _direct_store_identity(repository: Repository) -> str:
+    root = repository.root
+    directory = root.stat(follow_symlinks=False)
+    registry = regular_file_stat(root / "registry.sqlite3")
+    if not stat.S_ISDIR(directory.st_mode) or not directory.st_ino:
+        raise IntegrityError("OpenAI direct Batch store identity is unavailable")
+    return semantic_digest(
+        "openai-direct-batch-store-v1",
+        [
+            str(root),
+            directory.st_dev,
+            directory.st_ino,
+            registry.st_dev,
+            registry.st_ino,
+        ],
     )
 
 
@@ -285,6 +371,7 @@ def _original_create_receipt(
     intents: list[BatchOperationIntentV1],
     *,
     allow_missing: bool = False,
+    direct: bool = False,
 ) -> BatchOperationReceiptV1 | None:
     repository, run_id = session.repository, session.run_id
 
@@ -298,6 +385,8 @@ def _original_create_receipt(
             BatchOperationReceiptV1,
         )
         if receipt is None:
+            if direct and projected_required:
+                raise IntegrityError("OpenAI direct Batch lacks its original receipt")
             if allow_missing:
                 return None
             raise LifecycleError(
@@ -326,6 +415,14 @@ def _original_create_receipt(
         )
     upload, create = intents
     submission = repository.get_submission(run_id, create.instance_id)
+    if direct and (
+        session.create_intent(submission) != create
+        or repository.connection.execute(
+            "SELECT count(*) FROM submissions WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+        != 1
+    ):
+        raise IntegrityError("OpenAI direct Batch differs from its original submission")
     uploaded = retained(upload, projected_required=True)
     created = retained(create, projected_required=submission.certainty == "accepted")
     if uploaded is None or created is None:
@@ -411,51 +508,91 @@ def _sender_intents(
     return intents
 
 
-async def control_ordinary_comparative(
+async def control_ordinary_responses(
     session: OpenAIBatchSession,
     *,
     submitting: bool,
     spec: RunSpecification | None,
     use_frozen_snapshot: bool,
     limits: BatchSubmitLimitsV1 | None,
+    direct: bool,
 ) -> BatchOperationReceiptV1 | None:
     """Admit an initial explicit send, or verify the original job for recovery."""
     repository, run_id = session.repository, session.run_id
     manifest = session.manifest
-    if not manifest.native_comparative or manifest.batch_shard_count != 1:
-        raise LifecycleError(
-            "validation", "OpenAI comparative Batch requires one prepared shard"
-        )
-    if spec is not None or use_frozen_snapshot:
-        session.open_sources(spec, use_frozen_snapshot)
+    label = "OpenAI direct rubric Batch" if direct else "OpenAI comparative Batch"
+    if manifest.batch_shard_count != 1 or (
+        not direct and not manifest.native_comparative
+    ):
+        raise LifecycleError("validation", f"{label} requires one prepared shard")
     if has_study_approval(repository, run_id):
-        if not submitting:
+        if direct or not submitting:
             raise LifecycleError(
                 "validation", "OpenAI study Batch requires its original seal"
             )
+        if spec is not None or use_frozen_snapshot:
+            session.open_sources(spec, use_frozen_snapshot)
         return admit_study(
             session, session.manifest_sha256, keyring=True, recover_only=True
         )
 
-    shards = tuple(rows(repository, "batch_preparations", run_id, OpenAIBatchShardV1))
-    if len(shards) != 1 or shards[0].context != manifest.batch_context:
-        raise IntegrityError("OpenAI comparative Batch shard differs from its seal")
-    shard = shards[0]
+    if direct and use_frozen_snapshot:
+        raise LifecycleError("validation", f"{label} requires its original settings")
+    if spec is not None or use_frozen_snapshot:
+        session.open_sources(spec, use_frozen_snapshot)
+    generation = manifest.generation.settings
+    identity = None
+    if direct:
+        if (
+            generation is None
+            or generation.max_output_tokens is None
+            or generation.temperature is not None
+            or generation.top_p is not None
+        ):
+            raise LifecycleError(
+                "validation",
+                f"{label} requires an explicit output cap and omitted sampling",
+            )
+        options = session.budget.options
+        if (
+            options.deadline_seconds > 30
+            or options.max_polls > 30
+            or options.max_io_steps > 1024
+            or options.max_result_rows > 128
+        ):
+            raise LifecycleError("validation", f"{label} control exceeds its bounds")
+        verified = iter_verified_batch_shards(repository, manifest)
+        first = next(verified, None)
+        if first is None or next(verified, None) is not None:
+            raise IntegrityError(f"{label} shard differs from its seal")
+        shard = first[0]
+        assert isinstance(shard, OpenAIBatchShardV1)
+        identity = _direct_store_identity(repository)
+    else:
+        shards = tuple(
+            rows(repository, "batch_preparations", run_id, OpenAIBatchShardV1)
+        )
+        if len(shards) != 1 or shards[0].context != manifest.batch_context:
+            raise IntegrityError(f"{label} shard differs from its seal")
+        shard = shards[0]
     if (
         session.budget.waiting
         and session.budget.scheduled is None
         and session.accepted_submission(shard.shard_id) is None
     ):
         return None
-    _require_single_fact(session, COMPARATIVE_SENDER)
+    sender_entity = DIRECT_SENDER if direct else COMPARATIVE_SENDER
+    _require_single_fact(session, sender_entity)
     sender = latest(
         repository,
         run_id,
         "cursor",
-        COMPARATIVE_SENDER,
-        ComparativeSender,
+        sender_entity,
+        DirectSender if direct else ComparativeSender,
         require_retained=True,
     )
+    if isinstance(sender, DirectSender) and sender.store_sha256 != identity:
+        raise IntegrityError(f"{label} requires its original store")
     operations = _operation_rows(session)
 
     def key_mac(key: str, nonce: str) -> str:
@@ -463,11 +600,12 @@ async def control_ordinary_comparative(
             key.encode("utf-8"),
             canonical_bytes(
                 [
-                    COMPARATIVE_SENDER,
+                    sender_entity,
                     run_id,
                     session.manifest_sha256,
                     shard.shard_id,
                     nonce,
+                    *([identity] if identity is not None else []),
                 ]
             ),
             "sha256",
@@ -484,11 +622,8 @@ async def control_ordinary_comparative(
             ).fetchone()
             is not None
         ):
-            raise IntegrityError(
-                "OpenAI comparative Batch job lacks its original sender"
-            )
+            raise IntegrityError(f"{label} job lacks its original sender")
         if limits is not None:
-            generation = manifest.generation.settings
             cap = generation.max_output_tokens if generation is not None else None
             if (
                 (
@@ -506,10 +641,15 @@ async def control_ordinary_comparative(
             ):
                 raise LifecycleError(
                     "validation",
-                    "OpenAI comparative Batch exceeds its submission limits",
+                    f"{label} exceeds its submission limits",
                 )
         if session.prepared is None:
             session.open_sources(spec, use_frozen_snapshot)
+        if direct and (
+            session.prepared is None
+            or not requires_study_approval(manifest, session.prepared.spec)
+        ):
+            raise IntegrityError(f"{label} differs from its original RunSpec")
         payload = session.shard_payload(shard)
         budget = session.budget
         budget.remaining()
@@ -520,23 +660,39 @@ async def control_ordinary_comparative(
         if budget.options.max_io_steps - budget.steps < minimum_steps:
             raise LifecycleError(
                 "validation",
-                f"OpenAI comparative Batch submit needs at least {minimum_steps} I/O steps",
+                f"{label} submit needs at least {minimum_steps} I/O steps",
             )
         key = _resolve_credentials("openai")._api_key()
         nonce = secrets.token_hex(32)
-        sender = ComparativeSender(
-            owner_token=session.token, nonce=nonce, key_mac=key_mac(key, nonce)
+        verifier = key_mac(key, nonce)
+        sender = (
+            DirectSender(
+                owner_token=session.token,
+                nonce=nonce,
+                key_mac=verifier,
+                store_sha256=identity,
+            )
+            if identity is not None
+            else ComparativeSender(
+                owner_token=session.token, nonce=nonce, key_mac=verifier
+            )
         )
         session.adapter.bind_key(key)
-        session.write_fact("cursor", COMPARATIVE_SENDER, sender)
-        session.comparative_can_send = True
+        session.write_fact("cursor", sender_entity, sender)
+        session.ordinary_can_send = True
         await session.submit_shard(shard, payload)
         operations = _operation_rows(session)
 
+    if direct and sender is None:
+        raise IntegrityError(f"{label} lacks its original sender")
     intents = _sender_intents(
         session, shard, sender.owner_token if sender else None, operations
     )
-    receipt = _original_create_receipt(session, shard, intents, allow_missing=True)
+    receipt = _original_create_receipt(
+        session, shard, intents, allow_missing=True, direct=direct
+    )
+    if receipt is not None and direct:
+        session.recover_verified_create(intents[-1], receipt)
     if receipt is not None and not submitting:
         assert sender is not None
         session.budget.remaining()
@@ -544,7 +700,7 @@ async def control_ordinary_comparative(
         if not hmac.compare_digest(sender.key_mac, key_mac(key, sender.nonce)):
             raise LifecycleError(
                 "validation",
-                "OpenAI comparative Batch requires its original credential",
+                f"{label} requires its original credential",
             )
         session.adapter.bind_key(key)
     return receipt
@@ -588,7 +744,15 @@ def admit_study(
     sender = latest(repository, run_id, "cursor", SENDER, StudySender)
     operations = _operation_rows(session)
     if approving is not None:
-        if any((prior, committed, sender, operations)) or stopped(repository, run_id):
+        if any(
+            (
+                prior,
+                committed,
+                sender,
+                operations,
+                _has_direct_sender(repository, run_id),
+            )
+        ) or stopped(repository, run_id):
             raise LifecycleError(
                 "validation",
                 "OpenAI study Batch approval requires an unused active run",
