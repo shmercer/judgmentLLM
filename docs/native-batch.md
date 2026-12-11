@@ -1205,6 +1205,9 @@ provider read. Recovery projects the verified create receipt under executor
 ownership and checks its named reference before credential selection and
 forwarding. Job refresh checks the original manifest, shard and create
 operation in the provider's metadata before admitting result sources.
+Store-only refresh of a minimal Python-origin run checks for a direct
+sender under executor ownership before dispatch. If a direct sender exists,
+supply the original RunSpec for receipt-backed refresh.
 An accepted receipt saved before projection can be recovered
 locally by repeating submit, even with credentials absent. Lost acceptance
 without a retained create receipt remains partial across processes. An

@@ -562,6 +562,7 @@ async def _control(
         control_ordinary_responses,
         has_study_approval,
         ordinary_direct_scope,
+        require_legacy_openai_scope,
         study_seconds_remaining,
     )
 
@@ -844,12 +845,8 @@ async def _control(
         with _errors(identifier, root), Repository(root) as repository:
             with ExecutorOwnership(repository, identifier) as ownership:
                 assert ownership.owner is not None
-                if isinstance(
-                    manifest, ExecutableRunManifestV13
-                ) and has_study_approval(repository, identifier):
-                    raise LifecycleError(
-                        "validation", "OpenAI study Batch requires its original seal"
-                    )
+                if isinstance(manifest, ExecutableRunManifestV13):
+                    require_legacy_openai_scope(repository, identifier)
                 record_stop(repository, identifier, ownership.owner.token, remote=True)
     openai = isinstance(manifest, ExecutableRunManifestV13)
     from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
@@ -925,14 +922,8 @@ async def _control(
                         session.recover_create_receipts()
                     if action == "submit":
                         create_receipt = receipt
-            elif (
-                isinstance(session, OpenAIBatchSession)
-                and action != "stop"
-                and has_study_approval(session.repository, identifier)
-            ):
-                raise LifecycleError(
-                    "validation", "OpenAI study Batch requires its original seal"
-                )
+            elif isinstance(session, OpenAIBatchSession) and action != "stop":
+                require_legacy_openai_scope(session.repository, identifier)
             if ordinary_responses and receipt is None:
                 exhausted = True
             elif waiting:

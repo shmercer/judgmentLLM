@@ -150,6 +150,29 @@ def has_study_approval(repository: Repository, run_id: str) -> bool:
     )
 
 
+def _has_direct_sender(repository: Repository, run_id: str) -> bool:
+    return (
+        repository.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? LIMIT 1",
+            (run_id, DIRECT_SENDER),
+        ).fetchone()
+        is not None
+    )
+
+
+def require_legacy_openai_scope(repository: Repository, run_id: str) -> None:
+    """Check original dispatch authority under executor ownership."""
+    if has_study_approval(repository, run_id):
+        raise LifecycleError(
+            "validation", "OpenAI study Batch requires its original seal"
+        )
+    if _has_direct_sender(repository, run_id):
+        raise LifecycleError(
+            "validation",
+            "OpenAI direct rubric Batch requires its verified original settings",
+        )
+
+
 def requires_study_approval(
     manifest: ExecutableRunManifestV13, spec: RunSpecification
 ) -> bool:
@@ -176,18 +199,13 @@ def ordinary_direct_scope(
         or manifest.execution.cache_policy != "off"
     ):
         return False
-    # A store-only refresh predates the ordinary direct sender. Minimal
-    # Python-origin text runs have no retrievable RunSpec or direct sender.
+    # Minimal Python-origin runs have no stored RunSpec. For store-only
+    # refresh, the owned legacy gate checks the sender before dispatch.
     if (
         polling
         and spec is None
         and manifest.capture == "minimal"
         and manifest.configuration_origin == "python"
-        and repository.connection.execute(
-            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? LIMIT 1",
-            (manifest.run_id, DIRECT_SENDER),
-        ).fetchone()
-        is None
     ):
         return False
     # The V13 manifest predates a run-level native rubric marker. Classify
@@ -720,12 +738,14 @@ def admit_study(
     sender = latest(repository, run_id, "cursor", SENDER, StudySender)
     operations = _operation_rows(session)
     if approving is not None:
-        ordinary_direct_sender = repository.connection.execute(
-            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? LIMIT 1",
-            (run_id, DIRECT_SENDER),
-        ).fetchone()
         if any(
-            (prior, committed, sender, operations, ordinary_direct_sender)
+            (
+                prior,
+                committed,
+                sender,
+                operations,
+                _has_direct_sender(repository, run_id),
+            )
         ) or stopped(repository, run_id):
             raise LifecycleError(
                 "validation",
