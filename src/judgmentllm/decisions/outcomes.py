@@ -9,7 +9,7 @@ from pydantic import Field
 from judgmentllm.decisions._base import DecisionsModel
 from judgmentllm.decisions.replay import ChoiceEvidenceV1
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -58,8 +58,8 @@ def read_outcomes(
     store: ArtifactStore, submission_id: str
 ) -> DecisionsOutcomeVectorV1 | None:
     try:
-        with store.reference_path(outcome_reference(submission_id)).open(
-            "rb"
+        with open_regular_file(
+            store.reference_path(outcome_reference(submission_id)), max_bytes=8_388_608
         ) as stream:
             raw = stream.read(8_388_609)
     except FileNotFoundError:

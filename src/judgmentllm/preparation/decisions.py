@@ -227,8 +227,8 @@ def read_decisions_attempt_commitment(
     ) != (attempt.prompt_sha256, attempt.payload_sha256, attempt.membership_sha256):
         raise PreparationError("Decisions attempt differs from commitment")
     raw = canonical_bytes(receipt)
-    artifact = repository.get_artifact(attempt.run_id, bytes_digest(raw))
-    if store.read(artifact) != raw:
+    artifact = repository.get_registered_artifact(attempt.run_id, bytes_digest(raw))
+    if artifact.byte_length != len(raw) or store.read(artifact) != raw:
         raise PreparationError("Decisions receipt is not retained exactly")
     return receipt
 

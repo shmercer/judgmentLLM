@@ -13,7 +13,11 @@ from typing import Literal, cast
 from pydantic import Field, field_validator
 
 from judgmentllm.decisions._base import DecisionsModel
-from judgmentllm.decisions.outcomes import AnswerAttributionV1, read_outcomes
+from judgmentllm.decisions.outcomes import (
+    AnswerAttributionV1,
+    DecisionsOutcomeVectorV1,
+    read_outcomes,
+)
 from judgmentllm.decisions.records import (
     DecisionsLimitsV1,
     DecisionsLimitsV2,
@@ -26,7 +30,7 @@ from judgmentllm.decisions.transport import DecisionsCommitmentV1, decisions_req
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.lifecycle_models import DecisionsRejectionDiagnostic, DecisionsStatusV1
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.bulk import (
     CommittedBulkReservation,
     ReservationRows,
@@ -185,6 +189,7 @@ _COMPANION_NAMES = (
     "physical.jsonl",
     "physical.csv",
 )
+_MANIFEST_LIMIT = 1_048_576
 
 
 class DecisionsProvenanceManifestV1(DecisionsModel):
@@ -456,6 +461,19 @@ class _Totals:
         )
 
 
+def _verify_registered_receipt(
+    repository: Repository,
+    artifacts: ArtifactStore,
+    run_id: str,
+    receipt: DecisionsInvocationV1 | DecisionsOutcomeVectorV1,
+) -> None:
+    raw = canonical_bytes(receipt)
+    artifact = repository.get_registered_artifact(run_id, bytes_digest(raw))
+    if artifact.byte_length != len(raw):
+        raise IntegrityError("registered Decisions receipt has conflicting byte length")
+    artifacts.verify(artifact)
+
+
 def physical_rows(
     repository: Repository,
     manifest: ExecutableRunManifestV8,
@@ -464,7 +482,9 @@ def physical_rows(
     event_cut: int | None = None,
 ) -> Iterator[PhysicalProvenanceV1]:
     run_id = manifest.run_id
-    artifacts = ArtifactStore(repository.run_directory(run_id), create=False)
+    artifacts = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
     gemini = isinstance(manifest, ExecutableRunManifestV11)
     typesafe = isinstance(manifest, ExecutableRunManifestV10)
     reservations = (
@@ -526,7 +546,7 @@ def physical_rows(
                 or fact.payload_sha256 != attempt.payload_sha256
             ):
                 raise IntegrityError("Decisions forwarding fact differs from attempt")
-            repository.get_artifact(run_id, bytes_digest(canonical_bytes(fact)))
+            _verify_registered_receipt(repository, artifacts, run_id, fact)
         observation = (
             repository.get_observation_for_submission(run_id, submission.submission_id)
             if submission
@@ -810,7 +830,9 @@ def _question_rows(
     physical: PhysicalProvenanceV1,
     result_high: int,
 ) -> Iterator[QuestionProvenanceV1]:
-    artifacts = ArtifactStore(repository.run_directory(manifest.run_id), create=False)
+    artifacts = ArtifactStore(
+        repository.run_directory(manifest.run_id), create=False, bounded_reads=True
+    )
     commitment = read_transport_commitment(artifacts, physical.identity.attempt_id)
     assert isinstance(commitment, DecisionsCommitmentV1)
     results = repository.get_results_for_attempt(
@@ -823,9 +845,7 @@ def _question_rows(
     )
     if results:
         if vector is not None:
-            repository.get_artifact(
-                manifest.run_id, bytes_digest(canonical_bytes(vector))
-            )
+            _verify_registered_receipt(repository, artifacts, manifest.run_id, vector)
             if (
                 vector.identity != physical.identity
                 or vector.commitment_sha256 != commitment.commitment_sha256
@@ -954,15 +974,21 @@ def _occurrence_rows(
 
 
 def read_decisions_provenance(
-    repository: Repository, run_id: str, bundle_id: str
+    repository: Repository,
+    run_id: str,
+    bundle_id: str,
+    *,
+    max_companion_bytes: int | None = None,
 ) -> DecisionsProvenanceReportV1 | DecisionsProvenanceReportV2 | None:
     if len(bundle_id) != 64 or any(c not in "0123456789abcdef" for c in bundle_id):
         raise ValueError("invalid Decisions bundle identity")
-    artifacts = ArtifactStore(repository.run_directory(run_id), create=False)
+    artifacts = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
     path = artifacts.reference_path(_reference(bundle_id))
     try:
-        with path.open("rb") as stream:
-            raw = stream.read(1_048_577)
+        with open_regular_file(path, max_bytes=_MANIFEST_LIMIT) as stream:
+            raw = stream.read(_MANIFEST_LIMIT + 1)
     except FileNotFoundError:
         return None
     manifest = _parse_manifest(raw)
@@ -972,7 +998,7 @@ def read_decisions_provenance(
         if manifest.files[-1].rows != manifest.totals.logical_tasks:
             raise IntegrityError("Decisions occurrence count differs from the manifest")
     if (
-        len(raw) > 1_048_576
+        len(raw) > _MANIFEST_LIMIT
         or canonical_bytes(manifest) != raw
         or manifest.run_id != run_id
         or manifest.bundle_id != bundle_id
@@ -989,24 +1015,38 @@ def read_decisions_provenance(
             manifest.event_high_water_mark,
         ],
     )
+    seal = repository.get_run(run_id).manifest_sha256
     if (
-        repository.decisions_version(run_id) != 4
+        seal is None
+        or repository.decisions_version(run_id) != 4
         or expected != bundle_id
-        or manifest.source_manifest_sha256
-        != repository.get_manifest(run_id).artifact.sha256
+        or manifest.source_manifest_sha256 != seal
     ):
         raise IntegrityError("Decisions provenance snapshot identity differs")
-    repository.get_artifact(run_id, bytes_digest(raw))
+    if artifacts.verify(repository.get_registered_artifact(run_id, seal)) is None:
+        raise IntegrityError("Decisions provenance requires a retained seal")
+    registered_manifest = repository.get_registered_artifact(run_id, bytes_digest(raw))
+    if (
+        registered_manifest.byte_length != len(raw)
+        or artifacts.verify(registered_manifest) is None
+    ):
+        raise IntegrityError("Decisions provenance differs from its retained manifest")
     for file in manifest.files:
-        registered = repository.get_artifact(run_id, file.artifact.sha256)
+        registered = repository.get_registered_artifact(run_id, file.artifact.sha256)
         if (
             registered.byte_length != file.artifact.byte_length
+            or registered.relative_path not in (None, file.artifact.relative_path)
             or file.artifact.media_type
             != ("application/x-ndjson" if file.name.endswith(".jsonl") else "text/csv")
             or file.artifact.relative_path
             != f"objects/{file.artifact.sha256[:2]}/{file.artifact.sha256}"
         ):
             raise IntegrityError("Decisions companion publication metadata differs")
+        if (
+            max_companion_bytes is not None
+            and file.artifact.byte_length > max_companion_bytes
+        ):
+            raise IntegrityError("Decisions companion exceeds its handoff byte limit")
         artifacts.verify(file.artifact)
     report_type = (
         DecisionsProvenanceReportV5
@@ -1034,6 +1074,8 @@ def export_decisions_provenance(
     *,
     store: str | Path,
     include_occurrences: bool = False,
+    verify_cached_snapshot: bool = False,
+    max_companion_bytes: int | None = None,
     fault: Callable[[str], None] | None = None,
     verify_initial_membership: Callable[
         [Iterator[DecisionsCommitmentV1], ArtifactIdentity, ArtifactIdentity], None
@@ -1044,6 +1086,8 @@ def export_decisions_provenance(
 
     The optional handoff verifier consumes the sealed initial commitments and
     checks the question and physical JSONL artifacts within that same cut.
+    Comparative handoff compares cached companions with a fresh projection
+    from this snapshot before issuing a new receipt.
     """
 
     def checkpoint(stage: str) -> None:
@@ -1053,7 +1097,12 @@ def export_decisions_provenance(
     with ReadOnlyRepository(store) as inspection:
         preflight_run_write(inspection, run_id)
     with Repository(store) as repository:
-        manifest = _load_manifest(repository, run_id, unsealed=False)
+        manifest = _load_manifest(
+            repository,
+            run_id,
+            unsealed=False,
+            registered_manifest=max_companion_bytes is not None,
+        )
         if not isinstance(manifest, ExecutableRunManifestV8):
             raise ValueError("Decisions provenance requires a frozen V4 run")
         if include_occurrences and manifest.pair_presentations is None:
@@ -1074,7 +1123,9 @@ def export_decisions_provenance(
             if include_occurrences
             else legacy_manifest_type
         )
-        artifacts = ArtifactStore(repository.run_directory(run_id), create=False)
+        artifacts = ArtifactStore(
+            repository.run_directory(run_id), create=False, bounded_reads=True
+        )
 
         def verify_membership(
             files: Sequence[CompanionFileV1 | OccurrenceFileV1],
@@ -1108,11 +1159,17 @@ def export_decisions_provenance(
                     event_high,
                 ],
             )
+            existing = None
             if artifacts.reference_path(_reference(bundle_id)).exists():
                 # A same-cut exporter can publish after this snapshot opens.
                 with ReadOnlyRepository(repository.root) as registry:
-                    existing = read_decisions_provenance(registry, run_id, bundle_id)
-                if existing is not None:
+                    existing = read_decisions_provenance(
+                        registry,
+                        run_id,
+                        bundle_id,
+                        max_companion_bytes=max_companion_bytes,
+                    )
+                if existing is not None and not verify_cached_snapshot:
                     if include_occurrences:
                         for _ in _occurrence_rows(repository, manifest, artifacts):
                             pass
@@ -1180,10 +1237,32 @@ def export_decisions_provenance(
                     row_counts.append(count)
                 checkpoint("after_provenance_serialization")
                 files: list[CompanionFileV1 | OccurrenceFileV1] = []
-                for path, count in zip(paths, row_counts, strict=True):
+                for index, (path, count) in enumerate(
+                    zip(paths, row_counts, strict=True)
+                ):
+                    if existing is not None:
+                        cached = existing.manifest.files[index]
+                        with open_regular_file(
+                            path,
+                            byte_length=cached.artifact.byte_length,
+                            max_bytes=max_companion_bytes,
+                        ) as stream:
+                            content = stream.read(cached.artifact.byte_length + 1)
+                        if (bytes_digest(content), len(content), count) != (
+                            cached.artifact.sha256,
+                            cached.artifact.byte_length,
+                            cached.rows,
+                        ):
+                            raise IntegrityError(
+                                "cached Decisions companion differs from the selected cut"
+                            )
+                        files.append(cached)
+                        continue
 
                     def chunks(selected_path: Path = path) -> Iterator[bytes]:
-                        with selected_path.open("rb") as stream:
+                        with open_regular_file(
+                            selected_path, max_bytes=max_companion_bytes
+                        ) as stream:
                             while chunk := stream.read(65_536):
                                 yield chunk
 
@@ -1225,6 +1304,12 @@ def export_decisions_provenance(
                 ),
             )
         )
+        if existing is not None:
+            if bundle != existing.manifest:
+                raise IntegrityError(
+                    "cached Decisions provenance differs from the selected cut"
+                )
+            return existing
         identity = artifacts.put(canonical_bytes(bundle), "application/json")
         with repository.transaction():
             for file in bundle.files:
@@ -1246,6 +1331,8 @@ def export_decisions_provenance(
         checkpoint("before_provenance_reference")
         artifacts.publish_reference(identity, _reference(bundle_id))
         checkpoint("after_provenance_reference")
-        published = read_decisions_provenance(repository, run_id, bundle_id)
+        published = read_decisions_provenance(
+            repository, run_id, bundle_id, max_companion_bytes=max_companion_bytes
+        )
         assert published is not None
         return published

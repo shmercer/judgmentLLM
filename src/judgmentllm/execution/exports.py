@@ -11,7 +11,7 @@ from typing import Literal, cast
 from pydantic import Field
 
 from judgmentllm.io import Result, export_results_csv, write_results_jsonl
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
@@ -47,8 +47,8 @@ class ExportReport(ExecutionModel):
     run_complete: bool
 
 
-def _chunks(path: Path) -> Iterator[bytes]:
-    with path.open("rb") as stream:
+def _chunks(path: Path, max_bytes: int | None) -> Iterator[bytes]:
+    with open_regular_file(path, max_bytes=max_bytes) as stream:
         while chunk := stream.read(64 * 1024):
             yield chunk
 
@@ -77,6 +77,7 @@ def export_run(
     page_size: int = 128,
     na_string: str = "NA",
     fault: ExportFault | None = None,
+    max_artifact_bytes: int | None = None,
 ) -> ExportReport:
     """Stream a fixed all-attempt snapshot and publish once without provider access.
 
@@ -118,7 +119,7 @@ def export_run(
             [run_id, format, view, selected, na_string if view == "r" else None],
         )
         root = repository.run_directory(run_id)
-        artifact_store = ArtifactStore(root)
+        artifact_store = ArtifactStore(root, bounded_reads=True)
         checkpoint("after_export_snapshot")
         existing = repository.connection.execute(
             "SELECT * FROM exports WHERE run_id=? AND export_id=?",
@@ -170,7 +171,7 @@ def export_run(
                     os.fsync(stream.fileno())
                 checkpoint("after_export_serialization")
                 artifact = artifact_store.put_stream(
-                    _chunks(path),
+                    _chunks(path, max_artifact_bytes),
                     "application/x-ndjson" if format == "jsonl" else "text/csv",
                 )
             checkpoint("after_export_artifact")
@@ -250,6 +251,10 @@ def export_run(
             media_type="application/x-ndjson" if format == "jsonl" else "text/csv",
             relative_path=f"objects/{digest[:2]}/{digest}",
         )
+        if max_artifact_bytes is not None and artifact.byte_length > max_artifact_bytes:
+            raise IntegrityError(
+                "canonical result export exceeds its handoff byte limit"
+            )
         path = artifact_store.verify(artifact)
         if path is None:
             raise IntegrityError("published export requires retained bytes")

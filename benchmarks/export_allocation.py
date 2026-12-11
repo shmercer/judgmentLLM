@@ -68,7 +68,7 @@ def component(
                 "SELECT COUNT(*) FROM results WHERE run_id=? AND result_seq<=?",
                 (run_id, selected),
             ).fetchone()[0]
-            artifact_store = ArtifactStore(output / "artifacts")
+            artifact_store = ArtifactStore(output / "artifacts", bounded_reads=True)
 
             def records() -> Iterator[Result]:
                 for _number, record in enumerate(
@@ -96,7 +96,7 @@ def component(
                     stream.flush()
                     os.fsync(stream.fileno())
                 artifact = artifact_store.put_stream(
-                    exports._chunks(path),  # pyright: ignore[reportPrivateUsage]
+                    exports._chunks(path, max_bytes=None),  # pyright: ignore[reportPrivateUsage]
                     "application/x-ndjson"
                     if original["format"] == "jsonl"
                     else "text/csv",

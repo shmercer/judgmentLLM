@@ -1,4 +1,4 @@
-"""Publish and reopen a pinned, local OpenAI Decisions rubric result cut."""
+"""Publish and reopen pinned local Decisions result cuts."""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ from contextlib import ExitStack
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, TypeAdapter
 
 from judgmentllm.decisions.provenance import (
     CompanionFileV1,
     DecisionsProvenanceManifestV2,
+    DecisionsProvenanceManifestV5,
     PhysicalProvenanceV2,
     QuestionProvenanceV1,
     export_decisions_provenance,
@@ -34,14 +35,18 @@ from judgmentllm.persistence.models import SHA256, ArtifactIdentity, IntegrityEr
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import FileSignature, PreparationError
-from judgmentllm.preparation.manifest import ExecutableRunManifestV9
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV8,
+    ExecutableRunManifestV9,
+    parse_executable_manifest,
+)
 from judgmentllm.preparation.store_identity import (
     PreparationIdentity,
     PreparationIdentityUnavailable,
     new_preparation_identity,
     require_preparation_identity,
 )
-from judgmentllm.results import RubricResult
+from judgmentllm.results import PairwiseResult, RubricResult
 from judgmentllm.transport import PhysicalRequestIdentityV1
 
 _METADATA_LIMIT = 1_048_576
@@ -63,11 +68,33 @@ class DecisionsHandoffV1(StrictModel):
     results: ArtifactIdentity
 
 
+class DecisionsHandoffV2(DecisionsHandoffV1):
+    handoff_version: Literal[2] = 2  # pyright: ignore[reportIncompatibleVariableOverride]
+    result_high_water_mark: int = Field(ge=0)
+    result_rows: int = Field(ge=0)
+    usage_high_water_mark: int = Field(ge=0)
+    event_high_water_mark: int = Field(ge=0)
+
+
+_RECEIPT = TypeAdapter(
+    Annotated[
+        DecisionsHandoffV1 | DecisionsHandoffV2, Field(discriminator="handoff_version")
+    ]
+)
+
+
 class DecisionsHandoffReportV1(StrictModel):
     handoff_version: Literal[1] = 1
     run_id: ID
     handoff_sha256: SHA256
     artifacts: dict[Literal["handoff"], str]
+
+
+class DecisionsHandoffReportV2(DecisionsHandoffReportV1):
+    handoff_version: Literal[2] = 2  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+DecisionsHandoffReport = DecisionsHandoffReportV1 | DecisionsHandoffReportV2
 
 
 def _location(store: Path, run_id: str) -> tuple[Path, Path]:
@@ -141,9 +168,7 @@ def _read_object(directory: Path, file: ArtifactIdentity, limit: int) -> bytes:
     return _verified_bytes(directory, path, file.sha256, limit, length=file.byte_length)
 
 
-def _verify_provenance(
-    directory: Path, receipt: DecisionsHandoffV1
-) -> tuple[CompanionFileV1, CompanionFileV1]:
+def _provenance_bytes(directory: Path, receipt: DecisionsHandoffV1) -> bytes:
     file = receipt.provenance_manifest
     raw = _read_object(directory, file, _METADATA_LIMIT)
     _verified_bytes(
@@ -153,6 +178,13 @@ def _verify_provenance(
         _METADATA_LIMIT,
         length=file.byte_length,
     )
+    return raw
+
+
+def _verify_provenance(
+    directory: Path, receipt: DecisionsHandoffV1
+) -> tuple[CompanionFileV1, CompanionFileV1]:
+    raw = _provenance_bytes(directory, receipt)
     bundle = DecisionsProvenanceManifestV2.model_validate_json(raw)
     if (
         canonical_bytes(bundle) != raw
@@ -175,6 +207,101 @@ def _verify_provenance(
     ):
         raise IntegrityError("Decisions handoff provenance differs from its cut")
     return bundle.files[0], bundle.files[2]
+
+
+def _verify_comparative_cut(
+    directory: Path, receipt: DecisionsHandoffV2, seal: bytes
+) -> None:
+    _verified_bytes(
+        directory,
+        _object_path(receipt.source_manifest_sha256),
+        receipt.source_manifest_sha256,
+        _METADATA_LIMIT,
+        length=len(seal),
+    )
+    manifest = parse_executable_manifest(seal)
+    if (
+        not isinstance(manifest, ExecutableRunManifestV8)
+        or manifest.task_kind != "pairwise"
+        or manifest.pair_presentations is None
+        or manifest.run_id != receipt.run_id
+    ):
+        raise IntegrityError("Decisions comparative handoff requires a sealed schedule")
+
+    raw = _provenance_bytes(directory, receipt)
+    bundle = DecisionsProvenanceManifestV5.model_validate_json(raw)
+    cut = [
+        receipt.run_id,
+        receipt.source_manifest_sha256,
+        receipt.result_high_water_mark,
+        receipt.usage_high_water_mark,
+        receipt.event_high_water_mark,
+    ]
+    if (
+        canonical_bytes(bundle) != raw
+        or [
+            bundle.run_id,
+            bundle.source_manifest_sha256,
+            bundle.result_high_water_mark,
+            bundle.usage_high_water_mark,
+            bundle.event_high_water_mark,
+        ]
+        != cut
+        or bundle.bundle_id != receipt.bundle_id
+        or semantic_digest("decisions-provenance-v5", cut) != receipt.bundle_id
+        or tuple(file.name for file in bundle.files)
+        != (
+            "questions.jsonl",
+            "questions.csv",
+            "physical.jsonl",
+            "physical.csv",
+            "occurrences.jsonl",
+        )
+        or bundle.files[-1].rows != manifest.logical_task_count
+        or receipt.provenance_manifest.media_type != "application/json"
+        or receipt.results.media_type != "application/x-ndjson"
+        or (receipt.result_high_water_mark == 0) != (receipt.result_rows == 0)
+    ):
+        raise IntegrityError(
+            "Decisions comparative handoff provenance differs from its cut"
+        )
+
+    # The V5 exporter verifies the sealed schedule and projects the physical
+    # evidence and usage once. Verify all five committed companion objects.
+    questions = bundle.files[0]
+    for file in bundle.files[1:]:
+        _read_object(directory, file.artifact, _ROWS_LIMIT)
+
+    # Canonical exports are published separately. Require a one-to-one link
+    # at this cut, including unsuccessful outcomes and explicit retry attempts.
+    outcomes: dict[tuple[str, str, str], tuple[str, str]] = {}
+    for line in BytesIO(_read_object(directory, questions.artifact, _ROWS_LIMIT)):
+        row = QuestionProvenanceV1.model_validate_json(line)
+        if row.normalized_result_sha256 is None and row.status is None:
+            continue
+        key = (row.identity.request_uid, row.identity.attempt_id, row.question.task_id)
+        if (
+            row.identity.run_id != receipt.run_id
+            or row.status is None
+            or row.normalized_result_sha256 is None
+            or key in outcomes
+        ):
+            raise IntegrityError("Decisions comparative handoff question link differs")
+        outcomes[key] = (row.status, row.normalized_result_sha256)
+    if len(outcomes) != receipt.result_rows:
+        raise IntegrityError("Decisions comparative handoff result count differs")
+    for line in BytesIO(_read_object(directory, receipt.results, _ROWS_LIMIT)):
+        result = PairwiseResult.model_validate_json(line)
+        key = (result.request_uid, result.attempt_id, result.task_id)
+        if (
+            result.run_id != receipt.run_id
+            or result.manifest_sha256 != receipt.source_manifest_sha256
+            or outcomes.pop(key, None)
+            != (result.status, semantic_digest("normalized-result", result))
+        ):
+            raise IntegrityError("Decisions comparative handoff result link differs")
+    if outcomes:
+        raise IntegrityError("Decisions comparative handoff is missing linked results")
 
 
 def _verify_initial_membership(
@@ -302,16 +429,23 @@ def _verify_links(
         raise IntegrityError("Decisions handoff links are incomplete")
 
 
-def _report(directory: Path, run_id: str, digest: str) -> DecisionsHandoffReportV1:
-    return DecisionsHandoffReportV1(
-        run_id=run_id,
+def _report(
+    directory: Path, receipt: DecisionsHandoffV1, digest: str
+) -> DecisionsHandoffReport:
+    report_type = (
+        DecisionsHandoffReportV2
+        if isinstance(receipt, DecisionsHandoffV2)
+        else DecisionsHandoffReportV1
+    )
+    return report_type(
+        run_id=receipt.run_id,
         handoff_sha256=digest,
         artifacts={"handoff": str(directory / _object_path(digest))},
     )
 
 
-def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffReportV1:
-    """Explicitly publish a canonical result file and a matching Decisions v2 cut."""
+def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffReport:
+    """Explicitly publish canonical results and their matching Decisions cut."""
     root, directory = _location(store, run_id)
     try:
         store_identity = new_preparation_identity(root, run_id)
@@ -322,7 +456,10 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
         ) from None
     with ReadOnlyRepository(root) as repository:
         run = repository.get_run(run_id)
-        if (run.task_kind, run.provider, run.endpoint) != (
+        comparative = (
+            run.task_kind == "pairwise" and repository.decisions_version(run_id) == 4
+        )
+        if not comparative and (run.task_kind, run.provider, run.endpoint) != (
             "rubric",
             "openai",
             "decisions",
@@ -331,18 +468,39 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
                 "unsupported_capability",
                 "handoff requires an OpenAI Decisions rubric run",
             )
-        if (
-            run.manifest_sha256 is None
-            or run.state not in {"completed", "partial", "failed"}
-            or repository.summary(run_id).unresolved_submissions
+        if run.manifest_sha256 is None or (
+            not comparative
+            and (
+                run.state not in {"completed", "partial", "failed"}
+                or repository.summary(run_id).unresolved_submissions
+            )
         ):
             raise LifecycleError(
-                "validation", "handoff requires a settled Decisions run"
+                "validation",
+                "handoff requires a sealed Decisions run"
+                if comparative
+                else "handoff requires a settled Decisions run",
             )
-        _verified_bytes(
+        seal = _verified_bytes(
             directory, "manifest.json", run.manifest_sha256, _METADATA_LIMIT
         )
-        manifest = _load_manifest(repository, run_id, unsealed=False)
+        manifest = _load_manifest(
+            repository, run_id, unsealed=False, registered_manifest=True
+        )
+    if comparative:
+        if (
+            not isinstance(manifest, ExecutableRunManifestV8)
+            or manifest.pair_presentations is None
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "comparative handoff requires a sealed V4 Decisions pair presentation schedule",
+            )
+        manifest.verify_bound_start_identity(root, run.created_at)
+        receipt = _publish_comparative_cut(
+            run_id, root, directory, store_identity, seal
+        )
+        return _publish_receipt(root, directory, receipt)
     if type(manifest) is not ExecutableRunManifestV9:
         raise LifecycleError(
             "unsupported_capability",
@@ -382,53 +540,101 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
         raise LifecycleError(
             "validation", "handoff requires all original Decisions results"
         )
-    raw = canonical_bytes(provenance)
-    digest = bytes_digest(raw)
-    provenance_identity = ArtifactIdentity(
-        sha256=digest,
-        byte_length=len(raw),
-        media_type="application/json",
-        relative_path=_object_path(digest),
-    )
     receipt = DecisionsHandoffV1(
         run_id=run_id,
         store_identity=store_identity,
         source_manifest_sha256=provenance.source_manifest_sha256,
         bundle_id=provenance.bundle_id,
-        provenance_manifest=provenance_identity,
+        provenance_manifest=_provenance_identity(provenance),
         result_high_water_mark=provenance.result_high_water_mark,
         result_rows=exported.row_count,
         results=exported.artifact,
     )
     questions, physical = _verify_provenance(directory, receipt)
     _verify_links(directory, receipt, manifest, questions, physical)
-    require_preparation_identity(root, run_id, store_identity)
+    return _publish_receipt(root, directory, receipt)
+
+
+def _publish_receipt(
+    root: Path, directory: Path, receipt: DecisionsHandoffV1
+) -> DecisionsHandoffReport:
+    require_preparation_identity(root, receipt.run_id, receipt.store_identity)
     receipt_bytes = canonical_bytes(receipt)
     if len(receipt_bytes) > _RECEIPT_LIMIT:
         raise IntegrityError("Decisions handoff metadata exceeds its limit")
-    identity = ArtifactStore(directory, create=False).put(
+    identity = ArtifactStore(directory, create=False, bounded_reads=True).put(
         receipt_bytes, "application/json"
     )
-    require_preparation_identity(root, run_id, store_identity)
-    return _report(directory, run_id, identity.sha256)
+    require_preparation_identity(root, receipt.run_id, receipt.store_identity)
+    return _report(directory, receipt, identity.sha256)
+
+
+def _provenance_identity(provenance: DecisionsProvenanceManifestV2) -> ArtifactIdentity:
+    raw = canonical_bytes(provenance)
+    digest = bytes_digest(raw)
+    return ArtifactIdentity(
+        sha256=digest,
+        byte_length=len(raw),
+        media_type="application/json",
+        relative_path=_object_path(digest),
+    )
+
+
+def _publish_comparative_cut(
+    run_id: str, root: Path, directory: Path, store_identity: str, seal: bytes
+) -> DecisionsHandoffV2:
+    provenance = export_decisions_provenance(
+        run_id,
+        store=root,
+        include_occurrences=True,
+        verify_cached_snapshot=True,
+        max_companion_bytes=_ROWS_LIMIT,
+    ).manifest
+    if not isinstance(provenance, DecisionsProvenanceManifestV5) or (
+        provenance.source_manifest_sha256 != bytes_digest(seal)
+    ):
+        raise IntegrityError("Decisions provenance differs from the selected run")
+    exported = export_run(
+        run_id,
+        store=root,
+        high_water_mark=provenance.result_high_water_mark,
+        max_artifact_bytes=_ROWS_LIMIT,
+    )
+    receipt = DecisionsHandoffV2(
+        run_id=run_id,
+        store_identity=store_identity,
+        source_manifest_sha256=provenance.source_manifest_sha256,
+        bundle_id=provenance.bundle_id,
+        provenance_manifest=_provenance_identity(provenance),
+        result_high_water_mark=provenance.result_high_water_mark,
+        usage_high_water_mark=provenance.usage_high_water_mark,
+        event_high_water_mark=provenance.event_high_water_mark,
+        result_rows=exported.row_count,
+        results=exported.artifact,
+    )
+    _verify_comparative_cut(directory, receipt, seal)
+    return receipt
 
 
 def open_decisions_handoff(
     run_id: str, *, store: Path, handoff_sha256: str
-) -> DecisionsHandoffReportV1:
+) -> DecisionsHandoffReport:
     """Reopen only a caller-pinned publication, using no SQLite connection."""
     digest = _DIGEST.validate_python(handoff_sha256)
     root, directory = _location(store, run_id)
     raw = _verified_bytes(directory, _object_path(digest), digest, _RECEIPT_LIMIT)
-    receipt = DecisionsHandoffV1.model_validate_json(raw)
+    receipt = _RECEIPT.validate_json(raw)
     if canonical_bytes(receipt) != raw or receipt.run_id != run_id:
         raise IntegrityError("Decisions handoff receipt differs from the selected run")
     require_preparation_identity(root, run_id, receipt.store_identity)
-    _verified_bytes(
+    seal = _verified_bytes(
         directory, "manifest.json", receipt.source_manifest_sha256, _METADATA_LIMIT
     )
-    questions, physical = _verify_provenance(directory, receipt)
-    for file in (receipt.results, questions.artifact, physical.artifact):
-        _read_object(directory, file, _ROWS_LIMIT)
+    if isinstance(receipt, DecisionsHandoffV2):
+        _verify_comparative_cut(directory, receipt, seal)
+    else:
+        questions, physical = _verify_provenance(directory, receipt)
+        for file in (receipt.results, questions.artifact, physical.artifact):
+            _read_object(directory, file, _ROWS_LIMIT)
     require_preparation_identity(root, run_id, receipt.store_identity)
-    return _report(directory, run_id, digest)
+    return _report(directory, receipt, digest)

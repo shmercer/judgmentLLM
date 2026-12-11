@@ -31,6 +31,19 @@ completeness check, including when `result_high_water_mark` is zero. Match
 against the consumer's own run-bound scientific mapping before selecting
 attempts for analysis. [Grouped Decisions occurrence contract](data-contracts.md#grouped-decisions-occurrence-crosswalk)
 
+To save a comparative Decisions cut, call `results publish-decisions` and keep
+`data$handoff_sha256` with the run ID, original store, and source manifest seal.
+In a fresh R process, pass that digest to `results open-decisions` and require
+`data$handoff_version == 2L`. Verify the receipt bytes against the saved digest
+and match its run ID and seal to the original handle. Use `provenance_manifest`
+and `results` from that receipt and the companion descriptors from its V5
+manifest. The descriptors are relative to the run directory, three levels up
+from `artifacts$handoff`. Check the bytes that R reads against those descriptors.
+The same join applies to a zero-result or partial historical cut on a read-only
+store. Preserve the original orientation, supplied confidence, and full
+probabilities. Count usage once per physical attempt.
+[Comparative handoff contract](data-contracts.md#comparative-decisions-result-handoff-v2)
+
 For a bound grouped OpenAI Decisions comparative run, choose and persist the string run
 ID and absolute store before calling `runs prepare`. Check envelope version 1
 and `data$preparation$preparation_version == 1L` and retain the manifest digest.

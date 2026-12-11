@@ -90,6 +90,9 @@ class StagedArtifact:
 
     def verify(self) -> Path:
         """Reread the exact staging bytes without materializing the file."""
+        if self.store.bounded_reads:
+            self.store._verify_at(self.path, self.identity)  # pyright: ignore[reportPrivateUsage]
+            return self.path
         try:
             if _file_digest(self.path) != (
                 self.identity.sha256,
@@ -210,6 +213,10 @@ class ArtifactStore:
         path = self._path(identity)
         if path is None:
             return None
+        self._verify_at(path, identity)
+        return path
+
+    def _verify_at(self, path: Path, identity: ArtifactIdentity) -> None:
         try:
             digest = hashlib.sha256()
             length = 0
@@ -235,7 +242,6 @@ class ArtifactStore:
             raise ArtifactIntegrityError(
                 "retained artifact failed content verification"
             )
-        return path
 
     def read(
         self, identity: ArtifactIdentity, *, max_bytes: int | None = None
@@ -411,13 +417,14 @@ class ArtifactStore:
             try:
                 os.link(source, target)
             except FileExistsError:
-                if _file_digest(target) != (identity.sha256, identity.byte_length):
+                try:
+                    self._verify_at(target, identity)
+                except ArtifactIntegrityError:
                     raise ArtifactIntegrityError(
                         "reference already has conflicting content"
                     ) from None
             _fsync_directory(target.parent)
-            if _file_digest(target) != (identity.sha256, identity.byte_length):
-                raise ArtifactIntegrityError("reference failed content verification")
+            self._verify_at(target, identity)
         except OSError:
             raise PersistenceError("reference could not be durably published") from None
         return target

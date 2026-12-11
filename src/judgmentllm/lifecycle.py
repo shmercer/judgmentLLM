@@ -41,7 +41,7 @@ from judgmentllm.config import (
     validate_run_spec,
 )
 from judgmentllm.decisions.handoff import (
-    DecisionsHandoffReportV1,
+    DecisionsHandoffReport,
     open_decisions_handoff,
     publish_decisions_handoff,
 )
@@ -1765,15 +1765,15 @@ def export_run_provenance(
         return export_bulk_provenance(identifier, root=root)
 
 
-def publish_decisions_results(run_id: str, *, store: Path) -> DecisionsHandoffReportV1:
-    """Publish a settled original OpenAI rubric cut and its usage evidence."""
+def publish_decisions_results(run_id: str, *, store: Path) -> DecisionsHandoffReport:
+    """Publish a comparative V5 cut or a settled OpenAI Decisions rubric cut."""
     with _errors(run_id, store):
         return publish_decisions_handoff(run_id, store=store)
 
 
 def open_decisions_results(
     run_id: str, *, store: Path, handoff_sha256: str
-) -> DecisionsHandoffReportV1:
+) -> DecisionsHandoffReport:
     """Verify an exact Decisions publication without querying current run state."""
     with _errors(run_id, store):
         return open_decisions_handoff(

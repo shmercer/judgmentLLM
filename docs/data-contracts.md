@@ -416,6 +416,34 @@ files by digest and length, with bounded reads. It attests to the saved cut.
 Consumers must verify the receipt and the same file bytes they parse.
 [CLI commands](cli-spec.md#grouped-decisions-result-handoff)
 
+## Comparative Decisions result handoff v2
+
+Version 2 uses the same content-addressed receipt and original store generation
+binding as version 1. It binds the run ID and executable manifest seal to the
+exact V5 `provenance_manifest` descriptor, `bundle_id`, and result, usage and
+event high-water marks. The V5 manifest in turn commits to all five companion
+descriptors, including the complete `occurrences.jsonl` schedule. The `results`
+descriptor and `result_rows` identify canonical all-attempt JSONL at the
+same result mark. A zero result mark has zero rows and an empty JSONL file.
+
+Publication checks the canonical results against the named question result links,
+including unsuccessful outcomes and the distinct physical identities of retries.
+Before issuing a fresh receipt from a cached bundle, publication compares its
+companions with the sealed occurrence schedule and the selected result, usage
+and event snapshot. It checks retained publication files and the receipt and
+evidence files used to rebuild the snapshot for regular-file type and byte
+bounds before reading them.
+Usage stays on the physical companion. Canonical probabilities and
+provider-supplied confidence retain their existing meanings and values.
+Reopen verifies the original store generation, executable seal, receipt,
+V5 reference and manifest, five companions, and canonical results by exact byte
+identity. It verifies the result links within the saved cut after run advancement,
+without reading SQLite. The existing 16 KiB receipt and 1 MiB per metadata file
+limits apply. Each companion and the canonical JSONL file is capped at 16 MiB for
+the handoff. Resolve descriptors relative to the original run directory and
+verify the same bytes the consumer parses.
+[CLI commands](cli-spec.md#grouped-decisions-result-handoff)
+
 ## Implemented PR B boundary
 
 `RunSpecV4` now admits the strict immutable `RequestGroupingSpecV1` single/auto

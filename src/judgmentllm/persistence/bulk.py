@@ -9,7 +9,7 @@ from pydantic import Field, model_validator
 
 from judgmentllm.config import BulkLimits
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -95,7 +95,9 @@ def committed_reservations(
         raise IntegrityError("bulk reservation journal counts differ")
     if not counts[0]:
         return
-    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
     events = connection.execute(
         """
         SELECT debit.event_seq, debit.entity_id AS submission_id, s.payload_sha256,
@@ -138,7 +140,7 @@ def committed_reservations(
         raw = store.read(artifact)
         reference = store.reference_path(reservation_reference(row["submission_id"]))
         try:
-            with reference.open("rb") as stream:
+            with open_regular_file(reference, byte_length=len(raw)) as stream:
                 if stream.read(_MAX_RECEIPT + 1) != raw:
                     raise IntegrityError("bulk reservation reference differs")
             receipt = BulkReservation.model_validate_json(raw)

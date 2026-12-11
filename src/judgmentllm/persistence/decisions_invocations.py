@@ -8,7 +8,7 @@ from pydantic import model_validator
 
 from judgmentllm.decisions._base import DecisionsModel
 from judgmentllm.evidence.usage import ProviderUsage
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -75,8 +75,9 @@ def read_invocation(
     store: ArtifactStore, submission_id: str
 ) -> DecisionsInvocationV1 | None:
     try:
-        with store.reference_path(invocation_reference(submission_id)).open(
-            "rb"
+        with open_regular_file(
+            store.reference_path(invocation_reference(submission_id)),
+            max_bytes=1_048_576,
         ) as stream:
             raw = stream.read(1_048_577)
     except FileNotFoundError:
