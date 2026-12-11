@@ -807,6 +807,7 @@ def _load_manifest(
     unsealed: bool,
     allow_v12_posix_read: bool = False,
     registered_manifest: bool = False,
+    max_manifest_bytes: int | None = None,
 ) -> ExecutableManifest:
     directory = repository.run_directory(run_id)
     fixed = directory / "manifest.json"
@@ -826,7 +827,11 @@ def _load_manifest(
             with open_regular_file(
                 fixed,
                 byte_length=identity.byte_length,
-                max_bytes=BATCH_METADATA_MAX_BYTES,
+                max_bytes=(
+                    BATCH_METADATA_MAX_BYTES
+                    if max_manifest_bytes is None
+                    else min(max_manifest_bytes, BATCH_METADATA_MAX_BYTES)
+                ),
             ) as stream:
                 raw = stream.read(identity.byte_length + 1)
             if len(raw) != identity.byte_length or bytes_digest(raw) != sealed:
@@ -995,8 +1000,25 @@ def _is_gemini_batch_preparation(repository: Repository, run_id: str) -> bool:
 
 
 def preflight_run_write(
-    repository: Repository, run_id: str, *, gemini_execution: bool = False
+    repository: Repository,
+    run_id: str,
+    *,
+    gemini_execution: bool = False,
+    decisions_manifest_max_bytes: int | None = None,
 ) -> None:
+    if decisions_manifest_max_bytes is not None:
+        # Handoff publication already selected a sealed Decisions run. Verify
+        # its exact registered bytes and route markers without a Batch probe.
+        manifest = _load_manifest(
+            repository,
+            run_id,
+            unsealed=False,
+            registered_manifest=True,
+            max_manifest_bytes=decisions_manifest_max_bytes,
+        )
+        if not isinstance(manifest, ExecutableRunManifestV8):
+            raise PreparationError("Decisions export requires a sealed Decisions run")
+        return
     _preflight_v12_write(repository, run_id)
     scope = _gemini_batch_scope(repository, run_id)
     if scope == GEMINI_BATCH_EXECUTION and gemini_execution:

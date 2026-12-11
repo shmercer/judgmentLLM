@@ -69,6 +69,13 @@ Uncertain sends remain unresolved. Bound runs use their original store and
 proof seal on every start and permit no explicit subset retries. These
 contracts have synthetic offline evidence. Live qualification is separate.
 
+Once the original bound run has settled, publish an immutable rubric result
+cut with `results publish-decisions`. Save the returned digest with the
+original run ID, store and preparation seal. Use `results open-decisions`
+with that digest on the original store, including on read-only mounts. Both
+commands are local to supported Linux filesystems and require no credentials.
+[Commands and scope](cli-spec.md#grouped-decisions-result-handoff)
+
 Valid named siblings survive missing or invalid answers, including numbers
 outside the supported range. Usage is counted once per physical attempt when
 reported. An acknowledged HTTP 200 safety response with empty answers produces

@@ -13,11 +13,14 @@ from typing import Annotated, Literal
 
 from pydantic import Field, TypeAdapter
 
+from judgmentllm.config import parse_json
 from judgmentllm.decisions.provenance import (
     CompanionFileV1,
     DecisionsProvenanceManifestV2,
+    DecisionsProvenanceManifestV4,
     DecisionsProvenanceManifestV5,
     PhysicalProvenanceV2,
+    PhysicalProvenanceV4,
     QuestionProvenanceV1,
     export_decisions_provenance,
 )
@@ -33,11 +36,13 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, IntegrityError
 from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import FileSignature, PreparationError
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
+    ExecutableRunManifestV11,
     parse_executable_manifest,
 )
 from judgmentllm.preparation.store_identity import (
@@ -76,9 +81,16 @@ class DecisionsHandoffV2(DecisionsHandoffV1):
     event_high_water_mark: int = Field(ge=0)
 
 
+class DecisionsHandoffV3(DecisionsHandoffV2):
+    handoff_version: Literal[3] = 3  # pyright: ignore[reportIncompatibleVariableOverride]
+    result_high_water_mark: int = Field(gt=0)
+    result_rows: int = Field(gt=0)
+
+
 _RECEIPT = TypeAdapter(
     Annotated[
-        DecisionsHandoffV1 | DecisionsHandoffV2, Field(discriminator="handoff_version")
+        DecisionsHandoffV1 | DecisionsHandoffV2 | DecisionsHandoffV3,
+        Field(discriminator="handoff_version"),
     ]
 )
 
@@ -94,7 +106,13 @@ class DecisionsHandoffReportV2(DecisionsHandoffReportV1):
     handoff_version: Literal[2] = 2  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
-DecisionsHandoffReport = DecisionsHandoffReportV1 | DecisionsHandoffReportV2
+class DecisionsHandoffReportV3(DecisionsHandoffReportV1):
+    handoff_version: Literal[3] = 3  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+DecisionsHandoffReport = (
+    DecisionsHandoffReportV1 | DecisionsHandoffReportV2 | DecisionsHandoffReportV3
+)
 
 
 def _location(store: Path, run_id: str) -> tuple[Path, Path]:
@@ -309,15 +327,18 @@ def _verify_initial_membership(
     commitments: Iterator[DecisionsCommitmentV1],
     questions_file: ArtifactIdentity,
     physical_file: ArtifactIdentity,
+    *,
+    physical_type: type[PhysicalProvenanceV2] = PhysicalProvenanceV2,
 ) -> None:
     physical_rows = BytesIO(_read_object(directory, physical_file, _ROWS_LIMIT))
     question_rows = BytesIO(_read_object(directory, questions_file, _ROWS_LIMIT))
     for commitment in commitments:
         if (line := next(physical_rows, None)) is None:
             raise IntegrityError("Decisions handoff lacks an original physical row")
-        physical = PhysicalProvenanceV2.model_validate_json(line)
+        physical = physical_type.model_validate_json(line)
         if (
             physical.identity != commitment.identity
+            or physical.payload_sha256 != commitment.payload_sha256
             or physical.commitment_sha256 != commitment.commitment_sha256
             or physical.transport_receipt_sha256
             != bytes_digest(canonical_bytes(commitment))
@@ -345,6 +366,67 @@ def _verify_initial_membership(
         )
 
 
+def _verify_gemini_invocation(row: PhysicalProvenanceV4) -> bool:
+    """Verify a settled physical row and identify definitive transport rejection."""
+    if row.invocation_evidence != "known":
+        raise IntegrityError(
+            "Gemini Decisions handoff requires known invocation evidence"
+        )
+    rejection = row.rejection
+    if rejection is None:
+        if row.state != "resolved" or row.observation_id is None:
+            raise IntegrityError(
+                "Gemini Decisions handoff requires a resolved response"
+            )
+        return False
+
+    identity = row.identity
+    usage = row.selected_usage
+    if (
+        row.state != "confirmed_not_submitted"
+        or row.evidence_receipt_sha256 is None
+        or row.usage_selection != "revision"
+        or usage is None
+        or usage.observation_kind != "invocation"
+        or usage.definitive_failure_id != stable_id("failure", identity.submission_id)
+        or row.retained_kind != "omitted"
+        or any(
+            value is not None
+            for value in (
+                row.observation_id,
+                row.local_observation_key,
+                row.provider_remote_id,
+                row.acknowledgment_receipt_sha256,
+                row.complete_response_evidence,
+                row.raw_response,
+                row.original_response,
+                row.retained_response,
+                row.validation,
+            )
+        )
+        or (
+            rejection.run_id,
+            rejection.request_uid,
+            rejection.attempt_id,
+            rejection.submission_id,
+            rejection.correlation_id,
+            rejection.payload_sha256,
+        )
+        != (
+            identity.run_id,
+            identity.request_uid,
+            identity.attempt_id,
+            identity.submission_id,
+            identity.correlation_id,
+            row.payload_sha256,
+        )
+    ):
+        raise IntegrityError(
+            "Gemini Decisions rejection differs from the original invocation"
+        )
+    return True
+
+
 def _verify_links(
     directory: Path,
     receipt: DecisionsHandoffV1,
@@ -352,14 +434,22 @@ def _verify_links(
     questions: CompanionFileV1,
     physical_file: CompanionFileV1,
 ) -> None:
+    gemini = type(manifest) is ExecutableRunManifestV11
+    provider = manifest.generation.provider
+    physical_type = PhysicalProvenanceV4 if gemini else PhysicalProvenanceV2
     outcomes: dict[str, tuple[str, str, str, str, str]] = {}
-    for line in _read_object(directory, receipt.results, _ROWS_LIMIT).splitlines():
-        result = RubricResult.model_validate_json(line)
+    score_scopes: dict[str, tuple[str, str, bool]] = {}
+    for line in BytesIO(_read_object(directory, receipt.results, _ROWS_LIMIT)):
+        result = (
+            RubricResult.model_validate(parse_json(line.decode("utf-8")))
+            if gemini
+            else RubricResult.model_validate_json(line)
+        )
         if (
             result.run_id != receipt.run_id
             or result.manifest_sha256 != receipt.source_manifest_sha256
             or (result.provider, result.endpoint, result.mode)
-            != ("openai", "decisions", manifest.execution.mode)
+            != (provider, "decisions", manifest.execution.mode)
             or result.task_id in outcomes
         ):
             raise IntegrityError("Decisions handoff result identity differs")
@@ -370,13 +460,21 @@ def _verify_links(
             result.status,
             semantic_digest("normalized-result", result),
         )
+        if gemini:
+            _verify_gemini_score(result, manifest.generation.model)
+            score_scopes[result.task_id] = (
+                result.item_id,
+                semantic_digest("decisions-handoff-scale", result.resolved_levels),
+                result.error_kind == "transport_not_submitted",
+            )
     if len(outcomes) != receipt.result_rows:
         raise IntegrityError("Decisions handoff result count differs")
     physical: dict[str, tuple[PhysicalRequestIdentityV1, str | None]] = {}
+    rejected_requests: set[str] = set()
     for line in _read_object(
         directory, physical_file.artifact, _ROWS_LIMIT
     ).splitlines():
-        row = PhysicalProvenanceV2.model_validate_json(line)
+        row = physical_type.model_validate_json(line)
         identity = row.identity
         usage = row.selected_usage
         if (
@@ -399,11 +497,13 @@ def _verify_links(
                 identity.attempt_id,
                 identity.submission_id,
                 row.observation_id,
-                "openai",
+                provider,
                 "decisions",
             )
         ):
-            raise IntegrityError("Decisions handoff physical usage identity differs")
+            raise IntegrityError("Decisions handoff physical evidence differs")
+        if isinstance(row, PhysicalProvenanceV4) and _verify_gemini_invocation(row):
+            rejected_requests.add(identity.request_uid)
         physical[identity.request_uid] = (identity, row.observation_id)
     if len(physical) != physical_file.rows:
         raise IntegrityError("Decisions handoff physical count differs")
@@ -424,16 +524,121 @@ def _verify_links(
             )
         ):
             raise IntegrityError("Decisions handoff question link differs")
+        rejected = identity.request_uid in rejected_requests
+        answer = question.answer
+        if gemini and (
+            question.requested_model != manifest.generation.model
+            or question.reported_model not in (None, manifest.generation.model)
+            or score_scopes.pop(question.question.task_id)
+            != (
+                question.source_record_id,
+                semantic_digest(
+                    "decisions-handoff-scale", list(question.question.scale_mapping)
+                ),
+                rejected,
+            )
+            or rejected
+            and (answer is not None or question.whole_response_valid is not None)
+            or not rejected
+            and (
+                answer is None
+                or answer.key != question.question.key
+                or answer.answer_type == "choice"
+                or question.status == "complete"
+                and answer.answer_type != "score"
+            )
+        ):
+            raise IntegrityError(
+                "Decisions handoff question differs from the Gemini rubric scope"
+            )
         linked.add(identity.request_uid)
     if outcomes or linked != physical.keys():
         raise IntegrityError("Decisions handoff links are incomplete")
+
+
+def _verify_gemini_score(result: RubricResult, model: str) -> None:
+    if (
+        result.model != model
+        or result.category_label is not None
+        or result.explanation is not None
+        or not {"task_kind", "schema_version"} <= result.model_fields_set
+        or any(
+            count is not None
+            for count in (
+                result.input_tokens,
+                result.output_tokens,
+                result.cache_read_tokens,
+                result.cache_write_tokens,
+            )
+        )
+        or result.status == "complete"
+        and (
+            result.primary_score_kind != "expected"
+            or result.provider_expected_index is None
+            or result.probabilities is None
+            or result.confidence is None
+        )
+        or result.error_kind == "transport_not_submitted"
+        and (
+            result.status != "errored"
+            or result.provider_expected_index is not None
+            or result.probabilities is not None
+            or result.confidence is not None
+            or result.raw_response_path is not None
+        )
+    ):
+        raise IntegrityError(
+            "Decisions handoff result differs from the Gemini rubric scope"
+        )
+
+
+def _verify_gemini_cut(
+    directory: Path, receipt: DecisionsHandoffV3, manifest: ExecutableRunManifestV11
+) -> None:
+    raw = _provenance_bytes(directory, receipt)
+    bundle = DecisionsProvenanceManifestV4.model_validate_json(raw)
+    cut = [
+        receipt.run_id,
+        receipt.source_manifest_sha256,
+        receipt.result_high_water_mark,
+        receipt.usage_high_water_mark,
+        receipt.event_high_water_mark,
+    ]
+    if (
+        canonical_bytes(bundle) != raw
+        or [
+            bundle.run_id,
+            bundle.source_manifest_sha256,
+            bundle.result_high_water_mark,
+            bundle.usage_high_water_mark,
+            bundle.event_high_water_mark,
+        ]
+        != cut
+        or bundle.bundle_id != receipt.bundle_id
+        or semantic_digest("decisions-provenance-v4", cut) != receipt.bundle_id
+        or tuple(file.name for file in bundle.files)
+        != ("questions.jsonl", "questions.csv", "physical.jsonl", "physical.csv")
+        or bundle.totals.invocation_unknown
+        or bundle.files[0].rows != manifest.logical_task_count
+        or receipt.result_rows != bundle.files[0].rows
+        or bundle.files[2].rows != manifest.initial_transport_count
+        or receipt.provenance_manifest.media_type != "application/json"
+        or receipt.results.media_type != "application/x-ndjson"
+    ):
+        raise IntegrityError("Gemini Decisions handoff provenance differs from its cut")
+    questions, questions_csv, physical, physical_csv = bundle.files
+    _read_object(directory, questions_csv.artifact, _ROWS_LIMIT)
+    _read_object(directory, physical_csv.artifact, _ROWS_LIMIT)
+    _verify_links(directory, receipt, manifest, questions, physical)
 
 
 def _report(
     directory: Path, receipt: DecisionsHandoffV1, digest: str
 ) -> DecisionsHandoffReport:
     report_type = (
-        DecisionsHandoffReportV2
+        DecisionsHandoffReportV3
+        if isinstance(receipt, DecisionsHandoffV3)
+        else DecisionsHandoffReportV2
         if isinstance(receipt, DecisionsHandoffV2)
         else DecisionsHandoffReportV1
     )
@@ -459,14 +664,16 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
         comparative = (
             run.task_kind == "pairwise" and repository.decisions_version(run_id) == 4
         )
-        if not comparative and (run.task_kind, run.provider, run.endpoint) != (
-            "rubric",
-            "openai",
-            "decisions",
+        route = (run.task_kind, run.provider, run.endpoint)
+        gemini = route == ("rubric", "gemini", "decisions")
+        if (
+            not comparative
+            and not gemini
+            and route != ("rubric", "openai", "decisions")
         ):
             raise LifecycleError(
                 "unsupported_capability",
-                "handoff requires an OpenAI Decisions rubric run",
+                "handoff requires a supported Decisions rubric run",
             )
         if run.manifest_sha256 is None or (
             not comparative
@@ -485,7 +692,11 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
             directory, "manifest.json", run.manifest_sha256, _METADATA_LIMIT
         )
         manifest = _load_manifest(
-            repository, run_id, unsealed=False, registered_manifest=True
+            repository,
+            run_id,
+            unsealed=False,
+            registered_manifest=True,
+            max_manifest_bytes=_METADATA_LIMIT,
         )
     if comparative:
         if (
@@ -501,12 +712,21 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
             run_id, root, directory, store_identity, seal
         )
         return _publish_receipt(root, directory, receipt)
-    if type(manifest) is not ExecutableRunManifestV9:
+    if gemini:
+        if (
+            type(manifest) is not ExecutableRunManifestV11
+            or not manifest.bound_gemini_rubric_start
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Gemini Decisions handoff requires bound rubric preparation",
+            )
+    elif type(manifest) is not ExecutableRunManifestV9:
         raise LifecycleError(
             "unsupported_capability",
             "handoff requires an OpenAI Decisions rubric run",
         )
-    if manifest.execution.request_grouping.mode == "single":
+    elif manifest.execution.request_grouping.mode == "single":
         if not manifest.public_bound_rubric_start:
             raise LifecycleError(
                 "unsupported_capability",
@@ -516,10 +736,20 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
     provenance = export_decisions_provenance(
         run_id,
         store=root,
-        verify_initial_membership=partial(_verify_initial_membership, directory),
+        verify_cached_snapshot=gemini,
+        max_companion_bytes=_ROWS_LIMIT if gemini else None,
+        decisions_manifest_max_bytes=_METADATA_LIMIT,
+        verify_initial_membership=partial(
+            _verify_initial_membership,
+            directory,
+            physical_type=PhysicalProvenanceV4 if gemini else PhysicalProvenanceV2,
+        ),
     ).manifest
     if (
-        type(provenance) is not DecisionsProvenanceManifestV2
+        type(provenance)
+        is not (
+            DecisionsProvenanceManifestV4 if gemini else DecisionsProvenanceManifestV2
+        )
         or provenance.source_manifest_sha256 != run.manifest_sha256
     ):
         raise IntegrityError("Decisions provenance differs from the selected run")
@@ -534,22 +764,37 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
             "validation", "handoff requires a settled original Decisions cut"
         )
     exported = export_run(
-        run_id, store=root, high_water_mark=provenance.result_high_water_mark
+        run_id,
+        store=root,
+        high_water_mark=provenance.result_high_water_mark,
+        max_artifact_bytes=_ROWS_LIMIT if gemini else None,
+        decisions_manifest_max_bytes=_METADATA_LIMIT,
     )
     if exported.row_count != questions.rows:
         raise LifecycleError(
             "validation", "handoff requires all original Decisions results"
         )
-    receipt = DecisionsHandoffV1(
-        run_id=run_id,
-        store_identity=store_identity,
-        source_manifest_sha256=provenance.source_manifest_sha256,
-        bundle_id=provenance.bundle_id,
-        provenance_manifest=_provenance_identity(provenance),
-        result_high_water_mark=provenance.result_high_water_mark,
-        result_rows=exported.row_count,
-        results=exported.artifact,
-    )
+    fields = {
+        "run_id": run_id,
+        "store_identity": store_identity,
+        "source_manifest_sha256": provenance.source_manifest_sha256,
+        "bundle_id": provenance.bundle_id,
+        "provenance_manifest": _provenance_identity(provenance),
+        "result_high_water_mark": provenance.result_high_water_mark,
+        "result_rows": exported.row_count,
+        "results": exported.artifact,
+    }
+    if type(manifest) is ExecutableRunManifestV11:
+        gemini_receipt = DecisionsHandoffV3.model_validate(
+            fields
+            | {
+                "usage_high_water_mark": provenance.usage_high_water_mark,
+                "event_high_water_mark": provenance.event_high_water_mark,
+            }
+        )
+        _verify_gemini_cut(directory, gemini_receipt, manifest)
+        return _publish_receipt(root, directory, gemini_receipt)
+    receipt = DecisionsHandoffV1.model_validate(fields)
     questions, physical = _verify_provenance(directory, receipt)
     _verify_links(directory, receipt, manifest, questions, physical)
     return _publish_receipt(root, directory, receipt)
@@ -589,6 +834,7 @@ def _publish_comparative_cut(
         include_occurrences=True,
         verify_cached_snapshot=True,
         max_companion_bytes=_ROWS_LIMIT,
+        decisions_manifest_max_bytes=_METADATA_LIMIT,
     ).manifest
     if not isinstance(provenance, DecisionsProvenanceManifestV5) or (
         provenance.source_manifest_sha256 != bytes_digest(seal)
@@ -599,6 +845,7 @@ def _publish_comparative_cut(
         store=root,
         high_water_mark=provenance.result_high_water_mark,
         max_artifact_bytes=_ROWS_LIMIT,
+        decisions_manifest_max_bytes=_METADATA_LIMIT,
     )
     receipt = DecisionsHandoffV2(
         run_id=run_id,
@@ -630,9 +877,37 @@ def open_decisions_handoff(
     seal = _verified_bytes(
         directory, "manifest.json", receipt.source_manifest_sha256, _METADATA_LIMIT
     )
-    if isinstance(receipt, DecisionsHandoffV2):
+    if isinstance(receipt, DecisionsHandoffV3):
+        manifest = parse_executable_manifest(seal)
+        if (
+            type(manifest) is not ExecutableRunManifestV11
+            or not manifest.bound_gemini_rubric_start
+            or manifest.run_id != run_id
+            or manifest.preparation_identity is None
+            or canonical_bytes(manifest) != seal
+        ):
+            raise IntegrityError(
+                "Gemini Decisions handoff requires a bound rubric seal"
+            )
+        require_preparation_identity(root, run_id, manifest.preparation_identity)
+        _verified_bytes(
+            directory,
+            _object_path(receipt.source_manifest_sha256),
+            receipt.source_manifest_sha256,
+            _METADATA_LIMIT,
+            length=len(seal),
+        )
+        _verify_gemini_cut(directory, receipt, manifest)
+    elif isinstance(receipt, DecisionsHandoffV2):
         _verify_comparative_cut(directory, receipt, seal)
     else:
+        manifest = parse_executable_manifest(seal)
+        if (
+            type(manifest) is not ExecutableRunManifestV9
+            or manifest.task_kind != "rubric"
+            or manifest.run_id != run_id
+        ):
+            raise IntegrityError("Decisions handoff V1 requires an OpenAI rubric seal")
         questions, physical = _verify_provenance(directory, receipt)
         for file in (receipt.results, questions.artifact, physical.artifact):
             _read_object(directory, file, _ROWS_LIMIT)

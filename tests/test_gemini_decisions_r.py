@@ -6,13 +6,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
 from test_decisions_contracts import pair_spec
 from test_decisions_lifecycle import native_spec
-from test_gemini_bound_rubric_cli import RUN, prepare_bound, rubric_spec
+from test_gemini_bound_rubric_cli import RUN, handoff_files, prepare_bound, rubric_spec
 from test_gemini_decisions import gemini_spec
 from test_gemini_decisions_processes import HOOK, cli, config_path, control
 
@@ -35,11 +36,12 @@ def test_strict_gemini_exports_in_real_r(tmp_path: Path) -> None:
         "oversized-integer",
         "bound-grouped",
         "bound-independent",
+        "bound-rejection",
     ):
         root = tmp_path / name
         binding = {}
         if name.startswith("bound-"):
-            grouped = name == "bound-grouped"
+            grouped = name != "bound-independent"
             spec = rubric_spec(root, grouped=grouped, mode="bulk_live", traits=3)
             identity, proof = prepare_bound(root, spec, lose_reply=True)
             result = control(
@@ -51,10 +53,33 @@ def test_strict_gemini_exports_in_real_r(tmp_path: Path) -> None:
                     "--preparation-seal",
                     proof["data"]["source_manifest_sha256"],
                     credentials=True,
+                    scenario="context" if name == "bound-rejection" else "clean",
                 )
             )
             status = control(cli(root, "runs", "status", *RUN, credentials=False))
             binding = dict(identity=identity, proof=proof, start=result, status=status)
+            if sys.platform == "linux":
+                published = control(
+                    cli(root, "results", "publish-decisions", *RUN, credentials=False)
+                )
+                reopened = control(
+                    cli(
+                        root,
+                        "results",
+                        "open-decisions",
+                        *RUN,
+                        "--handoff-sha256",
+                        published["data"]["handoff_sha256"],
+                        credentials=False,
+                    )
+                )
+                assert reopened == {**published, "command": "results open-decisions"}
+                receipt, files = handoff_files(reopened)
+                binding.update(
+                    handoff=reopened,
+                    receipt=receipt,
+                    cut={name: str(path) for name, path in files.items()},
+                )
         else:
             spec = gemini_spec(
                 pair_spec(root / "input", criteria=2)

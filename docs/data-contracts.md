@@ -394,8 +394,9 @@ The handoff is a canonical JSON object stored as an immutable content object
 under the original run directory. The digest in the trusted publication reply
 is the SHA-256 of the exact receipt bytes. Save it with the original run ID and
 store. The receipt commits to the store generation and source manifest seal,
-Decisions provenance bundle ID and manifest bytes, and the result, usage and
-event high-water marks of that bundle.
+Decisions provenance bundle ID and manifest bytes. Version 1 records the
+result high-water mark directly and binds the usage and event marks through
+the provenance manifest.
 
 Explicit independent scoring uses the same receipt and file schemas as grouped
 scoring. Its original sealed transport index has one physical request per
@@ -446,6 +447,30 @@ limits apply. Each companion and the canonical JSONL file is capped at 16 MiB fo
 the handoff. Resolve descriptors relative to the original run directory and
 verify the same bytes the consumer parses.
 [CLI commands](cli-spec.md#grouped-decisions-result-handoff)
+
+## Gemini Decisions rubric result handoff v3
+
+Version 3 uses the same receipt fields as version 2 and requires a positive
+result mark and row count. It binds the original bound V11 rubric seal and
+Decisions provenance V4 at the exact result, usage and event high-water marks.
+The four companion descriptors use question rows V1 and Gemini physical rows
+V4. Publication verifies the sealed transport index, named result links, and
+once-per-physical usage through the existing provenance exporter. It rebuilds
+any cached companion snapshot before issuing a pin. The handoff covers
+original attempts with resolved responses or verified definitive transport
+rejections and complete terminal result coverage. A rejection links the
+original invocation to its committed `errored` results. Its observation and
+answer fields remain null. Terminal invalid rubric results retain their
+original identities.
+
+The canonical result keeps the provider's expected index, code-weighted
+expected score, modal category, supplied confidence and full labeled
+probabilities in their existing fields. Unknown accounting fields stay null.
+Open verifies the saved receipt, original store generation and preparation
+identity, retained seal, V4 provenance and all four companions, and canonical
+result links. The existing 16 KiB receipt, 1 MiB metadata and 16 MiB per
+companion or result artifact limits apply. Consumers verify the exact bytes
+they parse. [CLI commands](cli-spec.md#grouped-decisions-result-handoff)
 
 ## Implemented PR B boundary
 

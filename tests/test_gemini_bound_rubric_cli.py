@@ -4,22 +4,375 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
+import stat
+import sys
+from contextlib import AbstractContextManager
+from io import BufferedReader
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fixture_artifacts import snapshot
 from test_decisions_lifecycle import native_spec
 from test_gemini_decisions import gemini_spec
 from test_gemini_decisions_processes import cli, config_path, control
 
+from judgmentllm import preparation
 from judgmentllm.config import RunSpecV4
-from judgmentllm.persistence.artifacts import ArtifactStore
-from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.lifecycle import open_decisions_results, publish_decisions_results
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.receipts import read_acknowledgment, read_receipt
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.transport import physical_identity
 
 RUN = ("--run", "001")
+
+
+def handoff_files(reply: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Path]]:
+    path = Path(reply["artifacts"]["handoff"])
+    raw = path.read_bytes()
+    assert bytes_digest(raw) == reply["data"]["handoff_sha256"]
+    receipt = json.loads(raw)
+    assert receipt["handoff_version"] == reply["data"]["handoff_version"] == 3
+    assert receipt["run_id"] == reply["run_id"] == "001"
+
+    def verified(descriptor: dict[str, Any]) -> Path:
+        target = path.parents[2] / descriptor["relative_path"]
+        content = target.read_bytes()
+        assert len(content) == descriptor["byte_length"]
+        assert bytes_digest(content) == descriptor["sha256"]
+        return target
+
+    manifest = json.loads(verified(receipt["provenance_manifest"]).read_bytes())
+    assert (
+        manifest["provenance_manifest_version"] == manifest["physical_row_version"] == 4
+    )
+    for field in (
+        "run_id",
+        "bundle_id",
+        "source_manifest_sha256",
+        "result_high_water_mark",
+        "usage_high_water_mark",
+        "event_high_water_mark",
+    ):
+        assert receipt[field] == manifest[field]
+    return receipt, {
+        "results": verified(receipt["results"]),
+        **{file["name"]: verified(file["artifact"]) for file in manifest["files"]},
+    }
+
+
+def _refused_handoff(root: Path, *args: str, store: Path | None = None) -> None:
+    failed = cli(root, "results", *args, credentials=False, store=store)
+    body = json.loads(failed.stdout)
+    assert failed.returncode in {1, 2} and body["status"] == "error"
+    assert body["artifacts"] == {}
+
+
+def _execution_rows(store: Path) -> str:
+    with ReadOnlyRepository(store) as repo:
+        return "\n".join(
+            row
+            for row in repo.connection.iterdump()
+            if not row.startswith(('INSERT INTO "artifacts"', 'INSERT INTO "exports"'))
+            and not (
+                row.startswith('INSERT INTO "events"')
+                and "'artifact_registered'" in row
+            )
+        )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+@pytest.mark.parametrize("grouped", [True, False], ids=["grouped", "independent"])
+def test_bound_gemini_definitive_rejection_handoff(
+    tmp_path: Path, grouped: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = rubric_spec(tmp_path, grouped=grouped, mode="bulk_live", traits=3)
+    _, proof = prepare_bound(tmp_path, spec)
+    seal = proof["data"]["source_manifest_sha256"]
+    done = control(
+        cli(
+            tmp_path,
+            "runs",
+            "start",
+            *RUN,
+            "--preparation-seal",
+            seal,
+            credentials=True,
+            scenario="context",
+        )
+    )
+    count = 1 if grouped else 3
+    forwards = (tmp_path / "forwards").read_bytes()
+    assert len(forwards.splitlines()) == count
+    assert done["data"]["results"] == 3 and done["data"]["successful_results"] == 0
+    assert done["data"]["unresolved_submissions"] == 0
+    store = tmp_path / "store"
+    execution = _execution_rows(store)
+    publication = control(
+        cli(tmp_path, "results", "publish-decisions", *RUN, credentials=False)
+    )
+    receipt, files = handoff_files(publication)
+    assert receipt["source_manifest_sha256"] == seal
+    assert receipt["result_rows"] == 3 and receipt["usage_high_water_mark"] == count
+    physical = {
+        row["identity"]["request_uid"]: row
+        for row in map(json.loads, files["physical.jsonl"].read_bytes().splitlines())
+    }
+    assert len(physical) == count
+    for row in physical.values():
+        identity = row["identity"]
+        rejection = row["rejection"]
+        assert all(
+            rejection[key] == identity[key]
+            for key in (
+                "run_id",
+                "request_uid",
+                "attempt_id",
+                "submission_id",
+                "correlation_id",
+            )
+        )
+        assert rejection["payload_sha256"] == row["payload_sha256"]
+        assert (
+            rejection["http_status"] == 400
+            and rejection["reason"] == "max_tokens_exceeded"
+        )
+        assert (
+            row["state"] == "confirmed_not_submitted"
+            and row["invocation_evidence"] == "known"
+        )
+        assert row["observation_id"] is row["complete_response_evidence"] is None
+        usage = row["selected_usage"]
+        assert (
+            usage["observation_kind"] == "invocation" and usage["definitive_failure_id"]
+        )
+        assert (
+            usage["observation_id"]
+            is usage["input_tokens"]
+            is usage["output_tokens"]
+            is usage["reported_cost"]
+            is None
+        )
+    linked = {
+        row["question"]["task_id"]: row
+        for row in map(json.loads, files["questions.jsonl"].read_bytes().splitlines())
+    }
+    assert len(linked) == 3
+    rows = list(map(json.loads, files["results"].read_bytes().splitlines()))
+    assert [row["trait_id"] for row in rows] == ["00", "01", "02"]
+    for row in rows:
+        question = linked[row["task_id"]]
+        assert question["identity"] == physical[row["request_uid"]]["identity"]
+        assert question["identity"]["attempt_id"] == row["attempt_id"]
+        assert question["status"] == row["status"] == "errored"
+        assert row["error_kind"] == "transport_not_submitted"
+        assert question["answer"] is question["observation_id"] is None
+        assert row["primary_score"] is row["probabilities"] is row["confidence"] is None
+
+    manifest_path = Path(proof["artifacts"]["manifest"])
+    manifest_size = manifest_path.stat().st_size
+    manifest_bounds: list[int | None] = []
+    read_bytes = Path.read_bytes
+
+    def check_open(
+        path: Path, *, byte_length: int | None = None, max_bytes: int | None = None
+    ) -> AbstractContextManager[BufferedReader]:
+        if path == manifest_path:
+            assert byte_length == manifest_size and max_bytes == 1_048_576
+            manifest_bounds.append(max_bytes)
+        return open_regular_file(path, byte_length=byte_length, max_bytes=max_bytes)
+
+    def check_read_bytes(path: Path) -> bytes:
+        assert path != manifest_path, "publication must use the bounded manifest reader"
+        return read_bytes(path)
+
+    with monkeypatch.context() as checks:
+        checks.setattr(preparation, "open_regular_file", check_open)
+        checks.setattr(Path, "read_bytes", check_read_bytes)
+        assert publish_decisions_results("001", store=store).handoff_version == 3
+    # Initial verification, both exporter preflights and provenance's snapshot read.
+    assert len(manifest_bounds) == 4
+    assert _execution_rows(store) == execution
+    before = snapshot(store)
+    reopened = control(
+        cli(
+            tmp_path,
+            "results",
+            "open-decisions",
+            *RUN,
+            "--handoff-sha256",
+            publication["data"]["handoff_sha256"],
+            credentials=False,
+        )
+    )
+    assert reopened == {**publication, "command": "results open-decisions"}
+    assert (
+        snapshot(store) == before and (tmp_path / "forwards").read_bytes() == forwards
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+@pytest.mark.parametrize(
+    "mode,grouped,scenario",
+    [
+        ("live", True, "handoff-filtered"),
+        ("live", False, "clean"),
+        ("bulk_live", True, "clean"),
+        ("bulk_live", False, "handoff-no-usage"),
+    ],
+)
+def test_bound_gemini_result_handoff(
+    tmp_path: Path,
+    mode: str,
+    grouped: bool,
+    scenario: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = rubric_spec(tmp_path, grouped=grouped, mode=mode, traits=3)
+    if scenario == "handoff-no-usage":
+        spec = spec.model_copy(update={"capture": "minimal"})
+    _, proof = prepare_bound(tmp_path, spec)
+    seal = proof["data"]["source_manifest_sha256"]
+    store = tmp_path / "store"
+    publish = ("publish-decisions", *RUN)
+    _refused_handoff(tmp_path, *publish)
+    done = control(
+        cli(
+            tmp_path,
+            "runs",
+            "start",
+            *RUN,
+            "--preparation-seal",
+            seal,
+            credentials=True,
+            scenario=scenario,
+        )
+    )
+    forwards = (tmp_path / "forwards").read_bytes()
+    count = 1 if grouped else 3
+    assert len(forwards.splitlines()) == count and done["data"]["results"] == 3
+    execution = _execution_rows(store)
+    published = control(cli(tmp_path, "results", *publish, credentials=False))
+    receipt, files = handoff_files(published)
+    assert receipt["source_manifest_sha256"] == seal
+    assert receipt["result_rows"] == 3
+    pin = published["data"]["handoff_sha256"]
+    options = ("open-decisions", *RUN, "--handoff-sha256")
+    with ReadOnlyRepository(store) as repo:
+        assert receipt["usage_high_water_mark"] == repo.usage_high_water_mark("001")
+    rows = [json.loads(line) for line in files["results"].read_bytes().splitlines()]
+    physical = [
+        json.loads(line) for line in files["physical.jsonl"].read_bytes().splitlines()
+    ]
+    assert [row["trait_id"] for row in rows] == ["00", "01", "02"]
+    assert len(physical) == count == len({row["request_uid"] for row in rows})
+    invalid = scenario == "handoff-filtered"
+    assert [row["status"] for row in rows] == [
+        "complete",
+        "invalid" if invalid else "complete",
+        "complete",
+    ]
+    assert all(row["item_id"] == "000" and row["mode"] == mode for row in rows)
+    for row in rows:
+        assert (
+            row["input_tokens"] is row["output_tokens"] is row["category_label"] is None
+        )
+        if row["status"] == "complete":
+            assert row["provider_expected_index"] == (1.550001 if invalid else 1.55)
+            assert row["primary_score"] == row["expected_value"] == pytest.approx(5.15)
+            assert row["primary_score_kind"] == "expected"
+            assert (
+                row["modal_category_label"] == "02"
+                and row["modal_numeric_category_value"] == 7
+            )
+            assert row["confidence"] == (0.6499997 if invalid else 0.65)
+            assert [
+                (p["level_label"], p["probability"]) for p in row["probabilities"]
+            ] == [
+                ("00", 0.1),
+                ("01", 0.25),
+                ("02", 0.65),
+            ]
+        else:
+            assert (
+                row["confidence"]
+                is row["probabilities"]
+                is row["primary_score"]
+                is None
+            )
+    for row in physical:
+        usage = row["selected_usage"]
+        tokens = (None, None) if scenario == "handoff-no-usage" else (120, 0)
+        assert (usage["input_tokens"], usage["output_tokens"]) == tokens
+        assert usage["reported_cost"] is usage["cache_read_tokens"] is None
+    if invalid:
+        # A preexisting cut is reproved before issuing a new pin.
+        republished = publish_decisions_results("001", store=store)
+        assert republished.handoff_version == 3
+        assert (
+            json.loads(Path(republished.artifacts["handoff"]).read_bytes())["bundle_id"]
+            == receipt["bundle_id"]
+        )
+        copied = tmp_path / "copied"
+        shutil.copytree(store, copied)
+        _refused_handoff(tmp_path, *publish, store=copied)
+        _refused_handoff(tmp_path, *options, pin, store=copied)
+        _refused_handoff(
+            tmp_path, "open-decisions", "--run", "002", "--handoff-sha256", pin
+        )
+        _refused_handoff(tmp_path, *options, receipt["bundle_id"])
+        artifacts = ArtifactStore(Path(published["artifacts"]["handoff"]).parents[2])
+        mismatched = artifacts.put(
+            canonical_bytes(
+                receipt
+                | {"usage_high_water_mark": receipt["usage_high_water_mark"] + 1}
+            ),
+            "application/json",
+        )
+        _refused_handoff(tmp_path, *options, mismatched.sha256)
+        canonical = files["results"].read_bytes()
+        ambiguous = artifacts.put(
+            canonical.replace(b"{", b'{"task_kind":"pairwise",', 1),
+            "application/x-ndjson",
+        )
+        routed = artifacts.put(
+            canonical_bytes(receipt | {"results": ambiguous.model_dump(mode="json")}),
+            "application/json",
+        )
+        _refused_handoff(tmp_path, *options, routed.sha256)
+        files["results"].write_bytes(canonical + b"\n")
+        _refused_handoff(tmp_path, *options, pin)
+        _refused_handoff(tmp_path, *publish)
+        files["results"].write_bytes(canonical)
+
+    assert _execution_rows(store) == execution
+    # CLI reopening retains the original store even with no access to registry bytes.
+    registry = store / "registry.sqlite3"
+    mode_bits = stat.S_IMODE(registry.stat().st_mode)
+    before = snapshot(store)
+    (tmp_path / "run.json").unlink()
+    spec.input.path.unlink()
+    registry.chmod(0)
+    try:
+        reopened = control(cli(tmp_path, "results", *options, pin, credentials=False))
+    finally:
+        registry.chmod(mode_bits)
+    assert reopened == {**published, "command": "results open-decisions"}
+    assert snapshot(store) == before
+
+    def no_registry(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("reopening a handoff must not connect to SQLite")
+
+    monkeypatch.setattr(sqlite3, "connect", no_registry)
+    assert (
+        open_decisions_results("001", store=store, handoff_sha256=pin).handoff_sha256
+        == pin
+    )
+    assert snapshot(store) == before
+    assert (tmp_path / "forwards").read_bytes() == forwards
 
 
 def rubric_spec(root: Path, *, grouped: bool, mode: str, traits: int = 12) -> RunSpecV4:
@@ -201,6 +554,7 @@ def test_bound_rubric_recovers_never_sent_work_after_lost_ack(
         json.loads(line)["attempt_id"]
         for line in (tmp_path / "bound-forwards.jsonl").read_text().splitlines()
     ] == [a.attempt_id for a in original]
+    _refused_handoff(tmp_path, "publish-decisions", *RUN)
 
 
 def test_bound_rubric_refuses_to_dispatch_without_matching_proof(

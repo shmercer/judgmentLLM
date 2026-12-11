@@ -173,8 +173,9 @@ def respond(request: httpx2.Request) -> httpx2.Response:
         answers[key] = (
             dict(
                 type="score",
-                score=1.55 + (0.000001 if scenario == "filtered" else 0),
-                confidence=0.65,
+                score=1.55
+                + (0.000001 if scenario in {"filtered", "handoff-filtered"} else 0),
+                confidence=0.6499997 if scenario == "handoff-filtered" else 0.65,
                 probabilities={"2": 0.65, "0": 0.1, "1": 0.25},
                 legend={str(k): v for k, v in enumerate(question["criteria"])},
             )
@@ -186,7 +187,7 @@ def respond(request: httpx2.Request) -> httpx2.Response:
                 probabilities={"essay_02": 0.8, "essay_01": 0.2},
             )
         )
-        if i == 1 and scenario == "filtered":
+        if i == 1 and scenario in {"filtered", "handoff-filtered"}:
             answers[key]["unknown"] = "GEMINI_UNSAFE_CANARY"
         if i == 1 and scenario in {"overflow", "oversized-integer"}:
             answers[key]["score"] = "overflow_number"
@@ -198,6 +199,8 @@ def respond(request: httpx2.Request) -> httpx2.Response:
         answers=dict(reversed(tuple(answers.items()))),
         usage={"total_input_tokens": 120, "total_output_tokens": 0},
     )
+    if scenario == "handoff-no-usage":
+        result.pop("usage")
     if scenario in {"overflow", "oversized-integer"}:
         number = "1e400" if scenario == "overflow" else "9" * 4301
         return httpx2.Response(

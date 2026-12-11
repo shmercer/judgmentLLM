@@ -1186,3 +1186,18 @@ with usage. Count `selected_usage` once per physical submission, preserving
 null counters and cost. An independent run has one physical submission per
 original question. The saved cut remains usable after the scoring process
 exits. [Handoff contract](data-contracts.md#grouped-decisions-result-handoff-v1)
+
+For a bound Gemini Developer rubric cut, require handoff version 3 and provenance
+manifest version 4 with physical row version 4. Match the receipt's
+`source_manifest_sha256` to the saved preparation seal and match all three
+high-water marks in the receipt and manifest. Join by task and physical attempt
+identity. Read `provider_expected_index`, `expected_value`,
+`modal_category_label`, `modal_numeric_category_value` and `confidence`
+individually. A provider's per-question confidence is a reported value.
+Gemini's physical usage companion preserves reported values, with missing
+counters and cost left null. For a definitive rejection, join the terminal
+`errored` results using the physical attempt identity. The provider
+observation and named answer are null. This contract is exercised by the installed
+CLI and an R/jsonlite file consumer. The installed rubricLLM wrapper has
+its own backend pin and reader acceptance.
+[Gemini handoff contract](data-contracts.md#gemini-decisions-rubric-result-handoff-v3)
