@@ -393,12 +393,20 @@ def test_decisions_provenance_republishes_disappearing_reference(
     read = decisions_provenance.read_decisions_provenance
     observed = False
 
-    def disappear_once(repository: Repository, run_id: str, bundle_id: str):
+    def disappear_once(
+        repository: Repository,
+        run_id: str,
+        bundle_id: str,
+        *,
+        max_companion_bytes: int | None = None,
+    ):
         nonlocal observed
         if not observed:
             reference.unlink()
             observed = True
-        return read(repository, run_id, bundle_id)
+        return read(
+            repository, run_id, bundle_id, max_companion_bytes=max_companion_bytes
+        )
 
     monkeypatch.setattr(
         decisions_provenance, "read_decisions_provenance", disappear_once
