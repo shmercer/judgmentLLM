@@ -601,6 +601,7 @@ async def recover_run(
     fault: Fault | None = None,
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
     preparation_seal: str | None = None,
+    bulk_progress: LiveProgressReporter | None = None,
 ) -> ExecutionReport:
     """Reconcile original work and authorized retries; never resubmit uncertainty."""
     return await execute_run(
@@ -612,4 +613,5 @@ async def recover_run(
         fault=fault,
         retry_policy=retry_policy,
         preparation_seal=preparation_seal,
+        bulk_progress=bulk_progress,
     )

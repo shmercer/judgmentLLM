@@ -48,6 +48,18 @@ def forbidden(*_args: Any, **_kwargs: Any) -> Any:
 
 socket.getaddrinfo = forbidden
 socket.create_connection = forbidden
+_connect = socket.socket.connect
+
+
+def connect_guard(sock: socket.socket, address: Any) -> Any:
+    if sock.family in (socket.AF_INET, socket.AF_INET6):
+        # Windows uses literal loopback sockets for asyncio's wakeup channel.
+        if os.name != "nt" or address[0] not in ("127.0.0.1", "::1"):
+            return forbidden()
+    return _connect(sock, address)
+
+
+socket.socket.connect = connect_guard
 
 
 def respond(request: httpx2.Request) -> httpx2.Response:
