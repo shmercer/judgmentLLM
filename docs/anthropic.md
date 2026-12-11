@@ -128,11 +128,10 @@ prompt and exact Messages request for each keyed member, with
 Projection errors fail preparation. Local assessment validation still checks
 membership, labels and required explanations when synthetic results are replayed.
 
-Ordinary submit and receipt-backed collection cover one independent,
-score-only Haiku 5.5 rubric member with omitted reasoning and at most 2,048
-explicit output tokens. The bounded Sonnet 5.5 direct rubric route also
-carries explicit reasoning and separate explanation layouts. Both exact
-models have a separate bounded ordinary path for native winner-only
+Ordinary submit and receipt-backed collection cover bounded direct rubric
+shards on Haiku 5.5 and Sonnet 5.5, including the supported reasoning settings,
+explanation layouts and the caller's explicit output cap. These models also
+have a separate bounded ordinary path for native winner-only
 comparisons, with supported explicit reasoning or provider defaults by
 omission. Serving, returned explanation order and provider schema enforcement
 require live evidence. Study cache eligibility remains open under

@@ -382,7 +382,7 @@ def reconstruct(
     )
     dependency = subset_dependency(dependency, selected)
     rendered = prepared.render_attempt(dependency)
-    from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
+    from judgmentllm.anthropic_batch_transport import ANTHROPIC_BATCH_NATIVE_MODELS
 
     manifest = prepared.manifest
     openai_direct = (
@@ -394,15 +394,15 @@ def reconstruct(
         and isinstance(rendered, RenderedProductionPromptV1)
         and rendered.output_commitment.selection.policy == "native"
     )
-    sonnet_direct = (
+    anthropic_direct = (
         isinstance(manifest, ExecutableRunManifestV14)
-        and manifest.batch_context.model == "claude-sonnet-5-5"
+        and manifest.batch_context.model in ANTHROPIC_BATCH_NATIVE_MODELS
         and manifest.task_kind == "rubric"
         and isinstance(rendered, RenderedAnthropicPromptV1)
         and rendered.output_commitment.selection.policy == "native"
     )
     if (
-        (openai_direct or sonnet_direct)
+        (openai_direct or anthropic_direct)
         and manifest.capture == "full"
         and prepared.spec.exemplars
         and bytes_digest(rendered.text.encode("utf-8")) != member.prompt.sha256

@@ -3,8 +3,8 @@
 M5 PR3 adds OpenAI Responses and Chat Completions as separate generative Batch scopes, using RunSpec V3 and manifest 13. The OpenAI contract below supersedes only the provider-specific collection/transport details. Decisions, other providers and explicit caching are outside PR3.
 
 M5 PR4 adds offline preparation and synthetic verification for Anthropic Messages
-Batch, using RunSpec V3 and manifest 14. Public Anthropic remote controls are
-disabled. The route contract is below.
+Batch, using RunSpec V3 and manifest 14. Public controls support the bounded
+native scopes in the [Anthropic route contract](#anthropic-messages-batch-m5-pr4).
 
 ## Retained PR2 contract
 
@@ -602,12 +602,27 @@ or a Batch processing expiry timestamp supplies none of this authority.
 
 ### Ordinary Haiku submission and collection
 
-An explicit `batch submit` or `submit_batch()` can send one V14 shard containing
-one independent, score-only rubric member on `claude-haiku-5-5`. The seal must
-use native `anthropic.messages.output_config.format`, cache off, omitted
-reasoning and an explicit `max_output_tokens` of at most 2,048. The original
-prepared body must fit 100,000 bytes. The route uses the pinned SDK and API
-version at `api.anthropic.com` with a workspace-scoped `ANTHROPIC_API_KEY`.
+An explicit `batch submit` or `submit_batch()` can send one V14 direct rubric
+shard on `claude-haiku-5-5` with up to 128 Messages members and a 100,000-byte
+sealed body. Use grouped or independent scoring, native
+`anthropic.messages.output_config.format`, cache `off`, and an explicit
+`generation.max_output_tokens` of at most 8,192 per member. Rubrics with
+explanations support `together`, `scores_first` and `explanations_first`. The
+sealed prompt and schema retain the requested order, original labels, scored
+exemplars and rationales. The supported Batch reasoning settings are `low`,
+`medium`, `high`, `xhigh` or `max` effort, and `adaptive` mode. Either field
+may be supplied on its own. Explicit `medium` and `adaptive` are distinct from
+omitting those fields.
+
+The 8,192-token ceiling covers the original grouped explanation budget and
+the existing grouped rubric reasoning contrast. Messages receives the exact
+cap chosen for each request. The original independent score-only request with
+reasoning omitted and at most 2,048 output tokens keeps its existing receipt
+and replay contract.
+Anthropic's reported output tokens include thinking when present. A separate
+reasoning count stays unknown, and an output-limit response stays on the
+original attempt. The route uses the pinned SDK and API version at
+`api.anthropic.com` with a workspace-scoped `ANTHROPIC_API_KEY`.
 The existing guarded transport omits the workspace header and disables retries
 and redirects. [Claude key scope](https://platform.claude.com/docs/en/manage-claude/api-keys#select-a-workspace), [structured output compatibility](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#feature-compatibility)
 
@@ -624,19 +639,23 @@ submit can return the bound original job and timestamps using just the store. A 
 without its valid binding cannot authorize recovery. Earlier ordinary preview
 stores without this evidence remain available for local inspection. Status
 refresh, collect and recovery-only resume
-use the same credential and the pinned job and result source. Each pass keeps
-the existing screening, keyed member accounting and EOF checks with a 64 KiB
+use the same credential and the pinned job and result source. The expanded
+rubric scope uses the Sonnet collector's model and Messages response-ID
+bindings and counts usage once per physical member. Each pass keeps the
+existing screening, keyed member accounting and EOF checks with a 64 KiB
 record limit and a 1 MiB source limit. The 30-second, 1,024-I/O-step,
 30-poll and 128-row ceilings bound each invocation. These limits constrain
 local work and transport. Anthropic documents a 29-day Batch result availability
 window and excludes Message Batches from zero data retention.
 [Claude Batch retention](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 
-The ordinary Haiku scope also excludes remote cancellation, scientific retry,
-frozen-snapshot execution and the wider Haiku preparation matrix. The
-installed synthetic test reuses the original #39 condition and #140 reference
-payload. Account-specific serving and billing remain unqualified.
-[CLI contract](cli-spec.md#ordinary-haiku-messages-batch)
+Remote cancellation, scientific retry and frozen-snapshot execution are
+unsupported. Installed synthetic tests exercise the bounded direct layouts,
+original receipt recovery and the historical #39 condition against its #140
+reference payload. Exact-scope serving, returned property order and billing
+require separate provider evidence.
+[CLI contract](cli-spec.md#ordinary-haiku-messages-batch) ·
+[Installed CLI and R checks](../tests/test_anthropic_ordinary_sonnet_batch.py)
 
 ### Ordinary Sonnet submission and collection
 

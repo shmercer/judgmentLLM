@@ -47,11 +47,11 @@ ORDERS = [
 ]
 
 
-def direct_config(root: Path, model: str, layout: str) -> dict[str, Any]:
+def direct_config(
+    root: Path, model: str, layout: str, condition: str = "all_12_score_explanation"
+) -> dict[str, Any]:
     stem = model.replace("-", "_")
-    source = (
-        PACKAGE / "sources/rubric/configs" / f"{stem}__all_12_score_explanation.yaml"
-    )
+    source = PACKAGE / "sources/rubric/configs" / f"{stem}__{condition}.yaml"
     original = load_run_spec(source)
     assert isinstance(original, RunSpecV3) and original.prompt.file is not None
     template = root / "prompt.txt"

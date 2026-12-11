@@ -14,7 +14,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -159,13 +159,15 @@ class OrdinaryBatchScope:
     name: str
     sender_entity: str
     create_binding: str
+    bind_responses: bool
 
 
 _HAIKU = OrdinaryBatchScope(
-    "Haiku", HAIKU_SENDER, "batch/anthropic-ordinary-haiku-create.json"
+    "Haiku", HAIKU_SENDER, "batch/anthropic-ordinary-haiku-create.json", False
 )
+_HAIKU_DIRECT = replace(_HAIKU, bind_responses=True)
 _SONNET = OrdinaryBatchScope(
-    "Sonnet", SONNET_SENDER, "batch/anthropic-ordinary-sonnet-create.json"
+    "Sonnet", SONNET_SENDER, "batch/anthropic-ordinary-sonnet-create.json", True
 )
 
 
@@ -1109,7 +1111,9 @@ class AnthropicBatchSession(BatchSession):
         if len(by_key) != job.member_count:
             raise IntegrityError("Anthropic Batch member count differs from the seal")
         comparative = self.manifest.native_comparative
-        bind_responses = comparative or self._ordinary_scope == _SONNET
+        bind_responses = comparative or (
+            self._ordinary_scope is not None and self._ordinary_scope.bind_responses
+        )
         message_members: dict[str, str] = {}
 
         def bind_message(
@@ -2020,13 +2024,16 @@ def ordinary_batch_scope(
         and settings.reasoning is None
         and settings.max_output_tokens <= 2048
     ):
+        # Keep historical single-member runs on their original receipt/replay path.
         return _HAIKU
-    if (
-        model == "claude-sonnet-5-5"
-        and 1 <= manifest.batch_member_count <= 128
-        and settings.max_output_tokens <= 8192
-    ):
-        return _SONNET
+    if 1 <= manifest.batch_member_count <= 128 and settings.max_output_tokens <= 8192:
+        if model == "claude-haiku-5-5" and manifest.execution.grouping in (
+            "independent",
+            "grouped",
+        ):
+            return _HAIKU_DIRECT
+        if model == "claude-sonnet-5-5":
+            return _SONNET
     return None
 
 

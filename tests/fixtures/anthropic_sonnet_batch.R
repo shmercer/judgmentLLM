@@ -3,7 +3,11 @@ args <- commandArgs(trailingOnly = TRUE)
 manifest <- args[[1L]]
 job <- args[[2L]]
 item <- args[[3L]]
-traits <- args[-seq_len(3L)]
+model <- args[[4L]]
+capture <- args[[5L]]
+explanations <- identical(args[[6L]], "true")
+output_tokens <- as.integer(args[[7L]])
+traits <- args[-seq_len(7L)]
 bundle <- jsonlite::fromJSON(manifest, simplifyVector = FALSE)
 artifact <- function(name) {
   entry <- Filter(function(x) identical(x$name, name), bundle$files)
@@ -39,9 +43,10 @@ stopifnot(bundle$schema_version == 3L, bundle$normalized_result_schema == 1L,
 member <- members[[1L]]
 usage <- member$evidence$usage
 stopifnot(identical(member$evidence$identity$submission_id, ops[[1L]]$receipt$instance_id),
-  identical(usage$reported_model, "claude-sonnet-5-5"),
+  identical(usage$reported_model, model),
   identical(usage$invocation_kind, "native_batch"), usage$input_tokens == 7L,
-  usage$output_tokens == 3L, is.null(usage$total_tokens), is.null(usage$reported_cost))
+  usage$output_tokens == output_tokens, is.null(usage$reasoning_tokens),
+  is.null(usage$total_tokens), is.null(usage$reported_cost))
 for (i in seq_along(rows)) {
   row <- rows[[i]]
   stopifnot(identical(row$run_id, "001"), identical(r$run_id[[i]], row$run_id),
@@ -49,14 +54,14 @@ for (i in seq_along(rows)) {
     identical(r$attempt_id[[i]], row$attempt_id),
     identical(row$attempt_id, member$preparation$attempt_id),
     row$provider == "anthropic", row$endpoint == "messages", row$mode == "batch_native",
-    row$model == "claude-sonnet-5-5", row$status == "complete",
+    row$model == model, row$status == "complete",
     identical(row$category_label, "2"), row$numeric_category_value == 2,
     identical(vapply(row$resolved_levels, function(x) x$numeric_value, numeric(1L)), c(0, 1, 2)),
-    is.null(row$probabilities), is.null(row$expected_value))
-  if (length(traits) == 12L) {
-    stopifnot(identical(row$explanation, paste0("Synthetic explanation for ", row$trait_id, ".")),
-      !is.null(row$raw_response_path))
+    is.null(row$probabilities), is.null(row$expected_value),
+    identical(is.null(row$raw_response_path), capture == "minimal"))
+  if (explanations) {
+    stopifnot(identical(row$explanation, paste0("Synthetic explanation for ", row$trait_id, ".")))
   } else {
-    stopifnot(is.null(row$explanation), is.null(row$raw_response_path))
+    stopifnot(is.null(row$explanation))
   }
 }

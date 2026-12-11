@@ -1598,9 +1598,13 @@ cancellation and scientific retry remain disabled. [Comparative Batch contract](
 
 ## Ordinary Haiku Messages Batch
 
-Prepare one native-schema, cache-off, independent score-only rubric request
-for `claude-haiku-5-5`. Set an explicit `generation.max_output_tokens` of at
-most 2,048 and leave reasoning omitted. With a workspace-scoped
+Prepare one native-schema, cache-off rubric shard for `claude-haiku-5-5`.
+Use grouped or independent scoring and an explicit `generation.max_output_tokens`
+of at most 8,192 per request. Rubrics with explanations support `together`,
+`scores_first` and `explanations_first`. Set `generation.reasoning.effort` to
+`low`, `medium`, `high`, `xhigh` or `max` and `generation.reasoning.mode` to
+`adaptive` as needed. Omit either field to leave that provider setting absent.
+With a workspace-scoped
 `ANTHROPIC_API_KEY` configured,
 `batch submit --run ID --store STORE --json` or `submit_batch()` expresses the
 user's execution intent. On acceptance, save `data.create_receipt` and
@@ -1614,7 +1618,9 @@ bounded reads of the original job. They can project an acceptance saved just
 before interruption. Preserve the run and store on exit 3 and invoke collection
 again to continue. Remote cancel, scientific retry, snapshot execution and the
 OpenAI comparative submit-limit flags are unsupported on this route.
-[Route and invocation limits](native-batch.md#ordinary-haiku-submission-and-collection)
+Save and verify the original create proof before binding a saved receipt to a
+collection outcome. [Route and invocation limits](native-batch.md#ordinary-haiku-submission-and-collection) ·
+[Original create proof](#original-anthropic-batch-create-proof)
 
 ## Ordinary Sonnet Messages Batch
 
