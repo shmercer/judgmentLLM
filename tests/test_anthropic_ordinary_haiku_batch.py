@@ -17,6 +17,7 @@ from test_openai_responses_batch_study import archived_previews as archived_prev
 
 from judgmentllm import (
     export_batch_provenance,
+    get_batch_create_proof,
     get_batch_status,
     resume_batch,
     submit_batch,
@@ -233,6 +234,17 @@ def test_ordinary_haiku_recovers_committed_receipt_before_publication(
     with ReadOnlyRepository(store) as repository:
         artifact = repository.get_artifact("001", binding["receipt_sha256"])
         retained = ArtifactStore(run, create=False).read(artifact)
+
+    # A committed acknowledgment can supply proof before publication or projection.
+    before = store_bytes(tmp_path)
+    seal = hashlib.sha256((run / "manifest.json").read_bytes()).hexdigest()
+    proof = get_batch_create_proof("001", store=store, manifest_sha256=seal)
+    assert proof.state == "accepted" and proof.acceptance is not None
+    assert proof.acceptance.create_receipt.model_dump(mode="json") == json.loads(
+        retained
+    )
+    assert proof.create_proof_sha256 == proof.acceptance.sha256
+    assert store_bytes(tmp_path) == before
 
     recovered = cli(tmp_path, "batch", "submit", *scope, mode="closed")["data"]
     assert recovered["create_receipt"] == json.loads(retained)

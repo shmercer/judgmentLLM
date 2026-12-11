@@ -696,6 +696,23 @@ billing still require separate qualification.
 [CLI lifecycle](cli-spec.md#ordinary-anthropic-comparative-messages-batch) ·
 [Installed CLI and R checks](../tests/test_anthropic_ordinary_comparative_batch.py)
 
+### Offline ordinary create verification
+
+The ordinary Haiku and Sonnet rubric and bounded native comparative paths
+share the sender, intent, sealed shard and committed acknowledgment verifier. The proof reads one original shard and its single
+create operation using a file-preserving registry snapshot. A committed receipt
+can supply the proof even if its named reference or acceptance projection has
+yet to be published. A receipt with no committed binding cannot supply proof.
+The reader uses the sealed run's local control evidence and keeps recovery,
+result collection and audit publication out of the read path.
+
+When a caller supplies the saved commitment for collection, the owned
+collection session reopens the original create evidence and pins its job
+before checking SDK availability or resolving credentials. Status and results
+reads use that verified identity. A lost acknowledgment still cannot authorize
+another create. Audit version 3 continues to reopen by explicit bundle ID.
+[CLI proof contract](cli-spec.md#original-anthropic-batch-create-proof)
+
 ### Haiku local keyring approval fixture
 
 The private issuer seam for #114/#140 also accepts a distinct one-job policy

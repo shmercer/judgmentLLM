@@ -1085,10 +1085,12 @@ attempt, category, missing probabilities and once-per-member usage.
 
 The ordinary Sonnet fixture uses the same installed process boundary for a
 grouped 12-trait direct rubric and an independent score-only rubric. It reopens
-the original receipt after submit interruption, then uses a bounded partial
-collect and a fresh resume. R/jsonlite reads the resulting canonical JSONL,
-R CSV and audit evidence and verifies string IDs, scores, explanations,
-missingness and one usage record per physical request.
+the original receipt offline after submit interruption and verifies its
+commitment through a bounded partial collect and a fresh resume. R/jsonlite
+checks that both outcomes echo the saved commitment, joins the exact receipt,
+shard and submission IDs to the named audit, and verifies string IDs, scores,
+explanations, missingness and one usage record per physical request in the
+resulting canonical JSONL, R CSV and audit evidence.
 [Ordinary Sonnet fixture](../tests/test_anthropic_ordinary_sonnet_batch.py)
 
 The Anthropic native comparative check uses the original #39 criteria with

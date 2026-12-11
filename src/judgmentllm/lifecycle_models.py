@@ -39,6 +39,7 @@ ErrorCategory = Literal[
     "interrupted",
     "internal",
 ]
+ErrorReason = Literal["batch_approval_expired", "batch_create_proof_mismatch"]
 
 
 class LifecycleError(RuntimeError):
@@ -52,7 +53,7 @@ class LifecycleError(RuntimeError):
         retryable: bool = False,
         run_id: str | None = None,
         store: str | None = None,
-        reason: Literal["batch_approval_expired"] | None = None,
+        reason: ErrorReason | None = None,
     ) -> None:
         super().__init__(message)
         self.category: ErrorCategory = category
@@ -60,7 +61,7 @@ class LifecycleError(RuntimeError):
         self.retryable = retryable
         self.run_id = run_id
         self.store = store
-        self.reason: Literal["batch_approval_expired"] | None = reason
+        self.reason: ErrorReason | None = reason
 
 
 class PublicModel(StrictModel):

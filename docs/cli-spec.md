@@ -1618,13 +1618,43 @@ Save `data.create_receipt` and `data.source_manifest_sha256` from submit.
 On exit 3, resume the original run and job. If acceptance is uncertain
 and the acknowledgment was never committed, subsequent controls leave the
 create unresolved. The original credential is required for remote reads.
-Plain status and preparation crosswalks are offline.
+Plain status and preparation crosswalks are offline. Use the
+[original create proof](#original-anthropic-batch-create-proof) to match an
+externally saved receipt before credentialed collection.
 
 Use `results provenance` to publish a named audit, then export its crosswalk
 with `batch crosswalk --file --bundle-id BUNDLE_ID`. Open that immutable cut
 using the installed [result-cut verifier](#verify-a-comparative-batch-result-cut).
 The audit companions contain the original occurrences and attempts, observed
 winners, and per-member usage. A partial cut retains its original watermark.
+
+## Original Anthropic Batch create proof
+
+Use the original run ID, store and preparation seal for an ordinary Haiku or
+Sonnet rubric or bounded native comparative batch. Save `data.acceptance` and `data.create_proof_sha256` when
+`data.state` is `accepted`.
+
+```bash
+judgmentllm batch create-proof --run ID --store STORE --manifest-sha256 SEAL --json
+judgmentllm batch create-proof --run ID --store STORE --manifest-sha256 SEAL --expected-create-proof-sha256 PROOF --json
+judgmentllm batch collect --run ID --store STORE --expected-create-proof-sha256 PROOF --json
+```
+
+The read exits 0 with a versioned `accepted`, `unresolved` or `mismatch` state.
+It can verify a committed acknowledgment before acceptance appears in status,
+and works offline without credentials. The optional expected digest compares
+the accepted identity to a previously saved proof. Both `collect` (including
+`--wait`) and `resume` accept the same option. The collection session checks
+its job against the commitment before SDK checks, credential lookup or
+provider reads. A proof mismatch returns exit 2. A bound collection outcome
+echoes `data.create_proof_sha256` after checking the job it will use.
+Verify this echo before attaching a saved receipt to the outcome. A local
+interruption before the job check can return a partial outcome without an echo.
+
+Use `get_batch_create_proof()` for the offline Python read and
+`expected_create_proof_sha256` on the Python collection or resume functions.
+Use `results provenance --bundle-id` for an explicitly named audit cut.
+[Proof fields and commitment](data-contracts.md#original-anthropic-batch-create-proof-v1)
 
 ## Anthropic Messages Batch study admission
 

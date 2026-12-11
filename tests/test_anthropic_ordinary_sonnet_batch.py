@@ -1,5 +1,6 @@
 """Exercise public Sonnet Messages Batch through separate offline processes."""
 
+import copy
 import hashlib
 import json
 import shutil
@@ -19,6 +20,7 @@ from test_openai_responses_batch_study import archived_previews as archived_prev
 
 from judgmentllm import BatchProgressEventV1
 from judgmentllm.config import load_run_spec
+from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import NotFoundError
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from scripts.anthropic_batch_fixture import Service
@@ -56,6 +58,48 @@ def prepare_case(
     )
 
 
+def read_create_proof(
+    root: Path, scope: tuple[str, ...], seal: str, *args: str
+) -> dict[str, Any]:
+    before = store_bytes(root)
+    envelope = cli(
+        root,
+        "batch",
+        "create-proof",
+        *scope,
+        "--manifest-sha256",
+        seal,
+        *args,
+        mode="closed",
+        fault="forbid_ordinary_auth",
+    )
+    assert store_bytes(root) == before
+    assert envelope["run_id"] == "001"
+    assert envelope["data"]["proof_version"] == 1
+    return envelope["data"]
+
+
+def assert_collection_session_mismatch(
+    root: Path, scope: tuple[str, ...], action: str, commitment: str, fault: str
+) -> None:
+    error = ordinary(
+        root,
+        "batch",
+        action,
+        *scope,
+        "--expected-create-proof-sha256",
+        commitment,
+        fault=fault,
+        code=2,
+    )["error"]
+    assert (
+        error["category"] == "validation" and "proof does not match" in error["message"]
+    )
+    assert (root / "drift-create-proof-job").read_text(encoding="utf-8") == action
+    with ReadOnlyRepository(root / "store", preserve_files=True) as repository:
+        assert repository.get_owner("001") is None
+
+
 @pytest.fixture(scope="module", params=["grouped", "independent"])
 def sonnet_lifecycle(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
@@ -83,6 +127,7 @@ def sonnet_lifecycle(
     ]
     service.set("message_override", json.dumps(assessment))
     original_manifest = manifest.read_bytes()
+    seal = hashlib.sha256(original_manifest).hexdigest()
     original = cli(root, "results", "provenance", *scope, mode="closed")["data"]
     (prepared_member,) = records(companion(original, "members.jsonl"))
     assert prepared_member["evidence"] is None
@@ -102,6 +147,30 @@ def sonnet_lifecycle(
         == 0
     )
     assert service.events() == [("POST", BATCH)]
+    proof = read_create_proof(root, scope, seal)
+    assert proof["state"] == "accepted"
+    assert proof["acceptance"] == {
+        "schema_version": 1,
+        "run_id": "001",
+        "source_manifest_sha256": seal,
+        "shard_id": prepared_job["preparation"]["shard_id"],
+        "submission_id": receipt["instance_id"],
+        "create_receipt": receipt,
+    }
+    expected = ("--expected-create-proof-sha256", proof["create_proof_sha256"])
+    assert read_create_proof(root, scope, seal, *expected) == proof
+    if grouped:
+        assert_collection_session_mismatch(
+            root,
+            scope,
+            "collect",
+            proof["create_proof_sha256"],
+            "drift_unprojected_receipt",
+        )
+        status = cli(root, "batch", "status", *scope, mode="closed")["data"]
+        assert status["batch"]["accepted_jobs"] == 0
+        assert read_create_proof(root, scope, seal, *expected) == proof
+        assert service.events() == [("POST", BATCH)]
     body = service.body()
     assert (
         hashlib.sha256(body).hexdigest()
@@ -143,6 +212,7 @@ def sonnet_lifecycle(
         "batch",
         "collect",
         *scope,
+        *expected,
         "--wait",
         "--max-result-rows",
         "1",
@@ -151,8 +221,13 @@ def sonnet_lifecycle(
         code=3,
     )
     assert partial["data"]["batch"]["accepted_jobs"] == 1
+    assert partial["data"]["create_proof_sha256"] == proof["create_proof_sha256"]
+    assert read_create_proof(root, scope, seal, *expected) == proof
     assert progress[0].stage == "started" and progress[-1].stage == "partial"
-    assert ordinary(root, "batch", "resume", *scope)["run_status"] == "completed"
+    settled = ordinary(root, "batch", "resume", *scope, *expected)
+    assert settled["run_status"] == "completed"
+    assert settled["data"]["create_proof_sha256"] == proof["create_proof_sha256"]
+    assert read_create_proof(root, scope, seal, *expected) == proof
     assert (
         receipt_path.read_bytes() == receipt_bytes
         and manifest.read_bytes() == original_manifest
@@ -162,6 +237,22 @@ def sonnet_lifecycle(
     reads = [path for method, path in service.events() if method == "GET"]
     assert set(reads) == {job, job + "/results"} and reads.count(job + "/results") == 2
     final = cli(root, "results", "provenance", *scope, mode="closed")["data"]
+    before = store_bytes(root)
+    named = cli(
+        root,
+        "results",
+        "provenance",
+        *scope,
+        "--bundle-id",
+        final["manifest"]["bundle_id"],
+        mode="closed",
+        fault="forbid_ordinary_auth",
+    )["data"]
+    assert named == final and store_bytes(root) == before
+    (root / "create-proof.json").write_text(
+        json.dumps({"proof": proof, "partial": partial, "settled": settled}),
+        encoding="utf-8",
+    )
     return root, final, receipt, traits
 
 
@@ -256,6 +347,21 @@ def test_ordinary_sonnet_rejects_unsupported_scope_before_dispatch(
 def test_ordinary_sonnet_lost_ack_remains_unresolved(tmp_path: Path) -> None:
     service, scope, manifest = prepare_case(tmp_path, independent_spec())
     lost = ordinary(tmp_path, "batch", "submit", *scope, fault="lost_ack", code=3)
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    proof = read_create_proof(tmp_path, scope, seal)
+    assert proof["state"] == "unresolved"
+    assert proof["acceptance"] is None and proof["create_proof_sha256"] is None
+    cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--expected-create-proof-sha256",
+        "0" * 64,
+        mode="ordinary",
+        fault="forbid_ordinary_auth",
+        code=2,
+    )
     for response in (
         lost,
         cli(tmp_path, "batch", "submit", *scope, mode="closed", code=3),
@@ -268,6 +374,59 @@ def test_ordinary_sonnet_lost_ack_remains_unresolved(tmp_path: Path) -> None:
         assert data["batch"]["unresolved_operations"] == 1
     assert service.events() == [("POST", BATCH)]
     assert not list((manifest.parent / "batch/operations").glob("*.json"))
+
+
+def test_ordinary_sonnet_rejects_divergent_saved_proofs(tmp_path: Path) -> None:
+    service, scope, manifest = prepare_case(tmp_path, independent_spec())
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    submitted = ordinary(tmp_path, "batch", "submit", *scope)["data"]
+    assert submitted["batch"]["accepted_jobs"] == 1
+    accepted = read_create_proof(tmp_path, scope, seal)["acceptance"]
+    assert accepted["create_receipt"] == submitted["create_receipt"]
+    assert read_create_proof(tmp_path, scope, "0" * 64)["state"] == "mismatch"
+    before = store_bytes(tmp_path)
+    for variant in ("timestamp", "shard", "submission_and_remote"):
+        changed = copy.deepcopy(accepted)
+        if variant == "timestamp":
+            changed["create_receipt"]["expires_at"] = "2030-01-03T00:00:00Z"
+        elif variant == "shard":
+            changed["shard_id"] = "2" * 64
+        else:
+            changed["submission_id"] = changed["create_receipt"]["instance_id"] = (
+                "3" * 64
+            )
+            changed["create_receipt"]["remote_id"] = "msgbatch_2"
+        digest = semantic_digest("anthropic-batch-create-proof-v1", changed)
+        expected = ("--expected-create-proof-sha256", digest)
+        mismatch = read_create_proof(tmp_path, scope, seal, *expected)
+        assert mismatch["state"] == "mismatch" and mismatch["acceptance"] is None
+        error = ordinary(
+            tmp_path,
+            "batch",
+            "collect",
+            *scope,
+            *expected,
+            fault="forbid_ordinary_auth",
+            code=2,
+        )["error"]
+        assert (
+            error["category"] == "validation"
+            and "proof does not match" in error["message"]
+        )
+        assert service.events() == [("POST", BATCH)] and store_bytes(tmp_path) == before
+
+    # A change visible only in the collection session also stops before auth.
+    proof = read_create_proof(tmp_path, scope, seal)
+    for action in ("collect", "resume"):
+        assert_collection_session_mismatch(
+            tmp_path,
+            scope,
+            action,
+            proof["create_proof_sha256"],
+            "drift_create_proof_job",
+        )
+    assert service.events() == [("POST", BATCH)]
+    assert read_create_proof(tmp_path, scope, seal) == proof
 
 
 @pytest.mark.parametrize("model", [SONNET, HAIKU])
@@ -291,6 +450,8 @@ def test_ordinary_uncommitted_create_binding_remains_unresolved(
     proof = json.loads(binding_bytes)
     assert not list((batch / "operations").glob("*.json"))
     assert service.events() == [("POST", BATCH)]
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert read_create_proof(tmp_path, scope, seal)["state"] == "unresolved"
     with ReadOnlyRepository(tmp_path / "store") as repository:
         for digest in (
             hashlib.sha256(binding_bytes).hexdigest(),
