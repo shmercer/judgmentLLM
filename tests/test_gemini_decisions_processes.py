@@ -90,7 +90,11 @@ def cli(
         [
             str(console),
             *args,
-            *(["--store", str(store or root / "store")] if not diagnostics else []),
+            *(
+                ["--store", str(store or root / "store")]
+                if not diagnostics and args[0] != "plan"
+                else []
+            ),
             *(["--json"] if json_output else []),
         ],
         env=env,

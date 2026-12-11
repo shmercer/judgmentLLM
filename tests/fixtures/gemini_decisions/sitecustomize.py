@@ -260,6 +260,10 @@ _preparation_checkpoint = preparation._checkpoint  # pyright: ignore[reportPriva
 def preparation_checkpoint(stage: str, source_id: str | None = None) -> None:
     if stage == fault:
         os._exit(79)
+    if fault == "change_config_during_freeze" and stage == "source_open":
+        config = Path(sys.argv[sys.argv.index("--config") + 1])
+        with config.open("ab") as stream:
+            stream.write(b"\n")
     _preparation_checkpoint(stage, source_id)
 
 

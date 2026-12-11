@@ -15,6 +15,7 @@ from judgmentllm.decisions.records import (
     GEMINI_DECISIONS_PROTOCOL,
     TYPESAFE_CONTEXT_WARNING,
     TYPESAFE_PROTOCOL,
+    DecisionsPreparationBindingV1,
     GeminiDecisionsLimitsV4,
     TypeSafeDecisionsLimitsV3,
 )
@@ -221,6 +222,9 @@ class DecisionsExecutionPlanV1(ExecutionModel):
     pricing: Literal["not_applicable"] = "not_applicable"
     transport_protocol: Literal["judgmentllm-decisions-offline-v1"] = (
         "judgmentllm-decisions-offline-v1"
+    )
+    preparation_binding: DecisionsPreparationBindingV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
 
