@@ -18,6 +18,19 @@ rows <- records("results.jsonl")
 members <- records("members.jsonl")
 ops <- records("operations.jsonl")
 r <- read.csv(artifact("results_r.csv"), colClasses = "character", na.strings = "NA")
+saved <- jsonlite::fromJSON("create-proof.json", simplifyVector = FALSE)
+proof <- saved$proof
+acceptance <- proof$acceptance
+receipt_fields <- function(receipt) receipt[sort(names(receipt))]
+stopifnot(proof$proof_version == 1L, identical(proof$state, "accepted"),
+  identical(acceptance$run_id, "001"),
+  identical(acceptance$source_manifest_sha256, bundle$cut$source_manifest_sha256),
+  identical(acceptance$shard_id, ops[[1L]]$intent$shard_id),
+  identical(acceptance$submission_id, ops[[1L]]$intent$instance_id),
+  identical(receipt_fields(acceptance$create_receipt), receipt_fields(ops[[1L]]$receipt)),
+  identical(saved$partial$status, "partial"), identical(saved$settled$status, "ok"),
+  identical(saved$partial$data$create_proof_sha256, proof$create_proof_sha256),
+  identical(saved$settled$data$create_proof_sha256, proof$create_proof_sha256))
 stopifnot(bundle$schema_version == 3L, bundle$normalized_result_schema == 1L,
   length(members) == 1L, length(ops) == 1L, ops[[1L]]$intent$sequence == 1L,
   identical(ops[[1L]]$receipt$remote_id, job), nrow(r) == length(traits),

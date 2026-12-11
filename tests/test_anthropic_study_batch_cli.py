@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from judgmentllm import BatchProgressEventV1
+from judgmentllm.persistence.repository import ReadOnlyRepository
 from scripts.anthropic_batch_fixture import Service, write_case
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Private Linux store")
@@ -172,6 +173,49 @@ def prepare_study(
 
 def store_bytes(root: Path) -> dict[Path, bytes]:
     return {p: p.read_bytes() for p in (root / "store").rglob("*") if p.is_file()}
+
+
+def read_create_proof(
+    root: Path, scope: tuple[str, ...], seal: str, *args: str
+) -> dict[str, Any]:
+    before = store_bytes(root)
+    envelope = cli(
+        root,
+        "batch",
+        "create-proof",
+        *scope,
+        "--manifest-sha256",
+        seal,
+        *args,
+        mode="closed",
+        fault="forbid_ordinary_auth",
+    )
+    assert store_bytes(root) == before
+    assert envelope["run_id"] == "001"
+    assert envelope["data"]["proof_version"] == 1
+    return envelope["data"]
+
+
+def assert_collection_session_mismatch(
+    root: Path, scope: tuple[str, ...], action: str, commitment: str, fault: str
+) -> None:
+    error = cli(
+        root,
+        "batch",
+        action,
+        *scope,
+        "--expected-create-proof-sha256",
+        commitment,
+        mode="ordinary",
+        fault=fault,
+        code=2,
+    )["error"]
+    assert (
+        error["category"] == "validation" and "proof does not match" in error["message"]
+    )
+    assert (root / "drift-create-proof-job").read_text(encoding="utf-8") == action
+    with ReadOnlyRepository(root / "store", preserve_files=True) as repository:
+        assert repository.get_owner("001") is None
 
 
 def test_installed_extended_wait_reopens_the_original_receipt(tmp_path: Path) -> None:

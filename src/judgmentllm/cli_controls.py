@@ -140,6 +140,7 @@ def _command_name(args: Sequence[str]) -> str:
             "prepare",
             "crosswalk",
             "result-cut",
+            "create-proof",
             "approve-anthropic-submit",
             "approve-gemini-submit",
             "approve-openai-submit",
