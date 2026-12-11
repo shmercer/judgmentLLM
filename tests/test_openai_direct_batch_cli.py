@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 import yaml
+from fixture_artifacts import snapshot
 from openai_batch_fixture import Service
 from test_openai_responses_batch_study import (
     MECHANISM,
@@ -31,6 +32,31 @@ EXPLANATION = "Synthetic café"
 def run_directory(store: Path) -> Path:
     with ReadOnlyRepository(store) as repository:
         return repository.run_directory("001")
+
+
+def read_direct_create_proof(
+    root: Path, store: Path, service: Service, seal: str, *extra: str
+) -> dict[str, Any]:
+    before, traffic = snapshot(store), service.events()
+    proof = cli(
+        root,
+        "batch",
+        "create-proof",
+        "--run",
+        "001",
+        "--store",
+        str(store),
+        "--manifest-sha256",
+        seal,
+        *extra,
+        study=True,
+        key="",
+        full_envelope=True,
+    )
+    assert proof["status"] == "ok" and proof["run_id"] == "001"
+    assert snapshot(store) == before
+    assert service.events() == traffic
+    return proof["data"]
 
 
 def prepare(root: Path, *, grouped: bool) -> tuple[Path, Service, dict[str, Any]]:
@@ -168,8 +194,12 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
             "submit", *selection, limit, "1", exit_code=2, error_category="validation"
         )
     assert service.events() == []
+    preprojection = None
     if grouped:
         invoke("submit", *selection, cut="create_receipt", exit_code=77)
+        assert invoke("status", *selection, key="")["batch"]["accepted_jobs"] == 0
+        preprojection = read_direct_create_proof(tmp_path, store, service, seal)
+        assert preprojection["state"] == "accepted"
         assert invoke("status", *selection, key="")["batch"]["accepted_jobs"] == 0
         with ReadOnlyRepository(store) as repository:
             (upload,), (create,) = repository.connection.execute(
@@ -195,6 +225,16 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
     receipt = data["create_receipt"]
     assert receipt["remote_id"] == "batch_1" and data["source_manifest_sha256"] == seal
     assert invoke("submit", *selection, key="")["create_receipt"] == receipt
+    proof = read_direct_create_proof(tmp_path, store, service, seal)
+    assert proof["state"] == "accepted"
+    if preprojection is not None:
+        assert proof == preprojection
+    commitment = proof["create_proof_sha256"]
+    proof_options = ("--expected-create-proof-sha256", commitment)
+    assert (
+        read_direct_create_proof(tmp_path, store, service, seal, *proof_options)
+        == proof
+    )
     with service.connect() as db:
         assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
         ((wire,),) = db.execute(
@@ -206,9 +246,48 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
         "comparative_read_only", True
     )  # Trap the generic mutation/reconciliation path.
     before = service.events()
+    wrong = ("--expected-create-proof-sha256", "0" * 64)
+    mismatch = read_direct_create_proof(tmp_path, store, service, seal, *wrong)
+    assert mismatch["state"] == "mismatch"
+    assert mismatch["acceptance"] is None and mismatch["create_proof_sha256"] is None
+    invoke(
+        "collect", *selection, *wrong, key="", exit_code=2, error_category="validation"
+    )
+    if grouped:
+        assert (
+            read_direct_create_proof(tmp_path, store, service, "0" * 64)["state"]
+            == "mismatch"
+        )
+        retained = (
+            run_directory(store)
+            / "batch"
+            / "operations"
+            / f"{receipt['instance_id']}.json"
+        )
+        held = retained.with_suffix(".held")
+        retained.rename(held)
+        try:
+            assert (
+                read_direct_create_proof(tmp_path, store, service, seal)["state"]
+                == "mismatch"
+            )
+            invoke(
+                "collect",
+                *selection,
+                *proof_options,
+                key="",
+                exit_code=2,
+                error_category="validation",
+            )
+        finally:
+            held.rename(retained)
     with Repository(store) as repository:
         repository.connection.execute("UPDATE batches SET remote_id='batch_other'")
     try:
+        assert (
+            read_direct_create_proof(tmp_path, store, service, seal)["state"]
+            == "mismatch"
+        )
         invoke(
             "status",
             *selection,
@@ -223,6 +302,10 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
     if grouped:
         copied = tmp_path / "copied-store"
         shutil.copytree(store, copied)
+        assert (
+            read_direct_create_proof(tmp_path, copied, service, seal)["state"]
+            == "mismatch"
+        )
         invoke(
             "collect",
             "--run",
@@ -247,13 +330,17 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
     partial_result = invoke(
         "collect",
         *selection,
+        *proof_options,
         "--wait",
         exit_code=3,
         error_category="partial_completion",
     )
     assert partial_result["batch"]["missing_members"] == 0
     assert partial_result["batch"]["recovery_required"]
-    assert not invoke("resume", *selection)["batch"]["recovery_required"]
+    assert partial_result["create_proof_sha256"] == commitment
+    settled = invoke("resume", *selection, *proof_options)
+    assert not settled["batch"]["recovery_required"]
+    assert settled["create_proof_sha256"] == commitment
     final = cli(tmp_path, "results", "provenance", *selection)
     invoke("resume", *selection)
     replay = cli(tmp_path, "results", "provenance", *selection)
@@ -263,6 +350,10 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
         )
     assert [event for event in service.events() if event[0] == "POST"] == POSTS
     assert ("GET", "/v1/batches") not in service.events()
+    assert (
+        read_direct_create_proof(tmp_path, store, service, seal, *proof_options)
+        == proof
+    )
 
     for cut in (prepared, final):
         verified = cli(
@@ -296,18 +387,39 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
                 )
 
     envelope = tmp_path / "submission.json"
-    envelope.write_text(json.dumps(submitted), encoding="utf-8")
+    envelope.write_text(
+        json.dumps(
+            {
+                "submission": submitted,
+                "proof": proof,
+                "partial": partial_result,
+                "settled": settled,
+            }
+        ),
+        encoding="utf-8",
+    )
     script = """
 args <- commandArgs(TRUE)
 read_jsonl <- function(path) lapply(readLines(path, encoding = "UTF-8"),
                                   jsonlite::fromJSON, simplifyVector = FALSE)
-submission <- jsonlite::read_json(args[1])
+saved <- jsonlite::read_json(args[1])
+submission <- saved$submission
 jobs <- read_jsonl(args[2])
 operations <- read_jsonl(args[3])
 members <- read_jsonl(args[4])
 results <- read_jsonl(args[5])
 csv <- read.csv(args[6], colClasses = "character", na.strings = "NA", encoding = "UTF-8")
 receipt <- submission$data$create_receipt
+proof <- saved$proof
+acceptance <- proof$acceptance
+stopifnot(proof$proof_version == 1L, proof$state == "accepted",
+  acceptance$run_id == submission$run_id,
+  acceptance$source_manifest_sha256 == submission$data$source_manifest_sha256,
+  acceptance$shard_id == jobs[[1L]]$preparation$shard_id,
+  acceptance$submission_id == jobs[[1L]]$submission_id,
+  identical(acceptance$create_receipt, receipt),
+  identical(saved$partial$create_proof_sha256, proof$create_proof_sha256),
+  identical(saved$settled$create_proof_sha256, proof$create_proof_sha256))
 expected <- as.integer(args[7])
 stopifnot(submission$run_id == "001", submission$command == "batch submit",
   length(jobs) == 1L, length(operations) == 2L, length(members) == 1L,
@@ -364,15 +476,33 @@ for (i in seq_along(results)) {
 
 @pytest.mark.parametrize("lost", ["upload", "create"])
 def test_installed_ordinary_direct_lost_ack(tmp_path: Path, lost: str) -> None:
-    store, service, _ = prepare(tmp_path, grouped=False)
+    store, service, prepared = prepare(tmp_path, grouped=False)
     selection = ("--run", "001", "--store", str(store))
     invoke = partial(cli, tmp_path, "batch", study=True)
+    seal = prepared["manifest"]["cut"]["source_manifest_sha256"]
+    assert (
+        read_direct_create_proof(tmp_path, store, service, seal)["state"]
+        == "unresolved"
+    )
     service.set(f"lose_{lost}_ack", True)
     invoke("submit", *selection, exit_code=3, error_category="partial_completion")
     before = service.events()
     assert before == [("LOOKUP", "openai"), *(POSTS if lost == "create" else POSTS[:1])]
     service.set(f"lose_{lost}_ack", False)
     service.set("comparative_read_only", True)
+    proof = read_direct_create_proof(tmp_path, store, service, seal)
+    assert proof["state"] == "unresolved"
+    assert proof["acceptance"] is None and proof["create_proof_sha256"] is None
+    invoke(
+        "collect",
+        *selection,
+        "--wait",
+        "--expected-create-proof-sha256",
+        "0" * 64,
+        key="",
+        exit_code=2,
+        error_category="validation",
+    )
     for command, extra in (
         ("submit", ()),
         ("status", ("--refresh",)),
@@ -438,6 +568,57 @@ def test_installed_direct_create_reference_drift(tmp_path: Path, drift: str) -> 
             (instance_id,),
         )
         assert registered[0] == bytes_digest(original)
+
+
+def test_installed_proof_bound_wait_recovers_original_create(tmp_path: Path) -> None:
+    store, service, prepared = prepare(tmp_path, grouped=False)
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, cut="create_receipt", exit_code=77)
+    seal = prepared["manifest"]["cut"]["source_manifest_sha256"]
+    proof = read_direct_create_proof(tmp_path, store, service, seal)
+    assert proof["state"] == "accepted"
+    digest = proof["create_proof_sha256"]
+    expected = ("--expected-create-proof-sha256", digest)
+    name = f"batch/operations/{proof['acceptance']['submission_id']}.json"
+    artifacts = ArtifactStore(run_directory(store), create=False)
+    path = artifacts.reference_path(name)
+    original = path.read_bytes()
+    before = service.events()
+    service.set("create_reference_drift", "after_verification")
+    invoke(
+        "collect",
+        *selection,
+        "--wait",
+        *expected,
+        key="",
+        exit_code=2,
+        error_category="validation",
+    )
+    assert service.events() == before
+    assert invoke("status", *selection, key="")["batch"]["accepted_jobs"] == 0
+    assert (
+        read_direct_create_proof(tmp_path, store, service, seal, *expected)["state"]
+        == "mismatch"
+    )
+    service.set("create_reference_drift", None)
+    path.unlink()
+    artifacts.publish_reference(artifacts.put(original, "application/json"), name)
+    partial_result = invoke(
+        "collect",
+        *selection,
+        "--wait",
+        *expected,
+        exit_code=3,
+        error_category="partial_completion",
+    )
+    assert partial_result["batch"]["accepted_jobs"] == 1
+    assert partial_result["create_proof_sha256"] == digest
+    final = invoke("resume", *selection, *expected)
+    assert not final["batch"]["recovery_required"]
+    assert final["create_proof_sha256"] == digest
+    assert read_direct_create_proof(tmp_path, store, service, seal, *expected) == proof
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS
 
 
 @pytest.mark.parametrize("metadata", ["manifest", "shard", "operation"])

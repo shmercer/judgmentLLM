@@ -1688,6 +1688,23 @@ Use `get_batch_create_proof()` for the offline Python read and
 Use `results provenance --bundle-id` for an explicitly named audit cut.
 [Proof fields and commitment](data-contracts.md#original-anthropic-batch-create-proof-v1)
 
+## Original OpenAI Batch create proof
+
+The same `batch create-proof` command supports ordinary strict native
+Responses rubric batches for exact `gpt-6-luna` and `gpt-6.1-terra`.
+Supply the original run, store and manifest seal. The command is read-only
+and credential-free. Save `data.acceptance` and `data.create_proof_sha256`
+from an `accepted` response before supplying credentials for collection.
+
+Pass the digest as `--expected-create-proof-sha256` to `batch collect`
+(including `--wait`) or `batch resume`. The owned session verifies the
+same original create before credential lookup, checks the receipt
+reference before provider reads and echoes the verified digest in
+`data.create_proof_sha256`. A disagreement returns exit 2. A partial
+outcome before proof admission may omit the echo. Continue to select
+result cuts with `results provenance --bundle-id`.
+[Proof fields and commitment](data-contracts.md#original-openai-batch-create-proof-v1)
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission
