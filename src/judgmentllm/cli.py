@@ -658,10 +658,26 @@ def results_provenance(
 def results_publish_decisions(
     run: HandoffRunOption,
     store: Annotated[Path, typer.Option(help="Original local run store.")],
+    destination: Annotated[
+        Path | None,
+        typer.Option(
+            help="Publish a grouped comparative cut to a new directory outside the run store."
+        ),
+    ] = None,
+    source_quiescent: Annotated[
+        bool,
+        typer.Option(
+            help="Confirm the original store was cleanly closed and will stay quiescent."
+        ),
+    ] = False,
     json_output: JsonOption = False,
 ) -> None:
-    """Publish a comparative V5 or settled OpenAI Decisions rubric cut offline."""
-    perform(lambda: publish_decisions_results(run, store=store))
+    """Publish a comparative V5 or settled Decisions rubric cut offline."""
+    perform(
+        lambda: publish_decisions_results(
+            run, store=store, destination=destination, source_quiescent=source_quiescent
+        )
+    )
 
 
 @results_app.command("open-decisions")
@@ -671,11 +687,16 @@ def results_open_decisions(
     handoff_sha256: Annotated[
         str, typer.Option(help="Exact digest saved from results publish-decisions.")
     ],
+    destination: Annotated[
+        Path | None, typer.Option(help="Directory used for a separate publication.")
+    ] = None,
     json_output: JsonOption = False,
 ) -> None:
     """Verify a pinned Decisions publication without opening the run registry."""
     perform(
-        lambda: open_decisions_results(run, store=store, handoff_sha256=handoff_sha256)
+        lambda: open_decisions_results(
+            run, store=store, handoff_sha256=handoff_sha256, destination=destination
+        )
     )
 
 

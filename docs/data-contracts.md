@@ -444,8 +444,20 @@ V5 reference and manifest, five companions, and canonical results by exact byte
 identity. It verifies the result links within the saved cut after run advancement,
 without reading SQLite. The existing 16 KiB receipt and 1 MiB per metadata file
 limits apply. Each companion and the canonical JSONL file is capped at 16 MiB for
-the handoff. Resolve descriptors relative to the original run directory and
-verify the same bytes the consumer parses.
+the handoff. Resolve descriptors relative to the directory three levels up
+from `artifacts.handoff` and verify the same bytes the consumer parses.
+
+For a separate grouped comparative publication, that directory is the explicit
+destination. It holds the same V2 receipt and V5 files, canonical results and
+the sealed executable manifest object. Publication also retains the V5 named
+reference there. It binds the original run, store generation and registered seal,
+and projects the original schedule, provenance and canonical results from one
+read transaction on the quiescent, checkpointed registry. The private staging
+directory contains only derived files for the selected run. The published
+directory includes a `handoff.json` reference to the same V2 receipt bytes for
+recovery if the reply is lost. The seal and derived files may include source
+paths and assessment metadata. Reopen verifies the original store generation,
+retained seal and named cut without querying a registry.
 [CLI commands](cli-spec.md#grouped-decisions-result-handoff)
 
 ## Gemini Decisions rubric result handoff v3

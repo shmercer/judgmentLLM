@@ -1757,19 +1757,30 @@ def export_run_provenance(
         return export_bulk_provenance(identifier, root=root)
 
 
-def publish_decisions_results(run_id: str, *, store: Path) -> DecisionsHandoffReport:
+def publish_decisions_results(
+    run_id: str,
+    *,
+    store: Path,
+    destination: Path | None = None,
+    source_quiescent: bool = False,
+) -> DecisionsHandoffReport:
     """Publish a comparative V5 cut or a settled Decisions rubric cut."""
     with _errors(run_id, store):
-        return publish_decisions_handoff(run_id, store=store)
+        return publish_decisions_handoff(
+            run_id,
+            store=store,
+            destination=destination,
+            source_quiescent=source_quiescent,
+        )
 
 
 def open_decisions_results(
-    run_id: str, *, store: Path, handoff_sha256: str
+    run_id: str, *, store: Path, handoff_sha256: str, destination: Path | None = None
 ) -> DecisionsHandoffReport:
     """Verify an exact Decisions publication without querying current run state."""
     with _errors(run_id, store):
         return open_decisions_handoff(
-            run_id, store=store, handoff_sha256=handoff_sha256
+            run_id, store=store, handoff_sha256=handoff_sha256, destination=destination
         )
 
 

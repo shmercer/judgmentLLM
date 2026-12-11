@@ -1096,6 +1096,219 @@ def read_decisions_provenance(
     )
 
 
+def _provenance_types(
+    manifest: ExecutableRunManifestV8, include_occurrences: bool
+) -> tuple[int, type[PhysicalProvenanceV1], type[DecisionsProvenanceManifestV1]]:
+    physical_version, physical_type, legacy_manifest_type = (
+        (4, PhysicalProvenanceV4, DecisionsProvenanceManifestV4)
+        if isinstance(manifest, ExecutableRunManifestV11)
+        else (3, PhysicalProvenanceV3, DecisionsProvenanceManifestV3)
+        if isinstance(manifest, ExecutableRunManifestV10)
+        else (2, PhysicalProvenanceV2, DecisionsProvenanceManifestV2)
+        if isinstance(manifest, ExecutableRunManifestV9)
+        else (1, PhysicalProvenanceV1, DecisionsProvenanceManifestV1)
+    )
+    manifest_type = (
+        DecisionsProvenanceManifestV5 if include_occurrences else legacy_manifest_type
+    )
+    return physical_version, physical_type, manifest_type
+
+
+@dataclass(frozen=True)
+class _DecisionsCut:
+    bundle_id: str
+    result_high: int
+    usage_high: int
+    event_high: int
+
+
+def _decisions_cut(repository: Repository, run_id: str, version: int) -> _DecisionsCut:
+    result_high = repository.connection.execute(
+        "SELECT coalesce(max(result_seq),0) FROM results WHERE run_id=?",
+        (run_id,),
+    ).fetchone()[0]
+    usage_high = usage_high_water_mark(repository, run_id)
+    event_high = repository.connection.execute(
+        "SELECT coalesce(max(event_seq),0) FROM events WHERE run_id=? AND kind!='artifact_registered'",
+        (run_id,),
+    ).fetchone()[0]
+    bundle_id = semantic_digest(
+        f"decisions-provenance-v{version}",
+        [
+            run_id,
+            repository.get_run(run_id).manifest_sha256,
+            result_high,
+            usage_high,
+            event_high,
+        ],
+    )
+    return _DecisionsCut(bundle_id, result_high, usage_high, event_high)
+
+
+def _project_provenance(
+    repository: Repository,
+    manifest: ExecutableRunManifestV8,
+    artifacts: ArtifactStore,
+    output: ArtifactStore,
+    cut: _DecisionsCut,
+    *,
+    include_occurrences: bool,
+    max_companion_bytes: int | None,
+    existing: DecisionsProvenanceReportV1 | DecisionsProvenanceReportV2 | None = None,
+    fault: Callable[[str], None] | None = None,
+) -> DecisionsProvenanceManifestV1:
+    """Project one registry snapshot, writing derived bytes only to output."""
+    run_id = manifest.run_id
+    physical_version, physical_type, manifest_type = _provenance_types(
+        manifest, include_occurrences
+    )
+    totals = _Totals()
+    with tempfile.TemporaryDirectory(
+        prefix=".decisions-export-", dir=output.root
+    ) as temporary:
+        root = Path(temporary)
+        paths = [root / name for name in _COMPANION_NAMES]
+        counts = [0, 0]
+        with (
+            paths[0].open("wb") as questions,
+            paths[1].open("w", encoding="utf-8", newline="") as questions_csv,
+            paths[2].open("wb") as physicals,
+            paths[3].open("w", encoding="utf-8", newline="") as physicals_csv,
+        ):
+            question_writer, physical_writer = (
+                csv.writer(questions_csv),
+                csv.writer(physicals_csv),
+            )
+            question_writer.writerow(QuestionProvenanceV1.model_fields)
+            physical_columns = tuple(
+                name
+                for name in physical_type.model_fields
+                if name != "reservation" or manifest.execution.mode == "bulk_live"
+            )
+            physical_writer.writerow(physical_columns)
+            for physical in physical_rows(
+                repository, manifest, cut.usage_high, event_cut=cut.event_high
+            ):
+                totals.add(physical)
+                physicals.write(canonical_bytes(physical) + b"\n")
+                physical_data = physical.model_dump(mode="json")
+                physical_writer.writerow(
+                    canonical_bytes(physical_data.get(column)).decode("utf-8")
+                    for column in physical_columns
+                )
+                counts[1] += 1
+                for question in _question_rows(
+                    repository, manifest, physical, cut.result_high
+                ):
+                    questions.write(canonical_bytes(question) + b"\n")
+                    question_writer.writerow(
+                        canonical_bytes(v).decode("utf-8")
+                        for v in question.model_dump(mode="json").values()
+                    )
+                    counts[0] += 1
+            for stream in (questions, questions_csv, physicals, physicals_csv):
+                stream.flush()
+                os.fsync(stream.fileno())
+        row_counts = [counts[0], counts[0], counts[1], counts[1]]
+        if include_occurrences:
+            path = root / "occurrences.jsonl"
+            count = 0
+            with path.open("wb") as lines:
+                for occurrence in _occurrence_rows(repository, manifest, artifacts):
+                    lines.write(canonical_bytes(occurrence) + b"\n")
+                    count += 1
+            paths.append(path)
+            row_counts.append(count)
+        if fault is not None:
+            fault("after_provenance_serialization")
+        files: list[CompanionFileV1 | OccurrenceFileV1] = []
+        for index, (path, count) in enumerate(zip(paths, row_counts, strict=True)):
+            if existing is not None:
+                cached = existing.manifest.files[index]
+                with open_regular_file(
+                    path,
+                    byte_length=cached.artifact.byte_length,
+                    max_bytes=max_companion_bytes,
+                ) as stream:
+                    content = stream.read(cached.artifact.byte_length + 1)
+                if (bytes_digest(content), len(content), count) != (
+                    cached.artifact.sha256,
+                    cached.artifact.byte_length,
+                    cached.rows,
+                ):
+                    raise IntegrityError(
+                        "cached Decisions companion differs from the selected cut"
+                    )
+                files.append(cached)
+                continue
+
+            def chunks(selected_path: Path = path) -> Iterator[bytes]:
+                with open_regular_file(
+                    selected_path, max_bytes=max_companion_bytes
+                ) as stream:
+                    while chunk := stream.read(65_536):
+                        yield chunk
+
+            artifact = output.put_stream(
+                chunks(),
+                "application/x-ndjson" if path.suffix == ".jsonl" else "text/csv",
+            )
+            file_type = (
+                OccurrenceFileV1
+                if path.name == "occurrences.jsonl"
+                else CompanionFileV1
+            )
+            files.append(
+                file_type.model_validate(
+                    dict(name=path.name, artifact=artifact, rows=count)
+                )
+            )
+            if fault is not None:
+                fault("after_provenance_artifact")
+    return manifest_type.model_validate(
+        dict(
+            run_id=run_id,
+            bundle_id=cut.bundle_id,
+            source_manifest_sha256=bytes_digest(canonical_bytes(manifest)),
+            result_high_water_mark=cut.result_high,
+            usage_high_water_mark=cut.usage_high,
+            event_high_water_mark=cut.event_high,
+            totals=totals.detail(manifest),
+            files=tuple(files),
+            **(
+                {"physical_row_version": physical_version}
+                if include_occurrences
+                else {}
+            ),
+        )
+    )
+
+
+def project_comparative_provenance(
+    repository: Repository,
+    manifest: ExecutableRunManifestV8,
+    output: ArtifactStore,
+    *,
+    max_companion_bytes: int,
+) -> DecisionsProvenanceManifestV5:
+    """Project the pinned registry snapshot into a separate handoff directory."""
+    source = ArtifactStore(
+        repository.run_directory(manifest.run_id), create=False, bounded_reads=True
+    )
+    cut = _decisions_cut(repository, manifest.run_id, 5)
+    bundle = _project_provenance(
+        repository,
+        manifest,
+        source,
+        output,
+        cut,
+        include_occurrences=True,
+        max_companion_bytes=max_companion_bytes,
+    )
+    assert isinstance(bundle, DecisionsProvenanceManifestV5)
+    return bundle
+
+
 def export_decisions_provenance(
     run_id: str,
     *,
@@ -1145,20 +1358,8 @@ def export_decisions_provenance(
             raise ValueError(
                 "Decisions occurrences require a sealed pair presentation source"
             )
-        physical_version, physical_type, legacy_manifest_type = (
-            (4, PhysicalProvenanceV4, DecisionsProvenanceManifestV4)
-            if isinstance(manifest, ExecutableRunManifestV11)
-            else (3, PhysicalProvenanceV3, DecisionsProvenanceManifestV3)
-            if isinstance(manifest, ExecutableRunManifestV10)
-            else (2, PhysicalProvenanceV2, DecisionsProvenanceManifestV2)
-            if isinstance(manifest, ExecutableRunManifestV9)
-            else (1, PhysicalProvenanceV1, DecisionsProvenanceManifestV1)
-        )
-        manifest_type = (
-            DecisionsProvenanceManifestV5
-            if include_occurrences
-            else legacy_manifest_type
-        )
+        physical_version, _, _ = _provenance_types(manifest, include_occurrences)
+        version = 5 if include_occurrences else physical_version
         artifacts = ArtifactStore(
             repository.run_directory(run_id), create=False, bounded_reads=True
         )
@@ -1176,25 +1377,8 @@ def export_decisions_provenance(
         repository.connection.execute("PRAGMA query_only=ON")
         repository.connection.execute("BEGIN")
         try:
-            result_high = repository.connection.execute(
-                "SELECT coalesce(max(result_seq),0) FROM results WHERE run_id=?",
-                (run_id,),
-            ).fetchone()[0]
-            usage_high = usage_high_water_mark(repository, run_id)
-            event_high = repository.connection.execute(
-                "SELECT coalesce(max(event_seq),0) FROM events WHERE run_id=? AND kind!='artifact_registered'",
-                (run_id,),
-            ).fetchone()[0]
-            bundle_id = semantic_digest(
-                f"decisions-provenance-v{5 if include_occurrences else physical_version}",
-                [
-                    run_id,
-                    repository.get_run(run_id).manifest_sha256,
-                    result_high,
-                    usage_high,
-                    event_high,
-                ],
-            )
+            cut = _decisions_cut(repository, run_id, version)
+            bundle_id = cut.bundle_id
             existing = None
             if artifacts.reference_path(_reference(bundle_id)).exists():
                 # A same-cut exporter can publish after this snapshot opens.
@@ -1211,135 +1395,21 @@ def export_decisions_provenance(
                             pass
                     verify_membership(existing.manifest.files)
                     return existing
-            totals = _Totals()
-            with tempfile.TemporaryDirectory(
-                prefix=".decisions-export-", dir=artifacts.root
-            ) as temporary:
-                root = Path(temporary)
-                paths = [root / name for name in _COMPANION_NAMES]
-                counts = [0, 0]
-                with (
-                    paths[0].open("wb") as questions,
-                    paths[1].open("w", encoding="utf-8", newline="") as questions_csv,
-                    paths[2].open("wb") as physicals,
-                    paths[3].open("w", encoding="utf-8", newline="") as physicals_csv,
-                ):
-                    question_writer, physical_writer = (
-                        csv.writer(questions_csv),
-                        csv.writer(physicals_csv),
-                    )
-                    question_writer.writerow(QuestionProvenanceV1.model_fields)
-                    physical_columns = tuple(
-                        name
-                        for name in physical_type.model_fields
-                        if name != "reservation"
-                        or manifest.execution.mode == "bulk_live"
-                    )
-                    physical_writer.writerow(physical_columns)
-                    for physical in physical_rows(
-                        repository, manifest, usage_high, event_cut=event_high
-                    ):
-                        totals.add(physical)
-                        physicals.write(canonical_bytes(physical) + b"\n")
-                        physical_data = physical.model_dump(mode="json")
-                        physical_writer.writerow(
-                            canonical_bytes(physical_data.get(column)).decode("utf-8")
-                            for column in physical_columns
-                        )
-                        counts[1] += 1
-                        for question in _question_rows(
-                            repository, manifest, physical, result_high
-                        ):
-                            questions.write(canonical_bytes(question) + b"\n")
-                            question_writer.writerow(
-                                canonical_bytes(v).decode("utf-8")
-                                for v in question.model_dump(mode="json").values()
-                            )
-                            counts[0] += 1
-                    for stream in (questions, questions_csv, physicals, physicals_csv):
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                row_counts = [counts[0], counts[0], counts[1], counts[1]]
-                if include_occurrences:
-                    path = root / "occurrences.jsonl"
-                    count = 0
-                    with path.open("wb") as lines:
-                        for occurrence in _occurrence_rows(
-                            repository, manifest, artifacts
-                        ):
-                            lines.write(canonical_bytes(occurrence) + b"\n")
-                            count += 1
-                    paths.append(path)
-                    row_counts.append(count)
-                checkpoint("after_provenance_serialization")
-                files: list[CompanionFileV1 | OccurrenceFileV1] = []
-                for index, (path, count) in enumerate(
-                    zip(paths, row_counts, strict=True)
-                ):
-                    if existing is not None:
-                        cached = existing.manifest.files[index]
-                        with open_regular_file(
-                            path,
-                            byte_length=cached.artifact.byte_length,
-                            max_bytes=max_companion_bytes,
-                        ) as stream:
-                            content = stream.read(cached.artifact.byte_length + 1)
-                        if (bytes_digest(content), len(content), count) != (
-                            cached.artifact.sha256,
-                            cached.artifact.byte_length,
-                            cached.rows,
-                        ):
-                            raise IntegrityError(
-                                "cached Decisions companion differs from the selected cut"
-                            )
-                        files.append(cached)
-                        continue
-
-                    def chunks(selected_path: Path = path) -> Iterator[bytes]:
-                        with open_regular_file(
-                            selected_path, max_bytes=max_companion_bytes
-                        ) as stream:
-                            while chunk := stream.read(65_536):
-                                yield chunk
-
-                    artifact = artifacts.put_stream(
-                        chunks(),
-                        "application/x-ndjson"
-                        if path.suffix == ".jsonl"
-                        else "text/csv",
-                    )
-                    file_type = (
-                        OccurrenceFileV1
-                        if path.name == "occurrences.jsonl"
-                        else CompanionFileV1
-                    )
-                    files.append(
-                        file_type.model_validate(
-                            dict(name=path.name, artifact=artifact, rows=count)
-                        )
-                    )
-                    checkpoint("after_provenance_artifact")
-                verify_membership(files)
+            bundle = _project_provenance(
+                repository,
+                manifest,
+                artifacts,
+                artifacts,
+                cut,
+                include_occurrences=include_occurrences,
+                max_companion_bytes=max_companion_bytes,
+                existing=existing,
+                fault=checkpoint,
+            )
+            verify_membership(bundle.files)
         finally:
             repository.connection.execute("ROLLBACK")
             repository.connection.execute("PRAGMA query_only=OFF")
-        bundle = manifest_type.model_validate(
-            dict(
-                run_id=run_id,
-                bundle_id=bundle_id,
-                source_manifest_sha256=bytes_digest(canonical_bytes(manifest)),
-                result_high_water_mark=result_high,
-                usage_high_water_mark=usage_high,
-                event_high_water_mark=event_high,
-                totals=totals.detail(manifest),
-                files=tuple(files),
-                **(
-                    {"physical_row_version": physical_version}
-                    if include_occurrences
-                    else {}
-                ),
-            )
-        )
         if existing is not None:
             if bundle != existing.manifest:
                 raise IntegrityError(
