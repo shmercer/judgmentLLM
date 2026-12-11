@@ -1279,12 +1279,12 @@ def open_prepared_run(
             manifest = _load_manifest(repository, run_id, unsealed=unsealed)
             if (
                 isinstance(manifest, ExecutableRunManifestV8)
-                and manifest.task_kind == "rubric"
+                and (manifest.task_kind == "rubric" or manifest.requires_bound_seal)
                 and manifest.bound_start_identity_sha256 is not None
                 and (unsealed or use_frozen_snapshot)
             ):
                 raise PreparationError(
-                    "bound rubric preparation requires a committed seal and unchanged originals"
+                    "bound Decisions preparation requires a committed seal and unchanged originals"
                 )
             if gemini_batch and (
                 not isinstance(manifest, ExecutableRunManifestV15)

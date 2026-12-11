@@ -26,6 +26,9 @@ for (name in names(runs)) {
       } else {
         stopifnot(row$status == "invalid", row$error_kind == "invalid_output")
       }
+    } else if (name == "bound-pairwise") {
+      stopifnot(identical(unlist(row$original_order), c("001", "002")), !row$tie,
+                is.null(row$p_tie), identical(row$manifest_sha256, run$proof$data$source_manifest_sha256))
     } else if (name == "pairwise") {
       stopifnot(row$status == "complete",
                 identical(unlist(row$original_order), c("001", "002")),
@@ -49,10 +52,12 @@ for (name in names(runs)) {
   }
   physical <- read_jsonl(bundle_file("physical.jsonl"))
   questions <- read_jsonl(bundle_file("questions.jsonl"))
-  stopifnot(bundle$provenance_manifest_version == 4L, length(questions) == length(rows),
+  stopifnot(bundle$provenance_manifest_version == if (name == "bound-pairwise") 5L else 4L,
+            length(questions) == length(rows),
             length(physical) == c(rubric = 2L, pairwise = 4L, rejection = 1L, refusal = 2L,
                                   "oversized-integer" = 1L, "bound-grouped" = 1L,
-                                  "bound-independent" = 3L, "bound-rejection" = 1L)[[name]])
+                                  "bound-independent" = 3L, "bound-rejection" = 1L,
+                                  "bound-pairwise" = 4L)[[name]])
   for (attempt in physical) {
     stopifnot(attempt$limits$context_fit == "unverified",
               attempt$limits$max_context_tokens == 262144L,
@@ -79,6 +84,46 @@ for (name in names(runs)) {
   } else if (name == "pairwise") {
     stopifnot(all(r$winner_pos == "2"), all(r$result == "0"),
               setequal(vapply(rows, function(x) x$p_left, numeric(1)), c(0.2, 0.8)))
+  } else if (name == "bound-pairwise") {
+    occurrences <- read_jsonl(bundle_file("occurrences.jsonl"))
+    stopifnot(length(occurrences) == 12L, bundle$usage_high_water_mark == 4L,
+              bundle$source_manifest_sha256 == run$proof$data$source_manifest_sha256,
+              run$start$run_status == "partial", run$start$data$successful_results == 10L,
+              run$start$data$decisions$input_tokens == 480L,
+              length(unique(vapply(occurrences, function(x) x$presentation_id, character(1)))) == 4L)
+    for (i in seq_along(occurrences)) {
+      occurrence <- occurrences[[i]]
+      criterion <- (i - 1L) %% 3L + 1L
+      group <- (i - 1L) %/% 3L
+      task <- occurrence$task_id
+      row <- Filter(function(x) x$task_id == task, rows)[[1L]]
+      csv <- r[r$task_id == task, ]
+      question <- Filter(function(x) x$question$task_id == task, questions)[[1L]]
+      presented <- if (group %% 2L == 0L) c("002", "001") else c("001", "002")
+      stopifnot(row$run_id == "001", row$attempt_id == occurrence$identity$attempt_id,
+                row$request_uid == occurrence$identity$request_uid, row$pair_uid == occurrence$pair$pair_uid,
+                row$trait_id == sprintf("%02d", criterion), row$repetition_index == group %/% 2L,
+                identical(unlist(row$presented_order), presented), identical(unlist(occurrence$pair$presented_order), presented),
+                identical(question$identity, occurrence$identity),
+                identical(c(csv$ID1, csv$ID2), presented))
+      if (group >= 2L && criterion == 3L) {
+        audit <- question$answer$choice_evidence
+        stopifnot(row$status == "invalid", is.null(row$winner_id), is.null(row$confidence),
+                  is.null(row$p_left), is.null(row$p_right), is.na(csv$result), is.na(csv$better_id),
+                  audit$winner_id == presented[[1L]], is.null(audit$confidence),
+                  identical(unlist(audit$probabilities), c(0.72, 0.28)),
+                  audit$confidence_state == if (group == 2L) "omitted" else "null")
+      } else {
+        expected_p <- if (group >= 2L && criterion == 1L) c(0.5000004, 0.4999996) else
+          if (criterion == 3L) c(0.72, 0.28) else c(0.5, 0.5)
+        winner <- if (criterion == 2L || (group >= 2L && criterion == 1L)) 2L else 1L
+        stopifnot(row$status == "complete", row$winner_id == presented[[winner]],
+                  row$confidence == c(0.5, 0.5000002, 0.7200002)[[criterion]],
+                  identical(c(row$p_left, row$p_right), expected_p[match(c("001", "002"), presented)]),
+                  identical(as.numeric(c(csv$p_first, csv$p_second)), expected_p),
+                  csv$winner_pos == as.character(winner), csv$result == as.character(2L - winner))
+      }
+    }
   } else if (name == "rubric") {
     failed <- Filter(function(x) x$status == "invalid", questions)
     retried <- Filter(function(x) !is.null(x$parent_commitment_sha256), questions)

@@ -115,8 +115,7 @@ def explicit_retry_account_unverified(
 ) -> TypeGuard[ExecutableRunManifestV9]:
     """Identify the sealed route without authoritative explicit retry account proof."""
     return type(manifest) is ExecutableRunManifestV9 or (
-        isinstance(manifest, ExecutableRunManifestV9)
-        and manifest.requires_bound_rubric_seal
+        isinstance(manifest, ExecutableRunManifestV9) and manifest.requires_bound_seal
     )
 
 

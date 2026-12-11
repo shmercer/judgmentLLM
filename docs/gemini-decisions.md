@@ -58,6 +58,11 @@ a selection and maps both probabilities back to the original pair order.
 These tolerances are local validation rules.
 [Google Choice guide](https://aistudio.google.com/docs/decisions-api#choice)
 
+A well-formed Choice with omitted or null confidence remains invalid for
+analysis. Question provenance retains the supplied winner and both probabilities
+in presentation order with the original missing-confidence state. The committed
+pair identifies the original and presented item order.
+
 ## Recovery and SDK compatibility
 
 For recovery-safe rubric scoring, use
@@ -68,6 +73,15 @@ and send eligible original attempts that never crossed the send boundary.
 Uncertain sends remain unresolved. Bound runs use their original store and
 proof seal on every start and permit no explicit subset retries. These
 contracts have synthetic offline evidence. Live qualification is separate.
+
+For grouped comparative scoring in ordinary live mode, use
+[bound comparative preparation and sealed start](cli-spec.md#gemini-decisions-bound-comparative-start-and-recovery)
+with explicit pair presentations. The seal commits order, reversals, repeats
+and the original attempts. Each physical receipt records usage once for all
+its named questions. [JudgmentLLM #132 follow-up](https://github.com/shmercer/judgmentLLM/issues/132#issuecomment-7614896458) ·
+[pairwiseLLM #351](https://github.com/shmercer/pairwiseLLM/issues/351) ·
+[Saved-cut recovery #386](https://github.com/shmercer/pairwiseLLM/pull/386) ·
+[Gemini scientific import #387](https://github.com/shmercer/pairwiseLLM/pull/387)
 
 Once the original bound run has settled, publish an immutable rubric result
 cut with `results publish-decisions`. Save the returned digest with the

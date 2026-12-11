@@ -37,7 +37,7 @@ trustworthiness of the executable requires separate evidence.
 ## Grouped Decisions bound preparation v1
 
 For a sealed grouped V4 Decisions rubric, explicit single-question OpenAI or
-Gemini V4 rubric, or grouped OpenAI V4 comparative preparation, CLI envelope 1 contains
+Gemini V4 rubric, or grouped OpenAI or Gemini V4 comparative preparation, CLI envelope 1 contains
 the caller's `run_id`, the resolved
 `artifacts.store`, and
 `data.preparation` with `preparation_version: 1` and
@@ -47,7 +47,7 @@ comparative runs it matches the occurrence bundle's `source_manifest_sha256`.
 Run status and submission certainty use their existing fields and semantics.
 For OpenAI rubric scoring in either grouping mode, start and resume can use the
 registry seal directly. If the caller supplies an expected seal to start, it
-must match the original. For Gemini rubric scoring in either grouping mode,
+must match the original. For Gemini rubric and grouped comparative scoring,
 the caller must supply the original seal to `runs start` for execution and recovery.
 The V11 manifest, registry attempt identities and physical receipts use their
 existing encodings.
@@ -79,7 +79,7 @@ Proof is unavailable if the filesystem cannot supply these identifiers.
 `runs prepare --preparation-identity` verifies that binding before reserving
 the run ID and again under ownership. The exact accepted preparation commits
 the identity in the `preparation_identity` field of the executable
-manifest. Bound rubric preparation requires this field. OpenAI rubric
+manifest. Bound rubric and Gemini comparative preparation require this field. OpenAI rubric
 preparation generates it locally when a caller does not supply one. Historical
 manifests without the field retain their original encoding. The identity is
 covered by the same SHA-256 seal as the source bytes,
@@ -367,6 +367,12 @@ provenance 4 to V4 preparation. Provenance distinguishes measured body bytes,
 unverified context fit, acknowledged refusals and definitive HTTP rejections.
 Canonical results retain the existing schema. New OpenAI default precision
 is tagged on its production context and physical commitment.
+
+For a well-formed Gemini Choice with omitted or null confidence, the existing
+question companion can retain `answer.choice_evidence` with the provider's
+winner mapped to the presented item, both supplied probabilities in presentation
+order and the missing-confidence state. The result remains `invalid` and the
+canonical result and R analysis fields retain their existing missing values.
 
 ## PR D TypeSafe Decisions addition
 

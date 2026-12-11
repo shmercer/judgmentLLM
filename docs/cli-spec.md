@@ -171,6 +171,27 @@ The existing bound start progress stream applies to grouped OpenAI rubric runs.
 [Public execution and qualification](public-execution.md) ·
 [Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
+### Gemini Decisions bound comparative start and recovery
+
+Use RunSpec V4 with `task_kind: pairwise`, `gemini/decisions`, model
+`gemini-decision-1`, explicit `pair_presentations`,
+`execution.request_grouping.mode: auto` and `execution.mode: live`.
+Save the caller-issued identity from `runs prepare-identity` before passing it
+to `runs prepare --preparation-identity ID`. Verify the committed preparation
+with `runs preparation-proof` using that same identity. Match the ordered
+schedule from `results provenance --include-occurrences` to the proof seal
+before the first `runs start --preparation-seal SHA256`.
+
+Use the original run ID, store and proof seal for every start. Start checks
+the original store, configuration, sources and ordered request commitments
+before resolving the configured Gemini Developer credential. If a start
+reply is lost, inspect `runs status` and repeat the same sealed start. It
+recovers retained receipts and sends only eligible untouched work from the
+original schedule. Successful and uncertain attempts keep their original
+identities. Ambiguous sends remain unresolved. Explicit retries require
+verified account continuity, which this route cannot establish.
+[Preparation and proof](data-contracts.md#grouped-decisions-bound-preparation-v1)
+
 ### TypeSafe Jev bound rubric start and recovery
 
 For RunSpec V4 `typesafe/systemone` with `model: jev-1.14.0` and

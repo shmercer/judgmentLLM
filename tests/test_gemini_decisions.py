@@ -1268,6 +1268,29 @@ def test_gemini_replay_binds_protocol_outcome_and_canonical_named_choices(
             adapter.parse_decisions(from_replay(candidate), wire)
     assert adapter.parse_decisions(from_replay(replay), wire).answers == replay.answers
 
+    first, second = (q.key for q in wire.transport_commitment.questions)
+    for answer in document["answers"].values():
+        answer.pop("confidence")
+    document["answers"][second].pop("choice")
+    filtered, safe, _, _ = analyze(json.dumps(document).encode(), wire)
+    assert not safe and filtered.answers == (None, None)
+    assert set(filtered.choice_evidence) == {first}
+    assert (
+        adapter.parse_decisions(from_replay(filtered), wire).choice_evidence
+        == filtered.choice_evidence
+    )
+    for fault in ("unbound-winner", "unbound-member", "invalid-mass"):
+        data = filtered.model_dump(mode="json")
+        if fault == "unbound-winner":
+            data["choice_evidence"][first]["winner_id"] = "003"
+        elif fault == "unbound-member":
+            data["choice_evidence"]["foreign"] = data["choice_evidence"].pop(first)
+        else:
+            data["choice_evidence"][first]["probabilities"] = [0.2, 0.2]
+        candidate = GeminiDecisionsReplayV1.model_validate_json(json.dumps(data))
+        with pytest.raises(ProviderIntegrityError, match="Choice evidence"):
+            adapter.parse_decisions(from_replay(candidate), wire)
+
 
 @pytest.mark.asyncio
 async def test_public_gemini_run_resumes_filtered_evidence_with_sealed_context(

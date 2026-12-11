@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Iterable
 from sys import float_info
 from typing import Any, Literal, cast
 
@@ -13,6 +14,7 @@ from pydantic import JsonValue
 from judgmentllm.decisions.interpretation import ChoiceAnswerV1, ScoreAnswerV1
 from judgmentllm.decisions.records import GEMINI_DECISIONS_PRECISION
 from judgmentllm.decisions.replay import (
+    ChoiceEvidenceV1,
     DecisionsReplayMetadataV1,
     GeminiDecisionsReplayV1,
     ReplayMemberV1,
@@ -246,9 +248,8 @@ def _answer(
     name: str,
     value: object,
     question: dict[str, Any],
-    wire: PreparedDecisionsRequestV4,
     labels: tuple[str, ...],
-) -> dict[str, JsonValue]:
+) -> ChoiceAnswerV1 | ScoreAnswerV1:
     if not isinstance(value, dict):
         raise ValueError("invalid Gemini Decisions answer")
     entry = cast(dict[str, Any], value)
@@ -291,7 +292,7 @@ def _answer(
             )
         )
     else:
-        if set(entry) != {"type", "choice", "probabilities", "confidence"} or set(
+        if set(entry) - {"confidence"} != {"type", "choice", "probabilities"} or set(
             probabilities
         ) != set(ESSAY_ALIASES):
             raise ValueError("invalid choice shape")
@@ -300,15 +301,22 @@ def _answer(
                 name=name,
                 type="choice",
                 selection=entry["choice"],
-                confidence=entry["confidence"],
+                confidence=entry.get("confidence"),
                 probabilities=[
                     dict(option=alias, probability=probabilities[alias])
                     for alias in ESSAY_ALIASES
                 ],
             )
         )
-    _validate_precision(checked, wire, len(labels))
-    return cast(dict[str, JsonValue], checked.model_dump(mode="json"))
+    return checked
+
+
+def _valid_probability_mass(
+    probabilities: Iterable[float], wire: PreparedDecisionsRequestV4
+) -> bool:
+    return abs(math.fsum(probabilities) - 1) <= (
+        wire.transport_commitment.probability_sum_tolerance
+    )
 
 
 def _validate_precision(
@@ -343,8 +351,9 @@ def _validate_precision(
         answer.confidence is None
         or max(*compared, answer.confidence) - min(*compared, answer.confidence)
         > GEMINI_DECISIONS_PRECISION
-        or abs(math.fsum(p.probability for p in answer.probabilities) - 1)
-        > (wire.transport_commitment.probability_sum_tolerance)
+        or not _valid_probability_mass(
+            (p.probability for p in answer.probabilities), wire
+        )
     ):
         raise ValueError("probability mass or confidence conflicts")
 
@@ -399,6 +408,7 @@ def analyze(
     safe_original = (recognizable or refused) and not findings and not extra
     members: list[ReplayMemberV1] = []
     retained: list[dict[str, JsonValue] | None] = []
+    choice_evidence: dict[str, ChoiceEvidenceV1] = {}
     for question in wire.transport_commitment.questions:
         key = question.key
         answer: object = observed.get(key)
@@ -416,16 +426,39 @@ def analyze(
             failure = "missing_output"
         else:
             try:
-                canonical = _answer(
+                labels = tuple(level.label for level in question.scale_mapping)
+                checked = _answer(
                     key,
                     cast(object, answer),
                     request[key],
-                    wire,
-                    tuple(level.label for level in question.scale_mapping),
+                    labels,
                 )
-                failure = None
+                if isinstance(checked, ChoiceAnswerV1) and checked.confidence is None:
+                    assert isinstance(answer, dict) and question.pair is not None
+                    probabilities = (
+                        checked.probabilities[0].probability,
+                        checked.probabilities[1].probability,
+                    )
+                    if _valid_probability_mass(probabilities, wire):
+                        choice_evidence[key] = ChoiceEvidenceV1(
+                            winner_id=question.pair.presented_order[
+                                ESSAY_ALIASES.index(checked.selection)
+                            ],
+                            probabilities=probabilities,
+                            confidence_state="null"
+                            if "confidence" in answer
+                            else "omitted",
+                        )
+                    failure = "invalid_output"
+                else:
+                    _validate_precision(checked, wire, len(labels))
+                    canonical = cast(
+                        dict[str, JsonValue], checked.model_dump(mode="json")
+                    )
+                    failure = None
             except (ValueError, TypeError, OverflowError):
                 failure = "invalid_output"
+            if failure == "invalid_output":
                 safe_original = False
         members.append(
             ReplayMemberV1.model_validate(
@@ -459,7 +492,9 @@ def analyze(
         )
     )
     return (
-        GeminiDecisionsReplayV1(metadata=metadata, answers=tuple(retained)),
+        GeminiDecisionsReplayV1(
+            metadata=metadata, answers=tuple(retained), choice_evidence=choice_evidence
+        ),
         safe_original,
         usage,
         "refusal" if refused else "response",
@@ -482,9 +517,29 @@ def verify_replay(
         raise ProviderIntegrityError(
             "Gemini Decisions replay differs from committed invocation"
         )
-    for answer, question in zip(
-        replay.answers, wire.transport_commitment.questions, strict=True
+    if replay.choice_evidence.keys() - {member.key for member in metadata.members}:
+        raise ProviderIntegrityError(
+            "Gemini Decisions Choice evidence has unknown member"
+        )
+    for answer, question, member in zip(
+        replay.answers,
+        wire.transport_commitment.questions,
+        metadata.members,
+        strict=True,
     ):
+        choice = replay.choice_evidence.get(member.key)
+        if choice is not None and (
+            not metadata.recognizable
+            or member.failure != "invalid_output"
+            or member.answer_type != "choice"
+            or len(member.answer_ordinals) != 1
+            or question.pair is None
+            or choice.winner_id not in question.pair.presented_order
+            or not _valid_probability_mass(choice.probabilities, wire)
+        ):
+            raise ProviderIntegrityError(
+                "Gemini Decisions Choice evidence differs from member"
+            )
         if answer is not None:
             checked = (
                 ScoreAnswerV1.model_validate(answer)
