@@ -10,12 +10,12 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+from click.utils import strip_ansi  # pyright: ignore[reportPrivateImportUsage]
 from pydantic import JsonValue
 from test_batch_progress import fill_pipe
 from test_bound_decisions_cli import offline, prepare
 from test_openai_decisions_processes import HOOK, OFFLINE_LAUNCHER, cli, control
 from test_openai_decisions_sdk import spec_for
-from click.utils import strip_ansi  # pyright: ignore[reportPrivateImportUsage]
 from typer.testing import CliRunner
 
 import judgmentllm
@@ -445,8 +445,12 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0 and result.stderr == ""
     assert json.loads(result.stdout) == expected
-    help_result = CliRunner().invoke(app, ["runs", "start", "--help"], terminal_width=120)
-    assert help_result.exit_code == 0 and "--progress-jsonl" in strip_ansi(help_result.stdout)
+    help_result = CliRunner().invoke(
+        app, ["runs", "start", "--help"], terminal_width=120
+    )
+    assert help_result.exit_code == 0 and "--progress-jsonl" in strip_ansi(
+        help_result.stdout
+    )
     store = tmp_path / "absent"
     human = CliRunner().invoke(
         app,
