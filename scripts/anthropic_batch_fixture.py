@@ -561,9 +561,21 @@ def create(root: Path) -> None:
 
 def main() -> None:
     command, directory, console, *arguments = sys.argv[1:]
-    if command != "cli":
+    if command not in ("cli", "ordinary-cli"):
         raise SystemExit("unsupported synthetic fixture command")
-    with installed(Service(Path(directory) / "service.sqlite")):
+    ordinary = command == "ordinary-cli"
+    service = Service(Path(directory) / "service.sqlite")
+
+    def transport(*, retries: int, trust_env: bool) -> httpx2.MockTransport:
+        assert retries == 0 and not trust_env
+        return httpx2.MockTransport(service.request)
+
+    with (
+        installed(service, admit_legacy=not ordinary),
+        patch.object(httpx2, "AsyncHTTPTransport", transport)
+        if ordinary
+        else nullcontext(),
+    ):
         if console == "-":
             from judgmentllm.cli import app
 

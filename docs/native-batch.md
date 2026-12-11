@@ -469,13 +469,14 @@ Explicit native output is available for offline rubric and comparative preparati
 `output_config.format` with a JSON Schema projection. Each frozen run binds
 one model, and local validation still applies to keyed result rows. See the
 [study preparation settings](anthropic.md#native-message-batches).
-On those exact native scopes, offline preparation can seal adaptive thinking
-controls and the three rubric explanation layouts. Both private submit paths
+On those exact native scopes, preparation can seal adaptive thinking controls
+and the three rubric explanation layouts. Both private submit paths
 retain their original scope of omitted reasoning and native output ordered
 together. [Anthropic Batch reasoning](reasoning-controls.md#anthropic-messages-native-batch-preparation-114-112)
 
 Public remote controls are available for the
-[ordinary Haiku scope](#ordinary-haiku-submission-and-collection). Other V14
+[ordinary Haiku scope](#ordinary-haiku-submission-and-collection) and the
+[ordinary Sonnet rubric scope](#ordinary-sonnet-submission-and-collection). Other V14
 scopes support local preparation, status, stop and exports.
 Both V14 resume entry points inspect the registry without changing its files,
 including when the original SHM is absent. Dispatch checks the registry's
@@ -614,9 +615,12 @@ One SQLite transaction commits the private sender binding, create intent and
 submission journal before the POST. An interruption before this commit leaves
 the initial submit available. After commit, uncertainty blocks a second send.
 After screening the acknowledgment, the executor commits the exact receipt bytes
-with their binding to that sender and intent. If the process stops before the named
-receipt is published, recovery uses the committed bytes. Repeating submit can
-return the bound original job and timestamps using just the store. A receipt
+with their binding to that sender and intent. A matching binding reference can
+survive a rollback of its SQLite registration. With no named receipt or
+projected acceptance, the ordinary controls report exit 3 and leave the original
+create unresolved. If the process stops after registration commits and before
+the named receipt is published, recovery uses the committed bytes. Repeating
+submit can return the bound original job and timestamps using just the store. A receipt
 without its valid binding cannot authorize recovery. Earlier ordinary preview
 stores without this evidence remain available for local inspection. Status
 refresh, collect and recovery-only resume
@@ -628,11 +632,40 @@ local work and transport. Anthropic documents a 29-day Batch result availability
 window and excludes Message Batches from zero data retention.
 [Claude Batch retention](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 
-Remote cancellation, scientific retry, frozen-snapshot execution and the wider
-Haiku and Sonnet preparation matrix remain outside this ordinary route. The
+The ordinary Haiku scope also excludes remote cancellation, scientific retry,
+frozen-snapshot execution and the wider Haiku preparation matrix. The
 installed synthetic test reuses the original #39 condition and #140 reference
 payload. Account-specific serving and billing remain unqualified.
 [CLI contract](cli-spec.md#ordinary-haiku-messages-batch)
+
+### Ordinary Sonnet submission and collection
+
+The public controls accept one original V14 shard for direct rubric scoring on
+`claude-sonnet-5-5`, with up to 128 Messages members and a 100,000-byte sealed
+body. Select cache `off`, native `anthropic.messages.output_config.format`, and
+an explicit `generation.max_output_tokens` of at most 8,192 per member. Both
+independent and grouped rubric scoring support the prepared explanation layouts
+and reasoning controls. The sealed body preserves requested values and omissions.
+When reopening a full-capture seal, the original retained prompt preserves the
+order of keys in exemplar mappings.
+The exact V14 Messages endpoint, Standard-only wire tier, SDK and API versions
+apply. Comparative and text-schema preparations stay local.
+
+Submit, status refresh, collect and resume use the same create, receipt, key
+and invocation bounds as [ordinary Haiku](#ordinary-haiku-submission-and-collection).
+The collector binds successful rows to the sealed Sonnet model and their original
+member keys and Messages response IDs. A lost acknowledgment without a committed
+receipt remains unresolved. The public controls recover the committed receipt and
+collect the original job across processes. This scope excludes remote cancel,
+scientific retries and frozen-snapshot execution.
+
+The installed offline witness covers a #39 grouped 12-trait request with two
+scored exemplars, a rationale, explicit `high`/`adaptive` reasoning and
+`explanations_first`, and an independent score-only request with omitted reasoning
+and a 2,048-token cap. It checks the bytes of the forwarded prompt and schema,
+the original receipt and the keyed scores and usage after collection resumes.
+Provider serving, returned explanation order and billing require separate live
+evidence. [Installed CLI and R checks](../tests/test_anthropic_ordinary_sonnet_batch.py)
 
 ### Haiku local keyring approval fixture
 

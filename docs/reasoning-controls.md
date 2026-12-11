@@ -149,11 +149,11 @@ Haiku's documented default is `medium` and Sonnet's is `high`.
 The private wire probe and live Messages have separate mode contracts.
 
 The pinned SDK mock POST verifies the reconstructed request bytes for the
-rubric layouts and winner-only comparative scope. These requests are eligible
-for offline preparation. The existing carrier approvals still require
-omitted reasoning and native output ordered together. Independent serving
+rubric layouts and winner-only comparative scope. The ordinary Sonnet rubric
+route sends the sealed controls under its documented bounds. The existing carrier
+approvals still require omitted reasoning and native output ordered together. Independent serving
 evidence is pending for the exact model, SDK/API, account, tier, and output
-scope. [Anthropic Batch study settings](anthropic.md#native-message-batches)
+scope. [Ordinary Sonnet Batch](native-batch.md#ordinary-sonnet-submission-and-collection)
 
 ## Shared qualification and retention rules
 

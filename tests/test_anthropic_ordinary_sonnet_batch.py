@@ -1,0 +1,346 @@
+"""Exercise public Sonnet Messages Batch through separate offline processes."""
+
+import hashlib
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_anthropic_batch_controls import direct_config
+from test_anthropic_comparative_batch_cli import MECHANISM, study_spec
+from test_anthropic_haiku_keyring import ITEM, KEY, TRAIT
+from test_anthropic_ordinary_haiku_batch import ordinary
+from test_anthropic_study_batch_cli import BATCH, HAIKU, ROOT, SONNET, cli, store_bytes
+from test_anthropic_study_batch_cli import pytestmark as pytestmark
+from test_openai_responses_batch_study import PACKAGE, companion, records
+from test_openai_responses_batch_study import archived_previews as archived_previews
+
+from judgmentllm import BatchProgressEventV1
+from judgmentllm.config import load_run_spec
+from judgmentllm.persistence.models import NotFoundError
+from judgmentllm.persistence.repository import ReadOnlyRepository
+from scripts.anthropic_batch_fixture import Service
+
+
+def independent_spec() -> dict[str, Any]:
+    source = (
+        PACKAGE / "sources/rubric/configs/claude_sonnet_5_5__one_trait_score_only.yaml"
+    )
+    spec = load_run_spec(source).model_dump(mode="json")
+    spec["rubric"]["traits"] = [
+        trait for trait in spec["rubric"]["traits"] if trait["trait_id"] == TRAIT
+    ]
+    spec["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
+    spec["execution"]["mode"] = "batch_native"
+    return spec | {"generation": {"max_output_tokens": 2048}}
+
+
+def prepare_case(
+    root: Path, spec: dict[str, Any]
+) -> tuple[Service, tuple[str, ...], Path]:
+    config = root / "config.json"
+    config.write_text(
+        json.dumps(spec | {"output_path": str(root / "output")}), encoding="utf-8"
+    )
+    scope = ("--run", "001", "--store", str(root / "store"))
+    prepared = cli(
+        root, "batch", "prepare", *scope, "--config", str(config), mode="closed"
+    )
+    assert prepared["data"]["batch"]["accepted_jobs"] == 0
+    return (
+        Service(root / "service.sqlite"),
+        scope,
+        Path(prepared["artifacts"]["manifest"]),
+    )
+
+
+@pytest.fixture(scope="module", params=["grouped", "independent"])
+def sonnet_lifecycle(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> tuple[Path, dict[str, Any], dict[str, Any], list[str]]:
+    root = tmp_path_factory.mktemp(f"sonnet-{request.param}")
+    grouped = request.param == "grouped"
+    if grouped:
+        spec = direct_config(root, SONNET, "explanations_first")
+        spec["generation"]["reasoning"] = {"effort": "high", "mode": "adaptive"}
+    else:
+        spec = independent_spec()
+    traits = [trait["trait_id"] for trait in spec["rubric"]["traits"]]
+    if grouped:
+        for exemplar, label in zip(spec["exemplars"], ("2", "0"), strict=True):
+            exemplar["scores"] = dict.fromkeys(traits, label)
+    service, scope, manifest = prepare_case(root, spec)
+    assessment: dict[str, object] = {}
+    if grouped:
+        assessment["explanations"] = [
+            {"trait_id": trait, "text": f"Synthetic explanation for {trait}."}
+            for trait in traits
+        ]
+    assessment["scores"] = [
+        {"trait_id": trait, "category_label": "2"} for trait in traits
+    ]
+    service.set("message_override", json.dumps(assessment))
+    original_manifest = manifest.read_bytes()
+    original = cli(root, "results", "provenance", *scope, mode="closed")["data"]
+    (prepared_member,) = records(companion(original, "members.jsonl"))
+    assert prepared_member["evidence"] is None
+    (prepared_job,) = records(companion(original, "jobs.jsonl"))
+
+    ordinary(
+        root, "batch", "submit", *scope, fault="after_batch_operation_receipt", code=77
+    )
+    run = manifest.parent
+    (receipt_path,) = (run / "batch/operations").glob("*.json")
+    receipt_bytes = receipt_path.read_bytes()
+    receipt = json.loads(receipt_bytes)
+    assert (
+        cli(root, "batch", "status", *scope, mode="closed")["data"]["batch"][
+            "accepted_jobs"
+        ]
+        == 0
+    )
+    assert service.events() == [("POST", BATCH)]
+    body = service.body()
+    assert (
+        hashlib.sha256(body).hexdigest()
+        == prepared_job["preparation"]["input"]["sha256"]
+    )
+    (member,) = json.loads(body)["requests"]
+    assert member["custom_id"] == prepared_member["preparation"]["member_key"]
+    params = member["params"]
+    assert params["model"] == SONNET and params["service_tier"] == "standard_only"
+    schema = params["output_config"]["format"]["schema"]
+    prompt = params["messages"][0]["content"]
+    if grouped:
+        assert len(traits) == 12
+        assert (
+            list(schema["properties"])
+            == schema["required"]
+            == ["explanations", "scores"]
+        )
+        assert 'Include "explanations" before "scores".' in prompt
+        assert all(exemplar["text"] in prompt for exemplar in spec["exemplars"])
+        assert "It introduces the topic." in prompt
+        assert params["thinking"] == {"type": "adaptive"}
+        assert (
+            params["output_config"]["effort"] == "high" and params["max_tokens"] == 8192
+        )
+    else:
+        assert list(schema["properties"]) == ["scores"]
+        assert "thinking" not in params and "effort" not in params["output_config"]
+        assert params["max_tokens"] == 2048
+
+    if not grouped:
+        recovered = cli(root, "batch", "submit", *scope, mode="closed")["data"]
+        assert recovered["create_receipt"] == receipt
+    cli(root, "batch", "status", *scope, "--refresh", mode="ordinary-replaced", code=2)
+    assert service.events() == [("POST", BATCH)]
+    progress: list[BatchProgressEventV1] = []
+    partial = ordinary(
+        root,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--max-result-rows",
+        "1",
+        "--progress-jsonl",
+        progress=progress,
+        code=3,
+    )
+    assert partial["data"]["batch"]["accepted_jobs"] == 1
+    assert progress[0].stage == "started" and progress[-1].stage == "partial"
+    assert ordinary(root, "batch", "resume", *scope)["run_status"] == "completed"
+    assert (
+        receipt_path.read_bytes() == receipt_bytes
+        and manifest.read_bytes() == original_manifest
+    )
+    job = f"{BATCH}/{receipt['remote_id']}"
+    assert [path for method, path in service.events() if method == "POST"] == [BATCH]
+    reads = [path for method, path in service.events() if method == "GET"]
+    assert set(reads) == {job, job + "/results"} and reads.count(job + "/results") == 2
+    final = cli(root, "results", "provenance", *scope, mode="closed")["data"]
+    return root, final, receipt, traits
+
+
+def test_ordinary_sonnet_keeps_original_member_and_usage(
+    sonnet_lifecycle: tuple[Path, dict[str, Any], dict[str, Any], list[str]],
+    archived_previews: tuple[dict[str, Any], list[dict[str, Any]]],
+) -> None:
+    root, report, receipt, traits = sonnet_lifecycle
+    (operation,) = records(companion(report, "operations.jsonl"))
+    (member,) = records(companion(report, "members.jsonl"))
+    results = records(companion(report, "results.jsonl"))
+    assert operation["intent"]["sequence"] == 1 and operation["receipt"] == receipt
+    assert sorted(row["trait_id"] for row in results) == sorted(traits)
+    assert {row["attempt_id"] for row in results} == {
+        member["preparation"]["attempt_id"]
+    }
+    assert all(
+        row["item_id"] == ITEM and row["category_label"] == "2" for row in results
+    )
+    usage = member["evidence"]["usage"]
+    assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
+        7,
+        3,
+        None,
+    )
+    assert b"key_mac" not in companion(report, "controls.jsonl").read_bytes()
+    for raw in store_bytes(root).values():
+        assert KEY not in raw and hashlib.sha256(KEY).hexdigest().encode() not in raw
+    if len(traits) == 1:
+        (archived,) = [
+            row["files"]["00.payload.json"]
+            for row in archived_previews[1]
+            if (row["model"], row["scenario"], row["tier"])
+            == (SONNET, "independent_scores", "standard_only")
+            and f"Trait ID: `{TRAIT}`" in row["files"]["00.prompt.txt"]
+        ]
+        key = json.dumps(member["preparation"]["member_key"]).encode()
+        assert Service(root / "service.sqlite").body() == (
+            b'{"requests":[{"custom_id":'
+            + key
+            + b',"params":'
+            + archived.encode()
+            + b"}]}"
+        )
+
+
+@pytest.mark.r_interop
+def test_ordinary_sonnet_exports_in_r(
+    sonnet_lifecycle: tuple[Path, dict[str, Any], dict[str, Any], list[str]],
+) -> None:
+    root, report, receipt, traits = sonnet_lifecycle
+    rscript = shutil.which("Rscript")
+    assert rscript is not None, "Required local Rscript is unavailable"
+    process = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            str(ROOT / "tests/fixtures/anthropic_sonnet_batch.R"),
+            report["manifest_path"],
+            receipt["remote_id"],
+            ITEM,
+            *traits,
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert process.returncode == 0, process.stderr
+
+
+@pytest.mark.parametrize("scope_kind", ["text", "comparative", "other_model"])
+def test_ordinary_sonnet_rejects_unsupported_scope_before_dispatch(
+    tmp_path: Path, scope_kind: str
+) -> None:
+    spec = study_spec(SONNET) if scope_kind == "comparative" else independent_spec()
+    if scope_kind != "comparative":
+        spec["prompt"].update(structured_output="text", native_mechanism=None)
+    if scope_kind == "other_model":
+        spec["model"] = "claude-sonnet-4-6"
+    service, scope, _ = prepare_case(tmp_path, spec)
+    before = store_bytes(tmp_path)
+    for args in (("submit", *scope), ("collect", *scope, "--wait")):
+        error = cli(tmp_path, "batch", *args, mode="closed", code=2)["error"]
+        assert error["category"] == "unsupported_capability"
+    assert service.events() == [] and store_bytes(tmp_path) == before
+
+
+def test_ordinary_sonnet_lost_ack_remains_unresolved(tmp_path: Path) -> None:
+    service, scope, manifest = prepare_case(tmp_path, independent_spec())
+    lost = ordinary(tmp_path, "batch", "submit", *scope, fault="lost_ack", code=3)
+    for response in (
+        lost,
+        cli(tmp_path, "batch", "submit", *scope, mode="closed", code=3),
+        cli(tmp_path, "batch", "resume", *scope, mode="closed", code=3),
+        cli(tmp_path, "batch", "collect", *scope, "--wait", mode="closed", code=3),
+    ):
+        data = response["data"]
+        assert data.get("create_receipt") is None
+        assert data["batch"]["accepted_jobs"] == 0
+        assert data["batch"]["unresolved_operations"] == 1
+    assert service.events() == [("POST", BATCH)]
+    assert not list((manifest.parent / "batch/operations").glob("*.json"))
+
+
+@pytest.mark.parametrize("model", [SONNET, HAIKU])
+def test_ordinary_uncommitted_create_binding_remains_unresolved(
+    tmp_path: Path, model: str
+) -> None:
+    service, scope, manifest = prepare_case(
+        tmp_path, independent_spec() | {"model": model}
+    )
+    ordinary(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="before_ordinary_create_binding_commit",
+        code=77,
+    )
+    batch = manifest.parent / "batch"
+    (binding,) = batch.glob("anthropic-ordinary-*-create.json")
+    binding_bytes = binding.read_bytes()
+    proof = json.loads(binding_bytes)
+    assert not list((batch / "operations").glob("*.json"))
+    assert service.events() == [("POST", BATCH)]
+    with ReadOnlyRepository(tmp_path / "store") as repository:
+        for digest in (
+            hashlib.sha256(binding_bytes).hexdigest(),
+            proof["receipt_sha256"],
+        ):
+            with pytest.raises(NotFoundError):
+                repository.get_artifact("001", digest)
+
+    for command in (("submit",), ("status", "--refresh"), ("collect",), ("resume",)):
+        data = cli(tmp_path, "batch", *command, *scope, mode="closed", code=3)["data"]
+        assert data.get("create_receipt") is None
+        assert data["batch"]["accepted_jobs"] == 0
+        assert data["batch"]["unresolved_operations"] == 1
+    assert binding.read_bytes() == binding_bytes
+    assert not list((batch / "operations").glob("*.json"))
+    assert service.events() == [("POST", BATCH)]
+
+
+@pytest.mark.parametrize("fault", ["wrong_model", "shared_message"])
+def test_ordinary_sonnet_refuses_unattributable_member(
+    tmp_path: Path, fault: str
+) -> None:
+    input_path = tmp_path / "responses.csv"
+    input_path.write_text(
+        "item_id,text\n001,First response.\n002,Second response.\n", encoding="utf-8"
+    )
+    spec = independent_spec()
+    spec["input"]["path"] = str(input_path)
+    service, scope, _ = prepare_case(tmp_path, spec)
+    service.set(
+        "message_override",
+        json.dumps({"scores": [{"trait_id": TRAIT, "category_label": "2"}]}),
+    )
+    receipt = ordinary(tmp_path, "batch", "submit", *scope)["data"]["create_receipt"]
+    requests = json.loads(service.body())["requests"]
+    first, last = service.result_rows(1, requests, False)
+    if fault == "wrong_model":
+        last["result"]["message"]["model"] = "claude-haiku-5-5"
+    else:
+        last["result"]["message"]["id"] = first["result"]["message"]["id"]
+    service.set("last_wire_row", json.dumps(last))
+    ordinary(
+        tmp_path, "batch", "collect", *scope, "--wait", "--max-result-rows", "1", code=3
+    )
+    ordinary(tmp_path, "batch", "resume", *scope, code=1)
+    final = cli(tmp_path, "results", "provenance", *scope, mode="closed")["data"]
+    (row,) = records(companion(final, "results.jsonl"))
+    assert row["item_id"] == "002" and row["status"] == "complete"
+    members = records(companion(final, "members.jsonl"))
+    accepted = [m for m in members if m["evidence"] is not None]
+    assert len(members) == 2 and len(accepted) == 1
+    assert accepted[0]["preparation"]["member_key"] == first["custom_id"]
+    assert (
+        accepted[0]["evidence"]["identity"]["submission_id"] == receipt["instance_id"]
+    )
+    assert [p for m, p in service.events() if m == "POST"] == [BATCH]

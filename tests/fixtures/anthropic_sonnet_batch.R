@@ -1,0 +1,49 @@
+# Consume the original job and the final direct-rubric audit in R.
+args <- commandArgs(trailingOnly = TRUE)
+manifest <- args[[1L]]
+job <- args[[2L]]
+item <- args[[3L]]
+traits <- args[-seq_len(3L)]
+bundle <- jsonlite::fromJSON(manifest, simplifyVector = FALSE)
+artifact <- function(name) {
+  entry <- Filter(function(x) identical(x$name, name), bundle$files)
+  stopifnot(length(entry) == 1L)
+  file.path(dirname(dirname(dirname(manifest))), entry[[1L]]$artifact$relative_path)
+}
+records <- function(name) {
+  lapply(readLines(artifact(name), warn = FALSE, encoding = "UTF-8"),
+    jsonlite::fromJSON, simplifyVector = FALSE)
+}
+rows <- records("results.jsonl")
+members <- records("members.jsonl")
+ops <- records("operations.jsonl")
+r <- read.csv(artifact("results_r.csv"), colClasses = "character", na.strings = "NA")
+stopifnot(bundle$schema_version == 3L, bundle$normalized_result_schema == 1L,
+  length(members) == 1L, length(ops) == 1L, ops[[1L]]$intent$sequence == 1L,
+  identical(ops[[1L]]$receipt$remote_id, job), nrow(r) == length(traits),
+  identical(r$trait_id, vapply(rows, function(x) x$trait_id, "")),
+  setequal(r$trait_id, traits))
+member <- members[[1L]]
+usage <- member$evidence$usage
+stopifnot(identical(member$evidence$identity$submission_id, ops[[1L]]$receipt$instance_id),
+  identical(usage$reported_model, "claude-sonnet-5-5"),
+  identical(usage$invocation_kind, "native_batch"), usage$input_tokens == 7L,
+  usage$output_tokens == 3L, is.null(usage$total_tokens), is.null(usage$reported_cost))
+for (i in seq_along(rows)) {
+  row <- rows[[i]]
+  stopifnot(identical(row$run_id, "001"), identical(r$run_id[[i]], row$run_id),
+    identical(row$item_id, item), identical(r$item_id[[i]], row$item_id),
+    identical(r$attempt_id[[i]], row$attempt_id),
+    identical(row$attempt_id, member$preparation$attempt_id),
+    row$provider == "anthropic", row$endpoint == "messages", row$mode == "batch_native",
+    row$model == "claude-sonnet-5-5", row$status == "complete",
+    identical(row$category_label, "2"), row$numeric_category_value == 2,
+    identical(vapply(row$resolved_levels, function(x) x$numeric_value, numeric(1L)), c(0, 1, 2)),
+    is.null(row$probabilities), is.null(row$expected_value))
+  if (length(traits) == 12L) {
+    stopifnot(identical(row$explanation, paste0("Synthetic explanation for ", row$trait_id, ".")),
+      !is.null(row$raw_response_path))
+  } else {
+    stopifnot(is.null(row$explanation), is.null(row$raw_response_path))
+  }
+}

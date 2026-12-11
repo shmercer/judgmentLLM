@@ -1083,6 +1083,14 @@ usage companion. It verifies the leading-zero run ID, original item and trait,
 attempt, category, missing probabilities and once-per-member usage.
 [Ordinary Haiku fixture](../tests/test_anthropic_ordinary_haiku_batch.py)
 
+The ordinary Sonnet fixture uses the same installed process boundary for a
+grouped 12-trait direct rubric and an independent score-only rubric. It reopens
+the original receipt after submit interruption, then uses a bounded partial
+collect and a fresh resume. R/jsonlite reads the resulting canonical JSONL,
+R CSV and audit evidence and verifies string IDs, scores, explanations,
+missingness and one usage record per physical request.
+[Ordinary Sonnet fixture](../tests/test_anthropic_ordinary_sonnet_batch.py)
+
 The Anthropic native comparative check uses the original #39 criteria with
 both presentations and an intentional repeat. After a bounded partial wait
 and fresh-process recovery, R/jsonlite streams the saved audit's file-backed
