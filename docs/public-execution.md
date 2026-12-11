@@ -34,7 +34,7 @@ the original store can publish and reopen a pinned settled result and usage cut.
 | Managed bulk-live limits | The optional `requests_per_minute` cap is enforced against durable physical sends, including across restart. Production token limits fail closed without a supported token bound. OpenAI Decisions reports provider usage when available and has no enforceable monetary cap. |
 | Generic OpenAI generative Batch V13 | Supported Responses and Chat Completions configurations already expose public submit and eligible resume. The uploaded bytes, original job and result-source roles govern recovery. Explicit-cache Batch remote controls remain unsupported. |
 | Sealed OpenAI Responses study Batch V13 | The existing direct-rubric environment and keyring runners retain their one-job approvals. Comparative first submission is gated on the keyring runner and a budget issuer that is unavailable in ordinary installations. Comparative collection is receipt-backed and uses the original credential binding. |
-| Anthropic Messages Batch V14 | Ordinary submit and original-job collection cover one cache-off native Haiku 5.5 rubric member with independent score-only output and omitted reasoning. The scoped study fixture requires its original admission, credential binding and receipts. A lost create acknowledgment without an authoritative receipt stays unresolved. |
+| Anthropic Messages Batch V14 | Ordinary submit and original-job collection cover the [single-member Haiku 5.5 rubric scope](native-batch.md#ordinary-haiku-submission-and-collection) and the [bounded Sonnet 5.5 direct rubric scope](native-batch.md#ordinary-sonnet-submission-and-collection). The scoped study fixture requires its original admission, credential binding and receipts. A lost create acknowledgment without an authoritative receipt stays unresolved. |
 | Gemini Developer generative Batch | V15 is offline preparation. V16 seals the Developer lifecycle and has an existing keyring approval path for eligible rubric runs. Comparative V16 stays offline. Remote cancellation and scientific retry are unavailable. |
 | Vertex native Batch and Decisions native Batch | No public execution route. A live adapter or a preparation fixture supplies no Batch capability. |
 
@@ -56,9 +56,9 @@ and recovery in detail. [Decisions](openai-decisions.md) ·
   Preserve existing approvals and audited budget commitments for those jobs.
   Optional public limits need an enforceable bound. Comparative remote
   cancellation, scientific retry and explicit caching need their own evidence.
-- **Anthropic Messages Batch.** Qualify the ordinary single-row Haiku lifecycle
-  against the exact provider account in a separately authorized walkthrough.
-  The wider study matrix remains at offline preparation.
+- **Anthropic Messages Batch.** Qualify the ordinary Haiku and Sonnet rubric
+  lifecycles against the exact provider account in separately authorized
+  walkthroughs. The wider study matrix remains at offline preparation.
 - **Gemini Developer Batch.** Adopt ordinary command intent on an eligible
   Developer route with exact File and Operation binding, preserving V15/V16
   history and original keyring recovery. Comparative, remote-cancel and retry

@@ -27,6 +27,8 @@ from judgmentllm.anthropic_batch_transport import (
     BATCH_ORIGIN,
     BATCH_PATH,
     HAIKU_SENDER,
+    SONNET_SENDER,
+    batch_capabilities,
     batch_source_id,
     require_anthropic_batch,
     require_sdk,
@@ -110,6 +112,7 @@ from judgmentllm.preparation import (
     _restore_context,  # pyright: ignore[reportPrivateUsage]
     _source_discrepancies,  # pyright: ignore[reportPrivateUsage]
     _verify_metadata,  # pyright: ignore[reportPrivateUsage]
+    open_prepared_run,
     preflight_run_write,
 )
 from judgmentllm.preparation.batch import members_for
@@ -137,7 +140,6 @@ _READY = "anthropic-ready:"
 _ADMISSION = "anthropic-admission:"
 _FIXTURE_BINDING = "batch/carrier-binding.json"
 _STUDY_CREATE_BINDING = "batch/anthropic-study-create.json"
-_HAIKU_CREATE_BINDING = "batch/anthropic-ordinary-haiku-create.json"
 _Receipt = TypeVar("_Receipt", bound=EvidenceModel)
 _FAILED = {
     "collection_no_progress",
@@ -147,6 +149,21 @@ _FAILED = {
     "source_unavailable",
     "unsafe_metadata",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class OrdinaryBatchScope:
+    name: str
+    sender_entity: str
+    create_binding: str
+
+
+_HAIKU = OrdinaryBatchScope(
+    "Haiku", HAIKU_SENDER, "batch/anthropic-ordinary-haiku-create.json"
+)
+_SONNET = OrdinaryBatchScope(
+    "Sonnet", SONNET_SENDER, "batch/anthropic-ordinary-sonnet-create.json"
+)
 
 
 def _read_screened_reference(
@@ -241,6 +258,7 @@ class AnthropicBatchSession(BatchSession):
         *,
         _reserved_ownership: _FixtureOwnership | None = None,
         _study_submit_carrier: str | None = None,
+        _ordinary_scope: OrdinaryBatchScope | None = None,
     ):
         if not isinstance(adapter, AnthropicBatchAdapter):
             raise IntegrityError("Anthropic Batch session requires its route adapter")
@@ -261,12 +279,25 @@ class AnthropicBatchSession(BatchSession):
             self.adapter.publish_diagnostic = self.publish_diagnostic
             self.adapter.cancel_job = self.cancel_job
             self._study_submit_carrier = _study_submit_carrier
+            self._ordinary_scope = _ordinary_scope
             self.ordinary_sender: BatchCredentialSenderV1 | None = None
             self.selection_pending = False
             self.collection_budget_unfit = False
         except BaseException:
             self.close()
             raise
+
+    def open_sources(
+        self, spec: RunSpecification | None, use_frozen_snapshot: bool
+    ) -> None:
+        self.prepared = open_prepared_run(
+            self.run_id,
+            store=self.root,
+            spec=spec,
+            capability_resolver=batch_capabilities,
+            owner_token=self.token,
+            use_frozen_snapshot=use_frozen_snapshot,
+        )
 
     def _open_reserved_fixture(
         self,
@@ -412,9 +443,13 @@ class AnthropicBatchSession(BatchSession):
     def bind_intent(self, intent: BatchOperationIntentV1) -> None:
         sender = self.ordinary_sender
         if sender is not None:
+            scope = self._ordinary_scope
+            assert scope is not None
             if intent.kind != "create" or intent.owner_token != sender.owner_token:
-                raise IntegrityError("Haiku Batch create differs from its sender")
-            self.write_fact("cursor", HAIKU_SENDER, sender)
+                raise IntegrityError(
+                    f"{scope.name} Batch create differs from its sender"
+                )
+            self.write_fact("cursor", scope.sender_entity, sender)
             self.checkpoint("before_ordinary_create_commit", intent.instance_id)
 
     def publish_receipt(
@@ -422,14 +457,16 @@ class AnthropicBatchSession(BatchSession):
     ) -> ArtifactIdentity:
         sender = self.ordinary_sender
         if sender is not None:
+            scope = self._ordinary_scope
+            assert scope is not None
             if (
                 not isinstance(receipt, AnthropicBatchCreateReceiptV1)
                 or intent.kind != "create"
                 or intent.owner_token != sender.owner_token
-                or sender != _haiku_sender(self.repository, self.run_id)
+                or sender != _ordinary_sender(self.repository, self.run_id, scope)
             ):
                 raise IntegrityError(
-                    "Haiku Batch acknowledgment differs from its sender"
+                    f"{scope.name} Batch acknowledgment differs from its sender"
                 )
             proof = _CreateBinding.for_create(
                 bytes_digest(canonical_bytes(sender)), intent, receipt
@@ -437,10 +474,13 @@ class AnthropicBatchSession(BatchSession):
             with self.repository.execution_transaction(self.run_id, self.token):
                 receipt_artifact = put(self.repository, self.run_id, receipt)
                 binding_artifact = put(
-                    self.repository, self.run_id, proof, reference=_HAIKU_CREATE_BINDING
+                    self.repository, self.run_id, proof, reference=scope.create_binding
                 )
                 register(self.repository, self.run_id, receipt_artifact)
                 register(self.repository, self.run_id, binding_artifact)
+                self.checkpoint(
+                    "before_ordinary_create_binding_commit", intent.instance_id
+                )
             self.checkpoint("after_ordinary_create_binding", intent.instance_id)
         if self._study_submit_carrier is not None:
             if (
@@ -1009,6 +1049,7 @@ class AnthropicBatchSession(BatchSession):
         if len(by_key) != job.member_count:
             raise IntegrityError("Anthropic Batch member count differs from the seal")
         comparative = self.manifest.native_comparative
+        bind_responses = comparative or self._ordinary_scope == _SONNET
         message_members: dict[str, str] = {}
 
         def bind_message(
@@ -1053,7 +1094,7 @@ class AnthropicBatchSession(BatchSession):
                     "Anthropic Batch member receipt differs from its source"
                 )
             if (
-                comparative
+                bind_responses
                 and receipt.provider_result == "succeeded"
                 and not bind_message(
                     member.member_key,
@@ -1062,7 +1103,7 @@ class AnthropicBatchSession(BatchSession):
                 )
             ):
                 raise IntegrityError(
-                    "Anthropic comparative Batch member receipt conflicts"
+                    "Anthropic Batch member receipt conflicts with the sealed model or response identity"
                 )
             receipts[member.member_key] = receipt
             if receipt.source_position >= target:
@@ -1071,11 +1112,15 @@ class AnthropicBatchSession(BatchSession):
                         "Anthropic Batch receipt is outside its cursor frontier"
                     )
                 ahead = receipt
-            # A receipt ahead of a nonempty comparative cursor needs replay
+            # A receipt ahead of a nonempty model-bound cursor needs replay
             # to verify the preceding response ID claims before projection.
             if (
                 receipt.capture == "full"
-                and (not comparative or target == 0 or receipt.source_position < target)
+                and (
+                    not bind_responses
+                    or target == 0
+                    or receipt.source_position < target
+                )
                 and not self.repository.get_results_for_attempt(
                     self.run_id, member.attempt_id
                 )
@@ -1162,7 +1207,7 @@ class AnthropicBatchSession(BatchSession):
                 outcome = row.provider_result
                 first = member not in seen
                 if (
-                    comparative
+                    bind_responses
                     and outcome == "succeeded"
                     and not bind_message(
                         member, row.reported_model, row.remote_response_id
@@ -1191,11 +1236,13 @@ class AnthropicBatchSession(BatchSession):
                     seen[member] = digest, outcome
                 elif seen[member] != (digest, outcome):
                     disputed = True
-                    if comparative:
+                    if bind_responses:
                         # Rebuild the same ID reservations before admitting
                         # rows beyond the saved cursor, even for disputed rows.
                         digest = semantic_digest(
-                            "anthropic-comparative-disputed-row-v1",
+                            "anthropic-comparative-disputed-row-v1"
+                            if comparative
+                            else "anthropic-sonnet-disputed-row-v1",
                             [source, position, member, outcome, row.remote_response_id],
                         )
                     else:
@@ -1578,33 +1625,38 @@ def _registered_evidence(
     )
 
 
-def _haiku_sender(
-    repository: Repository, run_id: str
+def _ordinary_sender(
+    repository: Repository, run_id: str, scope: OrdinaryBatchScope
 ) -> BatchCredentialSenderV1 | None:
     return latest(
         repository,
         run_id,
         "cursor",
-        HAIKU_SENDER,
+        scope.sender_entity,
         BatchCredentialSenderV1,
         require_retained=True,
     )
 
 
-def _bound_haiku_receipt(
+def _bound_ordinary_receipt(
     repository: ReadOnlyRepository,
     run_id: str,
     sender: BatchCredentialSenderV1 | None,
     create: _FixtureCreate | None,
     adapter: AnthropicBatchAdapter,
+    scope: OrdinaryBatchScope,
 ) -> AnthropicBatchCreateReceiptV1 | None:
-    proof = read_reference(repository, run_id, _HAIKU_CREATE_BINDING, _CreateBinding)
+    proof = read_reference(repository, run_id, scope.create_binding, _CreateBinding)
     if create is None:
         if sender is not None or proof is not None:
-            raise IntegrityError("Haiku Batch binding lacks its original intent")
+            raise IntegrityError(
+                f"{scope.name} Batch binding lacks its original intent"
+            )
         return None
     if sender is None or create.intent.owner_token != sender.owner_token:
-        raise IntegrityError("Haiku Batch create differs from its original sender")
+        raise IntegrityError(
+            f"{scope.name} Batch create differs from its original sender"
+        )
     if proof is None and create.receipt is None:
         return None
     if (
@@ -1615,10 +1667,16 @@ def _bound_haiku_receipt(
             create.receipt is not None
             and proof.receipt_sha256 != bytes_digest(canonical_bytes(create.receipt))
         )
-        or not _registered_evidence(repository, run_id, proof)
     ):
         raise IntegrityError(
-            "Haiku Batch acknowledgment lacks its committed create binding"
+            f"{scope.name} Batch acknowledgment lacks its committed create binding"
+        )
+    if not _registered_evidence(repository, run_id, proof):
+        # The reference can survive a rollback of the registration transaction.
+        if create.receipt is None and not create.projected:
+            return None
+        raise IntegrityError(
+            f"{scope.name} Batch acknowledgment has an unregistered create binding"
         )
     if create.receipt is not None:
         return create.receipt
@@ -1628,14 +1686,14 @@ def _bound_haiku_receipt(
         # Earlier digest-only bindings provide no original acknowledgment bytes.
         return None
     if artifact.byte_length > CONTROL_BYTES:
-        raise IntegrityError("Haiku Batch acknowledgment exceeds its bound")
+        raise IntegrityError(f"{scope.name} Batch acknowledgment exceeds its bound")
     raw = ArtifactStore(repository.run_directory(run_id), create=False).read(artifact)
     receipt = adapter.decode_receipt(raw, create.intent)
     if (
         not isinstance(receipt, AnthropicBatchCreateReceiptV1)
         or canonical_bytes(receipt) != raw
     ):
-        raise IntegrityError("Haiku Batch acknowledgment encoding differs")
+        raise IntegrityError(f"{scope.name} Batch acknowledgment encoding differs")
     return receipt
 
 
@@ -1871,27 +1929,42 @@ class BoundBatchOutcome:
     create_receipt: AnthropicBatchCreateReceiptV1 | None = None
 
 
-def ordinary_haiku_scope(manifest: ExecutableRunManifestV14) -> bool:
+def ordinary_batch_scope(
+    manifest: ExecutableRunManifestV14,
+) -> OrdinaryBatchScope | None:
     settings = manifest.generation.settings
-    return (
+    if (
+        manifest.task_kind != "rubric"
+        or manifest.batch_shard_count != 1
+        or settings is None
+        or settings.max_output_tokens is None
+    ):
+        return None
+    if (
         manifest.batch_context.model == "claude-haiku-5-5"
-        and manifest.task_kind == "rubric"
         and manifest.execution.grouping == "independent"
         and not manifest.execution.explanations
-        and manifest.batch_shard_count == manifest.batch_member_count == 1
-        and settings is not None
+        and manifest.batch_member_count == 1
         and settings.reasoning is None
-        and settings.max_output_tokens is not None
         and settings.max_output_tokens <= 2048
-    )
+    ):
+        return _HAIKU
+    if (
+        manifest.batch_context.model == "claude-sonnet-5-5"
+        and 1 <= manifest.batch_member_count <= 128
+        and settings.max_output_tokens <= 8192
+    ):
+        return _SONNET
+    return None
 
 
-async def control_ordinary_haiku(
+async def control_ordinary_batch(
     action: Literal["submit", "poll", "collect", "wait", "resume", "cancel", "stop"],
     run_id: str,
     root: Path,
     budget: InvocationBudget,
     *,
+    scope: OrdinaryBatchScope,
     spec: RunSpecification | None,
     unsupported_controls: bool,
     fault: Fault | None,
@@ -1918,11 +1991,12 @@ async def control_ordinary_haiku(
                 )
             ):
                 return None  # The existing carrier still owns this run.
-            if not ordinary_haiku_scope(manifest):
-                raise IntegrityError("ordinary Haiku Batch scope changed")
+            if ordinary_batch_scope(manifest) != scope:
+                raise IntegrityError(f"ordinary {scope.name} Batch scope changed")
             if action in ("cancel", "stop") or unsupported_controls:
                 raise LifecycleError(
-                    "unsupported_capability", "unsupported ordinary Haiku Batch control"
+                    "unsupported_capability",
+                    f"unsupported ordinary {scope.name} Batch control",
                 )
             options = budget.options
             if (
@@ -1931,15 +2005,19 @@ async def control_ordinary_haiku(
                 or options.max_io_steps > 1024
                 or options.max_result_rows > 128
             ):
-                raise ValueError("ordinary Haiku Batch exceeds its invocation bounds")
+                raise ValueError(
+                    f"ordinary {scope.name} Batch exceeds its invocation bounds"
+                )
             shard, remote_id = _fixture_shard(inspection, manifest)
             if shard.input.byte_length > 100_000:
-                raise ValueError("ordinary Haiku Batch exceeds its request byte bound")
-            if store.reference_path(f"batch/{HAIKU_SENDER}.json").exists():
-                raise IntegrityError(
-                    "Haiku Batch sender predates atomic create binding"
+                raise ValueError(
+                    f"ordinary {scope.name} Batch exceeds its request byte bound"
                 )
-            sender = _haiku_sender(inspection, run_id)
+            if store.reference_path(f"batch/{scope.sender_entity}.json").exists():
+                raise IntegrityError(
+                    f"{scope.name} Batch sender predates atomic create binding"
+                )
+            sender = _ordinary_sender(inspection, run_id, scope)
             has_intent = (
                 inspection.connection.execute(
                     "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1", (run_id,)
@@ -1956,7 +2034,9 @@ async def control_ordinary_haiku(
                 waiting=has_intent,
                 bound=sender is not None,
             )
-            receipt = _bound_haiku_receipt(inspection, run_id, sender, create, adapter)
+            receipt = _bound_ordinary_receipt(
+                inspection, run_id, sender, create, adapter, scope
+            )
             scheduled = budget.scheduled
             if (
                 scheduled is not None
@@ -1974,20 +2054,35 @@ async def control_ordinary_haiku(
             if sender is None:
                 _verify_metadata(inspection, manifest)
                 if _source_discrepancies(manifest):
-                    raise IntegrityError("Haiku Batch originals differ from the seal")
+                    raise IntegrityError(
+                        f"{scope.name} Batch originals differ from the seal"
+                    )
                 frozen, _ = _restore_context(inspection, manifest, spec)
-                frozen = require_anthropic_batch(frozen, for_dispatch=True)
-                if frozen.prompt.structured_output != "native":
+                # The private study carrier and ordinary Haiku keep their
+                # existing restrictions on reasoning and explanation layout.
+                frozen = require_anthropic_batch(frozen, for_dispatch=scope == _HAIKU)
+                if (frozen.model, frozen.task_kind) != (
+                    manifest.batch_context.model,
+                    "rubric",
+                ):
+                    raise IntegrityError(
+                        "ordinary Anthropic Batch specification differs from its seal"
+                    )
+                if (
+                    frozen.prompt.structured_output != "native"
+                    or frozen.prompt.native_mechanism
+                    != "anthropic.messages.output_config.format"
+                ):
                     raise LifecycleError(
                         "unsupported_capability",
-                        "ordinary Haiku Batch requires native output",
+                        f"ordinary {scope.name} Batch requires native output",
                     )
                 if not submitting or _study_stopped(inspection, run_id):
                     return BoundBatchOutcome("partial")
                 minimum_steps = budget.payload_steps(shard.input.byte_length) + 5
                 if budget.options.max_io_steps - budget.steps < minimum_steps:
                     raise ValueError(
-                        "Haiku Batch I/O budget cannot fit the initial create"
+                        f"{scope.name} Batch I/O budget cannot fit the initial create"
                     )
             elif receipt is None:
                 return BoundBatchOutcome("partial")
@@ -2001,7 +2096,7 @@ async def control_ordinary_haiku(
                 key_mac = hmac.digest(
                     key.encode("ascii"),
                     canonical_bytes(
-                        [HAIKU_SENDER, run_id, seal, shard.shard_id, nonce]
+                        [scope.sender_entity, run_id, seal, shard.shard_id, nonce]
                     ),
                     "sha256",
                 ).hex()
@@ -2010,7 +2105,7 @@ async def control_ordinary_haiku(
                 ):
                     raise LifecycleError(
                         "validation",
-                        "Haiku Batch requires its original ANTHROPIC_API_KEY",
+                        f"{scope.name} Batch requires its original ANTHROPIC_API_KEY",
                     )
                 adapter = AnthropicBatchAdapter(
                     manifest.batch_context,
@@ -2022,12 +2117,20 @@ async def control_ordinary_haiku(
                     adapter.decode_receipt(canonical_bytes(receipt), create.intent)
 
         session = AnthropicBatchSession(
-            run_id, root, adapter, budget, fault, _reserved_ownership=ownership
+            run_id,
+            root,
+            adapter,
+            budget,
+            fault,
+            _reserved_ownership=ownership,
+            _ordinary_scope=scope,
         )
         with session:
             try:
                 if session.manifest_sha256 != seal:
-                    raise IntegrityError("Haiku Batch seal changed under the run lock")
+                    raise IntegrityError(
+                        f"{scope.name} Batch seal changed under the run lock"
+                    )
                 if receipt is None or spec is not None:
                     session.open_sources(spec, False)
                 if create is None:

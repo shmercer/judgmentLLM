@@ -128,13 +128,14 @@ prompt and exact Messages request for each keyed member, with
 Projection errors fail preparation. Local assessment validation still checks
 membership, labels and required explanations when synthetic results are replayed.
 
-Explicit reasoning and separate native rubric layouts are preparation-only.
 Ordinary submit and receipt-backed collection cover one independent,
 score-only Haiku 5.5 member with omitted reasoning and at most 2,048 explicit
-output tokens. Serving and provider schema enforcement have offline evidence
-only. Study cache eligibility remains open under
-[#57](https://github.com/shmercer/judgmentllm/issues/57). See
-[the ordinary Haiku Batch route](native-batch.md#ordinary-haiku-submission-and-collection).
+output tokens. The bounded Sonnet 5.5 direct rubric route also carries explicit
+reasoning and the separate explanation layouts. Serving, returned explanation
+order and provider schema enforcement require live evidence. Study cache
+eligibility remains open under [#57](https://github.com/shmercer/judgmentllm/issues/57).
+[Ordinary Haiku Batch](native-batch.md#ordinary-haiku-submission-and-collection) ·
+[Ordinary Sonnet Batch](native-batch.md#ordinary-sonnet-submission-and-collection)
 
 The private Batch carrier screens decoded assessment text for credential
 echoes in both capture modes. It discards cookie-setting headers and screens

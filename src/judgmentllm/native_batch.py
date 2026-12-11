@@ -782,22 +782,24 @@ async def _control(
     if isinstance(manifest, ExecutableRunManifestV14):
         with _errors(identifier, root):
             from judgmentllm.execution.anthropic_batch import (
-                control_ordinary_haiku,
-                ordinary_haiku_scope,
+                control_ordinary_batch,
+                ordinary_batch_scope,
             )
 
-            if ordinary_haiku_scope(manifest):
+            scope = ordinary_batch_scope(manifest)
+            if scope is not None:
                 ordinary_budget = budget
                 if action in ("collect", "resume"):
                     ordinary_budget = InvocationBudget(budget.options, waiting=True)
                     ordinary_budget.deadline = min(
                         ordinary_budget.deadline, budget.deadline
                     )
-                original = await control_ordinary_haiku(
+                original = await control_ordinary_batch(
                     action,
                     identifier,
                     root,
                     ordinary_budget,
+                    scope=scope,
                     spec=spec,
                     unsupported_controls=mock is not None
                     or retry is not None

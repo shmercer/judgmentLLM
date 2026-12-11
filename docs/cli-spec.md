@@ -1559,6 +1559,20 @@ again to continue. Remote cancel, scientific retry, snapshot execution and the
 OpenAI comparative submit-limit flags are unsupported on this route.
 [Route and invocation limits](native-batch.md#ordinary-haiku-submission-and-collection)
 
+## Ordinary Sonnet Messages Batch
+
+Prepare one native-schema, cache-off direct rubric shard on `claude-sonnet-5-5`.
+Use independent or grouped scoring, an explicit `generation.max_output_tokens`
+of at most 8,192, and the supported reasoning and rubric explanation settings.
+The ordinary Haiku command sequence and JSON envelope also apply here. Keep the
+original run and store together. After an interrupted submit, repeating submit
+can reproduce a committed `data.create_receipt` locally. Collection and resume
+can also recover the original receipt before reading the pinned job. Without a
+committed receipt, lost acknowledgment stays unresolved and exit 3 reports
+partial completion. `batch collect --wait --progress-jsonl --json` writes
+progress to stderr and the single outcome envelope to stdout.
+[Route and invocation limits](native-batch.md#ordinary-sonnet-submission-and-collection)
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission

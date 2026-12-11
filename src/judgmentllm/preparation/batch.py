@@ -38,6 +38,7 @@ from judgmentllm.persistence.models import (
 from judgmentllm.persistence.native_batch import put, read_reference, register, rows
 from judgmentllm.planning import PlannedRequest, plan_record, stable_id
 from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV14,
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
     NativeBatchManifest,
@@ -378,9 +379,25 @@ def reconstruct(
         prepared.manifest.run_id, member.attempt_id
     )
     dependency = subset_dependency(dependency, selected)
-    wire = adapter.prepare(
-        prepared.spec, dependency, prepared.render_attempt(dependency)
-    )
+    rendered = prepared.render_attempt(dependency)
+    from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
+
+    if (
+        isinstance(prepared.manifest, ExecutableRunManifestV14)
+        and prepared.manifest.batch_context.model == "claude-sonnet-5-5"
+        and prepared.manifest.task_kind == "rubric"
+        and prepared.manifest.capture == "full"
+        and isinstance(rendered, RenderedAnthropicPromptV1)
+        and rendered.output_commitment.selection.policy == "native"
+        and prepared.spec.exemplars
+        and bytes_digest(rendered.text.encode("utf-8")) != member.prompt.sha256
+    ):
+        # The canonical RunSpec sorts exemplar mapping keys. Use the verified
+        # original prompt so a reopen preserves the provider-facing key order.
+        rendered = rendered.model_copy(
+            update={"text": prepared.store.read(member.prompt).decode("utf-8")}
+        )
+    wire = adapter.prepare(prepared.spec, dependency, rendered)
     if not batch_wire(wire) or (  # pyright: ignore[reportUnnecessaryIsInstance]
         wire.payload_sha256 != member.payload.sha256
         or wire.prompt_sha256 != member.prompt.sha256

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -24,7 +24,7 @@ from judgmentllm.preparation.manifest import ExecutableRunManifestV14
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from judgmentllm.study.definitions import SCENARIOS, configuration
 from judgmentllm.study.sources import archive
-from scripts.anthropic_batch_fixture import Service
+from scripts.anthropic_batch_fixture import SECRET, Service
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "examples" / "study-native"
@@ -39,7 +39,10 @@ EXPLANATION = "The synthetic essay supports this score."
 
 
 def _cli(
-    directory: Path, *args: str, expected: int = 0, fixture: bool = False
+    directory: Path,
+    *args: str,
+    expected: int = 0,
+    fixture: Literal["cli", "ordinary-cli"] | None = None,
 ) -> dict[str, Any]:
     python = sys.executable
     if not fixture:
@@ -53,7 +56,7 @@ def _cli(
         command = [
             sys.executable,
             str(ROOT / "scripts" / "anthropic_batch_fixture.py"),
-            "cli",
+            fixture,
             str(directory),
             str(console) if os.name != "nt" else "-",
         ]
@@ -64,6 +67,8 @@ def _cli(
         in {"PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TEMP", "TMP"}
     }
     env.update(HOME=str(directory), USERPROFILE=str(directory), PYTHONUTF8="1")
+    if fixture == "ordinary-cli":
+        env["ANTHROPIC_API_KEY"] = SECRET
     process = subprocess.run(
         [*command, *args, "--json"],
         cwd=directory,
@@ -229,7 +234,7 @@ def _exercise(
                 attempts[task.trait_id] = member.attempt_id
         assert [trait for group in trait_groups for trait in group] == list(labels)
 
-    if condition == "grouped_scores":
+    if condition == "grouped_scores" and model == MODELS[0]:
         for action in (
             ("batch", "submit"),
             ("batch", "status", "--refresh"),
@@ -242,7 +247,8 @@ def _exercise(
             denied = _cli(directory, *action, *select, expected=2)
             assert denied["error"]["category"] == "unsupported_capability"
         assert not service.events()
-    submitted = _cli(directory, "batch", "submit", *select, fixture=True)
+    fixture = "ordinary-cli" if model == MODELS[1] else "cli"
+    submitted = _cli(directory, "batch", "submit", *select, fixture=fixture)
     assert submitted["data"]["batch"]["accepted_jobs"] == 1
     assert bytes_digest(service.body()) == shard.input.sha256
     assert json.loads(service.body())["requests"] == payloads
@@ -263,7 +269,7 @@ def _exercise(
             {"custom_id": member["custom_id"], "result": result}
         )
     service.set("wire_overrides", overrides)
-    _cli(directory, "batch", "status", "--refresh", *select, fixture=True)
+    _cli(directory, "batch", "status", "--refresh", *select, fixture=fixture)
     partial_cut = None
     if count > 1:
         _cli(
@@ -273,7 +279,7 @@ def _exercise(
             *select,
             "--max-result-rows",
             "1",
-            fixture=True,
+            fixture=fixture,
             expected=3,
         )
         cut = _cli(directory, "results", "provenance", *select)["data"]
@@ -281,7 +287,7 @@ def _exercise(
         partial_cut = partial, partial.read_bytes()
         assert [row["trait_id"] for row in _jsonl(partial)] == list(trait_groups[-1])
 
-    resumed = _cli(directory, "batch", "resume", *select, fixture=True)
+    resumed = _cli(directory, "batch", "resume", *select, fixture=fixture)
     assert resumed["data"]["batch"]["accepted_jobs"] == 1
     assert [(verb, path) for verb, path in service.events() if verb == "POST"] == [
         ("POST", BATCH_PATH)
