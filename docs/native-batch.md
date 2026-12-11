@@ -677,11 +677,12 @@ yet to be published. A receipt with no committed binding cannot supply proof.
 The reader uses the sealed run's local control evidence and keeps recovery,
 result collection and audit publication out of the read path.
 
-When a caller supplies the saved commitment for collection, the executor checks
-the same evidence under run ownership before credential lookup, then compares
-the accepted identity with the job used for status and results reads. A lost
-acknowledgment still cannot authorize another create. Audit version 3 continues
-to reopen by explicit bundle ID. [CLI proof contract](cli-spec.md#original-anthropic-batch-create-proof)
+When a caller supplies the saved commitment for collection, the owned
+collection session reopens the original create evidence and pins its job
+before checking SDK availability or resolving credentials. Status and results
+reads use that verified identity. A lost acknowledgment still cannot authorize
+another create. Audit version 3 continues to reopen by explicit bundle ID.
+[CLI proof contract](cli-spec.md#original-anthropic-batch-create-proof)
 
 ### Haiku local keyring approval fixture
 

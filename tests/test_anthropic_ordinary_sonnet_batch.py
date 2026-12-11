@@ -79,6 +79,27 @@ def read_create_proof(
     return envelope["data"]
 
 
+def assert_collection_session_mismatch(
+    root: Path, scope: tuple[str, ...], action: str, commitment: str, fault: str
+) -> None:
+    error = ordinary(
+        root,
+        "batch",
+        action,
+        *scope,
+        "--expected-create-proof-sha256",
+        commitment,
+        fault=fault,
+        code=2,
+    )["error"]
+    assert (
+        error["category"] == "validation" and "proof does not match" in error["message"]
+    )
+    assert (root / "drift-create-proof-job").read_text(encoding="utf-8") == action
+    with ReadOnlyRepository(root / "store", preserve_files=True) as repository:
+        assert repository.get_owner("001") is None
+
+
 @pytest.fixture(scope="module", params=["grouped", "independent"])
 def sonnet_lifecycle(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
@@ -138,6 +159,18 @@ def sonnet_lifecycle(
     }
     expected = ("--expected-create-proof-sha256", proof["create_proof_sha256"])
     assert read_create_proof(root, scope, seal, *expected) == proof
+    if grouped:
+        assert_collection_session_mismatch(
+            root,
+            scope,
+            "collect",
+            proof["create_proof_sha256"],
+            "drift_unprojected_receipt",
+        )
+        status = cli(root, "batch", "status", *scope, mode="closed")["data"]
+        assert status["batch"]["accepted_jobs"] == 0
+        assert read_create_proof(root, scope, seal, *expected) == proof
+        assert service.events() == [("POST", BATCH)]
     body = service.body()
     assert (
         hashlib.sha256(body).hexdigest()
@@ -379,22 +412,18 @@ def test_ordinary_sonnet_rejects_divergent_saved_proofs(tmp_path: Path) -> None:
         )
         assert service.events() == [("POST", BATCH)] and store_bytes(tmp_path) == before
 
-    # The admitted collection session also checks the receipt it will use.
-    original = read_create_proof(tmp_path, scope, seal)
-    error = ordinary(
-        tmp_path,
-        "batch",
-        "collect",
-        *scope,
-        "--expected-create-proof-sha256",
-        original["create_proof_sha256"],
-        fault="drift_create_proof_job",
-        code=2,
-    )["error"]
-    assert (
-        error["category"] == "validation" and "proof does not match" in error["message"]
-    )
+    # A change visible only in the collection session also stops before auth.
+    proof = read_create_proof(tmp_path, scope, seal)
+    for action in ("collect", "resume"):
+        assert_collection_session_mismatch(
+            tmp_path,
+            scope,
+            action,
+            proof["create_proof_sha256"],
+            "drift_create_proof_job",
+        )
     assert service.events() == [("POST", BATCH)]
+    assert read_create_proof(tmp_path, scope, seal) == proof
 
 
 @pytest.mark.parametrize("model", [SONNET, HAIKU])

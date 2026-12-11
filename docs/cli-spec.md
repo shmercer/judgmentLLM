@@ -1589,12 +1589,12 @@ The read exits 0 with a versioned `accepted`, `unresolved` or `mismatch` state.
 It can verify a committed acknowledgment before acceptance appears in status,
 and works offline without credentials. The optional expected digest compares
 the accepted identity to a previously saved proof. Both `collect` (including
-`--wait`) and `resume` accept the same option. They reject an unverifiable
-commitment before credential lookup or provider reads and return exit 2 for a
-proof mismatch. A bound collection outcome echoes `data.create_proof_sha256`
-after checking the job it will use. Verify this echo before attaching a saved
-receipt to the outcome. A local interruption before the job check can return
-a partial outcome without an echo.
+`--wait`) and `resume` accept the same option. The collection session checks
+its job against the commitment before SDK checks, credential lookup or
+provider reads. A proof mismatch returns exit 2. A bound collection outcome
+echoes `data.create_proof_sha256` after checking the job it will use.
+Verify this echo before attaching a saved receipt to the outcome. A local
+interruption before the job check can return a partial outcome without an echo.
 
 Use `get_batch_create_proof()` for the offline Python read and
 `expected_create_proof_sha256` on the Python collection or resume functions.

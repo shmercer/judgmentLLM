@@ -272,15 +272,8 @@ class AnthropicBatchSession(BatchSession):
                 run_id, root, adapter, budget, fault, _reserved_ownership
             )
         try:
-            if (
-                not isinstance(self.manifest, ExecutableRunManifestV14)
-                or self.manifest.batch_context != adapter.context()
-            ):
-                raise IntegrityError("Anthropic Batch session differs from seal")
             self.status_model = AnthropicBatchStatusV1
-            self.adapter.budget = budget
-            self.adapter.publish_diagnostic = self.publish_diagnostic
-            self.adapter.cancel_job = self.cancel_job
+            self.use_adapter(adapter)
             self._study_submit_carrier = _study_submit_carrier
             self._ordinary_scope = _ordinary_scope
             self._expected_create = _expected_create
@@ -290,6 +283,17 @@ class AnthropicBatchSession(BatchSession):
         except BaseException:
             self.close()
             raise
+
+    def use_adapter(self, adapter: AnthropicBatchAdapter) -> None:
+        if (
+            not isinstance(self.manifest, ExecutableRunManifestV14)
+            or self.manifest.batch_context != adapter.context()
+        ):
+            raise IntegrityError("Anthropic Batch session differs from seal")
+        adapter.budget = self.budget
+        adapter.publish_diagnostic = self.publish_diagnostic
+        adapter.cancel_job = self.cancel_job
+        self.adapter = adapter
 
     def open_sources(
         self, spec: RunSpecification | None, use_frozen_snapshot: bool
@@ -588,12 +592,46 @@ class AnthropicBatchSession(BatchSession):
             raise IntegrityError("Anthropic Batch cancel differs from accepted job")
         return self._job(self._shard(intent.shard_id), submission)[0]
 
-    def verify_expected_create(self, shard: BatchShardV1) -> None:
-        if self._expected_create is not None:
-            submission = self.accepted_submission(shard.shard_id)
-            if submission is None:
+    def verify_projected_create(self, shard: BatchShardV1) -> None:
+        submission = self.accepted_submission(shard.shard_id)
+        if submission is None:
+            raise _create_proof_mismatch()
+        self._job(shard, submission)
+
+    def pin_expected_create(
+        self, sender: BatchCredentialSenderV1
+    ) -> tuple[AnthropicBatchShardV1, _FixtureCreate, AnthropicBatchCreateReceiptV1]:
+        """Verify the effective job on this owned session before authenticating it."""
+        expected, scope = self._expected_create, self._ordinary_scope
+        manifest = self.manifest
+        assert expected is not None and scope is not None
+        assert isinstance(manifest, ExecutableRunManifestV14)
+        if (
+            self.manifest_sha256 != expected.source_manifest_sha256
+            or ordinary_batch_scope(manifest) != scope
+            or _has_other_carrier(self.store)
+        ):
+            raise _create_proof_mismatch()
+        try:
+            shard, current_sender, create, receipt = _read_ordinary_create(
+                self.repository, manifest, self.manifest_sha256, scope, self.adapter
+            )
+            if (
+                current_sender != sender
+                or create is None
+                or receipt is None
+                or shard.shard_id != expected.shard_id
+                or create.intent.instance_id != expected.submission_id
+                or receipt != expected.create_receipt
+            ):
                 raise _create_proof_mismatch()
-            self._job(shard, submission)
+            if create.projected:
+                self.verify_projected_create(shard)
+            elif self._job_is_shared(shard.shard_id, receipt.remote_id):
+                raise _create_proof_mismatch()
+        except (IntegrityError, NotFoundError, ValidationError, BatchEvidenceWithheld):
+            raise _create_proof_mismatch() from None
+        return shard, create, receipt
 
     async def reconcile_operation(self, intent: BatchOperationIntentV1) -> None:
         if intent.kind != "cancel":
@@ -1633,7 +1671,7 @@ def _study_binding(
 
 
 def _registered_evidence(
-    repository: ReadOnlyRepository, run_id: str, model: EvidenceModel
+    repository: Repository, run_id: str, model: EvidenceModel
 ) -> bool:
     raw = canonical_bytes(model)
     try:
@@ -1660,7 +1698,7 @@ def _ordinary_sender(
 
 
 def _bound_ordinary_receipt(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     run_id: str,
     sender: BatchCredentialSenderV1 | None,
     create: _FixtureCreate | None,
@@ -1732,7 +1770,7 @@ def _study_stopped(repository: ReadOnlyRepository, run_id: str) -> bool:
 
 
 def _fixture_shard(
-    repository: ReadOnlyRepository, manifest: ExecutableRunManifestV14
+    repository: Repository, manifest: ExecutableRunManifestV14
 ) -> tuple[AnthropicBatchShardV1, str | None]:
     run_id = manifest.run_id
     prepared = tuple(
@@ -1771,7 +1809,7 @@ class _FixtureCreate:
 
 
 def _fixture_create(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     manifest_sha256: str,
     shard: AnthropicBatchShardV1,
     batch_remote_id: str | None,
@@ -1988,7 +2026,7 @@ def _has_other_carrier(store: ArtifactStore) -> bool:
 
 
 def _read_ordinary_create(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     manifest: ExecutableRunManifestV14,
     seal: str,
     scope: OrdinaryBatchScope,
@@ -2105,6 +2143,41 @@ def read_ordinary_create_proof(
         acceptance=acceptance,
         create_proof_sha256=commitment,
     )
+
+
+def _authenticate_ordinary_batch(
+    scope: OrdinaryBatchScope,
+    budget: InvocationBudget,
+    seal: str,
+    shard: AnthropicBatchShardV1,
+    nonce: str,
+    sender: BatchCredentialSenderV1 | None,
+    create: _FixtureCreate | None,
+    receipt: AnthropicBatchCreateReceiptV1 | None,
+) -> tuple[AnthropicBatchAdapter, str]:
+    require_sdk()
+    budget.read_ready()
+    key = _resolve_credentials("anthropic")._api_key()  # pyright: ignore[reportPrivateUsage]
+    key_mac = hmac.digest(
+        key.encode("ascii"),
+        canonical_bytes(
+            [scope.sender_entity, shard.run_id, seal, shard.shard_id, nonce]
+        ),
+        "sha256",
+    ).hex()
+    if sender is not None and not hmac.compare_digest(sender.key_mac, key_mac):
+        raise LifecycleError(
+            "validation", f"{scope.name} Batch requires its original ANTHROPIC_API_KEY"
+        )
+    adapter = AnthropicBatchAdapter(
+        shard.context,
+        _credential_grant=_CredentialGrant(nonce[:32], key),
+        _result_limits=(65_536, 1_048_576),
+    )
+    if create is not None and receipt is not None:
+        adapter._screen_control_evidence(canonical_bytes(create.intent))  # pyright: ignore[reportPrivateUsage]
+        adapter.decode_receipt(canonical_bytes(receipt), create.intent)
+    return adapter, key_mac
 
 
 async def control_ordinary_batch(
@@ -2231,32 +2304,10 @@ async def control_ordinary_batch(
 
             nonce = sender.nonce if sender is not None else secrets.token_hex(32)
             key_mac = None
-            if receipt is None or not submitting:
-                require_sdk()
-                budget.read_ready()
-                key = _resolve_credentials("anthropic")._api_key()  # pyright: ignore[reportPrivateUsage]
-                key_mac = hmac.digest(
-                    key.encode("ascii"),
-                    canonical_bytes(
-                        [scope.sender_entity, run_id, seal, shard.shard_id, nonce]
-                    ),
-                    "sha256",
-                ).hex()
-                if sender is not None and not hmac.compare_digest(
-                    sender.key_mac, key_mac
-                ):
-                    raise LifecycleError(
-                        "validation",
-                        f"{scope.name} Batch requires its original ANTHROPIC_API_KEY",
-                    )
-                adapter = AnthropicBatchAdapter(
-                    manifest.batch_context,
-                    _credential_grant=_CredentialGrant(nonce[:32], key),
-                    _result_limits=(65_536, 1_048_576),
+            if expected_create is None and (receipt is None or not submitting):
+                adapter, key_mac = _authenticate_ordinary_batch(
+                    scope, budget, seal, shard, nonce, sender, create, receipt
                 )
-                if create is not None and receipt is not None:
-                    adapter._screen_control_evidence(canonical_bytes(create.intent))  # pyright: ignore[reportPrivateUsage]
-                    adapter.decode_receipt(canonical_bytes(receipt), create.intent)
 
         session = AnthropicBatchSession(
             run_id,
@@ -2270,7 +2321,14 @@ async def control_ordinary_batch(
         )
         with session:
             try:
-                if session.manifest_sha256 != seal:
+                if expected_create is not None:
+                    assert sender is not None
+                    shard, create, receipt = session.pin_expected_create(sender)
+                    adapter, _ = _authenticate_ordinary_batch(
+                        scope, budget, seal, shard, nonce, sender, create, receipt
+                    )
+                    session.use_adapter(adapter)
+                elif session.manifest_sha256 != seal:
                     raise IntegrityError(
                         f"{scope.name} Batch seal changed under the run lock"
                     )
@@ -2294,9 +2352,10 @@ async def control_ordinary_batch(
                 if not create.projected:
                     budget.reconcile_step()
                     session.accept_receipt(create.intent, receipt)
+                    if expected_create is not None:
+                        session.verify_projected_create(shard)
                 if submitting:
                     return BoundBatchOutcome("ok", create_receipt=receipt)
-                session.verify_expected_create(shard)
                 verified_create_proof_sha256 = expected_create_proof_sha256
                 outcome: Literal["ok", "partial", "error"] = "ok"
                 if action == "poll":

@@ -9,12 +9,13 @@ from contextlib import ExitStack
 from datetime import datetime, timedelta, tzinfo
 from functools import partial
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import httpx2
 
 import judgmentllm
-from judgmentllm import _gemini_batch_keyring, native_batch
+from judgmentllm import _auth, _gemini_batch_keyring, native_batch
 from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
     BatchOperationIntentV1,
@@ -28,6 +29,8 @@ from judgmentllm.execution._anthropic_batch_admission import (
 )
 from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.providers import anthropic_batch as anthropic_batch_provider
 from judgmentllm.providers.anthropic_batch import _CredentialGrant  # pyright: ignore[reportPrivateUsage]
 
 fixture = runpy.run_path(
@@ -167,6 +170,7 @@ def ordinary_transport(*, retries: int, trust_env: bool) -> httpx2.MockTransport
 
 
 original_operation_receipt = AnthropicBatchSession.operation_receipt
+original_bound_receipt = anthropic_batch._bound_ordinary_receipt  # pyright: ignore[reportPrivateUsage]
 
 
 def drift_create_proof_job(
@@ -174,6 +178,18 @@ def drift_create_proof_job(
 ) -> BatchOperationReceiptV1 | None:
     receipt = original_operation_receipt(session, intent)
     assert isinstance(receipt, AnthropicBatchCreateReceiptV1)
+    Path("drift-create-proof-job").write_text(arguments[1], encoding="utf-8")
+    return receipt.model_copy(update={"expires_at": "2030-01-03T00:00:00Z"})
+
+
+def drift_unprojected_receipt(
+    repository: Repository, *args: Any
+) -> AnthropicBatchCreateReceiptV1 | None:
+    receipt = original_bound_receipt(repository, *args)
+    if isinstance(repository, ReadOnlyRepository):
+        return receipt
+    assert receipt is not None
+    Path("drift-create-proof-job").write_text(arguments[1], encoding="utf-8")
     return receipt.model_copy(update={"expires_at": "2030-01-03T00:00:00Z"})
 
 
@@ -213,15 +229,30 @@ with ExitStack() as stack:
         patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
     )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
-    if fault == "forbid_ordinary_auth":
+    if fault in (
+        "forbid_ordinary_auth",
+        "drift_create_proof_job",
+        "drift_unprojected_receipt",
+    ):
+        stack.enter_context(patch.object(_auth, "_resolve_credentials", forbidden))
         stack.enter_context(
             patch.object(anthropic_batch, "_resolve_credentials", forbidden)
         )
         stack.enter_context(patch.object(anthropic_batch, "require_sdk", forbidden))
+        stack.enter_context(
+            patch.object(anthropic_batch_provider, "require_sdk", forbidden)
+        )
+        stack.enter_context(patch.object(anthropic_batch_provider, "_sdk", forbidden))
     if fault == "drift_create_proof_job":
         stack.enter_context(
             patch.object(
                 AnthropicBatchSession, "operation_receipt", drift_create_proof_job
+            )
+        )
+    if fault == "drift_unprojected_receipt":
+        stack.enter_context(
+            patch.object(
+                anthropic_batch, "_bound_ordinary_receipt", drift_unprojected_receipt
             )
         )
     if fault == "elapsed_preflight":
