@@ -715,7 +715,8 @@ def prepare_decisions_run(
         if bound_start:
             explicit_single_rubric = (
                 spec.task_kind == "rubric"
-                and route in {("openai", "decisions"), GEMINI_DECISIONS_ROUTE}
+                and route
+                in {("openai", "decisions"), TYPESAFE_ROUTE, GEMINI_DECISIONS_ROUTE}
                 and "request_grouping" in spec.execution.model_fields_set
             )
             if origin is None or (
@@ -724,7 +725,7 @@ def prepare_decisions_run(
             ):
                 raise PreparationError(
                     "bound preparation requires a configuration file with auto grouping "
-                    "or explicit single grouping for an OpenAI or Gemini Decisions rubric"
+                    "or explicit single grouping for a supported production Decisions rubric"
                 )
             if spec.task_kind == "rubric":
                 if preparation_identity is None and route != ("openai", "decisions"):

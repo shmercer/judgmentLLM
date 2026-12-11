@@ -178,13 +178,6 @@ class ExecutionSession:
                 isinstance(manifest, ExecutableRunManifestV8)
                 and manifest.bound_start_identity_sha256 is not None
             )
-            if (
-                isinstance(manifest, ExecutableRunManifestV8)
-                and manifest.bound_rubric_preparation_only
-            ):
-                raise PreparationError(
-                    "bound production rubric dispatch is unavailable"
-                )
             if self.bound_start and preparation_seal != self.prepared.manifest_sha256:
                 raise PreparationError(
                     "bound Decisions start requires the original preparation seal"

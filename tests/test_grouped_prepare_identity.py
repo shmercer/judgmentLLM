@@ -168,7 +168,7 @@ def test_rubric_bound_start_keeps_unknown_acknowledgment_fenced(tmp_path: Path) 
     assert MockAcceptanceLedger(store / "mock-service.sqlite3").acceptance_count() == 0
 
 
-def test_typesafe_production_rubric_proof_remains_preparation_only(
+def test_typesafe_production_rubric_proof_requires_sealed_start(
     tmp_path: Path,
 ) -> None:
     original = native_spec(tmp_path, traits=2)
@@ -195,11 +195,9 @@ def test_typesafe_production_rubric_proof_remains_preparation_only(
     assert proof.source_manifest_sha256 == prepared.preparation.source_manifest_sha256
     before = _files(store)
     with pytest.raises(
-        LifecycleError, match="bound production rubric dispatch is unavailable"
+        LifecycleError, match="use runs start with the original preparation seal"
     ):
-        start_grouped_decisions(
-            "001", store=store, preparation_seal=proof.source_manifest_sha256
-        )
+        start_grouped_decisions("001", store=store)
     assert get_run("001", store=store).planned_requests == 1
     assert _files(store) == before
 

@@ -17,9 +17,11 @@ from judgmentllm.config import parse_json
 from judgmentllm.decisions.provenance import (
     CompanionFileV1,
     DecisionsProvenanceManifestV2,
+    DecisionsProvenanceManifestV3,
     DecisionsProvenanceManifestV4,
     DecisionsProvenanceManifestV5,
     PhysicalProvenanceV2,
+    PhysicalProvenanceV3,
     PhysicalProvenanceV4,
     QuestionProvenanceV1,
     export_decisions_provenance,
@@ -35,6 +37,10 @@ from judgmentllm.persistence.hashing import (
     semantic_digest,
 )
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, IntegrityError
+from judgmentllm.persistence.receipts import (
+    CompleteResponseEvidenceV2,
+    DecisionsRejectionEvidence,
+)
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
@@ -42,6 +48,7 @@ from judgmentllm.preparation.freezing import FileSignature, PreparationError
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
+    ExecutableRunManifestV10,
     ExecutableRunManifestV11,
     parse_executable_manifest,
 )
@@ -52,7 +59,7 @@ from judgmentllm.preparation.store_identity import (
     require_preparation_identity,
 )
 from judgmentllm.results import PairwiseResult, RubricResult
-from judgmentllm.transport import PhysicalRequestIdentityV1
+from judgmentllm.transport import PhysicalRequestIdentityV1, physical_identity
 
 _METADATA_LIMIT = 1_048_576
 _RECEIPT_LIMIT = 16_384
@@ -87,9 +94,18 @@ class DecisionsHandoffV3(DecisionsHandoffV2):
     result_rows: int = Field(gt=0)
 
 
+class DecisionsHandoffV4(DecisionsHandoffV3):
+    """A settled Jev rubric cut with physical V3 and question V1 provenance."""
+
+    handoff_version: Literal[4] = 4  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
 _RECEIPT = TypeAdapter(
     Annotated[
-        DecisionsHandoffV1 | DecisionsHandoffV2 | DecisionsHandoffV3,
+        DecisionsHandoffV1
+        | DecisionsHandoffV2
+        | DecisionsHandoffV3
+        | DecisionsHandoffV4,
         Field(discriminator="handoff_version"),
     ]
 )
@@ -110,8 +126,15 @@ class DecisionsHandoffReportV3(DecisionsHandoffReportV1):
     handoff_version: Literal[3] = 3  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+class DecisionsHandoffReportV4(DecisionsHandoffReportV1):
+    handoff_version: Literal[4] = 4  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
 DecisionsHandoffReport = (
-    DecisionsHandoffReportV1 | DecisionsHandoffReportV2 | DecisionsHandoffReportV3
+    DecisionsHandoffReportV1
+    | DecisionsHandoffReportV2
+    | DecisionsHandoffReportV3
+    | DecisionsHandoffReportV4
 )
 
 
@@ -339,6 +362,12 @@ def _verify_initial_membership(
         if (
             physical.identity != commitment.identity
             or physical.payload_sha256 != commitment.payload_sha256
+            or physical.payload_byte_length != commitment.payload_byte_length
+            or physical.prompt_sha256 != commitment.prompt_sha256
+            or physical.prompt_byte_length != commitment.prompt_byte_length
+            or physical.shared_input_sha256 != commitment.shared_input_sha256
+            or physical.shared_input_byte_length != commitment.shared_input_byte_length
+            or physical.limits != commitment.limits
             or physical.commitment_sha256 != commitment.commitment_sha256
             or physical.transport_receipt_sha256
             != bytes_digest(canonical_bytes(commitment))
@@ -351,6 +380,8 @@ def _verify_initial_membership(
             if (
                 question.identity != commitment.identity
                 or question.question != member
+                or question.source_presentation_id != commitment.source_presentation_id
+                or question.presentation_id != commitment.presentation_id
                 or question.source_record_id != commitment.source_record_id
                 or question.shared_input_sha256 != commitment.shared_input_sha256
                 or question.parent_commitment_sha256
@@ -366,18 +397,34 @@ def _verify_initial_membership(
         )
 
 
-def _verify_gemini_invocation(row: PhysicalProvenanceV4) -> bool:
+def _verify_settled_invocation(
+    row: PhysicalProvenanceV3 | PhysicalProvenanceV4,
+) -> bool:
     """Verify a settled physical row and identify definitive transport rejection."""
     if row.invocation_evidence != "known":
-        raise IntegrityError(
-            "Gemini Decisions handoff requires known invocation evidence"
-        )
+        raise IntegrityError("Decisions handoff requires known invocation evidence")
     rejection = row.rejection
     if rejection is None:
         if row.state != "resolved" or row.observation_id is None:
-            raise IntegrityError(
-                "Gemini Decisions handoff requires a resolved response"
-            )
+            raise IntegrityError("Decisions handoff requires a resolved response")
+        if isinstance(row, PhysicalProvenanceV3):
+            evidence, validation = row.complete_response_evidence, row.validation
+            if (
+                evidence is None
+                or validation is None
+                or row.acknowledgment_receipt_sha256 is None
+                or row.evidence_receipt_sha256 is None
+                or row.local_observation_key is None
+                or row.usage_selection != "revision"
+                or row.selected_usage is None
+                or row.selected_usage.observation_kind != "response"
+                or (evidence.response_sha256, evidence.response_byte_length)
+                != (validation.original_sha256, validation.original_byte_length)
+            ):
+                raise IntegrityError(
+                    "Jev Decisions response evidence differs from the cut"
+                )
+            _verify_invocation_identity(row, evidence)
         return False
 
     identity = row.identity
@@ -404,27 +451,33 @@ def _verify_gemini_invocation(row: PhysicalProvenanceV4) -> bool:
                 row.validation,
             )
         )
-        or (
-            rejection.run_id,
-            rejection.request_uid,
-            rejection.attempt_id,
-            rejection.submission_id,
-            rejection.correlation_id,
-            rejection.payload_sha256,
-        )
-        != (
-            identity.run_id,
-            identity.request_uid,
-            identity.attempt_id,
-            identity.submission_id,
-            identity.correlation_id,
-            row.payload_sha256,
-        )
     ):
-        raise IntegrityError(
-            "Gemini Decisions rejection differs from the original invocation"
-        )
+        raise IntegrityError("Decisions rejection differs from the original invocation")
+    _verify_invocation_identity(row, rejection)
     return True
+
+
+def _verify_invocation_identity(
+    row: PhysicalProvenanceV2,
+    evidence: CompleteResponseEvidenceV2 | DecisionsRejectionEvidence,
+) -> None:
+    identity = row.identity
+    if (
+        evidence.run_id,
+        evidence.request_uid,
+        evidence.attempt_id,
+        evidence.submission_id,
+        evidence.correlation_id,
+        evidence.payload_sha256,
+    ) != (
+        identity.run_id,
+        identity.request_uid,
+        identity.attempt_id,
+        identity.submission_id,
+        identity.correlation_id,
+        row.payload_sha256,
+    ):
+        raise IntegrityError("Decisions evidence differs from the original invocation")
 
 
 def _verify_links(
@@ -433,23 +486,24 @@ def _verify_links(
     manifest: ExecutableRunManifestV9,
     questions: CompanionFileV1,
     physical_file: CompanionFileV1,
+    *,
+    physical_type: type[PhysicalProvenanceV2] = PhysicalProvenanceV2,
 ) -> None:
-    gemini = type(manifest) is ExecutableRunManifestV11
-    provider = manifest.generation.provider
-    physical_type = PhysicalProvenanceV4 if gemini else PhysicalProvenanceV2
+    settled = physical_type is not PhysicalProvenanceV2
+    provider, endpoint = manifest.generation.provider, manifest.generation.endpoint
     outcomes: dict[str, tuple[str, str, str, str, str]] = {}
     score_scopes: dict[str, tuple[str, str, bool]] = {}
     for line in BytesIO(_read_object(directory, receipt.results, _ROWS_LIMIT)):
         result = (
             RubricResult.model_validate(parse_json(line.decode("utf-8")))
-            if gemini
+            if settled
             else RubricResult.model_validate_json(line)
         )
         if (
             result.run_id != receipt.run_id
             or result.manifest_sha256 != receipt.source_manifest_sha256
             or (result.provider, result.endpoint, result.mode)
-            != (provider, "decisions", manifest.execution.mode)
+            != (provider, endpoint, manifest.execution.mode)
             or result.task_id in outcomes
         ):
             raise IntegrityError("Decisions handoff result identity differs")
@@ -460,8 +514,8 @@ def _verify_links(
             result.status,
             semantic_digest("normalized-result", result),
         )
-        if gemini:
-            _verify_gemini_score(result, manifest.generation.model)
+        if settled:
+            _verify_settled_score(result, manifest.generation.model)
             score_scopes[result.task_id] = (
                 result.item_id,
                 semantic_digest("decisions-handoff-scale", result.resolved_levels),
@@ -481,6 +535,11 @@ def _verify_links(
             identity.run_id != receipt.run_id
             or identity.request_uid in physical
             or row.invocation_evidence == "unknown"
+            or settled
+            and identity
+            != physical_identity(
+                identity.run_id, identity.request_uid, identity.attempt_id
+            )
             or usage is not None
             and (
                 usage.run_id,
@@ -498,11 +557,13 @@ def _verify_links(
                 identity.submission_id,
                 row.observation_id,
                 provider,
-                "decisions",
+                endpoint,
             )
         ):
             raise IntegrityError("Decisions handoff physical evidence differs")
-        if isinstance(row, PhysicalProvenanceV4) and _verify_gemini_invocation(row):
+        if isinstance(
+            row, (PhysicalProvenanceV3, PhysicalProvenanceV4)
+        ) and _verify_settled_invocation(row):
             rejected_requests.add(identity.request_uid)
         physical[identity.request_uid] = (identity, row.observation_id)
     if len(physical) != physical_file.rows:
@@ -526,7 +587,7 @@ def _verify_links(
             raise IntegrityError("Decisions handoff question link differs")
         rejected = identity.request_uid in rejected_requests
         answer = question.answer
-        if gemini and (
+        if settled and (
             question.requested_model != manifest.generation.model
             or question.reported_model not in (None, manifest.generation.model)
             or score_scopes.pop(question.question.task_id)
@@ -549,14 +610,14 @@ def _verify_links(
             )
         ):
             raise IntegrityError(
-                "Decisions handoff question differs from the Gemini rubric scope"
+                "Decisions handoff question differs from the sealed rubric scope"
             )
         linked.add(identity.request_uid)
     if outcomes or linked != physical.keys():
         raise IntegrityError("Decisions handoff links are incomplete")
 
 
-def _verify_gemini_score(result: RubricResult, model: str) -> None:
+def _verify_settled_score(result: RubricResult, model: str) -> None:
     if (
         result.model != model
         or result.category_label is not None
@@ -588,15 +649,18 @@ def _verify_gemini_score(result: RubricResult, model: str) -> None:
         )
     ):
         raise IntegrityError(
-            "Decisions handoff result differs from the Gemini rubric scope"
+            "Decisions handoff result differs from the sealed rubric scope"
         )
 
 
-def _verify_gemini_cut(
-    directory: Path, receipt: DecisionsHandoffV3, manifest: ExecutableRunManifestV11
+def _verify_settled_rubric_cut(
+    directory: Path,
+    receipt: DecisionsHandoffV3,
+    manifest: ExecutableRunManifestV10 | ExecutableRunManifestV11,
 ) -> None:
     raw = _provenance_bytes(directory, receipt)
-    bundle = DecisionsProvenanceManifestV4.model_validate_json(raw)
+    provenance_type, physical_type = _settled_rubric_provenance(manifest)
+    bundle = provenance_type.model_validate_json(raw)
     cut = [
         receipt.run_id,
         receipt.source_manifest_sha256,
@@ -615,7 +679,10 @@ def _verify_gemini_cut(
         ]
         != cut
         or bundle.bundle_id != receipt.bundle_id
-        or semantic_digest("decisions-provenance-v4", cut) != receipt.bundle_id
+        or semantic_digest(
+            f"decisions-provenance-v{bundle.provenance_manifest_version}", cut
+        )
+        != receipt.bundle_id
         or tuple(file.name for file in bundle.files)
         != ("questions.jsonl", "questions.csv", "physical.jsonl", "physical.csv")
         or bundle.totals.invocation_unknown
@@ -625,18 +692,32 @@ def _verify_gemini_cut(
         or receipt.provenance_manifest.media_type != "application/json"
         or receipt.results.media_type != "application/x-ndjson"
     ):
-        raise IntegrityError("Gemini Decisions handoff provenance differs from its cut")
+        raise IntegrityError(
+            "Decisions handoff provenance differs from its settled cut"
+        )
     questions, questions_csv, physical, physical_csv = bundle.files
     _read_object(directory, questions_csv.artifact, _ROWS_LIMIT)
     _read_object(directory, physical_csv.artifact, _ROWS_LIMIT)
-    _verify_links(directory, receipt, manifest, questions, physical)
+    _verify_links(
+        directory, receipt, manifest, questions, physical, physical_type=physical_type
+    )
+
+
+def _settled_rubric_provenance(
+    manifest: ExecutableRunManifestV10 | ExecutableRunManifestV11,
+) -> tuple[type[DecisionsProvenanceManifestV2], type[PhysicalProvenanceV2]]:
+    if isinstance(manifest, ExecutableRunManifestV10):
+        return DecisionsProvenanceManifestV3, PhysicalProvenanceV3
+    return DecisionsProvenanceManifestV4, PhysicalProvenanceV4
 
 
 def _report(
     directory: Path, receipt: DecisionsHandoffV1, digest: str
 ) -> DecisionsHandoffReport:
     report_type = (
-        DecisionsHandoffReportV3
+        DecisionsHandoffReportV4
+        if isinstance(receipt, DecisionsHandoffV4)
+        else DecisionsHandoffReportV3
         if isinstance(receipt, DecisionsHandoffV3)
         else DecisionsHandoffReportV2
         if isinstance(receipt, DecisionsHandoffV2)
@@ -665,12 +746,11 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
             run.task_kind == "pairwise" and repository.decisions_version(run_id) == 4
         )
         route = (run.task_kind, run.provider, run.endpoint)
-        gemini = route == ("rubric", "gemini", "decisions")
-        if (
-            not comparative
-            and not gemini
-            and route != ("rubric", "openai", "decisions")
-        ):
+        if not comparative and route not in {
+            ("rubric", "openai", "decisions"),
+            ("rubric", "gemini", "decisions"),
+            ("rubric", "typesafe", "systemone"),
+        }:
             raise LifecycleError(
                 "unsupported_capability",
                 "handoff requires a supported Decisions rubric run",
@@ -712,44 +792,49 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
             run_id, root, directory, store_identity, seal
         )
         return _publish_receipt(root, directory, receipt)
-    if gemini:
-        if (
-            type(manifest) is not ExecutableRunManifestV11
-            or not manifest.bound_gemini_rubric_start
-        ):
+    native = isinstance(manifest, (ExecutableRunManifestV10, ExecutableRunManifestV11))
+    if native:
+        assert isinstance(
+            manifest, (ExecutableRunManifestV10, ExecutableRunManifestV11)
+        )
+        if not manifest.requires_bound_rubric_seal:
             raise LifecycleError(
                 "unsupported_capability",
-                "Gemini Decisions handoff requires bound rubric preparation",
+                "Decisions handoff requires bound rubric preparation",
             )
+        manifest.verify_bound_start_identity(root, run.created_at)
+        provenance_type, physical_type = _settled_rubric_provenance(manifest)
     elif type(manifest) is not ExecutableRunManifestV9:
         raise LifecycleError(
             "unsupported_capability",
             "handoff requires an OpenAI Decisions rubric run",
         )
-    elif manifest.execution.request_grouping.mode == "single":
-        if not manifest.public_bound_rubric_start:
-            raise LifecycleError(
-                "unsupported_capability",
-                "single-question handoff requires bound Decisions preparation",
-            )
-        manifest.verify_bound_start_identity(root, run.created_at)
+    else:
+        if manifest.execution.request_grouping.mode == "single":
+            if not manifest.public_bound_rubric_start:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "single-question handoff requires bound Decisions preparation",
+                )
+            manifest.verify_bound_start_identity(root, run.created_at)
+        provenance_type, physical_type = (
+            DecisionsProvenanceManifestV2,
+            PhysicalProvenanceV2,
+        )
     provenance = export_decisions_provenance(
         run_id,
         store=root,
-        verify_cached_snapshot=gemini,
-        max_companion_bytes=_ROWS_LIMIT if gemini else None,
+        verify_cached_snapshot=native,
+        max_companion_bytes=_ROWS_LIMIT if native else None,
         decisions_manifest_max_bytes=_METADATA_LIMIT,
         verify_initial_membership=partial(
             _verify_initial_membership,
             directory,
-            physical_type=PhysicalProvenanceV4 if gemini else PhysicalProvenanceV2,
+            physical_type=physical_type,
         ),
     ).manifest
     if (
-        type(provenance)
-        is not (
-            DecisionsProvenanceManifestV4 if gemini else DecisionsProvenanceManifestV2
-        )
+        type(provenance) is not provenance_type
         or provenance.source_manifest_sha256 != run.manifest_sha256
     ):
         raise IntegrityError("Decisions provenance differs from the selected run")
@@ -767,7 +852,7 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
         run_id,
         store=root,
         high_water_mark=provenance.result_high_water_mark,
-        max_artifact_bytes=_ROWS_LIMIT if gemini else None,
+        max_artifact_bytes=_ROWS_LIMIT if native else None,
         decisions_manifest_max_bytes=_METADATA_LIMIT,
     )
     if exported.row_count != questions.rows:
@@ -784,16 +869,21 @@ def publish_decisions_handoff(run_id: str, *, store: Path) -> DecisionsHandoffRe
         "result_rows": exported.row_count,
         "results": exported.artifact,
     }
-    if type(manifest) is ExecutableRunManifestV11:
-        gemini_receipt = DecisionsHandoffV3.model_validate(
+    if isinstance(manifest, (ExecutableRunManifestV10, ExecutableRunManifestV11)):
+        receipt_type = (
+            DecisionsHandoffV4
+            if isinstance(manifest, ExecutableRunManifestV10)
+            else DecisionsHandoffV3
+        )
+        settled_receipt = receipt_type.model_validate(
             fields
             | {
                 "usage_high_water_mark": provenance.usage_high_water_mark,
                 "event_high_water_mark": provenance.event_high_water_mark,
             }
         )
-        _verify_gemini_cut(directory, gemini_receipt, manifest)
-        return _publish_receipt(root, directory, gemini_receipt)
+        _verify_settled_rubric_cut(directory, settled_receipt, manifest)
+        return _publish_receipt(root, directory, settled_receipt)
     receipt = DecisionsHandoffV1.model_validate(fields)
     questions, physical = _verify_provenance(directory, receipt)
     _verify_links(directory, receipt, manifest, questions, physical)
@@ -879,15 +969,23 @@ def open_decisions_handoff(
     )
     if isinstance(receipt, DecisionsHandoffV3):
         manifest = parse_executable_manifest(seal)
+        expected = (
+            ExecutableRunManifestV10
+            if isinstance(receipt, DecisionsHandoffV4)
+            else ExecutableRunManifestV11
+        )
         if (
-            type(manifest) is not ExecutableRunManifestV11
-            or not manifest.bound_gemini_rubric_start
+            not isinstance(
+                manifest, (ExecutableRunManifestV10, ExecutableRunManifestV11)
+            )
+            or type(manifest) is not expected
+            or not manifest.requires_bound_rubric_seal
             or manifest.run_id != run_id
             or manifest.preparation_identity is None
             or canonical_bytes(manifest) != seal
         ):
             raise IntegrityError(
-                "Gemini Decisions handoff requires a bound rubric seal"
+                "Decisions handoff requires the provider's bound rubric seal"
             )
         require_preparation_identity(root, run_id, manifest.preparation_identity)
         _verified_bytes(
@@ -897,7 +995,7 @@ def open_decisions_handoff(
             _METADATA_LIMIT,
             length=len(seal),
         )
-        _verify_gemini_cut(directory, receipt, manifest)
+        _verify_settled_rubric_cut(directory, receipt, manifest)
     elif isinstance(receipt, DecisionsHandoffV2):
         _verify_comparative_cut(directory, receipt, seal)
     else:

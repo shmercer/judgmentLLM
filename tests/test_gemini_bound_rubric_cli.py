@@ -30,12 +30,18 @@ from judgmentllm.transport import physical_identity
 RUN = ("--run", "001")
 
 
-def handoff_files(reply: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Path]]:
+def handoff_files(
+    reply: dict[str, Any], *, handoff_version: int = 3, physical_version: int = 4
+) -> tuple[dict[str, Any], dict[str, Path]]:
     path = Path(reply["artifacts"]["handoff"])
     raw = path.read_bytes()
     assert bytes_digest(raw) == reply["data"]["handoff_sha256"]
     receipt = json.loads(raw)
-    assert receipt["handoff_version"] == reply["data"]["handoff_version"] == 3
+    assert (
+        receipt["handoff_version"]
+        == reply["data"]["handoff_version"]
+        == handoff_version
+    )
     assert receipt["run_id"] == reply["run_id"] == "001"
 
     def verified(descriptor: dict[str, Any]) -> Path:
@@ -47,8 +53,11 @@ def handoff_files(reply: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Path
 
     manifest = json.loads(verified(receipt["provenance_manifest"]).read_bytes())
     assert (
-        manifest["provenance_manifest_version"] == manifest["physical_row_version"] == 4
+        manifest["provenance_manifest_version"]
+        == manifest["physical_row_version"]
+        == physical_version
     )
+    assert manifest["question_row_version"] == 1
     for field in (
         "run_id",
         "bundle_id",

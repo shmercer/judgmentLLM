@@ -48,7 +48,13 @@ stay unresolved. An explicit subset retry
 requires a prior failed member from a recognizable accepted response.
 
 Score answers preserve the complete distribution, native expected index,
-mapped numeric mean, derived mode and reported confidence. System One Score
+mapped numeric mean, derived mode and reported confidence. TypeSafe computes
+Choice confidence from the largest option probability and Score confidence from
+probability mass weighted by distance from the most likely level. JudgmentLLM
+retains the supplied value and the probability distribution in their own
+fields. [TypeSafe confidence](https://docs.typesafe.ai/confidence#how-confidence-is-calculated)
+
+System One Score
 supports two through ten levels in this adapter. Requests with more than ten
 levels fail before credentials or transport. [TypeSafe Score limits](https://docs.typesafe.ai/primitives/score#request-structure)
 
@@ -91,3 +97,11 @@ version 3, acknowledgment and evidence receipt version 4, and physical
 provenance row and bundle version 3. Normalized exports and question rows keep
 schema version 1. Source-bound offline acceptance and live smoke are separate
 from the adapter implementation. [Issue 61](https://github.com/shmercer/judgmentllm/issues/61)
+
+For direct rubric runs, use `runs prepare-identity`, `runs prepare` and
+`runs preparation-proof` to seal and recover the original local preparation.
+`runs start --preparation-seal` runs or recovers it in the original store.
+`results publish-decisions` and `results open-decisions` provide the verified
+settled cut for credential-free consumers.
+[Bound CLI lifecycle](cli-spec.md#typesafe-jev-bound-rubric-start-and-recovery) ·
+[Jev rubric handoff](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)

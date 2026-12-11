@@ -94,6 +94,18 @@ The check matches each repeated occurrence and attempt to its canonical
 probabilities and confidence state.
 See the [Jev contract](typesafe-decisions.md).
 
+For bound direct Jev rubric results, require handoff version 4, provenance
+manifest version 3, and question V1 and physical V3 rows. Keep the original
+run ID, preparation proof and source manifest digest across processes. Match
+the cut's run ID, seal and three high-water marks, then join by task and
+physical identity. Read the supplied native index and confidence, mapped
+expected value, modal label and value, and the ordered probabilities from
+their respective fields. Keep unavailable usage counters and cost null and
+sum tokens once per physical observation. The local R/jsonlite gate reopens
+the installed backend's cuts for grouped and independent live and managed
+bulk-live. The installed rubricLLM wrapper has its own backend pin and reader
+acceptance. [Jev rubric handoff](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)
+
 ## PR C production Decisions addition
 
 [Native OpenAI Decisions](openai-decisions.md) now uses the ordinary V4 installed
