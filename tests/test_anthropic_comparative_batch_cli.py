@@ -189,18 +189,20 @@ def exercise(
     ):
         denied = cli(root, *args, mode="closed", code=2)
         assert denied["error"]["category"] == "unsupported_capability"
+    assert service.events() == []
+
+    service.set("pairwise", True)
+    assert cli(root, *approval)["data"]["approved"] is True
+    approved_events = service.events()
     for action, flags in (
         ("submit", ()),
         ("status", ("--refresh",)),
         ("collect", ()),
         ("cancel", ()),
     ):
-        denied = cli(root, "batch", action, *selection, *flags, code=2)
+        denied = cli(root, "batch", action, *selection, *flags, mode="ordinary", code=2)
         assert denied["error"]["category"] == "unsupported_capability"
-    assert service.events() == []
-
-    service.set("pairwise", True)
-    assert cli(root, *approval)["data"]["approved"] is True
+    assert service.events() == approved_events
     cli(root, "batch", "submit", *scope, fault="after_batch_operation_receipt", code=77)
     assert service.body() == expected_wire(archives, model, schedule, links)
     (receipt,) = (Path(run) / "batch/operations").glob("*.json")

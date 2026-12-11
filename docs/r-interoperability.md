@@ -1101,10 +1101,12 @@ attempt, category, missing probabilities and once-per-member usage.
 
 The ordinary Sonnet fixture uses the same installed process boundary for a
 grouped 12-trait direct rubric and an independent score-only rubric. It reopens
-the original receipt after submit interruption, then uses a bounded partial
-collect and a fresh resume. R/jsonlite reads the resulting canonical JSONL,
-R CSV and audit evidence and verifies string IDs, scores, explanations,
-missingness and one usage record per physical request.
+the original receipt offline after submit interruption and verifies its
+commitment through a bounded partial collect and a fresh resume. R/jsonlite
+checks that both outcomes echo the saved commitment, joins the exact receipt,
+shard and submission IDs to the named audit, and verifies string IDs, scores,
+explanations, missingness and one usage record per physical request in the
+resulting canonical JSONL, R CSV and audit evidence.
 [Ordinary Sonnet fixture](../tests/test_anthropic_ordinary_sonnet_batch.py)
 
 The Anthropic native comparative check uses the original #39 criteria with
@@ -1114,6 +1116,19 @@ crosswalk and joins it to schema-1 JSONL, R CSV and audit 3 member usage.
 The joins preserve leading-zero IDs, explicit winners, missing probabilities
 and confidence, and unsuccessful attempts with missing scores.
 [Comparative fixture](../tests/test_anthropic_comparative_batch_cli.py)
+
+The ordinary public comparative fixture uses separate CLI processes on
+both exact Messages models with a configured synthetic key. With a
+non-editable wheel, it pins the installed reader and reopens named partial
+and final cuts with `batch result-cut`. The fixture saves the offline create
+proof before projection and binds collection and resume to its commitment.
+R/jsonlite checks the echoed commitment and original receipt, then joins the
+verified crosswalk, canonical JSONL, R CSV and member usage by their original IDs.
+The R CSV supplies presented `ID1` and `ID2` and the observed `better_id`
+for `pairwiseLLM::build_bt_data()`. Keep the cut and crosswalk alongside
+that derived table. Installed public R adoption and live qualification
+have separate acceptance gates.
+[Ordinary comparative fixture](../tests/test_anthropic_ordinary_comparative_batch.py)
 
 ## Gemini Developer Batch synthetic acceptance
 

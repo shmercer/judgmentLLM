@@ -43,7 +43,7 @@ from judgmentllm.persistence.native_batch import (
 )
 from judgmentllm.preparation import _restore_context
 from judgmentllm.preparation.batch import iter_verified_batch_shards
-from judgmentllm.preparation.freezing import regular_file_stat
+from judgmentllm.preparation.freezing import PreparationError, regular_file_stat
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 
 if TYPE_CHECKING:
@@ -210,9 +210,15 @@ def ordinary_direct_scope(
         return False
     # The V13 manifest predates a run-level native rubric marker. Classify
     # using the verified RunSpec rather than admitting by model alone.
-    frozen, _ = _restore_context(
-        repository, manifest, spec if manifest.capture == "minimal" else None
-    )
+    try:
+        frozen, _ = _restore_context(
+            repository, manifest, spec if manifest.capture == "minimal" else None
+        )
+    except OSError:
+        # Use the same durable-storage diagnostic as reopening a prepared run.
+        raise PreparationError(
+            "prepared source or manifest validation failed"
+        ) from None
     return requires_study_approval(manifest, frozen)
 
 

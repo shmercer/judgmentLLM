@@ -18,6 +18,7 @@ from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
 from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
 from judgmentllm.batch_models import (
     AnthropicBatchContextV1,
+    AnthropicBatchCreateProofV1,
     BatchControlOptionsV1,
     BatchDiagnosticV1,
     BatchMockOptions,
@@ -181,6 +182,7 @@ def _anthropic_control_status(
             "outcome": outcome,
             "collection": collection,
             "create_receipt": result.create_receipt,
+            "create_proof_sha256": result.create_proof_sha256,
         }
     )
 
@@ -204,6 +206,7 @@ class BatchContinuationV1(TypedDict, total=False):
     openai_study_seal: str | None
     openai_keyring_seal: str | None
     submit_limits: BatchSubmitLimitsV1 | None
+    expected_create_proof_sha256: str | None
 
 
 def prepare_batch(
@@ -305,6 +308,38 @@ def get_batch_status(
             run_id, store, allow_v12_posix_read=True
         )
     return _batch_status(identifier, root, allow_v12_posix_read=True)
+
+
+def get_batch_create_proof(
+    run_id: str,
+    *,
+    store: str | Path,
+    manifest_sha256: str,
+    expected_create_proof_sha256: str | None = None,
+) -> AnthropicBatchCreateProofV1:
+    """Read the original ordinary Anthropic create from the exact sealed run."""
+    from judgmentllm.execution.anthropic_batch import read_ordinary_create_proof
+
+    with _errors():
+        _require_sha256(manifest_sha256, "preparation seal")
+        if expected_create_proof_sha256 is not None:
+            _require_sha256(expected_create_proof_sha256, "create proof")
+        root = Path(store).resolve()
+        scratch = _batch_verification_scratch(root)
+    with _errors(run_id, root):
+        repository = ReadOnlyRepository(
+            root, preserve_files=True, allow_wal_appends=True, scratch_directory=scratch
+        )
+        with repository:
+            repository.connection.execute("BEGIN")
+            return read_ordinary_create_proof(
+                repository, run_id, manifest_sha256, expected_create_proof_sha256
+            )
+
+
+def _require_sha256(value: object, label: str) -> None:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise LifecycleError("validation", f"{label} must be a SHA-256 digest")
 
 
 def get_batch_crosswalk(
@@ -554,6 +589,7 @@ async def _control(
     openai_study_seal: str | None = None,
     openai_keyring_seal: str | None = None,
     submit_limits: BatchSubmitLimitsV1 | None = None,
+    expected_create_proof_sha256: str | None = None,
     scheduled: CollectWaitPass | None = None,
     collection_entered: float | None = None,
 ) -> BatchRunStatusV1:
@@ -573,6 +609,21 @@ async def _control(
     )
     waiting = action == "wait"
     with _errors():
+        if expected_create_proof_sha256 is not None:
+            _require_sha256(expected_create_proof_sha256, "create proof")
+            if action not in ("collect", "wait", "resume") or any(
+                value is not None
+                for value in (
+                    gemini_keyring_seal,
+                    anthropic_study_seal,
+                    openai_study_seal,
+                    openai_keyring_seal,
+                )
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Create proof requires ordinary Anthropic Batch collection",
+                )
         if openai_keyring_seal is not None:
             if openai_study_seal is not None:
                 raise LifecycleError(
@@ -648,6 +699,13 @@ async def _control(
     ):
         preflight_run_write(repository, identifier, gemini_execution=True)
         manifest = _load_manifest(repository, identifier, unsealed=False)
+        if expected_create_proof_sha256 is not None and not isinstance(
+            manifest, ExecutableRunManifestV14
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Create proof requires ordinary Anthropic Batch collection",
+            )
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
         comparative = (
@@ -824,11 +882,17 @@ async def _control(
                     or retry is not None
                     or use_frozen_snapshot,
                     fault=_fault,
+                    expected_create_proof_sha256=expected_create_proof_sha256,
                 )
                 if original is not None:
                     return _anthropic_control_status(
                         identifier, root, ordinary_budget, original
                     )
+            if expected_create_proof_sha256 is not None:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Create proof requires ordinary Anthropic Batch collection",
+                )
             if waiting or manifest.native_comparative:
                 raise LifecycleError(
                     "unsupported_capability",

@@ -11,12 +11,20 @@ from unittest.mock import patch
 import httpx2
 import pytest
 from test_anthropic_haiku_keyring import ITEM, KEY, TRAIT, haiku_case
-from test_anthropic_study_batch_cli import BATCH, HAIKU, cli, store_bytes
+from test_anthropic_study_batch_cli import (
+    BATCH,
+    HAIKU,
+    assert_collection_session_mismatch,
+    cli,
+    read_create_proof,
+    store_bytes,
+)
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_responses_batch_study import archived_previews as archived_previews
 
 from judgmentllm import (
     export_batch_provenance,
+    get_batch_create_proof,
     get_batch_status,
     resume_batch,
     submit_batch,
@@ -58,6 +66,10 @@ def test_ordinary_haiku_recovers_original_receipt_and_collects(
         ordinary(tmp_path, "batch", "status", *scope)["data"]["batch"]["accepted_jobs"]
         == 0
     )
+    proof = read_create_proof(tmp_path, scope, sealed[-1])
+    assert proof["state"] == "accepted"
+    assert proof["acceptance"]["create_receipt"] == receipt
+    commitment = proof["create_proof_sha256"]
     # Repeat submit in a fresh process without any configured key.
     recovered = cli(tmp_path, "batch", "submit", *scope, mode="closed")["data"]
     assert recovered["create_receipt"] == receipt
@@ -92,9 +104,22 @@ def test_ordinary_haiku_recovers_original_receipt_and_collects(
     assert store_bytes(tmp_path) == before
     assert service.events() == [("POST", BATCH)]
 
-    ordinary(tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", code=3)
-    resumed = ordinary(tmp_path, "batch", "resume", *scope, "--max-result-rows", "1")
+    for action in ("collect", "resume"):
+        assert_collection_session_mismatch(
+            tmp_path, scope, action, commitment, "drift_create_proof_job"
+        )
+    assert service.events() == [("POST", BATCH)]
+    partial = ordinary(
+        tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", code=3
+    )
+    assert "create_proof_sha256" not in partial["data"]
+    expected = ("--expected-create-proof-sha256", commitment)
+    resumed = ordinary(
+        tmp_path, "batch", "resume", *scope, *expected, "--max-result-rows", "1"
+    )
     assert resumed["run_status"] == "completed"
+    assert resumed["data"]["create_proof_sha256"] == commitment
+    assert read_create_proof(tmp_path, scope, sealed[-1], *expected) == proof
     assert receipt_path.read_bytes() == receipt_bytes
     job_path = f"{BATCH}/{receipt['remote_id']}"
     assert [path for method, path in service.events() if method == "POST"] == [BATCH]
@@ -156,6 +181,9 @@ def test_ordinary_haiku_never_sends_again_after_create_commit(
     service, sealed, _, run, _ = haiku_case(tmp_path)
     scope = sealed[:-2]
     ordinary(tmp_path, "batch", "submit", *scope, fault=fault, code=code)
+    if fault == "lost_ack":
+        proof = read_create_proof(tmp_path, scope, sealed[-1])
+        assert proof["state"] == "unresolved" and proof["acceptance"] is None
     for verb in ("submit", "resume", "collect"):
         response = cli(tmp_path, "batch", verb, *scope, mode="closed", code=3)
         assert response["data"]["batch"]["unresolved_operations"] == 1
@@ -233,6 +261,17 @@ def test_ordinary_haiku_recovers_committed_receipt_before_publication(
     with ReadOnlyRepository(store) as repository:
         artifact = repository.get_artifact("001", binding["receipt_sha256"])
         retained = ArtifactStore(run, create=False).read(artifact)
+
+    # A committed acknowledgment can supply proof before publication or projection.
+    before = store_bytes(tmp_path)
+    seal = hashlib.sha256((run / "manifest.json").read_bytes()).hexdigest()
+    proof = get_batch_create_proof("001", store=store, manifest_sha256=seal)
+    assert proof.state == "accepted" and proof.acceptance is not None
+    assert proof.acceptance.create_receipt.model_dump(mode="json") == json.loads(
+        retained
+    )
+    assert proof.create_proof_sha256 == proof.acceptance.sha256
+    assert store_bytes(tmp_path) == before
 
     recovered = cli(tmp_path, "batch", "submit", *scope, mode="closed")["data"]
     assert recovered["create_receipt"] == json.loads(retained)
