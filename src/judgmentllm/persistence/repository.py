@@ -1408,6 +1408,10 @@ class RegistrySnapshotChanged(IntegrityError):
         super().__init__("read-only registry changed during inspection")
 
 
+class CheckpointedRegistryRequired(IntegrityError):
+    """The explicitly quiescent read path requires a read-only, clean registry."""
+
+
 class ReadOnlyRepository(Repository):
     """Inspect an existing registry without initialization or write pragmas.
 
@@ -1418,6 +1422,8 @@ class ReadOnlyRepository(Repository):
     original SQLite coordination files. Protected text artifacts are not copied.
     ``verify_registry`` verifies the open source of a strict private snapshot,
     even when the original registry is checkpointed or has no SHM sidecar.
+    ``checkpointed_only`` opens the original immutable registry in place. The
+    caller must keep the source quiescent after a clean SQLite close.
     """
 
     def __init__(
@@ -1429,6 +1435,7 @@ class ReadOnlyRepository(Repository):
         allow_wal_appends: bool = False,
         verify_registry: Callable[[os.stat_result], None] | None = None,
         scratch_directory: Path | None = None,
+        checkpointed_only: bool = False,
     ) -> None:
         if type(busy_timeout_ms) is not int or busy_timeout_ms < 0:
             raise ValueError("busy timeout must be a nonnegative integer")
@@ -1438,6 +1445,15 @@ class ReadOnlyRepository(Repository):
             raise ValueError("allow_wal_appends must be a boolean")
         if verify_registry is not None and (not preserve_files or allow_wal_appends):
             raise ValueError("registry verification requires a strict private snapshot")
+        if checkpointed_only and (
+            not preserve_files
+            or allow_wal_appends
+            or verify_registry is not None
+            or scratch_directory is not None
+        ):
+            raise ValueError(
+                "checkpointed registry reads require in-place file preservation"
+            )
         self.root = Path(root).resolve()
         database = self.root / "registry.sqlite3"
         self._checkpointed_signature: tuple[int, int, int, int, int] | None = None
@@ -1446,7 +1462,10 @@ class ReadOnlyRepository(Repository):
         self._wal = database.with_name(database.name + "-wal")
         self._allow_wal_appends = allow_wal_appends
         self._scratch_directory = scratch_directory
-        has_wal = (
+        self._checkpointed_only = checkpointed_only
+        if checkpointed_only:
+            self._require_checkpointed_registry()
+        has_wal = not checkpointed_only and (
             self._wal.exists() if verify_registry is None else self._wal_entry_exists()
         )
         immutable = preserve_files and not has_wal and verify_registry is None
@@ -1498,7 +1517,7 @@ class ReadOnlyRepository(Repository):
             self.connection.execute("PRAGMA query_only=ON")
             self.connection.execute("PRAGMA foreign_keys=ON")
             self.connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-            if scratch_directory is not None:
+            if scratch_directory is not None or checkpointed_only:
                 self.connection.execute("PRAGMA temp_store=MEMORY")
             self.connection.execute("BEGIN")
             verify(self.connection)
@@ -1676,7 +1695,22 @@ class ReadOnlyRepository(Repository):
         except OSError:
             raise IntegrityError("read-only registry snapshot is unavailable") from None
 
+    def _require_checkpointed_registry(self) -> None:
+        if (
+            os.access(self.root, os.W_OK, effective_ids=True)
+            or os.access(self._database, os.W_OK, effective_ids=True)
+            or any(
+                os.path.lexists(self._database.with_name(self._database.name + suffix))
+                for suffix in ("-wal", "-shm", "-journal")
+            )
+        ):
+            raise CheckpointedRegistryRequired(
+                "publication requires a non-writable checkpointed SQLite registry with no sidecars"
+            )
+
     def _verify_snapshot(self) -> None:
+        if self._checkpointed_only:
+            self._require_checkpointed_registry()
         signature = self._checkpointed_signature
         if signature is not None and (
             self._snapshot_signature() != signature

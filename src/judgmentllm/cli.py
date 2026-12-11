@@ -664,11 +664,19 @@ def results_publish_decisions(
             help="Publish a grouped comparative cut to a new directory outside the run store."
         ),
     ] = None,
+    source_quiescent: Annotated[
+        bool,
+        typer.Option(
+            help="Confirm the original store was cleanly closed and will stay quiescent."
+        ),
+    ] = False,
     json_output: JsonOption = False,
 ) -> None:
     """Publish a comparative V5 or settled Decisions rubric cut offline."""
     perform(
-        lambda: publish_decisions_results(run, store=store, destination=destination)
+        lambda: publish_decisions_results(
+            run, store=store, destination=destination, source_quiescent=source_quiescent
+        )
     )
 
 

@@ -1758,11 +1758,20 @@ def export_run_provenance(
 
 
 def publish_decisions_results(
-    run_id: str, *, store: Path, destination: Path | None = None
+    run_id: str,
+    *,
+    store: Path,
+    destination: Path | None = None,
+    source_quiescent: bool = False,
 ) -> DecisionsHandoffReport:
     """Publish a comparative V5 cut or a settled Decisions rubric cut."""
     with _errors(run_id, store):
-        return publish_decisions_handoff(run_id, store=store, destination=destination)
+        return publish_decisions_handoff(
+            run_id,
+            store=store,
+            destination=destination,
+            source_quiescent=source_quiescent,
+        )
 
 
 def open_decisions_results(

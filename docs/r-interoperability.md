@@ -33,7 +33,8 @@ attempts for analysis. [Grouped Decisions occurrence contract](data-contracts.md
 
 To create a separate grouped comparative Decisions cut, call
 `results publish-decisions --destination` with an explicit new directory
-outside the original store. Keep `data$handoff_sha256` with the run ID,
+outside the original store and `--source-quiescent` after a clean SQLite close.
+Keep `data$handoff_sha256` with the run ID,
 original store, source manifest seal, and destination. For a previously
 published cut, use its saved selection. In a fresh R process, pass the digest
 and the same destination, when applicable, to `results open-decisions` and require

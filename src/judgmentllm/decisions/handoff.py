@@ -6,6 +6,7 @@ import ctypes
 import errno
 import os
 import re
+import stat
 import sys
 import tempfile
 from collections.abc import Generator, Iterator
@@ -47,7 +48,10 @@ from judgmentllm.persistence.receipts import (
     CompleteResponseEvidenceV2,
     DecisionsRejectionEvidence,
 )
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.repository import (
+    CheckpointedRegistryRequired,
+    ReadOnlyRepository,
+)
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import FileSignature, PreparationError
@@ -70,6 +74,7 @@ from judgmentllm.transport import PhysicalRequestIdentityV1, physical_identity
 _METADATA_LIMIT = 1_048_576
 _RECEIPT_LIMIT = 16_384
 _ROWS_LIMIT = 16 * 1024 * 1024
+_RECOVERY_REFERENCE = "handoff.json"
 _DIGEST = TypeAdapter(SHA256)
 _RUN_ID = TypeAdapter(ID)
 
@@ -747,9 +752,18 @@ def _report(
 
 
 def publish_decisions_handoff(
-    run_id: str, *, store: Path, destination: Path | None = None
+    run_id: str,
+    *,
+    store: Path,
+    destination: Path | None = None,
+    source_quiescent: bool = False,
 ) -> DecisionsHandoffReport:
     """Explicitly publish canonical results and their matching Decisions cut."""
+    if (destination is not None) != source_quiescent:
+        raise LifecycleError(
+            "validation",
+            "separate publication requires both --destination and --source-quiescent",
+        )
     root, directory = _location(store, run_id)
     try:
         store_identity = new_preparation_identity(root, run_id)
@@ -914,15 +928,20 @@ def publish_decisions_handoff(
 
 
 def _publish_receipt(
-    root: Path, directory: Path, receipt: DecisionsHandoffV1
+    root: Path,
+    directory: Path,
+    receipt: DecisionsHandoffV1,
+    *,
+    recovery_reference: bool = False,
 ) -> DecisionsHandoffReport:
     require_preparation_identity(root, receipt.run_id, receipt.store_identity)
     receipt_bytes = canonical_bytes(receipt)
     if len(receipt_bytes) > _RECEIPT_LIMIT:
         raise IntegrityError("Decisions handoff metadata exceeds its limit")
-    identity = ArtifactStore(directory, create=False, bounded_reads=True).put(
-        receipt_bytes, "application/json"
-    )
+    artifacts = ArtifactStore(directory, create=False, bounded_reads=True)
+    identity = artifacts.put(receipt_bytes, "application/json")
+    if recovery_reference:
+        artifacts.publish_reference(identity, _RECOVERY_REFERENCE)
     require_preparation_identity(root, receipt.run_id, receipt.store_identity)
     return _report(directory, receipt, identity.sha256)
 
@@ -1040,7 +1059,7 @@ def _outside_destination(
         yield path, parent
 
 
-def _publish_directory(staging: Path, parent: int, name: str) -> None:
+def _rename_directory(parent: int, source: str, destination: str) -> None:
     # A normal rename can replace an existing empty directory. Publish the
     # complete private tree with Linux's atomic no-replace operation instead.
     try:
@@ -1058,30 +1077,43 @@ def _publish_directory(staging: Path, parent: int, name: str) -> None:
         ctypes.c_uint,
     ]
     rename_noreplace = 1
-    with _open_directory(staging.parent) as source:
-        if rename(
-            source,
-            os.fsencode(staging.name),
-            parent,
-            os.fsencode(name),
-            rename_noreplace,
+    if rename(
+        parent, os.fsencode(source), parent, os.fsencode(destination), rename_noreplace
+    ):
+        code = ctypes.get_errno()
+        if code == errno.EEXIST:
+            raise LifecycleError("validation", "Decisions destination already exists")
+        if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Decisions destination requires atomic no-replace rename",
+            )
+        raise OSError(code, os.strerror(code))
+
+
+def _require_trusted_parent(path: Path, descriptor: int) -> None:
+    """Keep untrusted principals from moving the publication path."""
+    owner = os.geteuid()
+    info = os.fstat(descriptor)
+    if info.st_uid != owner or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise LifecycleError(
+            "validation",
+            "Decisions destination parent must be owned and controlled by the caller",
+        )
+    for ancestor in path.parents:
+        info = ancestor.stat(follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid not in (0, owner)
+            or (
+                info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                and not info.st_mode & stat.S_ISVTX
+            )
         ):
-            code = ctypes.get_errno()
-            if code == errno.EEXIST:
-                raise LifecycleError(
-                    "validation", "Decisions destination already exists"
-                )
-            if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "Decisions destination requires atomic no-replace rename",
-                )
-            raise OSError(code, os.strerror(code))
-    descriptor = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+            raise LifecycleError(
+                "validation",
+                "Decisions destination ancestors must be controlled by trusted owners",
+            )
 
 
 def _publish_separate_cut(
@@ -1095,107 +1127,149 @@ def _publish_separate_cut(
     if os.path.lexists(destination):
         raise LifecycleError("validation", "Decisions destination already exists")
 
-    def verify_registry(opened: os.stat_result) -> None:
-        require_preparation_identity(
-            root, run_id, store_identity, opened_registry=opened
-        )
+    renamed = False
+    report: DecisionsHandoffReport | None = None
+    try:
+        with ExitStack() as staged:
+            sync_parent = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent)
+            staged.callback(os.close, sync_parent)
+            _require_trusted_parent(destination.parent, sync_parent)
+            parent_identity = os.fstat(sync_parent)
+            if not os.path.samestat(parent_identity, destination.parent.stat()):
+                raise IntegrityError(
+                    "Decisions destination parent changed before publication"
+                )
+            # Check the real sync handle before staging or touching the final name.
+            os.fsync(sync_parent)
 
-    with tempfile.TemporaryDirectory(
-        prefix=".decisions-cut-", dir=f"/proc/self/fd/{parent}"
-    ) as temporary:
-        work = Path(temporary).resolve(strict=True)
-        if work.parent != destination.parent:
-            raise IntegrityError(
-                "Decisions destination parent changed during publication"
+            with ReadOnlyRepository(
+                root, preserve_files=True, checkpointed_only=True
+            ) as repository:
+                repository.connection.execute("BEGIN")
+                run = repository.get_run(run_id)
+                if (
+                    run.task_kind != "pairwise"
+                    or repository.decisions_version(run_id) != 4
+                ):
+                    raise LifecycleError(
+                        "unsupported_capability",
+                        "separate handoff requires a grouped V4 comparative Decisions run",
+                    )
+                if run.manifest_sha256 is None:
+                    raise LifecycleError(
+                        "validation", "handoff requires a sealed Decisions run"
+                    )
+                seal = _verified_bytes(
+                    directory, "manifest.json", run.manifest_sha256, _METADATA_LIMIT
+                )
+                _verified_bytes(
+                    directory,
+                    _object_path(run.manifest_sha256),
+                    run.manifest_sha256,
+                    _METADATA_LIMIT,
+                    length=len(seal),
+                )
+                manifest = _load_manifest(
+                    repository,
+                    run_id,
+                    unsealed=False,
+                    registered_manifest=True,
+                    max_manifest_bytes=_METADATA_LIMIT,
+                )
+                if (
+                    not isinstance(manifest, ExecutableRunManifestV8)
+                    or manifest.pair_presentations is None
+                    or manifest.execution.request_grouping.mode != "auto"
+                ):
+                    raise LifecycleError(
+                        "unsupported_capability",
+                        "separate handoff requires a grouped V4 comparative Decisions run",
+                    )
+                temporary = staged.enter_context(
+                    tempfile.TemporaryDirectory(
+                        prefix=".decisions-cut-", dir=f"/proc/self/fd/{parent}"
+                    )
+                )
+                staging = Path(temporary).resolve(strict=True)
+                if staging.parent != destination.parent:
+                    raise IntegrityError(
+                        "Decisions destination parent changed during publication"
+                    )
+                output = ArtifactStore(staging, create=False, bounded_reads=True)
+                with tempfile.TemporaryDirectory(
+                    prefix=".results-", dir=staging
+                ) as scratch:
+                    provenance = project_comparative_provenance(
+                        repository, manifest, output, max_companion_bytes=_ROWS_LIMIT
+                    )
+                    results_path = Path(scratch) / "results.jsonl"
+                    count = write_results_jsonl(
+                        results_path,
+                        repository.iter_results(
+                            run_id, high_water_mark=provenance.result_high_water_mark
+                        ),
+                    )
+                    with open_regular_file(
+                        results_path, max_bytes=_ROWS_LIMIT
+                    ) as stream:
+                        results = output.put_stream(
+                            iter(lambda: stream.read(65_536), b""),
+                            "application/x-ndjson",
+                        )
+
+            output.put(seal, "application/json")
+            identity = output.put(canonical_bytes(provenance), "application/json")
+            output.publish_reference(
+                identity, f"decisions-provenance/{provenance.bundle_id}.json"
             )
-        staging = work / "cut"
-        staging.mkdir(mode=0o700)
-        output = ArtifactStore(staging, create=False, bounded_reads=True)
-        with ReadOnlyRepository(
-            root,
-            preserve_files=True,
-            verify_registry=verify_registry,
-            scratch_directory=work,
-        ) as repository:
-            repository.connection.execute("BEGIN")
-            run = repository.get_run(run_id)
-            if run.task_kind != "pairwise" or repository.decisions_version(run_id) != 4:
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "separate handoff requires a grouped V4 comparative Decisions run",
-                )
-            if run.manifest_sha256 is None:
-                raise LifecycleError(
-                    "validation", "handoff requires a sealed Decisions run"
-                )
-            seal = _verified_bytes(
+            receipt = DecisionsHandoffV2(
+                run_id=run_id,
+                store_identity=store_identity,
+                source_manifest_sha256=run.manifest_sha256,
+                bundle_id=provenance.bundle_id,
+                provenance_manifest=identity,
+                result_high_water_mark=provenance.result_high_water_mark,
+                usage_high_water_mark=provenance.usage_high_water_mark,
+                event_high_water_mark=provenance.event_high_water_mark,
+                result_rows=count,
+                results=results,
+            )
+            _verify_comparative_cut(staging, receipt, seal, require_grouped=True)
+            report = _publish_receipt(root, staging, receipt, recovery_reference=True)
+            _verified_bytes(
                 directory, "manifest.json", run.manifest_sha256, _METADATA_LIMIT
             )
-            _verified_bytes(
-                directory,
-                _object_path(run.manifest_sha256),
-                run.manifest_sha256,
-                _METADATA_LIMIT,
-                length=len(seal),
+            sync_cut = os.open(
+                staging.name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=parent,
             )
-            manifest = _load_manifest(
-                repository,
-                run_id,
-                unsealed=False,
-                registered_manifest=True,
-                max_manifest_bytes=_METADATA_LIMIT,
-            )
-            if (
-                not isinstance(manifest, ExecutableRunManifestV8)
-                or manifest.pair_presentations is None
-                or manifest.execution.request_grouping.mode != "auto"
+            staged.callback(os.close, sync_cut)
+            os.fsync(sync_cut)
+            if not os.path.samestat(parent_identity, destination.parent.stat()):
+                raise IntegrityError(
+                    "Decisions destination parent changed during publication"
+                )
+            _rename_directory(parent, staging.name, destination.name)
+            renamed = True
+            os.fsync(sync_parent)
+            if not os.path.samestat(
+                os.fstat(sync_cut), destination.stat(follow_symlinks=False)
             ):
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "separate handoff requires a grouped V4 comparative Decisions run",
+                raise IntegrityError(
+                    "published Decisions destination changed during publication"
                 )
-            provenance = project_comparative_provenance(
-                repository, manifest, output, max_companion_bytes=_ROWS_LIMIT
-            )
-            results_path = work / "results.jsonl"
-            count = write_results_jsonl(
-                results_path,
-                repository.iter_results(
-                    run_id, high_water_mark=provenance.result_high_water_mark
-                ),
-            )
-            with open_regular_file(results_path, max_bytes=_ROWS_LIMIT) as stream:
-                results = output.put_stream(
-                    iter(lambda: stream.read(65_536), b""), "application/x-ndjson"
-                )
-
-        output.put(seal, "application/json")
-        identity = output.put(canonical_bytes(provenance), "application/json")
-        output.publish_reference(
-            identity, f"decisions-provenance/{provenance.bundle_id}.json"
-        )
-        receipt = DecisionsHandoffV2(
-            run_id=run_id,
-            store_identity=store_identity,
-            source_manifest_sha256=run.manifest_sha256,
-            bundle_id=provenance.bundle_id,
-            provenance_manifest=identity,
-            result_high_water_mark=provenance.result_high_water_mark,
-            usage_high_water_mark=provenance.usage_high_water_mark,
-            event_high_water_mark=provenance.event_high_water_mark,
-            result_rows=count,
-            results=results,
-        )
-        _verify_comparative_cut(staging, receipt, seal, require_grouped=True)
-        report = _publish_receipt(root, staging, receipt)
-        _verified_bytes(
-            directory, "manifest.json", run.manifest_sha256, _METADATA_LIMIT
-        )
-        if not os.path.samestat(os.fstat(parent), destination.parent.stat()):
-            raise IntegrityError(
-                "Decisions destination parent changed during publication"
-            )
-        _publish_directory(staging, parent, destination.name)
+    except CheckpointedRegistryRequired as error:
+        raise LifecycleError("validation", str(error)) from None
+    except (OSError, IntegrityError):
+        if renamed:
+            assert report is not None
+            raise LifecycleError(
+                "execution",
+                "Decisions cut was renamed but durable publication could not be confirmed. "
+                f"Verify the destination with results open-decisions --handoff-sha256 {report.handoff_sha256}.",
+            ) from None
+        raise
     return _report(destination, receipt, report.handoff_sha256)
 
 
@@ -1221,6 +1295,10 @@ def open_decisions_handoff(
         raise IntegrityError("Decisions handoff receipt differs from the selected run")
     if destination is not None and type(receipt) is not DecisionsHandoffV2:
         raise IntegrityError("separate handoff requires a comparative V2 receipt")
+    if destination is not None:
+        _verified_bytes(
+            directory, _RECOVERY_REFERENCE, digest, _RECEIPT_LIMIT, length=len(raw)
+        )
     require_preparation_identity(root, run_id, receipt.store_identity)
     seal = _verified_bytes(
         source, "manifest.json", receipt.source_manifest_sha256, _METADATA_LIMIT

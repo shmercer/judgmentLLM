@@ -584,39 +584,56 @@ import sys
 from pathlib import Path
 
 source = Path(os.environ["CHECK_SOURCE"])
-publish = "publish-decisions" in sys.argv
+sqlite_uri = (source / "registry.sqlite3").as_uri() + "?mode=ro&immutable=1"
+allow_sqlite = os.environ.get("ALLOW_SQLITE") == "1"
 occupy = os.environ.get("OCCUPY_DESTINATION")
+fail_sync = os.environ.get("FAIL_DESTINATION_SYNC")
 
 def forbid(*args, **kwargs):
     os._exit(91)
 
 def audit(event, args):
     if event == "sqlite3.connect":
-        database = args[0]
-        if not publish or not database.endswith("?mode=ro") or ".decisions-cut-" not in database:
+        if not allow_sqlite or args[0] != sqlite_uri:
             forbid()
         if occupy:
             Path(occupy).mkdir()
     if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto"):
         forbid()
     if event == "open" and isinstance(args[0], str):
+        path = Path(args[0]).resolve()
         flags = args[2]
         if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
-            if Path(args[0]).resolve().is_relative_to(source):
+            if path.is_relative_to(source) or path.name.startswith("registry.sqlite3"):
                 forbid()
 
 sys.addaudithook(audit)
 from judgmentllm import _auth
 _auth._resolve_credentials = _auth._inspect_credentials = forbid
+
+if fail_sync:
+    destination = Path(fail_sync)
+    fsync = os.fsync
+    def checked_fsync(fd):
+        if destination.exists() and os.path.samestat(os.fstat(fd), destination.parent.stat()):
+            raise OSError("synthetic failure confirming destination durability")
+        fsync(fd)
+    os.fsync = checked_fsync
 """
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
 def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip(
+            "a privilege-bypassing process cannot exercise read-only source permissions"
+        )
     config, directory = _prepare(tmp_path, "minimal")
     store = tmp_path / "store"
+    with prepare_run(config, store=store, run_id="unrelated"):
+        pass
     output = tmp_path / "exports"
-    output.mkdir()
+    output.mkdir(mode=0o700)
     (tmp_path / "sitecustomize.py").write_text(_OFFLINE_HANDOFF_GUARD, encoding="utf-8")
     seal = sha256((directory / "manifest.json").read_bytes()).hexdigest()
 
@@ -627,19 +644,28 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
         source: Path = store,
         ok: bool = True,
         occupy: bool = False,
+        fail_sync: bool = False,
+        freeze: bool = True,
+        attest: bool = True,
+        allow_sqlite: bool = False,
     ) -> dict[str, Any]:
         before = snapshot(source)
         paths = [source, *source.rglob("*")]
         modes = [path.stat().st_mode for path in paths]
         try:
-            for path in reversed(paths):
-                path.chmod(0o500 if path.is_dir() else 0o400)
+            if freeze:
+                for path in reversed(paths):
+                    path.chmod(0o500 if path.is_dir() else 0o400)
+                assert not os.access(source, os.W_OK)
             before_entries = {
                 path: (path.stat().st_mtime_ns, path.stat().st_ctime_ns)
                 for path in paths
             }
-            if os.geteuid() != 0:
-                assert not os.access(source, os.W_OK)
+            quiescent = (
+                ("--source-quiescent",)
+                if attest and command == "publish-decisions"
+                else ()
+            )
             child = subprocess.run(
                 [
                     str(Path(sys.executable).with_name("judgmentllm")),
@@ -652,6 +678,7 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
                     "--destination",
                     str(destination),
                     "--json",
+                    *quiescent,
                     *options,
                 ],
                 cwd=tmp_path,
@@ -661,8 +688,10 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
                     "CHECK_SOURCE": str(source),
                     "PYTHONPATH": str(tmp_path),
                     "PYTHONDONTWRITEBYTECODE": "1",
+                    "ALLOW_SQLITE": str(int(allow_sqlite)),
                 }
-                | ({"OCCUPY_DESTINATION": str(destination)} if occupy else {}),
+                | ({"OCCUPY_DESTINATION": str(destination)} if occupy else {})
+                | ({"FAIL_DESTINATION_SYNC": str(destination)} if fail_sync else {}),
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -677,8 +706,9 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
                 for path, times in before_entries.items()
             )
         finally:
-            for path, mode in zip(paths, modes, strict=True):
-                path.chmod(mode)
+            if freeze:
+                for path, mode in zip(paths, modes, strict=True):
+                    path.chmod(mode)
         report = json.loads(child.stdout)
         if not ok:
             assert report["status"] == "error" and not report.get("artifacts")
@@ -688,11 +718,12 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
         name: str, mark: int, usage: int
     ) -> tuple[str, dict[str, Any], dict[str, Path]]:
         destination = output / name
-        report = call("publish-decisions", destination)
+        report = call("publish-decisions", destination, allow_sqlite=True)
         path = Path(report["artifacts"]["handoff"])
         digest = report["data"]["handoff_sha256"]
         assert path == destination / "objects" / digest[:2] / digest
         assert sha256(path.read_bytes()).hexdigest() == digest
+        assert (destination / "handoff.json").read_bytes() == path.read_bytes()
         receipt = json.loads(path.read_bytes())
         assert receipt["handoff_version"] == report["data"]["handoff_version"] == 2
         assert receipt["run_id"] == "001" and receipt["source_manifest_sha256"] == seal
@@ -738,16 +769,35 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
         } | {
             f"objects/{seal[:2]}/{seal}",
             f"decisions-provenance/{bundle['bundle_id']}.json",
+            "handoff.json",
         }
         assert destination.stat().st_mode & 0o077 == 0
         return digest, receipt, files
 
+    for attest, freeze in ((False, True), (True, False)):
+        blocked = call(
+            "publish-decisions",
+            output / "ineligible",
+            ok=False,
+            attest=attest,
+            freeze=freeze,
+        )
+        assert blocked["error"]["category"] == "validation"
+    assert not list(output.iterdir())
     zero, zero_receipt, zero_files = publish("zero", 0, 0)
     schedule = _check_schedule(zero_files)
-    # The crash leaves the committed result in WAL.
+    # An uncheckpointed crash cut is ineligible even on a permission-locked store.
     child = run_child(store, config, "after_result")
     assert child.returncode == 73, child.stderr
     assert (store / "registry.sqlite3-wal").stat().st_size > 0
+    blocked = call("publish-decisions", output / "uncheckpointed", ok=False)
+    assert blocked["error"]["category"] == "validation"
+    assert "no sidecars" in blocked["error"]["message"]
+    assert not (output / "uncheckpointed").exists()
+    # An operator closes the registry cleanly before handing it to publication.
+    with Repository(store):
+        pass
+    assert not (store / "registry.sqlite3-wal").exists()
     partial, partial_receipt, partial_files = publish("partial", 2, 1)
     child = run_child(store, config)
     assert child.returncode == 0, child.stderr
@@ -807,7 +857,7 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
     raw = fixed.read_bytes()
     fixed.unlink()
     try:
-        call("publish-decisions", output / "unsealed", ok=False)
+        call("publish-decisions", output / "unsealed", ok=False, allow_sqlite=True)
         call(
             "open-decisions", output / "partial", "--handoff-sha256", partial, ok=False
         )
@@ -829,24 +879,62 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
         call("publish-decisions", destination, ok=False)
     assert not list(empty.iterdir())
     race = output / "race"
-    failure = call("publish-decisions", race, occupy=True, ok=False)
+    failure = call("publish-decisions", race, occupy=True, ok=False, allow_sqlite=True)
     assert failure["error"]["category"] == "validation"
     assert race.is_dir() and not list(race.iterdir())
     race.rmdir()
+    blocked_parent = output / "without-sync-handle"
+    blocked_parent.mkdir(mode=0o300)
+    try:
+        call("publish-decisions", blocked_parent / "cut", ok=False)
+    finally:
+        blocked_parent.chmod(0o700)
+    assert not list(blocked_parent.iterdir())
+    blocked_parent.rmdir()
     assert snapshot(output) == before
+
+    uncertain = output / "uncertain"
+    failure = call(
+        "publish-decisions", uncertain, fail_sync=True, ok=False, allow_sqlite=True
+    )
+    digest = sha256((uncertain / "handoff.json").read_bytes()).hexdigest()
+    assert failure["error"]["category"] == "execution"
+    assert digest in failure["error"]["message"]
+    recovered = call("open-decisions", uncertain, "--handoff-sha256", digest)
+    assert recovered["data"]["handoff_sha256"] == digest
+    call("publish-decisions", uncertain, ok=False)
     assert set(output.iterdir()) == {
-        output / name for name in ("zero", "partial", "complete", "empty")
+        output / name for name in ("zero", "partial", "complete", "empty", "uncertain")
     }
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
 def test_separate_comparative_handoff_requires_grouping(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip(
+            "a privilege-bypassing process cannot exercise read-only source permissions"
+        )
     store = tmp_path / "store"
     with prepare_run(pair_spec(tmp_path, maximum=None), store=store, run_id="001"):
         pass
     before = snapshot(store)
     destination = tmp_path / "outside"
-    reply = _console(tmp_path, *_PUBLISH, "--destination", str(destination), ok=False)
+    database = store / "registry.sqlite3"
+    root_mode, database_mode = store.stat().st_mode, database.stat().st_mode
+    try:
+        store.chmod(0o500)
+        database.chmod(0o400)
+        reply = _console(
+            tmp_path,
+            *_PUBLISH,
+            "--destination",
+            str(destination),
+            "--source-quiescent",
+            ok=False,
+        )
+    finally:
+        store.chmod(root_mode)
+        database.chmod(database_mode)
     assert reply["error"]["category"] == "unsupported_capability"
     assert not destination.exists()
     assert snapshot(store) == before

@@ -451,13 +451,13 @@ For a separate grouped comparative publication, that directory is the explicit
 destination. It holds the same V2 receipt and V5 files, canonical results and
 the sealed executable manifest object. Publication also retains the V5 named
 reference there. It binds the original run, store generation and registered seal,
-and projects the original schedule, provenance and canonical results from the
-same private registry snapshot. Temporary registry files stay private and are
-discarded. The cut contains only the committed handoff files and seal, which
-may include source paths and assessment metadata. The execution database,
-source snapshots, prompts, payloads, raw responses and credentials are excluded
-from the destination. Reopen verifies the original store generation and
-retained seal and the named cut at the destination without querying a registry.
+and projects the original schedule, provenance and canonical results from one
+read transaction on the quiescent, checkpointed registry. The private staging
+directory contains only derived files for the selected run. The published
+directory includes a `handoff.json` reference to the same V2 receipt bytes for
+recovery if the reply is lost. The seal and derived files may include source
+paths and assessment metadata. Reopen verifies the original store generation,
+retained seal and named cut without querying a registry.
 [CLI commands](cli-spec.md#grouped-decisions-result-handoff)
 
 ## Gemini Decisions rubric result handoff v3
