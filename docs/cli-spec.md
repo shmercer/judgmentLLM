@@ -1631,8 +1631,8 @@ winners, and per-member usage. A partial cut retains its original watermark.
 ## Original Anthropic Batch create proof
 
 Use the original run ID, store and preparation seal for an ordinary Haiku or
-Sonnet rubric or bounded native comparative batch. Save `data.acceptance` and `data.create_proof_sha256` when
-`data.state` is `accepted`.
+Sonnet rubric or bounded native comparative batch. Save `data.acceptance` and
+`data.create_proof_sha256` when `data.state` is `accepted`.
 
 ```bash
 judgmentllm batch create-proof --run ID --store STORE --manifest-sha256 SEAL --json

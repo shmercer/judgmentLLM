@@ -13,7 +13,16 @@ from test_anthropic_batch_controls import direct_config
 from test_anthropic_comparative_batch_cli import MECHANISM, study_spec
 from test_anthropic_haiku_keyring import ITEM, KEY, TRAIT
 from test_anthropic_ordinary_haiku_batch import ordinary
-from test_anthropic_study_batch_cli import BATCH, HAIKU, ROOT, SONNET, cli, store_bytes
+from test_anthropic_study_batch_cli import (
+    BATCH,
+    HAIKU,
+    ROOT,
+    SONNET,
+    assert_collection_session_mismatch,
+    cli,
+    read_create_proof,
+    store_bytes,
+)
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_responses_batch_study import PACKAGE, companion, records
 from test_openai_responses_batch_study import archived_previews as archived_previews
@@ -56,48 +65,6 @@ def prepare_case(
         scope,
         Path(prepared["artifacts"]["manifest"]),
     )
-
-
-def read_create_proof(
-    root: Path, scope: tuple[str, ...], seal: str, *args: str
-) -> dict[str, Any]:
-    before = store_bytes(root)
-    envelope = cli(
-        root,
-        "batch",
-        "create-proof",
-        *scope,
-        "--manifest-sha256",
-        seal,
-        *args,
-        mode="closed",
-        fault="forbid_ordinary_auth",
-    )
-    assert store_bytes(root) == before
-    assert envelope["run_id"] == "001"
-    assert envelope["data"]["proof_version"] == 1
-    return envelope["data"]
-
-
-def assert_collection_session_mismatch(
-    root: Path, scope: tuple[str, ...], action: str, commitment: str, fault: str
-) -> None:
-    error = ordinary(
-        root,
-        "batch",
-        action,
-        *scope,
-        "--expected-create-proof-sha256",
-        commitment,
-        fault=fault,
-        code=2,
-    )["error"]
-    assert (
-        error["category"] == "validation" and "proof does not match" in error["message"]
-    )
-    assert (root / "drift-create-proof-job").read_text(encoding="utf-8") == action
-    with ReadOnlyRepository(root / "store", preserve_files=True) as repository:
-        assert repository.get_owner("001") is None
 
 
 @pytest.fixture(scope="module", params=["grouped", "independent"])
@@ -336,10 +303,23 @@ def test_ordinary_sonnet_rejects_unsupported_scope_before_dispatch(
         spec["prompt"].update(structured_output="text", native_mechanism=None)
     if scope_kind == "other_model":
         spec["model"] = "claude-sonnet-4-6"
-    service, scope, _ = prepare_case(tmp_path, spec)
+    service, scope, manifest = prepare_case(tmp_path, spec)
     before = store_bytes(tmp_path)
     for args in (("submit", *scope), ("collect", *scope, "--wait")):
         error = cli(tmp_path, "batch", *args, mode="closed", code=2)["error"]
+        assert error["category"] == "unsupported_capability"
+    if scope_kind == "over_cap_comparative":
+        error = cli(
+            tmp_path,
+            "batch",
+            "create-proof",
+            *scope,
+            "--manifest-sha256",
+            hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            mode="closed",
+            fault="forbid_ordinary_auth",
+            code=2,
+        )["error"]
         assert error["category"] == "unsupported_capability"
     assert service.events() == [] and store_bytes(tmp_path) == before
 

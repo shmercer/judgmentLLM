@@ -12,7 +12,15 @@ import pytest
 from test_anthropic_comparative_batch_cli import CJ, expected_wire, study_spec
 from test_anthropic_ordinary_haiku_batch import ordinary
 from test_anthropic_ordinary_sonnet_batch import prepare_case
-from test_anthropic_study_batch_cli import BATCH, HAIKU, SONNET, cli, store_bytes
+from test_anthropic_study_batch_cli import (
+    BATCH,
+    HAIKU,
+    SONNET,
+    assert_collection_session_mismatch,
+    cli,
+    read_create_proof,
+    store_bytes,
+)
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_responses_batch_study import archived_previews as archived_previews
 from test_openai_responses_batch_study import companion, records
@@ -111,18 +119,40 @@ def comparative_lifecycle(
         root, "batch", "submit", *scope, fault="after_ordinary_create_binding", code=77
     )
     assert service.events() == [("POST", BATCH)]
-    returned = cli(root, "batch", "submit", *scope, mode="closed")["data"]
-    receipt = returned["create_receipt"]
-    assert returned["source_manifest_sha256"] == seal
+    proof = read_create_proof(root, scope, seal)
+    assert proof["state"] == "accepted"
+    acceptance = proof["acceptance"]
+    receipt = acceptance["create_receipt"]
     assert (
         receipt["outcome"] == "accepted"
         and receipt["created_at"] < receipt["expires_at"]
     )
+    assert acceptance["source_manifest_sha256"] == seal
+    assert {link["shard_id"] for link in links} == {acceptance["shard_id"]}
+    assert acceptance["submission_id"] == receipt["instance_id"]
+    commitment = proof["create_proof_sha256"]
+    proof_options = ("--expected-create-proof-sha256", commitment)
     receipt_path = (
         manifest.parent / "batch/operations" / (receipt["instance_id"] + ".json")
     )
-    receipt_bytes = receipt_path.read_bytes()
-    assert json.loads(receipt_bytes) == receipt
+    assert not receipt_path.exists()
+    wrong_proof = ("--expected-create-proof-sha256", "0" * 64)
+    assert read_create_proof(root, scope, seal, *wrong_proof)["state"] == "mismatch"
+    cli(
+        root,
+        "batch",
+        "collect",
+        *scope,
+        *wrong_proof,
+        mode="ordinary",
+        fault="forbid_ordinary_auth",
+        code=2,
+    )
+    assert_collection_session_mismatch(
+        root, scope, "collect", commitment, "drift_unprojected_receipt"
+    )
+    assert not receipt_path.exists()
+    assert read_create_proof(root, scope, seal, *proof_options) == proof
 
     expected = expected_wire(archived_previews[1], model, schedule, links)
     if effort is not None:
@@ -136,15 +166,37 @@ def comparative_lifecycle(
     cli(root, "batch", "status", *scope, "--refresh", mode="ordinary-replaced", code=2)
     assert service.events() == [("POST", BATCH)] and store_bytes(root) == before
 
-    ordinary(root, "batch", "status", *scope, "--refresh")
     requests = json.loads(expected)["requests"]
     repeat, reverse, _ = service.result_rows(1, requests, False)
     reverse["result"]["message"]["content"][0]["text"] = '{"winner_id":"essay_02"}'
     service.set("wire_overrides", {"1": json.dumps(reverse)})
     partial = ordinary(
-        root, "batch", "collect", *scope, "--wait", "--max-result-rows", "1", code=3
+        root,
+        "batch",
+        "collect",
+        *scope,
+        *proof_options,
+        "--wait",
+        "--max-result-rows",
+        "1",
+        code=3,
     )
     assert partial["data"]["batch"]["missing_members"] == 2
+    assert partial["data"]["create_proof_sha256"] == commitment
+    receipt_bytes = receipt_path.read_bytes()
+    assert json.loads(receipt_bytes) == receipt
+    traffic = service.events()
+    returned = cli(root, "batch", "submit", *scope, mode="closed")["data"]
+    assert (
+        returned["create_receipt"] == receipt
+        and returned["source_manifest_sha256"] == seal
+    )
+    for action in ("collect", "resume"):
+        assert_collection_session_mismatch(
+            root, scope, action, commitment, "drift_create_proof_job"
+        )
+    assert service.events() == traffic
+    assert read_create_proof(root, scope, seal, *proof_options) == proof
     checkpoint = audit(root, scope)
     partial_path = companion(checkpoint, "results.jsonl")
     partial_bytes = partial_path.read_bytes()
@@ -177,7 +229,16 @@ def comparative_lifecycle(
         assert ahead.read_bytes() == ahead_bytes
         service.set("interrupt_result_job", None)
 
-    assert ordinary(root, "batch", "resume", *scope)["run_status"] == "completed"
+    settled = ordinary(root, "batch", "resume", *scope, *proof_options)
+    assert settled["run_status"] == "completed"
+    assert settled["data"]["create_proof_sha256"] == commitment
+    assert read_create_proof(root, scope, seal, *proof_options) == proof
+    (root / "create-proof.json").write_text(
+        json.dumps(
+            {"proof": proof, "partial": partial["data"], "settled": settled["data"]}
+        ),
+        encoding="utf-8",
+    )
     report = audit(root, scope)
     crosswalk = verify_cut(root, scope, report, reader)
     assert records(crosswalk) == links
@@ -242,7 +303,8 @@ def comparative_lifecycle(
         job,
         job + "/results",
     }
-    ordinary(root, "batch", "resume", *scope)
+    replay_status = ordinary(root, "batch", "resume", *scope)
+    assert "create_proof_sha256" not in replay_status["data"]
     replay = audit(root, scope)
     assert records(companion(replay, "members.jsonl")) == members
     assert records(companion(replay, "results.jsonl")) == rows
@@ -312,9 +374,28 @@ def test_ordinary_comparative_withholds_bad_binding(
     assert service.events() == traffic
 
 
-def test_ordinary_comparative_lost_ack_never_resends(tmp_path: Path) -> None:
-    service, scope, manifest, _ = comparative_case(tmp_path, HAIKU)
+@pytest.mark.parametrize("model", [HAIKU, SONNET])
+def test_ordinary_comparative_lost_ack_never_resends(
+    tmp_path: Path, model: str
+) -> None:
+    service, scope, manifest, _ = comparative_case(tmp_path, model)
     ordinary(tmp_path, "batch", "submit", *scope, fault="lost_ack", code=3)
+    proof = read_create_proof(
+        tmp_path, scope, hashlib.sha256(manifest.read_bytes()).hexdigest()
+    )
+    assert proof["state"] == "unresolved"
+    assert proof["acceptance"] is None and proof["create_proof_sha256"] is None
+    cli(
+        tmp_path,
+        "batch",
+        "resume",
+        *scope,
+        "--expected-create-proof-sha256",
+        "0" * 64,
+        mode="ordinary",
+        fault="forbid_ordinary_auth",
+        code=2,
+    )
     for action, options in (("submit", ()), ("status", ("--refresh",)), ("resume", ())):
         unresolved = cli(
             tmp_path, "batch", action, *scope, *options, mode="closed", code=3
@@ -351,6 +432,19 @@ idx <- match(links$attempt_id, canonical$attempt_id)
 csv <- csv[match(links$attempt_id, csv$attempt_id), ]
 member_idx <- match(links$member_key, members$preparation$member_key)
 usage <- members$evidence$usage[member_idx, ]
+saved <- jsonlite::fromJSON(args[5], simplifyVector = FALSE)
+ops <- lapply(readLines(args[6], warn = FALSE), jsonlite::fromJSON, simplifyVector = FALSE)
+proof <- saved$proof
+identity <- proof$acceptance
+receipt_fields <- function(receipt) receipt[sort(names(receipt))]
+stopifnot(length(ops) == 1L, proof$proof_version == 1L, identical(proof$state, "accepted"),
+          identical(identity$run_id, "001"),
+          identical(unique(canonical$manifest_sha256), identity$source_manifest_sha256),
+          identical(unique(links$shard_id), identity$shard_id),
+          identical(ops[[1]]$intent$instance_id, identity$submission_id),
+          identical(receipt_fields(ops[[1]]$receipt), receipt_fields(identity$create_receipt)),
+          identical(saved$partial$create_proof_sha256, proof$create_proof_sha256),
+          identical(saved$settled$create_proof_sha256, proof$create_proof_sha256))
 stopifnot(nrow(links) == 3, nrow(canonical) == 3, nrow(csv) == 3, nrow(members) == 3,
           all(csv$run_id == "001"), links$pair_uid[3] == "0001",
           identical(links$pair_uid, csv$pair_uid),
@@ -387,6 +481,8 @@ if (requireNamespace("pairwiseLLM", quietly = TRUE)) {
             str(companion(report, "results.jsonl")),
             str(companion(report, "results_r.csv")),
             str(companion(report, "members.jsonl")),
+            str(root / "create-proof.json"),
+            str(companion(report, "operations.jsonl")),
         ],
         cwd=root,
         capture_output=True,

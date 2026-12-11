@@ -1104,8 +1104,10 @@ and confidence, and unsuccessful attempts with missing scores.
 The ordinary public comparative fixture uses separate CLI processes on
 both exact Messages models with a configured synthetic key. With a
 non-editable wheel, it pins the installed reader and reopens named partial
-and final cuts with `batch result-cut`. R/jsonlite joins the verified
-crosswalk, canonical JSONL, R CSV and member usage by their original IDs.
+and final cuts with `batch result-cut`. The fixture saves the offline create
+proof before projection and binds collection and resume to its commitment.
+R/jsonlite checks the echoed commitment and original receipt, then joins the
+verified crosswalk, canonical JSONL, R CSV and member usage by their original IDs.
 The R CSV supplies presented `ID1` and `ID2` and the observed `better_id`
 for `pairwiseLLM::build_bt_data()`. Keep the cut and crosswalk alongside
 that derived table. Installed public R adoption and live qualification
