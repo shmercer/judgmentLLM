@@ -1,5 +1,6 @@
 """Ordinary public Messages Batch on the archived #39 comparative criterion."""
 
+import csv
 import hashlib
 import json
 import os
@@ -25,7 +26,11 @@ from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_responses_batch_study import archived_previews as archived_previews
 from test_openai_responses_batch_study import companion, records
 
+from judgmentllm.evidence.usage import ReportedUsageInput
 from scripts.anthropic_batch_fixture import Service
+
+THINKING_MARKER = "synthetic-screened-haiku-thinking"
+SIGNATURE_MARKER = "synthetic-screened-haiku-signature"
 
 
 def comparative_case(
@@ -61,38 +66,103 @@ def audit(root: Path, scope: tuple[str, ...]) -> dict[str, Any]:
     return cli(root, "results", "provenance", *scope, mode="closed")["data"]
 
 
+def artifact_bytes(path: Path, identity: dict[str, Any]) -> bytes:
+    raw = path.read_bytes()
+    assert len(raw) == identity["byte_length"]
+    assert hashlib.sha256(raw).hexdigest() == identity["sha256"]
+    return raw
+
+
 def verify_cut(
-    root: Path, scope: tuple[str, ...], report: dict[str, Any], reader: str | None
+    root: Path,
+    scope: tuple[str, ...],
+    report: dict[str, Any],
+    reader: dict[str, Any] | None,
+    seal: str,
 ) -> Path:
-    bundle = report["manifest"]["bundle_id"]
+    manifest = report["manifest"]
+    bundle = manifest["bundle_id"]
     selection = (*scope, "--bundle-id", bundle)
     crosswalk = cli(root, "batch", "crosswalk", *selection, "--file", mode="closed")
+    path = Path(crosswalk["artifacts"]["crosswalk"])
+    descriptor = crosswalk["data"]
+    manifest_path = Path(report["manifest_path"])
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    assert json.loads(manifest_bytes) == manifest
+    assert descriptor["source_manifest_sha256"] == seal
+    assert descriptor["audit"] == {
+        "schema_version": 1,
+        "bundle_id": bundle,
+        "manifest_sha256": manifest_sha,
+        "cut": manifest["cut"],
+    }
+    assert (
+        len(artifact_bytes(path, descriptor["file"]).splitlines())
+        == descriptor["row_count"]
+    )
+    for file in manifest["files"]:
+        artifact_bytes(companion(report, file["name"]), file["artifact"])
     if reader is None:
         # The named result verifier requires wheel metadata. The editable
         # development lane still exercises collection and the audit export.
-        return Path(crosswalk["artifacts"]["crosswalk"])
-    manifest_path = Path(report["manifest_path"])
-    manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        return path
+    assert (
+        manifest["schema_version"]
+        in reader["named_batch_audit_verification"]["audit_schema_versions"]
+    )
+    before = store_bytes(root)
     verified = cli(
         root,
         "batch",
         "result-cut",
         *selection,
         "--reader-sha256",
-        reader,
+        reader["package_payload_sha256"],
         "--audit-manifest-sha256",
         manifest_sha,
         mode="closed",
     )
-    assert {
-        field: verified["data"]["crosswalk"][field] for field in crosswalk["data"]
-    } == crosswalk["data"]
-    assert verified["artifacts"]["crosswalk"] == crosswalk["artifacts"]["crosswalk"]
-    assert verified["data"]["audit_manifest"] == report["manifest"]
-    assert verified["data"]["reader"]["package_payload_sha256"] == reader
-    path = root / f"verified-{bundle}.json"
-    path.write_text(json.dumps(verified), encoding="utf-8")
-    return Path(verified["artifacts"]["crosswalk"])
+    assert verified["run_id"] == manifest["run_id"] == "001"
+    assert verified["run_status"] is None and verified["error"] is None
+    assert verified["data"]["result_cut_version"] == 1
+    assert verified["data"]["crosswalk"] == descriptor | {
+        "schema_version": 1,
+        "run_id": "001",
+        "artifacts": crosswalk["artifacts"],
+    }
+    assert verified["artifacts"]["crosswalk"] == str(path)
+    assert verified["artifacts"]["audit_manifest"] == str(manifest_path)
+    assert verified["data"]["audit_manifest"] == manifest
+    assert verified["data"]["reader"] == reader
+    assert store_bytes(root) == before
+    (root / f"verified-{bundle}.json").write_text(
+        json.dumps(verified), encoding="utf-8"
+    )
+    return path
+
+
+def assert_screened_haiku_row(
+    run: Path, evidence: dict[str, Any], wire: dict[str, Any]
+) -> None:
+    message = wire["result"]["message"]
+    usage = evidence["usage"]
+    assert evidence["disposition"] == "redacted" and evidence["original"] is None
+    retained = evidence["retained"]
+    expected = {
+        "schema_version": 1,
+        "record_type": "screened_anthropic_batch_row_v1",
+        "custom_id": wire["custom_id"],
+        "provider_result": "succeeded",
+        "kind": "response",
+        "assessment_text": message["content"][0]["text"],
+        "usage": {field: usage[field] for field in ReportedUsageInput.model_fields},
+        "remote_response_id": message["id"],
+        "reported_model": HAIKU,
+        "provider_outcome": "completed",
+    }
+    raw = artifact_bytes(run / retained["relative_path"], retained)
+    assert raw == json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()
 
 
 @pytest.fixture(scope="module", params=[(HAIKU, "medium"), (SONNET, None)])
@@ -109,9 +179,8 @@ def comparative_lifecycle(
     links = cli(root, "batch", "crosswalk", *scope, mode="closed")["data"]["rows"]
     reader = None
     if os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON"):
-        reader = cli(root, "installed-identity", mode="closed")["data"][
-            "package_payload_sha256"
-        ]
+        reader = cli(root, "installed-identity", mode="closed")["data"]
+        assert reader["installed_identity_version"] == 1
     for identity in ("pair_uid", "task_id", "request_uid", "attempt_id", "member_key"):
         assert len({link[identity] for link in links}) == len(schedule)
 
@@ -167,9 +236,28 @@ def comparative_lifecycle(
     assert service.events() == [("POST", BATCH)] and store_bytes(root) == before
 
     requests = json.loads(expected)["requests"]
-    repeat, reverse, _ = service.result_rows(1, requests, False)
+    wire_rows = service.result_rows(1, requests, False)
+    repeat, reverse, _ = wire_rows
     reverse["result"]["message"]["content"][0]["text"] = '{"winner_id":"essay_02"}'
-    service.set("wire_overrides", {"1": json.dumps(reverse)})
+    overrides = {"1": json.dumps(reverse)}
+    if model == HAIKU:
+        for position, wire in enumerate(wire_rows):
+            message = wire["result"]["message"]
+            index = len(wire_rows) - position - 1
+            message["id"] = f"msg_synthetic_screened_{index}"
+            message["usage"] = {
+                "input_tokens": 7 + index,
+                "output_tokens": 3 + 2 * index,
+            }
+            message["content"].append(
+                {
+                    "type": "thinking",
+                    "thinking": THINKING_MARKER,
+                    "signature": SIGNATURE_MARKER,
+                }
+            )
+            overrides[str(position)] = json.dumps(wire)
+    service.set("wire_overrides", overrides)
     partial = ordinary(
         root,
         "batch",
@@ -201,20 +289,25 @@ def comparative_lifecycle(
     partial_path = companion(checkpoint, "results.jsonl")
     partial_bytes = partial_path.read_bytes()
     assert [row["pair_uid"] for row in records(partial_path)] == ["0001"]
-    assert [
-        row["preparation"]["member_key"]
+    (partial_member,) = [
+        row
         for row in records(companion(checkpoint, "members.jsonl"))
         if row["evidence"] is not None
-    ] == [repeat["custom_id"]]
-    assert records(verify_cut(root, scope, checkpoint, reader)) == links
+    ]
+    assert partial_member["preparation"]["member_key"] == repeat["custom_id"]
+    assert records(verify_cut(root, scope, checkpoint, reader, seal)) == links
 
+    ahead_evidence = None
     if model == HAIKU:
+        assert_screened_haiku_row(manifest.parent, partial_member["evidence"], repeat)
         ordinary(
             root, "batch", "resume", *scope, fault="after_batch_member_receipt", code=77
         )
         ahead = manifest.parent / "batch/members" / (reverse["custom_id"] + ".json")
         ahead_bytes = ahead.read_bytes()
-        assert json.loads(ahead_bytes)["source_position"] == 1
+        ahead_evidence = json.loads(ahead_bytes)
+        assert ahead_evidence["source_position"] == 1
+        assert_screened_haiku_row(manifest.parent, ahead_evidence, reverse)
         service.set("interrupt_result_job", 1)
         ordinary(root, "batch", "resume", *scope, code=3)
         interrupted = audit(root, scope)
@@ -240,13 +333,23 @@ def comparative_lifecycle(
         encoding="utf-8",
     )
     report = audit(root, scope)
-    crosswalk = verify_cut(root, scope, report, reader)
+    crosswalk = verify_cut(root, scope, report, reader, seal)
     assert records(crosswalk) == links
+    assert report["manifest"]["bundle_id"] != checkpoint["manifest"]["bundle_id"]
+    assert verify_cut(root, scope, checkpoint, reader, seal) == crosswalk
     rows = records(companion(report, "results.jsonl"))
     members = records(companion(report, "members.jsonl"))
     by_attempt = {row["attempt_id"]: row for row in rows}
     by_key = {row["preparation"]["member_key"]: row["evidence"] for row in members}
+    assert by_key[repeat["custom_id"]] == partial_member["evidence"]
+    if ahead_evidence is not None:
+        assert by_key[reverse["custom_id"]] == ahead_evidence
+    with companion(report, "results_r.csv").open(
+        newline="", encoding="utf-8"
+    ) as source:
+        csv_by_attempt = {row["attempt_id"]: row for row in csv.DictReader(source)}
     assert len(rows) == len(by_attempt) == len(members) == len(by_key) == 3
+    assert csv_by_attempt.keys() == by_attempt.keys()
     for index, link in enumerate(links):
         row = by_attempt[link["attempt_id"]]
         for field in (
@@ -275,22 +378,36 @@ def comparative_lifecycle(
         )
         assert row["status"] == "complete" and row["tie"] is False
         assert row["winner_id"] == link["presented_order"][int(index == 1)]
+        csv_row = csv_by_attempt[link["attempt_id"]]
+        assert [csv_row["ID1"], csv_row["ID2"]] == link["presented_order"]
+        assert csv_row["better_id"] == row["winner_id"]
+        assert csv_row["result"] == ("0" if index == 1 else "1")
         assert all(
             row[field] is None
             for field in ("p_left", "p_right", "p_tie", "confidence", "explanation")
         )
         evidence = by_key[link["member_key"]]
-        assert evidence["identity"]["attempt_id"] == link["attempt_id"]
         usage = evidence["usage"]
-        assert (usage["remote_response_id"], usage["reported_model"]) == (
-            f"msg_{index}",
-            model,
-        )
+        identity = evidence["identity"]
+        assert {field: usage[field] for field in identity} == identity
         assert (
-            usage["input_tokens"],
-            usage["output_tokens"],
-            usage["total_tokens"],
-        ) == (7, 3, None)
+            identity["run_id"],
+            identity["request_uid"],
+            identity["attempt_id"],
+            identity["submission_id"],
+        ) == ("001", link["request_uid"], link["attempt_id"], receipt["instance_id"])
+        wire = wire_rows[-1 - index]
+        assert usage["remote_response_id"] == wire["result"]["message"]["id"]
+        assert usage["reported_model"] == model
+        counters = (7 + index, 3 + 2 * index) if model == HAIKU else (7, 3)
+        assert (usage["input_tokens"], usage["output_tokens"]) == counters
+        assert all(
+            usage[field] is None
+            for field in ("total_tokens", "reasoning_tokens", "reported_cost")
+        )
+        if model == HAIKU:
+            assert evidence["source_position"] == len(wire_rows) - index - 1
+            assert_screened_haiku_row(manifest.parent, evidence, wire)
     assert len({row["identity"]["observation_id"] for row in by_key.values()}) == 3
     assert by_attempt[links[1]["attempt_id"]]["is_reversal"] is True
     assert by_attempt[links[2]["attempt_id"]]["repetition_index"] == 1
@@ -317,6 +434,9 @@ def comparative_lifecycle(
     for raw in store_bytes(root).values():
         assert b"synthetic-anthropic-carrier-alpha-key" not in raw
         assert b"synthetic-anthropic-replaced-key" not in raw
+        assert (
+            THINKING_MARKER.encode() not in raw and SIGNATURE_MARKER.encode() not in raw
+        )
     return root, report, crosswalk
 
 
@@ -432,6 +552,7 @@ idx <- match(links$attempt_id, canonical$attempt_id)
 csv <- csv[match(links$attempt_id, csv$attempt_id), ]
 member_idx <- match(links$member_key, members$preparation$member_key)
 usage <- members$evidence$usage[member_idx, ]
+haiku <- all(canonical$model == "claude-haiku-5-5")
 saved <- jsonlite::fromJSON(args[5], simplifyVector = FALSE)
 ops <- lapply(readLines(args[6], warn = FALSE), jsonlite::fromJSON, simplifyVector = FALSE)
 proof <- saved$proof
@@ -460,8 +581,14 @@ stopifnot(nrow(links) == 3, nrow(canonical) == 3, nrow(csv) == 3, nrow(members) 
           all(is.na(csv$p_left)), all(is.na(csv$p_right)), all(is.na(csv$p_tie)),
           all(is.na(csv$p_first)), all(is.na(csv$p_second)), all(is.na(csv$confidence)),
           identical(usage$reported_model, canonical$model[idx]),
-          identical(usage$remote_response_id, paste0("msg_", 0:2)),
-          sum(usage$input_tokens) == 21, sum(usage$output_tokens) == 9,
+          identical(usage$remote_response_id, paste0(if (haiku) "msg_synthetic_screened_" else "msg_", 0:2)),
+          identical(usage$input_tokens, if (haiku) 7:9 else rep(7L, 3)),
+          identical(usage$output_tokens, if (haiku) c(3L, 5L, 7L) else rep(3L, 3)),
+          identical(usage$attempt_id, links$attempt_id),
+          identical(usage$request_uid, links$request_uid),
+          all(usage$submission_id == identity$submission_id),
+          identical(usage$observation_id, members$evidence$identity$observation_id[member_idx]),
+          length(unique(usage$observation_id)) == 3L,
           all(is.na(usage$total_tokens)), all(usage$invocation_kind == "native_batch"))
 if (requireNamespace("pairwiseLLM", quietly = TRUE)) {
   bt <- pairwiseLLM::build_bt_data(csv)

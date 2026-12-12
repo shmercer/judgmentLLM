@@ -715,8 +715,13 @@ cancel, scientific retry and frozen-snapshot execution are outside this scope.
 Collection uses the comparative model, member and Messages response-ID bindings
 described above. It retains the established usage and result evidence once
 per accepted physical member. Use a named audit and its file-backed crosswalk
-to verify a partial or settled result cut. Serving, account eligibility and
-billing still require separate qualification.
+to verify a partial or settled result cut. The installed offline Haiku fixture
+checks the byte identity of retained `screened_anthropic_batch_row_v1` records,
+the exact binary outcomes in the R CSV, and the per-response usage joins before
+and after resume. Thinking blocks and signatures are omitted from screened
+records. The screened v1 shape omits `stop_reason`, keeping existing receipt
+and cursor hashes valid. Serving, account eligibility and billing still require
+separate qualification.
 [CLI lifecycle](cli-spec.md#ordinary-anthropic-comparative-messages-batch) ·
 [Installed CLI and R checks](../tests/test_anthropic_ordinary_comparative_batch.py)
 
