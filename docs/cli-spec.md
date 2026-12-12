@@ -1653,12 +1653,12 @@ judgmentllm batch resume --run ID --store STORE --json
 ```
 
 Save `data.create_receipt` and `data.source_manifest_sha256` from submit.
-On exit 3, resume the original run and job. If acceptance is uncertain
-and the acknowledgment was never committed, subsequent controls leave the
-create unresolved. The original credential is required for remote reads.
-Plain status and preparation crosswalks are offline. Use the
-[original create proof](#original-anthropic-batch-create-proof) to match an
-externally saved receipt before credentialed collection.
+If the submit reply is lost, use
+[`batch create-proof`](#original-anthropic-batch-create-proof) with the run ID,
+store and `data.source_manifest_sha256` saved at preparation. An accepted proof
+contains the original receipt in `data.acceptance.create_receipt`. Use the original job for any
+subsequent collection. Remote reads require the original credential. Plain
+status and preparation crosswalks are offline.
 
 Use `results provenance` to publish a named audit, then export its crosswalk
 with `batch crosswalk --file --bundle-id BUNDLE_ID`. Open that immutable cut
@@ -1680,12 +1680,16 @@ judgmentllm batch collect --run ID --store STORE --expected-create-proof-sha256 
 
 The read exits 0 with a versioned `accepted`, `unresolved` or `mismatch` state.
 It can verify a committed acknowledgment before acceptance appears in status,
-and works offline without credentials. The optional expected digest compares
-the accepted identity to a previously saved proof. Both `collect` (including
-`--wait`) and `resume` accept the same option. The collection session checks
-its job against the commitment before SDK checks, credential lookup or
-provider reads. A proof mismatch returns exit 2. A bound collection outcome
-echoes `data.create_proof_sha256` after checking the job it will use.
+and works offline without credentials or any changes to the run store. Only
+the `accepted` state carries a receipt and proof commitment. A missing
+acknowledgment stays unresolved, contradictory evidence yields a mismatch,
+and unavailable storage can cause a command error. The optional expected
+digest compares the accepted identity to a previously saved proof. Both
+`collect` (including `--wait`) and `resume` accept the same option. The
+collection session checks its job against the commitment before SDK checks,
+credential lookup or provider reads. A collection proof mismatch returns
+exit 2. A bound collection outcome echoes `data.create_proof_sha256` after
+checking the job it will use.
 Verify this echo before attaching a saved receipt to the outcome. A local
 interruption before the job check can return a partial outcome without an echo.
 

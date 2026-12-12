@@ -13,6 +13,7 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx2
+from pydantic import ValidationError
 
 import judgmentllm
 from judgmentllm import _auth, _gemini_batch_keyring, native_batch
@@ -29,6 +30,9 @@ from judgmentllm.execution._anthropic_batch_admission import (
 )
 from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.models import ArtifactIdentity
+from judgmentllm.persistence.native_batch import register
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.providers import anthropic_batch as anthropic_batch_provider
 from judgmentllm.providers.anthropic_batch import _CredentialGrant  # pyright: ignore[reportPrivateUsage]
@@ -117,11 +121,24 @@ class StudyClock(datetime):
 
 
 def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None:
-    if stage == fault:
+    if stage == fault or (
+        fault == "historical_named_receipt" and stage == "after_batch_operation_receipt"
+    ):
         os._exit(77)
     if fault == "expire_before_forward" and stage == "before_batch_forward":
         StudyClock.current = datetime.fromisoformat(service.get("study_expires_at"))
     checkpoint(session, stage, identity)
+
+
+def register_historical_binding(
+    repository: Repository, run_id: str, artifact: ArtifactIdentity
+) -> None:
+    # The older binding registered the digest, with the bytes kept by the named receipt.
+    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    try:
+        AnthropicBatchCreateReceiptV1.model_validate_json(store.read(artifact))
+    except ValidationError:
+        register(repository, run_id, artifact)
 
 
 def drift_wait_receipt(session: AnthropicBatchSession) -> None:
@@ -229,6 +246,10 @@ with ExitStack() as stack:
         patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
     )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if fault == "historical_named_receipt":
+        stack.enter_context(
+            patch.object(anthropic_batch, "register", register_historical_binding)
+        )
     if fault in (
         "forbid_ordinary_auth",
         "drift_create_proof_job",
@@ -243,6 +264,11 @@ with ExitStack() as stack:
             patch.object(anthropic_batch_provider, "require_sdk", forbidden)
         )
         stack.enter_context(patch.object(anthropic_batch_provider, "_sdk", forbidden))
+    if arguments[:2] == ["batch", "create-proof"]:
+        from judgmentllm import batch_cli
+
+        stack.enter_context(patch.object(batch_cli, "submit_batch", forbidden))
+        stack.enter_context(patch.object(native_batch, "submit_batch", forbidden))
     if fault == "drift_create_proof_job":
         stack.enter_context(
             patch.object(
