@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
@@ -28,7 +29,11 @@ from judgmentllm.decisions.records import (
 from judgmentllm.decisions.replay import DecisionsReplayMetadataV1
 from judgmentllm.decisions.transport import DecisionsCommitmentV1, decisions_request_uid
 from judgmentllm.evidence.usage import ProviderUsage
-from judgmentllm.lifecycle_models import DecisionsRejectionDiagnostic, DecisionsStatusV1
+from judgmentllm.lifecycle_models import (
+    DecisionsRejectionDiagnostic,
+    DecisionsStatusV1,
+    LifecycleError,
+)
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.bulk import (
@@ -37,6 +42,7 @@ from judgmentllm.persistence.bulk import (
     committed_reservations,
 )
 from judgmentllm.persistence.decisions_invocations import (
+    INVOCATION_RECEIPT_MAX_BYTES,
     DecisionsInvocationV1,
     DecisionsInvocationV2,
     DecisionsInvocationV3,
@@ -81,6 +87,7 @@ from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyrig
 from judgmentllm.preparation.decisions import (
     iter_initial_decisions_commitments,
     iter_sealed_presentations,
+    read_decisions_attempt_commitment,
 )
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV8,
@@ -474,12 +481,79 @@ def _verify_registered_receipt(
     artifacts.verify(artifact)
 
 
+def _committed_forwarding_registrations(
+    repository: Repository, artifacts: ArtifactStore, run_id: str
+) -> dict[str, int]:
+    # Legacy registrations have no receipt-specific media type or submission
+    # key. Classify verified execution JSON from this run's pinned registry.
+    # Payloads and raw responses already have their own committed roles.
+    registrations = repository.connection.execute(
+        """
+        SELECT a.sha256, a.byte_length, a.media_type, a.relative_path, e.event_seq
+          FROM artifacts a
+          JOIN events e ON e.run_id=a.run_id AND e.entity_id=a.sha256
+         WHERE a.run_id=?1 AND a.media_type='application/json'
+           AND e.kind='artifact_registered' AND e.entity_kind='artifact'
+           AND e.owner_token IS NOT NULL
+           AND a.sha256 NOT IN (
+               SELECT payload_sha256 FROM attempts
+                WHERE run_id=?1 AND payload_sha256 IS NOT NULL
+               UNION
+               SELECT raw_sha256 FROM observations
+                WHERE run_id=?1 AND raw_sha256 IS NOT NULL
+           )
+        """,
+        (run_id,),
+    )
+    by_submission: dict[str, int] = {}
+    for row in registrations:
+        artifact = ArtifactIdentity.model_validate(
+            {
+                key: row[key]
+                for key in ("sha256", "byte_length", "media_type", "relative_path")
+            }
+        )
+        raw = artifacts.read(artifact, max_bytes=INVOCATION_RECEIPT_MAX_BYTES)
+        if b'"invocation_evidence_version":' not in raw:
+            continue
+        try:
+            value: object = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise IntegrityError(
+                "registered Decisions forwarding metadata is invalid"
+            ) from None
+        if not isinstance(value, dict) or "invocation_evidence_version" not in value:
+            continue
+        identity = cast(dict[str, object], value).get("identity")
+        submission_id = (
+            cast(dict[str, object], identity).get("submission_id")
+            if isinstance(identity, dict)
+            else None
+        )
+        if not isinstance(submission_id, str) or submission_id in by_submission:
+            raise IntegrityError(
+                "invalid or duplicate committed Decisions forwarding fact"
+            )
+        fact = read_invocation(artifacts, submission_id)
+        if (
+            fact is None
+            or fact.identity.run_id != run_id
+            or canonical_bytes(fact) != raw
+        ):
+            raise IntegrityError(
+                "committed Decisions forwarding fact lacks its exact reference"
+            )
+        by_submission[submission_id] = row["event_seq"]
+    return by_submission
+
+
 def physical_rows(
     repository: Repository,
     manifest: ExecutableRunManifestV8,
     usage_high: int,
     *,
     event_cut: int | None = None,
+    require_retained_metadata: bool = False,
 ) -> Iterator[PhysicalProvenanceV1]:
     run_id = manifest.run_id
     artifacts = ArtifactStore(
@@ -501,7 +575,11 @@ def physical_rows(
         else None
     )
     for attempt in repository.iter_attempts(run_id):
-        commitment = read_transport_commitment(artifacts, attempt.attempt_id)
+        commitment = (
+            read_decisions_attempt_commitment(repository, artifacts, attempt)
+            if require_retained_metadata
+            else read_transport_commitment(artifacts, attempt.attempt_id)
+        )
         if (
             not isinstance(commitment, DecisionsCommitmentV1)
             or commitment.identity
@@ -526,7 +604,7 @@ def physical_rows(
         )
         fact = (
             read_invocation(artifacts, submission.submission_id)
-            if submission and submission.state == "uncertain"
+            if submission is not None and submission.state == "uncertain"
             else None
         )
         if fact is not None:
@@ -557,6 +635,15 @@ def physical_rows(
             if submission and submission.certainty == "accepted"
             else None
         )
+        if (
+            require_retained_metadata
+            and submission is not None
+            and submission.certainty == "accepted"
+            and ack is None
+        ):
+            raise IntegrityError(
+                "accepted Decisions submission lacks its retained acknowledgment"
+            )
         if ack is not None:
             assert submission is not None
             ack.verify_submission(submission)
@@ -1145,6 +1232,45 @@ def _decisions_cut(repository: Repository, run_id: str, version: int) -> _Decisi
     return _DecisionsCut(bundle_id, result_high, usage_high, event_high)
 
 
+def comparative_publication_cut(repository: Repository, run_id: str) -> _DecisionsCut:
+    """Admit a pinned cut only if its forwarding evidence fits the shared V5 projection."""
+    cut = _decisions_cut(repository, run_id, 5)
+    unresolved = repository.connection.execute(
+        """
+        SELECT s.submission_id, s.state FROM submissions s
+         WHERE s.run_id=? AND NOT EXISTS (
+             SELECT 1 FROM evidence_receipts e
+              WHERE e.run_id=s.run_id AND e.submission_id=s.submission_id
+         )
+        """,
+        (run_id,),
+    )
+    registrations = None
+    for submission_id, state in unresolved:
+        if registrations is None:
+            artifacts = ArtifactStore(
+                repository.run_directory(run_id), create=False, bounded_reads=True
+            )
+            registrations = _committed_forwarding_registrations(
+                repository, artifacts, run_id
+            )
+            if not registrations:
+                break
+        sequence = registrations.get(submission_id)
+        # V5 projects forwarding in the uncertain state. Registration alone
+        # does not advance its event mark or create a new bundle identity.
+        if sequence is not None and (state != "uncertain" or sequence > cut.event_high):
+            raise LifecycleError(
+                "execution",
+                "Separate Decisions publication cannot preserve the in-store V5 cut "
+                "while a committed forwarding receipt is outside its projection. "
+                "Check the local run with runs status, then retry publication after "
+                "normal run recovery reconciles the submission.",
+                retryable=True,
+            )
+    return cut
+
+
 def _project_provenance(
     repository: Repository,
     manifest: ExecutableRunManifestV8,
@@ -1154,6 +1280,7 @@ def _project_provenance(
     *,
     include_occurrences: bool,
     max_companion_bytes: int | None,
+    require_retained_metadata: bool = False,
     existing: DecisionsProvenanceReportV1 | DecisionsProvenanceReportV2 | None = None,
     fault: Callable[[str], None] | None = None,
 ) -> DecisionsProvenanceManifestV1:
@@ -1187,7 +1314,11 @@ def _project_provenance(
             )
             physical_writer.writerow(physical_columns)
             for physical in physical_rows(
-                repository, manifest, cut.usage_high, event_cut=cut.event_high
+                repository,
+                manifest,
+                cut.usage_high,
+                event_cut=cut.event_high,
+                require_retained_metadata=require_retained_metadata,
             ):
                 totals.add(physical)
                 physicals.write(canonical_bytes(physical) + b"\n")
@@ -1288,6 +1419,7 @@ def project_comparative_provenance(
     repository: Repository,
     manifest: ExecutableRunManifestV8,
     output: ArtifactStore,
+    cut: _DecisionsCut,
     *,
     max_companion_bytes: int,
 ) -> DecisionsProvenanceManifestV5:
@@ -1295,7 +1427,6 @@ def project_comparative_provenance(
     source = ArtifactStore(
         repository.run_directory(manifest.run_id), create=False, bounded_reads=True
     )
-    cut = _decisions_cut(repository, manifest.run_id, 5)
     bundle = _project_provenance(
         repository,
         manifest,
@@ -1304,6 +1435,7 @@ def project_comparative_provenance(
         cut,
         include_occurrences=True,
         max_companion_bytes=max_companion_bytes,
+        require_retained_metadata=True,
     )
     assert isinstance(bundle, DecisionsProvenanceManifestV5)
     return bundle

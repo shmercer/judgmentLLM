@@ -9,7 +9,9 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Generator, Iterator
+import time
+from collections.abc import Callable, Generator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -29,6 +31,7 @@ from judgmentllm.execution import execute_run
 from judgmentllm.execution.exports import export_run
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
+from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.presentations import iter_presentations
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import prepare_run
@@ -280,8 +283,15 @@ def test_fresh_comparative_handoff_checks_cached_companions(
         usage_high: int,
         *,
         event_cut: int | None = None,
+        require_retained_metadata: bool = False,
     ) -> Iterator[provenance.PhysicalProvenanceV1]:
-        rows = physical(repository, manifest, usage_high, event_cut=event_cut)
+        rows = physical(
+            repository,
+            manifest,
+            usage_high,
+            event_cut=event_cut,
+            require_retained_metadata=require_retained_metadata,
+        )
         yield next(rows).model_copy(update={"state": "resolved"})
         yield from rows
 
@@ -584,15 +594,19 @@ import sys
 from pathlib import Path
 
 source = Path(os.environ["CHECK_SOURCE"])
-sqlite_uri = (source / "registry.sqlite3").as_uri() + "?mode=ro&immutable=1"
+sqlite_uri = (source / "registry.sqlite3").as_uri() + "?mode=ro"
 allow_sqlite = os.environ.get("ALLOW_SQLITE") == "1"
 occupy = os.environ.get("OCCUPY_DESTINATION")
 fail_sync = os.environ.get("FAIL_DESTINATION_SYNC")
+gate = os.environ.get("PUBLICATION_GATE")
+deny_staging = os.environ.get("DENY_STAGING") == "1"
 
 def forbid(*args, **kwargs):
     os._exit(91)
 
 def audit(event, args):
+    if event == "os.mkdir" and deny_staging and Path(args[0]).name.startswith(".decisions-cut-"):
+        forbid()
     if event == "sqlite3.connect":
         if not allow_sqlite or args[0] != sqlite_uri:
             forbid()
@@ -603,6 +617,8 @@ def audit(event, args):
     if event == "open" and isinstance(args[0], str):
         path = Path(args[0]).resolve()
         flags = args[2]
+        if path.parent == source and path.name.startswith("registry.sqlite3"):
+            forbid()
         if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
             if path.is_relative_to(source) or path.name.startswith("registry.sqlite3"):
                 forbid()
@@ -610,6 +626,31 @@ def audit(event, args):
 sys.addaudithook(audit)
 from judgmentllm import _auth
 _auth._resolve_credentials = _auth._inspect_credentials = forbid
+
+if gate:
+    import time
+    from judgmentllm.decisions import handoff
+
+    project = handoff.project_comparative_provenance
+    def awaiting_projection(repository, *args, **kwargs):
+        assert repository.connection.in_transaction
+        assert repository.connection.execute("PRAGMA query_only").fetchone()[0] == 1
+        bundle = (
+            project(repository, *args, **kwargs)
+            if os.environ.get("PUBLICATION_AFTER_PROJECTION") == "1"
+            else None
+        )
+        Path(gate + ".ready").touch()
+        deadline = time.monotonic() + 12
+        release = Path(gate + ".release")
+        while not release.exists():
+            if time.monotonic() > deadline:
+                raise AssertionError("publication fixture was not released")
+            time.sleep(0.01)
+        if release.read_text() == "interrupt":
+            raise KeyboardInterrupt
+        return bundle if bundle is not None else project(repository, *args, **kwargs)
+    handoff.project_comparative_provenance = awaiting_projection
 
 if fail_sync:
     destination = Path(fail_sync)
@@ -620,6 +661,148 @@ if fail_sync:
         fsync(fd)
     os.fsync = checked_fsync
 """
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+@pytest.mark.parametrize(
+    "committed", [False, True], ids=["unregistered-file", "committed-forwarding"]
+)
+def test_installed_separate_publication_reads_committed_forwarding(
+    tmp_path: Path, committed: bool
+) -> None:
+    config, directory = _prepare(tmp_path, "minimal")
+    store = tmp_path / "store"
+    output = tmp_path / "exports"
+    output.mkdir(mode=0o700)
+    child = run_child(
+        store,
+        config,
+        "after_decisions_invocation_registration"
+        if committed
+        else "after_decisions_invocation_receipt",
+        "uncertain",
+    )
+    assert child.returncode == 73, child.stderr
+    (reference,) = (directory / "decisions-invocations").glob("*.json")
+    raw = reference.read_bytes()
+    fact = json.loads(raw)
+    digest = sha256(raw).hexdigest()
+    retained = directory / "objects" / digest[:2] / digest
+    assert retained.read_bytes() == raw
+    submission_id = fact["identity"]["submission_id"]
+    receiver = store / "receiver.jsonl"
+    sent = receiver.read_bytes()
+    assert len(sent.splitlines()) == 1
+    selected = snapshot(directory)
+
+    (tmp_path / "sitecustomize.py").write_text(_OFFLINE_HANDOFF_GUARD, encoding="utf-8")
+
+    def publish(name: str, *, ok: bool = True) -> dict[str, Any]:
+        child = subprocess.run(
+            [
+                str(Path(sys.executable).with_name("judgmentllm")),
+                *_PUBLISH,
+                "--store",
+                str(store),
+                "--destination",
+                str(output / name),
+                "--source-quiescent",
+                "--json",
+            ],
+            cwd=tmp_path,
+            env={
+                "HOME": str(tmp_path),
+                "CHECK_SOURCE": str(store),
+                "PYTHONPATH": str(tmp_path),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "ALLOW_SQLITE": "1",
+                "DENY_STAGING": str(int(not ok)),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert child.returncode != 91, "CLI crossed the source or staging boundary"
+        assert "Error in sitecustomize" not in child.stderr
+        assert (child.returncode == 0) is ok, (child.stdout, child.stderr)
+        response = json.loads(child.stdout)
+        if not ok:
+            assert not response.get("artifacts")
+        assert (output / name).exists() is ok
+        assert not list(output.glob(".decisions-cut-*"))
+        assert receiver.read_bytes() == sent
+        return response
+
+    def projected(name: str) -> dict[str, Any]:
+        report = publish(name)
+        receipt = json.loads(Path(report["artifacts"]["handoff"]).read_bytes())
+        assert (
+            receipt["result_high_water_mark"] == receipt["usage_high_water_mark"] == 0
+        )
+        files = (output / name).glob("decisions-provenance/*.json")
+        (bundle_path,) = files
+        manifest = json.loads(bundle_path.read_bytes())
+        physical = next(
+            file for file in manifest["files"] if file["name"] == "physical.jsonl"
+        )
+        (row,) = [
+            row
+            for row in _lines(output / name / physical["artifact"]["relative_path"])
+            if row["identity"]["submission_id"] == submission_id
+        ]
+        assert row["identity"] == fact["identity"]
+        assert row["state"] == "submitting"
+        return row
+
+    if not committed:
+        row = projected("unregistered")
+        assert row["invocation_evidence"] == "unknown"
+        assert row["usage_selection"] == "unavailable"
+        assert row["selected_usage"] is None
+        assert snapshot(directory) == selected
+        return
+
+    refusal = publish("ahead", ok=False)
+    assert refusal["error"]["category"] == "execution"
+
+    # Reacquiring and releasing the idle run advances its ordinary event
+    # mark without reconciling, sending, or changing the submission state.
+    with Repository(store) as repository:
+        with ExecutorOwnership(repository, "001"):
+            pass
+        assert repository.get_submission("001", submission_id).state == "submitting"
+        registration, event_cut = repository.connection.execute(
+            "SELECT max(CASE WHEN kind='artifact_registered' AND entity_id=? THEN event_seq END), "
+            "max(CASE WHEN kind!='artifact_registered' THEN event_seq END) "
+            "FROM events WHERE run_id=?",
+            (digest, "001"),
+        ).fetchone()
+        assert 0 < registration < event_cut
+    refusal = publish("divergent", ok=False)["error"]
+    assert refusal["category"] == "execution" and refusal["retryable"]
+    assert "in-store V5 cut" in refusal["message"]
+    assert "runs status" in refusal["message"]
+
+    for path in (reference, retained):
+        detached = tmp_path / "detached"
+        path.rename(detached)
+        try:
+            refusal = publish("missing", ok=False)
+            assert refusal["error"]["category"] == "execution"
+        finally:
+            detached.rename(path)
+    assert snapshot(directory) == selected
+    bundle, _, files = _read_cut(tmp_path, directory)
+    assert bundle["event_high_water_mark"] == event_cut
+    (in_store,) = [
+        entry
+        for entry in _lines(files["physical.jsonl"])
+        if entry["identity"]["submission_id"] == submission_id
+    ]
+    assert in_store["state"] == "submitting"
+    assert in_store["invocation_evidence"] == "unknown"
+    assert in_store["selected_usage"] is None
+    assert receiver.read_bytes() == sent
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
@@ -645,11 +828,32 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
         ok: bool = True,
         occupy: bool = False,
         fail_sync: bool = False,
-        freeze: bool = True,
+        freeze: bool | None = None,
         attest: bool = True,
         allow_sqlite: bool = False,
+        coordinate: Callable[[], None] | None = None,
+        after_projection: bool = False,
+        interrupt: bool = False,
+        compare_source: bool = True,
     ) -> dict[str, Any]:
-        before = snapshot(source)
+        publishing = command == "publish-decisions"
+        freeze = not publishing if freeze is None else freeze
+
+        def stable_entry(path: Path) -> bool:
+            return not publishing or path not in {
+                source,
+                source / "registry.sqlite3-wal",
+                source / "registry.sqlite3-shm",
+            }
+
+        def source_bytes() -> dict[str, str]:
+            return {
+                name: digest
+                for name, digest in snapshot(source).items()
+                if stable_entry(source / name)
+            }
+
+        before = source_bytes() if compare_source else {}
         paths = [source, *source.rglob("*")]
         modes = [path.stat().st_mode for path in paths]
         try:
@@ -660,47 +864,89 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
             before_entries = {
                 path: (path.stat().st_mtime_ns, path.stat().st_ctime_ns)
                 for path in paths
+                if stable_entry(path) and compare_source
             }
             quiescent = (
                 ("--source-quiescent",)
                 if attest and command == "publish-decisions"
                 else ()
             )
-            child = subprocess.run(
-                [
-                    str(Path(sys.executable).with_name("judgmentllm")),
-                    "results",
-                    command,
-                    "--run",
-                    "001",
-                    "--store",
-                    str(source),
-                    "--destination",
-                    str(destination),
-                    "--json",
-                    *quiescent,
-                    *options,
-                ],
-                cwd=tmp_path,
-                env={
-                    "HOME": str(tmp_path),
-                    "TMPDIR": str(source),
-                    "CHECK_SOURCE": str(source),
-                    "PYTHONPATH": str(tmp_path),
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "ALLOW_SQLITE": str(int(allow_sqlite)),
-                }
-                | ({"OCCUPY_DESTINATION": str(destination)} if occupy else {})
-                | ({"FAIL_DESTINATION_SYNC": str(destination)} if fail_sync else {}),
-                capture_output=True,
-                text=True,
-                timeout=30,
+            # Retrying the same destination after interruption needs fresh latches.
+            gate = tmp_path / (
+                destination.name + (".interrupt" if interrupt else "") + ".gate"
             )
+
+            def invoke() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [
+                        str(Path(sys.executable).with_name("judgmentllm")),
+                        "results",
+                        command,
+                        "--run",
+                        "001",
+                        "--store",
+                        str(source),
+                        "--destination",
+                        str(destination),
+                        "--json",
+                        *quiescent,
+                        *options,
+                    ],
+                    cwd=tmp_path,
+                    env={
+                        "HOME": str(tmp_path),
+                        "TMPDIR": str(source),
+                        "CHECK_SOURCE": str(source),
+                        "PYTHONPATH": str(tmp_path),
+                        "PYTHONDONTWRITEBYTECODE": "1",
+                        "ALLOW_SQLITE": str(int(allow_sqlite)),
+                    }
+                    | ({"OCCUPY_DESTINATION": str(destination)} if occupy else {})
+                    | ({"FAIL_DESTINATION_SYNC": str(destination)} if fail_sync else {})
+                    | (
+                        {"PUBLICATION_GATE": str(gate)}
+                        if coordinate is not None
+                        else {}
+                    )
+                    | (
+                        {"PUBLICATION_AFTER_PROJECTION": "1"}
+                        if after_projection
+                        else {}
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+
+            if coordinate is None:
+                child = invoke()
+            else:
+                ready = gate.with_suffix(".gate.ready")
+                release = gate.with_suffix(".gate.release")
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(invoke)
+                    try:
+                        deadline = time.monotonic() + 12
+                        while not ready.exists():
+                            if future.done() or time.monotonic() > deadline:
+                                pytest.fail(
+                                    "CLI did not reach the publication read cut"
+                                )
+                            time.sleep(0.01)
+                        coordinate()
+                    finally:
+                        release.write_text("interrupt" if interrupt else "continue")
+                    child = future.result(timeout=30)
             assert child.returncode != 91, "CLI crossed the offline read boundary"
             assert "Error in sitecustomize" not in child.stderr
             assert (child.returncode == 0) is ok, (child.stdout, child.stderr)
-            assert snapshot(source) == before
-            assert set(source.rglob("*")) == set(paths[1:])
+            if interrupt:
+                assert child.returncode == 130
+            if compare_source:
+                assert source_bytes() == before
+                assert {path for path in source.rglob("*") if stable_entry(path)} == {
+                    path for path in paths[1:] if stable_entry(path)
+                }
             assert all(
                 (path.stat().st_mtime_ns, path.stat().st_ctime_ns) == times
                 for path, times in before_entries.items()
@@ -715,10 +961,20 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
         return report
 
     def publish(
-        name: str, mark: int, usage: int
+        name: str,
+        mark: int,
+        usage: int,
+        *,
+        coordinate: Callable[[], None] | None = None,
     ) -> tuple[str, dict[str, Any], dict[str, Path]]:
         destination = output / name
-        report = call("publish-decisions", destination, allow_sqlite=True)
+        report = call(
+            "publish-decisions",
+            destination,
+            allow_sqlite=True,
+            coordinate=coordinate,
+            compare_source=coordinate is None,
+        )
         path = Path(report["artifacts"]["handoff"])
         digest = report["data"]["handoff_sha256"]
         assert path == destination / "objects" / digest[:2] / digest
@@ -774,34 +1030,99 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
         assert destination.stat().st_mode & 0o077 == 0
         return digest, receipt, files
 
-    for attest, freeze in ((False, True), (True, False)):
-        blocked = call(
-            "publish-decisions",
-            output / "ineligible",
-            ok=False,
-            attest=attest,
-            freeze=freeze,
-        )
-        assert blocked["error"]["category"] == "validation"
+    blocked = call("publish-decisions", output / "ineligible", ok=False, attest=False)
+    assert blocked["error"]["category"] == "validation"
     assert not list(output.iterdir())
+
+    # An ordinary query can leave an empty WAL after all connections close.
+    _console(tmp_path, "runs", "status", "--run", "001")
+    wal = store / "registry.sqlite3-wal"
+    assert wal.stat().st_size == 0
     zero, zero_receipt, zero_files = publish("zero", 0, 0)
     schedule = _check_schedule(zero_files)
-    # An uncheckpointed crash cut is ineligible even on a permission-locked store.
+
     child = run_child(store, config, "after_result")
     assert child.returncode == 73, child.stderr
-    assert (store / "registry.sqlite3-wal").stat().st_size > 0
-    blocked = call("publish-decisions", output / "uncheckpointed", ok=False)
-    assert blocked["error"]["category"] == "validation"
-    assert "no sidecars" in blocked["error"]["message"]
-    assert not (output / "uncheckpointed").exists()
-    # An operator closes the registry cleanly before handing it to publication.
-    with Repository(store):
-        pass
-    assert not (store / "registry.sqlite3-wal").exists()
+    assert wal.stat().st_size > 0
     partial, partial_receipt, partial_files = publish("partial", 2, 1)
     child = run_child(store, config)
     assert child.returncode == 0, child.stderr
-    complete, complete_receipt, complete_files = publish("complete", 12, 8)
+
+    with Repository(store) as writer, ExecutorOwnership(writer, "001"):
+        busy = call(
+            "publish-decisions", output / "busy", ok=False, compare_source=False
+        )
+        assert (
+            busy["error"]["retryable"]
+            and "source run is busy" in busy["error"]["message"]
+        )
+    assert not (output / "busy").exists()
+
+    call(
+        "publish-decisions",
+        output / "complete",
+        allow_sqlite=True,
+        coordinate=lambda: None,
+        interrupt=True,
+        ok=False,
+    )
+    assert not (output / "complete").exists()
+    assert not list(output.glob(".decisions-cut-*"))
+
+    selected = snapshot(directory)
+
+    with Repository(store) as writer:
+        # Seed uncheckpointed frames before the publisher pins its snapshot.
+        # The idle writer keeps the WAL open without holding a read transaction.
+        with ExecutorOwnership(writer, "unrelated"):
+            pass
+        assert wal.stat().st_size > 0
+        assert not writer.connection.in_transaction
+
+        def publish_unrelated_preparation() -> None:
+            with prepare_run(config, store=store, run_id="concurrent"):
+                pass
+            busy, total, copied = writer.connection.execute(
+                "PRAGMA wal_checkpoint(PASSIVE)"
+            ).fetchone()
+            assert busy == 0 and 0 < copied < total
+
+        complete, complete_receipt, complete_files = publish(
+            "complete",
+            12,
+            8,
+            coordinate=publish_unrelated_preparation,
+        )
+        busy, total, copied = writer.connection.execute(
+            "PRAGMA wal_checkpoint(PASSIVE)"
+        ).fetchone()
+        assert busy == 0 and 0 < copied == total
+    assert snapshot(directory) == selected
+
+    acknowledgment = next((directory / "acknowledgments").glob("*.json"))
+    detached_acknowledgment = tmp_path / "detached-acknowledgment"
+
+    def move_acknowledgment() -> None:
+        acknowledgment.rename(detached_acknowledgment)
+
+    try:
+        refused = call(
+            "publish-decisions",
+            output / "changed",
+            allow_sqlite=True,
+            ok=False,
+            coordinate=move_acknowledgment,
+            after_projection=True,
+            compare_source=False,
+        )
+        assert refused["error"]["category"] == "execution"
+        assert "artifact names changed" in refused["error"]["message"]
+        assert not (output / "changed").exists()
+        assert not list(output.glob(".decisions-cut-*"))
+    finally:
+        if detached_acknowledgment.exists():
+            detached_acknowledgment.rename(acknowledgment)
+    assert snapshot(directory) == selected
     assert _check_schedule(partial_files) == _check_schedule(complete_files) == schedule
     assert {row["status"] for row in _lines(partial_files["results"])} == {
         "complete",
@@ -819,6 +1140,16 @@ def test_installed_separate_comparative_handoff(tmp_path: Path) -> None:
     assert legacy_receipt == complete_receipt | {
         "store_identity": legacy_receipt["store_identity"]
     }
+    # Identical descriptors bind identical companion and canonical result bytes.
+    manifest_path = directory / legacy_receipt["provenance_manifest"]["relative_path"]
+    legacy_manifest = json.loads(manifest_path.read_bytes())
+    for descriptor in legacy_manifest["files"]:
+        assert (
+            directory / descriptor["artifact"]["relative_path"]
+        ).read_bytes() == complete_files[descriptor["name"]].read_bytes()
+    assert (
+        directory / legacy_receipt["results"]["relative_path"]
+    ).read_bytes() == complete_files["results"].read_bytes()
     copied = tmp_path / "copied"
     shutil.copytree(store, copied)
     for name in ("run.json", "responses.jsonl", "presentations.jsonl"):
@@ -917,27 +1248,27 @@ def test_separate_comparative_handoff_requires_grouping(tmp_path: Path) -> None:
     store = tmp_path / "store"
     with prepare_run(pair_spec(tmp_path, maximum=None), store=store, run_id="001"):
         pass
-    before = snapshot(store)
+
+    def application_files() -> dict[str, str]:
+        return {
+            name: digest
+            for name, digest in snapshot(store).items()
+            if name not in {"registry.sqlite3-wal", "registry.sqlite3-shm"}
+        }
+
+    before = application_files()
     destination = tmp_path / "outside"
-    database = store / "registry.sqlite3"
-    root_mode, database_mode = store.stat().st_mode, database.stat().st_mode
-    try:
-        store.chmod(0o500)
-        database.chmod(0o400)
-        reply = _console(
-            tmp_path,
-            *_PUBLISH,
-            "--destination",
-            str(destination),
-            "--source-quiescent",
-            ok=False,
-        )
-    finally:
-        store.chmod(root_mode)
-        database.chmod(database_mode)
+    reply = _console(
+        tmp_path,
+        *_PUBLISH,
+        "--destination",
+        str(destination),
+        "--source-quiescent",
+        ok=False,
+    )
     assert reply["error"]["category"] == "unsupported_capability"
     assert not destination.exists()
-    assert snapshot(store) == before
+    assert application_files() == before
 
 
 def test_installed_decisions_occurrences_require_explicit_presentations(
