@@ -39,7 +39,7 @@ native Decisions.
 | OpenAI / `responses` | `live`, `bulk_live`, `batch_native`, V3 | Generative SDK/lifecycle fixtures; Batch has separate offline evidence |
 | OpenAI / `chat.completions` | `live`, `bulk_live`, `batch_native`, V3 | Generative SDK/lifecycle fixtures; Batch has separate offline evidence |
 | Anthropic / `messages` | `live`, `bulk_live`, V3 | Implemented generative adapter; SDK/lifecycle fixtures |
-| Anthropic / `messages` | `batch_native`, RunSpec V3 / manifest V14 | Offline preparation and audit with synthetic lifecycle verification |
+| Anthropic / `messages` | `batch_native`, RunSpec V3 / manifest V14 | Offline preparation and audit. Bounded public Haiku and Sonnet native rubric and comparative controls with synthetic lifecycle verification. |
 | Gemini Developer / `models.generate_content` | `live`, `bulk_live`, V3 | Implemented generative adapter; SDK/lifecycle fixtures |
 | Gemini Developer / `models.generate_content` | `batch_native`, RunSpec V3 / manifest V15 | Local preparation, status and verified read-only reopen |
 | Gemini Developer / `models.generate_content` | `batch_native`, RunSpec V3 / manifest V16 | Installed offline preparation, status and audit. Optional sealed one-shard GNOME Keyring controls on Linux, verified with synthetic fixtures. Live qualification pending. |
@@ -53,10 +53,10 @@ native Decisions.
 Managed bulk-live schedules the same provider scoring calls locally. Optional
 request caps apply per run. Production token caps require a verified bound and
 currently fail offline validation. OpenAI generative native Batch has synthetic
-offline evidence. Anthropic V14 supports offline preparation and audit, with
-lifecycle verification in synthetic fixtures. Gemini Developer V15 supports
-local preparation and inspection. V16 adds a synthetic lifecycle and audit.
-Anthropic remote Batch controls remain disabled. For Gemini V16, install
+offline evidence. Anthropic V14 supports offline preparation and audit and
+the [ordinary Haiku and Sonnet scopes](docs/native-batch.md#anthropic-messages-batch-m5-pr4).
+Gemini Developer V15 supports local preparation and inspection. V16 adds a
+synthetic lifecycle and audit. For Gemini V16, install
 the reviewed wheel with the `gemini-batch-keyring` extra to use
 sealed controls on Linux with an unlocked GNOME Secret Service session.
 The owner records first-use approval with `judgmentllm batch approve-gemini-submit`.

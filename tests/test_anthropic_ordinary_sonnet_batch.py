@@ -1,4 +1,4 @@
-"""Exercise public Sonnet Messages Batch through separate offline processes."""
+"""Exercise ordinary direct Messages Batch through separate offline processes."""
 
 import copy
 import hashlib
@@ -34,11 +34,12 @@ from judgmentllm.persistence.models import NotFoundError
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from scripts.anthropic_batch_fixture import Service
 
+DirectRun = tuple[Path, dict[str, Any], dict[str, Any], list[str], dict[str, Any], int]
 
-def independent_spec() -> dict[str, Any]:
-    source = (
-        PACKAGE / "sources/rubric/configs/claude_sonnet_5_5__one_trait_score_only.yaml"
-    )
+
+def independent_spec(model: str = SONNET) -> dict[str, Any]:
+    stem = model.replace("-", "_")
+    source = PACKAGE / "sources/rubric/configs" / f"{stem}__one_trait_score_only.yaml"
     spec = load_run_spec(source).model_dump(mode="json")
     spec["rubric"]["traits"] = [
         trait for trait in spec["rubric"]["traits"] if trait["trait_id"] == TRAIT
@@ -67,31 +68,89 @@ def prepare_case(
     )
 
 
-@pytest.fixture(scope="module", params=["grouped", "independent"])
-def sonnet_lifecycle(
+@pytest.fixture(
+    scope="module",
+    params=[
+        pytest.param(
+            (
+                SONNET,
+                True,
+                "explanations_first",
+                8192,
+                {"effort": "high", "mode": "adaptive"},
+            ),
+            id="sonnet-grouped",
+        ),
+        pytest.param((SONNET, False, None, 2048, None), id="sonnet-independent"),
+        pytest.param((HAIKU, True, None, 4096, None), id="haiku-grouped-scores"),
+        pytest.param(
+            (HAIKU, True, "together", 8192, {"mode": "adaptive"}),
+            id="haiku-grouped-together",
+        ),
+        pytest.param(
+            (
+                HAIKU,
+                True,
+                "explanations_first",
+                8192,
+                {"effort": "max", "mode": "adaptive"},
+            ),
+            id="haiku-grouped-explanations-first",
+        ),
+        pytest.param(
+            (HAIKU, False, None, 2048, {"effort": "medium"}),
+            id="haiku-independent-explicit-default",
+        ),
+        pytest.param(
+            (HAIKU, False, "scores_first", 4096, {"effort": "low", "mode": "adaptive"}),
+            id="haiku-independent-scores-first",
+        ),
+    ],
+)
+def direct_lifecycle(
     request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
-) -> tuple[Path, dict[str, Any], dict[str, Any], list[str]]:
-    root = tmp_path_factory.mktemp(f"sonnet-{request.param}")
-    grouped = request.param == "grouped"
-    if grouped:
-        spec = direct_config(root, SONNET, "explanations_first")
-        spec["generation"]["reasoning"] = {"effort": "high", "mode": "adaptive"}
+) -> DirectRun:
+    model, grouped, layout, cap, requested_reasoning = request.param
+    reasoning: dict[str, str] = requested_reasoning or {}
+    root = tmp_path_factory.mktemp("direct")
+    if grouped or layout is not None:
+        condition = (
+            "all_12_score_only"
+            if layout is None
+            else "all_12_score_explanation"
+            if grouped
+            else "one_trait_score_explanation"
+        )
+        spec = direct_config(root, model, layout or "together", condition)
+        if not grouped:
+            spec["rubric"]["traits"] = [
+                trait
+                for trait in spec["rubric"]["traits"]
+                if trait["trait_id"] == TRAIT
+            ]
     else:
-        spec = independent_spec()
+        spec = independent_spec(model)
+    spec["generation"]["max_output_tokens"] = cap
+    if reasoning:
+        spec["generation"]["reasoning"] = reasoning
     traits = [trait["trait_id"] for trait in spec["rubric"]["traits"]]
     if grouped:
         for exemplar, label in zip(spec["exemplars"], ("2", "0"), strict=True):
             exemplar["scores"] = dict.fromkeys(traits, label)
     service, scope, manifest = prepare_case(root, spec)
-    assessment: dict[str, object] = {}
-    if grouped:
-        assessment["explanations"] = [
-            {"trait_id": trait, "text": f"Synthetic explanation for {trait}."}
-            for trait in traits
-        ]
-    assessment["scores"] = [
-        {"trait_id": trait, "category_label": "2"} for trait in traits
+    scores = [{"trait_id": trait, "category_label": "2"} for trait in traits]
+    explanations = [
+        {"trait_id": trait, "text": f"Synthetic explanation for {trait}."}
+        for trait in traits
     ]
+    assessment: dict[str, object] = {"scores": scores}
+    if layout == "explanations_first":
+        assessment = {"explanations": explanations, "scores": scores}
+    elif layout == "scores_first":
+        assessment["explanations"] = explanations
+    elif layout == "together":
+        for score, explanation in zip(scores, explanations, strict=True):
+            score["explanation"] = explanation["text"]
     service.set("message_override", json.dumps(assessment))
     original_manifest = manifest.read_bytes()
     seal = hashlib.sha256(original_manifest).hexdigest()
@@ -146,27 +205,51 @@ def sonnet_lifecycle(
     (member,) = json.loads(body)["requests"]
     assert member["custom_id"] == prepared_member["preparation"]["member_key"]
     params = member["params"]
-    assert params["model"] == SONNET and params["service_tier"] == "standard_only"
+    assert params["model"] == model and params["service_tier"] == "standard_only"
+    assert params["max_tokens"] == cap
+    assert params["output_config"].get("effort") == reasoning.get("effort")
+    if "effort" not in reasoning:
+        assert "effort" not in params["output_config"]
+    if "mode" in reasoning:
+        assert params["thinking"] == {"type": "adaptive"}
+    else:
+        assert "thinking" not in params
+    assert {"temperature", "top_p", "cache_control"}.isdisjoint(params)
     schema = params["output_config"]["format"]["schema"]
     prompt = params["messages"][0]["content"]
-    if grouped:
-        assert len(traits) == 12
-        assert (
-            list(schema["properties"])
-            == schema["required"]
-            == ["explanations", "scores"]
-        )
-        assert 'Include "explanations" before "scores".' in prompt
+    keys = list(assessment)
+    assert list(schema["properties"]) == schema["required"] == keys
+    if len(keys) == 2:
+        first, last = keys
+        assert f'Include "{first}" before "{last}".' in prompt
+    assert len(traits) == (12 if grouped else 1)
+    items = schema["properties"]["scores"]["items"]
+    members = items.get("anyOf", [items])
+    assert [part["properties"]["trait_id"]["enum"][0] for part in members] == traits
+    for part in members:
+        assert part["properties"]["category_label"]["enum"] == ["0", "1", "2"]
+        fields = ["trait_id", "category_label"]
+        if layout == "together":
+            fields.append("explanation")
+        assert list(part["properties"]) == part["required"] == fields
+    if spec["exemplars"]:
         assert all(exemplar["text"] in prompt for exemplar in spec["exemplars"])
-        assert "It introduces the topic." in prompt
-        assert params["thinking"] == {"type": "adaptive"}
-        assert (
-            params["output_config"]["effort"] == "high" and params["max_tokens"] == 8192
+        assert prompt.index(spec["exemplars"][0]["text"]) < prompt.index(
+            spec["exemplars"][1]["text"]
         )
-    else:
-        assert list(schema["properties"]) == ["scores"]
-        assert "thinking" not in params and "effort" not in params["output_config"]
-        assert params["max_tokens"] == 2048
+        for exemplar in spec["exemplars"]:
+            assert f"Scores: {json.dumps(exemplar['scores'])}" in prompt
+        assert "It introduces the topic." in prompt
+
+    output_tokens = cap - 1 if model == HAIKU and reasoning else 3
+    if model == HAIKU and reasoning:
+        (result,) = service.result_rows(1, [member], False)
+        message = result["result"]["message"]
+        message["usage"]["output_tokens"] = output_tokens
+        message["content"].insert(
+            0, {"type": "thinking", "thinking": "private-thought-witness"}
+        )
+        service.set("wire_overrides", {"0": json.dumps(result)})
 
     if not grouped:
         recovered = cli(root, "batch", "submit", *scope, mode="closed")["data"]
@@ -191,6 +274,7 @@ def sonnet_lifecycle(
     assert partial["data"]["create_proof_sha256"] == proof["create_proof_sha256"]
     assert read_create_proof(root, scope, seal, *expected) == proof
     assert progress[0].stage == "started" and progress[-1].stage == "partial"
+    partial_audit = cli(root, "results", "provenance", *scope, mode="closed")["data"]
     settled = ordinary(root, "batch", "resume", *scope, *expected)
     assert settled["run_status"] == "completed"
     assert settled["data"]["create_proof_sha256"] == proof["create_proof_sha256"]
@@ -205,29 +289,30 @@ def sonnet_lifecycle(
     assert set(reads) == {job, job + "/results"} and reads.count(job + "/results") == 2
     final = cli(root, "results", "provenance", *scope, mode="closed")["data"]
     before = store_bytes(root)
-    named = cli(
-        root,
-        "results",
-        "provenance",
-        *scope,
-        "--bundle-id",
-        final["manifest"]["bundle_id"],
-        mode="closed",
-        fault="forbid_ordinary_auth",
-    )["data"]
-    assert named == final and store_bytes(root) == before
+    for cut in (partial_audit, final):
+        named = cli(
+            root,
+            "results",
+            "provenance",
+            *scope,
+            "--bundle-id",
+            cut["manifest"]["bundle_id"],
+            mode="closed",
+            fault="forbid_ordinary_auth",
+        )["data"]
+        assert named == cut and store_bytes(root) == before
     (root / "create-proof.json").write_text(
         json.dumps({"proof": proof, "partial": partial, "settled": settled}),
         encoding="utf-8",
     )
-    return root, final, receipt, traits
+    return root, final, receipt, traits, spec, output_tokens
 
 
-def test_ordinary_sonnet_keeps_original_member_and_usage(
-    sonnet_lifecycle: tuple[Path, dict[str, Any], dict[str, Any], list[str]],
+def test_ordinary_direct_keeps_original_member_and_usage(
+    direct_lifecycle: DirectRun,
     archived_previews: tuple[dict[str, Any], list[dict[str, Any]]],
 ) -> None:
-    root, report, receipt, traits = sonnet_lifecycle
+    root, report, receipt, traits, spec, output_tokens = direct_lifecycle
     (operation,) = records(companion(report, "operations.jsonl"))
     (member,) = records(companion(report, "members.jsonl"))
     results = records(companion(report, "results.jsonl"))
@@ -240,15 +325,18 @@ def test_ordinary_sonnet_keeps_original_member_and_usage(
         row["item_id"] == ITEM and row["category_label"] == "2" for row in results
     )
     usage = member["evidence"]["usage"]
+    model = spec["model"]
     assert (usage["input_tokens"], usage["output_tokens"], usage["total_tokens"]) == (
         7,
-        3,
+        output_tokens,
         None,
     )
+    assert usage.get("reasoning_tokens") is None and usage["reported_model"] == model
     assert b"key_mac" not in companion(report, "controls.jsonl").read_bytes()
     for raw in store_bytes(root).values():
         assert KEY not in raw and hashlib.sha256(KEY).hexdigest().encode() not in raw
-    if len(traits) == 1:
+        assert b"private-thought-witness" not in raw
+    if model == SONNET and len(traits) == 1:
         (archived,) = [
             row["files"]["00.payload.json"]
             for row in archived_previews[1]
@@ -267,10 +355,11 @@ def test_ordinary_sonnet_keeps_original_member_and_usage(
 
 
 @pytest.mark.r_interop
-def test_ordinary_sonnet_exports_in_r(
-    sonnet_lifecycle: tuple[Path, dict[str, Any], dict[str, Any], list[str]],
+def test_ordinary_direct_exports_in_r(
+    direct_lifecycle: DirectRun,
 ) -> None:
-    root, report, receipt, traits = sonnet_lifecycle
+    root, report, receipt, traits, spec, output_tokens = direct_lifecycle
+    model = spec["model"]
     rscript = shutil.which("Rscript")
     assert rscript is not None, "Required local Rscript is unavailable"
     process = subprocess.run(
@@ -281,6 +370,10 @@ def test_ordinary_sonnet_exports_in_r(
             report["manifest_path"],
             receipt["remote_id"],
             ITEM,
+            model,
+            spec["capture"],
+            str(spec["execution"]["explanations"]).lower(),
+            str(output_tokens),
             *traits,
         ],
         cwd=root,
@@ -324,8 +417,38 @@ def test_ordinary_sonnet_rejects_unsupported_scope_before_dispatch(
     assert service.events() == [] and store_bytes(tmp_path) == before
 
 
-def test_ordinary_sonnet_lost_ack_remains_unresolved(tmp_path: Path) -> None:
-    service, scope, manifest = prepare_case(tmp_path, independent_spec())
+@pytest.mark.parametrize("cap", [None, 8193])
+def test_ordinary_haiku_requires_bounded_explicit_cap(
+    tmp_path: Path, cap: int | None
+) -> None:
+    spec = direct_config(tmp_path, HAIKU, "scores_first")
+    generation: dict[str, Any] = {"reasoning": {"effort": "medium"}}
+    if cap is not None:
+        generation["max_output_tokens"] = cap
+    spec["generation"] = generation
+    service, scope, _ = prepare_case(tmp_path, spec)
+    before = store_bytes(tmp_path)
+    for args in (("submit", *scope), ("collect", *scope, "--wait")):
+        error = cli(
+            tmp_path,
+            "batch",
+            *args,
+            mode="closed",
+            fault="forbid_ordinary_auth",
+            code=2,
+        )["error"]
+        assert error["category"] == "unsupported_capability"
+    assert service.events() == [] and store_bytes(tmp_path) == before
+
+
+@pytest.mark.parametrize("model", [SONNET, HAIKU])
+def test_ordinary_direct_lost_ack_remains_unresolved(
+    tmp_path: Path, model: str
+) -> None:
+    spec = independent_spec(model)
+    if model == HAIKU:
+        spec["generation"]["reasoning"] = {"effort": "medium"}
+    service, scope, manifest = prepare_case(tmp_path, spec)
     lost = ordinary(tmp_path, "batch", "submit", *scope, fault="lost_ack", code=3)
     seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
     proof = read_create_proof(tmp_path, scope, seal)
@@ -450,15 +573,16 @@ def test_ordinary_uncommitted_create_binding_remains_unresolved(
     assert service.events() == [("POST", BATCH)]
 
 
+@pytest.mark.parametrize("model", [SONNET, HAIKU])
 @pytest.mark.parametrize("fault", ["wrong_model", "shared_message"])
-def test_ordinary_sonnet_refuses_unattributable_member(
-    tmp_path: Path, fault: str
+def test_ordinary_direct_refuses_unattributable_member(
+    tmp_path: Path, fault: str, model: str
 ) -> None:
     input_path = tmp_path / "responses.csv"
     input_path.write_text(
         "item_id,text\n001,First response.\n002,Second response.\n", encoding="utf-8"
     )
-    spec = independent_spec()
+    spec = independent_spec(model)
     spec["input"]["path"] = str(input_path)
     service, scope, _ = prepare_case(tmp_path, spec)
     service.set(
@@ -469,7 +593,7 @@ def test_ordinary_sonnet_refuses_unattributable_member(
     requests = json.loads(service.body())["requests"]
     first, last = service.result_rows(1, requests, False)
     if fault == "wrong_model":
-        last["result"]["message"]["model"] = "claude-haiku-5-5"
+        last["result"]["message"]["model"] = HAIKU if model == SONNET else SONNET
     else:
         last["result"]["message"]["id"] = first["result"]["message"]["id"]
     service.set("last_wire_row", json.dumps(last))

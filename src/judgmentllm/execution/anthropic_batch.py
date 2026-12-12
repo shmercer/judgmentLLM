@@ -14,7 +14,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -159,13 +159,15 @@ class OrdinaryBatchScope:
     name: str
     sender_entity: str
     create_binding: str
+    bind_responses: bool
 
 
 _HAIKU = OrdinaryBatchScope(
-    "Haiku", HAIKU_SENDER, "batch/anthropic-ordinary-haiku-create.json"
+    "Haiku", HAIKU_SENDER, "batch/anthropic-ordinary-haiku-create.json", False
 )
+_HAIKU_DIRECT = replace(_HAIKU, bind_responses=True)
 _SONNET = OrdinaryBatchScope(
-    "Sonnet", SONNET_SENDER, "batch/anthropic-ordinary-sonnet-create.json"
+    "Sonnet", SONNET_SENDER, "batch/anthropic-ordinary-sonnet-create.json", True
 )
 
 
@@ -273,6 +275,15 @@ class AnthropicBatchSession(BatchSession):
                 run_id, root, adapter, budget, fault, _reserved_ownership
             )
         try:
+            if (
+                _reserved_ownership is None
+                and isinstance(self.manifest, ExecutableRunManifestV14)
+                and ordinary_batch_scope(self.manifest) == _HAIKU_DIRECT
+                and _has_ordinary_binding(
+                    self.repository, run_id, self.store, _HAIKU_DIRECT
+                )
+            ):
+                raise IntegrityError("Ordinary Haiku Batch owns this run")
             self.status_model = AnthropicBatchStatusV1
             self.use_adapter(adapter)
             self._study_submit_carrier = _study_submit_carrier
@@ -1109,7 +1120,9 @@ class AnthropicBatchSession(BatchSession):
         if len(by_key) != job.member_count:
             raise IntegrityError("Anthropic Batch member count differs from the seal")
         comparative = self.manifest.native_comparative
-        bind_responses = comparative or self._ordinary_scope == _SONNET
+        bind_responses = comparative or (
+            self._ordinary_scope is not None and self._ordinary_scope.bind_responses
+        )
         message_members: dict[str, str] = {}
 
         def bind_message(
@@ -1698,6 +1711,16 @@ def _ordinary_sender(
     )
 
 
+def _has_ordinary_binding(
+    repository: Repository, run_id: str, store: ArtifactStore, scope: OrdinaryBatchScope
+) -> bool:
+    return (
+        store.reference_path(scope.create_binding).exists()
+        or store.reference_path(f"batch/{scope.sender_entity}.json").exists()
+        or _ordinary_sender(repository, run_id, scope) is not None
+    )
+
+
 def _bound_ordinary_receipt(
     repository: Repository,
     run_id: str,
@@ -2020,13 +2043,16 @@ def ordinary_batch_scope(
         and settings.reasoning is None
         and settings.max_output_tokens <= 2048
     ):
+        # Keep historical single-member runs on their original receipt/replay path.
         return _HAIKU
-    if (
-        model == "claude-sonnet-5-5"
-        and 1 <= manifest.batch_member_count <= 128
-        and settings.max_output_tokens <= 8192
-    ):
-        return _SONNET
+    if 1 <= manifest.batch_member_count <= 128 and settings.max_output_tokens <= 8192:
+        if model == "claude-haiku-5-5" and manifest.execution.grouping in (
+            "independent",
+            "grouped",
+        ):
+            return _HAIKU_DIRECT
+        if model == "claude-sonnet-5-5":
+            return _SONNET
     return None
 
 
@@ -2222,6 +2248,15 @@ async def control_ordinary_batch(
                 return None  # The existing carrier still owns this run.
             if ordinary_batch_scope(manifest) != scope:
                 raise IntegrityError(f"ordinary {scope.name} Batch scope changed")
+            if (
+                scope == _HAIKU_DIRECT
+                and expected_create_proof_sha256 is None
+                and "ANTHROPIC_API_KEY" not in os.environ
+                and not _has_ordinary_binding(inspection, run_id, store, scope)
+            ):
+                # A fresh or historical fixture run has no ordinary sender.
+                # Only the private fixture admission can claim this fallback.
+                return None
             if action in ("cancel", "stop") or unsupported_controls:
                 raise LifecycleError(
                     "unsupported_capability",

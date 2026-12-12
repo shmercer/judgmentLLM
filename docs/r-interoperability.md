@@ -1100,6 +1100,14 @@ usage companion. It verifies the leading-zero run ID, original item and trait,
 attempt, category, missing probabilities and once-per-member usage.
 [Ordinary Haiku fixture](../tests/test_anthropic_ordinary_haiku_batch.py)
 
+The bounded Haiku direct rubric fixture also covers grouped and independent
+scoring, every explanation order, and omitted and explicit reasoning. The
+shared R/jsonlite consumer verifies the original receipt and proof echo across
+partial collection and fresh-process resume. It checks the named audit's
+canonical and R CSV rows, including categorical mappings, explanation text,
+missing probabilities and one physical usage record for each request.
+[Bounded direct rubric fixture](../tests/test_anthropic_ordinary_sonnet_batch.py)
+
 The ordinary Sonnet fixture uses the same installed process boundary for a
 grouped 12-trait direct rubric and an independent score-only rubric. It reopens
 the original receipt offline after submit interruption and verifies its
