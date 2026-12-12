@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Set
+from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, TypeVar
@@ -232,6 +232,7 @@ class GeminiBatchAdapter:
         *,
         replay: bool = False,
         native_comparative: bool = False,
+        committed_rows: Mapping[str, str] | None = None,
     ) -> ScreenedBatchRow:
         return screen_row(
             raw,
@@ -240,6 +241,7 @@ class GeminiBatchAdapter:
             replay=replay,
             live=self.live,
             native_comparative=native_comparative,
+            committed_rows=committed_rows,
         )
 
     def member_diagnostic(self, raw: bytes, key: str) -> bytes | None:

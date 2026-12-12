@@ -1,7 +1,7 @@
 """Screen and interpret keyed synthetic Gemini Batch results before persistence."""
 
 import re
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from typing import Any, Literal
 
 from pydantic import Field
@@ -17,7 +17,11 @@ from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.evidence.usage import ReportedUsageInput
 from judgmentllm.gemini_batch_models import RPCCode, ScreenedBatchRow
 from judgmentllm.output_contracts import decode_assessment_output
-from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.persistence.models import SHA256
 from judgmentllm.providers.evidence import ProviderEvidence, ProviderObservationContext
 from judgmentllm.providers.gemini_response import (
@@ -69,6 +73,8 @@ def _assessment(
         feedback = body.get("promptFeedback")
         # Successful comparative fixtures use this reviewed response shape.
         # Unrecognized fields cannot override the completion or output format.
+        # modelStatus is output-only metadata. The exact-capture allowlist
+        # excludes it, so these rows retain only the screened result.
         if (
             component.extraction_status != "extracted"
             or set(body)
@@ -77,6 +83,7 @@ def _assessment(
                 "promptFeedback",
                 "usageMetadata",
                 "modelVersion",
+                "modelStatus",
                 "responseId",
             }
             or candidate is None
@@ -96,6 +103,7 @@ def screen_row(
     replay: bool = False,
     live: bool = False,
     native_comparative: bool = False,
+    committed_rows: Mapping[str, str] | None = None,
 ) -> ScreenedBatchRow:
     if not raw or len(raw) > MEDIA_LIMIT or b"\r" in raw or b"\n" in raw:
         raise BatchWireError(_ERROR)
@@ -129,10 +137,6 @@ def screen_row(
             kind, text, outcome = _assessment(
                 body, native_comparative=native_comparative
             )
-            if text is not None and has_private_batch_value(
-                text.encode(), credential, developer=live
-            ):
-                raise BatchWireError(_ERROR)
             model = _safe_token(body.get("modelVersion"))
             response_id = _safe_token(body.get("responseId"))
             try:
@@ -164,6 +168,26 @@ def screen_row(
                     ),
                 )
             )
+            if (
+                native_comparative
+                and kind == "response"
+                and "modelStatus" in body
+                and committed_rows is not None
+                and (committed := committed_rows.get(key)) is not None
+            ):
+                # Older readers classified this envelope as unsupported. Use
+                # that classification only if it reproduces the committed row.
+                historical = saved.model_copy(
+                    update={
+                        "kind": "provider_error",
+                        "assessment": None,
+                        "context": saved.context.model_copy(
+                            update={"provider_outcome": "unsupported_output"}
+                        ),
+                    }
+                )
+                if bytes_digest(canonical_bytes(historical)) == committed:
+                    saved = historical
         if saved.assessment is not None and has_private_batch_value(
             saved.assessment.encode(), credential, developer=live
         ):
