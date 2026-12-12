@@ -202,6 +202,7 @@ def rows(
     accepted_only: bool = False,
     after: int = -1,
     through: int | None = None,
+    bounded_reads: bool = False,
 ) -> Iterator[T]:
     # Callers choose a static table; keyset pages never retain the run product.
     columns = {"batch_preparations": "ordinal", "batch_prepared_members": "position"}
@@ -231,9 +232,16 @@ def rows(
                 result.ordinal,
             ) != (row["shard_id"], row["ordinal"]):
                 raise IntegrityError("Batch shard index differs from its receipt")
-            ArtifactStore(repository.run_directory(run_id), create=False).verify(
-                repository.get_artifact(run_id, row[2])
+            store = ArtifactStore(
+                repository.run_directory(run_id),
+                create=False,
+                bounded_reads=bounded_reads,
             )
+            if (
+                store.verify(repository.get_registered_artifact(run_id, row[2])) is None
+                and bounded_reads
+            ):
+                raise IntegrityError("batch preparation receipt must be retained")
             yield result
         after = int(page[-1][0])
 

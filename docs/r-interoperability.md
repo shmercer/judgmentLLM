@@ -1129,8 +1129,11 @@ and confidence, and unsuccessful attempts with missing scores.
 The ordinary public comparative fixture uses separate CLI processes on
 both exact Messages models with a configured synthetic key. With a
 non-editable wheel, it pins the installed reader and reopens named partial
-and final cuts with `batch result-cut`. The fixture saves the offline create
-proof before projection and binds collection and resume to its commitment.
+and final cuts with `batch result-cut`. If the submission reply is lost, use
+the original preparation seal with `batch create-proof --json`. Read
+`data.acceptance.create_receipt` and save `data.create_proof_sha256` when
+`data.state` is `accepted`. The fixture does this offline before projection
+and binds collection and resume to the saved commitment.
 R/jsonlite checks the echoed commitment and original receipt, then joins the
 verified crosswalk, canonical JSONL, R CSV and member usage by their original IDs.
 The R CSV supplies presented `ID1` and `ID2` and the observed `better_id`

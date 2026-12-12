@@ -76,7 +76,7 @@ from judgmentllm.execution.native_batch import (
 )
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -94,6 +94,7 @@ from judgmentllm.persistence.models import (
     utc_now,
 )
 from judgmentllm.persistence.native_batch import (
+    BATCH_METADATA_MAX_BYTES,
     detail,
     fact,
     latest,
@@ -180,14 +181,16 @@ def _read_screened_reference(
     screen: Callable[[bytes], None],
 ) -> _Receipt | None:
     """Screen the exact named receipt bytes before hashing or decoding them."""
-    store = ArtifactStore(repository.run_directory(run_id), create=False)
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
     path = store.reference_path(reference)
     try:
-        with path.open("rb") as stream:
-            raw = stream.read(4_194_305)
+        with open_regular_file(path, max_bytes=BATCH_METADATA_MAX_BYTES) as stream:
+            raw = stream.read(BATCH_METADATA_MAX_BYTES + 1)
     except FileNotFoundError:
         return None
-    if len(raw) > 4_194_304:
+    if len(raw) > BATCH_METADATA_MAX_BYTES:
         raise IntegrityError("batch metadata receipt exceeds its bound")
     screen(raw)
     value = model.model_validate_json(raw)
@@ -1689,26 +1692,35 @@ def _registered_evidence(
 ) -> bool:
     raw = canonical_bytes(model)
     try:
-        artifact = repository.get_artifact(run_id, bytes_digest(raw))
+        artifact = repository.get_registered_artifact(run_id, bytes_digest(raw))
     except NotFoundError:
         return False
-    return (
-        ArtifactStore(repository.run_directory(run_id), create=False).read(artifact)
-        == raw
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
     )
+    return store.read(artifact, max_bytes=len(raw)) == raw
 
 
 def _ordinary_sender(
     repository: Repository, run_id: str, scope: OrdinaryBatchScope
 ) -> BatchCredentialSenderV1 | None:
-    return latest(
-        repository,
-        run_id,
-        "cursor",
-        scope.sender_entity,
-        BatchCredentialSenderV1,
-        require_retained=True,
-    )
+    senders = repository.connection.execute(
+        "SELECT entity_id,receipt_sha256,record_json FROM batch_facts "
+        "WHERE run_id=? AND kind='cursor' AND entity_id IN (?,?) LIMIT 2",
+        (run_id, HAIKU_SENDER, SONNET_SENDER),
+    ).fetchall()
+    if not senders:
+        return None
+    if len(senders) != 1 or senders[0]["entity_id"] != scope.sender_entity:
+        raise IntegrityError("ordinary Anthropic Batch has conflicting senders")
+    (row,) = senders
+    sender = BatchCredentialSenderV1.model_validate_json(row["record_json"])
+    raw = canonical_bytes(sender)
+    if tuple(row[1:]) != (bytes_digest(raw), raw.decode()) or not _registered_evidence(
+        repository, run_id, sender
+    ):
+        raise IntegrityError("ordinary Anthropic Batch lacks its original sender")
+    return sender
 
 
 def _has_ordinary_binding(
@@ -1729,7 +1741,9 @@ def _bound_ordinary_receipt(
     adapter: AnthropicBatchAdapter,
     scope: OrdinaryBatchScope,
 ) -> AnthropicBatchCreateReceiptV1 | None:
-    proof = read_reference(repository, run_id, scope.create_binding, _CreateBinding)
+    proof = read_reference(
+        repository, run_id, scope.create_binding, _CreateBinding, bounded_reads=True
+    )
     if create is None:
         if sender is not None or proof is not None:
             raise IntegrityError(
@@ -1764,13 +1778,14 @@ def _bound_ordinary_receipt(
     if create.receipt is not None:
         return create.receipt
     try:
-        artifact = repository.get_artifact(run_id, proof.receipt_sha256)
+        artifact = repository.get_registered_artifact(run_id, proof.receipt_sha256)
     except NotFoundError:
         # Earlier digest-only bindings provide no original acknowledgment bytes.
         return None
-    if artifact.byte_length > CONTROL_BYTES:
-        raise IntegrityError(f"{scope.name} Batch acknowledgment exceeds its bound")
-    raw = ArtifactStore(repository.run_directory(run_id), create=False).read(artifact)
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
+    raw = store.read(artifact, max_bytes=CONTROL_BYTES)
     receipt = adapter.decode_receipt(raw, create.intent)
     if (
         not isinstance(receipt, AnthropicBatchCreateReceiptV1)
@@ -1798,7 +1813,16 @@ def _fixture_shard(
 ) -> tuple[AnthropicBatchShardV1, str | None]:
     run_id = manifest.run_id
     prepared = tuple(
-        islice(rows(repository, "batch_preparations", run_id, AnthropicBatchShardV1), 2)
+        islice(
+            rows(
+                repository,
+                "batch_preparations",
+                run_id,
+                AnthropicBatchShardV1,
+                bounded_reads=True,
+            ),
+            2,
+        )
     )
     batches = repository.connection.execute(
         "SELECT b.batch_uid,b.provider,b.membership_sha256,b.remote_id,"
@@ -1861,10 +1885,10 @@ def _fixture_create(
     )
     instance = semantic_digest("batch-operation-instance-v1", [logical, 1])
     reference = AnthropicBatchSession.receipt_reference(instance)
-    store = ArtifactStore(repository.run_directory(run_id), create=False)
     if not waiting:
         if operations or submissions or facts or batch_remote_id is not None:
             raise IntegrityError("Anthropic fixture create requires an unused shard")
+        store = ArtifactStore(repository.run_directory(run_id), create=False)
         try:
             store.reference_path(reference).stat()
         except FileNotFoundError:
@@ -1900,7 +1924,7 @@ def _fixture_create(
         or intent.payload_sha256 != submission.payload_sha256
         or intent.payload_sha256 != shard.input.sha256
         or canonical_bytes(intent) != raw
-        or store.read(repository.get_artifact(run_id, digest)) != raw
+        or not _registered_evidence(repository, run_id, intent)
     ):
         raise IntegrityError("Anthropic fixture create differs from the sealed shard")
     receipt = _read_screened_reference(
@@ -1935,7 +1959,7 @@ def _fixture_create(
         or submission.certainty != "accepted"
         or submission.remote_id != receipt.remote_id
         or batch_remote_id != receipt.remote_id
-        or store.read(repository.get_artifact(run_id, receipt_sha)) != encoded
+        or not _registered_evidence(repository, run_id, receipt)
     ):
         raise IntegrityError(
             "Anthropic fixture projection differs from the original receipt"

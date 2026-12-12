@@ -706,11 +706,12 @@ One explicit submit checks the original config and sources before resolving
 the workspace-scoped `ANTHROPIC_API_KEY`. It uses the same atomic sender
 binding, create journal and committed acknowledgment as the
 [ordinary Haiku rubric path](#ordinary-haiku-submission-and-collection).
-Repeating submit can return the original receipt from the store. With no
-committed acknowledgment, acceptance stays unresolved. Refresh, collect and
-resume use the original key and the pinned job and source, with the same
-invocation, record and source limits as the ordinary rubric paths. Remote
-cancel, scientific retry and frozen-snapshot execution are outside this scope.
+Use `batch create-proof` to read the original receipt after a lost submit
+reply. With no committed acknowledgment, acceptance stays unresolved.
+Refresh, collect and resume use the original key and the pinned job and source,
+with the same invocation, record and source limits as the ordinary rubric paths.
+Remote cancel, scientific retry and frozen-snapshot execution are outside this
+scope.
 
 Collection uses the comparative model, member and Messages response-ID bindings
 described above. It retains the established usage and result evidence once
@@ -728,12 +729,15 @@ separate qualification.
 ### Offline ordinary create verification
 
 The ordinary Haiku and Sonnet rubric and bounded native comparative paths
-share the sender, intent, sealed shard and committed acknowledgment verifier. The proof reads one original shard and its single
-create operation using a file-preserving registry snapshot. A committed receipt
-can supply the proof even if its named reference or acceptance projection has
-yet to be published. A receipt with no committed binding cannot supply proof.
-The reader uses the sealed run's local control evidence and keeps recovery,
-result collection and audit publication out of the read path.
+share the sender, intent, sealed shard and committed acknowledgment verifier.
+The proof reads one original shard and its single create operation using a
+file-preserving registry snapshot and verifies one matching retained sender.
+A committed receipt can supply proof before publication of its named
+reference or projection of acceptance. Earlier digest-only bindings can supply
+proof when the original named receipt is retained and matches the committed
+binding. The credential-free reader uses local control metadata, including the
+private commitment to the original sender, and leaves the original evidence
+and acceptance projection in place.
 
 When a caller supplies the saved commitment for collection, the owned
 collection session reopens the original create evidence and pins its job

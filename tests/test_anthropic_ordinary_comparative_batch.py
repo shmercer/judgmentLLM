@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,7 @@ from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_responses_batch_study import archived_previews as archived_previews
 from test_openai_responses_batch_study import companion, records
 
+from judgmentllm.anthropic_batch_transport import HAIKU_SENDER, SONNET_SENDER
 from judgmentllm.evidence.usage import ReportedUsageInput
 from scripts.anthropic_batch_fixture import Service
 
@@ -188,7 +191,10 @@ def comparative_lifecycle(
         root, "batch", "submit", *scope, fault="after_ordinary_create_binding", code=77
     )
     assert service.events() == [("POST", BATCH)]
+    status = cli(root, "batch", "status", *scope, mode="closed")["data"]["batch"]
+    assert status["accepted_jobs"] == 0 and status["unresolved_operations"] == 1
     proof = read_create_proof(root, scope, seal)
+    assert service.events() == [("POST", BATCH)]
     assert proof["state"] == "accepted"
     acceptance = proof["acceptance"]
     receipt = acceptance["create_receipt"]
@@ -453,8 +459,15 @@ def test_ordinary_comparative_withholds_bad_binding(
     tmp_path: Path, model: str, fault: str
 ) -> None:
     effort = "high" if model == SONNET else None
-    service, scope, _, _ = comparative_case(tmp_path, model, effort)
-    receipt = ordinary(tmp_path, "batch", "submit", *scope)["data"]["create_receipt"]
+    service, scope, manifest, _ = comparative_case(tmp_path, model, effort)
+    submission = ordinary(tmp_path, "batch", "submit", *scope)["data"]
+    receipt = submission["create_receipt"]
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert submission["source_manifest_sha256"] == seal
+    proof = read_create_proof(tmp_path, scope, seal)
+    assert proof["state"] == "accepted" and proof["source_manifest_sha256"] == seal
+    assert proof["acceptance"]["create_receipt"] == receipt
+    assert service.events() == [("POST", BATCH)]
     requests = json.loads(service.body())["requests"]
     params = requests[0]["params"]
     if effort is None:
@@ -524,6 +537,92 @@ def test_ordinary_comparative_lost_ack_never_resends(
         assert unresolved["data"]["batch"]["accepted_jobs"] == 0
     assert service.events() == [("POST", BATCH)]
     assert not list((manifest.parent / "batch/operations").glob("*.json"))
+
+
+def test_ordinary_comparative_requires_committed_create_binding(tmp_path: Path) -> None:
+    service, scope, manifest, _ = comparative_case(tmp_path, HAIKU)
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    fresh = read_create_proof(tmp_path, scope, seal)
+    assert fresh["state"] == "unresolved"
+    assert fresh["acceptance"] is fresh["create_proof_sha256"] is None
+    ordinary(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="before_ordinary_create_binding_commit",
+        code=77,
+    )
+    assert (manifest.parent / "batch/anthropic-ordinary-haiku-create.json").is_file()
+    assert read_create_proof(tmp_path, scope, seal) == fresh
+    assert service.events() == [("POST", BATCH)]
+
+
+def test_ordinary_comparative_reads_historical_named_receipt(tmp_path: Path) -> None:
+    service, scope, manifest, _ = comparative_case(tmp_path, HAIKU)
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    ordinary(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="historical_named_receipt",
+        code=77,
+    )
+    (named,) = (manifest.parent / "batch/operations").glob("*.json")
+    raw = named.read_bytes()
+    registry = tmp_path / "store/registry.sqlite3"
+    with closing(
+        sqlite3.connect(registry.as_uri() + "?mode=ro", uri=True)
+    ) as connection:
+        assert (
+            connection.execute(
+                "SELECT 1 FROM artifacts WHERE run_id=? AND sha256=?",
+                ("001", hashlib.sha256(raw).hexdigest()),
+            ).fetchone()
+            is None
+        )
+    proof = read_create_proof(tmp_path, scope, seal)
+    assert proof["state"] == "accepted"
+    assert proof["acceptance"]["create_receipt"] == json.loads(raw)
+    assert service.events() == [("POST", BATCH)] and named.read_bytes() == raw
+
+
+@pytest.mark.parametrize("contradiction", ["sender", "projected_job", "receipt_file"])
+def test_ordinary_comparative_proof_withholds_inconsistent_acceptance(
+    tmp_path: Path, contradiction: str
+) -> None:
+    service, scope, manifest, _ = comparative_case(tmp_path, HAIKU)
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    submitted = ordinary(tmp_path, "batch", "submit", *scope)["data"]
+    registry = tmp_path / "store/registry.sqlite3"
+    if contradiction == "receipt_file":
+        (named,) = (manifest.parent / "batch/operations").glob("*.json")
+        named.unlink()
+        named.mkdir()
+    else:
+        with closing(sqlite3.connect(registry)) as connection, connection:
+            if contradiction == "sender":
+                changed = connection.execute(
+                    "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) "
+                    "SELECT run_id,kind,?,receipt_sha256,record_json FROM batch_facts "
+                    "WHERE run_id=? AND kind='cursor' AND entity_id=?",
+                    (SONNET_SENDER, "001", HAIKU_SENDER),
+                )
+            else:
+                changed = connection.execute(
+                    "UPDATE batches SET remote_id=? WHERE run_id=? AND remote_id=?",
+                    (
+                        "msgbatch_inconsistent",
+                        "001",
+                        submitted["create_receipt"]["remote_id"],
+                    ),
+                )
+            assert changed.rowcount == 1
+    proof = read_create_proof(tmp_path, scope, seal)
+    assert proof["state"] == "mismatch"
+    assert proof["acceptance"] is proof["create_proof_sha256"] is None
+    assert service.events() == [("POST", BATCH)]
 
 
 def test_ordinary_comparative_requires_original_sources(tmp_path: Path) -> None:
