@@ -679,6 +679,10 @@ def results_provenance(
             help="Verify a saved native Batch audit in its original run store."
         ),
     ] = None,
+    settled_audit_sha256: Annotated[
+        str | None,
+        typer.Option(help="Verify this exact registered settled audit manifest."),
+    ] = None,
     include_occurrences: Annotated[
         bool,
         typer.Option(
@@ -688,16 +692,28 @@ def results_provenance(
     json_output: JsonOption = False,
 ) -> None:
     """Publish run provenance or reopen a named native Batch audit offline."""
-    if bundle_id is None:
+    if bundle_id is None and settled_audit_sha256 is None:
         perform(
             lambda: export_run_provenance(
                 run, store=store, include_occurrences=include_occurrences
             )
         )
     else:
-        if include_occurrences:
-            fail("validation", "--include-occurrences cannot be used with --bundle-id")
-        perform(lambda: export_batch_provenance(run, store=store, bundle_id=bundle_id))
+
+        def reopen():
+            if include_occurrences:
+                raise LifecycleError(
+                    "validation",
+                    "--include-occurrences cannot be used with --bundle-id",
+                )
+            return export_batch_provenance(
+                run,
+                store=store,
+                bundle_id=bundle_id,
+                settled_audit_sha256=settled_audit_sha256,
+            )
+
+        perform(reopen, inspect_on_error=settled_audit_sha256 is None)
 
 
 @results_app.command("publish-decisions")

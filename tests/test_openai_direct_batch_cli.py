@@ -327,10 +327,12 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
     )
     assert service.events() == [*before, ("LOOKUP", "openai")]
     invoke("status", *selection, "--refresh")
+    publish = () if grouped else ("--publish-settled-cut",)
     partial_result = invoke(
         "collect",
         *selection,
         *proof_options,
+        *publish,
         "--wait",
         exit_code=3,
         error_category="partial_completion",
@@ -338,10 +340,77 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
     assert partial_result["batch"]["missing_members"] == 0
     assert partial_result["batch"]["recovery_required"]
     assert partial_result["create_proof_sha256"] == commitment
-    settled = invoke("resume", *selection, *proof_options)
+    assert "settled_cut" not in partial_result
+    if grouped:
+        settled = invoke("resume", *selection, *proof_options)
+        final = cli(tmp_path, "results", "provenance", *selection)
+    else:
+        partial_audit = cli(tmp_path, "results", "provenance", *selection)
+        settled = invoke("collect", *selection, *proof_options, *publish)
+        cut = settled["settled_cut"]
+        bundle = ("--bundle-id", cut["bundle_id"])
+        digest = ("--settled-audit-sha256", cut["audit_manifest_sha256"])
+        read = partial(cli, tmp_path, "results", "provenance", *selection)
+        assert cut["create_proof_sha256"] == commitment
+        assert (
+            cut["run_id"],
+            cut["source_manifest_sha256"],
+            cut["provider"],
+            cut["model"],
+        ) == ("001", seal, "openai", "gpt-6.1-terra")
+        assert (
+            invoke("collect", *selection, *proof_options, *publish)["settled_cut"]
+            == cut
+        )
+
+        other = cli(tmp_path, "results", "provenance", *selection)
+        foreign_selection = ("--run", "002", "--store", str(store))
+        invoke(
+            "prepare",
+            *foreign_selection,
+            "--config",
+            str(tmp_path / "scoring.json"),
+            key="",
+        )
+        foreign = cli(tmp_path, "results", "provenance", *foreign_selection)
+        before_store, before_service = snapshot(store), service.events()
+        final = read(*bundle, *digest)
+        assert final["settled_cut"] == cut
+        assert bytes_digest(Path(final["manifest_path"]).read_bytes()) == digest[1]
+        historical = read(
+            "--bundle-id", partial_audit["manifest"]["bundle_id"], full_envelope=True
+        )
+        assert historical["run_status"] == "completed"
+        assert "settled_cut" not in historical["data"]
+        assert (
+            companion(partial_audit, "results.jsonl").read_bytes()
+            == companion(final, "results.jsonl").read_bytes()
+        )
+        read(*digest, exit_code=2)
+        read(*bundle, "--settled-audit-sha256", "0" * 64, exit_code=1)
+        for wrong in (partial_audit, other, foreign):
+            read(
+                "--bundle-id",
+                wrong["manifest"]["bundle_id"],
+                "--settled-audit-sha256",
+                bytes_digest(Path(wrong["manifest_path"]).read_bytes()),
+                exit_code=1,
+            )
+        original = (
+            Path(final["manifest_path"]).parents[2]
+            / "batch"
+            / "operations"
+            / f"{receipt['instance_id']}.json"
+        )
+        held = original.with_suffix(".held")
+        original.rename(held)
+        try:
+            read(*bundle, *digest, exit_code=1)
+        finally:
+            held.rename(original)
+        assert snapshot(store) == before_store and service.events() == before_service
     assert not settled["batch"]["recovery_required"]
     assert settled["create_proof_sha256"] == commitment
-    final = cli(tmp_path, "results", "provenance", *selection)
     invoke("resume", *selection)
     replay = cli(tmp_path, "results", "provenance", *selection)
     for name in ("members.jsonl", "results.jsonl", "operations.jsonl"):
@@ -394,6 +463,7 @@ def test_installed_r_ordinary_direct_batch(tmp_path: Path, grouped: bool) -> Non
                 "proof": proof,
                 "partial": partial_result,
                 "settled": settled,
+                "verified_settled_cut": final.get("settled_cut"),
             }
         ),
         encoding="utf-8",
@@ -420,6 +490,11 @@ stopifnot(proof$proof_version == 1L, proof$state == "accepted",
   identical(acceptance$create_receipt, receipt),
   identical(saved$partial$create_proof_sha256, proof$create_proof_sha256),
   identical(saved$settled$create_proof_sha256, proof$create_proof_sha256))
+if (!is.null(saved$settled$settled_cut)) {
+  stopifnot(identical(saved$settled$settled_cut, saved$verified_settled_cut),
+    identical(saved$verified_settled_cut$create_proof_sha256, proof$create_proof_sha256),
+    identical(saved$verified_settled_cut$model, args[8]))
+}
 expected <- as.integer(args[7])
 stopifnot(submission$run_id == "001", submission$command == "batch submit",
   length(jobs) == 1L, length(operations) == 2L, length(members) == 1L,

@@ -208,6 +208,7 @@ class BatchContinuationV1(TypedDict, total=False):
     openai_keyring_seal: str | None
     submit_limits: BatchSubmitLimitsV1 | None
     expected_create_proof_sha256: str | None
+    publish_settled_cut: bool
 
 
 def prepare_batch(
@@ -598,6 +599,7 @@ async def _control(
     openai_keyring_seal: str | None = None,
     submit_limits: BatchSubmitLimitsV1 | None = None,
     expected_create_proof_sha256: str | None = None,
+    publish_settled_cut: bool = False,
     scheduled: CollectWaitPass | None = None,
     collection_entered: float | None = None,
 ) -> BatchRunStatusV1:
@@ -619,6 +621,15 @@ async def _control(
     )
     waiting = action == "wait"
     with _errors():
+        if publish_settled_cut and (
+            action not in ("collect", "wait")
+            or expected_create_proof_sha256 is None
+            or retry is not None
+        ):
+            raise LifecycleError(
+                "validation",
+                "Settled cut publication requires receipt-bound batch collect",
+            )
         if expected_create_proof_sha256 is not None:
             _require_sha256(expected_create_proof_sha256, "create proof")
             if action not in ("collect", "wait", "resume") or any(
@@ -742,6 +753,11 @@ async def _control(
             raise LifecycleError(
                 "unsupported_capability",
                 "Create proof requires ordinary Anthropic or OpenAI direct Batch collection",
+            )
+        if publish_settled_cut and manifest.task_kind != "rubric":
+            raise LifecycleError(
+                "unsupported_capability",
+                "Settled cut publication requires ordinary direct rubric Batch",
             )
         ordinary_responses = ordinary_comparative or ordinary_direct
         if submit_limits is not None and not (
@@ -1521,15 +1537,38 @@ async def acollect_batch(
 
     async def collect(reporter: BatchProgressReporter | None) -> BatchRunStatusV1:
         if wait_seconds is not None:
-            return await _wait_for_batch(
+            status = await _wait_for_batch(
                 run_id, wait_seconds, entered=entered, reporter=reporter, **kwargs
             )
-        return await _control(
-            "wait" if wait else "collect",
-            run_id,
-            collection_entered=entered if reporter is not None else None,
-            **kwargs,
-        )
+        else:
+            status = await _control(
+                "wait" if wait else "collect",
+                run_id,
+                collection_entered=entered if reporter is not None else None,
+                **kwargs,
+            )
+        if (
+            kwargs.get("publish_settled_cut")
+            and status.outcome == "ok"
+            and status.create_proof_sha256 is not None
+            and status.batch.accepted_jobs == 1
+            and not status.batch.recovery_required
+            and not status.batch.local_stop
+        ):
+            from judgmentllm.execution.batch_exports import export_batch_audit
+
+            store = status.artifacts["store"]
+            assert store is not None
+            root = Path(store)
+            with _errors(status.run_id, root):
+                report = export_batch_audit(
+                    status.run_id,
+                    root,
+                    publish_settled_for=status.create_proof_sha256,
+                    scratch_directory=_batch_verification_scratch(root),
+                )
+            status = status.model_copy(update={"settled_cut": report.settled_cut})
+        return status
 
     if progress is None:
         return await collect(None)
@@ -1714,11 +1753,34 @@ def stop_batch(
 
 
 def export_batch_provenance(
-    run_id: str | Path, *, store: str | Path | None = None, bundle_id: str | None = None
+    run_id: str | Path,
+    *,
+    store: str | Path | None = None,
+    bundle_id: str | None = None,
+    settled_audit_sha256: str | None = None,
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
     """Publish or reopen the normalized/provenance bundle from one audit cut."""
     from judgmentllm.execution.batch_exports import export_batch_audit
 
+    if settled_audit_sha256 is not None:
+        with _errors():
+            _require_sha256(bundle_id, "bundle ID")
+            _require_sha256(settled_audit_sha256, "settled audit manifest")
+            if store is None or not isinstance(run_id, str):
+                raise LifecycleError(
+                    "validation",
+                    "Settled audit verification requires the original store and run ID",
+                )
+            root = Path(store).resolve()
+            scratch = _batch_verification_scratch(root)
+        with _errors(run_id, root):
+            return export_batch_audit(
+                run_id,
+                root,
+                bundle_id=bundle_id,
+                settled_audit_sha256=settled_audit_sha256,
+                scratch_directory=scratch,
+            )
     with _errors():
         identifier, root = resolve_run_for_inspection(
             run_id,

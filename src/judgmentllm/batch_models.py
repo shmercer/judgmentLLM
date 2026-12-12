@@ -287,6 +287,20 @@ class BatchDetailV1(EvidenceModel):
     recovery_required: bool
 
 
+class BatchSettledCutV1(EvidenceModel):
+    """The one registered settled audit selected by ordinary Batch collection."""
+
+    schema_version: Literal[1] = 1
+    run_id: ID
+    store_sha256: SHA256
+    source_manifest_sha256: SHA256
+    provider: Literal["openai", "anthropic"]
+    model: ID
+    create_proof_sha256: SHA256
+    bundle_id: SHA256
+    audit_manifest_sha256: SHA256
+
+
 class BatchRunStatusV1(EvidenceModel):
     run_id: ID
     run_status: RunState
@@ -303,6 +317,9 @@ class BatchRunStatusV1(EvidenceModel):
         Field(default=None, exclude_if=lambda value: value is None)
     )
     create_proof_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    settled_cut: BatchSettledCutV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

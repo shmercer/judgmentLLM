@@ -36,6 +36,7 @@ from judgmentllm.batch_models import (
     BatchMemberV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchSettledCutV1,
     BatchShardV1,
     BatchStatusEvidenceV1,
     BatchStopV1,
@@ -64,6 +65,13 @@ from judgmentllm.execution._openai_batch_admission import (
     StudyAnchor,
     StudySender,
 )
+from judgmentllm.execution.batch_settled import (
+    SETTLED_CUT_EVENT,
+    read_settled_registration,
+    require_create_at_cut,
+    settled_store_sha256,
+    verify_settled_create,
+)
 from judgmentllm.gemini_batch_models import (
     GeminiBatchAdmissionV1,
     GeminiBatchCarrierV1,
@@ -91,6 +99,7 @@ from judgmentllm.persistence.models import (
 )
 from judgmentllm.persistence.native_batch import (
     BATCH_METADATA_MAX_BYTES,
+    detail,
     latest,
     read_reference,
     register,
@@ -186,6 +195,9 @@ class BatchAuditReportV1(EvidenceModel):
     manifest_path: str
     manifest: BatchAuditManifestV1
     artifacts: dict[str, str | None]
+    settled_cut: BatchSettledCutV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class BatchJobProvenanceV1(EvidenceModel):
@@ -527,10 +539,18 @@ def export_batch_audit(
     *,
     bundle_id: str | None = None,
     scratch_directory: Path | None = None,
+    publish_settled_for: str | None = None,
+    settled_audit_sha256: str | None = None,
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
-    with ReadOnlyRepository(
-        root, preserve_files=bundle_id is not None, scratch_directory=scratch_directory
-    ) as inspection:
+    settled_cut = None
+    original_create = None
+    registered = None
+    inspection = ReadOnlyRepository(
+        root,
+        preserve_files=bundle_id is not None or publish_settled_for is not None,
+        scratch_directory=scratch_directory,
+    )
+    with inspection:
         if bundle_id is None:
             preflight_run_write(inspection, run_id, gemini_execution=True)
         manifest = _load_manifest(
@@ -558,6 +578,49 @@ def export_batch_audit(
         store = ArtifactStore(
             inspection.run_directory(run_id), create=False, bounded_reads=bounded
         )
+        settled = publish_settled_for is not None or settled_audit_sha256 is not None
+        if settled:
+            inspection.connection.execute("BEGIN")
+            registered = read_settled_registration(inspection, store, run_id)
+            if registered is not None:
+                settled_cut, _ = registered
+                if publish_settled_for is not None:
+                    if publish_settled_for != settled_cut.create_proof_sha256:
+                        raise IntegrityError(
+                            "Batch settled audit differs from the original create proof"
+                        )
+                    bundle_id = settled_cut.bundle_id
+                    settled_audit_sha256 = settled_cut.audit_manifest_sha256
+            if settled_audit_sha256 is not None and (
+                settled_cut is None
+                or settled_cut.bundle_id != bundle_id
+                or settled_cut.audit_manifest_sha256 != settled_audit_sha256
+                or settled_cut.store_sha256 != settled_store_sha256(root)
+            ):
+                raise IntegrityError(
+                    "Batch audit differs from the registered settled cut"
+                )
+            commitment = (
+                settled_cut.create_proof_sha256
+                if settled_cut is not None
+                else publish_settled_for
+            )
+            assert commitment is not None
+            run = inspection.get_run(run_id)
+            seal = run.manifest_sha256
+            if seal is None or (
+                settled_cut is not None
+                and (
+                    settled_cut.source_manifest_sha256,
+                    settled_cut.provider,
+                    settled_cut.model,
+                )
+                != (seal, run.provider, run.model)
+            ):
+                raise IntegrityError("Batch settled audit differs from the sealed run")
+            original_create = verify_settled_create(
+                inspection, manifest, seal, commitment
+            )
         if gemini:
             from judgmentllm.execution.gemini_batch import (
                 reject_unbound_developer_scope,
@@ -565,7 +628,7 @@ def export_batch_audit(
 
             reject_unbound_developer_scope(store)
         if bundle_id is not None:
-            if openai or gemini:
+            if not settled and (openai or gemini):
                 inspection.connection.execute("BEGIN")
             verify_named = (
                 type(manifest) is ExecutableRunManifestV12
@@ -600,6 +663,26 @@ def export_batch_audit(
                 ):
                     raise IntegrityError("batch audit cut differs from the bundle ID")
                 digest = bytes_digest(canonical_bytes(bundle))
+                if settled_cut is not None:
+                    assert original_create is not None and registered is not None
+                    _, registration_event = registered
+                    preceding_event = inspection.connection.execute(
+                        "SELECT max(event_seq) FROM events WHERE run_id=? AND event_seq<?",
+                        (run_id, registration_event),
+                    ).fetchone()[0]
+                    if (digest, bundle.cut.event_high_water_mark) != (
+                        settled_cut.audit_manifest_sha256,
+                        preceding_event,
+                    ):
+                        raise IntegrityError(
+                            "Batch settlement registration differs from the audit cut"
+                        )
+                    require_create_at_cut(
+                        inspection,
+                        run_id,
+                        bundle.cut.fact_high_water_mark,
+                        original_create,
+                    )
                 if not bounded:
                     store.read(inspection.get_artifact(run_id, digest))
                 if (
@@ -679,7 +762,7 @@ def export_batch_audit(
                 _verify_named_gemini_members(
                     inspection, store, manifest, cast(BatchAuditManifestV4, bundle)
                 )
-            return report(inspection, store, bundle)
+            return report(inspection, store, bundle, settled_cut)
     job_model = (
         GeminiBatchJobProvenanceV1
         if gemini
@@ -1060,12 +1143,64 @@ def export_batch_audit(
         finally:
             connection.execute("ROLLBACK")
         identity = store.put(canonical_bytes(bundle), "application/json")
+        reference = f"batch/audits/{identifier}.json"
         with repository.transaction():
+            if publish_settled_for is not None:
+                assert original_create is not None
+                if read_settled_registration(repository, store, run_id) is not None:
+                    raise IntegrityError(
+                        "Batch settled audit was registered during publication"
+                    )
+                if (
+                    high("events", "event_seq"),
+                    high("results", "result_seq"),
+                    high("batch_facts", "fact_seq"),
+                ) != (
+                    cut.event_high_water_mark,
+                    cut.result_high_water_mark,
+                    cut.fact_high_water_mark,
+                ):
+                    raise IntegrityError(
+                        "Batch audit cut advanced during settlement publication"
+                    )
+                batch = detail(repository, run_id, manifest.batch_shard_count)
+                if (
+                    batch.jobs != 1
+                    or batch.accepted_jobs != 1
+                    or batch.recovery_required
+                    or batch.local_stop
+                ):
+                    raise IntegrityError("Batch audit cut has unsettled collection")
+                require_create_at_cut(
+                    repository, run_id, cut.fact_high_water_mark, original_create
+                )
+                assert isinstance(
+                    manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+                )
+                settled_cut = BatchSettledCutV1(
+                    run_id=run_id,
+                    store_sha256=settled_store_sha256(root),
+                    source_manifest_sha256=cut.source_manifest_sha256,
+                    provider="openai" if openai else "anthropic",
+                    model=manifest.batch_context.model,
+                    create_proof_sha256=publish_settled_for,
+                    bundle_id=identifier,
+                    audit_manifest_sha256=identity.sha256,
+                )
+                registration = store.put(
+                    canonical_bytes(settled_cut), "application/json"
+                )
+                repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
+                    run_id, registration, event_state=SETTLED_CUT_EVENT
+                )
             if openai:
                 # A shared fact receipt can be reused without creating an event.
                 # Recheck both append-only boundaries under the writer lock before
                 # the bundle's registration event attests the snapshot.
-                if (high("events", "event_seq"), high("batch_facts", "fact_seq")) != (
+                if publish_settled_for is None and (
+                    high("events", "event_seq"),
+                    high("batch_facts", "fact_seq"),
+                ) != (
                     cut.event_high_water_mark,
                     cut.fact_high_water_mark,
                 ):
@@ -1079,8 +1214,12 @@ def export_batch_audit(
                 register(repository, run_id, file.artifact)
             if not openai:
                 register(repository, run_id, identity)
-        store.publish_reference(identity, f"batch/audits/{identifier}.json")
-        return report(repository, store, bundle)
+            if publish_settled_for is not None:
+                # Commit the designation only after its named audit can be opened.
+                store.publish_reference(identity, reference)
+        if publish_settled_for is None:
+            store.publish_reference(identity, reference)
+        return report(repository, store, bundle, settled_cut)
 
 
 def _verify_named_http_diagnostics(
@@ -1825,7 +1964,10 @@ def _verify_named_gemini_members(
 
 
 def report(
-    repository: Repository, store: ArtifactStore, bundle: BatchAuditManifestV1
+    repository: Repository,
+    store: ArtifactStore,
+    bundle: BatchAuditManifestV1,
+    settled_cut: BatchSettledCutV1 | None = None,
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
     path = str(store.reference_path(f"batch/audits/{bundle.bundle_id}.json"))
     model = (
@@ -1844,5 +1986,6 @@ def report(
             manifest_path=path,
             manifest=bundle,
             artifacts={"store": str(repository.root), "export": path},
+            settled_cut=settled_cut,
         )
     )

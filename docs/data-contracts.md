@@ -1654,3 +1654,21 @@ for the exact offline comparative scope. The field is omitted on text and
 rubric seals. The existing prepared occurrence crosswalk, schema-1 pairwise
 results and audit V4 carry occurrence identity, the supplied winner and
 once-per-member usage. [Gemini comparative Batch](native-batch.md#native-comparative-preparation)
+
+### Settled direct Batch cut v1
+
+`BatchSettledCutV1` is the optional `settled_cut` in the collection and
+verified audit reports. It carries `schema_version: 1`, `run_id`,
+`store_sha256`, `source_manifest_sha256`, `provider`, `model`,
+`create_proof_sha256`, `bundle_id` and `audit_manifest_sha256`.
+The audit digest is the SHA-256 of the exact V2 or V3 manifest bytes.
+The store commitment binds the resolved store path and the local directory
+and registry file identities. Keep the original store for verification.
+
+The registration identifies the cut whose event, result and fact watermarks
+were current under the registry write lock when collection was verified
+settled. The original acceptance must be present at that fact watermark.
+The named verifier checks the registration against the saved audit and
+reverifies the original receipt. Existing audit manifests and companions
+retain their versions.
+[CLI usage](cli-spec.md#settled-direct-rubric-batch-audit)
