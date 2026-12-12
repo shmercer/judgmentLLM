@@ -3446,7 +3446,7 @@ def test_gemini_v15_reconstructs_before_publication(
             return members > 0
 
         with monkeypatch.context() as patch:
-            patch.setattr(batch, "_starts_shard", split)
+            patch.setattr(batch, "starts_shard", split)
             return preseal(*args, **kwargs)
 
     preseal = batch.preseal_batches
