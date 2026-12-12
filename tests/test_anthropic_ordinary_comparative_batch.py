@@ -37,19 +37,22 @@ SIGNATURE_MARKER = "synthetic-screened-haiku-signature"
 
 
 def comparative_case(
-    root: Path, model: str, effort: str | None = None
+    root: Path, model: str, effort: str | None = None, *, repeats: int = 1
 ) -> tuple[Service, tuple[str, ...], Path, list[dict[str, Any]]]:
     original = records(CJ / "pairs_demo.jsonl")[0]
     reversal = records(CJ / "pairs_reversal_demo.jsonl")[0]
     schedule = [
         original,
         reversal,
-        original
-        | {
-            "pair_uid": "0001",
-            "source_pair_uid": original["pair_uid"],
-            "repetition_index": 1,
-        },
+        *(
+            original
+            | {
+                "pair_uid": f"{index:04}",
+                "source_pair_uid": original["pair_uid"],
+                "repetition_index": index,
+            }
+            for index in range(1, repeats + 1)
+        ),
     ]
     pairs = root / "pairs.jsonl"
     pairs.write_text(
@@ -450,6 +453,148 @@ def test_ordinary_comparative_installed(
     comparative_lifecycle: tuple[Path, dict[str, Any], Path],
 ) -> None:
     assert comparative_lifecycle[2].is_file()
+
+
+@pytest.mark.parametrize(
+    ("model", "case"),
+    [
+        (HAIKU, "resume"),
+        (SONNET, "complete"),
+        (HAIKU, "declared"),
+        (SONNET, "streamed"),
+    ],
+)
+def test_ordinary_comparative_collection_envelope(
+    tmp_path: Path, model: str, case: str
+) -> None:
+    service, scope, manifest, schedule = comparative_case(tmp_path, model, repeats=25)
+    submission = ordinary(tmp_path, "batch", "submit", *scope)["data"]
+    receipt = submission["create_receipt"]
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    proof = read_create_proof(tmp_path, scope, seal)
+    assert proof["acceptance"]["create_receipt"] == receipt
+    pin = ("--expected-create-proof-sha256", proof["create_proof_sha256"])
+    job = BATCH + "/" + receipt["remote_id"]
+    result_get = ("GET", job + "/results")
+    requests = json.loads(service.body())["requests"]
+    assert len(requests) == len(schedule) == 27
+    assert len(service.body()) < 100_000
+
+    # Valid JSONL records at the framed record ceiling, in reverse member order.
+    frame_sizes = [65_536] * len(requests)
+    assert sum(frame_sizes) == 1_769_472 > 1_048_576
+    oversize = case in {"declared", "streamed"}
+    if oversize:
+        service.set("duplicate", True)
+        frame_sizes.append(1024)
+    service.set("frame_size", frame_sizes)
+    if case != "streamed":
+        service.set("declared_length", sum(frame_sizes))
+    service.set("track_result_reads", True)
+
+    if case == "resume":
+        unfit = ordinary(
+            tmp_path, "batch", "collect", *scope, *pin, "--max-io-steps", "128", code=3
+        )["data"]
+        assert unfit["collection"]["codes"] == ["collection_budget_unfit"]
+        assert result_get not in service.events()
+        partial = ordinary(
+            tmp_path,
+            "batch",
+            "collect",
+            *scope,
+            *pin,
+            "--max-io-steps",
+            "192",
+            "--max-result-rows",
+            "13",
+            code=3,
+        )["data"]
+        assert partial["batch"]["missing_members"] == 14
+        assert partial["create_proof_sha256"] == proof["create_proof_sha256"]
+        checkpoint = audit(tmp_path, scope)
+        partial_path = companion(checkpoint, "members.jsonl")
+        partial_bytes = partial_path.read_bytes()
+        prefix = {
+            row["preparation"]["member_key"]: row["evidence"]
+            for row in records(partial_path)
+            if row["evidence"] is not None
+        }
+        assert set(prefix) == {request["custom_id"] for request in requests[-13:]}
+
+    result = ordinary(
+        tmp_path,
+        "batch",
+        "resume" if case == "resume" else "collect",
+        *scope,
+        *pin,
+        "--max-io-steps",
+        "192",
+        code=1 if oversize else 0,
+    )["data"]
+    accepted = 0 if case == "declared" else len(requests)
+    assert result["create_proof_sha256"] == proof["create_proof_sha256"]
+    assert result["batch"]["missing_members"] == len(requests) - accepted
+    assert result["batch"]["recovery_required"] is oversize
+    assert result["collection"]["codes"] == (["source_limit"] if oversize else [])
+    report = audit(tmp_path, scope)
+    (operation,) = records(companion(report, "operations.jsonl"))
+    assert operation["receipt"] == receipt and operation["intent"]["sequence"] == 1
+    results = records(companion(report, "results.jsonl"))
+    members = records(companion(report, "members.jsonl"))
+    evidence = {
+        row["preparation"]["member_key"]: row["evidence"]
+        for row in members
+        if row["evidence"] is not None
+    }
+    assert len(results) == len(evidence) == accepted
+    assert len(members) == len(requests)
+    observations = set()
+    for position, wire in enumerate(service.result_rows(1, requests, False)[:accepted]):
+        key = wire["custom_id"]
+        member = evidence[key]
+        usage = member["usage"]
+        assert member["source_position"] == position
+        assert usage["submission_id"] == receipt["instance_id"]
+        assert usage["remote_response_id"] == wire["result"]["message"]["id"]
+        assert (usage["input_tokens"], usage["output_tokens"]) == (7, 3)
+        observations.add(usage["observation_id"])
+        raw = json.dumps(wire, separators=(",", ":")).encode().ljust(65_535, b" ")
+        original = member["original"]
+        assert original["byte_length"] == len(raw)
+        assert original["sha256"] == hashlib.sha256(raw).hexdigest()
+        assert original["relative_path"] is None
+        retained = member["retained"]
+        safe = json.dumps(wire, sort_keys=True, separators=(",", ":")).encode()
+        assert retained["sha256"] == hashlib.sha256(safe).hexdigest()
+        if model == HAIKU:
+            assert (
+                artifact_bytes(manifest.parent / retained["relative_path"], retained)
+                == safe
+            )
+        else:
+            assert retained["relative_path"] is None
+    assert len(observations) == accepted
+    assert {row["attempt_id"] for row in results} == {
+        member["usage"]["attempt_id"] for member in evidence.values()
+    }
+    with closing(sqlite3.connect(tmp_path / "store" / "registry.sqlite3")) as registry:
+        assert registry.execute("SELECT count(*) FROM observations").fetchone() == (
+            accepted,
+        )
+    if case == "resume":
+        assert {key: evidence[key] for key in prefix} == prefix
+        assert partial_path.read_bytes() == partial_bytes
+
+    traffic = service.events()
+    assert traffic.count(("POST", BATCH)) == 1
+    assert traffic.count(result_get) == (2 if case == "resume" else 1)
+    assert traffic.count(("READ", "/results")) == (
+        0 if case == "declared" else traffic.count(result_get)
+    )
+    assert read_create_proof(tmp_path, scope, seal, *pin) == proof
+    ordinary(tmp_path, "batch", "resume", *scope, *pin, code=1 if oversize else 0)
+    assert service.events() == traffic
 
 
 @pytest.mark.parametrize(

@@ -29,12 +29,12 @@ from judgmentllm.anthropic_batch_transport import (
     HAIKU_SENDER,
     ORDINARY_COMPARATIVE_MAX_MEMBERS,
     ORDINARY_MAX_INPUT_BYTES,
-    ORDINARY_RESULT_LIMITS,
     ORDINARY_RUBRIC_MAX_MEMBERS,
     SONNET_SENDER,
     batch_capabilities,
     batch_source_id,
     is_native_comparative,
+    ordinary_result_limits,
     require_anthropic_batch,
     require_sdk,
 )
@@ -1235,10 +1235,15 @@ class AnthropicBatchSession(BatchSession):
                 raise SourceError("source_conflict")
 
         def admit() -> None:
-            source_limit = self.adapter.context().max_source_bytes
+            source_limit = (
+                self.adapter.max_source_bytes
+                if comparative and self._ordinary_scope is not None
+                else self.adapter.context().max_source_bytes
+            )
+            source_blocks = (source_limit + CHUNK_BYTES - 1) // CHUNK_BYTES
             if (
                 self.budget.options.max_io_steps - self.budget.steps
-                < 64 + 4 * (source_limit // CHUNK_BYTES) + 2
+                < 64 + 4 * source_blocks + 2
                 or self.budget.byte_limit - self.budget.bytes
                 < 2 * source_limit + CONTROL_BYTES
             ):
@@ -2223,6 +2228,8 @@ def _authenticate_ordinary_batch(
     sender: BatchCredentialSenderV1 | None,
     create: _FixtureCreate | None,
     receipt: AnthropicBatchCreateReceiptV1 | None,
+    *,
+    native_comparative: bool,
 ) -> tuple[AnthropicBatchAdapter, str]:
     require_sdk()
     budget.read_ready()
@@ -2241,7 +2248,7 @@ def _authenticate_ordinary_batch(
     adapter = AnthropicBatchAdapter(
         shard.context,
         _credential_grant=_CredentialGrant(nonce[:32], key),
-        _result_limits=ORDINARY_RESULT_LIMITS,
+        _result_limits=ordinary_result_limits(native_comparative=native_comparative),
     )
     if create is not None and receipt is not None:
         adapter._screen_control_evidence(canonical_bytes(create.intent))  # pyright: ignore[reportPrivateUsage]
@@ -2385,7 +2392,15 @@ async def control_ordinary_batch(
             key_mac = None
             if expected_create is None and (receipt is None or not submitting):
                 adapter, key_mac = _authenticate_ordinary_batch(
-                    scope, budget, seal, shard, nonce, sender, create, receipt
+                    scope,
+                    budget,
+                    seal,
+                    shard,
+                    nonce,
+                    sender,
+                    create,
+                    receipt,
+                    native_comparative=manifest.native_comparative,
                 )
 
         session = AnthropicBatchSession(
@@ -2404,7 +2419,15 @@ async def control_ordinary_batch(
                     assert sender is not None
                     shard, create, receipt = session.pin_expected_create(sender)
                     adapter, _ = _authenticate_ordinary_batch(
-                        scope, budget, seal, shard, nonce, sender, create, receipt
+                        scope,
+                        budget,
+                        seal,
+                        shard,
+                        nonce,
+                        sender,
+                        create,
+                        receipt,
+                        native_comparative=manifest.native_comparative,
                     )
                     session.use_adapter(adapter)
                 elif session.manifest_sha256 != seal:

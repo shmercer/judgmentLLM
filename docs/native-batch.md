@@ -31,7 +31,7 @@ dimension. Public Batch job limits from provider docs use decimal MB/GB.
 | Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
 | --- | --- | --- | --- |
 | OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | Frozen preparation, ordinarily 1,000 requests and 16 MiB | 1 MiB per record and 8 MiB per source. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
-| Anthropic Messages | 100,000 requests, 256 MB POST body | Ordinary envelopes of 27 comparative or 128 rubric requests and 100,000 bytes | 64 KiB per record and 1 MiB per source. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| Anthropic Messages | 100,000 requests, 256 MB POST body | Current ordinary pilot bounds of 27 comparative or 128 rubric requests and 100,000 bytes | 64 KiB per record. Native comparative sources have a 1,769,472-byte ceiling and rubric sources have a 1 MiB ceiling. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
 | Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
 | Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
 
@@ -78,7 +78,10 @@ reported separately from job sizing, and this API schedules no waves.
    EOF, resume fair collection across siblings, and exercise missing,
    reordered, duplicate and conflicting rows. Require a demonstrated output
    envelope or reviewed streaming change before widening Anthropic comparative
-   admission. Its 1 MiB terminal source cap still applies. Review held Gemini
+   admission. The current envelope covers one maximum-size frame per member of
+   the 27-member pilot. A below-cap POST can produce a much larger result
+   source, and a larger source ceiling can exceed the invocation's available
+   step or byte budget. Review held Gemini
    execution separately against its pinned grant, File and stream bounds. At
    publication, bind a multi-job settled cut to the complete verified acceptance
    set and one audit watermark. The existing settled-cut contract binds one
@@ -840,10 +843,25 @@ binding, create journal and committed acknowledgment as the
 [ordinary Haiku rubric path](#ordinary-haiku-submission-and-collection).
 Use `batch create-proof` to read the original receipt after a lost submit
 reply. With no committed acknowledgment, acceptance stays unresolved.
-Refresh, collect and resume use the original key and the pinned job and source,
-with the same invocation, record and source limits as the ordinary rubric paths.
+Refresh, collect and resume use the original key and the pinned job and source.
+The invocation bounds and 64 KiB framed record limit match the ordinary rubric
+paths. The native comparative reader accepts up to 1,769,472 source bytes
+inclusive, enough for one maximum-size frame per member at the current
+27-member pilot bound. Headers or streaming bytes over that ceiling cause a
+durable `source_limit` failure. Extra frames count toward the same ceiling.
+The sealed input and output-token caps alone do not establish framed result
+size. This envelope describes local synthetic evidence for one job.
 Remote cancel, scientific retry and frozen-snapshot execution are outside this
 scope.
+
+The collector reserves 174 I/O steps and twice the source ceiling plus 1 MiB
+in the invocation byte budget after the SDK's hidden metadata GET. Both
+checks use the effective reader ceiling. A budget too small for that reserve
+pauses before forwarding the content GET. Transport fragmentation still
+consumes actual steps. A row quota can pause a collection, and resume rereads
+from byte zero to verify the committed prefix. Completion requires observed
+EOF, checked terminal metadata and accounted membership. It cannot be inferred
+from the number of accepted rows or the declared source length.
 
 Collection uses the comparative model, member and Messages response-ID bindings
 described above. It retains the established usage and result evidence once
@@ -853,7 +871,16 @@ checks the byte identity of retained `screened_anthropic_batch_row_v1` records,
 the exact binary outcomes in the R CSV, and the per-response usage joins before
 and after resume. Thinking blocks and signatures are omitted from screened
 records. The screened v1 shape omits `stop_reason`, keeping existing receipt
-and cursor hashes valid. Serving, account eligibility and billing still require
+and cursor hashes valid. The raw byte ceiling counts data before screening in
+both capture modes. Full capture can retain screened member rows and eligible
+control bodies. Eligible original member bytes supply a digest and length in
+both modes. Minimal capture keeps typed evidence and permitted digests.
+Neither mode needs a raw source spool. Replays cost another bounded read of
+the prefix. A higher ceiling permits more transport work and may allow more
+screened rows to be stored before interruption.
+The synthetic transport fixture materializes its framed rows and establishes
+no production RSS or throughput bound.
+Serving, account eligibility and billing still require
 separate qualification.
 [CLI lifecycle](cli-spec.md#ordinary-anthropic-comparative-messages-batch) ·
 [Installed CLI and R checks](../tests/test_anthropic_ordinary_comparative_batch.py)
@@ -929,15 +956,17 @@ Unreported usage remains null. A missing member at EOF remains unresolved.
 
 ### Collection limits and private diagnostics
 
-Each invocation can admit one 8 MiB result stream. A framed JSONL record is at
+The original V14 collector can admit one 8 MiB result stream per invocation.
+A framed JSONL record is at
 most 1 MiB and delivered blocks are at most 64 KiB. The locked SDK's
 context-managed results call first retrieves job metadata. The guarded
 transport charges that hidden GET, screens its raw response against a
 separate 1 MiB limit and checks the pinned source before the SDK can follow
-the URL. Content admission requires 578 steps (64 control steps plus four
-times 128 controlled reads plus two final steps) and 17 MiB (two 8 MiB
-source allowances plus 1 MiB for final metadata) remaining after the hidden
-GET. Register the durable debit at the guarded content forward. An invocation
+the URL. The sealed 8 MiB reservation requires 578 steps (64 control steps
+plus four per 64 KiB block plus two final steps) and 17 MiB (two source
+allowances plus 1 MiB for final metadata) remaining after the hidden GET.
+The ordinary native comparative route uses the same formula with its own
+reader ceiling. Register the durable debit at the guarded content forward. An invocation
 then makes the results GET and, after real EOF, one confirmation GET.
 Noncoalescing raw reads charge actual transport advances and bytes.
 Partial responses, ranges, multipart responses and ambiguous framing are
