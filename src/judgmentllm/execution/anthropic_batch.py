@@ -27,6 +27,10 @@ from judgmentllm.anthropic_batch_transport import (
     BATCH_ORIGIN,
     BATCH_PATH,
     HAIKU_SENDER,
+    ORDINARY_COMPARATIVE_MAX_MEMBERS,
+    ORDINARY_MAX_INPUT_BYTES,
+    ORDINARY_RESULT_LIMITS,
+    ORDINARY_RUBRIC_MAX_MEMBERS,
     SONNET_SENDER,
     batch_capabilities,
     batch_source_id,
@@ -2052,7 +2056,7 @@ def ordinary_batch_scope(
         # The original #39 witness covers 13 criteria in both orientations
         # and one repeat. Keep this envelope separate from direct rubric.
         if (
-            1 <= manifest.batch_member_count <= 27
+            1 <= manifest.batch_member_count <= ORDINARY_COMPARATIVE_MAX_MEMBERS
             and settings.max_output_tokens <= 2048
         ):
             return {"claude-haiku-5-5": _HAIKU, "claude-sonnet-5-5": _SONNET}.get(model)
@@ -2069,7 +2073,10 @@ def ordinary_batch_scope(
     ):
         # Keep historical single-member runs on their original receipt/replay path.
         return _HAIKU
-    if 1 <= manifest.batch_member_count <= 128 and settings.max_output_tokens <= 8192:
+    if (
+        1 <= manifest.batch_member_count <= ORDINARY_RUBRIC_MAX_MEMBERS
+        and settings.max_output_tokens <= 8192
+    ):
         if model == "claude-haiku-5-5" and manifest.execution.grouping in (
             "independent",
             "grouped",
@@ -2101,7 +2108,7 @@ def _read_ordinary_create(
 ]:
     run_id = manifest.run_id
     shard, remote_id = _fixture_shard(repository, manifest)
-    if shard.input.byte_length > 100_000:
+    if shard.input.byte_length > ORDINARY_MAX_INPUT_BYTES:
         raise ValueError(f"ordinary {scope.name} Batch exceeds its request byte bound")
     store = ArtifactStore(repository.run_directory(run_id), create=False)
     if store.reference_path(f"batch/{scope.sender_entity}.json").exists():
@@ -2234,7 +2241,7 @@ def _authenticate_ordinary_batch(
     adapter = AnthropicBatchAdapter(
         shard.context,
         _credential_grant=_CredentialGrant(nonce[:32], key),
-        _result_limits=(65_536, 1_048_576),
+        _result_limits=ORDINARY_RESULT_LIMITS,
     )
     if create is not None and receipt is not None:
         adapter._screen_control_evidence(canonical_bytes(create.intent))  # pyright: ignore[reportPrivateUsage]

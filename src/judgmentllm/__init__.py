@@ -187,6 +187,11 @@ __all__ += [
     "RunSummary",
 ]
 
+from judgmentllm.batch_job_plan import (  # noqa: E402
+    BatchJobPlanV1,
+    BatchJobSizeV1,
+    plan_batch_jobs,
+)
 from judgmentllm.batch_models import (  # noqa: E402
     AnthropicBatchCreateIdentityV1,
     AnthropicBatchCreateProofV1,
@@ -227,6 +232,8 @@ __all__ += [
     "AnthropicBatchCreateIdentityV1",
     "AnthropicBatchCreateProofV1",
     "BatchControlOptionsV1",
+    "BatchJobPlanV1",
+    "BatchJobSizeV1",
     "BatchLimitsV1",
     "BatchMockOptions",
     "BatchOccurrenceCrosswalkV1",
@@ -236,6 +243,7 @@ __all__ += [
     "BatchSettledCutV1",
     "BatchSubmitLimitsV1",
     "prepare_batch",
+    "plan_batch_jobs",
     "submit_batch",
     "asubmit_batch",
     "get_batch_status",
