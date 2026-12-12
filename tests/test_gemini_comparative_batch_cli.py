@@ -12,12 +12,15 @@ from test_gemini_batch_processes import cut
 from test_gemini_batch_study import MODELS, PACKAGE, audit_file, installed_cli, jsonl
 
 from judgmentllm.config import load_run_spec
-from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.providers.gemini_batch_response import screen_row
 from judgmentllm.study.sources import archive
 from scripts.gemini_batch_fixture import JOB, Service, shard_resource
 
 CJ = PACKAGE / "sources/cj"
 MECHANISM = "gemini.generate_content.response_json_schema"
+MODEL_STATUS_ROWS = frozenset({1, 7, 10, 11, 14, 16, 19, 26})
+MODEL_STATUS_MESSAGE = "Synthetic model lifecycle notice for comparative Batch"
 
 
 def study_spec(model: str) -> dict[str, Any]:
@@ -62,6 +65,52 @@ def test_preparation_is_offline_and_checks_scope(tmp_path: Path) -> None:
     crosswalk = installed_cli(tmp_path, "batch", "crosswalk", *selection)["data"]
     assert len(crosswalk["rows"]) == 13
     assert Service(tmp_path).calls() == []
+
+
+def test_model_status_preserves_only_a_matching_historical_classification() -> None:
+    key = "1" * 64
+    body = {
+        "candidates": [
+            {
+                "finishReason": "STOP",
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": '{"winner_id":"essay_01"}'}],
+                },
+            }
+        ],
+        "modelVersion": MODELS[0],
+        "responseId": "synthetic",
+        "usageMetadata": {"totalTokenCount": 10},
+        "modelStatus": {"message": MODEL_STATUS_MESSAGE},
+    }
+    raw = canonical_bytes({"key": key, "response": body})
+    # An unknown output field gives the same screened record as the old
+    # comparative allowlist gave for modelStatus.
+    old = screen_row(
+        canonical_bytes({"key": key, "response": body | {"unknownOutput": True}}),
+        {key},
+        credential=None,
+        native_comparative=True,
+    )
+    assert old[1].kind == "provider_error"
+    current = screen_row(raw, {key}, credential=None, native_comparative=True)
+    assert current[1].kind == "response"
+    assert old[2] == current[2]
+    assert not old[4] and not current[4]
+    for committed, expected in (
+        ({key: bytes_digest(old[3])}, old),
+        ({key: bytes_digest(current[3])}, current),
+        ({key: "0" * 64}, current),
+    ):
+        projected = screen_row(
+            raw,
+            {key},
+            credential=None,
+            native_comparative=True,
+            committed_rows=committed,
+        )
+        assert projected == expected
 
 
 def expected_rows(
@@ -199,6 +248,12 @@ def response_rows(
             candidate["content"]["parts"].insert(
                 0, {"thought": True, "text": "Synthetic thought"}
             )
+        if index in MODEL_STATUS_ROWS:
+            body["modelStatus"] = {
+                "modelStage": "STABLE",
+                "retirementTime": "2031-01-01T00:00:00Z",
+                "message": MODEL_STATUS_MESSAGE,
+            }
         if index in malformed:
             outcomes[key] = "invalid"
         elif index == 10:
@@ -396,6 +451,15 @@ def exercise(
         assert receipt["usage"]["invocation_kind"] == "native_batch"
         assert receipt["usage"]["total_tokens"] == (None if index == 19 else 10)
         assert receipt["usage"]["reported_cost"] is None
+        if index in MODEL_STATUS_ROWS:
+            assert receipt["disposition"] == "redacted"
+            assert receipt["original"] is None
+        elif index == 0:
+            # An eligible row without modelStatus keeps the original commitment.
+            assert receipt["disposition"] == "exact"
+            assert receipt["original"]["sha256"] == bytes_digest(
+                responses[key].removesuffix("\n").encode()
+            )
     assert (
         len({receipt["identity"]["observation_id"] for receipt in evidence.values()})
         == 27
@@ -432,6 +496,21 @@ def exercise(
         "input",
         "create",
     ] * 2
+    prohibited = [b'"modelStatus"', MODEL_STATUS_MESSAGE.encode()]
+    status_rows = [responses[links[i]["member_key"]] for i in MODEL_STATUS_ROWS]
+    for raw in (
+        *(row.removesuffix("\n") for row in status_rows),
+        service.get("result", 0),
+        service.get("result", 1),
+    ):
+        digest = bytes_digest(raw.encode())
+        prohibited.extend((digest.encode(), bytes.fromhex(digest)))
+    for path in store.rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            assert all(value not in content for value in prohibited), path.relative_to(
+                store
+            )
     crosswalk_path = root / "crosswalk.json"
     crosswalk_path.write_text(json.dumps(crosswalk), encoding="utf-8")
     return report, crosswalk_path

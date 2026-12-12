@@ -9,7 +9,7 @@ import re
 import secrets
 import stat
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from itertools import chain
 from pathlib import Path
 from typing import Literal, TypeVar, cast
@@ -1364,15 +1364,23 @@ class GeminiBatchSession(BatchSession):
                 or await self._read_job(receipt) != status
             ):
                 raise BatchWireError("Gemini Batch File or job confirmation changed")
+            committed_rows = (
+                {row.key: row.screened_sha256 for row in proof.rows}
+                if proof is not None and self.native_comparative
+                else None
+            )
             if developer:
                 screened, candidate = self._scan_developer_file(
                     raw,
                     observed,
                     members,
                     checksum_verified=file.provider_sha256 is not None,
+                    committed_rows=committed_rows,
                 )
             else:
-                screened, candidate = self._screen_file(raw, observed, members)
+                screened, candidate = self._screen_file(
+                    raw, observed, members, committed_rows=committed_rows
+                )
             if proof is not None and proof != candidate:
                 raise BatchWireError("Gemini Batch screened source changed")
             self.io.read_ready()
@@ -1399,6 +1407,8 @@ class GeminiBatchSession(BatchSession):
         raw: bytes,
         binding: GeminiBatchFileV1,
         members: dict[str, BatchMemberV1],
+        *,
+        committed_rows: Mapping[str, str] | None,
     ) -> tuple[list[tuple[bytes, ScreenedBatchRow]], GeminiBatchEOFV1]:
         self.io.physical_step()
         lines = raw.removesuffix(b"\n").split(b"\n") if raw else []
@@ -1412,7 +1422,10 @@ class GeminiBatchSession(BatchSession):
             self.io.physical_step()
             try:
                 projected = self.transport.screen_member(
-                    line, members.keys(), native_comparative=self.native_comparative
+                    line,
+                    members.keys(),
+                    native_comparative=self.native_comparative,
+                    committed_rows=committed_rows,
                 )
             finally:
                 self.io.read_ready()
@@ -1439,6 +1452,7 @@ class GeminiBatchSession(BatchSession):
         members: dict[str, BatchMemberV1],
         *,
         checksum_verified: bool,
+        committed_rows: Mapping[str, str] | None,
     ) -> tuple[list[tuple[bytes, ScreenedBatchRow]], GeminiBatchEOFV1]:
         self.io.physical_step()
         lines = raw.removesuffix(b"\n").split(b"\n") if raw else []
@@ -1490,7 +1504,10 @@ class GeminiBatchSession(BatchSession):
                 continue
             try:
                 projected = self.transport.screen_member(
-                    line, members.keys(), native_comparative=self.native_comparative
+                    line,
+                    members.keys(),
+                    native_comparative=self.native_comparative,
+                    committed_rows=committed_rows,
                 )
             except BatchWireError:
                 invalid.add(key)

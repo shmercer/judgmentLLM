@@ -1663,8 +1663,15 @@ from the original receipt.
 
 The fixture requires one completed candidate with one final assessment text.
 Contradictory or unsupported completion evidence, blocked or incomplete
-candidates, and invalid winner JSON yield no winner. The reported winner maps
-through the sealed presentation. Probabilities and confidence remain missing.
+candidates, and invalid winner JSON yield no winner. Optional top-level
+`response.modelStatus` is output-only metadata and has no effect on the
+assessment. Collection omits the field and its freeform message from retained
+evidence. Rows containing it use the screened representation and carry no
+original-row digest. When resuming a previously screened File, a row keeps
+its earlier unsupported-output classification only if that projection matches
+the committed member digest and the entire File proof still matches.
+The reported winner maps through the sealed presentation. Probabilities and
+confidence remain missing.
 Attributable usage is recorded once per physical member across collection and
 replay. [Installed CLI and R checks](../tests/test_gemini_comparative_batch_cli.py)
 
