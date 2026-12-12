@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import socket
 import subprocess
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -21,9 +23,17 @@ from test_openai_responses_batch_study import (
     records,
 )
 
+from judgmentllm.execution import _openai_batch_admission
+from judgmentllm.execution.batch_exports import (
+    BatchAuditReportV2,
+    audit_lines,
+    export_batch_audit,
+)
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.models import ArtifactIntegrityError
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.providers import openai_batch
 
 POSTS = [("POST", "/v1/files"), ("POST", "/v1/batches")]
 EXPLANATION = "Synthetic café"
@@ -178,6 +188,146 @@ def prepare(root: Path, *, grouped: bool) -> tuple[Path, Service, dict[str, Any]
         )
     assert service.events() == []
     return store, service, prepared
+
+
+@pytest.mark.parametrize("lost_ack", [False, True], ids=["mixed", "uncertain"])
+def test_bounded_named_direct_audit_records_outcome_and_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost_ack: bool
+) -> None:
+    store, service, prepared = prepare(tmp_path, grouped=True)
+    selection = ("--run", "001", "--store", str(store))
+    scratch = tmp_path / "audit-scratch"
+    scratch.mkdir()
+    directory = run_directory(store)
+    with service.connect() as db:
+        (text,) = db.execute("SELECT text FROM outputs").fetchone()
+        output = json.loads(text)
+        output["scores"].pop()
+        db.execute("UPDATE outputs SET text=?", (json.dumps(output),))
+    service.set("lose_create_ack", lost_ack)
+    submitted = cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *selection,
+        study=True,
+        exit_code=3 if lost_ack else 0,
+    )
+    if not lost_ack:
+        cli(tmp_path, "batch", "status", *selection, "--refresh", study=True)
+        cli(tmp_path, "batch", "collect", *selection, study=True, exit_code=3)
+    published = cli(tmp_path, "results", "provenance", *selection)
+
+    def reopen(report: dict[str, Any]) -> BatchAuditReportV2:
+        audit = export_batch_audit(
+            "001",
+            store,
+            bundle_id=report["manifest"]["bundle_id"],
+            scratch_directory=scratch,
+        )
+        assert isinstance(audit, BatchAuditReportV2)
+        assert audit.manifest.model_dump(mode="json") == report["manifest"]
+        return audit
+
+    def rows(audit: BatchAuditReportV2, name: str) -> list[dict[str, Any]]:
+        file = next(file for file in audit.manifest.files if file.name == name)
+        relative = file.artifact.relative_path
+        assert relative is not None
+        return [json.loads(line) for line in audit_lines(directory / relative, file)]
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail(
+            "named audit accessed credentials, transport, or a writable registry"
+        )
+
+    path_open = Path.open
+
+    def guarded_path_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        assert not path.is_relative_to(store), (
+            "unguarded Path.open in the original store"
+        )
+        return cast(Any, path_open(path, *args, **kwargs))
+
+    before, traffic = snapshot(store), service.events()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", guarded_path_open)
+        patch.setattr(Repository, "__init__", forbidden)
+        patch.setattr(socket, "getaddrinfo", forbidden)
+        patch.setattr(socket, "create_connection", forbidden)
+        patch.setattr(_openai_batch_admission, "_resolve_credentials", forbidden)
+        patch.setattr(openai_batch, "_resolve_credentials", forbidden)
+        patch.setattr(openai_batch.OpenAIBatchAdapter, "client", forbidden)
+        patch.setattr(openai_batch.OpenAIBatchAdapter, "invoke", forbidden)
+
+        initial = reopen(prepared)
+        (pending,) = rows(initial, "members.jsonl")
+        assert pending["evidence"] is None and pending["result_ids"] == []
+        assert rows(initial, "results.jsonl") == rows(initial, "operations.jsonl") == []
+
+        audit = reopen(published)
+        assert reopen(published) == audit
+        assert (
+            audit.manifest.cut.source_manifest_sha256
+            == initial.manifest.cut.source_manifest_sha256
+        )
+        (member,) = rows(audit, "members.jsonl")
+        (job,) = rows(audit, "jobs.jsonl")
+        create = next(
+            row
+            for row in rows(audit, "operations.jsonl")
+            if row["intent"]["kind"] == "create"
+        )
+        assert member["preparation"] == pending["preparation"]
+        recorded = rows(audit, "results.jsonl")
+        if lost_ack:
+            assert "create_receipt" not in submitted
+            assert create["receipt"] is job["remote_id"] is member["evidence"] is None
+            assert recorded == member["result_ids"] == []
+        else:
+            assert create["receipt"] == submitted["create_receipt"]
+            assert create["receipt"]["remote_id"] == job["remote_id"]
+            evidence = member["evidence"]
+            identity = evidence["identity"]
+            assert evidence["kind"] == "response"
+            assert identity["submission_id"] == create["receipt"]["instance_id"]
+            assert len(recorded) == len(member["result_ids"]) == 12
+            assert {row["status"] for row in recorded} == {"complete", "invalid"}
+            assert all(
+                (row["run_id"], row["request_uid"], row["attempt_id"])
+                == (identity["run_id"], identity["request_uid"], identity["attempt_id"])
+                for row in recorded
+            )
+
+            # Replace a sealed member artifact only in the synthetic fixture.
+            with ReadOnlyRepository(store, preserve_files=True) as repository:
+                (digest,) = repository.connection.execute(
+                    "SELECT receipt_sha256 FROM batch_prepared_members WHERE run_id='001'"
+                ).fetchone()
+                relative = repository.get_registered_artifact(
+                    "001", digest
+                ).relative_path
+            assert relative is not None
+            artifact = directory / relative
+            saved = scratch / "member.json"
+            artifact.rename(saved)
+            try:
+                if hasattr(os, "mkfifo"):
+                    os.mkfifo(artifact)
+                else:
+                    artifact.mkdir()
+                try:
+                    with pytest.raises(ArtifactIntegrityError, match="regular file"):
+                        reopen(published)
+                finally:
+                    if artifact.is_dir():
+                        artifact.rmdir()
+                    else:
+                        artifact.unlink()
+            finally:
+                saved.rename(artifact)
+            assert reopen(published) == audit
+    assert snapshot(store) == before and service.events() == traffic
+    assert list(scratch.iterdir()) == []
 
 
 @pytest.mark.parametrize("grouped", [True, False], ids=["luna", "terra"])

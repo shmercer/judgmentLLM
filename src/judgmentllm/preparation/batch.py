@@ -562,6 +562,7 @@ def iter_verified_batch_shards(
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
     *,
     through: int | None = None,
+    bounded_reads: bool = False,
 ) -> Iterator[tuple[BatchShardV1, tuple[BatchMemberV1, ...]]]:
     """Read the sealed shard index and its committed member registrations."""
     run_id = manifest.run_id
@@ -573,7 +574,12 @@ def iter_verified_batch_shards(
         - 1
     )
     members = rows(
-        repository, "batch_prepared_members", run_id, BatchMemberV1, through=member_end
+        repository,
+        "batch_prepared_members",
+        run_id,
+        BatchMemberV1,
+        through=member_end,
+        bounded_reads=bounded_reads,
     )
     index = sha256(b"judgmentllm.batch-index.v1\n")
     initial_shards = initial_members = position = 0
@@ -584,6 +590,7 @@ def iter_verified_batch_shards(
             run_id,
             shard_model(manifest.batch_context),
             through=through,
+            bounded_reads=bounded_reads,
         )
     ):
         initial = ordinal < manifest.batch_shard_count
