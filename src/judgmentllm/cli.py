@@ -713,7 +713,7 @@ def results_publish_decisions(
     source_quiescent: Annotated[
         bool,
         typer.Option(
-            help="Confirm the original store was cleanly closed and will stay quiescent."
+            help="Confirm the selected run and its retained source files will stay quiescent."
         ),
     ] = False,
     json_output: JsonOption = False,

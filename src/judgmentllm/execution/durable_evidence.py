@@ -564,6 +564,9 @@ class DurableEvidence:
             )
             with session.transaction():
                 self.repository._register_artifact(session.run_id, artifact)  # pyright: ignore[reportPrivateUsage]
+            session.checkpoint(
+                "after_decisions_invocation_registration", work.prepared.request_uid
+            )
             # A later complete observation has its own receipt. This immutable
             # fact remains independent; it cannot block authoritative recovery.
             return None

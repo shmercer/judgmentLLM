@@ -6,10 +6,11 @@ import ctypes
 import errno
 import os
 import re
+import sqlite3
 import stat
 import sys
 import tempfile
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from io import BytesIO
@@ -29,6 +30,7 @@ from judgmentllm.decisions.provenance import (
     PhysicalProvenanceV3,
     PhysicalProvenanceV4,
     QuestionProvenanceV1,
+    comparative_publication_cut,
     export_decisions_provenance,
     project_comparative_provenance,
 )
@@ -44,14 +46,12 @@ from judgmentllm.persistence.hashing import (
     semantic_digest,
 )
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, IntegrityError
+from judgmentllm.persistence.ownership import _lock  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.persistence.receipts import (
     CompleteResponseEvidenceV2,
     DecisionsRejectionEvidence,
 )
-from judgmentllm.persistence.repository import (
-    CheckpointedRegistryRequired,
-    ReadOnlyRepository,
-)
+from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import FileSignature, PreparationError
@@ -1116,6 +1116,95 @@ def _require_trusted_parent(path: Path, descriptor: int) -> None:
             )
 
 
+def _source_names(directory: Path) -> tuple[tuple[int, int, int, int] | None, ...]:
+    """Watch the selected run's receipt names and content-addressed namespaces."""
+    names = (
+        ".",
+        "transports",
+        "decisions-invocations",
+        "acknowledgments",
+        "evidence",
+        "decisions-outcomes",
+        "usage-revisions",
+        "bulk",
+        "objects",
+        *(f"objects/{bucket:02x}" for bucket in range(256)),
+    )
+    signatures: list[tuple[int, int, int, int] | None] = []
+    for name in names:
+        try:
+            info = (directory / name).stat(follow_symlinks=False)
+        except FileNotFoundError:
+            signatures.append(None)
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise IntegrityError("Decisions source artifact directory is invalid")
+            signatures.append(
+                (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+            )
+    return tuple(signatures)
+
+
+@contextmanager
+def _hold_publication_source(directory: Path) -> Generator[Callable[[], None]]:
+    """Use the existing run lock without writing owner metadata or creating a lock."""
+    with _open_directory(directory) as run_fd, ExitStack() as stack:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        lock_fd = os.open("executor.lock", flags, dir_fd=run_fd)
+        stack.callback(os.close, lock_fd)
+        lock_info = os.fstat(lock_fd)
+        if not stat.S_ISREG(lock_info.st_mode) or lock_info.st_size == 0:
+            raise IntegrityError("Decisions source executor lock is invalid")
+        lock = stack.enter_context(os.fdopen(lock_fd, "rb", buffering=0, closefd=False))
+        try:
+            _lock(lock)
+        except OSError as error:
+            if error.errno in {errno.EAGAIN, errno.EACCES, errno.EDEADLK}:
+                raise LifecycleError(
+                    "execution",
+                    "Decisions source run is busy. Wait for its executor or publication to finish, then retry.",
+                    retryable=True,
+                ) from None
+            raise
+        run_info = os.fstat(run_fd)
+        source_names = _source_names(directory)
+
+        def verify_source() -> None:
+            if (
+                not os.path.samestat(run_info, directory.stat(follow_symlinks=False))
+                or not os.path.samestat(
+                    lock_info,
+                    os.stat("executor.lock", dir_fd=run_fd, follow_symlinks=False),
+                )
+                or _source_names(directory) != source_names
+            ):
+                raise LifecycleError(
+                    "execution",
+                    "Decisions source artifact names changed during publication.",
+                )
+
+        yield verify_source
+
+
+def _check_source_sqlite_files(root: Path) -> None:
+    for name in ("registry.sqlite3", "registry.sqlite3-wal", "registry.sqlite3-shm"):
+        try:
+            info = (root / name).stat(follow_symlinks=False)
+        except FileNotFoundError:
+            if name == "registry.sqlite3":
+                raise
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise IntegrityError(
+                    "Decisions source SQLite file is not a regular file"
+                )
+    if os.path.lexists(root / "registry.sqlite3-journal"):
+        raise LifecycleError(
+            "validation",
+            "Decisions source has a rollback journal. Close it through ordinary SQLite recovery, then retry.",
+        )
+
+
 def _publish_separate_cut(
     root: Path,
     directory: Path,
@@ -1142,9 +1231,9 @@ def _publish_separate_cut(
             # Check the real sync handle before staging or touching the final name.
             os.fsync(sync_parent)
 
-            with ReadOnlyRepository(
-                root, preserve_files=True, checkpointed_only=True
-            ) as repository:
+            verify_source = staged.enter_context(_hold_publication_source(directory))
+            _check_source_sqlite_files(root)
+            with ReadOnlyRepository(root) as repository:
                 repository.connection.execute("BEGIN")
                 run = repository.get_run(run_id)
                 if (
@@ -1185,6 +1274,7 @@ def _publish_separate_cut(
                         "unsupported_capability",
                         "separate handoff requires a grouped V4 comparative Decisions run",
                     )
+                cut = comparative_publication_cut(repository, run_id)
                 temporary = staged.enter_context(
                     tempfile.TemporaryDirectory(
                         prefix=".decisions-cut-", dir=f"/proc/self/fd/{parent}"
@@ -1200,7 +1290,11 @@ def _publish_separate_cut(
                     prefix=".results-", dir=staging
                 ) as scratch:
                     provenance = project_comparative_provenance(
-                        repository, manifest, output, max_companion_bytes=_ROWS_LIMIT
+                        repository,
+                        manifest,
+                        output,
+                        cut,
+                        max_companion_bytes=_ROWS_LIMIT,
                     )
                     results_path = Path(scratch) / "results.jsonl"
                     count = write_results_jsonl(
@@ -1250,6 +1344,8 @@ def _publish_separate_cut(
                 raise IntegrityError(
                     "Decisions destination parent changed during publication"
                 )
+            verify_source()
+            require_preparation_identity(root, run_id, store_identity)
             _rename_directory(parent, staging.name, destination.name)
             renamed = True
             os.fsync(sync_parent)
@@ -1259,8 +1355,17 @@ def _publish_separate_cut(
                 raise IntegrityError(
                     "published Decisions destination changed during publication"
                 )
-    except CheckpointedRegistryRequired as error:
-        raise LifecycleError("validation", str(error)) from None
+    except sqlite3.OperationalError as error:
+        if getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_LOCKED,
+        ):
+            raise LifecycleError(
+                "execution",
+                "Decisions source registry is busy. Retry publication locally.",
+                retryable=True,
+            ) from None
+        raise
     except (OSError, IntegrityError):
         if renamed:
             assert report is not None

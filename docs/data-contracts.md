@@ -488,7 +488,16 @@ destination. It holds the same V2 receipt and V5 files, canonical results and
 the sealed executable manifest object. Publication also retains the V5 named
 reference there. It binds the original run, store generation and registered seal,
 and projects the original schedule, provenance and canonical results from one
-read transaction on the quiescent, checkpointed registry. The private staging
+SQLite read transaction, including committed WAL frames. Separate publication
+uses the same V5 provenance projection as in-store publication. Before staging,
+it checks committed forwarding receipts for unresolved submissions in that
+snapshot. It refuses when a receipt cannot be verified, falls beyond the
+publication event mark, or belongs to a submission whose state excludes it
+from in-store V5 provenance. An unregistered file cannot establish forwarding.
+The selected run's existing lock fences execution while publication checks
+retained artifacts.
+External maintenance of the selected run and changes to source paths are
+excluded by the quiescence attestation. The private staging
 directory contains only derived files for the selected run. The published
 directory includes a `handoff.json` reference to the same V2 receipt bytes for
 recovery if the reply is lost. The seal and derived files may include source

@@ -261,16 +261,24 @@ judgmentllm results publish-decisions --run RUN --store STORE --destination CUT 
 judgmentllm results open-decisions --run RUN --store STORE --destination CUT --handoff-sha256 SHA256 --json
 ```
 
-Separate publication requires a cleanly closed, checkpointed original store.
-Stop all access that can modify the store before publication. Keep its database,
-artifacts, paths and mount topology stable until the command returns, including
-through other accounts and filesystem aliases. `--source-quiescent` explicitly
-confirms those conditions. The registry and its directory must be non-writable
-by the publishing process. Any WAL, SHM or rollback-journal entry makes the
-source ineligible. A crash-left store must go through ordinary SQLite recovery
-and clean close before publication. SQLite reads the original registry in an
-immutable read transaction. Ordinary reads can advance access timestamps on a
-writable mount.
+For separate publication, `--source-quiescent` confirms that the selected run
+and its retained artifacts are stable. Keep source paths and mount topology
+stable through the command. Stop external edits, moves, and cleanup of the
+selected run's files, including through other accounts and filesystem aliases.
+The publisher takes the existing run lock without modifying it. If the run is
+busy, wait for its executor or publisher to finish and retry. Unrelated runs
+may continue using the same local SQLite registry.
+
+The publisher opens SQLite read-only in one transaction. Normal SQLite WAL/SHM
+coordination is allowed, including when committed changes are still in WAL.
+The local filesystem must allow SQLite to access or create those sidecars as
+needed. Publication creates no source execution or result records. Regular-file and
+artifact identity checks still apply. Detected changes to the selected run's
+artifact names prevent publication. Reads can advance access timestamps.
+If a committed forwarding receipt would be absent from the in-store V5 cut,
+separate publication refuses before staging. Check the run locally with
+`runs status` and retry publication once normal run recovery reconciles
+the submission.
 
 Create the destination under an existing caller-owned parent with no group or
 other write access. Ancestors must be controlled by the caller or root, with

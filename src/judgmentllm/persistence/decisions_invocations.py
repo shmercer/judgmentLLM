@@ -17,6 +17,8 @@ from judgmentllm.persistence.models import (
 )
 from judgmentllm.transport import PhysicalRequestIdentityV1
 
+INVOCATION_RECEIPT_MAX_BYTES = 1_048_576
+
 
 class DecisionsInvocationV1(DecisionsModel):
     _route: ClassVar[tuple[str, str]] = ("mock", "synthetic")
@@ -77,9 +79,9 @@ def read_invocation(
     try:
         with open_regular_file(
             store.reference_path(invocation_reference(submission_id)),
-            max_bytes=1_048_576,
+            max_bytes=INVOCATION_RECEIPT_MAX_BYTES,
         ) as stream:
-            raw = stream.read(1_048_577)
+            raw = stream.read(INVOCATION_RECEIPT_MAX_BYTES + 1)
     except FileNotFoundError:
         return None
     except OSError:
@@ -106,7 +108,7 @@ def read_invocation(
         )
         fact = model.model_validate_json(raw)
         if (
-            len(raw) > 1_048_576
+            len(raw) > INVOCATION_RECEIPT_MAX_BYTES
             or canonical_bytes(fact) != raw
             or fact.identity.submission_id != submission_id
         ):
