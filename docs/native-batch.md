@@ -6,6 +6,103 @@ M5 PR4 adds offline preparation and synthetic verification for Anthropic Message
 Batch, using RunSpec V3 and manifest 14. Public controls support the bounded
 native scopes in the [Anthropic route contract](#anthropic-messages-batch-m5-pr4).
 
+## Offline Batch job sizing (issue #114)
+
+After `prepare_batch` or `batch prepare`, use the Python API to size candidate
+jobs for the original physical requests in a sealed run.
+
+```python
+from judgmentllm import BatchJobSizeV1, plan_batch_jobs
+
+plan = plan_batch_jobs(
+    "001",
+    store="run-data",
+    targets=BatchJobSizeV1(max_requests=16, max_input_bytes=100_000),
+)
+```
+
+`BatchJobPlanV1` carries the run ID, original manifest SHA-256, route and
+`execution_readiness="not_assessed"`. The report has separate provider hard
+limits, frozen preparation limits, local route limits, operating targets and
+effective input limits. The default target is 5,000 physical requests and
+32 MiB per job. The planner uses the smallest known limit in each input
+dimension. Public Batch job limits from provider docs use decimal MB/GB.
+
+| Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
+| --- | --- | --- | --- |
+| OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | Frozen preparation, ordinarily 1,000 requests and 16 MiB | 1 MiB per record and 8 MiB per source. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
+| Anthropic Messages | 100,000 requests, 256 MB POST body | Ordinary envelopes of 27 comparative or 128 rubric requests and 100,000 bytes | 64 KiB per record and 1 MiB per source. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
+| Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
+
+Result record and source ceilings apply to provider output. Fitting the input
+envelope alone leaves result fit and route admission unassessed. Existing
+single-shard public admission applies where documented, along with model,
+format, capture, approval and invocation checks.
+
+Jobs are contiguous partitions in original run order. Each member carries
+its original shard, request, attempt, key, position and row byte commitment.
+Grouped tasks in one physical request count once. Repeated or reversed
+comparisons keep their original occurrence identity and can join the
+[prepared crosswalk](#prepared-comparative-occurrence-crosswalk) by attempt.
+The planner verifies the sealed shard index and checks each initial member
+receipt's length and digest against its physical row in the retained shard.
+It reads input in bounded chunks and checks the same bytes against the shard
+seal. JSONL lengths include the LF. Messages sizes include the array wrapper
+and commas. A request exactly at the cap fits, and a request too large for an
+empty job fails with its position and byte requirement. Nonempty plans require
+retained input from full capture. The Python report keeps its jobs in memory
+and carries no raw request text. Retries are outside its initial membership.
+
+`available_queue` optionally records the caller's known remaining allowance
+for the run's account scope. Omission leaves it unknown. OpenAI and Gemini
+Developer use model-scoped enqueued input tokens. Anthropic uses queued
+physical requests shared across models, so this report can count its demand
+exactly. OpenAI and Gemini token demand remains unknown. Queue values are
+reported separately from job sizing, and this API schedules no waves.
+[OpenAI queue](https://developers.openai.com/api/docs/guides/batch#rate-limits) ·
+[Gemini queue](https://ai.google.dev/gemini-api/docs/rate-limits#batch-api) ·
+[Anthropic queue](https://platform.claude.com/docs/en/api/rate-limits#message-batches-api)
+
+### Multi-job follow-ups
+
+1. Seal executable partitions from the exact framed payloads in a new
+   commitment, preserving original member identities and historical receipts.
+   Extend route-specific admission with per-shard operation intents,
+   credential/carrier binding and immutable create receipts. Recover each
+   original job in a fresh process, including an acknowledgment saved before
+   projection and an unresolved acknowledgment on one shard with an accepted
+   sibling. Apply existing stop and sender fencing.
+2. Prove result-stream admission for each new envelope. Bind each source to the
+   original job, screen and account for bounded records and bytes through real
+   EOF, resume fair collection across siblings, and exercise missing,
+   reordered, duplicate and conflicting rows. Require a demonstrated output
+   envelope or reviewed streaming change before widening Anthropic comparative
+   admission. Its 1 MiB terminal source cap still applies. Review held Gemini
+   execution separately against its pinned grant, File and stream bounds. At
+   publication, bind a multi-job settled cut to the complete verified acceptance
+   set and one audit watermark. The existing settled-cut contract binds one
+   create proof.
+3. Add waves after exact jobs and receipt-bound accounting exist. Prefer
+   reliably discoverable actual allowance for the account and model scope,
+   with other queued work and headroom accounted for. When that metadata is
+   unknown, schedule automatically and conservatively under the lowest
+   documented policy eligible for the requested route and model. Treat that
+   policy as an operating bound and leave the account's tier and actual quota
+   unknown. Utilization-based sizing needs reliable per-job input-token bounds
+   for OpenAI/Gemini, including prompt, exemplars and schema, or exact physical
+   counts for Anthropic. Persist reservations and provider-confirmed release
+   across fresh processes. Subsequent waves admit eligible unsent work.
+   Recover accepted or uncertain operations through their original bindings
+   and reconciliation, with no re-dispatch.
+4. Save one installed synthetic multi-job R run after those lifecycle changes.
+   Keep the backend identity, run and store, manifest seal, original per-shard
+   create proofs and the explicit verified audit cut. Reopen in a fresh
+   process and use jsonlite to join by attempt/member across jobs. Check
+   leading-zero IDs, occurrence order and orientation, partial and final
+   outcomes, missing values, scale maps and usage once per physical request.
+   [Existing R Batch checks](r-interoperability.md#m5-pr2-native-batch)
+
 ## Retained PR2 contract
 
 PR2 provides durable batch orchestration with an

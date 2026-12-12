@@ -23,6 +23,7 @@ from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
 from judgmentllm.config import RunSpecification
 from judgmentllm.models import ResponseItem
 from judgmentllm.output_commitments import SchemaSelectionV2
+from judgmentllm.persistence.artifacts import open_regular_file
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -53,7 +54,10 @@ from judgmentllm.providers.batch_protocol import BatchPreparedRequest
 from judgmentllm.providers.protocol import PreparedRequestV2
 
 if TYPE_CHECKING:
+    from io import BufferedReader
+
     from judgmentllm.gemini_batch_transport import GeminiCompiledMember
+    from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.repository import Repository
     from judgmentllm.preparation.capture import SourceBuilder
     from judgmentllm.preparation.session import PreparedRun, RequestDependency
@@ -94,6 +98,98 @@ def frame_shard(context: BatchContext, members: Iterable[bytes]) -> tuple[bytes,
     return prefix + separator.join(members) + suffix, media
 
 
+def _row_fingerprint(
+    stream: BufferedReader,
+    remaining: int,
+    hash_input: Callable[[bytes], None],
+    *,
+    jsonl: bool,
+) -> tuple[int, str]:
+    digest = sha256()
+    size = depth = 0
+    quoted = escaped = False
+    while size < remaining:
+        limit = min(remaining - size, 64 * 1024)
+        if jsonl:
+            chunk = stream.readline(limit)
+            finished = chunk.endswith(b"\n")
+        else:
+            # Messages rows are compact JSON objects. Find their closing brace
+            # while ignoring braces inside strings, including escaped quotes.
+            upcoming = stream.peek(1)[:limit]
+            if not upcoming or (size == 0 and not upcoming.startswith(b"{")):
+                break
+            take = len(upcoming)
+            for end, byte in enumerate(upcoming, 1):
+                if quoted:
+                    if escaped:
+                        escaped = False
+                    elif byte == ord("\\"):
+                        escaped = True
+                    elif byte == ord('"'):
+                        quoted = False
+                elif byte == ord('"'):
+                    quoted = True
+                elif byte == ord("{"):
+                    depth += 1
+                elif byte == ord("}"):
+                    depth -= 1
+                    if depth == 0:
+                        take = end
+                        break
+            chunk = stream.read(take)
+            finished = depth == 0
+        if not chunk:
+            break
+        size += len(chunk)
+        digest.update(chunk)
+        hash_input(chunk)
+        if finished:
+            return size, digest.hexdigest()
+    raise IntegrityError("Batch shard has an incomplete physical row")
+
+
+def verified_shard_rows(
+    store: ArtifactStore,
+    shard: BatchShardV1,
+    members: Sequence[BatchMemberV1],
+) -> tuple[tuple[int, str], ...]:
+    """Read physical row sizes and digests from the retained, sealed input."""
+    prefix, separator, suffix, media = shard_framing(shard.context)
+    if shard.input.media_type != media:
+        raise IntegrityError("Batch input media type differs from its framing")
+    path = store.verify(shard.input)
+    if path is None:
+        raise IntegrityError("Batch shard input was not retained")
+
+    fingerprints: list[tuple[int, str]] = []
+    digest = sha256()
+    remaining = shard.input.byte_length
+    with open_regular_file(path, byte_length=remaining) as stream:
+        for position, member in enumerate(members):
+            frame = separator if position else prefix
+            if stream.read(len(frame)) != frame:
+                raise IntegrityError("Batch input framing differs from its seal")
+            digest.update(frame)
+            remaining -= len(frame)
+            size, row_sha256 = _row_fingerprint(
+                stream, remaining, digest.update, jsonl=media == "application/x-ndjson"
+            )
+            if (size, row_sha256) != (member.row_bytes, member.row_sha256):
+                raise IntegrityError(
+                    "Batch physical row differs from its member receipt"
+                )
+            fingerprints.append((size, row_sha256))
+            remaining -= size
+        if remaining != len(suffix) or stream.read(len(suffix) + 1) != suffix:
+            raise IntegrityError("Batch input framing differs from its seal")
+        digest.update(suffix)
+    # Bind the same stream used for row measurement to the sealed input.
+    if digest.hexdigest() != shard.input.sha256:
+        raise IntegrityError("Batch input differs from its seal")
+    return tuple(fingerprints)
+
+
 def content(builder: SourceBuilder, raw: bytes, media: str) -> ArtifactIdentity:
     identity = (
         builder.store.put(raw, media)
@@ -104,9 +200,7 @@ def content(builder: SourceBuilder, raw: bytes, media: str) -> ArtifactIdentity:
     return identity
 
 
-def _starts_shard(
-    limits: BatchLimitsV1, members: int, size: int, row_size: int
-) -> bool:
+def starts_shard(limits: BatchLimitsV1, members: int, size: int, row_size: int) -> bool:
     return members > 0 and (
         members >= limits.max_members or size + row_size > limits.max_input_bytes
     )
@@ -283,7 +377,7 @@ def preseal_batches(
             framed_size = len(row) + len(suffix)
             if len(prefix) + framed_size > limits.max_input_bytes:
                 raise IntegrityError("one batch member exceeds the sealed input limit")
-            if _starts_shard(
+            if starts_shard(
                 limits,
                 len(shard_members),
                 len(shard_data),
@@ -700,7 +794,7 @@ def verify_batches(prepared: PreparedRun) -> None:
                     raise IntegrityError(
                         "Gemini Batch row differs from the source plan"
                     )
-                if _starts_shard(limits, rebuilt_members, rebuilt_size, size):
+                if starts_shard(limits, rebuilt_members, rebuilt_size, size):
                     rebuilt_shard += 1
                     rebuilt_members = rebuilt_size = 0
                 if shard.ordinal != rebuilt_shard:

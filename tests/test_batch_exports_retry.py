@@ -12,6 +12,7 @@ from judgmentllm import (
     RetrySelection,
     collect_batch,
     export_batch_provenance,
+    plan_batch_jobs,
     prepare_batch,
     resume_batch,
     submit_batch,
@@ -158,6 +159,7 @@ def test_cross_request_batch_retry_preserves_seal_and_selected_order(
     fixture_bytes = mock.fixture_path.read_bytes()
     root = tmp_path / "store"
     prepare_batch(spec, store=root, run_id="001", mock=mock)
+    original_plan = plan_batch_jobs("001", store=root)
     initial = resume_batch("001", store=root, spec=spec, mock=mock)
     assert initial.outcome == "ok" and initial.batch.missing_members == 0
     assert service_counts(root) == {"forwards": 2, "jobs": 1, "cancelled": 0}
@@ -238,6 +240,7 @@ def test_cross_request_batch_retry_preserves_seal_and_selected_order(
     )
     assert completed.outcome == "ok" and completed.batch.missing_members == 0
     assert completed.batch.accepted_jobs == completed.batch.jobs == 2
+    assert plan_batch_jobs("001", store=root) == original_plan
     assert not completed.batch.recovery_required
     assert checkpoints[1:] == [
         ("after_batch_retry_context", retry.operation_id),
