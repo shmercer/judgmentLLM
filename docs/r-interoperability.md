@@ -1143,6 +1143,22 @@ that derived table. Installed public R adoption and live qualification
 have separate acceptance gates.
 [Ordinary comparative fixture](../tests/test_anthropic_ordinary_comparative_batch.py)
 
+## Reopen a settled direct rubric Batch audit from R
+
+For ordinary OpenAI Responses or Anthropic Messages rubric Batch, pass
+`--publish-settled-cut` and the original `--expected-create-proof-sha256`
+on collection. When `data.settled_cut` appears, save it with the original
+run and store. In a fresh process, call `results provenance` with the saved
+`bundle_id` as `--bundle-id` and `audit_manifest_sha256` as
+`--settled-audit-sha256`. Compare the returned `data.settled_cut` with the
+saved identity and use the verified manifest to read the existing result and
+usage companions. Use an explicit `--bundle-id` alone for a historical read.
+
+The installed Terra and Haiku fixtures consume these verified companions
+with R/jsonlite. They exercise a partial collection before publication and
+reopen the settled audit without provider credentials.
+[CLI contract](cli-spec.md#settled-direct-rubric-batch-audit)
+
 ## Gemini Developer Batch synthetic acceptance
 
 The installed CLI/R lifecycle check includes grouped full-capture and

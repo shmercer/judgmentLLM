@@ -404,11 +404,21 @@ def register_commands(app: typer.Typer) -> None:
             str | None,
             typer.Option(help="Bind collection to the saved original create proof."),
         ] = None,
+        publish_settled_cut: Annotated[
+            bool,
+            typer.Option(
+                help="Register an audit cut when ordinary rubric collection settles."
+            ),
+        ] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if publish_settled_cut and name != "collect":
+                raise LifecycleError(
+                    "validation", "--publish-settled-cut requires batch collect"
+                )
             if expected_create_proof_sha256 is not None and name not in (
                 "collect",
                 "resume",
@@ -526,6 +536,7 @@ def register_commands(app: typer.Typer) -> None:
                 else None,
                 options=options,
                 expected_create_proof_sha256=expected_create_proof_sha256,
+                publish_settled_cut=publish_settled_cut,
                 retry=retry,
                 gemini_keyring_seal=gemini_keyring_seal,
                 anthropic_study_seal=anthropic_study_seal,
@@ -561,7 +572,8 @@ def register_commands(app: typer.Typer) -> None:
         perform(
             run_control,
             processing=True,
-            inspect_on_error=expected_create_proof_sha256 is None,
+            inspect_on_error=expected_create_proof_sha256 is None
+            and not publish_settled_cut,
         )
 
     for name in ("submit", "status", "collect", "resume", "cancel"):

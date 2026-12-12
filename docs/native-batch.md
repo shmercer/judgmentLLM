@@ -227,6 +227,23 @@ Use `results export` for ordinary result access, and omit `--bundle-id` to
 publish a new provenance cut. Verification is read-only and offline. Keep
 the original store with the companions for later proof.
 
+### Save and reopen a settled direct rubric Batch audit
+
+Add `--publish-settled-cut` to ordinary OpenAI Responses or Anthropic Messages
+rubric `batch collect` with the saved `--expected-create-proof-sha256`.
+Successful settled collection returns `data.settled_cut`. A partial pass
+omits it, even if all result rows are already present. The first successful
+publication registers one cut after the accepted job's sources are settled.
+Subsequent opted-in collection returns the same registered cut.
+
+Save the returned cut with the original run store. Reopen it with
+`results provenance --run RUN --store STORE --bundle-id BUNDLE_ID
+--settled-audit-sha256 AUDIT_MANIFEST_SHA256 --json`. Both values come from
+`data.settled_cut`. The reader verifies the original receipt and the
+settlement registration for that exact audit before returning the named
+audit and `data.settled_cut`. Historical selection continues to use
+`--bundle-id` alone. The envelope's `run_status` reports the current run.
+
 ### Prepared comparative occurrence crosswalk
 
 `judgmentllm batch crosswalk --run RUN --store STORE --json` and

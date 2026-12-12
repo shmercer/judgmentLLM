@@ -310,11 +310,70 @@ def test_ordinary_haiku_python_submit_and_resume(
 
 @pytest.mark.r_interop
 def test_ordinary_haiku_original_exports_in_r(tmp_path: Path) -> None:
-    _, sealed, _, _, _ = haiku_case(tmp_path)
+    service, sealed, _, _, _ = haiku_case(tmp_path)
     scope = sealed[:-2]
     receipt = ordinary(tmp_path, "batch", "submit", *scope)["data"]["create_receipt"]
-    ordinary(tmp_path, "batch", "collect", *scope, "--wait")
-    report = cli(tmp_path, "results", "provenance", *scope, mode="closed")
+    proof = read_create_proof(tmp_path, scope, sealed[-1])
+    options = (
+        "--expected-create-proof-sha256",
+        proof["create_proof_sha256"],
+        "--publish-settled-cut",
+        "--wait",
+        "--max-result-rows",
+        "1",
+    )
+    partial = ordinary(tmp_path, "batch", "collect", *scope, *options, code=3)
+    assert "settled_cut" not in partial["data"]
+    historical = cli(tmp_path, "results", "provenance", *scope, mode="closed")["data"]
+    settled = ordinary(tmp_path, "batch", "collect", *scope, *options)["data"][
+        "settled_cut"
+    ]
+    assert settled["create_proof_sha256"] == proof["create_proof_sha256"]
+    assert (
+        settled["source_manifest_sha256"],
+        settled["provider"],
+        settled["model"],
+    ) == (sealed[-1], "anthropic", HAIKU)
+    named = (
+        "--bundle-id",
+        settled["bundle_id"],
+        "--settled-audit-sha256",
+        settled["audit_manifest_sha256"],
+    )
+    before, traffic = store_bytes(tmp_path), service.events()
+    report = cli(tmp_path, "results", "provenance", *scope, *named, mode="closed")
+    assert report["data"]["settled_cut"] == settled
+    assert (
+        hashlib.sha256(Path(report["data"]["manifest_path"]).read_bytes()).hexdigest()
+        == named[-1]
+    )
+    cli(
+        tmp_path,
+        "results",
+        "provenance",
+        *scope,
+        "--bundle-id",
+        historical["manifest"]["bundle_id"],
+        "--settled-audit-sha256",
+        hashlib.sha256(Path(historical["manifest_path"]).read_bytes()).hexdigest(),
+        mode="closed",
+        code=1,
+    )
+    assert store_bytes(tmp_path) == before and service.events() == traffic
+    copied = tmp_path / "copied-store"
+    shutil.copytree(tmp_path / "store", copied)
+    cli(
+        tmp_path,
+        "results",
+        "provenance",
+        "--run",
+        "001",
+        "--store",
+        str(copied),
+        *named,
+        mode="closed",
+        code=1,
+    )
     rscript = shutil.which("Rscript")
     assert rscript is not None, "Required local Rscript is unavailable"
     process = subprocess.run(
@@ -340,6 +399,10 @@ audit <- read.csv(artifact("results_r.csv"), colClasses="character", na.strings=
 member <- read_row("members.jsonl")
 operation <- read_row("operations.jsonl")
 usage <- member$evidence$usage
+cut <- jsonlite::fromJSON(args[[5]])
+stopifnot(identical(cut$bundle_id, bundle$bundle_id),
+  identical(cut$source_manifest_sha256, bundle$cut$source_manifest_sha256),
+  identical(cut$model, row$model))
 stopifnot(nrow(audit) == 1L, identical(row$run_id, "001"),
   identical(audit$run_id, row$run_id), identical(audit$item_id, args[[3]]),
   identical(row$item_id, audit$item_id), identical(row$trait_id, args[[4]]),
@@ -357,6 +420,7 @@ stopifnot(nrow(audit) == 1L, identical(row$run_id, "001"),
             receipt["remote_id"],
             ITEM,
             TRAIT,
+            json.dumps(settled),
         ],
         cwd=tmp_path,
         capture_output=True,

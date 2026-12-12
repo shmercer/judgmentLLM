@@ -1723,6 +1723,24 @@ outcome before proof admission may omit the echo. Continue to select
 result cuts with `results provenance --bundle-id`.
 [Proof fields and commitment](data-contracts.md#original-openai-batch-create-proof-v1)
 
+## Settled direct rubric Batch audit
+
+Use `batch collect --publish-settled-cut --expected-create-proof-sha256 SHA256`
+with the ordinary OpenAI Responses or Anthropic Messages rubric run.
+The option works with bounded collection and `--wait`. When collection
+settles successfully, `data.settled_cut` identifies the registered V2 or V3
+audit. The preparation manifest and existing collection fields keep their
+established meanings.
+
+Reopen with `results provenance --run RUN --store STORE --bundle-id BUNDLE_ID
+--settled-audit-sha256 AUDIT_MANIFEST_SHA256 --json`. Use the original store
+and the two values from `data.settled_cut`. Verification is local and
+read-only. It fails if either identity is missing or if the saved audit
+differs from the registered settled cut. Supply `--bundle-id` alone to
+select an explicit historical audit. The matching Python options are
+`collect_batch(..., publish_settled_cut=True, expected_create_proof_sha256=...)`
+and `export_batch_provenance(..., bundle_id=..., settled_audit_sha256=...)`.
+
 ## Anthropic Messages Batch study admission
 
 The installed CLI exposes the following sequence to the synthetic admission
