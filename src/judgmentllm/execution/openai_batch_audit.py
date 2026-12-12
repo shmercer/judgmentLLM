@@ -458,7 +458,9 @@ def verify_named_openai(
     jobs = _openai_audit_rows(bundle, paths, "jobs", OpenAIBatchJobProvenanceV1)
     members = _openai_audit_rows(bundle, paths, "members", BatchMemberProvenanceV1)
     receipts = results = 0
-    shards = iter_verified_batch_shards(repository, manifest, through=last_shard)
+    shards = iter_verified_batch_shards(
+        repository, manifest, through=last_shard, bounded_reads=store.bounded_reads
+    )
     for job, prepared in zip_longest(jobs, shards):
         if job is None or prepared is None or job.preparation != prepared[0]:
             raise IntegrityError("OpenAI Batch audit jobs differ from the cut")

@@ -324,6 +324,24 @@ Use `results export` for ordinary result access, and omit `--bundle-id` to
 publish a new provenance cut. Verification is read-only and offline. Keep
 the original store with the companions for later proof.
 
+For an already published ordinary OpenAI Responses rubric V2 audit, backend
+code can call `export_batch_audit` with the original run ID, store, explicit
+bundle ID and a private `scratch_directory` outside the store. This selects
+the bounded named-audit path. Use `audit_lines` with the returned companion
+commitment and consume through EOF before using the records. This scope
+covers reopening the named audit without the settled-cut or standalone
+create-proof readers.
+
+Read `results.jsonl` status as the **recorded outcome** at the cut. Join it
+to `members.jsonl` by the original run, request and attempt IDs. Keep the
+member observation and the projected create receipt in `operations.jsonl`
+as separate evidence, linked through the original submission and shard.
+One response receipt can underlie both a complete and an invalid rubric row.
+An intent with a null create receipt leaves acceptance unresolved, and a
+member with null evidence and no results has no recorded outcome at that cut.
+The audit checks local registration, bytes and links. The normalized status
+and its digest alone provide no independent proof of a provider failure.
+
 ### Save and reopen a settled direct rubric Batch audit
 
 Add `--publish-settled-cut` to ordinary OpenAI Responses or Anthropic Messages
