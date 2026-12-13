@@ -1092,6 +1092,33 @@ credential project, endpoint, exact billing and cap, retention and model
 scope independently before any activation. The reviewed US$0.056832 estimate
 is planning evidence.
 
+#### Member failure evidence
+
+An `errored` Messages Batch member has its original `custom_id` and outer
+`provider_result: errored`. The screened v1 row records `provider_error` and
+`provider_failure`. The nested error category is unknown in that evidence.
+For an admissible row, `invalid_request_error`, `api_error`, an unrecognized
+type and a missing type produce the same screened bytes for the same member.
+The row and receipt carry no nested error message, provider error request ID,
+or raw error digest. Full capture can retain the screened row. Minimal capture
+keeps its digest and typed receipt.
+
+Collection screens the provider stream from byte zero on resume. The member
+receipt and observation pin the screened row digest, and the cursor uses the
+same digest for the committed prefix. Adding even an allowlisted category to
+the screened row changes those commitments and causes `source_conflict` when
+an existing unfinished run replays that row.
+The v1 replay reader also requires the exact canonical row shape. The existing
+HTTP completion diagnostic records the error of a physical HTTP call, with no
+binding to an individual member in a successful results fetch.
+
+Retaining a category while preserving these commitments requires a separate
+member evidence contract with an immutable binding to the original accepted
+job, source position, member receipt and observation. Its capture and replay
+rules need review. Historical generic evidence leaves the category unknown.
+Eligibility to submit the same request again requires separate evidence.
+[Issue #134 failure-evidence discussion](https://github.com/shmercer/judgmentLLM/issues/134#issuecomment-7658302028)
+
 ## OpenAI generative Batch (M5 PR3)
 
 Use the existing public batch services and CLI with V3 `openai/responses` or
