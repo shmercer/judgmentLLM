@@ -18,9 +18,12 @@ from judgmentllm._batch_wave_reservation import (
 )
 from judgmentllm.batch_job_plan import BatchJobPlanV2, BatchPlannedJobV2
 from judgmentllm.batch_models import (
+    BatchCursorV1,
     BatchMemberV1,
+    BatchOperationIntentV1,
     BatchOperationReceiptV1,
     OpenAIBatchShardV1,
+    OpenAIBatchSourceBindingV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_admission import (
@@ -32,7 +35,12 @@ from judgmentllm.execution._openai_batch_admission import (
 )
 from judgmentllm.execution.batch_exports import BatchAuditManifestV2, export_batch_audit
 from judgmentllm.execution.batch_settled import require_create_at_cut
-from judgmentllm.execution.openai_batch import source_id
+from judgmentllm.execution.openai_batch import (
+    collector_eof_event,
+    extend_result_prefix,
+    result_prefix,
+    source_id,
+)
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
@@ -43,6 +51,7 @@ from judgmentllm.persistence.hashing import (
 from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.native_batch import (
     BATCH_METADATA_MAX_BYTES,
+    latest,
     read_reference,
 )
 from judgmentllm.persistence.repository import Repository
@@ -144,6 +153,45 @@ def _untouched(session: OpenAIBatchSession, shard: OpenAIBatchShardV1) -> bool:
         "batch-logical-operation-v1", [run_id, shard.shard_id, "upload", None]
     )
     instance = semantic_digest("batch-operation-instance-v1", [logical, 1])
+    # The original upload identity is deterministic for each recorded owner.
+    # Check all retained forms even if the operation table has lost its row.
+    for (owner_token,) in repository.connection.execute(
+        "SELECT owner_token FROM events WHERE run_id=? AND entity_kind='run' "
+        "AND kind IN ('owner_acquired','owner_recovered')",
+        (run_id,),
+    ):
+        intent = BatchOperationIntentV1(
+            run_id=run_id,
+            shard_id=shard.shard_id,
+            logical_id=logical,
+            instance_id=instance,
+            sequence=1,
+            kind="upload",
+            service_id=shard.context.service_id,
+            manifest_sha256=session.manifest_sha256,
+            payload_sha256=shard.input.sha256,
+            owner_token=owner_token,
+        )
+        digest = bytes_digest(canonical_bytes(intent))
+        if repository.connection.execute(
+            "SELECT 1 FROM artifacts WHERE run_id=? AND sha256=? "
+            "UNION ALL SELECT 1 FROM events WHERE run_id=? AND kind='artifact_registered' "
+            "AND entity_kind='artifact' AND entity_id=? LIMIT 1",
+            (run_id, digest, run_id, digest),
+        ).fetchone():
+            return False
+        orphan = session.store.reference_path(f"objects/{digest[:2]}/{digest}")
+        if orphan.exists():
+            return False
+    if repository.connection.execute(
+        "SELECT 1 FROM batch_facts WHERE run_id=? AND ("
+        "(kind='operation' AND entity_id=?) OR "
+        "(kind='cursor' AND entity_id LIKE 'openai-diagnostic:%' "
+        "AND json_extract(record_json,'$.operation')='upload_post' "
+        "AND json_extract(record_json,'$.binding_id')=?)) LIMIT 1",
+        (run_id, instance, instance),
+    ).fetchone():
+        return False
     if (
         read_reference(
             repository,
@@ -164,7 +212,7 @@ def _verify_release(
     members: tuple[BatchMemberV1, ...],
     audit: BatchAuditManifestV2,
     initial_sha256: str,
-) -> str:
+) -> tuple[str, tuple[BatchCursorV1, ...]]:
     repository, run_id = session.repository, session.run_id
     rows = repository.connection.execute(
         "SELECT o.record_json,o.intent_sha256,e.owner_token FROM batch_operations o "
@@ -240,7 +288,7 @@ def _verify_release(
             "OpenAI Batch release requires EOF for the exact original outcomes"
         )
 
-    positions: set[int] = set()
+    positions: dict[int, str] = {}
     for member in members:
         link = session._bound_member_receipt(member, submission)  # pyright: ignore[reportPrivateUsage]
         results = repository.get_results_for_attempt(run_id, member.attempt_id)
@@ -262,8 +310,56 @@ def _verify_release(
             raise IntegrityError(
                 "OpenAI Batch release lacks exact completed member evidence"
             )
-        positions.add(link.source_position)
-    return receipt_sha256
+        positions[link.source_position] = link.retained.sha256
+    prefix = result_prefix(output)
+    for position in range(len(members)):
+        prefix = extend_result_prefix(prefix, position, positions[position])
+    if prefix != output_eof.prefix_sha256 or (
+        error_eof is not None
+        and error_eof.prefix_sha256 != result_prefix(error_eof.source_id)
+    ):
+        raise IntegrityError(
+            "OpenAI Batch EOF prefix differs from its original member receipts"
+        )
+    return receipt_sha256, (output_eof,) if error_eof is None else (
+        output_eof,
+        error_eof,
+    )
+
+
+def _require_collector_eof(
+    repository: Repository, cursor: BatchCursorV1, audit: BatchAuditManifestV2
+) -> None:
+    binding = latest(
+        repository,
+        cursor.run_id,
+        "cursor",
+        "openai-binding:" + cursor.source_id,
+        OpenAIBatchSourceBindingV1,
+        require_retained=True,
+    )
+    digest = bytes_digest(canonical_bytes(cursor))
+    if (
+        binding is None
+        or not repository.connection.execute(
+            "SELECT 1 FROM batch_facts f JOIN events e ON e.run_id=f.run_id "
+            "AND e.kind='artifact_registered' AND e.entity_kind='artifact' "
+            "AND e.entity_id=f.receipt_sha256 AND e.owner_token IS NOT NULL "
+            "WHERE f.run_id=? AND f.kind='cursor' AND f.entity_id=? AND f.receipt_sha256=? "
+            "AND f.fact_seq<=? AND e.event_seq<=? AND e.new_state=?",
+            (
+                cursor.run_id,
+                cursor.source_id,
+                digest,
+                audit.cut.fact_high_water_mark,
+                audit.cut.event_high_water_mark,
+                collector_eof_event(binding),
+            ),
+        ).fetchone()
+    ):
+        raise IntegrityError(
+            "OpenAI Batch release lacks collector-owned EOF and final File verification"
+        )
 
 
 def reserve_openai_followup_wave(
@@ -347,7 +443,7 @@ def reserve_openai_followup_wave(
         raise IntegrityError(
             "OpenAI Batch release audit does not cover the completed first shard"
         )
-    receipt_sha256 = _verify_release(
+    receipt_sha256, cursors = _verify_release(
         session, prior, prior_members, audit, bytes_digest(canonical_bytes(initial))
     )
     wave = select_capacity_wave(
@@ -399,6 +495,8 @@ def reserve_openai_followup_wave(
             raise IntegrityError(
                 "OpenAI Batch release audit is stale or has conflicting evidence"
             )
+        for cursor in cursors:
+            _require_collector_eof(repository, cursor, audit)
         current = read_openai_followup_wave(repository, run_id)
         if current is not None and current != claim:
             raise IntegrityError(

@@ -457,7 +457,7 @@ def _read_original_create_receipt(
             run_id,
             BatchSession.receipt_reference(intent.instance_id),
             BatchOperationReceiptV1,
-            bounded_reads=direct,
+            bounded_reads=True,
         )
         if receipt is None:
             if direct and (

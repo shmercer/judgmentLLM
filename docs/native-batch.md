@@ -157,16 +157,23 @@ encodings remain the same.
 The private follow-up seam covers two already sealed, full-capture direct
 Responses rubric shards. Both saved V2 partitions must match the original
 shards. The owner verifies the first shard's upload and create journal,
-retained create receipt, completed Job, screened source EOF and exact member
-outcomes. The named audit must verify against the original store and cover
-the current fact and result watermarks before the claim transaction commits.
+retained create receipt, completed Job and exact member outcomes. For each
+present File, the collector marks the exhausted cursor's owned registration
+after reading the declared bytes through EOF and confirming the File metadata
+again. Release checks that registration at the named cut and rebuilds the
+screened prefix from the original member receipts. Historical exhausted
+cursors without the collector mark leave demand held. Named operation and
+member receipts use bounded regular-file reads. The named audit must verify
+against the original store and cover the current fact and result watermarks
+before the claim transaction commits.
 
 One owned artifact records the release and the next reservation together.
 After a process exit, a new owner can reuse that exact claim while the next
-shard remains prepared and the journal shows no send intent, submission or
-upload receipt. A registered intent retains demand and requires the existing
-receipt recovery path. The claim conveys local eligibility. Public admission
-and create proof still require one shard.
+shard remains prepared and the registry and retained evidence establish that
+it is unsent. Surviving upload intent artifacts, owned registrations,
+diagnostics and receipts retain demand even when an operation row is
+missing. The claim conveys local eligibility. Public admission and create
+proof still require one shard.
 
 ### Multi-job follow-ups
 

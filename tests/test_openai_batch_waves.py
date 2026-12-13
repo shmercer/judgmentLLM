@@ -8,6 +8,7 @@ still require one shard. No new local record here confers provider authority.
 # pyright: reportPrivateUsage=false
 from __future__ import annotations
 
+import functools
 import json
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from judgmentllm._batch_wave_reservation import (
 from judgmentllm.batch_job_plan import BatchJobPlanV2, BatchJobSizeV1
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
+    BatchCursorV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     OpenAIBatchShardV1,
@@ -52,11 +54,17 @@ from judgmentllm.execution.native_batch import (
     Fault,
     InvocationBudget,
 )
-from judgmentllm.execution.openai_batch import OpenAIBatchSession
+from judgmentllm.execution.openai_batch import OpenAIBatchSession, source_id
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
-from judgmentllm.persistence.native_batch import read_reference
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.native_batch import (
+    BATCH_METADATA_MAX_BYTES,
+    fact,
+    latest,
+    read_reference,
+)
+from judgmentllm.persistence.ownership import ExecutorOwnership
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import _load_manifest
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
@@ -77,6 +85,7 @@ async def fixture_pass(
     fault: Fault,
     *,
     release_bundle_id: str | None = None,
+    release_only: bool = False,
 ) -> dict[str, object]:
     """Advance one bounded pass over two original, executable fixture shards."""
     plan = BatchJobPlanV2.model_validate_json((root.parent / "plan.json").read_bytes())
@@ -141,6 +150,16 @@ async def fixture_pass(
                 ]
                 shards.append(shard)
             first_shard, _ = shards
+            if release_only:
+                assert release_bundle_id is not None
+                claim = reserve_openai_followup_wave(
+                    session,
+                    plan,
+                    bundle_id=release_bundle_id,
+                    scope=scope,
+                    verified_pool=pool,
+                )
+                return {"claim": None if claim is None else claim.ordinal}
 
             async def submit(shard: OpenAIBatchShardV1) -> dict[str, object]:
                 # Authority comes only from this injected fixture call. The
@@ -274,6 +293,34 @@ def _audit_rows(report: BatchAuditReportV1, name: str) -> list[dict[str, Any]]:
     ]
 
 
+def _advance(
+    root: Path,
+    rows: int = 128,
+    *,
+    fault: str | None = None,
+    bundle_id: str | None = None,
+    release_only: bool = False,
+) -> Any:
+    return child(
+        root,
+        "capacity-wave",
+        options={
+            "max_result_rows": rows,
+            "release_bundle_id": bundle_id,
+            "release_only": release_only,
+        },
+        small_shards=2,
+        fault=fault,
+        timeout=30,
+    )
+
+
+def _first_wave(root: Path) -> None:
+    assert _advance(root) == {"submitted": 0, "accepted": True}
+    assert _advance(root, 1) == {"held": 0}
+    assert _advance(root) == {"held": 0}
+
+
 @pytest.mark.serial
 def test_openai_fixture_automatically_advances_the_second_wave(tmp_path: Path) -> None:
     store, service = _case(tmp_path)
@@ -285,17 +332,7 @@ def test_openai_fixture_automatically_advances_the_second_wave(tmp_path: Path) -
             _RUN, store=store, manifest_sha256=plan.source_manifest_sha256
         )
 
-    def advance(
-        rows: int = 128, fault: str | None = None, bundle_id: str | None = None
-    ) -> Any:
-        return child(
-            tmp_path,
-            "capacity-wave",
-            options={"max_result_rows": rows, "release_bundle_id": bundle_id},
-            small_shards=2,
-            fault=fault,
-            timeout=30,
-        )
+    advance = functools.partial(_advance, tmp_path)
 
     assert advance() == {"submitted": 0, "accepted": True}
     assert advance(1) == {"held": 0}
@@ -479,3 +516,156 @@ def test_openai_fixture_keeps_wave_demand_after_lost_create_ack(
         assert db.execute("SELECT id FROM jobs ORDER BY id").fetchall() == [
             (f"batch_{i + 1}",) for i in range(lost_wave + 1)
         ]
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize(
+    "wrong_prefix", [False, True], ids=["copied-prefix", "wrong-prefix"]
+)
+def test_openai_wave_rejects_unsupported_eof_in_a_current_audit(
+    tmp_path: Path, wrong_prefix: bool
+) -> None:
+    store, service = _case(tmp_path)
+    _first_wave(tmp_path)
+    _advance(tmp_path, fault="after_openai_batch_cursor")
+
+    # The author is even the current owner, and all member outcomes exist.
+    # Only the normal collector's post-read path can mark the registration.
+    with (
+        Repository(store) as repository,
+        ExecutorOwnership(repository, _RUN) as ownership,
+    ):
+        assert ownership.owner is not None
+        seal = repository.get_manifest(_RUN).artifact.sha256
+        shard, submission = repository.connection.execute(
+            "SELECT batch_uid,submission_id FROM submissions WHERE run_id=?", (_RUN,)
+        ).fetchone()
+        source = source_id(seal, shard, submission, "output")
+        cursor = latest(
+            repository, _RUN, "cursor", source, BatchCursorV1, require_retained=True
+        )
+        assert cursor is not None and not cursor.exhausted and cursor.position == 2
+        updates: dict[str, object] = {"exhausted": True}
+        if wrong_prefix:
+            updates["prefix_sha256"] = "0" * 64
+        fact(
+            repository,
+            _RUN,
+            ownership.owner.token,
+            "cursor",
+            source,
+            cursor.model_copy(update=updates),
+        )
+    report = native_batch.export_batch_provenance(_RUN, store=store)
+    bundle = report.manifest.bundle_id
+    assert report.manifest.cut.member_receipt_count == 2
+    assert (
+        native_batch.export_batch_provenance(
+            _RUN, store=store, bundle_id=bundle
+        ).manifest
+        == report.manifest
+    )
+    traffic = service.events()
+    assert _advance(tmp_path, bundle_id=bundle, release_only=True) == {
+        "rejected": (
+            "OpenAI Batch EOF prefix differs from its original member receipts"
+            if wrong_prefix
+            else "OpenAI Batch release lacks collector-owned EOF and final File verification"
+        )
+    }
+    assert service.events() == traffic
+    with ReadOnlyRepository(store) as repository:
+        assert read_openai_followup_wave(repository, _RUN) is None
+
+
+@pytest.mark.serial
+def test_openai_wave_holds_lost_upload_with_missing_operation_row(
+    tmp_path: Path,
+) -> None:
+    store, service = _case(tmp_path)
+    _first_wave(tmp_path)
+    service.set("lose_upload_ack", True)
+    _advance(tmp_path, fault="lost_followup_upload_ack")
+
+    # Deliberate corruption of a synthetic disposable registry. Restore the
+    # immutable trigger in the same transaction and keep both durable traces.
+    with Repository(store) as repository, repository.transaction():
+        claim = read_openai_followup_wave(repository, _RUN)
+        assert claim is not None
+        intent_id, intent_sha = repository.connection.execute(
+            "SELECT instance_id,intent_sha256 FROM batch_operations WHERE run_id=? AND shard_id=? AND kind='upload'",
+            (_RUN, claim.shard_id),
+        ).fetchone()
+        (trigger,) = repository.connection.execute(
+            "SELECT sql FROM sqlite_schema WHERE name='batch_operations_immutable_delete'"
+        ).fetchone()
+        repository.connection.execute("DROP TRIGGER batch_operations_immutable_delete")
+        repository.connection.execute(
+            "DELETE FROM batch_operations WHERE run_id=? AND instance_id=?",
+            (_RUN, intent_id),
+        )
+        repository.connection.execute(trigger)
+        assert repository.get_registered_artifact(_RUN, intent_sha)
+        assert (
+            repository.connection.execute(
+                "SELECT owner_token FROM events WHERE run_id=? AND kind='artifact_registered' AND entity_id=?",
+                (_RUN, intent_sha),
+            ).fetchone()[0]
+            is not None
+        )
+        assert not repository.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND json_extract(record_json, '$.binding_id')=?",
+            (_RUN, intent_id),
+        ).fetchone()
+    traffic = service.events()
+    assert traffic.count(("POST", "/v1/files")) == 2
+    assert traffic.count(("POST", "/v1/batches")) == 1
+    assert _advance(tmp_path) == {"held": 1}
+    assert service.events() == traffic
+    with ReadOnlyRepository(store) as repository:
+        assert read_openai_followup_wave(repository, _RUN) == claim
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize(
+    "receipt,reason",
+    [
+        ("create", "retained input must be a regular file"),
+        ("member", "retained input exceeds its byte limit"),
+    ],
+)
+def test_openai_wave_guards_damaged_named_receipts(
+    tmp_path: Path, receipt: str, reason: str
+) -> None:
+    store, service = _case(tmp_path)
+    _first_wave(tmp_path)
+    _advance(tmp_path, fault="after_openai_batch_eof")
+    report = native_batch.export_batch_provenance(_RUN, store=store)
+    bundle = report.manifest.bundle_id
+
+    with ReadOnlyRepository(store) as repository:
+        run = repository.run_directory(_RUN)
+        if receipt == "create":
+            (instance,) = repository.connection.execute(
+                "SELECT submission_id FROM submissions WHERE run_id=?", (_RUN,)
+            ).fetchone()
+            path = run / OpenAIBatchSession.receipt_reference(instance)
+        else:
+            (member,) = repository.connection.execute(
+                "SELECT member_key FROM batch_member_receipts WHERE run_id=? LIMIT 1",
+                (_RUN,),
+            ).fetchone()
+            path = run / "batch" / "members" / f"{member}.json"
+    path.unlink()
+    if receipt == "create":
+        path.mkdir()
+    else:
+        with path.open("xb") as stream:
+            stream.truncate(BATCH_METADATA_MAX_BYTES + 1)
+    traffic = service.events()
+    assert _advance(tmp_path, bundle_id=bundle, release_only=True) == {
+        "rejected": reason
+    }
+    assert service.events() == traffic
+    with ReadOnlyRepository(store) as repository:
+        assert read_openai_followup_wave(repository, _RUN) is None

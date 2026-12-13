@@ -239,11 +239,30 @@ if __name__ == "__main__":
 
         controls = json.loads(options)
         release_bundle_id = controls.pop("release_bundle_id", None)
+        release_only = controls.pop("release_only", False)
+
+        if fault == "lost_followup_upload_ack":
+            request = service.request
+
+            def die_before_upload_diagnostic(message: Any) -> Any:
+                try:
+                    return request(message)
+                except OSError:
+                    if message.method == "POST" and message.url.path == "/v1/files":
+                        os._exit(73)
+                    raise
+
+            patch.setattr(service, "request", die_before_upload_diagnostic)
 
         def wave_checkpoint(stage: str, _identity: str) -> None:
             creates = (
                 1
-                if stage in ("after_openai_batch_cursor", "after_openai_followup_claim")
+                if stage
+                in (
+                    "after_openai_batch_cursor",
+                    "after_openai_batch_eof",
+                    "after_openai_followup_claim",
+                )
                 else 2
             )
             if (
@@ -261,6 +280,7 @@ if __name__ == "__main__":
                     BatchControlOptionsV1(**controls),
                     wave_checkpoint,
                     release_bundle_id=release_bundle_id,
+                    release_only=release_only,
                 )
             )
         except IntegrityError as error:
