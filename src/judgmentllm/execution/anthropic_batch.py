@@ -39,6 +39,7 @@ from judgmentllm.anthropic_batch_transport import (
     require_sdk,
 )
 from judgmentllm.batch_models import (
+    ANTHROPIC_BATCH_ADMISSION_PREFIX,
     AnthropicBatchAdmissionV1,
     AnthropicBatchCancelObservedV1,
     AnthropicBatchCreateIdentityV1,
@@ -152,7 +153,6 @@ if TYPE_CHECKING:
     from httpx2 import Request, Response
 
 _READY = "anthropic-ready:"
-_ADMISSION = "anthropic-admission:"
 _FIXTURE_BINDING = "batch/carrier-binding.json"
 _STUDY_CREATE_BINDING = "batch/anthropic-study-create.json"
 _Receipt = TypeVar("_Receipt", bound=EvidenceModel)
@@ -226,7 +226,7 @@ def _admission(
         repository,
         run_id,
         "cursor",
-        _ADMISSION + source,
+        ANTHROPIC_BATCH_ADMISSION_PREFIX + source,
         AnthropicBatchAdmissionV1,
         require_retained=require_retained,
     )
@@ -752,7 +752,7 @@ class AnthropicBatchSession(BatchSession):
         cursor = self._cursor(source)
         self.write_fact(
             "cursor",
-            _ADMISSION + source,
+            ANTHROPIC_BATCH_ADMISSION_PREFIX + source,
             AnthropicBatchAdmissionV1(
                 sequence=prior.sequence if prior else 1,
                 frontier=cursor.position if cursor else 0,
@@ -1283,7 +1283,7 @@ class AnthropicBatchSession(BatchSession):
             self.repository.require_owner(self.run_id, self.token)
             self.write_fact(
                 "cursor",
-                _ADMISSION + source,
+                ANTHROPIC_BATCH_ADMISSION_PREFIX + source,
                 AnthropicBatchAdmissionV1(
                     sequence=previous.sequence + 1 if previous else 1,
                     frontier=target,

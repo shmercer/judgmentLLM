@@ -3,7 +3,11 @@
 from dataclasses import dataclass
 from typing import Literal
 
-from judgmentllm.batch_models import AnthropicBatchMemberReceiptV1
+from judgmentllm.batch_models import (
+    ANTHROPIC_BATCH_ADMISSION_PREFIX,
+    AnthropicBatchAdmissionV1,
+    AnthropicBatchMemberReceiptV1,
+)
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
@@ -11,6 +15,7 @@ from judgmentllm.persistence.models import (
     IntegrityError,
     NotFoundError,
 )
+from judgmentllm.persistence.native_batch import latest
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.providers.anthropic_batch_response import AnthropicFailureCategory
 
@@ -132,7 +137,20 @@ def read_binding(
             is not None
         ):
             found.append(category)
-    return MemberFailureBinding(receipt, found[0]) if len(found) == 1 else None
+    if len(found) != 1:
+        return None
+    # A missing or withheld replay row can conflict before member comparison.
+    admission = latest(
+        repository,
+        run_id,
+        "cursor",
+        ANTHROPIC_BATCH_ADMISSION_PREFIX + receipt.source_id,
+        AnthropicBatchAdmissionV1,
+        require_retained=True,
+    )
+    if admission is not None and admission.code == "source_conflict":
+        return None
+    return MemberFailureBinding(receipt, found[0])
 
 
 def dispute(repository: Repository, token: str, binding: MemberFailureBinding) -> None:

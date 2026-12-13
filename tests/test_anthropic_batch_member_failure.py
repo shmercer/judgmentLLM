@@ -17,6 +17,7 @@ from test_anthropic_batch import (
 from judgmentllm import collect_batch, export_batch_provenance, poll_batch, resume_batch
 from judgmentllm.anthropic_batch_transport import BATCH_PATH
 from judgmentllm.batch_models import (
+    AnthropicBatchAdmissionV1,
     AnthropicBatchMemberReceiptV1,
     BatchControlOptionsV1,
 )
@@ -24,6 +25,7 @@ from judgmentllm.execution import _anthropic_batch_failure as failure
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
+from judgmentllm.persistence.native_batch import fact, latest
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.results import RubricResult
@@ -197,6 +199,137 @@ def test_fresh_prefix_compares_failure_without_changing_old_cut(
         assert initial <= _private_artifacts(repo)
         assert len(_private_artifacts(repo)) == 1 + disputed
     _assert_mixed_results(tmp_path, service, first, fresh)
+
+
+@pytest.mark.parametrize("replay", ["missing", "withheld"])
+def test_terminal_prefix_conflict_withholds_original_failure(
+    tmp_path: Path, replay: str
+) -> None:
+    store = tmp_path / "store"
+    service = _ready(tmp_path)
+    first = _wire(service, "invalid_request_error")
+    service.set("first_wire_row", first.decode())
+    with installed(service):
+        paused = collect_batch(_RUN, store=store, options=_ONE_ROW)
+    assert paused.outcome == "partial" and paused.batch.missing_members == 1
+    (cursor,) = records(tmp_path, _SOURCE_CURSORS)
+    assert cursor["position"] == 1
+    old_cut = export_batch_provenance(_RUN, store=store)
+    old_manifest = Path(old_cut.manifest_path).read_bytes()
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        receipt = _failed(repo)
+        binding = failure.read_binding(repo, receipt)
+        assert binding is not None and binding.category == "invalid_request"
+        initial = _private_artifacts(repo)
+        assert len(initial) == 1
+        reference = (
+            repo.run_directory(_RUN)
+            / "batch"
+            / "members"
+            / f"{receipt.member_key}.json"
+        )
+        assert reference.read_bytes() == canonical_bytes(receipt)
+        assert receipt.usage.input_tokens is receipt.usage.output_tokens is None
+        results = list(repo.iter_results(_RUN))
+        attempts = list(repo.iter_attempts(_RUN))
+
+    private = (_PRIVATE_MESSAGE, _PRIVATE_ID, first)
+    if replay == "missing":
+        # Put the errored member at the end and omit it from the replay.
+        service.set("swap", False)
+        service.set("missing", True)
+        service.set("first_wire_row", None)
+    else:
+        row = json.loads(first)
+        row["result"]["debug_detail"] = _PRIVATE_MESSAGE.decode()
+        withheld = canonical_bytes(row)
+        service.set("first_wire_row", withheld.decode())
+        private += (withheld,)
+    with installed(Service(service.path)):
+        conflict = resume_batch(_RUN, store=store)
+    assert conflict.outcome == "error" and conflict.batch.missing_members == 1
+    assert conflict.batch.conflicts == 0
+    assert conflict.collection is not None and conflict.collection.codes == (
+        "source_conflict",
+    )
+    results_path = f"{BATCH_PATH}/msgbatch_1/results"
+    service.set("missing", False)
+    service.set("swap", True)
+    service.set("first_wire_row", first.decode())
+    with installed(Service(service.path)):
+        reopened = resume_batch(_RUN, store=store)
+    assert reopened.outcome == "error" and reopened.collection == conflict.collection
+    events = service.events()
+    assert events.count(("GET", results_path)) == 2
+    assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+
+    assert records(tmp_path, _SOURCE_CURSORS) == [cursor]
+    assert reference.read_bytes() == canonical_bytes(receipt)
+    assert (
+        export_batch_provenance(
+            _RUN, store=store, bundle_id=old_cut.manifest.bundle_id
+        ).manifest
+        == old_cut.manifest
+    )
+    assert Path(old_cut.manifest_path).read_bytes() == old_manifest
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        terminal = latest(
+            repo,
+            _RUN,
+            "cursor",
+            f"anthropic-admission:{receipt.source_id}",
+            AnthropicBatchAdmissionV1,
+            require_retained=True,
+        )
+        assert terminal is not None and terminal.code == "source_conflict"
+        assert terminal.frontier == cursor["position"]
+        assert member_receipts(repo) == [receipt]
+        assert list(repo.iter_results(_RUN)) == results
+        assert list(repo.iter_attempts(_RUN)) == attempts
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 1
+        )
+        assert _private_artifacts(repo) == initial
+        assert failure.read_binding(repo, receipt) is None
+    assert_private(tmp_path, extra=private)
+
+
+def test_failure_binding_is_unaffected_by_other_terminal_facts(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    service = _ready(tmp_path)
+    service.set("first_wire_row", _wire(service, "api_error").decode())
+    with installed(service):
+        assert collect_batch(_RUN, store=store, options=_ONE_ROW).outcome == "partial"
+    with Repository(store) as repo, ExecutorOwnership(repo, _RUN) as owner:
+        assert owner.owner is not None
+        receipt = _failed(repo)
+        binding = failure.read_binding(repo, receipt)
+        assert binding is not None and binding.category == "server_error"
+        other_source = "0" * 64
+        assert other_source != receipt.source_id
+        fact(
+            repo,
+            _RUN,
+            owner.owner.token,
+            "cursor",
+            f"anthropic-admission:{other_source}",
+            AnthropicBatchAdmissionV1(
+                sequence=1, frontier=1, stalls=0, code="source_conflict"
+            ),
+        )
+        assert failure.read_binding(repo, receipt) == binding
+        fact(
+            repo,
+            _RUN,
+            owner.owner.token,
+            "cursor",
+            f"anthropic-admission:{receipt.source_id}",
+            AnthropicBatchAdmissionV1(
+                sequence=2, frontier=1, stalls=0, code="source_unavailable"
+            ),
+        )
+        assert failure.read_binding(repo, receipt) == binding
 
 
 @pytest.mark.parametrize("fresh_type", ["api_error", "invalid_request_error"])

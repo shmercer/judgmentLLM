@@ -697,6 +697,9 @@ class AnthropicBatchSelectionV1(EvidenceModel):
     after: int = Field(ge=0)
 
 
+ANTHROPIC_BATCH_ADMISSION_PREFIX = "anthropic-admission:"
+
+
 class AnthropicBatchAdmissionV1(EvidenceModel):
     record_type: Literal["anthropic_batch_admission_v1"] = (
         "anthropic_batch_admission_v1"

@@ -1148,6 +1148,8 @@ changed or unavailable category for the attributed member records a durable
 private dispute. The original binding survives and subsequent reads withhold its
 category. Matching repeats leave a single binding. The generic scientific
 results, receipt and cursor still use the existing screened-row contract.
+A durable terminal `source_conflict` for the original source also withholds the
+category, including when replay omits the row or screening cannot attribute it.
 A new registration advances the event watermark for future cuts. Previously
 named cuts reopen under their original identities. Eligibility to submit the
 same request again requires separate evidence.
