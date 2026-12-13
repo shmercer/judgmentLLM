@@ -56,6 +56,7 @@ from judgmentllm.providers.protocol import PreparedRequestV2
 if TYPE_CHECKING:
     from io import BufferedReader
 
+    from judgmentllm.batch_job_plan import BatchJobSizeV1
     from judgmentllm.gemini_batch_transport import GeminiCompiledMember
     from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.repository import Repository
@@ -252,6 +253,8 @@ def preseal_batches(
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
     adapter: BatchAdapter | None,
     checkpoint: Callable[[str, str | None], None],
+    *,
+    targets: BatchJobSizeV1 | None = None,
 ) -> tuple[int, int, str]:
     repository, run_id = builder.repository, builder.run_id
     index = sha256(b"judgmentllm.batch-index.v1\n")
@@ -260,6 +263,15 @@ def preseal_batches(
     shard_data = bytearray(prefix)
     shard_members: list[BatchMemberV1] = []
     limits = manifest.batch_context.limits
+    if targets is not None:
+        # The target changes the partition while the shard retains the
+        # original compiler and transport context.
+        limits = limits.model_copy(
+            update={
+                "max_members": min(limits.max_members, targets.max_requests),
+                "max_input_bytes": min(limits.max_input_bytes, targets.max_input_bytes),
+            }
+        )
 
     def flush() -> None:
         nonlocal shard_ordinal, shard_data, shard_members

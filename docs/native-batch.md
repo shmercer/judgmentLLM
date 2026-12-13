@@ -192,6 +192,14 @@ proof still require one shard.
 
 ### Multi-job follow-ups
 
+Developer-staged preparation can seal smaller job partitions for full-capture
+OpenAI Responses native rubric fixtures. The freezer checks its own config
+snapshot before reserving a run. The V13 seal identifies staged partitions and
+commits each shard and encoded input through the existing index. Local audit
+and plan verification can inspect these seals. Common remote controls refuse
+them before route selection. Ordinary preparation and the single-job create
+proof and settled-cut readers retain their existing contracts.
+
 1. Seal executable partitions from the exact framed payloads in a new
    commitment, preserving original member identities and historical receipts.
    Extend route-specific admission with per-shard operation intents,

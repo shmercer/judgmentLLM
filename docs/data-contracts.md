@@ -1607,6 +1607,11 @@ audit companions.
 
 OpenAI generative Batch adds executable manifest 13, prepared request 10 (shared output commitment 4), typed OpenAI context/shard/source/ready/selection/admission facts and audit/report 2. SQLite schema 4, historical/mock manifest 12, normalized result/export schema 1 and CLI envelope 1 are unchanged. File bindings pin accepted job/input/role and Files id/purpose/strict byte size; only actual exact-size EOF exhausts a present source. [Record invariants](native-batch.md#pinned-source-bytes-and-real-eof).
 
+The optional V13 `staged_partition: true` field identifies developer-only
+OpenAI Responses rubric seals. When omitted, existing seals keep their
+original bytes. The shard index commits encoded inputs and membership.
+A staged seal is eligible for offline inspection and has no remote authority.
+
 ## M5 PR4 additive Anthropic Batch records
 
 Anthropic Message Batches add manifest 14, prepared request 11, output commitment

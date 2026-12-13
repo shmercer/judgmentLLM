@@ -16,6 +16,7 @@ from judgmentllm._batch_progress import BatchProgressReporter, preparation_progr
 from judgmentllm._lifecycle_store import discover_store
 from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
 from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
+from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     AnthropicBatchContextV1,
     AnthropicBatchCreateProofV1,
@@ -222,8 +223,31 @@ def prepare_batch(
     progress: BatchProgress | None = None,
 ) -> BatchRunStatusV1:
     """Freeze all members and shards offline, with optional advisory progress."""
+    return _prepare_batch(
+        spec_or_path,
+        store=store,
+        run_id=run_id,
+        mock=mock,
+        enable_remote=enable_remote,
+        progress=progress,
+    )
+
+
+def _prepare_batch(
+    spec_or_path: RunSpecification | str | Path,
+    *,
+    store: str | Path | None = None,
+    run_id: str | None = None,
+    mock: BatchMockOptions | None = None,
+    enable_remote: bool = False,
+    job_targets: BatchJobSizeV1 | None = None,
+    progress: BatchProgress | None = None,
+) -> BatchRunStatusV1:
+    """Allow targeted partitions only for developer-staged preparation."""
     with _errors(), preparation_progress(progress) as report:
         spec = _checked_spec(spec_or_path)
+        if job_targets is not None:
+            job_targets = BatchJobSizeV1.model_validate(job_targets)
         if enable_remote and spec.provider != "gemini":
             raise ValueError("only Gemini Batch accepts execution preparation intent")
         openai = spec.provider == "openai" and spec.schema_version == 3
@@ -292,6 +316,7 @@ def prepare_batch(
             capabilities=adapter.capabilities(spec) if adapter is not None else None,
             exhaustive_rendering=True,
             _batch_adapter=adapter,
+            _batch_job_targets=job_targets,
             _gemini_execution=enable_remote,
             _batch_phase=(lambda stage: report(stage, None)) if report else None,
         ):
@@ -740,6 +765,15 @@ async def _control(
             )
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
+        if (
+            isinstance(manifest, ExecutableRunManifestV13)
+            and manifest.staged_partition
+            and action != "stop"
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Staged OpenAI Batch preparation has no remote controls",
+            )
         comparative = (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.native_comparative
@@ -1444,6 +1478,7 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if (
             not isinstance(manifest, ExecutableRunManifestV13)
+            or manifest.staged_partition
             or seal != repository.get_manifest(identifier).artifact.sha256
         ):
             raise LifecycleError(

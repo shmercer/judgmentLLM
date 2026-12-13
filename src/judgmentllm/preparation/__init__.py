@@ -109,6 +109,7 @@ from judgmentllm.preparation.session import RequestDependency as RequestDependen
 
 if TYPE_CHECKING:
     from judgmentllm.anthropic_transport import AnthropicProductionContext
+    from judgmentllm.batch_job_plan import BatchJobSizeV1
     from judgmentllm.production_transport import ProductionContext
     from judgmentllm.providers.batch_protocol import BatchAdapter
     from judgmentllm.transport import TransportContext
@@ -154,6 +155,7 @@ def _manifest(
     *,
     gemini_batch: GeminiBatchContextV1 | None = None,
     gemini_direct_envelope: bool = False,
+    staged_batch_partition: bool = False,
 ) -> ExecutableManifest:
     assert not isinstance(spec, RunSpecV4)
     plan = plan_run(spec, capabilities=capabilities)
@@ -308,6 +310,7 @@ def _manifest(
         manifest_data.update(
             batch_context=batch_context(spec),
             native_comparative=is_native_comparative(spec),
+            staged_partition=staged_batch_partition,
             batch_shard_count=0,
             batch_member_count=0,
             batch_index_sha256="0" * 64,
@@ -396,6 +399,24 @@ def _preflight_prepare_destination(
         inspection.require_preparation_root(gemini_execution=gemini_execution)
 
 
+def _require_staged_batch_scope(spec: RunSpecification) -> None:
+    from judgmentllm.openai_batch_transport import require_openai_batch
+
+    if not (
+        isinstance(spec, RunSpecV3)
+        and spec.provider == "openai"
+        and spec.endpoint == "responses"
+        and spec.task_kind == "rubric"
+        and spec.prompt.structured_output == "native"
+        and spec.capture == "full"
+        and spec.execution.cache_policy == "off"
+    ):
+        raise PreparationError(
+            "Staged Batch requires full-capture OpenAI Responses native rubric settings"
+        )
+    require_openai_batch(spec)
+
+
 def prepare_run(
     spec_or_path: RunSpecification | str | Path,
     *,
@@ -410,6 +431,7 @@ def prepare_run(
     | gemini_types.GeminiProductionContext
     | None = None,
     _batch_adapter: BatchAdapter | None = None,
+    _batch_job_targets: BatchJobSizeV1 | None = None,
     _gemini_execution: bool = False,
     _gemini_direct_envelope: bool = False,
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
@@ -431,6 +453,8 @@ def prepare_run(
             "The Gemini direct fixture requires Batch execution preparation"
         )
     if isinstance(spec_or_path, RunSpecV4):
+        if _batch_job_targets is not None:
+            _require_staged_batch_scope(spec_or_path)
         from judgmentllm.preparation.decisions import prepare_decisions_run
 
         if transport_context is not None:
@@ -468,6 +492,10 @@ def prepare_run(
                 raise PreparationError("configuration must contain an object")
             version = cast(dict[str, object], data).get("schema_version")
             if type(version) is int and version == 4:
+                if _batch_job_targets is not None:
+                    raise PreparationError(
+                        "Decisions cannot acquire staged Batch targets"
+                    )
                 from judgmentllm.preparation.decisions import prepare_decisions_run
 
                 if transport_context is not None or _gemini_execution:
@@ -491,6 +519,10 @@ def prepare_run(
             discovered[str(origin)] = (sig, digest)
             spec = _load_run_spec(origin, document_reader=discover_document)
             initial = sig, digest
+        # Validate the freezer's snapshot before creating the run. The source
+        # builder later verifies these discovered bytes during capture.
+        if _batch_job_targets is not None:
+            _require_staged_batch_scope(spec)
         gemini_batch = None
         if _gemini_execution or (
             spec.provider == "gemini" and spec.execution.mode == "batch_native"
@@ -672,6 +704,7 @@ def prepare_run(
                 transport_context,
                 gemini_batch=gemini_batch,
                 gemini_direct_envelope=_gemini_direct_envelope,
+                staged_batch_partition=_batch_job_targets is not None,
             )
             if _batch_adapter is not None:
                 if not isinstance(
@@ -703,7 +736,13 @@ def prepare_run(
                 if _batch_phase is not None:
                     _batch_phase("building_shards")
                 shard_count, member_count, digest = preseal_batches(
-                    builder, spec, template, manifest, _batch_adapter, _checkpoint
+                    builder,
+                    spec,
+                    template,
+                    manifest,
+                    _batch_adapter,
+                    _checkpoint,
+                    targets=_batch_job_targets,
                 )
                 manifest = manifest.model_copy(
                     update={
