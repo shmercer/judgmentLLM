@@ -102,6 +102,35 @@ Default output continues to validate with a strict V1 reader. Readers that
 accept both report versions can select the model by `schema_version`. The
 report is a Python API output.
 
+### Offline capacity-wave selection (issue #221)
+
+The private selector takes a V2 plan and an already classified synthetic
+job-state snapshot. State keys include the source seal and ordered member keys
+so changing job partitions requires matching state. Only explicitly eligible,
+unsent jobs are candidates. Missing, pending, uncertain and accepted state
+retains demand. A verified terminal job or definitive rejection contributes
+zero to this calculation and remains ineligible. These dispositions are inputs
+to the calculation. A later integration must establish them through the
+original receipt and reconciliation contracts.
+
+An account limit caps the pool. Available capacity also depends on occupancy.
+A provider listing can omit work, and OpenAI Background work can share the
+Batch queue. The selector accepts verified fixture evidence tied to the
+same account, actual pool, provider and queue unit. Token pools also match
+the model. Anthropic counts physical requests across models in the same
+pool. The planning target is the
+account limit times an integer utilization percentage (default 80%),
+rounded down, less retained in-plan demand, retained demand outside the plan,
+and other independently established occupancy. These demand sets are disjoint.
+The plan's caller-supplied `queue.available` is separate from this evidence.
+
+Jobs are considered in plan order. A known job that exceeds the remaining
+planning target is skipped. When capacity evidence is incomplete, a wave can
+include one candidate, subject to any known ceiling. A job with unknown demand
+can also be considered alone. A fully used target selects no work. Token
+demand comes from the V2 estimates and stays unknown when an estimate is
+missing. Wave output is advisory, including when all fixture inputs are known.
+
 ### Multi-job follow-ups
 
 1. Seal executable partitions from the exact framed payloads in a new
