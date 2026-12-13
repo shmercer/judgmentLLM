@@ -5,9 +5,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from judgmentllm.anthropic_batch_transport import batch_source_id
 from judgmentllm.batch_models import AnthropicBatchMemberReceiptV1, BatchDiagnosticV1
 from judgmentllm.execution import _anthropic_batch_failure as failure
+from judgmentllm.execution.anthropic_batch import verify_ordinary_ready_source
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -44,25 +45,31 @@ def inspect_member_retry_evidence(
 ) -> MemberRetryEvidence:
     """Open a fresh preserved registry snapshot and inspect only local evidence."""
     try:
-        with ReadOnlyRepository(store, preserve_files=True) as repository:
+        repository = ReadOnlyRepository(store, preserve_files=True)
+        with repository:
             manifest = _load_manifest(
                 repository, run_id, unsealed=False, registered_manifest=True
             )
             if not isinstance(manifest, ExecutableRunManifestV14):
                 return MemberRetryEvidence("unresolved", "unsupported_route")
             receipt = _original_receipt(
-                repository, run_id, attempt_id=attempt_id, member_key=member_key
+                repository, manifest, attempt_id=attempt_id, member_key=member_key
             )
             if receipt is None:
                 return MemberRetryEvidence("unresolved", "no_committed_observation")
             return _classify(repository, receipt)
-    except (PersistenceError, OSError, ValueError, sqlite3.Error):
+    except (LifecycleError, PersistenceError, OSError, ValueError, sqlite3.Error):
         return MemberRetryEvidence("unresolved", "unverified_original")
 
 
 def _original_receipt(
-    repository: Repository, run_id: str, *, attempt_id: str, member_key: str
+    repository: ReadOnlyRepository,
+    manifest: ExecutableRunManifestV14,
+    *,
+    attempt_id: str,
+    member_key: str,
 ) -> AnthropicBatchMemberReceiptV1 | None:
+    run_id = manifest.run_id
     attempt = repository.get_attempt(run_id, attempt_id)
     if attempt.attempt_number != 1 or member_key != semantic_digest(
         "batch-member-key-v1", [run_id, attempt.request_uid, attempt_id]
@@ -109,8 +116,6 @@ def _original_receipt(
         )
         != (run_id, attempt.request_uid, attempt_id, member_key)
         or (submission.batch_uid, submission.certainty) != (shard_id, "accepted")
-        or receipt.source_id
-        != batch_source_id(manifest_sha256, shard_id, submission.submission_id)
         or (
             bridge["shard_id"],
             bridge["member_key"],
@@ -147,6 +152,9 @@ def _original_receipt(
         raise IntegrityError(
             "Anthropic Batch receipt differs from its committed observation"
         )
+    verify_ordinary_ready_source(
+        repository, manifest, manifest_sha256, submission, receipt.source_id
+    )
     return receipt
 
 
@@ -160,6 +168,7 @@ def _classify(
         receipt.member_key,
         BatchDiagnosticV1,
         require_retained=True,
+        bounded_reads=True,
     )
     if (
         conflict is not None and conflict.code == "conflicting_member"

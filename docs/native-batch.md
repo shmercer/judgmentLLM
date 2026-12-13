@@ -1154,8 +1154,10 @@ A new registration advances the event watermark for future cuts. Previously
 named cuts reopen under their original identities. Eligibility to submit the
 same request again requires separate evidence.
 
-Private offline inspection checks the original attempt, named member receipt,
-accepted source and committed observation in a fresh preserved registry read.
+Private offline inspection checks the original attempt, named member receipt
+and committed observation in a fresh preserved registry read. It requires
+the supported ordinary create proof and a matching committed ready-source
+fact and named reference.
 It reports an attributed server error with eligibility withheld, or an
 ineligible invalid request or provider success. Missing, generic or mismatched
 evidence stays unresolved, and a durable member or source dispute withholds the

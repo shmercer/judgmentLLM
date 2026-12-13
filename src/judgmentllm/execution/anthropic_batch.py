@@ -264,6 +264,30 @@ def _terminal(status: AnthropicBatchStatusV1) -> tuple[object, ...]:
     return status.created_at, status.expires_at, status.ended_at, status.counts
 
 
+def _verify_ready_identity(
+    ready: AnthropicBatchReadyV1,
+    seal: str,
+    shard_id: str,
+    job: AcceptedJob,
+    receipt_sha256: str,
+) -> None:
+    if (
+        (ready.manifest_sha256, ready.shard_id, ready.receipt_sha256)
+        != (seal, shard_id, receipt_sha256)
+        or ready.source_id != batch_source_id(seal, shard_id, job.submission_id)
+        or (ready.status.submission_id, ready.status.remote_id)
+        != (job.submission_id, job.job_id)
+        or (ready.status.created_at, ready.status.expires_at) != job.timestamps
+        or ready.status.provider_state != "ended"
+        or ready.status.counts.total != job.member_count
+        or ready.status.results_url
+        != f"{BATCH_ORIGIN}{BATCH_PATH}/{job.job_id}/results"
+    ):
+        raise IntegrityError(
+            "Anthropic Batch ready source differs from the accepted job"
+        )
+
+
 class AnthropicBatchSession(BatchSession):
     adapter: AnthropicBatchAdapter  # pyright: ignore[reportIncompatibleVariableOverride]
 
@@ -921,22 +945,9 @@ class AnthropicBatchSession(BatchSession):
         if submission is None:
             raise IntegrityError("Anthropic Batch ready source lacks acceptance")
         job, receipt = self._job(shard, submission)
-        if (
-            ready.manifest_sha256 != self.manifest_sha256
-            or ready.receipt_sha256 != receipt
-            or ready.source_id
-            != batch_source_id(self.manifest_sha256, shard.shard_id, job.submission_id)
-            or (ready.status.submission_id, ready.status.remote_id)
-            != (job.submission_id, job.job_id)
-            or (ready.status.created_at, ready.status.expires_at) != job.timestamps
-            or ready.status.provider_state != "ended"
-            or ready.status.counts.total != job.member_count
-            or ready.status.results_url
-            != f"{BATCH_ORIGIN}{BATCH_PATH}/{job.job_id}/results"
-        ):
-            raise IntegrityError(
-                "Anthropic Batch ready source differs from the accepted job"
-            )
+        _verify_ready_identity(
+            ready, self.manifest_sha256, shard.shard_id, job, receipt
+        )
         if terminal_status is not None and (
             _terminal(ready.status) != _terminal(terminal_status)
             or terminal_status.results_url is not None
@@ -2283,6 +2294,61 @@ def read_ordinary_create_proof(
         state="accepted",
         acceptance=acceptance,
         create_proof_sha256=commitment,
+    )
+
+
+def verify_ordinary_ready_source(
+    repository: ReadOnlyRepository,
+    manifest: ExecutableRunManifestV14,
+    seal: str,
+    submission: SubmissionRecord,
+    source_id: str,
+) -> None:
+    """Verify the original committed create and ready source without recovery."""
+    run_id = manifest.run_id
+    acceptance = read_ordinary_create_proof(repository, run_id, seal, None).acceptance
+    if acceptance is None or (
+        acceptance.shard_id,
+        acceptance.submission_id,
+        acceptance.create_receipt.remote_id,
+    ) != (submission.batch_uid, submission.submission_id, submission.remote_id):
+        raise IntegrityError("Anthropic Batch ready source lacks original create proof")
+    receipt = acceptance.create_receipt
+    ready = latest(
+        repository,
+        run_id,
+        "cursor",
+        _READY + acceptance.submission_id,
+        AnthropicBatchReadyV1,
+        require_retained=True,
+        bounded_reads=True,
+    )
+    if (
+        ready is None
+        or ready.source_id != source_id
+        or ready
+        != read_reference(
+            repository,
+            run_id,
+            f"batch/anthropic-terminal/{acceptance.submission_id}.json",
+            AnthropicBatchReadyV1,
+            registered=True,
+        )
+    ):
+        raise IntegrityError(
+            "Anthropic Batch ready source lacks its committed reference"
+        )
+    _verify_ready_identity(
+        ready,
+        seal,
+        acceptance.shard_id,
+        AcceptedJob(
+            acceptance.submission_id,
+            receipt.remote_id,
+            manifest.batch_member_count,
+            (receipt.created_at, receipt.expires_at),
+        ),
+        bytes_digest(canonical_bytes(receipt)),
     )
 
 

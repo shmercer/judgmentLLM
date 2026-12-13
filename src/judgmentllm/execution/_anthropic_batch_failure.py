@@ -111,6 +111,7 @@ def source_disputed(
         ANTHROPIC_BATCH_ADMISSION_PREFIX + receipt.source_id,
         AnthropicBatchAdmissionV1,
         require_retained=True,
+        bounded_reads=True,
     )
     return admission is not None and admission.code == "source_conflict"
 
