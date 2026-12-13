@@ -707,6 +707,7 @@ def read_ordinary_direct_create_proof(
         if (
             not isinstance(manifest, ExecutableRunManifestV13)
             or not _direct_manifest_scope(manifest)
+            or manifest.staged_partition
             or manifest.batch_shard_count != 1
             or has_study_approval(repository, run_id)
             or (

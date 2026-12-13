@@ -14,7 +14,7 @@ from typing import Any, cast
 import pytest
 import yaml
 from fixture_artifacts import snapshot
-from openai_batch_fixture import Service
+from openai_batch_fixture import Service, specification
 from test_openai_responses_batch_study import (
     MECHANISM,
     PACKAGE,
@@ -23,16 +23,27 @@ from test_openai_responses_batch_study import (
     records,
 )
 
+from judgmentllm import BatchJobSizeV1, native_batch, plan_batch_jobs, preparation
+from judgmentllm._batch_wave_reservation import (
+    read_initial_wave_reservation,
+    reserve_initial_wave,
+)
+from judgmentllm.batch_models import BatchMemberV1, BatchShardV1
 from judgmentllm.execution import _openai_batch_admission
 from judgmentllm.execution.batch_exports import (
     BatchAuditReportV2,
     audit_lines,
     export_batch_audit,
 )
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import ArtifactIntegrityError
+from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.preparation import PreparedRun, _load_manifest  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation.batch import iter_verified_batch_shards
+from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 from judgmentllm.providers import openai_batch
 
 POSTS = [("POST", "/v1/files"), ("POST", "/v1/batches")]
@@ -188,6 +199,202 @@ def prepare(root: Path, *, grouped: bool) -> tuple[Path, Service, dict[str, Any]
         )
     assert service.events() == []
     return store, service, prepared
+
+
+def _staged_config(root: Path, *, native: bool = True) -> tuple[Path, dict[str, Any]]:
+    spec = specification(root, responses=3, traits=2).model_dump(mode="json")
+    spec.pop("account_scope")
+    spec["prompt"].update(
+        structured_output="native" if native else "text",
+        native_mechanism=MECHANISM if native else None,
+    )
+    spec["generation"] = {"max_output_tokens": 256}
+    config = root / "direct.json"
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    return config, spec
+
+
+@pytest.fixture
+def forbidden_batch_contacts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+
+    def denied(operation: str, *_args: Any, **_kwargs: Any) -> None:
+        calls.append(operation)
+        raise AssertionError(f"unexpected {operation}")
+
+    for owner in (openai_batch, _openai_batch_admission):
+        monkeypatch.setattr(
+            owner, "_resolve_credentials", partial(denied, "credential lookup")
+        )
+    monkeypatch.setattr(
+        openai_batch.OpenAIBatchAdapter, "client", partial(denied, "client")
+    )
+    monkeypatch.setattr(socket.socket, "connect", partial(denied, "socket"))
+    monkeypatch.setattr(socket, "getaddrinfo", partial(denied, "DNS"))
+    return calls
+
+
+def _sealed_openai_jobs(
+    store: Path,
+) -> tuple[
+    ExecutableRunManifestV13, tuple[tuple[BatchShardV1, tuple[BatchMemberV1, ...]], ...]
+]:
+    with ReadOnlyRepository(store) as repository:
+        manifest = _load_manifest(repository, "001", unsealed=False)
+        assert isinstance(manifest, ExecutableRunManifestV13)
+        jobs = tuple(iter_verified_batch_shards(repository, manifest))
+    return manifest, jobs
+
+
+def test_staged_direct_partition_preserves_exact_encoded_rows(
+    tmp_path: Path, forbidden_batch_contacts: list[str]
+) -> None:
+    config, _ = _staged_config(tmp_path)
+    control = tmp_path / "control"
+    native_batch.prepare_batch(config, store=control, run_id="001")
+    control_manifest, ((original, original_members),) = _sealed_openai_jobs(control)
+    assert not control_manifest.staged_partition
+    control_wire = ArtifactStore(
+        run_directory(control), create=False, bounded_reads=True
+    ).read(original.input)
+    encoded = control_wire.splitlines(keepends=True)
+    assert len(encoded) == 3
+    first_bytes = len(encoded[0]) + len(encoded[1])
+    assert len(encoded[2]) <= first_bytes < len(control_wire)
+
+    targets = BatchJobSizeV1(max_requests=5_000, max_input_bytes=first_bytes)
+    store = tmp_path / "store"
+    prepared = native_batch._prepare_batch(  # pyright: ignore[reportPrivateUsage]
+        config, store=store, run_id="001", job_targets=targets
+    )
+    manifest, jobs = _sealed_openai_jobs(store)
+    assert manifest.staged_partition
+    assert manifest.batch_context == control_manifest.batch_context
+    assert [shard.member_count for shard, _ in jobs] == [2, 1]
+    artifact_store = ArtifactStore(
+        run_directory(store), create=False, bounded_reads=True
+    )
+    for (shard, _), expected in zip(
+        jobs, (b"".join(encoded[:2]), encoded[2]), strict=True
+    ):
+        assert artifact_store.read(shard.input) == expected
+
+    retained = tuple(member for _, members in jobs for member in members)
+    assert [
+        (m.request_uid, m.attempt_id, m.member_key, m.position, m.row_sha256)
+        for m in retained
+    ] == [
+        (m.request_uid, m.attempt_id, m.member_key, m.position, m.row_sha256)
+        for m in original_members
+    ]
+    plan = plan_batch_jobs("001", store=store, targets=targets, schema_version=2)
+    assert plan.source_manifest_sha256 == prepared.source_manifest_sha256
+    assert plan.queue is not None and plan.queue.available is None
+    assert [job.input_bytes for job in plan.jobs] == [first_bytes, len(encoded[2])]
+    assert [tuple(m.source_shard_id for m in job.members) for job in plan.jobs] == [
+        (shard.shard_id,) * shard.member_count for shard, _ in jobs
+    ]
+    with Repository(store) as repository, ExecutorOwnership(repository, "001") as owner:
+        claim = reserve_initial_wave(owner, plan)
+        assert claim is not None and claim.job == plan.jobs[0]
+    with ReadOnlyRepository(store) as repository:
+        assert read_initial_wave_reservation(repository, "001") == claim
+    assert forbidden_batch_contacts == []
+
+
+def test_staged_direct_rechecks_config_before_reserving_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, forbidden_batch_contacts: list[str]
+) -> None:
+    config, spec = _staged_config(tmp_path)
+    store = tmp_path / "store"
+    original_prepare = native_batch.prepare_run
+    swaps: list[Path] = []
+
+    def replace_before_freezing(path: Path, **kwargs: Any) -> PreparedRun:
+        assert path == config
+        spec["prompt"].update(structured_output="text", native_mechanism=None)
+        config.write_text(json.dumps(spec), encoding="utf-8")
+        swaps.append(path)
+        return original_prepare(path, **kwargs)
+
+    monkeypatch.setattr(native_batch, "prepare_run", replace_before_freezing)
+    with pytest.raises(LifecycleError) as error:
+        native_batch._prepare_batch(  # pyright: ignore[reportPrivateUsage]
+            config,
+            store=store,
+            run_id="001",
+            job_targets=BatchJobSizeV1(max_requests=2, max_input_bytes=32768),
+        )
+    assert error.value.category == "execution"
+    assert swaps == [config]
+    assert not store.exists()
+    assert forbidden_batch_contacts == []
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native", "legacy-text"])
+def test_staged_openai_seal_blocks_all_public_remote_controls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    forbidden_batch_contacts: list[str],
+    native: bool,
+) -> None:
+    config, _ = _staged_config(tmp_path, native=native)
+    store = tmp_path / "store"
+    if not native:
+        # Exercise the independent remote gate even if scope validation failed
+        # to reject a legacy-text fixture before sealing.
+        def accept_fixture_scope(_spec: object) -> None:
+            pass
+
+        monkeypatch.setattr(
+            preparation, "_require_staged_batch_scope", accept_fixture_scope
+        )
+    status = native_batch._prepare_batch(  # pyright: ignore[reportPrivateUsage]
+        config,
+        store=store,
+        run_id="001",
+        job_targets=BatchJobSizeV1(max_requests=2, max_input_bytes=32768),
+    )
+    manifest, jobs = _sealed_openai_jobs(store)
+    assert manifest.staged_partition and len(jobs) == 2
+
+    def reject_route_selection(*_args: Any, **_kwargs: Any) -> None:
+        pytest.fail("staged run reached ordinary/legacy route selection")
+
+    monkeypatch.setattr(
+        _openai_batch_admission, "ordinary_direct_scope", reject_route_selection
+    )
+    for action in (
+        native_batch.submit_batch,
+        native_batch.poll_batch,
+        native_batch.collect_batch,
+        native_batch.resume_batch,
+        native_batch.cancel_batch,
+    ):
+        with pytest.raises(
+            LifecycleError,
+            match="Staged OpenAI Batch preparation has no remote controls",
+        ) as error:
+            action("001", store=store)
+        assert error.value.category == "unsupported_capability"
+    with pytest.raises(
+        LifecycleError, match="Staged OpenAI Batch preparation has no remote controls"
+    ):
+        native_batch.collect_batch("001", store=store, wait=True, wait_seconds=1)
+    assert status.source_manifest_sha256 is not None
+    with pytest.raises(
+        LifecycleError,
+        match="Create proof requires ordinary OpenAI direct rubric Batch",
+    ):
+        native_batch.get_batch_create_proof(
+            "001", store=store, manifest_sha256=status.source_manifest_sha256
+        )
+    with ReadOnlyRepository(store) as repository:
+        assert not repository.connection.execute(
+            "SELECT 1 FROM batch_operations"
+        ).fetchone()
+        assert read_initial_wave_reservation(repository, "001") is None
+    assert forbidden_batch_contacts == []
 
 
 @pytest.mark.parametrize("lost_ack", [False, True], ids=["mixed", "uncertain"])
