@@ -39,6 +39,7 @@ from judgmentllm.anthropic_batch_transport import (
     require_sdk,
 )
 from judgmentllm.batch_models import (
+    ANTHROPIC_BATCH_ADMISSION_PREFIX,
     AnthropicBatchAdmissionV1,
     AnthropicBatchCancelObservedV1,
     AnthropicBatchCreateIdentityV1,
@@ -55,6 +56,7 @@ from judgmentllm.batch_models import (
     BatchCredentialSenderV1,
     BatchCursorV1,
     BatchDiagnosticV1,
+    BatchMemberReceiptV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     BatchShardV1,
@@ -64,6 +66,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution import _anthropic_batch_failure
 from judgmentllm.execution._anthropic_batch_admission import (
     APPROVAL_REFERENCE,
     StudyBatchApprovalV1,
@@ -91,6 +94,7 @@ from judgmentllm.persistence.models import (
     ArtifactIdentity,
     IntegrityError,
     NotFoundError,
+    ObservationRecord,
     OwnerInfo,
     OwnershipError,
     PersistenceError,
@@ -137,7 +141,11 @@ from judgmentllm.providers.anthropic_batch import (
     _CredentialGrant,  # pyright: ignore[reportPrivateUsage]
     _FixtureWorkspace,  # pyright: ignore[reportPrivateUsage]
 )
-from judgmentllm.providers.anthropic_batch_response import ScreenedAnthropicBatchRowV1
+from judgmentllm.providers.anthropic_batch_response import (
+    AnthropicBatchResponse,
+    AnthropicFailureCategory,
+    ScreenedAnthropicBatchRowV1,
+)
 from judgmentllm.providers.batch_protocol import BatchAdapter, BatchEvidenceWithheld
 from judgmentllm.providers.protocol import ProviderResponse
 
@@ -145,7 +153,6 @@ if TYPE_CHECKING:
     from httpx2 import Request, Response
 
 _READY = "anthropic-ready:"
-_ADMISSION = "anthropic-admission:"
 _FIXTURE_BINDING = "batch/carrier-binding.json"
 _STUDY_CREATE_BINDING = "batch/anthropic-study-create.json"
 _Receipt = TypeVar("_Receipt", bound=EvidenceModel)
@@ -219,7 +226,7 @@ def _admission(
         repository,
         run_id,
         "cursor",
-        _ADMISSION + source,
+        ANTHROPIC_BATCH_ADMISSION_PREFIX + source,
         AnthropicBatchAdmissionV1,
         require_retained=require_retained,
     )
@@ -533,6 +540,27 @@ class AnthropicBatchSession(BatchSession):
             self.adapter._finish_create_diagnostic(intent.instance_id)  # pyright: ignore[reportPrivateUsage]
         return artifact
 
+    def _record_member_observation(
+        self,
+        observation: ObservationRecord,
+        receipt: BatchMemberReceiptV1,
+        response: ProviderResponse,
+        *,
+        fresh_receipt: bool,
+    ) -> None:
+        super()._record_member_observation(
+            observation, receipt, response, fresh_receipt=fresh_receipt
+        )
+        if (
+            fresh_receipt
+            and isinstance(response, AnthropicBatchResponse)
+            and response.failure_category is not None
+        ):
+            assert isinstance(receipt, AnthropicBatchMemberReceiptV1)
+            _anthropic_batch_failure.bind_initial(
+                self.repository, receipt, response.failure_category
+            )
+
     def build_member_receipt(
         self, response: ProviderResponse, **fields: Any
     ) -> AnthropicBatchMemberReceiptV1:
@@ -724,7 +752,7 @@ class AnthropicBatchSession(BatchSession):
         cursor = self._cursor(source)
         self.write_fact(
             "cursor",
-            _ADMISSION + source,
+            ANTHROPIC_BATCH_ADMISSION_PREFIX + source,
             AnthropicBatchAdmissionV1(
                 sequence=prior.sequence if prior else 1,
                 frontier=cursor.position if cursor else 0,
@@ -1143,17 +1171,20 @@ class AnthropicBatchSession(BatchSession):
                 and message_members.setdefault(message_id, member_key) == member_key
             )
 
+        def load_receipt(member_key: str) -> AnthropicBatchMemberReceiptV1 | None:
+            return _read_screened_reference(
+                self.repository,
+                self.run_id,
+                f"batch/members/{member_key}.json",
+                AnthropicBatchMemberReceiptV1,
+                screen=self.adapter._screen_control_evidence,  # pyright: ignore[reportPrivateUsage]
+            )
+
         receipts: dict[str, AnthropicBatchMemberReceiptV1] = {}
         ahead: AnthropicBatchMemberReceiptV1 | None = None
         for member in by_key.values():
             self.budget.remaining()
-            receipt = _read_screened_reference(
-                self.repository,
-                self.run_id,
-                f"batch/members/{member.member_key}.json",
-                AnthropicBatchMemberReceiptV1,
-                screen=self.adapter._screen_control_evidence,  # pyright: ignore[reportPrivateUsage]
-            )
+            receipt = load_receipt(member.member_key)
             if receipt is None:
                 continue
             if (receipt.member_key, receipt.source_id) != (
@@ -1252,7 +1283,7 @@ class AnthropicBatchSession(BatchSession):
             self.repository.require_owner(self.run_id, self.token)
             self.write_fact(
                 "cursor",
-                _ADMISSION + source,
+                ANTHROPIC_BATCH_ADMISSION_PREFIX + source,
                 AnthropicBatchAdmissionV1(
                     sequence=previous.sequence + 1 if previous else 1,
                     frontier=target,
@@ -1271,6 +1302,25 @@ class AnthropicBatchSession(BatchSession):
         stream = self.adapter.content(
             job, source, validate_status, admit, lambda: close_code
         )
+
+        failures: dict[str, _anthropic_batch_failure.MemberFailureBinding | None] = {}
+
+        def compare_failure(
+            member: str,
+            prior: AnthropicBatchMemberReceiptV1 | None,
+            category: AnthropicFailureCategory | None,
+        ) -> None:
+            if member not in failures:
+                original = prior if prior is not None else load_receipt(member)
+                if original is None:
+                    raise IntegrityError("Anthropic Batch duplicate lacks its receipt")
+                failures[member] = _anthropic_batch_failure.read_binding(
+                    self.repository, original
+                )
+            binding = failures[member]
+            if binding is not None and binding.category != category:
+                _anthropic_batch_failure.dispute(self.repository, self.token, binding)
+                failures[member] = None
 
         def process(line: bytes, *, terminated: bool) -> None:
             nonlocal prefix, position
@@ -1291,6 +1341,25 @@ class AnthropicBatchSession(BatchSession):
                 row = ScreenedAnthropicBatchRowV1.model_validate_json(response.raw)
                 outcome = row.provider_result
                 first = member not in seen
+                digest = bytes_digest(safe)
+                prior = receipts.get(member)
+                if prior is not None and prior.provider_result == "errored":
+                    same_receipt = prior.retained.sha256 == digest and (
+                        not first or prior.source_position == position
+                    )
+                    compare_failure(
+                        member,
+                        prior,
+                        response.failure_category if same_receipt else None,
+                    )
+                elif not first and seen[member][1] == "errored":
+                    compare_failure(
+                        member,
+                        None,
+                        response.failure_category
+                        if seen[member][0] == digest
+                        else None,
+                    )
                 if (
                     bind_responses
                     and outcome == "succeeded"
@@ -1299,8 +1368,6 @@ class AnthropicBatchSession(BatchSession):
                     )
                 ):
                     raise SourceError("source_conflict")
-                digest = bytes_digest(safe)
-                prior = receipts.get(member)
                 if first:
                     if prior is not None and (
                         prior.retained.sha256 != digest

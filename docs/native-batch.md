@@ -1135,11 +1135,24 @@ The v1 replay reader also requires the exact canonical row shape. The existing
 HTTP completion diagnostic records the error of a physical HTTP call, with no
 binding to an individual member in a successful results fetch.
 
-Retaining a category while preserving these commitments requires a separate
-member evidence contract with an immutable binding to the original accepted
-job, source position, member receipt and observation. Its capture and replay
-rules need review. Historical generic evidence leaves the category unknown.
-Eligibility to submit the same request again requires separate evidence.
+On first admission, the collector can bind `invalid_request_error` as
+`invalid_request` or `api_error` as `server_error`. The private version-1
+commitment covers the original run, member, attempt, canonical receipt digest
+and observation. The registry stores only a hash-only artifact in the owned
+observation transaction, between the observation and `response_saved` events.
+Absent and unrecognized types remain unclassified. An existing generic receipt
+or recovery from a saved receipt cannot acquire a category.
+
+Fresh prefix replay and duplicate handling compare any bound category. A
+changed or unavailable category for the attributed member records a durable
+private dispute. The original binding survives and subsequent reads withhold its
+category. Matching repeats leave a single binding. The generic scientific
+results, receipt and cursor still use the existing screened-row contract.
+A durable terminal `source_conflict` for the original source also withholds the
+category, including when replay omits the row or screening cannot attribute it.
+A new registration advances the event watermark for future cuts. Previously
+named cuts reopen under their original identities. Eligibility to submit the
+same request again requires separate evidence.
 [Issue #134 failure-evidence discussion](https://github.com/shmercer/judgmentLLM/issues/134#issuecomment-7658302028)
 
 ## OpenAI generative Batch (M5 PR3)
