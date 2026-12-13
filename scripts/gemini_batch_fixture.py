@@ -270,7 +270,11 @@ class Service:
                     {
                         "name": output_name,
                         "source": "GENERATED",
-                        "sizeBytes": str(len(result)),
+                        **(
+                            {}
+                            if self.get("omit_result_size", slot)
+                            else {"sizeBytes": str(len(result))}
+                        ),
                     }
                 ).encode()
             else:

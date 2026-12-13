@@ -77,8 +77,10 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchCarrierV1,
     GeminiBatchCreateReceiptV1,
     GeminiBatchEOFV1,
+    GeminiBatchEOFV2,
     GeminiBatchFailureV1,
     GeminiBatchFileV1,
+    GeminiBatchFileV2,
     GeminiBatchHTTPV1,
     GeminiBatchJobV1,
     GeminiBatchSelectionV1,
@@ -119,6 +121,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV16,
+    ExecutableRunManifestV17,
     NativeBatchManifest,
 )
 from judgmentllm.providers.openai_batch_diagnostics import (
@@ -355,7 +358,9 @@ class GeminiBatchControlProvenanceV1(BatchControlProvenanceV1):
         | BatchDiagnosticV1
         | GeminiBatchJobV1
         | GeminiBatchFileV1
+        | GeminiBatchFileV2
         | GeminiBatchEOFV1
+        | GeminiBatchEOFV2
         | GeminiBatchAdmissionV1
         | GeminiBatchCarrierV1
         | GeminiBatchFailureV1
@@ -416,8 +421,10 @@ _GEMINI_CURSORS = {
         GeminiBatchAdmissionV1,
         GeminiBatchCarrierV1,
         GeminiBatchEOFV1,
+        GeminiBatchEOFV2,
         GeminiBatchFailureV1,
         GeminiBatchFileV1,
+        GeminiBatchFileV2,
         GeminiBatchHTTPV1,
         GeminiBatchSelectionV1,
     )
@@ -757,7 +764,10 @@ def export_batch_audit(
                 )
             if isinstance(manifest, ExecutableRunManifestV16):
                 _verify_named_gemini_controls(
-                    inspection, store, cast(BatchAuditManifestV4, bundle)
+                    inspection,
+                    store,
+                    cast(BatchAuditManifestV4, bundle),
+                    direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
                 )
                 _verify_named_gemini_members(
                     inspection, store, manifest, cast(BatchAuditManifestV4, bundle)
@@ -1108,6 +1118,9 @@ def export_batch_audit(
                                 kind,
                                 entity,
                                 record,
+                                direct_envelope=isinstance(
+                                    manifest, ExecutableRunManifestV17
+                                ),
                             )
                         yield control_model.model_validate(
                             dict(
@@ -1365,6 +1378,8 @@ def _verify_gemini_control(
     kind: str,
     entity: str,
     record: EvidenceModel,
+    *,
+    direct_envelope: bool,
 ) -> None:
     from judgmentllm.execution.gemini_batch import (
         ADMISSION,
@@ -1444,9 +1459,11 @@ def _verify_gemini_control(
 
     expected_kind, expected_entity = kind, entity
     if isinstance(record, GeminiBatchCarrierV1):
-        if carrier_at_cut() is not None or (record.run_id, record.manifest_sha256) != (
-            run_id,
-            seal,
+        if (
+            carrier_at_cut() is not None
+            or (record.run_id, record.manifest_sha256) != (run_id, seal)
+            or direct_envelope
+            and record.route != "developer_wire_fixture"
         ):
             raise IntegrityError("Gemini Batch audit carrier differs from the run")
         expected_kind, expected_entity = "cursor", CARRIER
@@ -1518,13 +1535,18 @@ def _verify_gemini_control(
         status = GeminiBatchJobV1.model_validate_json(
             retained("status", record.submission_id, record.status_sha256)
         )
-        if record != file_binding(status, accepted(record.submission_id), record.size):
+        if record != file_binding(
+            status,
+            accepted(record.submission_id),
+            record.size,
+            direct_envelope=direct_envelope,
+        ):
             raise IntegrityError("Gemini Batch audit File binding differs")
     elif isinstance(record, GeminiBatchEOFV1):
         expected_kind, expected_entity = "cursor", EOF + record.binding.submission_id
-        if canonical_bytes(record.binding) != retained(
-            "cursor", FILE + record.binding.submission_id
-        ):
+        if isinstance(record, GeminiBatchEOFV2) != direct_envelope or canonical_bytes(
+            record.binding
+        ) != retained("cursor", FILE + record.binding.submission_id):
             raise IntegrityError("Gemini Batch audit EOF lacks its File")
         if record.scan is not None:
             carrier = GeminiBatchCarrierV1.model_validate_json(
@@ -1535,9 +1557,12 @@ def _verify_gemini_control(
                 "USING(run_id,shard_id) WHERE o.run_id=? AND o.kind='create' AND o.instance_id=?",
                 (run_id, record.binding.submission_id),
             )
-            if carrier.route not in ("developer_wire_fixture", "developer_live") or {
-                row[0] for row in members
-            } != {
+            routes = (
+                ("developer_wire_fixture",)
+                if direct_envelope
+                else ("developer_wire_fixture", "developer_live")
+            )
+            if carrier.route not in routes or {row[0] for row in members} != {
                 *(row.key for row in record.rows),
                 *record.scan.invalid_keys,
                 *record.scan.conflicting_keys,
@@ -1548,7 +1573,9 @@ def _verify_gemini_control(
                 )
     elif isinstance(record, BatchCursorV1):
         expected_kind, expected_entity = "cursor", SOURCE + record.submission_id
-        proof = GeminiBatchEOFV1.model_validate_json(
+        proof = (
+            GeminiBatchEOFV2 if direct_envelope else GeminiBatchEOFV1
+        ).model_validate_json(
             retained("cursor", EOF + record.submission_id, record.index_sha256)
         )
         if record.position > len(proof.rows) or record != cursor_for(
@@ -1558,9 +1585,9 @@ def _verify_gemini_control(
     elif isinstance(record, GeminiBatchAdmissionV1):
         if not entity.startswith(ADMISSION):
             raise IntegrityError("Gemini Batch audit admission namespace differs")
-        binding = GeminiBatchFileV1.model_validate_json(
-            retained("cursor", FILE + entity[len(ADMISSION) :])
-        )
+        binding = (
+            GeminiBatchFileV2 if direct_envelope else GeminiBatchFileV1
+        ).model_validate_json(retained("cursor", FILE + entity[len(ADMISSION) :]))
         if binding.source_id != record.source_id:
             raise IntegrityError("Gemini Batch audit admission differs")
         expected_kind, expected_entity = "cursor", ADMISSION + binding.submission_id
@@ -1635,6 +1662,8 @@ def _verify_named_gemini_controls(
     repository: Repository,
     store: ArtifactStore,
     bundle: BatchAuditManifestV4,
+    *,
+    direct_envelope: bool,
 ) -> None:
     companion = next(file for file in bundle.files if file.name == "controls.jsonl")
     path = store.verify(companion.artifact)
@@ -1677,6 +1706,7 @@ def _verify_named_gemini_controls(
                 control.kind,
                 control.entity_id,
                 control.record,
+                direct_envelope=direct_envelope,
             )
             count += 1
     if count != companion.rows:
@@ -1774,6 +1804,8 @@ def _verify_gemini_member_at_cut(
     capture: str,
     shard: BatchShardV1,
     link: BatchMemberProvenanceV1,
+    *,
+    direct_envelope: bool,
 ) -> bool:
     from judgmentllm.execution.gemini_batch import EOF
 
@@ -1879,7 +1911,9 @@ def _verify_gemini_member_at_cut(
         "SELECT shard_id FROM batch_operations WHERE run_id=? AND instance_id=? AND kind='create'",
         (run_id, identity.submission_id),
     ).fetchone()
-    proof = GeminiBatchEOFV1.model_validate_json(
+    proof = (
+        GeminiBatchEOFV2 if direct_envelope else GeminiBatchEOFV1
+    ).model_validate_json(
         _gemini_fact_at(
             repository,
             store,
@@ -1956,7 +1990,13 @@ def _verify_named_gemini_members(
             if canonical_bytes(link) + b"\n" != line or link.preparation != member:
                 raise IntegrityError("Gemini Batch named audit preparation differs")
             receipts += _verify_gemini_member_at_cut(
-                repository, store, bundle, manifest.capture, shard, link
+                repository,
+                store,
+                bundle,
+                manifest.capture,
+                shard,
+                link,
+                direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
             )
             count += 1
     if (count, receipts) != (companion.rows, bundle.cut.member_receipt_count):

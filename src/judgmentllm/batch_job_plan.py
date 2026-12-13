@@ -32,6 +32,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
+    ExecutableRunManifestV17,
     NativeBatchManifest,
 )
 
@@ -237,6 +238,8 @@ def _job_limits(
         )
         execution = GeminiBatchExecutionContextV1(model=manifest.batch_context.model)
         limits, source_bytes = execution.limits, execution.max_source_bytes
+        if isinstance(manifest, ExecutableRunManifestV17):
+            source_bytes = manifest.max_result_file_bytes
     else:
         return None, None
     return provider, BatchJobRouteLimitsV1(

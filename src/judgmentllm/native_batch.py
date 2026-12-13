@@ -73,6 +73,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
+    ExecutableRunManifestV17,
     NativeBatchManifest,
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
@@ -519,7 +520,12 @@ def _batch_status(
             if not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15):
                 raise ValueError("run has no native batch manifest")
             run = repository.get_run(identifier)
-            batch_detail = detail(repository, identifier, manifest.batch_shard_count)
+            batch_detail = detail(
+                repository,
+                identifier,
+                manifest.batch_shard_count,
+                gemini_direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
+            )
             collection = None
             if isinstance(manifest, ExecutableRunManifestV13):
                 from judgmentllm.execution.openai_batch import collection_summary
@@ -534,7 +540,11 @@ def _batch_status(
             if isinstance(manifest, ExecutableRunManifestV16):
                 from judgmentllm.execution.gemini_batch import collection_summary
 
-                collection = collection_summary(repository, identifier)
+                collection = collection_summary(
+                    repository,
+                    identifier,
+                    direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
+                )
         finally:
             repository.connection.execute("ROLLBACK")
         directory = repository.run_directory(identifier)
@@ -570,6 +580,7 @@ def _sealed_gemini_manifest(
 ) -> ExecutableRunManifestV16:
     if (
         not isinstance(manifest, ExecutableRunManifestV16)
+        or isinstance(manifest, ExecutableRunManifestV17)
         or seal != repository.get_manifest(identifier).artifact.sha256
     ):
         raise LifecycleError(
@@ -858,6 +869,14 @@ async def _control(
             return _anthropic_control_status(identifier, root, budget, result)
     if isinstance(manifest, ExecutableRunManifestV16):
         with _errors(identifier, root):
+            if (
+                isinstance(manifest, ExecutableRunManifestV17)
+                and gemini_keyring_seal is not None
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Gemini direct result envelope is fixture only",
+                )
             if action in ("cancel", "stop"):
                 raise LifecycleError(
                     "unsupported_capability",

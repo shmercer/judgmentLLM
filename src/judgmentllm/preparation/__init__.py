@@ -89,6 +89,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
+    ExecutableRunManifestV17,
     ExemplarCommitment,
     FrozenSnapshotAuthorization,
     NativeBatchManifest,
@@ -152,6 +153,7 @@ def _manifest(
     | None = None,
     *,
     gemini_batch: GeminiBatchContextV1 | None = None,
+    gemini_direct_envelope: bool = False,
 ) -> ExecutableManifest:
     assert not isinstance(spec, RunSpecV4)
     plan = plan_run(spec, capabilities=capabilities)
@@ -264,20 +266,24 @@ def _manifest(
         from judgmentllm.gemini_batch_transport import is_native_comparative
 
         gemini_manifest_type = (
-            ExecutableRunManifestV16
+            ExecutableRunManifestV17
+            if gemini_direct_envelope
+            else ExecutableRunManifestV16
             if isinstance(gemini_batch, GeminiBatchExecutionContextV1)
             else ExecutableRunManifestV15
         )
-        return gemini_manifest_type.model_validate(
-            manifest_data
-            | {
-                "batch_context": gemini_batch,
-                "native_comparative": is_native_comparative(spec),
-                "batch_shard_count": 0,
-                "batch_member_count": 0,
-                "batch_index_sha256": "0" * 64,
-            }
+        manifest_data.update(
+            batch_context=gemini_batch,
+            native_comparative=is_native_comparative(spec),
+            batch_shard_count=0,
+            batch_member_count=0,
+            batch_index_sha256="0" * 64,
         )
+        if gemini_direct_envelope:
+            from judgmentllm.batch_models import GEMINI_DIRECT_RESULT_FILE_BYTES
+
+            manifest_data["max_result_file_bytes"] = GEMINI_DIRECT_RESULT_FILE_BYTES
+        return gemini_manifest_type.model_validate(manifest_data)
     if spec.schema_version == 3 and spec.execution.mode == "batch_native":
         if spec.provider == "anthropic":
             from judgmentllm.anthropic_batch_transport import (
@@ -405,6 +411,7 @@ def prepare_run(
     | None = None,
     _batch_adapter: BatchAdapter | None = None,
     _gemini_execution: bool = False,
+    _gemini_direct_envelope: bool = False,
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
     | None = None,
 ) -> PreparedRun:
@@ -417,6 +424,12 @@ def prepare_run(
     """
     if type(exhaustive_rendering) is not bool:
         raise PreparationError("exhaustive_rendering must be a boolean")
+    if _gemini_direct_envelope and (
+        not _gemini_execution or isinstance(spec_or_path, RunSpecV4)
+    ):
+        raise PreparationError(
+            "The Gemini direct fixture requires Batch execution preparation"
+        )
     if isinstance(spec_or_path, RunSpecV4):
         from judgmentllm.preparation.decisions import prepare_decisions_run
 
@@ -485,11 +498,20 @@ def prepare_run(
             from judgmentllm.gemini_batch_transport import (
                 batch_context,
                 execution_context,
+                has_offline_controls,
             )
 
             gemini_batch = (
                 execution_context(spec) if _gemini_execution else batch_context(spec)
             )
+            if _gemini_direct_envelope and (
+                not isinstance(spec, RunSpecV3)
+                or spec.task_kind != "rubric"
+                or has_offline_controls(spec)
+            ):
+                raise PreparationError(
+                    "The Gemini direct fixture requires ordinary rubric settings"
+                )
             if any(
                 value is not None
                 for value in (capabilities, transport_context, _batch_adapter)
@@ -649,6 +671,7 @@ def prepare_run(
                 profile,
                 transport_context,
                 gemini_batch=gemini_batch,
+                gemini_direct_envelope=_gemini_direct_envelope,
             )
             if _batch_adapter is not None:
                 if not isinstance(
@@ -689,6 +712,14 @@ def prepare_run(
                         "batch_index_sha256": digest,
                     }
                 )
+                if isinstance(manifest, ExecutableRunManifestV17):
+                    try:
+                        manifest = _revalidate_record(manifest)
+                    except ValueError:
+                        raise PreparationError(
+                            "invalid final Gemini direct envelope "
+                            "(expected at most one rubric shard)"
+                        ) from None
             if isinstance(manifest, ExecutableRunManifestV15):
                 _verify_metadata(repository, manifest)
                 prepared = PreparedRun(

@@ -661,14 +661,16 @@ def checked_file(
     )
 
 
-def checked_generated_file(raw: bytes, name: str) -> FileWire:
+def checked_generated_file(
+    raw: bytes, name: str, *, max_source_bytes: int = MEDIA_LIMIT
+) -> FileWire:
     body = _metadata(raw)
     projected = _project_file({"name": name, **body}, name, "GENERATED", None)
     if "source" in body and projected.source != "GENERATED":
         raise BatchWireError("Gemini Batch generated File source conflicts")
     if "name" not in body or projected.source is None:
         raise BatchWirePending("Gemini Batch generated File identity is pending")
-    if projected.size is not None and projected.size > MEDIA_LIMIT:
+    if projected.size is not None and projected.size > max_source_bytes:
         raise BatchWireError("Gemini Batch File size exceeds the bound")
     digest = _string(body, "sha256Hash")
     if digest is not None:

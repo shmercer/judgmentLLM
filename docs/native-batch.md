@@ -1889,6 +1889,41 @@ content, length mismatches, and digest mismatches. The public
 `results provenance --bundle-id` command reports these as
 `durable run integrity or storage operation failed`.
 
+### Direct grouped rubric result File boundary (issues #221, #114 and #103)
+
+The planner and sealed admission agree on 16 members and 16 MiB of input
+per shard. In the offline Developer-wire witness, 16 grouped requests
+upload 33,271 bytes in one shard. The explanations produce a 66,448-byte
+result File with a largest framed row of 4,153 bytes. The first limit is
+the aggregate 65,536-byte result File ceiling. The collector rejects the
+named File metadata before a media admission or read, and a fresh resume
+keeps the same accepted job and failure.
+
+The 64,416-byte control first exercises an unfit 420-step invocation, which
+leaves the media admission ledger empty. A default-budget invocation then
+imports one physical member. A fresh process resumes from the original
+create receipt, verifies the same screened File, and completes all 32
+trait results with 16 usage records. The test checks exact retained rows
+and reopens the earlier partial audit. Each case uses one synthetic create.
+[Offline boundary witness](../tests/test_gemini_direct_collection_envelope.py)
+
+V16 retains its 65,536-byte File ceiling. The private V17 preparation
+opt-in seals a 131,072-byte aggregate File ceiling for a single ordinary
+rubric shard on the Developer-wire fixture route. This doubles the small
+media allowance to cover the 66,448-byte witness with room for larger
+explanations. Known File lengths are checked against the sealed ceiling
+before reading media. An unknown length reserves that ceiling and the
+bounded read still enforces it. V17 uses distinct File and EOF evidence
+tags in the existing journal and audit format. The original create
+receipt, byte and row proofs, and replay rules still apply. Preparation
+rejects a second shard before publishing the manifest.
+
+The fixture resumes the 66,448-byte File with known and unknown lengths,
+and rejects a 132,896-byte File in both cases. The 64 KiB row limit, the
+32-physical-record scan limit and the invocation budgets still apply.
+Public execution preparation continues to seal V16 and keyring admission
+remains V16-only.
+
 ### Explicit native rubric output
 
 V15 preparation and V16 execution-intent preparation accept RunSpec V3

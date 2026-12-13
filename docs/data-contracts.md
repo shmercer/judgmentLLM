@@ -27,6 +27,11 @@ and applies the route's additional evidence checks. OpenAI V2 also requires the
 [registered original publication cut](native-batch.md#verify-a-saved-openai-batch-audit).
 The protocol advertises which formats the executable can verify. The verifier
 still determines whether each particular store and bundle pass those checks.
+The private Gemini V17 Developer-wire fixture also uses audit schema 4.
+Its seal explicitly carries the 131,072-byte result File limit, and its
+File and EOF records use the tags `gemini_batch_file_v2` and
+`gemini_batch_eof_v2`. V16 keeps the original evidence tags and 65,536-byte
+limit. V17 stores and named cuts require a V17-aware reader.
 
 The fingerprint identifies the packaged file hashes declared by the build.
 Use the external [distribution audit](distribution-policy.md) to associate it

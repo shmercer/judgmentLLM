@@ -343,6 +343,7 @@ class OpenAIBatchShardV1(BatchShardV1):
 
 GEMINI_BATCH_PREPARATION = "gemini-developer-batch-preparation-v1"
 GEMINI_BATCH_EXECUTION = "gemini-developer-batch-execution-v1"
+GEMINI_DIRECT_RESULT_FILE_BYTES = 131_072
 
 
 class GeminiBatchContextV1(EvidenceModel):
