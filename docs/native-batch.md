@@ -131,6 +131,29 @@ can also be considered alone. A fully used target selects no work. Token
 demand comes from the V2 estimates and stays unknown when an estimate is
 missing. Wave output is advisory, including when all fixture inputs are known.
 
+### Initial local wave reservation (issue #221)
+
+The private reservation seam rechecks a saved V2 plan against the sealed
+preparation while holding the run's executor lock. It uses the unknown-quota
+policy to claim one initial job. Under the owner-checked SQLite transaction,
+it rechecks the seal and start state, including durable stop references and
+any registered operation intent or submission.
+
+The transaction registers one content-addressed reservation per run in the
+existing artifact registry. The record carries the ordered job membership,
+row commitments and planned demand. While the run remains eligible, an
+exact replay returns the same reservation. A different wave conflicts,
+including a repartition that overlaps an already reserved member. Only a
+committed registration counts, and ownership turnover or a transport
+failure leaves it held.
+
+The reservation is an advisory claim in that local registry. A future
+dispatcher needs an executable partition binding and a reviewed disposition
+rule before it can consume or release the claim. The existing artifact
+registration event advances the watermark for new audits. Previously
+published cuts keep their original watermarks, and V1 and V2 plan encodings
+remain the same.
+
 ### Multi-job follow-ups
 
 1. Seal executable partitions from the exact framed payloads in a new
