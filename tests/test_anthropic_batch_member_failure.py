@@ -1,8 +1,13 @@
 """Offline collector checks for private member failure bindings."""
 
 import json
+import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from test_anthropic_batch import (
@@ -13,15 +18,24 @@ from test_anthropic_batch import (
     ready,
     records,
 )
+from test_anthropic_ordinary_haiku_batch import ordinary
+from test_anthropic_ordinary_sonnet_batch import prepare_case
+from test_readonly_inspection import snapshot
 
 from judgmentllm import collect_batch, export_batch_provenance, poll_batch, resume_batch
 from judgmentllm.anthropic_batch_transport import BATCH_PATH
 from judgmentllm.batch_models import (
     AnthropicBatchAdmissionV1,
     AnthropicBatchMemberReceiptV1,
+    AnthropicBatchReadyV1,
     BatchControlOptionsV1,
 )
 from judgmentllm.execution import _anthropic_batch_failure as failure
+from judgmentllm.execution import anthropic_batch
+from judgmentllm.execution._anthropic_batch_retry_evidence import (
+    MemberRetryEvidence,
+    inspect_member_retry_evidence,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
@@ -29,13 +43,17 @@ from judgmentllm.persistence.native_batch import fact, latest
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.results import RubricResult
-from scripts.anthropic_batch_fixture import Service, installed
+from scripts.anthropic_batch_fixture import Service, installed, write_case
 
 _RUN = "001"
 _PRIVATE_MESSAGE = b"synthetic-private-batch-error"
 _PRIVATE_ID = b"req_synthetic_private_member"
 _UNKNOWN = "synthetic-uncategorized-type"
 _ONE_ROW = BatchControlOptionsV1(max_result_rows=1)
+_LINUX_ORDINARY = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Ordinary Anthropic fixture uses a private Linux store",
+)
 
 
 def _wire(service: Service, error_type: str | None) -> bytes:
@@ -67,6 +85,25 @@ def _ready(root: Path, capture: str = "full") -> Service:
     return service
 
 
+def _ordinary_ready(
+    root: Path, capture: str = "full"
+) -> tuple[Service, tuple[str, ...]]:
+    spec = json.loads(write_case(root, capture=capture).read_bytes())
+    spec.update(
+        model="claude-haiku-5-5",
+        generation={"max_output_tokens": 4096},
+        prompt={
+            "structured_output": "native",
+            "native_mechanism": "anthropic.messages.output_config.format",
+        },
+    )
+    service, scope, _ = prepare_case(root, spec)
+    ordinary(root, "batch", "submit", *scope)
+    service.set("first_result", "errored")
+    service.set("swap", True)
+    return service, scope
+
+
 def _failed(repo: Repository) -> AnthropicBatchMemberReceiptV1:
     (receipt,) = [
         row for row in member_receipts(repo) if row.provider_result == "errored"
@@ -83,6 +120,248 @@ def _private_artifacts(repo: Repository) -> set[str]:
     ]
     assert all(identity.relative_path is None for identity in artifacts)
     return {identity.sha256 for identity in artifacts}
+
+
+def _inspect(
+    store: Path, service: Service, attempt_id: str, member_key: str
+) -> MemberRetryEvidence:
+    before = snapshot(store)
+    ledger = service.path.read_bytes()
+    events = service.events()
+    with (
+        installed(service),
+        patch.object(
+            anthropic_batch,
+            "_resolve_credentials",
+            side_effect=AssertionError("inspection attempted credential resolution"),
+        ),
+    ):
+        result = inspect_member_retry_evidence(
+            store, _RUN, attempt_id=attempt_id, member_key=member_key
+        )
+    assert service.events() == events
+    assert service.path.read_bytes() == ledger
+    assert snapshot(store) == before
+    assert result.eligible is False
+    return result
+
+
+@_LINUX_ORDINARY
+def test_retry_evidence_for_original_pending_success_and_server_failure(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    service, scope = _ordinary_ready(tmp_path, "minimal")
+    wire = _wire(service, "api_error")
+    service.set("first_wire_row", wire.decode())
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        member = repo.connection.execute(
+            "SELECT attempt_id,member_key FROM batch_prepared_members WHERE run_id=? AND member_key=?",
+            (_RUN, json.loads(wire)["custom_id"]),
+        ).fetchone()
+    assert member is not None
+    assert _inspect(store, service, *member) == MemberRetryEvidence(
+        "unresolved", "no_committed_observation"
+    )
+    ordinary(tmp_path, "batch", "collect", *scope)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        receipts = {
+            receipt.provider_result: receipt for receipt in member_receipts(repo)
+        }
+        failed = receipts["errored"]
+        success = receipts["succeeded"]
+        references = repo.run_directory(_RUN) / "batch" / "members"
+    assert _inspect(store, service, *member) == MemberRetryEvidence(
+        "attributed_failure", "no_verified_unchanged_request_rule", "server_error"
+    )
+    assert _inspect(
+        store, service, success.identity.attempt_id, success.member_key
+    ) == MemberRetryEvidence("ineligible", "succeeded")
+    assert _inspect(
+        store, service, failed.identity.attempt_id, success.member_key
+    ) == MemberRetryEvidence("unresolved", "unverified_original")
+    _assert_mixed_results(tmp_path, service, wire)
+
+    # Substitute another registered, canonical receipt without editing its object.
+    original = references / f"{failed.member_key}.json"
+    substitute = tmp_path / "substitute.json"
+    substitute.write_bytes((references / f"{success.member_key}.json").read_bytes())
+    substitute.replace(original)
+    assert _inspect(store, service, *member) == MemberRetryEvidence(
+        "unresolved", "unverified_original"
+    )
+    original.unlink()
+    assert _inspect(store, service, *member) == MemberRetryEvidence(
+        "unresolved", "unverified_original"
+    )
+
+
+@_LINUX_ORDINARY
+def test_retry_evidence_rejects_changed_observation(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    service, scope = _ordinary_ready(tmp_path)
+    wire = _wire(service, "invalid_request_error")
+    service.set("first_wire_row", wire.decode())
+    ordinary(tmp_path, "batch", "collect", *scope)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        failed = _failed(repo)
+    selector = (failed.identity.attempt_id, failed.member_key)
+    assert _inspect(store, service, *selector) == MemberRetryEvidence(
+        "ineligible", "invalid_request", "invalid_request"
+    )
+    # Model corrupted observation data in the synthetic registry. Restore the
+    # trigger so the registry schema still verifies and the receipt check is used.
+    with Repository(store) as repo, repo.transaction():
+        (guard,) = repo.connection.execute(
+            "SELECT sql FROM sqlite_schema WHERE name='observations_no_update'"
+        ).fetchone()
+        repo.connection.execute("DROP TRIGGER observations_no_update")
+        repo.connection.execute(
+            "UPDATE observations SET raw_sha256=NULL WHERE run_id=? AND observation_id=?",
+            (_RUN, failed.identity.observation_id),
+        )
+        repo.connection.execute(guard)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert _failed(repo) == failed
+    assert _inspect(store, service, *selector) == MemberRetryEvidence(
+        "unresolved", "unverified_original"
+    )
+
+
+@_LINUX_ORDINARY
+def test_retry_evidence_requires_original_create_and_ready_proofs(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    service, scope = _ordinary_ready(tmp_path)
+    service.set("first_wire_row", _wire(service, "api_error").decode())
+    ordinary(tmp_path, "batch", "collect", *scope)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        member = _failed(repo)
+        run = repo.run_directory(_RUN)
+    submission = member.identity.submission_id
+    selector = (member.identity.attempt_id, member.member_key)
+    attributed = MemberRetryEvidence(
+        "attributed_failure", "no_verified_unchanged_request_rule", "server_error"
+    )
+    unresolved = MemberRetryEvidence("unresolved", "unverified_original")
+    assert _inspect(store, service, *selector) == attributed
+    ready_ref = f"batch/anthropic-terminal/{submission}.json"
+    for reference in (f"batch/operations/{submission}.json", ready_ref):
+        path = run / reference
+        original = path.rename(path.with_suffix(".saved"))
+        assert _inspect(store, service, *selector) == unresolved
+        path.write_bytes(b"invalid synthetic proof")
+        assert _inspect(store, service, *selector) == unresolved
+        original.replace(path)
+        assert _inspect(store, service, *selector) == attributed
+
+    # Both ready copies can agree while contradicting the original create.
+    entity = f"anthropic-ready:{submission}"
+    with Repository(store) as repo, ExecutorOwnership(repo, _RUN) as owner:
+        assert owner.owner is not None
+        ready = latest(repo, _RUN, "cursor", entity, AnthropicBatchReadyV1)
+        assert ready is not None
+        contradicted = ready.model_copy(update={"receipt_sha256": "0" * 64})
+        digest = fact(repo, _RUN, owner.owner.token, "cursor", entity, contradicted)
+        (run / ready_ref).unlink()
+        ArtifactStore(run, create=False).publish_reference(
+            repo.get_artifact(_RUN, digest), ready_ref
+        )
+    assert _inspect(store, service, *selector) == unresolved
+
+
+@_LINUX_ORDINARY
+@pytest.mark.parametrize("scope_kind", ["member", "source"])
+def test_retry_evidence_rejects_nonregular_dispute_fact(
+    tmp_path: Path, scope_kind: str
+) -> None:
+    store = tmp_path / "store"
+    service, scope = _ordinary_ready(tmp_path)
+    first = _wire(service, "invalid_request_error")
+    service.set("first_wire_row", first.decode())
+    ordinary(tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", code=3)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        receipt = _failed(repo)
+    selector = (receipt.identity.attempt_id, receipt.member_key)
+    assert _inspect(store, service, *selector) == MemberRetryEvidence(
+        "ineligible", "invalid_request", "invalid_request"
+    )
+    replay = json.loads(first)
+    if scope_kind == "member":
+        replay["result"] = {"type": "expired"}
+        kind, entity = "conflict", receipt.member_key
+        reason = "member_conflict"
+    else:
+        replay["result"]["debug_detail"] = _PRIVATE_MESSAGE.decode()
+        kind, entity = "cursor", f"anthropic-admission:{receipt.source_id}"
+        reason = "source_conflict"
+    service.set("first_wire_row", canonical_bytes(replay).decode())
+    ordinary(tmp_path, "batch", "resume", *scope, code=1)
+    assert _inspect(store, service, *selector) == MemberRetryEvidence(
+        "disputed", reason
+    )
+
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        (digest,) = repo.connection.execute(
+            "SELECT receipt_sha256 FROM batch_facts WHERE run_id=? AND kind=? "
+            "AND entity_id=? ORDER BY fact_seq DESC LIMIT 1",
+            (_RUN, kind, entity),
+        ).fetchone()
+        identity = repo.get_registered_artifact(_RUN, digest)
+        assert identity.relative_path is not None
+        artifact = repo.run_directory(_RUN) / identity.relative_path
+    before = snapshot(store)
+    ledger = service.path.read_bytes()
+    saved = tmp_path / "saved-fact"
+    artifact.rename(saved)
+    try:
+        os.mkfifo(artifact)
+        # Only this isolated child inspects the fixture FIFO. A regression in
+        # the file guard must time out without leaving the test worker blocked.
+        command = """
+import sys
+from pathlib import Path
+source, root, run, attempt, member = sys.argv[1:]
+sys.path[:0] = [str(Path(source) / "src"), source]
+from judgmentllm.execution._anthropic_batch_retry_evidence import (
+    MemberRetryEvidence, inspect_member_retry_evidence,
+)
+from scripts.anthropic_batch_fixture import Service, installed
+with installed(Service(Path(root) / "service.sqlite")):
+    result = inspect_member_retry_evidence(
+        Path(root) / "store", run, attempt_id=attempt, member_key=member
+    )
+    assert result == MemberRetryEvidence("unresolved", "unverified_original"), result
+"""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                command,
+                str(Path(__file__).resolve().parents[1]),
+                str(tmp_path),
+                _RUN,
+                *selector,
+            ],
+            env={"HOME": str(tmp_path), "PATH": os.defpath},
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert stat.S_ISFIFO(artifact.lstat().st_mode)
+    finally:
+        saved.replace(artifact)
+    assert snapshot(store) == before
+    assert service.path.read_bytes() == ledger
+    assert _inspect(store, service, *selector) == MemberRetryEvidence(
+        "disputed", reason
+    )
 
 
 def _assert_mixed_results(root: Path, service: Service, *wire: bytes) -> None:
@@ -383,6 +662,9 @@ def test_uncategorized_prefix_is_never_backfilled(
         receipt = _failed(repo)
         assert failure.read_binding(repo, receipt) is None
         assert not _private_artifacts(repo)
+    assert _inspect(
+        store, service, receipt.identity.attempt_id, receipt.member_key
+    ) == MemberRetryEvidence("unresolved", "unverified_original")
     if error_type == "invalid_request_error":
         # Even a correctly formed artifact registered under a later owner is
         # outside the original observation's event window.

@@ -189,12 +189,21 @@ def latest(
     if bytes_digest(raw) != row[1]:
         raise IntegrityError("batch fact identity conflicts")
     if bounded_reads:
-        if read_registered_metadata(repository, run_id, row[1]) != raw:
-            raise IntegrityError("retained Batch fact differs from its projection")
-        return result
-    retained = ArtifactStore(repository.run_directory(run_id), create=False).verify(
-        repository.get_artifact(run_id, row[1])
-    )
+        identity = repository.get_registered_artifact(run_id, row[1])
+        if identity.byte_length != len(raw):
+            raise IntegrityError("batch fact length conflicts")
+        if identity.relative_path is not None:
+            store = ArtifactStore(
+                repository.run_directory(run_id), create=False, bounded_reads=True
+            )
+            if store.read(identity, max_bytes=BATCH_METADATA_MAX_BYTES) != raw:
+                raise IntegrityError("retained Batch fact differs from its projection")
+            return result
+        retained = None
+    else:
+        retained = ArtifactStore(repository.run_directory(run_id), create=False).verify(
+            repository.get_artifact(run_id, row[1])
+        )
     if require_retained and retained is None:
         raise IntegrityError("batch fact requires a retained artifact")
     return result
