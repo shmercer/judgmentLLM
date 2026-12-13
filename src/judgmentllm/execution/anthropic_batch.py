@@ -1237,7 +1237,7 @@ class AnthropicBatchSession(BatchSession):
         def admit() -> None:
             source_limit = (
                 self.adapter.max_source_bytes
-                if comparative and self._ordinary_scope is not None
+                if self._ordinary_scope is not None
                 else self.adapter.context().max_source_bytes
             )
             source_blocks = (source_limit + CHUNK_BYTES - 1) // CHUNK_BYTES

@@ -214,6 +214,9 @@ def _job_limits(
         record_bytes, source_bytes = ordinary_result_limits(
             native_comparative=manifest.native_comparative
         )
+        if manifest.task_kind == "pairwise" and not manifest.native_comparative:
+            # Text comparisons are offline preparations outside ordinary collection.
+            source_bytes = 1_048_576
         return BatchProviderJobLimitsV1(
             max_requests=100_000, max_input_bytes=256_000_000
         ), BatchJobRouteLimitsV1(

@@ -31,7 +31,7 @@ dimension. Public Batch job limits from provider docs use decimal MB/GB.
 | Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
 | --- | --- | --- | --- |
 | OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | Frozen preparation, ordinarily 1,000 requests and 16 MiB | 1 MiB per record and 8 MiB per source. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
-| Anthropic Messages | 100,000 requests, 256 MB POST body | Current ordinary pilot bounds of 27 comparative or 128 rubric requests and 100,000 bytes | 64 KiB per record. Native comparative sources have a 1,769,472-byte ceiling and rubric sources have a 1 MiB ceiling. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| Anthropic Messages | 100,000 requests, 256 MB POST body | Current ordinary pilot bounds of 27 comparative or 128 rubric requests and 100,000 bytes | 64 KiB per record. Ordinary native comparative sources have a 1,769,472-byte ceiling and ordinary direct rubric sources have an 8 MiB ceiling. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
 | Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
 | Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
 
@@ -823,7 +823,12 @@ use the same credential and the pinned job and result source. The expanded
 rubric scope uses the Sonnet collector's model and Messages response-ID
 bindings and counts usage once per physical member. Each pass keeps the
 existing screening, keyed member accounting and EOF checks with a 64 KiB
-record limit and a 1 MiB source limit. The 30-second, 1,024-I/O-step,
+framed record limit and an inclusive 8 MiB source limit. This source
+ceiling covers one maximum-size frame per member of the current 128-member
+direct rubric pilot. Extra frames count toward the same ceiling. The
+100,000-byte sealed POST bound applies separately to input. The collector
+reserves 578 I/O steps and 17 MiB after the hidden metadata GET using the
+same 8 MiB ceiling as the reader and offline planner. The 30-second, 1,024-I/O-step,
 30-poll and 128-row ceilings bound each invocation. These limits constrain
 local work and transport. Anthropic documents a 29-day Batch result availability
 window and excludes Message Batches from zero data retention.
@@ -856,7 +861,19 @@ The collector binds successful rows to the sealed Sonnet model and their origina
 member keys and Messages response IDs. A lost acknowledgment without a committed
 receipt remains unresolved. The public controls recover the committed receipt and
 collect the original job across processes. This scope excludes remote cancel,
-scientific retries and frozen-snapshot execution.
+scientific retries and frozen-snapshot execution. The direct rubric byte
+envelope applies to this route as well. It governs streaming reads, while
+the source ID still binds the original seal, shard and submission. The
+create proof and member receipts keep their original commitments. Replay
+rereads the prefix using the existing screened canonical member evidence.
+An existing terminal `source_limit` record remains terminal. Named audit
+cuts and committed outcomes remain available for local reopening.
+
+A 50-member installed synthetic check collects a 1,070,140-byte unpadded
+source after a row-quota pause. It verifies the original proof and one
+usage observation per member. This establishes an offline replay case.
+Fragmentation and deadlines still bound each invocation, and completion
+requires observed EOF and matching terminal evidence.
 
 The installed offline witness covers a #39 grouped 12-trait request with two
 scored exemplars, a rationale, explicit `high`/`adaptive` reasoning and
@@ -1005,8 +1022,8 @@ separate 1 MiB limit and checks the pinned source before the SDK can follow
 the URL. The sealed 8 MiB reservation requires 578 steps (64 control steps
 plus four per 64 KiB block plus two final steps) and 17 MiB (two source
 allowances plus 1 MiB for final metadata) remaining after the hidden GET.
-The ordinary native comparative route uses the same formula with its own
-reader ceiling. Register the durable debit at the guarded content forward. An invocation
+The ordinary routes use the same formula with their effective reader
+ceilings. Register the durable debit at the guarded content forward. An invocation
 then makes the results GET and, after real EOF, one confirmation GET.
 Noncoalescing raw reads charge actual transport advances and bytes.
 Partial responses, ranges, multipart responses and ambiguous framing are
