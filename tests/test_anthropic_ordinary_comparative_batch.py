@@ -492,6 +492,7 @@ def test_ordinary_comparative_collection_envelope(
         service.set("declared_length", sum(frame_sizes))
     service.set("track_result_reads", True)
 
+    partial_snapshot: tuple[Path, bytes, dict[str, Any]] | None = None
     if case == "resume":
         unfit = ordinary(
             tmp_path, "batch", "collect", *scope, *pin, "--max-io-steps", "128", code=3
@@ -521,6 +522,7 @@ def test_ordinary_comparative_collection_envelope(
             if row["evidence"] is not None
         }
         assert set(prefix) == {request["custom_id"] for request in requests[-13:]}
+        partial_snapshot = (partial_path, partial_bytes, prefix)
 
     result = ordinary(
         tmp_path,
@@ -549,7 +551,7 @@ def test_ordinary_comparative_collection_envelope(
     }
     assert len(results) == len(evidence) == accepted
     assert len(members) == len(requests)
-    observations = set()
+    observations: set[str] = set()
     for position, wire in enumerate(service.result_rows(1, requests, False)[:accepted]):
         key = wire["custom_id"]
         member = evidence[key]
@@ -583,6 +585,8 @@ def test_ordinary_comparative_collection_envelope(
             accepted,
         )
     if case == "resume":
+        assert partial_snapshot is not None
+        partial_path, partial_bytes, prefix = partial_snapshot
         assert {key: evidence[key] for key in prefix} == prefix
         assert partial_path.read_bytes() == partial_bytes
 
