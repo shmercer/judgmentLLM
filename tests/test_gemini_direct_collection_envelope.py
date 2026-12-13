@@ -29,7 +29,7 @@ from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.repository import ReadOnlyRepository
-from judgmentllm.preparation import open_prepared_run, prepare_run
+from judgmentllm.preparation import PreparationError, open_prepared_run, prepare_run
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV16,
@@ -98,6 +98,82 @@ def _create_receipt(root: Path) -> GeminiBatchCreateReceiptV1:
         if body.get("record_type") == "gemini_batch_create_v1"
     )
     return GeminiBatchCreateReceiptV1.model_validate(body)
+
+
+@pytest.mark.parametrize(
+    "extended, count, expected_sizes",
+    [
+        pytest.param(True, 17, (16, 1), id="v17-two-shards"),
+        pytest.param(True, 16, (16,), id="v17-one-shard"),
+        pytest.param(False, 17, (16, 1), id="v16-two-shards"),
+    ],
+)
+def test_gemini_direct_seal_validates_final_shards(
+    tmp_path: Path, extended: bool, count: int, expected_sizes: tuple[int, ...]
+) -> None:
+    config = write_case(tmp_path, count=count)
+    root = tmp_path / "store"
+    source = tmp_path / "responses.jsonl"
+    originals = (config.read_bytes(), source.read_bytes())
+    service = Service(tmp_path)
+    with installed(service, developer_wire=True):
+        if extended and len(expected_sizes) == 2:
+            with pytest.raises(PreparationError, match="at most one rubric shard"):
+                with prepare_run(
+                    config,
+                    store=root,
+                    run_id="001",
+                    _gemini_execution=True,
+                    _gemini_direct_envelope=True,
+                ):
+                    pytest.fail("two-shard V17 preparation returned successfully")
+            with ReadOnlyRepository(root) as repository:
+                shard_sizes = tuple(
+                    size
+                    for (size,) in repository.connection.execute(
+                        "SELECT json_extract(record_json, '$.member_count') "
+                        "FROM batch_preparations WHERE run_id=? ORDER BY ordinal",
+                        ("001",),
+                    )
+                )
+                assert shard_sizes == expected_sizes
+                assert repository.get_run("001").manifest_sha256 is None
+                assert not (repository.run_directory("001") / "manifest.json").exists()
+            with pytest.raises(PreparationError, match="requires a sealed run"):
+                open_prepared_run("001", store=root)
+        else:
+            with prepare_run(
+                config,
+                store=root,
+                run_id="001",
+                _gemini_execution=True,
+                _gemini_direct_envelope=extended,
+            ) as prepared:
+                manifest = prepared.manifest
+                assert type(manifest) is (
+                    ExecutableRunManifestV17 if extended else ExecutableRunManifestV16
+                )
+                shards = tuple(
+                    iter_verified_batch_shards(prepared.repository, manifest)
+                )
+                assert tuple(len(members) for _, members in shards) == expected_sizes
+                directory = prepared.repository.run_directory("001")
+                raw = (directory / "manifest.json").read_bytes()
+                seal = prepared.manifest_sha256
+                assert raw == canonical_bytes(manifest)
+                assert seal == bytes_digest(raw)
+            with open_prepared_run("001", store=root) as reopened:
+                assert reopened.manifest_sha256 == seal
+                reopened_manifest = reopened.manifest
+                assert isinstance(reopened_manifest, ExecutableRunManifestV16)
+                assert reopened_manifest == manifest
+                reopened_shards = tuple(
+                    iter_verified_batch_shards(reopened.repository, reopened_manifest)
+                )
+                assert reopened_shards == shards
+            assert (directory / "manifest.json").read_bytes() == raw
+    assert service.calls() == []
+    assert (config.read_bytes(), source.read_bytes()) == originals
 
 
 @pytest.mark.serial

@@ -712,6 +712,14 @@ def prepare_run(
                         "batch_index_sha256": digest,
                     }
                 )
+                if isinstance(manifest, ExecutableRunManifestV17):
+                    try:
+                        manifest = _revalidate_record(manifest)
+                    except ValueError:
+                        raise PreparationError(
+                            "invalid final Gemini direct envelope "
+                            "(expected at most one rubric shard)"
+                        ) from None
             if isinstance(manifest, ExecutableRunManifestV15):
                 _verify_metadata(repository, manifest)
                 prepared = PreparedRun(

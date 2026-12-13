@@ -1915,7 +1915,8 @@ explanations. Known File lengths are checked against the sealed ceiling
 before reading media. An unknown length reserves that ceiling and the
 bounded read still enforces it. V17 uses distinct File and EOF evidence
 tags in the existing journal and audit format. The original create
-receipt, byte and row proofs, and replay rules still apply.
+receipt, byte and row proofs, and replay rules still apply. Preparation
+rejects a second shard before publishing the manifest.
 
 The fixture resumes the 66,448-byte File with known and unknown lengths,
 and rejects a 132,896-byte File in both cases. The 64 KiB row limit, the
