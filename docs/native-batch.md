@@ -54,15 +54,53 @@ empty job fails with its position and byte requirement. Nonempty plans require
 retained input from full capture. The Python report keeps its jobs in memory
 and carries no raw request text. Retries are outside its initial membership.
 
+### Offline input-token estimates (issue #221)
+
+Pass `schema_version=2` to opt in to a `BatchJobPlanV2` report with input-token
+estimates. The default call returns the original `BatchJobPlanV1` sizing
+report and skips estimation.
+
+```python
+plan = plan_batch_jobs("001", store="run-data", schema_version=2)
+```
+
 `available_queue` optionally records the caller's known remaining allowance
 for the run's account scope. Omission leaves it unknown. OpenAI and Gemini
 Developer use model-scoped enqueued input tokens. Anthropic uses queued
 physical requests shared across models, so this report can count its demand
-exactly. OpenAI and Gemini token demand remains unknown. Queue values are
-reported separately from job sizing, and this API schedules no waves.
+exactly in `queue.demand`. That field remains null for the token-based
+queues. In V2, offline estimates appear in `estimated_input_tokens` on the
+member, job and queue. Job and queue estimates sum the physical members once.
+Any unknown member makes the corresponding total unknown. An empty plan for
+an estimable route has a queue estimate of zero. Queue availability and
+estimated demand are reported separately from the per-job sizing rules.
 [OpenAI queue](https://developers.openai.com/api/docs/guides/batch#rate-limits) ·
 [Gemini queue](https://ai.google.dev/gemini-api/docs/rate-limits#batch-api) ·
 [Anthropic queue](https://platform.claude.com/docs/en/api/rate-limits#message-batches-api)
+
+The `padded_wire_bytes_v1` method applies to the sealed cache-off OpenAI
+Responses and Chat Completions and Gemini Developer text-input formats,
+including the supported native JSON Schema outputs. It budgets one token per
+verified UTF-8 JSONL row byte, including the wrapper and LF. The row already
+includes the full rendered text, exemplars and any native schema. The method
+adds the whole row byte count again to allow for an extra serialized copy of
+the schema without parsing or buffering the row. It adds 4,096 tokens for
+framing and possible injected instructions, rounds up to a multiple of 1,024
+and uses a minimum of 8,192 per member. This adapts the Gemini offline
+qualification allowance to the locally compiled text wire formats. JSON
+escapes, the extra copy and the minimum can substantially inflate the
+estimate. Treat it as a heuristic for offline demand comparisons. Provider
+tokenization and server-side expansion remain unverified. Actual quota and
+observed usage require separate evidence.
+
+The method and estimates are null for OpenAI explicit-cache requests, whose
+server-side cache framing and token accounting remain unverified. They are
+also null for Anthropic and synthetic members and jobs, where token estimates
+do not apply.
+
+Default output continues to validate with a strict V1 reader. Readers that
+accept both report versions can select the model by `schema_version`. The
+report is a Python API output.
 
 ### Multi-job follow-ups
 
@@ -92,10 +130,12 @@ reported separately from job sizing, and this API schedules no waves.
    unknown, schedule automatically and conservatively under the lowest
    documented policy eligible for the requested route and model. Treat that
    policy as an operating bound and leave the account's tier and actual quota
-   unknown. Utilization-based sizing needs reliable per-job input-token bounds
-   for OpenAI/Gemini, including prompt, exemplars and schema, or exact physical
-   counts for Anthropic. Persist reservations and provider-confirmed release
-   across fresh processes. Subsequent waves admit eligible unsent work.
+   unknown. Utilization-based sizing needs reviewed per-job input-token
+   evidence for OpenAI/Gemini, including prompt, exemplars and schema, or exact
+   physical counts for Anthropic. Calibrate the offline estimates against
+   provider accounting before relying on them for admission. Persist
+   reservations and provider-confirmed release across fresh processes.
+   Subsequent waves admit eligible unsent work.
    Recover accepted or uncertain operations through their original bindings
    and reconciliation, with no re-dispatch.
 4. Save one installed synthetic multi-job R run after those lifecycle changes.

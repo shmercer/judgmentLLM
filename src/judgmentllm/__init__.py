@@ -189,6 +189,7 @@ __all__ += [
 
 from judgmentllm.batch_job_plan import (  # noqa: E402
     BatchJobPlanV1,
+    BatchJobPlanV2,
     BatchJobSizeV1,
     plan_batch_jobs,
 )
@@ -233,6 +234,7 @@ __all__ += [
     "AnthropicBatchCreateProofV1",
     "BatchControlOptionsV1",
     "BatchJobPlanV1",
+    "BatchJobPlanV2",
     "BatchJobSizeV1",
     "BatchLimitsV1",
     "BatchMockOptions",

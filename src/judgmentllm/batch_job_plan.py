@@ -1,9 +1,10 @@
-"""Offline job sizing over the original physical Batch member receipts."""
+"""Offline job sizing and input-token estimates over sealed Batch members."""
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal, overload
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from judgmentllm._lifecycle_store import resolve_run
 from judgmentllm.anthropic_batch_transport import (
@@ -72,15 +73,16 @@ class BatchJobMemberV1(StrictModel):
     row_sha256: SHA256
 
 
-class BatchPlannedJobV1(StrictModel):
+class _BatchPlannedJob(StrictModel):
     ordinal: int = Field(ge=0)
     input_bytes: int = Field(gt=0)
+
+
+class BatchPlannedJobV1(_BatchPlannedJob):
     members: tuple[BatchJobMemberV1, ...] = Field(min_length=1)
 
 
-class BatchJobPlanV1(VersionedModel):
-    """A partition estimate tied to a local seal, with no execution authority."""
-
+class _BatchJobPlan(StrictModel):
     execution_readiness: Literal["not_assessed"] = "not_assessed"
     run_id: ID
     source_manifest_sha256: SHA256
@@ -92,11 +94,107 @@ class BatchJobPlanV1(VersionedModel):
     route_limits: BatchJobRouteLimitsV1 | None
     targets: BatchJobSizeV1
     effective_limits: BatchJobSizeV1
+
+
+class BatchJobPlanV1(_BatchJobPlan, VersionedModel):
+    """A partition estimate tied to a local seal, with no execution authority."""
+
     queue: BatchQueueAllowanceV1 | None
     jobs: tuple[BatchPlannedJobV1, ...]
 
 
+_TokenEstimate = Annotated[int, Field(ge=0)] | None
+
+
+class BatchQueueAllowanceV2(BatchQueueAllowanceV1):
+    estimated_input_tokens: _TokenEstimate
+
+
+class BatchJobMemberV2(BatchJobMemberV1):
+    estimated_input_tokens: _TokenEstimate
+
+
+class BatchPlannedJobV2(_BatchPlannedJob):
+    members: tuple[BatchJobMemberV2, ...] = Field(min_length=1)
+    estimated_input_tokens: _TokenEstimate
+
+
+class BatchJobPlanV2(_BatchJobPlan):
+    """Candidate partitions and padded input-token estimates when applicable."""
+
+    schema_version: Literal[2] = 2
+    input_token_estimate_method: Literal["padded_wire_bytes_v1"] | None
+    queue: BatchQueueAllowanceV2 | None
+    jobs: tuple[BatchPlannedJobV2, ...]
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 2:
+            raise ValueError("schema_version must be the supported integer 2")
+        return value
+
+
 _DEFAULT_TARGETS = BatchJobSizeV1(max_requests=5_000, max_input_bytes=32 * 1024**2)
+
+
+def _padded_input_tokens(row_bytes: int) -> int:
+    # The row includes the complete prompt and native schema. Charge a second
+    # copy of the byte count as padding for possible schema repetition, and
+    # include a fixed allowance for provider framing and injected instructions.
+    padded = 2 * row_bytes + 4096
+    return max(8192, ((padded + 1023) // 1024) * 1024)
+
+
+def _sum_estimates(estimates: Iterable[_TokenEstimate]) -> _TokenEstimate:
+    total = 0
+    for estimate in estimates:
+        if estimate is None:
+            return None
+        total += estimate
+    return total
+
+
+def _estimate_job(job: BatchPlannedJobV1, *, estimate_input: bool) -> BatchPlannedJobV2:
+    members = tuple(
+        BatchJobMemberV2(
+            **member.model_dump(),
+            estimated_input_tokens=_padded_input_tokens(member.row_bytes)
+            if estimate_input
+            else None,
+        )
+        for member in job.members
+    )
+    return BatchPlannedJobV2(
+        ordinal=job.ordinal,
+        input_bytes=job.input_bytes,
+        members=members,
+        estimated_input_tokens=_sum_estimates(
+            m.estimated_input_tokens for m in members
+        ),
+    )
+
+
+def _with_token_estimates(
+    plan: BatchJobPlanV1, *, estimate_input: bool
+) -> BatchJobPlanV2:
+    jobs = tuple(_estimate_job(job, estimate_input=estimate_input) for job in plan.jobs)
+    queue = None
+    if plan.queue is not None:
+        queue = BatchQueueAllowanceV2(
+            **plan.queue.model_dump(),
+            estimated_input_tokens=_sum_estimates(
+                job.estimated_input_tokens for job in jobs
+            )
+            if estimate_input
+            else None,
+        )
+    return BatchJobPlanV2(
+        **plan.model_dump(exclude={"schema_version", "queue", "jobs"}),
+        input_token_estimate_method="padded_wire_bytes_v1" if estimate_input else None,
+        queue=queue,
+        jobs=jobs,
+    )
 
 
 def _job_limits(
@@ -213,23 +311,51 @@ def _plan_jobs(
     return tuple(jobs)
 
 
+@overload
 def plan_batch_jobs(
     run_id: str | Path,
     *,
     store: str | Path | None = None,
     targets: BatchJobSizeV1 = _DEFAULT_TARGETS,
     available_queue: int | None = None,
-) -> BatchJobPlanV1:
+    schema_version: Literal[1] = 1,
+) -> BatchJobPlanV1: ...
+
+
+@overload
+def plan_batch_jobs(
+    run_id: str | Path,
+    *,
+    store: str | Path | None = None,
+    targets: BatchJobSizeV1 = _DEFAULT_TARGETS,
+    available_queue: int | None = None,
+    schema_version: Literal[2],
+) -> BatchJobPlanV2: ...
+
+
+def plan_batch_jobs(
+    run_id: str | Path,
+    *,
+    store: str | Path | None = None,
+    targets: BatchJobSizeV1 = _DEFAULT_TARGETS,
+    available_queue: int | None = None,
+    schema_version: Literal[1, 2] = 1,
+) -> BatchJobPlanV1 | BatchJobPlanV2:
     """Size candidate jobs from a sealed run without preparing or dispatching them.
 
-    Queue availability is caller-supplied remaining capacity, in the route's
-    queue unit. It is reported separately from per-job sizing.
+    Pass `schema_version=2` for optional input-token estimates. The default
+    returns the V1 sizing report. Queue availability is caller-supplied
+    remaining capacity in the route's queue unit.
     """
     with _errors():
         identifier, root = resolve_run(
             run_id, store, allow_v12_posix_read=True, preserve_files=True
         )
         targets = BatchJobSizeV1.model_validate(targets)
+        if type(schema_version) is not int or schema_version not in (1, 2):
+            raise LifecycleError(
+                "validation", "Batch job plan schema_version must be 1 or 2"
+            )
     with (
         _errors(identifier, root),
         ReadOnlyRepository(root, preserve_files=True) as repository,
@@ -289,7 +415,7 @@ def plan_batch_jobs(
             raise LifecycleError(
                 "validation", "The mock Batch route has no account queue"
             )
-        return BatchJobPlanV1(
+        plan = BatchJobPlanV1(
             run_id=identifier,
             source_manifest_sha256=repository.get_manifest(identifier).artifact.sha256,
             provider=generation.provider,
@@ -308,5 +434,16 @@ def plan_batch_jobs(
                     max_members=effective.max_requests,
                     max_input_bytes=effective.max_input_bytes,
                 ),
+            ),
+        )
+        if schema_version == 1:
+            return plan
+        return _with_token_estimates(
+            plan,
+            estimate_input=(
+                isinstance(
+                    manifest, (ExecutableRunManifestV13, ExecutableRunManifestV15)
+                )
+                and manifest.execution.cache_policy == "off"
             ),
         )

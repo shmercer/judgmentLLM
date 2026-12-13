@@ -25,6 +25,7 @@ from judgmentllm import (
     export_batch_provenance,
     get_batch_status,
     native_batch,
+    plan_batch_jobs,
     poll_batch,
     resume_batch,
     submit_batch,
@@ -1367,6 +1368,17 @@ def test_explicit_cache_batch_preparation(
             "--store",
             str(store),
         )
+        if policy == "explicit":
+            plan = json.loads(
+                plan_batch_jobs(policy, store=store, schema_version=2).model_dump_json()
+            )
+            assert plan["input_token_estimate_method"] is None
+            assert plan["queue"]["unit"] == "model_input_tokens"
+            assert plan["queue"]["available"] is plan["queue"]["demand"] is None
+            assert plan["queue"]["estimated_input_tokens"] is None
+            (job,) = plan["jobs"]
+            assert job["estimated_input_tokens"] is None
+            assert all(m["estimated_input_tokens"] is None for m in job["members"])
         with open_prepared_run(policy, store=store) as prepared:
             repo = prepared.repository
             manifest = json.loads(
