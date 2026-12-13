@@ -26,6 +26,7 @@ from judgmentllm._gemini_batch_wire import (
     read_body,
 )
 from judgmentllm.batch_models import (
+    GEMINI_DIRECT_RESULT_FILE_BYTES,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     GeminiBatchExecutionContextV1,
@@ -166,6 +167,7 @@ class GeminiBatchAdapter:
         self._context = GeminiBatchExecutionContextV1.model_validate_json(
             canonical_bytes(context)
         )
+        self.max_source_bytes: int = self._context.max_source_bytes
         self.identity = self._context.service_id
         self._route: BatchRoute = route
         self._origin = _DEVELOPER_ORIGIN if route != "fixture" else FIXTURE_ORIGIN
@@ -205,7 +207,18 @@ class GeminiBatchAdapter:
         self,
         budget: GeminiInvocationBudget,
         diagnostic: Callable[[GeminiBatchHTTPV1], str],
+        *,
+        direct_envelope: bool = False,
     ) -> None:
+        if direct_envelope and self.route != "developer_wire_fixture":
+            raise IntegrityError(
+                "Gemini direct result envelope requires the Developer-wire fixture"
+            )
+        self.max_source_bytes = (
+            GEMINI_DIRECT_RESULT_FILE_BYTES
+            if direct_envelope
+            else self._context.max_source_bytes
+        )
         self._budget = budget
         self._diagnostic = diagnostic
 
@@ -634,7 +647,7 @@ class GeminiBatchAdapter:
                 byte_limit=(
                     self._context.max_control_bytes
                     if exchange.stage != "media"
-                    else self._context.max_source_bytes
+                    else self.max_source_bytes
                 ),
                 expected_size=exchange.size,
                 deadline_owned_by_caller=True,

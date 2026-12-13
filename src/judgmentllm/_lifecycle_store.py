@@ -283,11 +283,17 @@ def inspect_run(
         from judgmentllm.persistence.native_batch import detail
         from judgmentllm.preparation.manifest import (
             ExecutableRunManifestV15,
+            ExecutableRunManifestV17,
             NativeBatchManifest,
         )
 
         batch = (
-            detail(repository, run_id, manifest.batch_shard_count)
+            detail(
+                repository,
+                run_id,
+                manifest.batch_shard_count,
+                gemini_direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
+            )
             if isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15)
             else None
         )

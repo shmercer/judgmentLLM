@@ -277,7 +277,13 @@ def restore_stops(repository: Repository, run_id: str, token: str) -> None:
             record_stop(repository, run_id, token, remote=kind == "cancel_all")
 
 
-def detail(repository: Repository, run_id: str, shard_count: int) -> BatchDetailV1:
+def detail(
+    repository: Repository,
+    run_id: str,
+    shard_count: int,
+    *,
+    gemini_direct_envelope: bool = False,
+) -> BatchDetailV1:
     connection = repository.connection
     shard_count = int(
         connection.execute(
@@ -352,7 +358,9 @@ def detail(repository: Repository, run_id: str, shard_count: int) -> BatchDetail
     elif protocol == GEMINI_BATCH_EXECUTION:
         from judgmentllm.execution.gemini_batch import collection_summary
 
-        collection = collection_summary(repository, run_id)
+        collection = collection_summary(
+            repository, run_id, direct_envelope=gemini_direct_envelope
+        )
         unread_sources = bool(collection.pending_sources or collection.failed_sources)
     return BatchDetailV1(
         local_stop=stopped(repository, run_id),

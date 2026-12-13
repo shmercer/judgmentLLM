@@ -1907,12 +1907,21 @@ trait results with 16 usage records. The test checks exact retained rows
 and reopens the earlier partial audit. Each case uses one synthetic create.
 [Offline boundary witness](../tests/test_gemini_direct_collection_envelope.py)
 
-The aggregate ceiling is committed in the V16 execution context and
-enforced by generated File metadata, the bounded media reader, and the
-durable File and scan records. A wider direct envelope needs a compatible
-binding across those checks and the corresponding replay and audit
-readers while preserving existing seals. The 64 KiB row limit and the
-invocation budgets are separate checks.
+V16 retains its 65,536-byte File ceiling. The private V17 preparation
+opt-in seals a 131,072-byte aggregate File ceiling for a single ordinary
+rubric shard on the Developer-wire fixture route. This doubles the small
+media allowance to cover the 66,448-byte witness with room for larger
+explanations. Known File lengths are checked against the sealed ceiling
+before reading media. An unknown length reserves that ceiling and the
+bounded read still enforces it. V17 uses distinct File and EOF evidence
+tags in the existing journal and audit format. The original create
+receipt, byte and row proofs, and replay rules still apply.
+
+The fixture resumes the 66,448-byte File with known and unknown lengths,
+and rejects a 132,896-byte File in both cases. The 64 KiB row limit, the
+32-physical-record scan limit and the invocation budgets still apply.
+Public execution preparation continues to seal V16 and keyring admission
+remains V16-only.
 
 ### Explicit native rubric output
 

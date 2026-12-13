@@ -1225,11 +1225,43 @@ class ExecutableRunManifestV16(ExecutableRunManifestV15):
         return value
 
 
+class ExecutableRunManifestV17(ExecutableRunManifestV16):
+    """The Developer-wire fixture envelope for one direct rubric Batch job."""
+
+    schema_version: Literal[17] = 17  # pyright: ignore[reportIncompatibleVariableOverride]
+    max_result_file_bytes: Literal[131_072]
+
+    @field_validator("max_result_file_bytes", mode="before")
+    @classmethod
+    def _direct_integer(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError("Gemini direct envelope fields must be exact integers")
+        return value
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 17:
+            raise ValueError("schema_version must be the supported integer 17")
+        return value
+
+    @model_validator(mode="after")
+    def direct_result_envelope(self) -> Self:
+        if (
+            self.task_kind != "rubric"
+            or self.native_comparative
+            or self.batch_shard_count > 1
+        ):
+            raise ValueError("Gemini direct envelope requires at most one rubric shard")
+        return self
+
+
 NativeBatchManifest = (
     ExecutableRunManifestV12
     | ExecutableRunManifestV13
     | ExecutableRunManifestV14
     | ExecutableRunManifestV16
+    | ExecutableRunManifestV17
 )
 
 ExecutableManifest = (
@@ -1249,6 +1281,7 @@ ExecutableManifest = (
     | ExecutableRunManifestV14
     | ExecutableRunManifestV15
     | ExecutableRunManifestV16
+    | ExecutableRunManifestV17
 )
 
 
@@ -1264,6 +1297,8 @@ def parse_executable_manifest(raw: bytes) -> ExecutableManifest:
         if isinstance(value, dict)
         else None
     )
+    if type(version) is int and version == 17:
+        return ExecutableRunManifestV17.model_validate_json(raw)
     if type(version) is int and version == 16:
         return ExecutableRunManifestV16.model_validate_json(raw)
     if type(version) is int and version == 15:

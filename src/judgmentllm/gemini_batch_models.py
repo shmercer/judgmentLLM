@@ -4,7 +4,11 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
-from judgmentllm.batch_models import BatchOperationReceiptV1, BatchStatusEvidenceV1
+from judgmentllm.batch_models import (
+    GEMINI_DIRECT_RESULT_FILE_BYTES,
+    BatchOperationReceiptV1,
+    BatchStatusEvidenceV1,
+)
 from judgmentllm.batch_models import SecretServiceItemV1 as GeminiBatchKeyringItemV1
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.evidence.usage import ReportedUsageInput
@@ -152,6 +156,26 @@ class GeminiBatchEOFV1(EvidenceModel):
                     "Gemini Batch scan disagrees with its File or member set"
                 )
         return self
+
+
+class GeminiBatchFileV2(GeminiBatchFileV1):
+    record_type: Literal["gemini_batch_file_v2"] = "gemini_batch_file_v2"  # pyright: ignore[reportIncompatibleVariableOverride]
+    size: int | None = Field(ge=0, le=GEMINI_DIRECT_RESULT_FILE_BYTES)
+
+
+class GeminiBatchFileScanV2(GeminiBatchFileScanV1):
+    byte_length: int | None = Field(
+        default=None,
+        ge=0,
+        le=GEMINI_DIRECT_RESULT_FILE_BYTES,
+        exclude_if=lambda value: value is None,
+    )
+
+
+class GeminiBatchEOFV2(GeminiBatchEOFV1):
+    record_type: Literal["gemini_batch_eof_v2"] = "gemini_batch_eof_v2"  # pyright: ignore[reportIncompatibleVariableOverride]
+    binding: GeminiBatchFileV2  # pyright: ignore[reportIncompatibleVariableOverride]
+    scan: GeminiBatchFileScanV2 = Field()  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
 class GeminiBatchAdmissionV1(EvidenceModel):

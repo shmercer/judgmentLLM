@@ -5,19 +5,36 @@ from base64 import b64encode
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from test_anthropic_direct_collection_envelope import explanation
 from test_gemini_batch import facts
 from test_gemini_batch_study import installed_cli
 
-from judgmentllm import BatchControlOptionsV1, native_batch, plan_batch_jobs
-from judgmentllm.batch_models import BatchMemberReceiptV1
-from judgmentllm.gemini_batch_models import GeminiBatchCreateReceiptV1, GeminiBatchEOFV1
+from judgmentllm import (
+    BatchControlOptionsV1,
+    export_run_results,
+    native_batch,
+    plan_batch_jobs,
+)
+from judgmentllm.batch_models import (
+    GEMINI_DIRECT_RESULT_FILE_BYTES,
+    BatchMemberReceiptV1,
+)
+from judgmentllm.gemini_batch_models import (
+    GeminiBatchCreateReceiptV1,
+    GeminiBatchEOFV1,
+    GeminiBatchEOFV2,
+)
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.repository import ReadOnlyRepository
-from judgmentllm.preparation import open_prepared_run
+from judgmentllm.preparation import open_prepared_run, prepare_run
 from judgmentllm.preparation.batch import iter_verified_batch_shards
-from judgmentllm.preparation.manifest import ExecutableRunManifestV16
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV16,
+    ExecutableRunManifestV17,
+)
 from judgmentllm.results import RubricResult
 from scripts.gemini_batch_fixture import INPUT, JOB, Service, installed, write_case
 
@@ -84,9 +101,25 @@ def _create_receipt(root: Path) -> GeminiBatchCreateReceiptV1:
 
 
 @pytest.mark.serial
-@pytest.mark.parametrize("oversized", [False, True], ids=["fits", "above-file-bound"])
+@pytest.mark.parametrize(
+    "extended, large, unknown_size, reject, foreign_row",
+    [
+        pytest.param(False, False, False, False, False, id="v16-fits"),
+        pytest.param(False, True, False, True, False, id="v16-above-bound"),
+        pytest.param(True, True, False, False, False, id="v17-known-size"),
+        pytest.param(True, True, True, False, False, id="v17-unknown-size"),
+        pytest.param(True, True, False, True, False, id="v17-above-bound-known"),
+        pytest.param(True, True, True, True, False, id="v17-above-bound-unknown"),
+        pytest.param(True, True, False, False, True, id="v17-foreign-row"),
+    ],
+)
 def test_gemini_direct_grouped_result_file_boundary(
-    tmp_path: Path, oversized: bool
+    tmp_path: Path,
+    extended: bool,
+    large: bool,
+    unknown_size: bool,
+    reject: bool,
+    foreign_row: bool,
 ) -> None:
     config = write_case(tmp_path, count=_MEMBERS)
     data = json.loads(config.read_bytes())
@@ -102,8 +135,22 @@ def test_gemini_direct_grouped_result_file_boundary(
     service = Service(tmp_path)
     service.set("model", f"models/{_MODEL}")
     service.set("developer_wire", True)
+    service.set("omit_result_size", unknown_size)
     with installed(service, developer_wire=True):
-        native_batch.prepare_batch(config, store=root, run_id="001", enable_remote=True)
+        if extended:
+            with prepare_run(
+                config,
+                store=root,
+                run_id="001",
+                exhaustive_rendering=True,
+                _gemini_execution=True,
+                _gemini_direct_envelope=True,
+            ):
+                pass
+        else:
+            native_batch.prepare_batch(
+                config, store=root, run_id="001", enable_remote=True
+            )
     assert service.calls() == []
     plan = plan_batch_jobs("001", store=root)
     limits = plan.route_limits
@@ -112,18 +159,33 @@ def test_gemini_direct_grouped_result_file_boundary(
         _MEMBERS,
         16 * 1024**2,
     )
+    source_limit = GEMINI_DIRECT_RESULT_FILE_BYTES if extended else _FILE_LIMIT
     assert (limits.max_result_record_bytes, limits.max_result_source_bytes) == (
         _FILE_LIMIT,
-    ) * 2
+        source_limit,
+    )
     (job,) = plan.jobs
     expected: dict[str, tuple[str, dict[str, str]]] = {}
     with open_prepared_run("001", store=root) as prepared:
         manifest = prepared.manifest
         assert (
-            isinstance(manifest, ExecutableRunManifestV16)
+            type(manifest)
+            is (ExecutableRunManifestV17 if extended else ExecutableRunManifestV16)
             and not manifest.native_comparative
         )
         assert prepared.manifest_sha256 == plan.source_manifest_sha256
+        if isinstance(manifest, ExecutableRunManifestV17):
+            assert manifest.max_result_file_bytes == source_limit
+            assert manifest.batch_context.max_source_bytes == _FILE_LIMIT
+            fields = manifest.model_dump_json()
+            with pytest.raises(ValidationError):
+                ExecutableRunManifestV16.model_validate_json(fields)
+            without_ceiling = json.loads(fields)
+            del without_ceiling["max_result_file_bytes"]
+            with pytest.raises(ValidationError):
+                ExecutableRunManifestV17.model_validate_json(
+                    canonical_bytes(without_ceiling)
+                )
         ((shard, members),) = iter_verified_batch_shards(prepared.repository, manifest)
         sealed = prepared.store.read(shard.input)
         assert job.input_bytes == len(sealed) == shard.input.byte_length
@@ -176,16 +238,28 @@ def test_gemini_direct_grouped_result_file_boundary(
     assert service.get("digest") == b64encode(receipt.input.sha256.encode()).decode()
 
     result_rows = {
-        key: _result_row(key, item, oversized=oversized)
+        key: _result_row(key, item, oversized=large)
         for key, (item, _) in reversed(tuple(expected.items()))
     }
     raw = b"\n".join(result_rows.values()) + b"\n"
     assert max(map(len, result_rows.values())) + 1 < _FILE_LIMIT
-    assert abs(len(raw) - _FILE_LIMIT) < 2_048
-    assert (len(raw) > _FILE_LIMIT) == oversized
+    assert len(raw) == (66_448 if large else 64_416)
+    assert (len(raw) > _FILE_LIMIT) == large
+    if foreign_row:
+        foreign_key = "f" * 64
+        assert foreign_key not in expected
+        raw += _result_row(foreign_key, "foreign sentinel", oversized=True) + b"\n"
+    if extended and reject:
+        # Two copies still fit the physical-record admission count. The File
+        # must fail on aggregate bytes before any row can produce evidence.
+        raw *= 2
+        assert source_limit < len(raw) < source_limit + 2_048
     service.set("result", raw.decode())
+    if extended:
+        with pytest.raises(LifecycleError, match="remote controls are disabled"):
+            native_batch.resume_batch("001", store=root)
 
-    if not oversized:
+    if not reject:
         with installed(service, developer_wire=True):
             unfit = native_batch.collect_batch(
                 "001",
@@ -204,18 +278,15 @@ def test_gemini_direct_grouped_result_file_boundary(
             options=BatchControlOptionsV1(max_result_rows=1),
         )
     selection = ("--run", "001", "--store", str(root))
-    if oversized:
+    if reject:
         assert first.outcome == "error" and first.batch.missing_members == _MEMBERS
         assert first.collection is not None and first.collection.codes == (
             "source_integrity",
         )
-        assert service.calls()[-1] == "file" and "media" not in service.calls()
-        for prefix in (
-            "gemini-file:",
-            "gemini-admission:",
-            "gemini-eof:",
-            "gemini-source:",
-        ):
+        assert service.calls()[-1] == ("media" if unknown_size else "file")
+        assert bool(facts(root, "gemini-file:")) is unknown_size
+        assert bool(facts(root, "gemini-admission:")) is unknown_size
+        for prefix in ("gemini-eof:", "gemini-source:"):
             assert not facts(root, prefix)
         restarted = installed_cli(tmp_path, "batch", "resume", *selection, expected=1)[
             "data"
@@ -231,22 +302,39 @@ def test_gemini_direct_grouped_result_file_boundary(
                     ).fetchone()[0]
                     == 0
                 )
-        assert "media" not in service.calls()
+        assert service.calls().count("media") == int(unknown_size)
     else:
         assert (
             first.outcome == "partial" and first.batch.missing_members == _MEMBERS - 1
         )
         checkpoint = native_batch.export_batch_provenance("001", store=root)
         saved_cut = Path(checkpoint.manifest_path).read_bytes()
-        restarted = installed_cli(tmp_path, "batch", "resume", *selection)["data"]
+        restarted = installed_cli(
+            tmp_path, "batch", "resume", *selection, expected=3 if foreign_row else 0
+        )["data"]
         assert restarted["batch"]["missing_members"] == 0
         (proof_raw,) = facts(root, "gemini-eof:")
-        proof = GeminiBatchEOFV1.model_validate_json(canonical_bytes(proof_raw))
+        proof_model = GeminiBatchEOFV2 if extended else GeminiBatchEOFV1
+        proof = proof_model.model_validate_json(canonical_bytes(proof_raw))
         assert proof.binding.submission_id == receipt.instance_id
-        assert proof.scan is not None and (
-            proof.scan.byte_length,
-            proof.scan.local_sha256,
-        ) == (len(raw), bytes_digest(raw))
+        assert proof.binding.size == (None if unknown_size else len(raw))
+        assert proof.scan is not None
+        if foreign_row:
+            assert proof.scan.unknown_key_rows == 1
+            assert proof.scan.byte_length is proof.scan.local_sha256 is None
+        else:
+            assert (proof.scan.byte_length, proof.scan.local_sha256) == (
+                len(raw),
+                bytes_digest(raw),
+            )
+        if extended:
+            with pytest.raises(ValidationError):
+                GeminiBatchEOFV1.model_validate_json(canonical_bytes(proof_raw))
+            above_ceiling = proof.model_dump(mode="json")
+            above_ceiling["binding"]["size"] = source_limit + 1
+            above_ceiling["scan"]["byte_length"] = source_limit + 1
+            with pytest.raises(ValidationError):
+                GeminiBatchEOFV2.model_validate_json(canonical_bytes(above_ceiling))
         assert tuple(row.key for row in proof.rows) == tuple(result_rows)
         assert facts(root, "gemini-source:")[-1]["exhausted"] is True
         with ReadOnlyRepository(root) as repository:
@@ -313,7 +401,7 @@ def test_gemini_direct_grouped_result_file_boundary(
                         and row.probabilities is None
                     )
                     assert row.explanation == _explanation(
-                        item, row.trait_id, oversized=False
+                        item, row.trait_id, oversized=large
                     )
                     assert row.status == "complete"
         assert service.calls().count("media") == 2
@@ -322,6 +410,20 @@ def test_gemini_direct_grouped_result_file_boundary(
         )
         assert reopened.manifest == checkpoint.manifest
         assert Path(reopened.manifest_path).read_bytes() == saved_cut
+        if extended and unknown_size:
+            complete = native_batch.export_batch_provenance("001", store=root)
+            assert complete.manifest.cut.member_receipt_count == _MEMBERS
+            assert (
+                native_batch.export_batch_provenance(
+                    "001", store=root, bundle_id=complete.manifest.bundle_id
+                ).manifest
+                == complete.manifest
+            )
+            for export in (
+                export_run_results("001", store=root),
+                export_run_results("001", store=root, format="csv", view="r"),
+            ):
+                assert export.row_count == 2 * _MEMBERS and not export.incomplete_source
     assert _create_receipt(root) == receipt
     assert service.calls()[:4] == ["start", "finalize", "input", "create"]
     assert all(
