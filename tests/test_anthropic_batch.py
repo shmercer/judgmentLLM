@@ -77,7 +77,11 @@ from judgmentllm.execution.batch_exports import BatchAuditReportV3
 from judgmentllm.execution.native_batch import InvocationBudget
 from judgmentllm.lifecycle_models import ExecutionPlan, LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore, StagedArtifact
-from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
     ArtifactIntegrityError,
@@ -106,7 +110,10 @@ from judgmentllm.providers.anthropic_batch import (
     _CredentialGrant,  # pyright: ignore[reportPrivateUsage]
     _FixtureWorkspace,  # pyright: ignore[reportPrivateUsage]
 )
-from judgmentllm.providers.anthropic_batch_response import ScreenedAnthropicBatchRowV1
+from judgmentllm.providers.anthropic_batch_response import (
+    ScreenedAnthropicBatchRowV1,
+    screen_row,
+)
 from judgmentllm.providers.batch_protocol import BatchAdapter, BatchEvidenceWithheld
 from judgmentllm.results import RubricResult
 from scripts.anthropic_batch_fixture import (
@@ -6038,6 +6045,173 @@ def test_row_screening_preserves_sibling_and_usage(tmp_path: Path, fault: str) -
     events = service.events()
     assert events.count(("GET", BATCH_PATH + "/msgbatch_1/results")) == 2
     assert [event for event in events if event[0] == "POST"] == [("POST", BATCH_PATH)]
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        pytest.param("invalid_request_error", id="invalid-request"),
+        pytest.param("api_error", id="server-error"),
+        pytest.param("synthetic-unknown-error-type", id="unknown"),
+        pytest.param(None, id="absent"),
+    ],
+)
+def test_anthropic_member_errors_match_historical_generic_evidence(
+    tmp_path: Path,
+    capture: str,
+    error_type: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    run_id, store = "001", tmp_path / "store"
+    service = ready(tmp_path, capture=capture, poll=False)
+    service.set("first_result", "errored")
+    service.set("swap", True)  # Put the failed member at the replay frontier.
+    key = json.loads(service.body())["requests"][0]["custom_id"]
+    message, private_id = "synthetic-private-error-text", "req_synthetic_private_error"
+    error = {"message": message}
+    if error_type is not None:
+        error["type"] = error_type
+    wire = canonical_bytes(
+        {
+            "custom_id": key,
+            "result": {
+                "type": "errored",
+                "error": {"type": "error", "error": error, "request_id": private_id},
+            },
+        }
+    )
+    service.set("first_wire_row", wire.decode())
+    # Historical v1 bytes from the base revision, with the original member key.
+    historical = (
+        b'{"assessment_text":null,"custom_id":"%s","kind":"provider_error",'
+        b'"provider_outcome":"provider_failure","provider_result":"errored",'
+        b'"record_type":"screened_anthropic_batch_row_v1","remote_response_id":null,'
+        b'"reported_model":null,"schema_version":1,"usage":{"breakdown":[],'
+        b'"cache_read_tokens":null,"cache_write_tokens":null,"input_tokens":null,'
+        b'"output_tokens":null,"reasoning_tokens":null,"reported_cost":null,'
+        b'"schema_version":1,"semantics_version":1,"total_tokens":null,'
+        b'"usage_source":"unknown"}}'
+    ) % key.encode("ascii")
+    digest = bytes_digest(historical)
+    replay = screen_row(historical, {key: None}, SECRET, replay=True)
+    assert replay is not None and replay[3] == historical
+    if error_type in ("invalid_request_error", "api_error"):
+        enriched = canonical_bytes({**json.loads(historical), "error_type": error_type})
+        assert bytes_digest(enriched) != digest
+        assert screen_row(enriched, {key: None}, SECRET, replay=True) is None
+
+    with installed(service):
+        assert poll_batch(run_id, store=store).outcome == "ok"
+        partial = collect_batch(
+            run_id, store=store, options=BatchControlOptionsV1(max_result_rows=1)
+        )
+    assert partial.outcome == "partial" and partial.batch.missing_members == 1
+    (cursor,) = records(tmp_path, _SOURCE_CURSORS)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        (receipt,) = member_receipts(repo)
+        (member_json,) = repo.connection.execute(
+            "SELECT record_json FROM batch_prepared_members WHERE member_key=?", (key,)
+        ).fetchone()
+        member = BatchMemberV1.model_validate_json(member_json)
+        submission = repo.get_submission_for_attempt(run_id, member.attempt_id)
+        assert submission is not None and submission.remote_id == "msgbatch_1"
+        assert submission.batch_uid == member.shard_id
+        source = batch_source_id(
+            repo.get_manifest(run_id).artifact.sha256,
+            member.shard_id,
+            submission.submission_id,
+        )
+        observation_id = semantic_digest(
+            "batch-observation-id-v1", [submission.submission_id, key]
+        )
+        assert (receipt.member_key, receipt.source_id, receipt.source_position) == (
+            key,
+            source,
+            0,
+        )
+        assert (
+            receipt.identity.run_id,
+            receipt.identity.request_uid,
+            receipt.identity.attempt_id,
+            receipt.identity.submission_id,
+            receipt.identity.observation_id,
+        ) == (
+            run_id,
+            member.request_uid,
+            member.attempt_id,
+            submission.submission_id,
+            observation_id,
+        )
+        assert receipt.observation_key == semantic_digest(
+            "batch-observation-v1", [key, "error"]
+        )
+        assert (receipt.kind, receipt.provider_result) == ("provider_error", "errored")
+        assert receipt.original is None and receipt.disposition == "redacted"
+        assert receipt.usage.usage_source == "unknown"
+        assert receipt.usage.input_tokens is receipt.usage.output_tokens is None
+        assert (
+            receipt.retained.sha256
+            == repo.get_observation(run_id, observation_id).raw_sha256
+            == digest
+        )
+        assert receipt.retained.byte_length == len(historical)
+        assert (receipt.retained.relative_path is None) == (capture == "minimal")
+        artifacts = ArtifactStore(repo.run_directory(run_id), create=False)
+        if capture == "full":
+            assert artifacts.read(receipt.retained) == historical
+        reference = artifacts.reference_path(f"batch/members/{key}.json")
+        original_receipt = reference.read_bytes()
+        assert original_receipt == canonical_bytes(receipt)
+        (receipt_digest,) = repo.connection.execute(
+            "SELECT receipt_sha256 FROM batch_member_receipts WHERE member_key=?",
+            (key,),
+        ).fetchone()
+        assert receipt_digest == bytes_digest(original_receipt)
+        assert (
+            artifacts.read(repo.get_artifact(run_id, receipt_digest))
+            == original_receipt
+        )
+        failed = repo.get_results_for_attempt(run_id, member.attempt_id)
+    assert len(failed) == 2
+    for row in failed:
+        assert isinstance(row, RubricResult)
+        assert (row.run_id, row.request_uid, row.attempt_id, row.item_id) == (
+            run_id,
+            member.request_uid,
+            member.attempt_id,
+            "001",
+        )
+        assert (row.status, row.error_kind, row.primary_score) == (
+            "errored",
+            "provider_error",
+            None,
+        )
+    assert (cursor["source_id"], cursor["position"]) == (source, 1)
+    assert cursor["prefix_sha256"] == semantic_digest(
+        "batch-result-prefix-step-v1",
+        [semantic_digest("anthropic-batch-prefix-v1", [source]), 0, digest],
+    )
+
+    with installed(Service(service.path)):
+        assert resume_batch(run_id, store=store).outcome == "ok"
+    assert export_batch_provenance(run_id, store=store).schema_version == 3
+    assert reference.read_bytes() == original_receipt
+    assert records(tmp_path, _SOURCE_CURSORS)[0] == cursor
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert repo.get_results_for_attempt(run_id, member.attempt_id) == failed
+    assert [event for event in service.events() if event[0] == "POST"] == [
+        ("POST", BATCH_PATH)
+    ]
+    needles = (
+        message.encode(),
+        private_id.encode(),
+        wire,
+        b"synthetic-unknown-error-type",
+    )
+    assert_private(tmp_path, extra=needles)
+    assert not any(needle in caplog.text.encode() for needle in needles)
 
 
 @pytest.mark.parametrize(
