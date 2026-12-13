@@ -41,8 +41,8 @@ trustworthiness of the executable requires separate evidence.
 
 ## Grouped Decisions bound preparation v1
 
-For a sealed grouped V4 Decisions rubric, explicit single-question OpenAI or
-Gemini V4 rubric, or grouped OpenAI or Gemini V4 comparative preparation, CLI envelope 1 contains
+For sealed V4 preparation of an eligible Decisions rubric, grouped OpenAI or
+Gemini comparative run, or independent Jev comparative run, CLI envelope 1 contains
 the caller's `run_id`, the resolved
 `artifacts.store`, and
 `data.preparation` with `preparation_version: 1` and
@@ -52,9 +52,10 @@ comparative runs it matches the occurrence bundle's `source_manifest_sha256`.
 Run status and submission certainty use their existing fields and semantics.
 For OpenAI rubric scoring in either grouping mode, start and resume can use the
 registry seal directly. If the caller supplies an expected seal to start, it
-must match the original. For Gemini rubric and grouped comparative scoring,
-the caller must supply the original seal to `runs start` for execution and recovery.
-The V11 manifest, registry attempt identities and physical receipts use their
+must match the original. For Gemini rubric and grouped comparative scoring
+and Jev rubric and independent comparative scoring, the caller must supply
+the original seal to `runs start` for execution and recovery.
+The V10 and V11 manifests, registry attempt identities and physical receipts use their
 existing encodings.
 
 Executable Decisions manifests 8–11 support an optional commitment to the resolved store path,
@@ -487,6 +488,20 @@ without reading SQLite. The existing 16 KiB receipt and 1 MiB per metadata file
 limits apply. Each companion and the canonical JSONL file is capped at 16 MiB for
 the handoff. Resolve descriptors relative to the directory three levels up
 from `artifacts.handoff` and verify the same bytes the consumer parses.
+
+For bound V10 `typesafe/systemone` `jev-1.14.0` Choice, the same V2 receipt
+identifies an in-store settled cut with V5 provenance and physical rows V3.
+Each occurrence has exactly one original named question, terminal canonical
+result and physical attempt. Publication checks the ordered initial commitments
+and their response or definitive rejection links. Reopen also verifies the
+saved preparation identity, occurrence, result and physical usage links.
+A supplied numeric confidence of zero passes the confidence check and
+is retained as zero on an otherwise valid result. Omitted or null confidence
+leaves the canonical result `invalid` with `invalid_output` and null winner,
+probabilities and confidence. For an otherwise valid response, the question
+row's `answer.choice_evidence` records the supplied winner, presentation-ordered
+probabilities and whether confidence was omitted or null. Usage remains on the
+physical row even when the answer is invalid.
 
 For a separate grouped comparative publication, that directory is the explicit
 destination. It holds the same V2 receipt and V5 files, canonical results and

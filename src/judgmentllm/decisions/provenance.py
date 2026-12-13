@@ -932,7 +932,7 @@ def _question_rows(
     )
     bound_jev = (
         isinstance(manifest, ExecutableRunManifestV10)
-        and manifest.requires_bound_rubric_seal
+        and manifest.requires_bound_seal
         and isinstance(physical, PhysicalProvenanceV3)
     )
     if results:

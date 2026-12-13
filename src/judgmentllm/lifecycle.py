@@ -1420,7 +1420,7 @@ def prepare_grouped_decisions(
     preparation_identity: str | None = None,
     expected_binding: DecisionsPreparationBindingV1 | None = None,
 ) -> RunStatus:
-    """Seal an eligible V4 Decisions rubric or grouped comparative run locally."""
+    """Seal an eligible V4 Decisions rubric or comparative run locally."""
     from judgmentllm.preparation.decisions import (
         PreparationBindingMismatch,
         prepare_decisions_run,

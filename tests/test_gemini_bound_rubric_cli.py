@@ -31,7 +31,11 @@ RUN = ("--run", "001")
 
 
 def handoff_files(
-    reply: dict[str, Any], *, handoff_version: int = 3, physical_version: int = 4
+    reply: dict[str, Any],
+    *,
+    handoff_version: int = 3,
+    physical_version: int = 4,
+    provenance_version: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Path]]:
     path = Path(reply["artifacts"]["handoff"])
     raw = path.read_bytes()
@@ -52,11 +56,10 @@ def handoff_files(
         return target
 
     manifest = json.loads(verified(receipt["provenance_manifest"]).read_bytes())
-    assert (
-        manifest["provenance_manifest_version"]
-        == manifest["physical_row_version"]
-        == physical_version
+    assert manifest["provenance_manifest_version"] == (
+        physical_version if provenance_version is None else provenance_version
     )
+    assert manifest["physical_row_version"] == physical_version
     assert manifest["question_row_version"] == 1
     for field in (
         "run_id",

@@ -746,19 +746,16 @@ def prepare_decisions_run(
                 raise PreparationBindingMismatch("provider or endpoint differs")
             _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
         if bound_start:
-            explicit_single_rubric = (
-                spec.task_kind == "rubric"
-                and route
-                in {("openai", "decisions"), TYPESAFE_ROUTE, GEMINI_DECISIONS_ROUTE}
-                and "request_grouping" in spec.execution.model_fields_set
-            )
-            if origin is None or (
-                spec.execution.request_grouping.mode == "single"
-                and not explicit_single_rubric
-            ):
+            single = spec.execution.request_grouping.mode == "single"
+            explicit_single = (
+                route == TYPESAFE_ROUTE
+                or spec.task_kind == "rubric"
+                and route in {("openai", "decisions"), GEMINI_DECISIONS_ROUTE}
+            ) and "request_grouping" in spec.execution.model_fields_set
+            if origin is None or (single and not explicit_single):
                 raise PreparationError(
                     "bound preparation requires a configuration file with auto grouping "
-                    "or explicit single grouping for a supported production Decisions rubric"
+                    "or explicit single grouping for a supported Decisions route"
                 )
             if spec.task_kind == "rubric":
                 if preparation_identity is None and route != ("openai", "decisions"):
@@ -767,17 +764,22 @@ def prepare_decisions_run(
                     )
             else:
                 if (
-                    route not in {("openai", "decisions"), GEMINI_DECISIONS_ROUTE}
+                    (single and route != TYPESAFE_ROUTE)
+                    or (
+                        not single
+                        and route
+                        not in {("openai", "decisions"), GEMINI_DECISIONS_ROUTE}
+                    )
                     or spec.pair_presentations is None
                     or spec.execution.mode != "live"
                 ):
                     raise PreparationError(
-                        "bound comparative start requires grouped live OpenAI or "
-                        "Gemini Decisions with explicit pair presentations"
+                        "bound comparative start requires live Decisions with explicit "
+                        "pair presentations and grouping supported by the provider"
                     )
-                if route == GEMINI_DECISIONS_ROUTE and preparation_identity is None:
+                if route != ("openai", "decisions") and preparation_identity is None:
                     raise PreparationError(
-                        "bound Gemini comparative preparation requires a saved identity"
+                        "bound comparative preparation requires a saved identity"
                     )
         if route in {("openai", "decisions"), TYPESAFE_ROUTE, GEMINI_DECISIONS_ROUTE}:
             if route == GEMINI_DECISIONS_ROUTE:

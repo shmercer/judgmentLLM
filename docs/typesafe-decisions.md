@@ -105,3 +105,11 @@ For direct rubric runs, use `runs prepare-identity`, `runs prepare` and
 settled cut for credential-free consumers.
 [Bound CLI lifecycle](cli-spec.md#typesafe-jev-bound-rubric-start-and-recovery) ·
 [Jev rubric handoff](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)
+
+Bound comparative runs use the same commands with an explicit pair-presentation
+source, `request_grouping.mode: single` and `execution.mode: live`. The caller
+saves the preparation identity and starts with its proven seal. A settled run
+publishes an in-store comparative V2 handoff with V5 provenance, including
+physical rows V3 and the ordered occurrence crosswalk. Recovery and the
+published cut keep the original physical attempt and usage for each forced
+choice. [Bound comparative lifecycle](cli-spec.md#typesafe-jev-bound-comparative-start-and-recovery)
