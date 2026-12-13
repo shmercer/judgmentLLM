@@ -162,10 +162,24 @@ present File, the collector marks the exhausted cursor's owned registration
 after reading the declared bytes through EOF and confirming the File metadata
 again. Release checks that registration at the named cut and rebuilds the
 screened prefix from the original member receipts. Historical exhausted
-cursors without the collector mark leave demand held. Named operation and
-member receipts use bounded regular-file reads. The named audit must verify
-against the original store and cover the current fact and result watermarks
-before the claim transaction commits.
+cursors without the collector mark leave demand held. The named audit must
+verify against the original store and cover the current fact and result
+watermarks before the claim transaction commits.
+
+The owned proof reads use the guarded Batch readers throughout the claim:
+
+- Plan verification reads the sealed manifest, shard and member receipts,
+  and the exact framed input through bounded readers. The named audit uses
+  the existing verified registry snapshot and guarded companion streams.
+- Release verifies the retained intents and operation facts, named upload,
+  create and member receipts, terminal Job and pinned status, readiness,
+  admission, absence, File bindings, and cursors. Source settlement uses the
+  already verified intent and create receipt.
+- The claim transaction uses bounded reads for named stop and surviving
+  upload receipts, the File-binding reread and existing claim. It registers
+  the identity returned by the bounded artifact publisher. Registry order,
+  member outcomes, and claim watermarks come from SQLite. Checks for an
+  orphan upload object require only file existence and never open it.
 
 One owned artifact records the release and the next reservation together.
 After a process exit, a new owner can reuse that exact claim while the next

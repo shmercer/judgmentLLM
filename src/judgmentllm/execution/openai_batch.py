@@ -54,7 +54,12 @@ from judgmentllm.persistence.models import (
     SubmissionRecord,
 )
 from judgmentllm.persistence.native_batch import fact as durable_fact
-from judgmentllm.persistence.native_batch import latest, put, read_reference
+from judgmentllm.persistence.native_batch import (
+    latest,
+    put,
+    read_reference,
+    read_registered_metadata,
+)
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.planning import CapabilityProfile, stable_id
 from judgmentllm.preparation import open_prepared_run
@@ -889,7 +894,9 @@ class OpenAIBatchSession(BatchSession):
                 considered(cut)
         return None
 
-    def cursor(self, source: str) -> BatchCursorV1 | None:
+    def cursor(
+        self, source: str, *, bounded_reads: bool = False
+    ) -> BatchCursorV1 | None:
         return latest(
             self.repository,
             self.run_id,
@@ -897,6 +904,7 @@ class OpenAIBatchSession(BatchSession):
             source,
             BatchCursorV1,
             require_retained=True,
+            bounded_reads=bounded_reads,
         )
 
     def _withheld_result_digest(self, source_id: str, position: int) -> str:
@@ -1019,7 +1027,15 @@ class OpenAIBatchSession(BatchSession):
         self.verify_role(ready, pinned, status, ready.shard_id, ready.role)
         return submission, receipt, pinned
 
-    def read_pinned_status(self, ready: OpenAIBatchReadyV1) -> OpenAIBatchStatusV1:
+    def read_pinned_status(
+        self, ready: OpenAIBatchReadyV1, *, bounded_reads: bool = False
+    ) -> OpenAIBatchStatusV1:
+        if bounded_reads:
+            return OpenAIBatchStatusV1.model_validate_json(
+                read_registered_metadata(
+                    self.repository, self.run_id, ready.status_sha256
+                )
+            )
         artifact = self.repository.get_artifact(self.run_id, ready.status_sha256)
         return OpenAIBatchStatusV1.model_validate_json(self.store.read(artifact))
 
@@ -1053,7 +1069,12 @@ class OpenAIBatchSession(BatchSession):
             raise IntegrityError("ready source terminal association changed")
 
     def projected_role(
-        self, shard_id: str, status: OpenAIBatchStatusV1, role: OpenAIBatchRole
+        self,
+        shard_id: str,
+        status: OpenAIBatchStatusV1,
+        role: OpenAIBatchRole,
+        *,
+        bounded_reads: bool = False,
     ) -> tuple[OpenAIBatchReadyV1, OpenAIBatchStatusV1] | None:
         source = source_id(self.manifest_sha256, shard_id, status.submission_id, role)
         ready = latest(
@@ -1063,14 +1084,17 @@ class OpenAIBatchSession(BatchSession):
             "openai-ready:" + source,
             OpenAIBatchReadyV1,
             require_retained=self.budget.waiting,
+            bounded_reads=bounded_reads,
         )
         if ready is None:
             return None
-        pinned = self.read_pinned_status(ready)
+        pinned = self.read_pinned_status(ready, bounded_reads=bounded_reads)
         self.verify_role(ready, pinned, status, shard_id, role)
         return ready, pinned
 
-    def status_fact(self, submission_id: str) -> OpenAIBatchStatusV1 | None:
+    def status_fact(
+        self, submission_id: str, *, bounded_reads: bool = False
+    ) -> OpenAIBatchStatusV1 | None:
         return latest(
             self.repository,
             self.run_id,
@@ -1078,6 +1102,7 @@ class OpenAIBatchSession(BatchSession):
             submission_id,
             OpenAIBatchStatusV1,
             require_retained=self.budget.waiting,
+            bounded_reads=bounded_reads,
         )
 
     def job_status(self, submission_id: str) -> OpenAIBatchStatusV1 | None:
@@ -1115,6 +1140,19 @@ class OpenAIBatchSession(BatchSession):
     ) -> Literal["ready", "pending", "settled", "failed"]:
         assert isinstance(status, OpenAIBatchStatusV1)
         intent, receipt = self.intent_for(submission)
+        return self.source_settlement(shard, submission, status, intent, receipt)
+
+    def source_settlement(
+        self,
+        shard: BatchShardV1,
+        submission: SubmissionRecord,
+        status: OpenAIBatchStatusV1,
+        intent: BatchOperationIntentV1,
+        receipt: BatchOperationReceiptV1,
+        *,
+        bounded_reads: bool = False,
+    ) -> Literal["ready", "pending", "settled", "failed"]:
+        """Verify source evidence against an already verified original create."""
         if (
             status.submission_id,
             status.remote_id,
@@ -1140,12 +1178,15 @@ class OpenAIBatchSession(BatchSession):
                 "openai-admission:" + source,
                 OpenAIBatchAdmissionV1,
                 require_retained=True,
+                bounded_reads=bounded_reads,
             )
             if admission is not None and admission.code in _TERMINAL_ERRORS:
                 if (admission.run_id, admission.source_id) != (self.run_id, source):
                     raise IntegrityError("failed source differs from its accepted job")
                 return "failed"
-            prior = self.projected_role(shard.shard_id, status, role)
+            prior = self.projected_role(
+                shard.shard_id, status, role, bounded_reads=bounded_reads
+            )
             if not status.knows_role(role):
                 unknown = True
                 continue
@@ -1154,7 +1195,7 @@ class OpenAIBatchSession(BatchSession):
                 continue
             ready, pinned = prior
             file_id = pinned.file_for(role)
-            cursor = self.cursor(source)
+            cursor = self.cursor(source, bounded_reads=bounded_reads)
             absent = latest(
                 self.repository,
                 self.run_id,
@@ -1162,13 +1203,16 @@ class OpenAIBatchSession(BatchSession):
                 "openai-absent:" + source,
                 OpenAIBatchAbsentV1,
                 require_retained=True,
+                bounded_reads=bounded_reads,
             )
             if file_id is None:
                 if absent is None or absent.ready != ready or cursor is not None:
                     raise IntegrityError("absent source differs from its accepted job")
                 continue
             if absent is not None:
-                old_status = self.read_pinned_status(absent.ready)
+                old_status = self.read_pinned_status(
+                    absent.ready, bounded_reads=bounded_reads
+                )
                 self.verify_role(absent.ready, old_status, status, shard.shard_id, role)
                 if old_status.knows_role(role):
                     raise IntegrityError("absent source differs from its accepted job")
@@ -1187,6 +1231,7 @@ class OpenAIBatchSession(BatchSession):
                         "openai-binding:" + source,
                         OpenAIBatchSourceBindingV1,
                         require_retained=True,
+                        bounded_reads=bounded_reads,
                     )
                     if (
                         binding is None

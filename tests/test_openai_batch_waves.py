@@ -39,6 +39,7 @@ from judgmentllm.batch_models import (
     OpenAIBatchShardV1,
 )
 from judgmentllm.config import RunSpecification, load_run_spec
+from judgmentllm.execution import _openai_batch_wave
 from judgmentllm.execution._openai_batch_admission import (
     _original_create_receipt,
     _sender_intents,
@@ -300,6 +301,7 @@ def _advance(
     fault: str | None = None,
     bundle_id: str | None = None,
     release_only: bool = False,
+    replace_file_binding: bool = False,
 ) -> Any:
     return child(
         root,
@@ -308,11 +310,52 @@ def _advance(
             "max_result_rows": rows,
             "release_bundle_id": bundle_id,
             "release_only": release_only,
+            "replace_file_binding": replace_file_binding,
         },
         small_shards=2,
         fault=fault,
         timeout=30,
     )
+
+
+def replace_verified_file_binding(patch: pytest.MonkeyPatch) -> None:
+    original_verify = _openai_batch_wave._verify_release
+    original_claim = reserve_openai_followup_wave
+    original_open = Path.open
+
+    def swap_after_proof(session: OpenAIBatchSession, *args: Any, **kwargs: Any) -> Any:
+        proof = original_verify(session, *args, **kwargs)
+        repository = session.repository
+        (digest,) = repository.connection.execute(
+            "SELECT receipt_sha256 FROM batch_facts WHERE run_id=? AND kind='cursor' "
+            "AND entity_id=?",
+            (_RUN, "openai-binding:" + proof[1][0].source_id),
+        ).fetchone()
+        identity = repository.get_registered_artifact(_RUN, digest)
+        assert identity.relative_path is not None
+        path = repository.run_directory(_RUN) / identity.relative_path
+        path.unlink()
+        path.mkdir()
+        return proof
+
+    def check_retained_opens(
+        session: OpenAIBatchSession, *args: Any, **kwargs: Any
+    ) -> Any:
+        def reject_unguarded_read(
+            path: Path, mode: str = "r", *args: Any, **kwargs: Any
+        ) -> Any:
+            if "r" in mode and path.is_relative_to(session.root):
+                raise AssertionError(
+                    "release opened retained proof without the descriptor guard"
+                )
+            return original_open(path, mode, *args, **kwargs)
+
+        with patch.context() as inside:
+            inside.setattr(Path, "open", reject_unguarded_read)
+            inside.setattr(_openai_batch_wave, "_verify_release", swap_after_proof)
+            return original_claim(session, *args, **kwargs)
+
+    patch.setitem(globals(), "reserve_openai_followup_wave", check_retained_opens)
 
 
 def _first_wave(root: Path) -> None:
@@ -669,3 +712,23 @@ def test_openai_wave_guards_damaged_named_receipts(
     assert service.events() == traffic
     with ReadOnlyRepository(store) as repository:
         assert read_openai_followup_wave(repository, _RUN) is None
+
+
+@pytest.mark.serial
+def test_openai_wave_guards_binding_replaced_after_proof(tmp_path: Path) -> None:
+    store, service = _case(tmp_path)
+    _first_wave(tmp_path)
+    _advance(tmp_path, fault="after_openai_batch_eof")
+    report = native_batch.export_batch_provenance(_RUN, store=store)
+    traffic = service.events()
+    assert _advance(
+        tmp_path,
+        bundle_id=report.manifest.bundle_id,
+        release_only=True,
+        replace_file_binding=True,
+    ) == {"rejected": "retained input must be a regular file"}
+    assert service.events() == traffic
+    with ReadOnlyRepository(store) as repository:
+        assert read_openai_followup_wave(repository, _RUN) is None
+        assert read_initial_wave_reservation(repository, _RUN) is not None
+        assert repository.get_owner(_RUN) is None

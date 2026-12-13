@@ -233,6 +233,7 @@ def _verify_release(
         shard,
         rows[0][2],
         [(row[0], row[1]) for row in rows],
+        bounded_reads=True,
     )
     for intent in intents:
         logical = semantic_digest(
@@ -244,7 +245,9 @@ def _verify_release(
             semantic_digest("batch-operation-instance-v1", [logical, 1]),
         ):
             raise IntegrityError("OpenAI Batch release operation identity differs")
-    receipt = _original_create_receipt(session, shard, intents, allow_missing=True)
+    receipt = _original_create_receipt(
+        session, shard, intents, allow_missing=True, bounded_reads=True
+    )
     submission = session.accepted_submission(shard.shard_id)
     if (
         receipt is None
@@ -259,12 +262,17 @@ def _verify_release(
         audit.cut.fact_high_water_mark,
         (receipt.instance_id, receipt_sha256),
     )
-    status = session.wait_status(submission)
+    # Ready/EOF evidence requires a projected terminal status. Reuse the
+    # original intent and receipt verified above for all source checks.
+    status = session.status_fact(submission.submission_id, bounded_reads=True)
     if (
         status is None
         or status.state != "completed"
         or status.provider_state != "completed"
-        or session.wait_sources(shard, submission, status) != "settled"
+        or session.source_settlement(
+            shard, submission, status, intents[-1], receipt, bounded_reads=True
+        )
+        != "settled"
     ):
         raise IntegrityError(
             "OpenAI Batch release requires a completed job and settled sources"
@@ -272,11 +280,12 @@ def _verify_release(
     output = source_id(
         session.manifest_sha256, shard.shard_id, submission.submission_id, "output"
     )
-    output_eof = session.cursor(output)
+    output_eof = session.cursor(output, bounded_reads=True)
     error_eof = session.cursor(
         source_id(
             session.manifest_sha256, shard.shard_id, submission.submission_id, "error"
-        )
+        ),
+        bounded_reads=True,
     )
     if (
         output_eof is None
@@ -337,6 +346,7 @@ def _require_collector_eof(
         "openai-binding:" + cursor.source_id,
         OpenAIBatchSourceBindingV1,
         require_retained=True,
+        bounded_reads=True,
     )
     digest = bytes_digest(canonical_bytes(cursor))
     if (
@@ -469,6 +479,9 @@ def reserve_openai_followup_wave(
     raw = canonical_bytes(claim)
     if len(raw) > BATCH_METADATA_MAX_BYTES:
         raise IntegrityError("OpenAI Batch follow-up claim exceeds its metadata bound")
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
 
     # The OS owner spans the audit read, the release/claim transaction and
     # the caller's subsequent intent. Recheck mutable registry frontiers
@@ -503,7 +516,9 @@ def reserve_openai_followup_wave(
                 "OpenAI Batch follow-up disagrees with its registered claim"
             )
         if current is None:
-            repository.register_artifact(run_id, session.store.put(raw, _MEDIA))
+            repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
+                run_id, store.put(raw, _MEDIA)
+            )
     if current is None:
         session.checkpoint("after_openai_followup_claim", target.shard_id)
     return target

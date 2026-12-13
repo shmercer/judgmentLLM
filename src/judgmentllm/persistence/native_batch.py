@@ -61,6 +61,17 @@ def register(repository: Repository, run_id: str, identity: ArtifactIdentity) ->
 BATCH_METADATA_MAX_BYTES = 4_194_304
 
 
+def read_registered_metadata(repository: Repository, run_id: str, digest: str) -> bytes:
+    """Read a retained Batch record through the guarded metadata boundary."""
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
+    return store.read(
+        repository.get_registered_artifact(run_id, digest),
+        max_bytes=BATCH_METADATA_MAX_BYTES,
+    )
+
+
 def read_reference(
     repository: Repository,
     run_id: str,
@@ -165,6 +176,7 @@ def latest(
     model: type[T],
     *,
     require_retained: bool = False,
+    bounded_reads: bool = False,
 ) -> T | None:
     row = repository.connection.execute(
         "SELECT record_json,receipt_sha256 FROM batch_facts WHERE run_id=? AND kind=? AND entity_id=? ORDER BY fact_seq DESC LIMIT 1",
@@ -173,8 +185,13 @@ def latest(
     if row is None:
         return None
     result = model.model_validate_json(row[0])
-    if bytes_digest(canonical_bytes(result)) != row[1]:
+    raw = canonical_bytes(result)
+    if bytes_digest(raw) != row[1]:
         raise IntegrityError("batch fact identity conflicts")
+    if bounded_reads:
+        if read_registered_metadata(repository, run_id, row[1]) != raw:
+            raise IntegrityError("retained Batch fact differs from its projection")
+        return result
     retained = ArtifactStore(repository.run_directory(run_id), create=False).verify(
         repository.get_artifact(run_id, row[1])
     )

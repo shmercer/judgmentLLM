@@ -14,7 +14,7 @@ from judgmentllm._batch_wave_policy import (
 from judgmentllm.batch_job_plan import (
     BatchJobPlanV2,
     BatchPlannedJobV2,
-    plan_batch_jobs,
+    _plan_batch_jobs,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.batch_models import BatchStopV1
 from judgmentllm.evidence._base import EvidenceModel
@@ -93,6 +93,8 @@ def verify_owned_wave_plan(
     ownership: ExecutorOwnership, plan: BatchJobPlanV2
 ) -> BatchJobPlanV2:
     """Recheck the saved plan while the executor holds the original run."""
+    from judgmentllm.native_batch import _batch_verification_scratch  # pyright: ignore[reportPrivateUsage]
+
     ownership._require_owner()  # pyright: ignore[reportPrivateUsage]
     owner = ownership.owner
     run_id = ownership.run_id
@@ -106,14 +108,15 @@ def verify_owned_wave_plan(
 
     # Verify the saved plan against the actual prepared member bytes while the
     # run is owned. Keep these reads outside the short SQLite write transaction.
-    verified = plan_batch_jobs(
+    verified = _plan_batch_jobs(
         run_id,
-        store=repository.root,
-        targets=plan.targets,
-        available_queue=plan.queue.available if plan.queue is not None else None,
-        schema_version=2,
+        repository.root,
+        plan.targets,
+        plan.queue.available if plan.queue is not None else None,
+        2,
+        scratch_directory=_batch_verification_scratch(repository.root),
     )
-    if verified != plan:
+    if not isinstance(verified, BatchJobPlanV2) or verified != plan:
         raise IntegrityError("Batch reservation plan differs from sealed preparation")
     return verified
 
@@ -193,5 +196,5 @@ def reserve_initial_wave(
         store = ArtifactStore(
             repository.run_directory(run_id), create=False, bounded_reads=True
         )
-        repository.register_artifact(run_id, store.put(raw, _MEDIA_TYPE))
+        repository._register_artifact(run_id, store.put(raw, _MEDIA_TYPE))  # pyright: ignore[reportPrivateUsage]
     return reservation
