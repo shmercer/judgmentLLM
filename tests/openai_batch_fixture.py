@@ -233,7 +233,11 @@ if __name__ == "__main__":
     if action == "capacity-wave":
         import asyncio
 
-        from test_openai_batch_waves import fixture_pass, replace_verified_file_binding
+        from test_openai_batch_waves import (
+            fixture_pass,
+            replace_release_fact_with_hash_only,
+            replace_verified_file_binding,
+        )
 
         from judgmentllm.persistence.models import IntegrityError
 
@@ -242,6 +246,8 @@ if __name__ == "__main__":
         release_only = controls.pop("release_only", False)
         if controls.pop("replace_file_binding", False):
             replace_verified_file_binding(patch)
+        if proof := controls.pop("hash_only_release_fact", None):
+            replace_release_fact_with_hash_only(patch, proof)
 
         if fault == "lost_followup_upload_ack":
             request = service.request

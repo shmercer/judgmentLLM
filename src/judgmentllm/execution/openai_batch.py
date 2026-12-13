@@ -1074,6 +1074,7 @@ class OpenAIBatchSession(BatchSession):
         status: OpenAIBatchStatusV1,
         role: OpenAIBatchRole,
         *,
+        require_retained: bool = False,
         bounded_reads: bool = False,
     ) -> tuple[OpenAIBatchReadyV1, OpenAIBatchStatusV1] | None:
         source = source_id(self.manifest_sha256, shard_id, status.submission_id, role)
@@ -1083,7 +1084,7 @@ class OpenAIBatchSession(BatchSession):
             "cursor",
             "openai-ready:" + source,
             OpenAIBatchReadyV1,
-            require_retained=self.budget.waiting,
+            require_retained=require_retained or self.budget.waiting,
             bounded_reads=bounded_reads,
         )
         if ready is None:
@@ -1093,7 +1094,11 @@ class OpenAIBatchSession(BatchSession):
         return ready, pinned
 
     def status_fact(
-        self, submission_id: str, *, bounded_reads: bool = False
+        self,
+        submission_id: str,
+        *,
+        require_retained: bool = False,
+        bounded_reads: bool = False,
     ) -> OpenAIBatchStatusV1 | None:
         return latest(
             self.repository,
@@ -1101,7 +1106,7 @@ class OpenAIBatchSession(BatchSession):
             "status",
             submission_id,
             OpenAIBatchStatusV1,
-            require_retained=self.budget.waiting,
+            require_retained=require_retained or self.budget.waiting,
             bounded_reads=bounded_reads,
         )
 
@@ -1150,6 +1155,7 @@ class OpenAIBatchSession(BatchSession):
         intent: BatchOperationIntentV1,
         receipt: BatchOperationReceiptV1,
         *,
+        require_retained: bool = False,
         bounded_reads: bool = False,
     ) -> Literal["ready", "pending", "settled", "failed"]:
         """Verify source evidence against an already verified original create."""
@@ -1185,7 +1191,11 @@ class OpenAIBatchSession(BatchSession):
                     raise IntegrityError("failed source differs from its accepted job")
                 return "failed"
             prior = self.projected_role(
-                shard.shard_id, status, role, bounded_reads=bounded_reads
+                shard.shard_id,
+                status,
+                role,
+                require_retained=require_retained,
+                bounded_reads=bounded_reads,
             )
             if not status.knows_role(role):
                 unknown = True

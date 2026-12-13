@@ -302,6 +302,7 @@ def _advance(
     bundle_id: str | None = None,
     release_only: bool = False,
     replace_file_binding: bool = False,
+    hash_only_release_fact: str | None = None,
 ) -> Any:
     return child(
         root,
@@ -311,6 +312,7 @@ def _advance(
             "release_bundle_id": bundle_id,
             "release_only": release_only,
             "replace_file_binding": replace_file_binding,
+            "hash_only_release_fact": hash_only_release_fact,
         },
         small_shards=2,
         fault=fault,
@@ -732,3 +734,64 @@ def test_openai_wave_guards_binding_replaced_after_proof(tmp_path: Path) -> None
         assert read_openai_followup_wave(repository, _RUN) is None
         assert read_initial_wave_reservation(repository, _RUN) is not None
         assert repository.get_owner(_RUN) is None
+
+
+def replace_release_fact_with_hash_only(patch: pytest.MonkeyPatch, proof: str) -> None:
+    assert proof in ("status", "ready")
+    original_verify = _openai_batch_wave._verify_release
+
+    def replace_after_audit(
+        session: OpenAIBatchSession, *args: Any, **kwargs: Any
+    ) -> Any:
+        assert not session.budget.waiting
+        repository = session.repository
+        (digest,) = repository.connection.execute(
+            "SELECT receipt_sha256 FROM batch_facts WHERE run_id=? AND kind=? "
+            "AND (?='status' OR entity_id LIKE 'openai-ready:%') "
+            "ORDER BY fact_seq DESC LIMIT 1",
+            (_RUN, "status" if proof == "status" else "cursor", proof),
+        ).fetchone()
+        identity = repository.get_registered_artifact(_RUN, digest)
+        assert identity.relative_path is not None
+        # Only the disposable fixture registry changes, after its audit has
+        # been verified. Preserve the digest, size and all sequence frontiers.
+        with repository.transaction():
+            (trigger,) = repository.connection.execute(
+                "SELECT sql FROM sqlite_schema WHERE name='artifacts_no_update'"
+            ).fetchone()
+            repository.connection.execute("DROP TRIGGER artifacts_no_update")
+            repository.connection.execute(
+                "UPDATE artifacts SET relative_path=NULL WHERE run_id=? AND sha256=?",
+                (_RUN, digest),
+            )
+            repository.connection.execute(trigger)
+        (repository.run_directory(_RUN) / identity.relative_path).unlink()
+        return original_verify(session, *args, **kwargs)
+
+    patch.setattr(_openai_batch_wave, "_verify_release", replace_after_audit)
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize("proof", ["status", "ready"])
+def test_openai_wave_requires_retained_facts_after_audit(
+    tmp_path: Path, proof: str
+) -> None:
+    store, service = _case(tmp_path)
+    _first_wave(tmp_path)
+    _advance(tmp_path, fault="after_openai_batch_eof")
+    report = native_batch.export_batch_provenance(_RUN, store=store)
+    traffic = service.events()
+    assert _advance(
+        tmp_path, bundle_id=report.manifest.bundle_id, hash_only_release_fact=proof
+    ) == {"rejected": "batch fact requires a retained artifact"}
+    assert service.events() == traffic
+    with ReadOnlyRepository(store) as repository:
+        assert read_initial_wave_reservation(repository, _RUN) is not None
+        assert read_openai_followup_wave(repository, _RUN) is None
+        assert repository.get_owner(_RUN) is None
+        assert (
+            repository.connection.execute(
+                "SELECT count(*) FROM batch_operations WHERE run_id=?", (_RUN,)
+            ).fetchone()[0]
+            == 2
+        )

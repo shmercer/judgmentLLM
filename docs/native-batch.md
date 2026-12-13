@@ -173,8 +173,9 @@ The owned proof reads use the guarded Batch readers throughout the claim:
   the existing verified registry snapshot and guarded companion streams.
 - Release verifies the retained intents and operation facts, named upload,
   create and member receipts, terminal Job and pinned status, readiness,
-  admission, absence, File bindings, and cursors. Source settlement uses the
-  already verified intent and create receipt.
+  admission, absence, File bindings, and cursors. Release rereads require
+  retained terminal Job and readiness facts even outside wait mode. Source
+  settlement uses the already verified intent and create receipt.
 - The claim transaction uses bounded reads for named stop and surviving
   upload receipts, the File-binding reread and existing claim. It registers
   the identity returned by the bounded artifact publisher. Registry order,

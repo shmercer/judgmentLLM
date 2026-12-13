@@ -264,13 +264,21 @@ def _verify_release(
     )
     # Ready/EOF evidence requires a projected terminal status. Reuse the
     # original intent and receipt verified above for all source checks.
-    status = session.status_fact(submission.submission_id, bounded_reads=True)
+    status = session.status_fact(
+        submission.submission_id, require_retained=True, bounded_reads=True
+    )
     if (
         status is None
         or status.state != "completed"
         or status.provider_state != "completed"
         or session.source_settlement(
-            shard, submission, status, intents[-1], receipt, bounded_reads=True
+            shard,
+            submission,
+            status,
+            intents[-1],
+            receipt,
+            require_retained=True,
+            bounded_reads=True,
         )
         != "settled"
     ):
