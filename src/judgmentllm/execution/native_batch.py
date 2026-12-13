@@ -1390,7 +1390,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                         canonical_bytes(receipt).decode(),
                     ),
                 )
-                self.repository.record_observation(
+                self._record_member_observation(
                     ObservationRecord(
                         run_id=self.run_id,
                         observation_id=observation_id,
@@ -1399,7 +1399,10 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                         observation_key=receipt.observation_key,
                         kind=receipt.kind,
                         raw_sha256=receipt.retained.sha256,
-                    )
+                    ),
+                    receipt,
+                    response,
+                    fresh_receipt=prior is None,
                 )
                 self.repository.transition(
                     "attempt", self.run_id, member.attempt_id, "response_saved"
@@ -1442,6 +1445,16 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 settle()
         self.checkpoint("after_batch_member_results", member.member_key)
         return safe_sha
+
+    def _record_member_observation(
+        self,
+        observation: ObservationRecord,
+        receipt: BatchMemberReceiptV1,
+        response: ProviderResponse,
+        *,
+        fresh_receipt: bool,
+    ) -> None:
+        self.repository.record_observation(observation)
 
     def build_member_receipt(
         self, response: ProviderResponse, **fields: Any

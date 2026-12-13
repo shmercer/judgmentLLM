@@ -1,0 +1,320 @@
+"""Offline collector checks for private member failure bindings."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_anthropic_batch import (
+    _SOURCE_CURSORS,  # pyright: ignore[reportPrivateUsage]
+    assert_private,
+    child,
+    member_receipts,
+    ready,
+    records,
+)
+
+from judgmentllm import collect_batch, export_batch_provenance, poll_batch, resume_batch
+from judgmentllm.anthropic_batch_transport import BATCH_PATH
+from judgmentllm.batch_models import (
+    AnthropicBatchMemberReceiptV1,
+    BatchControlOptionsV1,
+)
+from judgmentllm.execution import _anthropic_batch_failure as failure
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.hashing import canonical_bytes
+from judgmentllm.persistence.ownership import ExecutorOwnership
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.results import RubricResult
+from scripts.anthropic_batch_fixture import Service, installed
+
+_RUN = "001"
+_PRIVATE_MESSAGE = b"synthetic-private-batch-error"
+_PRIVATE_ID = b"req_synthetic_private_member"
+_UNKNOWN = "synthetic-uncategorized-type"
+_ONE_ROW = BatchControlOptionsV1(max_result_rows=1)
+
+
+def _wire(service: Service, error_type: str | None) -> bytes:
+    member = json.loads(service.body())["requests"][0]["custom_id"]
+    error = {"message": _PRIVATE_MESSAGE.decode()}
+    if error_type is not None:
+        error["type"] = error_type
+    return canonical_bytes(
+        {
+            "custom_id": member,
+            "result": {
+                "type": "errored",
+                "error": {
+                    "type": "error",
+                    "error": error,
+                    "request_id": _PRIVATE_ID.decode(),
+                },
+            },
+        }
+    )
+
+
+def _ready(root: Path, capture: str = "full") -> Service:
+    service = ready(root, capture=capture, poll=False)
+    service.set("first_result", "errored")
+    service.set("swap", True)
+    with installed(service):
+        assert poll_batch(_RUN, store=root / "store").outcome == "ok"
+    return service
+
+
+def _failed(repo: Repository) -> AnthropicBatchMemberReceiptV1:
+    (receipt,) = [
+        row for row in member_receipts(repo) if row.provider_result == "errored"
+    ]
+    return receipt
+
+
+def _private_artifacts(repo: Repository) -> set[str]:
+    artifacts = [
+        identity
+        for identity in repo.iter_artifacts(_RUN)
+        if identity.media_type
+        == "application/vnd.judgmentllm.anthropic-batch-member-failure+json"
+    ]
+    assert all(identity.relative_path is None for identity in artifacts)
+    return {identity.sha256 for identity in artifacts}
+
+
+def _assert_mixed_results(root: Path, service: Service, *wire: bytes) -> None:
+    with ReadOnlyRepository(root / "store", preserve_files=True) as repo:
+        rows = [row for row in repo.iter_results(_RUN) if isinstance(row, RubricResult)]
+        assert sorted((row.status, row.primary_score) for row in rows) == [
+            ("complete", 2),
+            ("complete", 2),
+            ("errored", None),
+            ("errored", None),
+        ]
+        receipts = {row.provider_result: row for row in member_receipts(repo)}
+        assert len(receipts) == 2
+        success = receipts["succeeded"].usage
+        failed = receipts["errored"].usage
+        assert (success.input_tokens, success.output_tokens) == (7, 3)
+        assert failed.input_tokens is failed.output_tokens is None
+        assert (
+            repo.connection.execute("SELECT count(*) FROM observations").fetchone()[0]
+            == 2
+        )
+        assert (
+            repo.connection.execute("SELECT count(*) FROM attempts").fetchone()[0] == 2
+        )
+    assert [path for method, path in service.events() if method == "POST"] == [
+        BATCH_PATH
+    ]
+    assert_private(
+        root, extra=(_PRIVATE_MESSAGE, _PRIVATE_ID, _UNKNOWN.encode(), *wire)
+    )
+
+
+@pytest.mark.parametrize(
+    ("capture", "fresh_type", "disputed"),
+    [
+        ("full", "invalid_request_error", False),
+        ("full", "api_error", True),
+        ("minimal", _UNKNOWN, True),
+        ("minimal", None, True),
+    ],
+    ids=["matches", "changed", "unknown", "absent"],
+)
+def test_fresh_prefix_compares_failure_without_changing_old_cut(
+    tmp_path: Path, capture: str, fresh_type: str | None, disputed: bool
+) -> None:
+    store = tmp_path / "store"
+    service = _ready(tmp_path, capture)
+    first = _wire(service, "invalid_request_error")
+    service.set("first_wire_row", first.decode())
+    with installed(service):
+        assert collect_batch(_RUN, store=store, options=_ONE_ROW).outcome == "partial"
+
+    old_cut = export_batch_provenance(_RUN, store=store)
+    old_manifest = Path(old_cut.manifest_path).read_bytes()
+    (cursor,) = records(tmp_path, _SOURCE_CURSORS)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        receipt = _failed(repo)
+        binding = failure.read_binding(repo, receipt)
+        assert binding is not None and binding.category == "invalid_request"
+        assert (
+            failure.read_binding(
+                repo,
+                receipt.model_copy(
+                    update={"source_position": receipt.source_position + 1}
+                ),
+            )
+            is None
+        )
+        initial = _private_artifacts(repo)
+        assert len(initial) == 1
+        artifacts = ArtifactStore(repo.run_directory(_RUN), create=False)
+        reference = artifacts.reference_path(f"batch/members/{receipt.member_key}.json")
+        immutable_receipt = reference.read_bytes()
+        assert immutable_receipt == canonical_bytes(receipt)
+        original_response = artifacts.verify(receipt.retained)
+        response_bytes = (
+            original_response.read_bytes() if original_response is not None else None
+        )
+
+    fresh = _wire(service, fresh_type)
+    service.set("first_wire_row", fresh.decode())
+    with installed(Service(service.path)):
+        if disputed:
+            # Reopen the stream again after the dispute and present the original
+            # category. It must remain withheld even when the later replay matches.
+            assert (
+                resume_batch(_RUN, store=store, options=_ONE_ROW).outcome == "partial"
+            )
+            service.set("first_wire_row", first.decode())
+        assert resume_batch(_RUN, store=store).outcome == "ok"
+    later_cut = export_batch_provenance(_RUN, store=store)
+    assert later_cut.manifest.bundle_id != old_cut.manifest.bundle_id
+    assert (
+        later_cut.manifest.cut.event_high_water_mark
+        > old_cut.manifest.cut.event_high_water_mark
+    )
+    assert (
+        export_batch_provenance(
+            _RUN, store=store, bundle_id=old_cut.manifest.bundle_id
+        ).manifest
+        == old_cut.manifest
+    )
+    assert Path(old_cut.manifest_path).read_bytes() == old_manifest
+    assert records(tmp_path, _SOURCE_CURSORS)[0] == cursor
+    assert reference.read_bytes() == immutable_receipt
+    if original_response is not None:
+        assert original_response.read_bytes() == response_bytes
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert _failed(repo) == receipt
+        binding = failure.read_binding(repo, receipt)
+        assert (binding.category if binding is not None else None) == (
+            None if disputed else "invalid_request"
+        )
+        assert initial <= _private_artifacts(repo)
+        assert len(_private_artifacts(repo)) == 1 + disputed
+    _assert_mixed_results(tmp_path, service, first, fresh)
+
+
+@pytest.mark.parametrize("fresh_type", ["api_error", "invalid_request_error"])
+def test_failed_duplicate_compares_category_in_same_stream(
+    tmp_path: Path, fresh_type: str
+) -> None:
+    store = tmp_path / "store"
+    service = _ready(tmp_path)
+    first = _wire(service, "api_error")
+    duplicate = _wire(service, fresh_type)
+    service.set("duplicate", True)
+    service.set("wire_overrides", {"0": first.decode(), "2": duplicate.decode()})
+    with installed(service):
+        assert collect_batch(_RUN, store=store).outcome == "ok"
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        receipt = _failed(repo)
+        matched = fresh_type == "api_error"
+        binding = failure.read_binding(repo, receipt)
+        assert (binding.category if binding is not None else None) == (
+            "server_error" if matched else None
+        )
+        assert len(_private_artifacts(repo)) == (1 if matched else 2)
+    _assert_mixed_results(tmp_path, service, first, duplicate)
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [None, _UNKNOWN, "invalid_request_error"],
+    ids=["absent", "unknown", "historical"],
+)
+def test_uncategorized_prefix_is_never_backfilled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type: str | None
+) -> None:
+    store = tmp_path / "store"
+    service = _ready(tmp_path)
+    first = _wire(service, error_type)
+    service.set("first_wire_row", first.decode())
+    with installed(service), monkeypatch.context() as historical:
+        if error_type == "invalid_request_error":
+            # The #229 writer commits the same receipt without a category artifact.
+            def generic(*_: object) -> None:
+                pass
+
+            historical.setattr(failure, "bind_initial", generic)
+        assert collect_batch(_RUN, store=store, options=_ONE_ROW).outcome == "partial"
+    fresh = _wire(service, "api_error")
+    service.set("first_wire_row", fresh.decode())
+    with installed(Service(service.path)):
+        assert resume_batch(_RUN, store=store).outcome == "ok"
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        receipt = _failed(repo)
+        assert failure.read_binding(repo, receipt) is None
+        assert not _private_artifacts(repo)
+    if error_type == "invalid_request_error":
+        # Even a correctly formed artifact registered under a later owner is
+        # outside the original observation's event window.
+        with Repository(store) as repo, ExecutorOwnership(repo, _RUN) as owner:
+            assert owner.owner is not None
+            with repo.execution_transaction(_RUN, owner.owner.token):
+                failure.bind_initial(repo, receipt, "invalid_request")
+            assert len(_private_artifacts(repo)) == 1
+            assert failure.read_binding(repo, receipt) is None
+    _assert_mixed_results(tmp_path, service, first, fresh)
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["rollback", "receipt-ahead"])
+def test_failure_binding_interruption_before_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    store = tmp_path / "store"
+    service = _ready(tmp_path)
+    raw = _wire(service, "invalid_request_error")
+    service.set("first_wire_row", raw.decode())
+    transition = Repository.transition
+
+    def interrupt_transaction(repo: Repository, *args: Any, **kwargs: Any) -> None:
+        if args[0] == "attempt" and args[3] == "response_saved":
+            assert len(_private_artifacts(repo)) == 1
+            assert len(member_receipts(repo)) == 1
+            with ReadOnlyRepository(store) as reader:
+                assert not _private_artifacts(reader)
+                assert not member_receipts(reader)
+                assert (
+                    reader.connection.execute(
+                        "SELECT count(*) FROM observations"
+                    ).fetchone()[0]
+                    == 0
+                )
+            raise RuntimeError("synthetic interruption in observation transaction")
+        transition(repo, *args, **kwargs)
+
+    if committed:
+        stopped = child(tmp_path, "collect", "after_batch_member_observation")
+        assert stopped.returncode == 77, stopped.stderr
+    else:
+        with installed(service), monkeypatch.context() as fault:
+            fault.setattr(Repository, "transition", interrupt_transaction)
+            with pytest.raises(
+                LifecycleError, match="lifecycle operation could not be completed"
+            ):
+                collect_batch(_RUN, store=store)
+    assert not records(tmp_path, _SOURCE_CURSORS)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert (
+            len(member_receipts(repo))
+            == len(_private_artifacts(repo))
+            == int(committed)
+        )
+        assert (
+            len(list((repo.run_directory(_RUN) / "batch" / "members").glob("*.json")))
+            == 1
+        )
+
+    changed = _wire(service, "api_error")
+    service.set("first_wire_row", changed.decode())
+    with installed(Service(service.path)):
+        assert resume_batch(_RUN, store=store).outcome == "ok"
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert failure.read_binding(repo, _failed(repo)) is None
+        assert len(_private_artifacts(repo)) == (2 if committed else 0)
+    _assert_mixed_results(tmp_path, service, raw, changed)

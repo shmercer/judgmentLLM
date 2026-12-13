@@ -167,6 +167,27 @@ class ScreenedAnthropicBatchRowV1(EvidenceModel):
     provider_outcome: str
 
 
+AnthropicFailureCategory = Literal["invalid_request", "server_error"]
+
+
+class AnthropicBatchResponse(ProviderResponse):
+    # This fact is available only while handling the fresh, screened wire row.
+    failure_category: AnthropicFailureCategory | None = Field(
+        default=None, exclude=True, repr=False
+    )
+
+
+def _failure_category(error: Mapping[str, Any]) -> AnthropicFailureCategory | None:
+    fields = error.get("error")
+    if error.get("type") == "error" and isinstance(fields, dict):
+        code = cast(dict[str, object], fields).get("type")
+        if code == "invalid_request_error":
+            return "invalid_request"
+        if code == "api_error":
+            return "server_error"
+    return None
+
+
 def screen_row(
     raw: bytes,
     expected_keys: Mapping[str, Any],
@@ -174,7 +195,7 @@ def screen_row(
     *,
     replay: bool = False,
     echoes: tuple[str, ...] = (),
-) -> tuple[str, ProviderResponse, ReportedUsageInput, bytes, bool] | None:
+) -> tuple[str, AnthropicBatchResponse, ReportedUsageInput, bytes, bool] | None:
     try:
         decoded = decode_assessment_output(raw)
     except ValueError:
@@ -189,6 +210,7 @@ def screen_row(
         if type(member) is not str or member not in expected_keys:
             return None
         exact = False
+        category = None
         if replay and row.get("record_type") == "screened_anthropic_batch_row_v1":
             saved = ScreenedAnthropicBatchRowV1.model_validate_json(raw)
             if canonical_bytes(saved) != raw:
@@ -223,7 +245,9 @@ def screen_row(
                 if text is not None and component.extraction_status != "extracted":
                     return None
             elif outer == "errored" and set(result) == {"type", "error"}:
-                _mapping(result.get("error"))
+                error = _mapping(result.get("error"))
+                if not replay:
+                    category = _failure_category(error)
             elif outer in ("canceled", "expired") and set(result) == {"type"}:
                 if outer == "canceled":
                     kind = "confirmed_cancellation"
@@ -247,7 +271,8 @@ def screen_row(
             return None
         normalized = canonical_bytes(saved)
         safe = canonical_bytes(row) if exact else normalized
-        response = ProviderResponse(
+        response = AnthropicBatchResponse(
+            failure_category=category,
             observation_key=semantic_digest(
                 "batch-observation-v1",
                 [member, "output" if saved.kind == "response" else "error"],
