@@ -62,9 +62,9 @@ ORDINARY_MAX_INPUT_BYTES = 100_000
 
 def ordinary_result_limits(*, native_comparative: bool) -> tuple[int, int]:
     """Return the ordinary reader's framed record and source byte ceilings."""
-    # Reserve one 64 KiB frame for each of the 27 verified pilot members.
-    # Future changes to input admission must re-evaluate this source ceiling.
-    return 65_536, 1_769_472 if native_comparative else 1_048_576
+    # The source ceilings cover one maximum-size frame per current pilot
+    # member. Re-evaluate the result envelope when input admission changes.
+    return 65_536, 1_769_472 if native_comparative else 8_388_608
 
 
 def batch_source_id(manifest_sha256: str, shard_id: str, submission_id: str) -> str:
