@@ -255,6 +255,8 @@ def _plan_jobs(
     repository: Repository,
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
     limits: BatchLimitsV1,
+    *,
+    bounded_reads: bool = False,
 ) -> tuple[BatchPlannedJobV1, ...]:
     if manifest.capture == "minimal" and manifest.batch_member_count:
         raise LifecycleError(
@@ -271,7 +273,10 @@ def _plan_jobs(
     size = overhead
     # Historical or later scientific retries are outside this initial plan.
     for shard, members in iter_verified_batch_shards(
-        repository, manifest, through=manifest.batch_shard_count - 1
+        repository,
+        manifest,
+        through=manifest.batch_shard_count - 1,
+        bounded_reads=bounded_reads,
     ):
         fingerprints = verified_shard_rows(store, shard, members)
         for member, (row_bytes, row_sha256) in zip(members, fingerprints, strict=True):
@@ -353,9 +358,28 @@ def plan_batch_jobs(
     returns the V1 sizing report. Queue availability is caller-supplied
     remaining capacity in the route's queue unit.
     """
+    return _plan_batch_jobs(
+        run_id, store, targets, available_queue, schema_version, scratch_directory=None
+    )
+
+
+def _plan_batch_jobs(
+    run_id: str | Path,
+    store: str | Path | None,
+    targets: BatchJobSizeV1,
+    available_queue: int | None,
+    schema_version: Literal[1, 2],
+    *,
+    scratch_directory: Path | None,
+) -> BatchJobPlanV1 | BatchJobPlanV2:
+    bounded = scratch_directory is not None
     with _errors():
         identifier, root = resolve_run(
-            run_id, store, allow_v12_posix_read=True, preserve_files=True
+            run_id,
+            store,
+            allow_v12_posix_read=True,
+            preserve_files=True,
+            scratch_directory=scratch_directory,
         )
         targets = BatchJobSizeV1.model_validate(targets)
         if type(schema_version) is not int or schema_version not in (1, 2):
@@ -364,11 +388,17 @@ def plan_batch_jobs(
             )
     with (
         _errors(identifier, root),
-        ReadOnlyRepository(root, preserve_files=True) as repository,
+        ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch_directory
+        ) as repository,
     ):
         repository.connection.execute("BEGIN")
         manifest = _load_manifest(
-            repository, identifier, unsealed=False, allow_v12_posix_read=True
+            repository,
+            identifier,
+            unsealed=False,
+            allow_v12_posix_read=True,
+            registered_manifest=bounded,
         )
         if not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15):
             raise LifecycleError(
@@ -421,9 +451,16 @@ def plan_batch_jobs(
             raise LifecycleError(
                 "validation", "The mock Batch route has no account queue"
             )
+        seal = (
+            repository.get_run(identifier).manifest_sha256
+            if bounded
+            else repository.get_manifest(identifier).artifact.sha256
+        )
+        if seal is None:
+            raise IntegrityError("Batch job planning requires a registered seal")
         plan = BatchJobPlanV1(
             run_id=identifier,
-            source_manifest_sha256=repository.get_manifest(identifier).artifact.sha256,
+            source_manifest_sha256=seal,
             provider=generation.provider,
             endpoint=generation.endpoint,
             model=generation.model,
@@ -440,6 +477,7 @@ def plan_batch_jobs(
                     max_members=effective.max_requests,
                     max_input_bytes=effective.max_input_bytes,
                 ),
+                bounded_reads=bounded,
             ),
         )
         if schema_version == 1:

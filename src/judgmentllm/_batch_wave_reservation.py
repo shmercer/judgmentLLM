@@ -14,7 +14,7 @@ from judgmentllm._batch_wave_policy import (
 from judgmentllm.batch_job_plan import (
     BatchJobPlanV2,
     BatchPlannedJobV2,
-    plan_batch_jobs,
+    _plan_batch_jobs,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.batch_models import BatchStopV1
 from judgmentllm.evidence._base import EvidenceModel
@@ -89,10 +89,12 @@ def read_initial_wave_reservation(
     return reservation
 
 
-def reserve_initial_wave(
+def verify_owned_wave_plan(
     ownership: ExecutorOwnership, plan: BatchJobPlanV2
-) -> _InitialWaveReservation | None:
-    """Claim one advisory wave for a sealed, untouched run with unknown quota."""
+) -> BatchJobPlanV2:
+    """Recheck the saved plan while the executor holds the original run."""
+    from judgmentllm.native_batch import _batch_verification_scratch  # pyright: ignore[reportPrivateUsage]
+
     ownership._require_owner()  # pyright: ignore[reportPrivateUsage]
     owner = ownership.owner
     run_id = ownership.run_id
@@ -106,15 +108,50 @@ def reserve_initial_wave(
 
     # Verify the saved plan against the actual prepared member bytes while the
     # run is owned. Keep these reads outside the short SQLite write transaction.
-    verified = plan_batch_jobs(
+    verified = _plan_batch_jobs(
         run_id,
-        store=repository.root,
-        targets=plan.targets,
-        available_queue=plan.queue.available if plan.queue is not None else None,
-        schema_version=2,
+        repository.root,
+        plan.targets,
+        plan.queue.available if plan.queue is not None else None,
+        2,
+        scratch_directory=_batch_verification_scratch(repository.root),
     )
-    if verified != plan:
+    if not isinstance(verified, BatchJobPlanV2) or verified != plan:
         raise IntegrityError("Batch reservation plan differs from sealed preparation")
+    return verified
+
+
+def require_wave_run_open(repository: Repository, run_id: str, seal: str) -> None:
+    run = repository.get_run(run_id)
+    if run.manifest_sha256 != seal or run.state not in (
+        "submitted",
+        "running",
+        "partial",
+    ):
+        raise IntegrityError("Batch run is no longer eligible for a wave")
+    # A stop reference can precede its SQL projection.
+    for kind in ("stop", "cancel_all"):
+        if (
+            stopped(repository, run_id, kind)
+            or read_reference(
+                repository,
+                run_id,
+                f"batch/{kind}.json",
+                BatchStopV1,
+                bounded_reads=True,
+            )
+            is not None
+        ):
+            raise IntegrityError("Batch run has a durable stop command")
+
+
+def reserve_initial_wave(
+    ownership: ExecutorOwnership, plan: BatchJobPlanV2
+) -> _InitialWaveReservation | None:
+    """Claim one advisory wave for a sealed, untouched run with unknown quota."""
+    verified = verify_owned_wave_plan(ownership, plan)
+    repository, run_id, owner = ownership.repository, ownership.run_id, ownership.owner
+    assert owner is not None
     if verified.queue is None or not verified.jobs:
         return None
     states: dict[_JobKey, _JobState] = {
@@ -139,27 +176,10 @@ def reserve_initial_wave(
         )
 
     with repository.execution_transaction(run_id, owner.token):
-        run = repository.get_run(run_id)
-        if (
-            run.manifest_sha256 != reservation.source_manifest_sha256
-            or run.state != "submitted"
-        ):
+        if repository.get_run(run_id).state != "submitted":
             raise IntegrityError("Batch run is no longer eligible for an initial wave")
-        # A stop reference can precede its SQL projection. Likewise an intent
-        # can survive a forward with no submission acknowledgement or receipt.
-        for kind in ("stop", "cancel_all"):
-            if (
-                stopped(repository, run_id, kind)
-                or read_reference(
-                    repository,
-                    run_id,
-                    f"batch/{kind}.json",
-                    BatchStopV1,
-                    bounded_reads=True,
-                )
-                is not None
-            ):
-                raise IntegrityError("Batch run has a durable stop command")
+        require_wave_run_open(repository, run_id, reservation.source_manifest_sha256)
+        # An intent can survive a forward with no acknowledgement or receipt.
         if repository.connection.execute(
             "SELECT 1 FROM batch_operations WHERE run_id=? "
             "UNION ALL SELECT 1 FROM submissions WHERE run_id=? LIMIT 1",
@@ -176,5 +196,5 @@ def reserve_initial_wave(
         store = ArtifactStore(
             repository.run_directory(run_id), create=False, bounded_reads=True
         )
-        repository.register_artifact(run_id, store.put(raw, _MEDIA_TYPE))
+        repository._register_artifact(run_id, store.put(raw, _MEDIA_TYPE))  # pyright: ignore[reportPrivateUsage]
     return reservation

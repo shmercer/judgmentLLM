@@ -54,9 +54,14 @@ from judgmentllm.persistence.models import (
     SubmissionRecord,
 )
 from judgmentllm.persistence.native_batch import fact as durable_fact
-from judgmentllm.persistence.native_batch import latest, put, read_reference
+from judgmentllm.persistence.native_batch import (
+    latest,
+    put,
+    read_reference,
+    read_registered_metadata,
+)
 from judgmentllm.persistence.repository import Repository
-from judgmentllm.planning import CapabilityProfile
+from judgmentllm.planning import CapabilityProfile, stable_id
 from judgmentllm.preparation import open_prepared_run
 from judgmentllm.preparation.batch import encode_row, members_for, reconstruct
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
@@ -104,6 +109,18 @@ def source_id(
     return semantic_digest(
         "openai-batch-source-slot-v1", [manifest_sha256, shard_id, submission_id, role]
     )
+
+
+def result_prefix(source: str) -> str:
+    return semantic_digest("openai-batch-prefix-v1", [source])
+
+
+def extend_result_prefix(prefix: str, position: int, digest: str) -> str:
+    return semantic_digest("batch-result-prefix-step-v1", [prefix, position, digest])
+
+
+def collector_eof_event(binding: OpenAIBatchSourceBindingV1) -> str:
+    return "openai-collector-eof-v1:" + bytes_digest(canonical_bytes(binding))
 
 
 def job_scope(status: OpenAIBatchStatusV1) -> tuple[str, ...]:
@@ -289,6 +306,7 @@ class OpenAIBatchSession(BatchSession):
                 self.run_id,
                 self.receipt_reference(intent.instance_id),
                 BatchOperationReceiptV1,
+                bounded_reads=True,
             )
             != receipt
         ):
@@ -442,6 +460,7 @@ class OpenAIBatchSession(BatchSession):
             self.run_id,
             f"batch/members/{member.member_key}.json",
             BatchMemberReceiptV1,
+            bounded_reads=True,
         )
         if prior is None or (
             prior.member_key,
@@ -875,7 +894,9 @@ class OpenAIBatchSession(BatchSession):
                 considered(cut)
         return None
 
-    def cursor(self, source: str) -> BatchCursorV1 | None:
+    def cursor(
+        self, source: str, *, bounded_reads: bool = False
+    ) -> BatchCursorV1 | None:
         return latest(
             self.repository,
             self.run_id,
@@ -883,6 +904,7 @@ class OpenAIBatchSession(BatchSession):
             source,
             BatchCursorV1,
             require_retained=True,
+            bounded_reads=bounded_reads,
         )
 
     def _withheld_result_digest(self, source_id: str, position: int) -> str:
@@ -1005,7 +1027,15 @@ class OpenAIBatchSession(BatchSession):
         self.verify_role(ready, pinned, status, ready.shard_id, ready.role)
         return submission, receipt, pinned
 
-    def read_pinned_status(self, ready: OpenAIBatchReadyV1) -> OpenAIBatchStatusV1:
+    def read_pinned_status(
+        self, ready: OpenAIBatchReadyV1, *, bounded_reads: bool = False
+    ) -> OpenAIBatchStatusV1:
+        if bounded_reads:
+            return OpenAIBatchStatusV1.model_validate_json(
+                read_registered_metadata(
+                    self.repository, self.run_id, ready.status_sha256
+                )
+            )
         artifact = self.repository.get_artifact(self.run_id, ready.status_sha256)
         return OpenAIBatchStatusV1.model_validate_json(self.store.read(artifact))
 
@@ -1039,7 +1069,13 @@ class OpenAIBatchSession(BatchSession):
             raise IntegrityError("ready source terminal association changed")
 
     def projected_role(
-        self, shard_id: str, status: OpenAIBatchStatusV1, role: OpenAIBatchRole
+        self,
+        shard_id: str,
+        status: OpenAIBatchStatusV1,
+        role: OpenAIBatchRole,
+        *,
+        require_retained: bool = False,
+        bounded_reads: bool = False,
     ) -> tuple[OpenAIBatchReadyV1, OpenAIBatchStatusV1] | None:
         source = source_id(self.manifest_sha256, shard_id, status.submission_id, role)
         ready = latest(
@@ -1048,22 +1084,30 @@ class OpenAIBatchSession(BatchSession):
             "cursor",
             "openai-ready:" + source,
             OpenAIBatchReadyV1,
-            require_retained=self.budget.waiting,
+            require_retained=require_retained or self.budget.waiting,
+            bounded_reads=bounded_reads,
         )
         if ready is None:
             return None
-        pinned = self.read_pinned_status(ready)
+        pinned = self.read_pinned_status(ready, bounded_reads=bounded_reads)
         self.verify_role(ready, pinned, status, shard_id, role)
         return ready, pinned
 
-    def status_fact(self, submission_id: str) -> OpenAIBatchStatusV1 | None:
+    def status_fact(
+        self,
+        submission_id: str,
+        *,
+        require_retained: bool = False,
+        bounded_reads: bool = False,
+    ) -> OpenAIBatchStatusV1 | None:
         return latest(
             self.repository,
             self.run_id,
             "status",
             submission_id,
             OpenAIBatchStatusV1,
-            require_retained=self.budget.waiting,
+            require_retained=require_retained or self.budget.waiting,
+            bounded_reads=bounded_reads,
         )
 
     def job_status(self, submission_id: str) -> OpenAIBatchStatusV1 | None:
@@ -1078,6 +1122,7 @@ class OpenAIBatchSession(BatchSession):
             self.run_id,
             "batch/openai-status/" + submission_id + ".json",
             OpenAIBatchStatusV1,
+            bounded_reads=True,
         )
         if reference is not None and reference.state == "running":
             raise IntegrityError("terminal status reference is not terminal")
@@ -1100,6 +1145,20 @@ class OpenAIBatchSession(BatchSession):
     ) -> Literal["ready", "pending", "settled", "failed"]:
         assert isinstance(status, OpenAIBatchStatusV1)
         intent, receipt = self.intent_for(submission)
+        return self.source_settlement(shard, submission, status, intent, receipt)
+
+    def source_settlement(
+        self,
+        shard: BatchShardV1,
+        submission: SubmissionRecord,
+        status: OpenAIBatchStatusV1,
+        intent: BatchOperationIntentV1,
+        receipt: BatchOperationReceiptV1,
+        *,
+        require_retained: bool = False,
+        bounded_reads: bool = False,
+    ) -> Literal["ready", "pending", "settled", "failed"]:
+        """Verify source evidence against an already verified original create."""
         if (
             status.submission_id,
             status.remote_id,
@@ -1125,12 +1184,19 @@ class OpenAIBatchSession(BatchSession):
                 "openai-admission:" + source,
                 OpenAIBatchAdmissionV1,
                 require_retained=True,
+                bounded_reads=bounded_reads,
             )
             if admission is not None and admission.code in _TERMINAL_ERRORS:
                 if (admission.run_id, admission.source_id) != (self.run_id, source):
                     raise IntegrityError("failed source differs from its accepted job")
                 return "failed"
-            prior = self.projected_role(shard.shard_id, status, role)
+            prior = self.projected_role(
+                shard.shard_id,
+                status,
+                role,
+                require_retained=require_retained,
+                bounded_reads=bounded_reads,
+            )
             if not status.knows_role(role):
                 unknown = True
                 continue
@@ -1139,7 +1205,7 @@ class OpenAIBatchSession(BatchSession):
                 continue
             ready, pinned = prior
             file_id = pinned.file_for(role)
-            cursor = self.cursor(source)
+            cursor = self.cursor(source, bounded_reads=bounded_reads)
             absent = latest(
                 self.repository,
                 self.run_id,
@@ -1147,13 +1213,16 @@ class OpenAIBatchSession(BatchSession):
                 "openai-absent:" + source,
                 OpenAIBatchAbsentV1,
                 require_retained=True,
+                bounded_reads=bounded_reads,
             )
             if file_id is None:
                 if absent is None or absent.ready != ready or cursor is not None:
                     raise IntegrityError("absent source differs from its accepted job")
                 continue
             if absent is not None:
-                old_status = self.read_pinned_status(absent.ready)
+                old_status = self.read_pinned_status(
+                    absent.ready, bounded_reads=bounded_reads
+                )
                 self.verify_role(absent.ready, old_status, status, shard.shard_id, role)
                 if old_status.knows_role(role):
                     raise IntegrityError("absent source differs from its accepted job")
@@ -1172,6 +1241,7 @@ class OpenAIBatchSession(BatchSession):
                         "openai-binding:" + source,
                         OpenAIBatchSourceBindingV1,
                         require_retained=True,
+                        bounded_reads=bounded_reads,
                     )
                     if (
                         binding is None
@@ -1272,6 +1342,7 @@ class OpenAIBatchSession(BatchSession):
                     self.run_id,
                     "batch/members/" + member.member_key + ".json",
                     BatchMemberReceiptV1,
+                    bounded_reads=True,
                 )
                 if prior is not None and not self.repository.get_results_for_attempt(
                     self.run_id, member.attempt_id
@@ -1344,7 +1415,7 @@ class OpenAIBatchSession(BatchSession):
         self.checkpoint("after_openai_batch_admission", source)
         cursor = self.cursor(source)
         position = received = 0
-        prefix = semantic_digest("openai-batch-prefix-v1", [source])
+        prefix = result_prefix(source)
         target = cursor.position if cursor else 0
         screening_id = RESULT_SCREEN_PREFIX + source
         screening = latest(
@@ -1487,10 +1558,7 @@ class OpenAIBatchSession(BatchSession):
                                     position,
                                     raw,
                                 )
-                            next_prefix = semantic_digest(
-                                "batch-result-prefix-step-v1",
-                                [prefix, position, digest],
-                            )
+                            next_prefix = extend_result_prefix(prefix, position, digest)
                             if position < target:
                                 if (
                                     position + 1 == target
@@ -1575,19 +1643,48 @@ class OpenAIBatchSession(BatchSession):
             if final_metadata != metadata:
                 self.fail_source(source, "source_conflict")
                 return
-            self.write_fact(
-                "cursor",
-                source,
-                BatchCursorV1(
-                    run_id=self.run_id,
-                    submission_id=submission.submission_id,
-                    source_id=source,
-                    position=position,
-                    prefix_sha256=prefix,
-                    exhausted=True,
-                ),
+            # The wave release proof is registered only here, after stream
+            # exhaustion at the bound byte count and matching final metadata.
+            # Store it on the cursor's own registration event in the same
+            # transaction. Historical cursors alone cannot acquire the proof.
+            artifact_event_state = None
+            if (
+                self.manifest.batch_shard_count == 2
+                and self.manifest.capture == "full"
+                and self.manifest.task_kind == "rubric"
+                and self.adapter.endpoint == "responses"
+                and ready.shard_id == stable_id("native-batch-shard", self.run_id, 0)
+            ):
+                from judgmentllm._batch_wave_reservation import (
+                    read_initial_wave_reservation,
+                )
+
+                initial = read_initial_wave_reservation(self.repository, self.run_id)
+                if (
+                    initial is not None
+                    and initial.job.members[0].source_shard_id == ready.shard_id
+                ):
+                    artifact_event_state = collector_eof_event(binding)
+            exhausted = BatchCursorV1(
+                run_id=self.run_id,
+                submission_id=submission.submission_id,
+                source_id=source,
+                position=position,
+                prefix_sha256=prefix,
+                exhausted=True,
             )
+            if artifact_event_state is None:
+                self.write_fact("cursor", source, exhausted)
+            else:
+                artifact = put(self.repository, self.run_id, exhausted)
+                with self.repository.execution_transaction(self.run_id, self.token):
+                    self.repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
+                        self.run_id, artifact, event_state=artifact_event_state
+                    )
+                    self.write_fact("cursor", source, exhausted)
             self.fail_source(source, "source_exhausted", stalls=0)
+            if artifact_event_state is not None:
+                self.checkpoint("after_openai_batch_eof", source)
         except BatchEvidenceWithheld:
             self.fail_source(source, "source_conflict")
         except BatchSourceOverrun:

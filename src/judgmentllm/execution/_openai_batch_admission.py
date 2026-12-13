@@ -40,6 +40,7 @@ from judgmentllm.persistence.native_batch import (
     latest,
     put,
     read_reference,
+    read_registered_metadata,
     require_storage,
     rows,
     stopped,
@@ -419,6 +420,7 @@ def _original_create_receipt(
     *,
     allow_missing: bool = False,
     direct: bool = False,
+    bounded_reads: bool = False,
 ) -> BatchOperationReceiptV1 | None:
     return _read_original_create_receipt(
         session.repository,
@@ -428,6 +430,7 @@ def _original_create_receipt(
         intents,
         allow_missing=allow_missing,
         direct=direct,
+        bounded_reads=bounded_reads,
     )
 
 
@@ -440,6 +443,7 @@ def _read_original_create_receipt(
     *,
     allow_missing: bool,
     direct: bool,
+    bounded_reads: bool = False,
 ) -> BatchOperationReceiptV1 | None:
     from judgmentllm.execution.native_batch import BatchSession
 
@@ -457,7 +461,7 @@ def _read_original_create_receipt(
             run_id,
             BatchSession.receipt_reference(intent.instance_id),
             BatchOperationReceiptV1,
-            bounded_reads=direct,
+            bounded_reads=True,
         )
         if receipt is None:
             if direct and (
@@ -482,6 +486,7 @@ def _read_original_create_receipt(
             intent.instance_id,
             BatchOperationReceiptV1,
             require_retained=True,
+            bounded_reads=bounded_reads,
         )
         if (projected_required or projected is not None) and projected != receipt:
             raise IntegrityError(
@@ -624,6 +629,8 @@ def _sender_intents(
     shard: OpenAIBatchShardV1,
     owner_token: str | None,
     operations: list[tuple[str, str]],
+    *,
+    bounded_reads: bool = False,
 ) -> list[BatchOperationIntentV1]:
     intents = [BatchOperationIntentV1.model_validate_json(row[0]) for row in operations]
     if [intent.kind for intent in intents] != ["upload", "create"][: len(intents)]:
@@ -650,7 +657,10 @@ def _sender_intents(
             raise IntegrityError(
                 "OpenAI Batch operation differs from its durable intent"
             )
-        repository.get_artifact(shard.run_id, digest)
+        if bounded_reads:
+            read_registered_metadata(repository, shard.run_id, digest)
+        else:
+            repository.get_artifact(shard.run_id, digest)
     return intents
 
 

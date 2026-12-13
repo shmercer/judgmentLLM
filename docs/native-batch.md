@@ -147,12 +147,48 @@ including a repartition that overlaps an already reserved member. Only a
 committed registration counts, and ownership turnover or a transport
 failure leaves it held.
 
-The reservation is an advisory claim in that local registry. A future
-dispatcher needs an executable partition binding and a reviewed disposition
-rule before it can consume or release the claim. The existing artifact
-registration event advances the watermark for new audits. Previously
-published cuts keep their original watermarks, and V1 and V2 plan encodings
-remain the same.
+The reservation is an advisory claim in that local registry. The existing
+artifact registration event advances the watermark for new audits.
+Previously published cuts keep their original watermarks, and V1 and V2 plan
+encodings remain the same.
+
+### Owned Responses follow-up claim (issue #221)
+
+The private follow-up seam covers two already sealed, full-capture direct
+Responses rubric shards. Both saved V2 partitions must match the original
+shards. The owner verifies the first shard's upload and create journal,
+retained create receipt, completed Job and exact member outcomes. For each
+present File, the collector marks the exhausted cursor's owned registration
+after reading the declared bytes through EOF and confirming the File metadata
+again. Release checks that registration at the named cut and rebuilds the
+screened prefix from the original member receipts. Historical exhausted
+cursors without the collector mark leave demand held. The named audit must
+verify against the original store and cover the current fact and result
+watermarks before the claim transaction commits.
+
+The owned proof reads use the guarded Batch readers throughout the claim:
+
+- Plan verification reads the sealed manifest, shard and member receipts,
+  and the exact framed input through bounded readers. The named audit uses
+  the existing verified registry snapshot and guarded companion streams.
+- Release verifies the retained intents and operation facts, named upload,
+  create and member receipts, terminal Job and pinned status, readiness,
+  admission, absence, File bindings, and cursors. Release rereads require
+  retained terminal Job and readiness facts even outside wait mode. Source
+  settlement uses the already verified intent and create receipt.
+- The claim transaction uses bounded reads for named stop and surviving
+  upload receipts, the File-binding reread and existing claim. It registers
+  the identity returned by the bounded artifact publisher. Registry order,
+  member outcomes, and claim watermarks come from SQLite. Checks for an
+  orphan upload object require only file existence and never open it.
+
+One owned artifact records the release and the next reservation together.
+After a process exit, a new owner can reuse that exact claim while the next
+shard remains prepared and the registry and retained evidence establish that
+it is unsent. Surviving upload intent artifacts, owned registrations,
+diagnostics and receipts retain demand even when an operation row is
+missing. The claim conveys local eligibility. Public admission and create
+proof still require one shard.
 
 ### Multi-job follow-ups
 
@@ -197,6 +233,16 @@ remain the same.
    leading-zero IDs, occurrence order and orientation, partial and final
    outcomes, missing values, scale maps and usage once per physical request.
    [Existing R Batch checks](r-interoperability.md#m5-pr2-native-batch)
+
+The [two-wave Responses fixture](../tests/test_openai_batch_waves.py) runs a
+saved V2 plan against two already sealed shards using two requests per shard
+and a 32 KiB input target. The fixture's synthetic pool fits one job at 80%
+utilization. The fixture rejects an audit recorded before EOF, exits
+after the follow-up claim, and exits again after the second create receipt.
+Losing either create acknowledgment retains its demand across restart. The
+fixture uses the existing SDK mock, operation journal and audit readers.
+Repartitioned executable inputs, larger request/result envelopes and live
+account capacity require separate evidence.
 
 ## Retained PR2 contract
 

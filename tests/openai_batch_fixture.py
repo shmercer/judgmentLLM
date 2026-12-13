@@ -230,6 +230,73 @@ if __name__ == "__main__":
 
         patch.setattr(OpenAIBatchSession, "__init__", expired)
     spec = load_run_spec(root / "spec.json")
+    if action == "capacity-wave":
+        import asyncio
+
+        from test_openai_batch_waves import (
+            fixture_pass,
+            replace_release_fact_with_hash_only,
+            replace_verified_file_binding,
+        )
+
+        from judgmentllm.persistence.models import IntegrityError
+
+        controls = json.loads(options)
+        release_bundle_id = controls.pop("release_bundle_id", None)
+        release_only = controls.pop("release_only", False)
+        if controls.pop("replace_file_binding", False):
+            replace_verified_file_binding(patch)
+        if proof := controls.pop("hash_only_release_fact", None):
+            replace_release_fact_with_hash_only(patch, proof)
+
+        if fault == "lost_followup_upload_ack":
+            request = service.request
+
+            def die_before_upload_diagnostic(message: Any) -> Any:
+                try:
+                    return request(message)
+                except OSError:
+                    if message.method == "POST" and message.url.path == "/v1/files":
+                        os._exit(73)
+                    raise
+
+            patch.setattr(service, "request", die_before_upload_diagnostic)
+
+        def wave_checkpoint(stage: str, _identity: str) -> None:
+            creates = (
+                1
+                if stage
+                in (
+                    "after_openai_batch_cursor",
+                    "after_openai_batch_eof",
+                    "after_openai_followup_claim",
+                )
+                else 2
+            )
+            if (
+                stage == fault
+                and service.events().count(("POST", "/v1/batches")) == creates
+            ):
+                os._exit(73)
+
+        try:
+            result = asyncio.run(
+                fixture_pass(
+                    root / "store",
+                    spec,
+                    service,
+                    BatchControlOptionsV1(**controls),
+                    wave_checkpoint,
+                    release_bundle_id=release_bundle_id,
+                    release_only=release_only,
+                )
+            )
+        except IntegrityError as error:
+            if release_bundle_id is None:
+                raise
+            result = {"rejected": str(error)}
+        print(json.dumps(result))
+        sys.exit(0)
     if action == "prepare":
         result = native_batch.prepare_batch(spec, store=root / "store", run_id="001")
     else:

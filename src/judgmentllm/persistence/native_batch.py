@@ -61,6 +61,17 @@ def register(repository: Repository, run_id: str, identity: ArtifactIdentity) ->
 BATCH_METADATA_MAX_BYTES = 4_194_304
 
 
+def read_registered_metadata(repository: Repository, run_id: str, digest: str) -> bytes:
+    """Read a retained Batch record through the guarded metadata boundary."""
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
+    return store.read(
+        repository.get_registered_artifact(run_id, digest),
+        max_bytes=BATCH_METADATA_MAX_BYTES,
+    )
+
+
 def read_reference(
     repository: Repository,
     run_id: str,
@@ -181,11 +192,18 @@ def latest(
         identity = repository.get_registered_artifact(run_id, row[1])
         if identity.byte_length != len(raw):
             raise IntegrityError("batch fact length conflicts")
+        if identity.relative_path is not None:
+            store = ArtifactStore(
+                repository.run_directory(run_id), create=False, bounded_reads=True
+            )
+            if store.read(identity, max_bytes=BATCH_METADATA_MAX_BYTES) != raw:
+                raise IntegrityError("retained Batch fact differs from its projection")
+            return result
+        retained = None
     else:
-        identity = repository.get_artifact(run_id, row[1])
-    retained = ArtifactStore(
-        repository.run_directory(run_id), create=False, bounded_reads=bounded_reads
-    ).verify(identity)
+        retained = ArtifactStore(repository.run_directory(run_id), create=False).verify(
+            repository.get_artifact(run_id, row[1])
+        )
     if require_retained and retained is None:
         raise IntegrityError("batch fact requires a retained artifact")
     return result

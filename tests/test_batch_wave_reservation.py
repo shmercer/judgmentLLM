@@ -256,17 +256,21 @@ def test_rolled_back_registration_never_debits_the_run(
     prepared: tuple[Path, BatchJobPlanV2], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, plan = prepared
-    original = Repository.register_artifact
+    original = Repository._register_artifact
 
     def interrupt(
-        repository: Repository, run_id: str, identity: ArtifactIdentity
+        repository: Repository,
+        run_id: str,
+        identity: ArtifactIdentity,
+        *,
+        event_state: str | None = None,
     ) -> None:
-        original(repository, run_id, identity)
+        original(repository, run_id, identity, event_state=event_state)
         if identity.media_type == _MEDIA_TYPE:
             raise OSError("synthetic interruption before commit")
 
     with _owned(root) as ownership, monkeypatch.context() as patches:
-        patches.setattr(Repository, "register_artifact", interrupt)
+        patches.setattr(Repository, "_register_artifact", interrupt)
         with pytest.raises(OSError, match="before commit"):
             reserve_initial_wave(ownership, plan)
     with pytest.raises(OwnershipError):
