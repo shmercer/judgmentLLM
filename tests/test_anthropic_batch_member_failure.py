@@ -13,6 +13,7 @@ from test_anthropic_batch import (
     ready,
     records,
 )
+from test_readonly_inspection import snapshot
 
 from judgmentllm import collect_batch, export_batch_provenance, poll_batch, resume_batch
 from judgmentllm.anthropic_batch_transport import BATCH_PATH
@@ -22,6 +23,10 @@ from judgmentllm.batch_models import (
     BatchControlOptionsV1,
 )
 from judgmentllm.execution import _anthropic_batch_failure as failure
+from judgmentllm.execution._anthropic_batch_retry_evidence import (
+    MemberRetryEvidence,
+    inspect_member_retry_evidence,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes
@@ -83,6 +88,105 @@ def _private_artifacts(repo: Repository) -> set[str]:
     ]
     assert all(identity.relative_path is None for identity in artifacts)
     return {identity.sha256 for identity in artifacts}
+
+
+def _inspect(
+    store: Path, service: Service, attempt_id: str, member_key: str
+) -> MemberRetryEvidence:
+    before = snapshot(store)
+    ledger = service.path.read_bytes()
+    events = service.events()
+    with installed(service):
+        result = inspect_member_retry_evidence(
+            store, _RUN, attempt_id=attempt_id, member_key=member_key
+        )
+    assert service.events() == events
+    assert service.path.read_bytes() == ledger
+    assert snapshot(store) == before
+    assert result.eligible is False
+    return result
+
+
+def test_retry_evidence_for_original_pending_success_and_server_failure(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    service = _ready(tmp_path, "minimal")
+    wire = _wire(service, "api_error")
+    service.set("first_wire_row", wire.decode())
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        member = repo.connection.execute(
+            "SELECT attempt_id,member_key FROM batch_prepared_members WHERE run_id=? AND member_key=?",
+            (_RUN, json.loads(wire)["custom_id"]),
+        ).fetchone()
+    assert member is not None
+    assert _inspect(store, service, *member) == MemberRetryEvidence(
+        "unresolved", "no_committed_observation"
+    )
+    with installed(service):
+        assert collect_batch(_RUN, store=store).outcome == "ok"
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        receipts = {
+            receipt.provider_result: receipt for receipt in member_receipts(repo)
+        }
+        failed = receipts["errored"]
+        success = receipts["succeeded"]
+        references = repo.run_directory(_RUN) / "batch" / "members"
+    assert _inspect(store, service, *member) == MemberRetryEvidence(
+        "attributed_failure", "no_verified_unchanged_request_rule", "server_error"
+    )
+    assert _inspect(
+        store, service, success.identity.attempt_id, success.member_key
+    ) == MemberRetryEvidence("ineligible", "succeeded")
+    assert _inspect(
+        store, service, failed.identity.attempt_id, success.member_key
+    ) == MemberRetryEvidence("unresolved", "unverified_original")
+    _assert_mixed_results(tmp_path, service, wire)
+
+    # Substitute another registered, canonical receipt without editing its object.
+    original = references / f"{failed.member_key}.json"
+    substitute = tmp_path / "substitute.json"
+    substitute.write_bytes((references / f"{success.member_key}.json").read_bytes())
+    substitute.replace(original)
+    assert _inspect(store, service, *member) == MemberRetryEvidence(
+        "unresolved", "unverified_original"
+    )
+    original.unlink()
+    assert _inspect(store, service, *member) == MemberRetryEvidence(
+        "unresolved", "unverified_original"
+    )
+
+
+def test_retry_evidence_rejects_changed_observation(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    service = _ready(tmp_path)
+    wire = _wire(service, "invalid_request_error")
+    service.set("first_wire_row", wire.decode())
+    with installed(service):
+        assert collect_batch(_RUN, store=store).outcome == "ok"
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        failed = _failed(repo)
+    selector = (failed.identity.attempt_id, failed.member_key)
+    assert _inspect(store, service, *selector) == MemberRetryEvidence(
+        "ineligible", "invalid_request", "invalid_request"
+    )
+    # Model corrupted observation data in the synthetic registry. Restore the
+    # trigger so the registry schema still verifies and the receipt check is used.
+    with Repository(store) as repo, repo.transaction():
+        (guard,) = repo.connection.execute(
+            "SELECT sql FROM sqlite_schema WHERE name='observations_no_update'"
+        ).fetchone()
+        repo.connection.execute("DROP TRIGGER observations_no_update")
+        repo.connection.execute(
+            "UPDATE observations SET raw_sha256=NULL WHERE run_id=? AND observation_id=?",
+            (_RUN, failed.identity.observation_id),
+        )
+        repo.connection.execute(guard)
+    with ReadOnlyRepository(store, preserve_files=True) as repo:
+        assert _failed(repo) == failed
+    assert _inspect(store, service, *selector) == MemberRetryEvidence(
+        "unresolved", "unverified_original"
+    )
 
 
 def _assert_mixed_results(root: Path, service: Service, *wire: bytes) -> None:
@@ -198,6 +302,13 @@ def test_fresh_prefix_compares_failure_without_changing_old_cut(
         )
         assert initial <= _private_artifacts(repo)
         assert len(_private_artifacts(repo)) == 1 + disputed
+    assert _inspect(
+        store, service, receipt.identity.attempt_id, receipt.member_key
+    ) == (
+        MemberRetryEvidence("disputed", "member_conflict")
+        if disputed
+        else MemberRetryEvidence("ineligible", "invalid_request", "invalid_request")
+    )
     _assert_mixed_results(tmp_path, service, first, fresh)
 
 
@@ -292,6 +403,9 @@ def test_terminal_prefix_conflict_withholds_original_failure(
         )
         assert _private_artifacts(repo) == initial
         assert failure.read_binding(repo, receipt) is None
+    assert _inspect(
+        store, service, receipt.identity.attempt_id, receipt.member_key
+    ) == MemberRetryEvidence("disputed", "source_conflict")
     assert_private(tmp_path, extra=private)
 
 
@@ -383,6 +497,9 @@ def test_uncategorized_prefix_is_never_backfilled(
         receipt = _failed(repo)
         assert failure.read_binding(repo, receipt) is None
         assert not _private_artifacts(repo)
+    assert _inspect(
+        store, service, receipt.identity.attempt_id, receipt.member_key
+    ) == MemberRetryEvidence("unresolved", "no_attributed_category")
     if error_type == "invalid_request_error":
         # Even a correctly formed artifact registered under a later owner is
         # outside the original observation's event window.

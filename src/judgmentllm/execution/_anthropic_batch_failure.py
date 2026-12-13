@@ -89,16 +89,38 @@ def _registration(
     return rows[0][0], rows[0][1]
 
 
+def member_disputed(
+    repository: Repository, receipt: AnthropicBatchMemberReceiptV1
+) -> bool:
+    return (
+        _registration(
+            repository, receipt.identity.run_id, _commitment(receipt, "disputed")
+        )
+        is not None
+    )
+
+
+def source_disputed(
+    repository: Repository, receipt: AnthropicBatchMemberReceiptV1
+) -> bool:
+    # A missing or withheld replay row can conflict before member comparison.
+    admission = latest(
+        repository,
+        receipt.identity.run_id,
+        "cursor",
+        ANTHROPIC_BATCH_ADMISSION_PREFIX + receipt.source_id,
+        AnthropicBatchAdmissionV1,
+        require_retained=True,
+    )
+    return admission is not None and admission.code == "source_conflict"
+
+
 def read_binding(
     repository: Repository, receipt: AnthropicBatchMemberReceiptV1
 ) -> MemberFailureBinding | None:
     """Read a first-observation binding, withholding absent or disputed evidence."""
     run_id = receipt.identity.run_id
-    if (
-        receipt.provider_result != "errored"
-        or _registration(repository, run_id, _commitment(receipt, "disputed"))
-        is not None
-    ):
+    if receipt.provider_result != "errored" or member_disputed(repository, receipt):
         return None
     found: list[AnthropicFailureCategory] = []
     for category in _CATEGORIES:
@@ -137,18 +159,7 @@ def read_binding(
             is not None
         ):
             found.append(category)
-    if len(found) != 1:
-        return None
-    # A missing or withheld replay row can conflict before member comparison.
-    admission = latest(
-        repository,
-        run_id,
-        "cursor",
-        ANTHROPIC_BATCH_ADMISSION_PREFIX + receipt.source_id,
-        AnthropicBatchAdmissionV1,
-        require_retained=True,
-    )
-    if admission is not None and admission.code == "source_conflict":
+    if len(found) != 1 or source_disputed(repository, receipt):
         return None
     return MemberFailureBinding(receipt, found[0])
 

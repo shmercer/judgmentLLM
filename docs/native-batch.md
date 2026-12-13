@@ -1153,6 +1153,16 @@ category, including when replay omits the row or screening cannot attribute it.
 A new registration advances the event watermark for future cuts. Previously
 named cuts reopen under their original identities. Eligibility to submit the
 same request again requires separate evidence.
+
+Private offline inspection checks the original attempt, named member receipt,
+accepted source and committed observation in a fresh preserved registry read.
+It reports an attributed server error with eligibility withheld, or an
+ineligible invalid request or provider success. Missing, generic or mismatched
+evidence stays unresolved, and a durable member or source dispute withholds the
+category. An attributed server error still lacks a verified Messages Batch rule
+permitting resubmission of the exact unchanged request for that outcome.
+OpenAI Batch separately requires verified original account continuity and new
+upload authority.
 [Issue #134 failure-evidence discussion](https://github.com/shmercer/judgmentLLM/issues/134#issuecomment-7658302028)
 
 ## OpenAI generative Batch (M5 PR3)
