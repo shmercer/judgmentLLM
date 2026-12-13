@@ -825,35 +825,38 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
         ) or roles.count("pair") != int(self.pairs is not None):
             raise ValueError("pair source differs from manifest")
         if self.bound_start_identity_sha256 is not None:
-            if self.configuration_origin != "file" or (
-                self.execution.request_grouping.mode == "single"
-                and not (
-                    self.public_bound_rubric_start or self.requires_bound_rubric_seal
-                )
-            ):
-                raise ValueError(
-                    "bound preparation requires a configuration file with auto grouping "
-                    "or single grouping for a supported production Decisions rubric"
-                )
+            if self.configuration_origin != "file":
+                raise ValueError("bound preparation requires a configuration file")
+            single = self.execution.request_grouping.mode == "single"
             if self.task_kind == "rubric":
+                if single and not (
+                    self.public_bound_rubric_start or self.requires_bound_rubric_seal
+                ):
+                    raise ValueError(
+                        "bound rubric preparation requires supported grouping"
+                    )
                 if self.preparation_identity is None:
                     raise ValueError(
                         "bound rubric preparation requires a saved identity"
                     )
             else:
                 if (
-                    type(self)
-                    not in (ExecutableRunManifestV9, ExecutableRunManifestV11)
+                    (single and not self.bound_jev_choice)
+                    or (
+                        not single
+                        and type(self)
+                        not in (ExecutableRunManifestV9, ExecutableRunManifestV11)
+                    )
                     or self.pair_presentations is None
                     or self.execution.mode != "live"
                 ):
                     raise ValueError(
-                        "bound comparative start requires grouped live OpenAI or "
-                        "Gemini Decisions with explicit pair presentations"
+                        "bound comparative start requires live Decisions with explicit "
+                        "pair presentations and grouping supported by the provider"
                     )
                 if self.requires_bound_seal and self.preparation_identity is None:
                     raise ValueError(
-                        "bound Gemini comparative preparation requires a saved identity"
+                        "bound comparative preparation requires a saved identity"
                     )
         elif self.preparation_identity is not None:
             raise ValueError(
@@ -872,6 +875,14 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
     @property
     def requires_bound_rubric_seal(self) -> bool:
         return self.task_kind == "rubric" and self.requires_bound_seal
+
+    @property
+    def bound_jev_choice(self) -> bool:
+        return (
+            type(self) is ExecutableRunManifestV10
+            and self.task_kind == "pairwise"
+            and self.requires_bound_seal
+        )
 
     @property
     def requires_bound_seal(self) -> bool:

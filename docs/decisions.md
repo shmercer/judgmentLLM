@@ -23,6 +23,13 @@ which this bound route cannot establish.
 [Gemini rubric handoff](data-contracts.md#gemini-decisions-rubric-result-handoff-v3) ·
 [Jev rubric handoff](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)
 
+Independent live Jev Choice with explicit pair presentations reuses the V10
+System One seal and the V2 comparative handoff. The bound Jev comparative
+seal selects a settled original cut with the existing V5 occurrence schedule
+and V3 physical usage. The result verifier joins the original question,
+occurrence, invocation and terminal canonical outcome.
+[Jev comparative lifecycle](cli-spec.md#typesafe-jev-bound-comparative-start-and-recovery)
+
 ## Issue #61 PR C: independent production evidence and filtered replay
 
 Use additive production complete-response evidence2/acknowledgment3 rather than

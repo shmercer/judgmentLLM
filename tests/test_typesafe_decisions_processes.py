@@ -104,8 +104,11 @@ def cli(
         [
             str(console),
             *args,
-            "--store",
-            str(store if store is not None else root / "store"),
+            *(
+                ["--store", str(store if store is not None else root / "store")]
+                if args[0] != "plan"
+                else []
+            ),
             *(["--json"] if json_output else []),
         ],
         env=env,

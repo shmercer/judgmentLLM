@@ -506,7 +506,7 @@ def runs_prepare(
         ),
     ] = None,
 ) -> None:
-    """Prepare eligible V4 Decisions rubric or grouped comparative scoring offline."""
+    """Prepare eligible V4 Decisions rubric or comparative scoring offline."""
     guarded = any(
         value is not None
         for value in (expect_provider, expect_endpoint, expect_config_sha256)

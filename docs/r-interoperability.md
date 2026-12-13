@@ -111,6 +111,19 @@ the installed backend's cuts for grouped and independent live and managed
 bulk-live. The installed rubricLLM wrapper has its own backend pin and reader
 acceptance. [Jev rubric handoff](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)
 
+For the bound independent Jev comparative route, save the preparation
+identity, executable seal, ordered occurrence schedule and settled V2 handoff
+digest with the run ID and original store. Reopen from a fresh process using
+`results open-decisions`. Require provenance V5, question rows V1 and physical
+rows V3. Match the occurrence and question on physical identity, task and
+question key. Join canonical results by run, request, attempt and task, and
+read usage once per physical attempt. Supplied zero confidence remains numeric
+zero. Invalid rows caused by omitted or null confidence remain in the cut.
+Their otherwise valid Choice evidence stays in the named question companion
+for audit. The installed pairwiseLLM wrapper needs its own reviewed backend pin
+and public route dispatch before it can prepare and start these runs.
+[Comparative handoff](data-contracts.md#comparative-decisions-result-handoff-v2)
+
 ## PR C production Decisions addition
 
 [Native OpenAI Decisions](openai-decisions.md) now uses the ordinary V4 installed

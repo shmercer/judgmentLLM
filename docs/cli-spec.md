@@ -235,6 +235,22 @@ complete-response or definitive rejection evidence stays unresolved. Explicit
 subset retry is unavailable on these bound rubric runs. Use the same sealed
 start after an interrupted execution. [TypeSafe route contract](typesafe-decisions.md)
 
+### TypeSafe Jev bound comparative start and recovery
+
+Use RunSpec V4 with `task_kind: pairwise`, `typesafe/systemone`, model
+`jev-1.14.0`, explicit `pair_presentations`, `execution.mode: live`, and
+explicit `execution.request_grouping.mode: single`. Save the caller-issued
+preparation identity before prepare. Verify the committed seal using
+`runs preparation-proof` and match the V5 occurrence schedule from
+`results provenance --include-occurrences` to that seal.
+
+Start and recover with the original run ID, store and
+`runs start --preparation-seal SHA256`. Start verifies the original preparation
+and sends through the existing System One adapter using `TYPESAFE_API_KEY`.
+Recovery projects retained receipts and can dispatch untouched original work.
+Uncertain sends stay unresolved. Explicit subset retry requires account
+continuity evidence that this route lacks. [TypeSafe route contract](typesafe-decisions.md)
+
 <a id="grouped-decisions-result-handoff"></a>
 
 ### Decisions result handoff
@@ -252,6 +268,13 @@ high-water mark. It supports zero-result, partial and complete cuts. The full
 sealed occurrence schedule is present in each cut. Save the returned digest
 alongside the original run ID, store and executable manifest seal. It selects
 the same cut even after the run advances.
+
+Bound independent Jev Choice uses in-store publication for a settled original
+cut, including terminal invalid results and definitive rejections. A prepared,
+in-flight or unresolved run cannot publish that handoff. Its V2 handoff binds
+V5 provenance with question rows V1, Jev physical rows V3, and the ordered
+occurrence schedule. Reopen uses the original store and saved handoff digest.
+[Comparative receipt](data-contracts.md#comparative-decisions-result-handoff-v2)
 
 For a separate publication of an automatically grouped V4 comparative cut,
 choose a new directory outside the original execution store.

@@ -169,8 +169,14 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             answer["reasoning"] = "UNSAFE_JEV_CANARY"
         elif case == 8:
             del answer["probabilities"]["essay_02"]
+        usage = {"input_tokens": 120}
+        if record_wire:
+            usage["input_tokens"] += case
+            if case == 3:
+                answer["confidence"] = 0
+                usage["output_tokens"] = 0
         raw = json.dumps(
-            dict(model=body["model"], answers=answers, usage={"input_tokens": 120})
+            dict(model=body["model"], answers=answers, usage=usage)
         ).encode()
         if case == 9:
             raw = raw.replace(b'"choice":', b'"choice":"UNSAFE_JEV_CANARY","choice":')
