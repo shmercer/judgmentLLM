@@ -9,8 +9,8 @@ from judgmentllm._lifecycle_store import resolve_run
 from judgmentllm.anthropic_batch_transport import (
     ORDINARY_COMPARATIVE_MAX_MEMBERS,
     ORDINARY_MAX_INPUT_BYTES,
-    ORDINARY_RESULT_LIMITS,
     ORDINARY_RUBRIC_MAX_MEMBERS,
+    ordinary_result_limits,
 )
 from judgmentllm.batch_models import BatchLimitsV1, GeminiBatchExecutionContextV1
 from judgmentllm.lifecycle import _errors  # pyright: ignore[reportPrivateUsage]
@@ -113,7 +113,9 @@ def _job_limits(
             manifest.batch_context.max_source_bytes,
         )
     elif isinstance(manifest, ExecutableRunManifestV14):
-        record_bytes, source_bytes = ORDINARY_RESULT_LIMITS
+        record_bytes, source_bytes = ordinary_result_limits(
+            native_comparative=manifest.native_comparative
+        )
         return BatchProviderJobLimitsV1(
             max_requests=100_000, max_input_bytes=256_000_000
         ), BatchJobRouteLimitsV1(

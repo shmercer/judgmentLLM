@@ -58,7 +58,13 @@ ANTHROPIC_BATCH_NATIVE_MODELS = frozenset({"claude-haiku-5-5", "claude-sonnet-5-
 ORDINARY_COMPARATIVE_MAX_MEMBERS = 27
 ORDINARY_RUBRIC_MAX_MEMBERS = 128
 ORDINARY_MAX_INPUT_BYTES = 100_000
-ORDINARY_RESULT_LIMITS = (65_536, 1_048_576)  # record and source bytes
+
+
+def ordinary_result_limits(*, native_comparative: bool) -> tuple[int, int]:
+    """Return the ordinary reader's framed record and source byte ceilings."""
+    # Reserve one 64 KiB frame for each of the 27 verified pilot members.
+    # Future changes to input admission must re-evaluate this source ceiling.
+    return 65_536, 1_769_472 if native_comparative else 1_048_576
 
 
 def batch_source_id(manifest_sha256: str, shard_id: str, submission_id: str) -> str:
