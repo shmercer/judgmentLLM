@@ -165,6 +165,7 @@ def latest(
     model: type[T],
     *,
     require_retained: bool = False,
+    bounded_reads: bool = False,
 ) -> T | None:
     row = repository.connection.execute(
         "SELECT record_json,receipt_sha256 FROM batch_facts WHERE run_id=? AND kind=? AND entity_id=? ORDER BY fact_seq DESC LIMIT 1",
@@ -173,11 +174,18 @@ def latest(
     if row is None:
         return None
     result = model.model_validate_json(row[0])
-    if bytes_digest(canonical_bytes(result)) != row[1]:
+    raw = canonical_bytes(result)
+    if bytes_digest(raw) != row[1]:
         raise IntegrityError("batch fact identity conflicts")
-    retained = ArtifactStore(repository.run_directory(run_id), create=False).verify(
-        repository.get_artifact(run_id, row[1])
-    )
+    if bounded_reads:
+        identity = repository.get_registered_artifact(run_id, row[1])
+        if identity.byte_length != len(raw):
+            raise IntegrityError("batch fact length conflicts")
+    else:
+        identity = repository.get_artifact(run_id, row[1])
+    retained = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=bounded_reads
+    ).verify(identity)
     if require_retained and retained is None:
         raise IntegrityError("batch fact requires a retained artifact")
     return result
