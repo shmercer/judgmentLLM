@@ -235,19 +235,38 @@ if __name__ == "__main__":
 
         from test_openai_batch_waves import fixture_pass
 
+        from judgmentllm.persistence.models import IntegrityError
+
+        controls = json.loads(options)
+        release_bundle_id = controls.pop("release_bundle_id", None)
+
         def wave_checkpoint(stage: str, _identity: str) -> None:
-            if stage == fault and service.events().count(("POST", "/v1/batches")) == 2:
+            creates = (
+                1
+                if stage in ("after_openai_batch_cursor", "after_openai_followup_claim")
+                else 2
+            )
+            if (
+                stage == fault
+                and service.events().count(("POST", "/v1/batches")) == creates
+            ):
                 os._exit(73)
 
-        result = asyncio.run(
-            fixture_pass(
-                root / "store",
-                spec,
-                service,
-                BatchControlOptionsV1(**json.loads(options)),
-                wave_checkpoint,
+        try:
+            result = asyncio.run(
+                fixture_pass(
+                    root / "store",
+                    spec,
+                    service,
+                    BatchControlOptionsV1(**controls),
+                    wave_checkpoint,
+                    release_bundle_id=release_bundle_id,
+                )
             )
-        )
+        except IntegrityError as error:
+            if release_bundle_id is None:
+                raise
+            result = {"rejected": str(error)}
         print(json.dumps(result))
         sys.exit(0)
     if action == "prepare":

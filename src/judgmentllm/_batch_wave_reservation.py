@@ -89,10 +89,10 @@ def read_initial_wave_reservation(
     return reservation
 
 
-def reserve_initial_wave(
+def verify_owned_wave_plan(
     ownership: ExecutorOwnership, plan: BatchJobPlanV2
-) -> _InitialWaveReservation | None:
-    """Claim one advisory wave for a sealed, untouched run with unknown quota."""
+) -> BatchJobPlanV2:
+    """Recheck the saved plan while the executor holds the original run."""
     ownership._require_owner()  # pyright: ignore[reportPrivateUsage]
     owner = ownership.owner
     run_id = ownership.run_id
@@ -115,6 +115,40 @@ def reserve_initial_wave(
     )
     if verified != plan:
         raise IntegrityError("Batch reservation plan differs from sealed preparation")
+    return verified
+
+
+def require_wave_run_open(repository: Repository, run_id: str, seal: str) -> None:
+    run = repository.get_run(run_id)
+    if run.manifest_sha256 != seal or run.state not in (
+        "submitted",
+        "running",
+        "partial",
+    ):
+        raise IntegrityError("Batch run is no longer eligible for a wave")
+    # A stop reference can precede its SQL projection.
+    for kind in ("stop", "cancel_all"):
+        if (
+            stopped(repository, run_id, kind)
+            or read_reference(
+                repository,
+                run_id,
+                f"batch/{kind}.json",
+                BatchStopV1,
+                bounded_reads=True,
+            )
+            is not None
+        ):
+            raise IntegrityError("Batch run has a durable stop command")
+
+
+def reserve_initial_wave(
+    ownership: ExecutorOwnership, plan: BatchJobPlanV2
+) -> _InitialWaveReservation | None:
+    """Claim one advisory wave for a sealed, untouched run with unknown quota."""
+    verified = verify_owned_wave_plan(ownership, plan)
+    repository, run_id, owner = ownership.repository, ownership.run_id, ownership.owner
+    assert owner is not None
     if verified.queue is None or not verified.jobs:
         return None
     states: dict[_JobKey, _JobState] = {
@@ -139,27 +173,10 @@ def reserve_initial_wave(
         )
 
     with repository.execution_transaction(run_id, owner.token):
-        run = repository.get_run(run_id)
-        if (
-            run.manifest_sha256 != reservation.source_manifest_sha256
-            or run.state != "submitted"
-        ):
+        if repository.get_run(run_id).state != "submitted":
             raise IntegrityError("Batch run is no longer eligible for an initial wave")
-        # A stop reference can precede its SQL projection. Likewise an intent
-        # can survive a forward with no submission acknowledgement or receipt.
-        for kind in ("stop", "cancel_all"):
-            if (
-                stopped(repository, run_id, kind)
-                or read_reference(
-                    repository,
-                    run_id,
-                    f"batch/{kind}.json",
-                    BatchStopV1,
-                    bounded_reads=True,
-                )
-                is not None
-            ):
-                raise IntegrityError("Batch run has a durable stop command")
+        require_wave_run_open(repository, run_id, reservation.source_manifest_sha256)
+        # An intent can survive a forward with no acknowledgement or receipt.
         if repository.connection.execute(
             "SELECT 1 FROM batch_operations WHERE run_id=? "
             "UNION ALL SELECT 1 FROM submissions WHERE run_id=? LIMIT 1",

@@ -147,12 +147,26 @@ including a repartition that overlaps an already reserved member. Only a
 committed registration counts, and ownership turnover or a transport
 failure leaves it held.
 
-The reservation is an advisory claim in that local registry. A future
-dispatcher needs an executable partition binding and a reviewed disposition
-rule before it can consume or release the claim. The existing artifact
-registration event advances the watermark for new audits. Previously
-published cuts keep their original watermarks, and V1 and V2 plan encodings
-remain the same.
+The reservation is an advisory claim in that local registry. The existing
+artifact registration event advances the watermark for new audits.
+Previously published cuts keep their original watermarks, and V1 and V2 plan
+encodings remain the same.
+
+### Owned Responses follow-up claim (issue #221)
+
+The private follow-up seam covers two already sealed, full-capture direct
+Responses rubric shards. Both saved V2 partitions must match the original
+shards. The owner verifies the first shard's upload and create journal,
+retained create receipt, completed Job, screened source EOF and exact member
+outcomes. The named audit must verify against the original store and cover
+the current fact and result watermarks before the claim transaction commits.
+
+One owned artifact records the release and the next reservation together.
+After a process exit, a new owner can reuse that exact claim while the next
+shard remains prepared and the journal shows no send intent, submission or
+upload receipt. A registered intent retains demand and requires the existing
+receipt recovery path. The claim conveys local eligibility. Public admission
+and create proof still require one shard.
 
 ### Multi-job follow-ups
 
@@ -201,14 +215,12 @@ remain the same.
 The [two-wave Responses fixture](../tests/test_openai_batch_waves.py) runs a
 saved V2 plan against two already sealed shards using two requests per shard
 and a 32 KiB input target. The fixture's synthetic pool fits one job at 80%
-utilization. The next wave follows a verified audit of the first job's
-completed members and screened source EOF. A process exit after the second
-create receipt exercises local recovery, and a lost first create
-acknowledgment keeps the first reservation held. This fixture uses the
-existing SDK mock, operation journal and audit readers. Public direct
-admission and create proof remain single-shard. Repartitioned executable
-inputs, larger request/result envelopes, and live account capacity require
-separate evidence.
+utilization. The fixture rejects an audit recorded before EOF, exits
+after the follow-up claim, and exits again after the second create receipt.
+Losing either create acknowledgment retains its demand across restart. The
+fixture uses the existing SDK mock, operation journal and audit readers.
+Repartitioned executable inputs, larger request/result envelopes and live
+account capacity require separate evidence.
 
 ## Retained PR2 contract
 

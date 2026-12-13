@@ -21,7 +21,6 @@ from test_batch_exports_retry import file_path
 from judgmentllm import native_batch, plan_batch_jobs
 from judgmentllm._batch_wave_policy import (
     _job_key,
-    _JobState,
     _PoolScope,
     _VerifiedPoolSnapshot,
     select_capacity_wave,
@@ -30,7 +29,7 @@ from judgmentllm._batch_wave_reservation import (
     read_initial_wave_reservation,
     reserve_initial_wave,
 )
-from judgmentllm.batch_job_plan import BatchJobPlanV2, BatchJobSizeV1, BatchPlannedJobV2
+from judgmentllm.batch_job_plan import BatchJobPlanV2, BatchJobSizeV1
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchOperationIntentV1,
@@ -38,10 +37,13 @@ from judgmentllm.batch_models import (
     OpenAIBatchShardV1,
 )
 from judgmentllm.config import RunSpecification, load_run_spec
-from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_admission import (
     _original_create_receipt,
     _sender_intents,
+)
+from judgmentllm.execution._openai_batch_wave import (
+    read_openai_followup_wave,
+    reserve_openai_followup_wave,
 )
 from judgmentllm.execution.batch_exports import BatchAuditReportV1
 from judgmentllm.execution.native_batch import (
@@ -53,9 +55,8 @@ from judgmentllm.execution.native_batch import (
 from judgmentllm.execution.openai_batch import OpenAIBatchSession
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
-from judgmentllm.persistence.models import SHA256
 from judgmentllm.persistence.native_batch import read_reference
-from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.preparation import _load_manifest
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
@@ -66,14 +67,6 @@ from judgmentllm.results import RubricResult
 # collector ceilings continue to come from the original context.
 _TARGETS = BatchJobSizeV1(max_requests=2, max_input_bytes=32_768)
 _RUN = "001"
-_MEDIA = "application/vnd.judgmentllm.synthetic-followup-wave+json"
-
-
-class _FollowupWave(EvidenceModel):
-    source_manifest_sha256: SHA256
-    job: BatchPlannedJobV2
-    previous_create_sha256: SHA256
-    previous_bundle_id: SHA256
 
 
 async def fixture_pass(
@@ -82,6 +75,8 @@ async def fixture_pass(
     service: Any,
     options: BatchControlOptionsV1,
     fault: Fault,
+    *,
+    release_bundle_id: str | None = None,
 ) -> dict[str, object]:
     """Advance one bounded pass over two original, executable fixture shards."""
     plan = BatchJobPlanV2.model_validate_json((root.parent / "plan.json").read_bytes())
@@ -100,10 +95,6 @@ async def fixture_pass(
     )
     # A declared synthetic pool with room for one job at the 80% target.
     pool = _VerifiedPoolSnapshot(scope, (demand * 100 + 79) // 80, 0, 0)
-    keys = [_job_key(plan, job) for job in plan.jobs]
-    states: dict[tuple[str, tuple[str, ...]], _JobState] = dict.fromkeys(
-        keys, "eligible_unsent"
-    )
     with ReadOnlyRepository(root) as inspection:
         manifest = _load_manifest(inspection, _RUN, unsealed=False)
         assert isinstance(manifest, ExecutableRunManifestV13)
@@ -149,7 +140,7 @@ async def fixture_pass(
                     for member in members
                 ]
                 shards.append(shard)
-            first_shard, second_shard = shards
+            first_shard, _ = shards
 
             async def submit(shard: OpenAIBatchShardV1) -> dict[str, object]:
                 # Authority comes only from this injected fixture call. The
@@ -163,7 +154,10 @@ async def fixture_pass(
             initial = read_initial_wave_reservation(repository, _RUN)
             if initial is None:
                 wave = select_capacity_wave(
-                    plan, states, scope=scope, verified_pool=pool
+                    plan,
+                    {_job_key(plan, job): "eligible_unsent" for job in plan.jobs},
+                    scope=scope,
+                    verified_pool=pool,
                 )
                 assert (
                     wave.job_ordinals == (first.ordinal,)
@@ -173,9 +167,8 @@ async def fixture_pass(
                 assert claim is not None and claim.job == first
                 return await submit(first_shard)
             assert initial.job == first
-            followup = _followup_wave(repository)
-            terminal: list[str] = []
-            for job, shard, key in zip(plan.jobs, shards, keys, strict=True):
+            followup = read_openai_followup_wave(repository, _RUN)
+            for job, shard in zip(plan.jobs, shards, strict=True):
                 if job == second and followup is None:
                     break
                 operations = repository.connection.execute(
@@ -197,29 +190,17 @@ async def fixture_pass(
                     session, shard, intents, allow_missing=True
                 )
                 if receipt is None:
-                    # Even a fixture listing could expose this remote job. A
-                    # missing named receipt grants no resend or local release.
-                    states[key] = "uncertain"
-                    wave = select_capacity_wave(
-                        plan, states, scope=scope, verified_pool=pool
-                    )
-                    assert job.estimated_input_tokens is not None
-                    assert wave.job_ordinals == ()
-                    assert wave.planning_budget == demand - job.estimated_input_tokens
+                    if job == second:
+                        target = reserve_openai_followup_wave(
+                            session,
+                            plan,
+                            bundle_id=release_bundle_id,
+                            scope=scope,
+                            verified_pool=pool,
+                        )
+                        if target is not None:
+                            return await submit(target)
                     return {"held": job.ordinal}
-
-                if job == second:
-                    assert followup is not None and followup.job == second
-                    assert (
-                        followup.source_manifest_sha256 == plan.source_manifest_sha256
-                    )
-                    assert followup.previous_create_sha256 == terminal[0]
-                    previous = native_batch.export_batch_provenance(
-                        _RUN, store=root, bundle_id=followup.previous_bundle_id
-                    )
-                    assert previous.manifest.cut.member_receipt_count == len(
-                        first.members
-                    )
 
                 # Scope the ordinary reference guard to this original create.
                 # Only this active job may need a read in the current pass.
@@ -243,84 +224,28 @@ async def fixture_pass(
                 if status is not None and status.state == "completed":
                     if session.wait_sources(shard, submission, status) == "ready":
                         await session.collect_ready(spec, False)
-                    if session.wait_sources(
-                        shard, submission, status
-                    ) == "settled" and all(
-                        repository.get_results_for_attempt(_RUN, m.attempt_id)
-                        for m in job.members
-                    ):
-                        terminal.append(receipt_sha256)
-                        states[key] = "verified_terminal"
+                    if session.wait_sources(shard, submission, status) == "settled":
                         session.verified_direct_create = None
                         continue
-                states[key] = "accepted"
-                assert (
-                    select_capacity_wave(
-                        plan, states, scope=scope, verified_pool=pool
-                    ).job_ordinals
-                    == ()
-                )
                 return {"held": job.ordinal}
 
             if followup is not None:
                 return {"complete": True}
-            wave = select_capacity_wave(plan, states, scope=scope, verified_pool=pool)
-            assert (
-                wave.job_ordinals == (second.ordinal,)
-                and wave.planning_budget == demand
+            if release_bundle_id is None:
+                cut = native_batch.export_batch_provenance(_RUN, store=root)
+                release_bundle_id = cut.manifest.bundle_id
+            target = reserve_openai_followup_wave(
+                session,
+                plan,
+                bundle_id=release_bundle_id,
+                scope=scope,
+                verified_pool=pool,
             )
-            cut = native_batch.export_batch_provenance(_RUN, store=root)
-            assert cut.manifest.cut.member_receipt_count == len(first.members)
-            native_batch.export_batch_provenance(
-                _RUN, store=root, bundle_id=cut.manifest.bundle_id
-            )
-            claim = _FollowupWave(
-                source_manifest_sha256=plan.source_manifest_sha256,
-                job=second,
-                previous_create_sha256=terminal[0],
-                previous_bundle_id=cut.manifest.bundle_id,
-            )
-            with repository.execution_transaction(_RUN, session.token):
-                assert (
-                    repository.connection.execute(
-                        "SELECT 1 FROM batch_operations WHERE run_id=? AND shard_id=?",
-                        (_RUN, second_shard.shard_id),
-                    ).fetchone()
-                    is None
-                )
-                artifact = session.store.put(canonical_bytes(claim), _MEDIA)
-                repository.register_artifact(_RUN, artifact)
-            return await submit(second_shard)
+            if target is None:
+                return {"held": second.ordinal}
+            return await submit(target)
     finally:
         await adapter.aclose()
-
-
-def _followup_wave(repository: Repository) -> _FollowupWave | None:
-    from judgmentllm.persistence.artifacts import ArtifactStore
-
-    identities = repository.connection.execute(
-        "SELECT sha256 FROM artifacts WHERE run_id=? AND media_type=? LIMIT 2",
-        (_RUN, _MEDIA),
-    ).fetchall()
-    if not identities:
-        return None
-    (identity,) = identities
-    registered = repository.get_registered_artifact(_RUN, identity[0])
-    assert (
-        repository.connection.execute(
-            "SELECT 1 FROM events WHERE run_id=? AND kind='artifact_registered' "
-            "AND entity_id=? AND owner_token IS NOT NULL",
-            (_RUN, registered.sha256),
-        ).fetchone()
-        is not None
-    )
-    store = ArtifactStore(
-        repository.run_directory(_RUN), create=False, bounded_reads=True
-    )
-    raw = store.read(registered)
-    claim = _FollowupWave.model_validate_json(raw)
-    assert canonical_bytes(claim) == raw
-    return claim
 
 
 def _case(root: Path) -> tuple[Path, Any]:
@@ -360,11 +285,13 @@ def test_openai_fixture_automatically_advances_the_second_wave(tmp_path: Path) -
             _RUN, store=store, manifest_sha256=plan.source_manifest_sha256
         )
 
-    def advance(rows: int = 128, fault: str | None = None) -> Any:
+    def advance(
+        rows: int = 128, fault: str | None = None, bundle_id: str | None = None
+    ) -> Any:
         return child(
             tmp_path,
             "capacity-wave",
-            options={"max_result_rows": rows},
+            options={"max_result_rows": rows, "release_bundle_id": bundle_id},
             small_shards=2,
             fault=fault,
             timeout=30,
@@ -380,8 +307,35 @@ def test_openai_fixture_automatically_advances_the_second_wave(tmp_path: Path) -
     assert advance() == {"held": 0}
     assert [(m, p) for m, p in service.events() if m == "POST"] == traffic
 
-    # In the first pass allowed to submit wave two, the SDK has created it,
-    # but the child exits after writing its original create receipt.
+    # Having all member outcomes does not prove that the stream reached EOF.
+    advance(fault="after_openai_batch_cursor")
+    before_eof = native_batch.export_batch_provenance(_RUN, store=store)
+    assert before_eof.manifest.cut.member_receipt_count == 2
+    assert advance(bundle_id=before_eof.manifest.bundle_id) == {
+        "rejected": "OpenAI Batch release audit is stale or has conflicting evidence"
+    }
+    with ReadOnlyRepository(store) as repo:
+        assert read_openai_followup_wave(repo, _RUN) is None
+        assert repo.summary(_RUN).results == 4
+
+    advance(fault="after_openai_followup_claim")
+    assert [(m, p) for m, p in service.events() if m == "POST"] == traffic
+    with ReadOnlyRepository(store) as repo:
+        claimed = read_openai_followup_wave(repo, _RUN)
+        assert claimed is not None and claimed.job == plan.jobs[1]
+        assert (
+            repo.connection.execute(
+                "SELECT count(*) FROM batch_operations WHERE shard_id=?",
+                (claimed.shard_id,),
+            ).fetchone()[0]
+            == 0
+        )
+    assert advance(bundle_id=partial.manifest.bundle_id) == {
+        "rejected": "OpenAI Batch follow-up disagrees with its registered claim"
+    }
+
+    # Fresh ownership reuses the exact committed claim. This child exits
+    # only after the original create receipt for the recovered send is saved.
     advance(fault="after_batch_operation_receipt")
     with ReadOnlyRepository(store) as repo:
         first_create, second_create = repo.connection.execute(
@@ -396,8 +350,8 @@ def test_openai_fixture_automatically_advances_the_second_wave(tmp_path: Path) -
             bounded_reads=True,
         )
         assert receipt is not None and receipt.remote_id == "batch_2"
-        followup = _followup_wave(repo)
-        assert followup is not None and followup.job == plan.jobs[1]
+        followup = read_openai_followup_wave(repo, _RUN)
+        assert followup == claimed
     assert advance() == {"held": 1}
     assert advance() == {"complete": True}
     final = native_batch.export_batch_provenance(_RUN, store=store)
@@ -483,26 +437,45 @@ def test_openai_fixture_automatically_advances_the_second_wave(tmp_path: Path) -
 
 
 @pytest.mark.serial
-def test_openai_fixture_keeps_wave_demand_after_lost_create_ack(tmp_path: Path) -> None:
+@pytest.mark.parametrize("lost_wave", [0, 1], ids=["first", "followup"])
+def test_openai_fixture_keeps_wave_demand_after_lost_create_ack(
+    tmp_path: Path, lost_wave: int
+) -> None:
     store, service = _case(tmp_path)
+
+    def advance(rows: int = 128) -> Any:
+        return child(
+            tmp_path,
+            "capacity-wave",
+            small_shards=2,
+            timeout=30,
+            options={"max_result_rows": rows},
+        )
+
+    if lost_wave == 1:
+        assert advance() == {"submitted": 0, "accepted": True}
+        assert advance(1) == {"held": 0}
+        assert advance() == {"held": 0}
     service.set("lose_create_ack", True)
-    assert child(tmp_path, "capacity-wave", small_shards=2, timeout=30) == {
-        "submitted": 0,
+    assert advance() == {
+        "submitted": lost_wave,
         "accepted": False,
     }
+    with ReadOnlyRepository(store) as repo:
+        claim = read_openai_followup_wave(repo, _RUN)
+        assert (claim is not None) == (lost_wave == 1)
     before = service.events()
-    assert child(tmp_path, "capacity-wave", small_shards=2, timeout=30) == {"held": 0}
+    assert advance() == {"held": lost_wave}
     assert service.events() == before
     with ReadOnlyRepository(store) as repo:
         held = read_initial_wave_reservation(repo, _RUN)
         assert held is not None and held.planned_demand
-        assert repo.summary(_RUN).results == 0
-        assert (
-            repo.connection.execute("SELECT count(*) FROM batch_operations").fetchone()[
-                0
-            ]
-            == 2
-        )
-        assert _followup_wave(repo) is None
+        assert repo.summary(_RUN).results == 4 * lost_wave
+        assert repo.connection.execute(
+            "SELECT count(*) FROM batch_operations"
+        ).fetchone()[0] == 2 * (lost_wave + 1)
+        assert read_openai_followup_wave(repo, _RUN) == claim
     with service.connect() as db:
-        assert db.execute("SELECT id FROM jobs").fetchall() == [("batch_1",)]
+        assert db.execute("SELECT id FROM jobs ORDER BY id").fetchall() == [
+            (f"batch_{i + 1}",) for i in range(lost_wave + 1)
+        ]
