@@ -198,6 +198,18 @@ remain the same.
    outcomes, missing values, scale maps and usage once per physical request.
    [Existing R Batch checks](r-interoperability.md#m5-pr2-native-batch)
 
+The [two-wave Responses fixture](../tests/test_openai_batch_waves.py) runs a
+saved V2 plan against two already sealed shards using two requests per shard
+and a 32 KiB input target. The fixture's synthetic pool fits one job at 80%
+utilization. The next wave follows a verified audit of the first job's
+completed members and screened source EOF. A process exit after the second
+create receipt exercises local recovery, and a lost first create
+acknowledgment keeps the first reservation held. This fixture uses the
+existing SDK mock, operation journal and audit readers. Public direct
+admission and create proof remain single-shard. Repartitioned executable
+inputs, larger request/result envelopes, and live account capacity require
+separate evidence.
+
 ## Retained PR2 contract
 
 PR2 provides durable batch orchestration with an

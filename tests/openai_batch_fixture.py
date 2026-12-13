@@ -230,6 +230,26 @@ if __name__ == "__main__":
 
         patch.setattr(OpenAIBatchSession, "__init__", expired)
     spec = load_run_spec(root / "spec.json")
+    if action == "capacity-wave":
+        import asyncio
+
+        from test_openai_batch_waves import fixture_pass
+
+        def wave_checkpoint(stage: str, _identity: str) -> None:
+            if stage == fault and service.events().count(("POST", "/v1/batches")) == 2:
+                os._exit(73)
+
+        result = asyncio.run(
+            fixture_pass(
+                root / "store",
+                spec,
+                service,
+                BatchControlOptionsV1(**json.loads(options)),
+                wave_checkpoint,
+            )
+        )
+        print(json.dumps(result))
+        sys.exit(0)
     if action == "prepare":
         result = native_batch.prepare_batch(spec, store=root / "store", run_id="001")
     else:
