@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import socket
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fixture_artifacts import snapshot
 from openai_batch_fixture import Service, diagnostic_records, install
 from test_batch_exports_retry import file_path
 from test_openai_batch_recovery import setup
@@ -1022,6 +1024,317 @@ def test_error_only_absent_output_and_duplicate_usage_unknown(
         )
         assert {r.status for r in repo.iter_results("001")} == {"errored"}
     assert b"PROHIBITED_ERROR_TEXT" not in store_bytes(store)
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "diagnostic_cut",
+        "observation_cut",
+        "conflicting_prefix",
+        "replaced_ahead",
+        "later_member",
+        "receipt_cut",
+        "unknown",
+        "untrusted",
+    ],
+)
+def test_named_responses_audit_binds_only_the_original_committed_category(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: str, case: str
+) -> None:
+    from openai_batch_fixture import child, specification
+
+    from judgmentllm.batch_models import BatchMemberReceiptV1
+    from judgmentllm.execution import _openai_batch_admission, _openai_batch_failure
+    from judgmentllm.execution.batch_exports import (
+        BatchAuditReportV1,
+        audit_lines,
+        export_batch_audit,
+    )
+    from judgmentllm.persistence.artifacts import ArtifactStore
+    from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+    from judgmentllm.persistence.models import ArtifactIntegrityError
+    from judgmentllm.persistence.ownership import ExecutorOwnership
+    from judgmentllm.persistence.repository import Repository
+    from judgmentllm.providers import openai_batch
+
+    spec = specification(tmp_path, capture=capture)
+    (tmp_path / "spec.json").write_text(spec.model_dump_json(), encoding="utf-8")
+    store, scratch = tmp_path / "store", tmp_path / "audit-scratch"
+    scratch.mkdir()
+    service = Service(tmp_path / "service.sqlite")
+    child(tmp_path, "prepare")
+    service.configure(store, spec)
+    child(tmp_path, "submit")
+    child(tmp_path, "poll")
+    first, second = service.file("file-output_1")[0].splitlines()
+    if case == "later_member":
+        first, second = second, first
+    row_width = max(256, len(second))
+    member_key = json.loads(first)["custom_id"]
+
+    def set_error(code: str) -> int:
+        row = {
+            "custom_id": member_key,
+            "response": None,
+            "error": {"code": code, "message": "PROHIBITED_ERROR_TEXT"},
+        }
+        if case == "untrusted":
+            row["api_key"] = "PROHIBITED_KEY_VALUE"
+        error = json.dumps(row).encode().ljust(row_width)
+        lines = (second, error) if case == "later_member" else (error, second)
+        data = b"\n".join(lines) + b"\n"
+        service.file("file-output_1", body=data, declared=len(data))
+        return len(data)
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail(
+            "Named audit attempted credentials, transport or a writable registry"
+        )
+
+    def verify(
+        published: BatchAuditReportV1, *, selected_key: str = member_key
+    ) -> str | None:
+        before, traffic = snapshot(store), service.events()
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(Repository, "__init__", forbidden)
+                patch.setattr(socket, "getaddrinfo", forbidden)
+                patch.setattr(socket.socket, "connect", forbidden)
+                patch.setattr(
+                    _openai_batch_admission, "_resolve_credentials", forbidden
+                )
+                patch.setattr(openai_batch, "_resolve_credentials", forbidden)
+                patch.setattr(openai_batch.OpenAIBatchAdapter, "client", forbidden)
+                return _openai_batch_failure.inspect_member_failure_category(
+                    store,
+                    "001",
+                    bundle_id=published.manifest.bundle_id,
+                    attempt_id=member(published)["preparation"]["attempt_id"],
+                    member_key=selected_key,
+                    scratch_directory=scratch,
+                )
+        finally:
+            assert snapshot(store) == before and service.events() == traffic
+            assert list(scratch.iterdir()) == []
+
+    def rows(audit: BatchAuditReportV1, name: str) -> list[dict[str, Any]]:
+        file = next(file for file in audit.manifest.files if file.name == name)
+        return [json.loads(line) for line in audit_lines(file_path(audit, name), file)]
+
+    def member(audit: BatchAuditReportV1) -> dict[str, Any]:
+        return next(
+            row
+            for row in rows(audit, "members.jsonl")
+            if row["preparation"]["member_key"] == member_key
+        )
+
+    code = "PROHIBITED_UNKNOWN_CODE" if case == "unknown" else "batch_expired"
+    size = set_error(code)
+    if case != "later_member":
+        cut = {
+            "diagnostic_cut": "after_openai_batch_row_diagnostic",
+            "observation_cut": "after_batch_member_observation",
+            "conflicting_prefix": "after_openai_batch_cursor",
+            "replaced_ahead": "after_batch_member_results",
+            "receipt_cut": "after_batch_member_receipt",
+            "unknown": "after_batch_member_observation",
+            "untrusted": "after_batch_member_observation",
+        }[case]
+        child(tmp_path, "collect", fault=cut)
+    earlier = export_batch_audit("001", store)
+    original = member(earlier)
+    assert (original["evidence"] is not None) == (
+        case not in {"diagnostic_cut", "receipt_cut", "later_member"}
+    )
+    assert bool(original["result_ids"]) == (
+        case in {"conflicting_prefix", "replaced_ahead"}
+    )
+    earlier_category = (
+        "batch_expired"
+        if case in {"observation_cut", "conflicting_prefix", "replaced_ahead"}
+        else None
+    )
+    assert verify(earlier) == earlier_category
+    if case == "diagnostic_cut" or case == "conflicting_prefix":
+        # Swapping the row preserves both the diagnostic key and screened bytes.
+        assert set_error("invalid_json_line") == size
+    if case == "replaced_ahead":
+        data = second.ljust(row_width) + b"\n" + second + b"\n"
+        assert len(data) == size
+        service.file("file-output_1", body=data, declared=size)
+    for _ in range(4):
+        if not child(tmp_path, "resume")["batch"]["recovery_required"]:
+            break
+    else:
+        pytest.fail("Original synthetic job did not finish")
+    assert [event for event in service.events() if event[0] == "POST"] == [
+        ("POST", "/v1/files"),
+        ("POST", "/v1/batches"),
+    ]
+    settled = export_batch_audit("001", store)
+    expected = {
+        "diagnostic_cut": "invalid_json_line",
+        "observation_cut": "batch_expired",
+        "later_member": "batch_expired",
+    }.get(case)
+    assert verify(settled) == expected
+    assert verify(earlier) == (
+        None if case in {"conflicting_prefix", "replaced_ahead"} else earlier_category
+    )
+    assert verify(settled, selected_key=json.loads(second)["custom_id"]) is None
+    failed = member(settled)
+    assert failed["preparation"] == original["preparation"]
+    assert len(failed["result_ids"]) == 1
+    receipt = failed["evidence"]
+    assert receipt["kind"] == "provider_error" and receipt["original"] is None
+    assert receipt["usage"]["provider_outcome"] == "provider_failure"
+    assert receipt["usage"]["total_tokens"] is None
+    assert bool(receipt["retained"]["relative_path"]) == (capture == "full")
+    identity = receipt["identity"]
+    results = rows(settled, "results.jsonl")
+    (result,) = [row for row in results if row["attempt_id"] == identity["attempt_id"]]
+    assert (result["run_id"], result["request_uid"], result["status"]) == (
+        identity["run_id"],
+        identity["request_uid"],
+        "errored",
+    )
+    assert identity["request_uid"] == original["preparation"]["request_uid"]
+    assert identity["attempt_id"] == original["preparation"]["attempt_id"]
+    assert {row["status"] for row in results} == {"complete", "errored"}
+
+    controls = [row["record"] for row in rows(settled, "controls.jsonl")]
+    (binding,) = [
+        row
+        for row in controls
+        if row.get("record_type") == "openai_batch_source_binding_v1"
+        and row["ready"]["source_id"] == receipt["source_id"]
+    ]
+    (create,) = [
+        row["receipt"]
+        for row in rows(settled, "operations.jsonl")
+        if row["intent"]["kind"] == "create"
+    ]
+    assert create["outcome"] == "accepted"
+    assert binding["create_receipt_sha256"] == bytes_digest(canonical_bytes(create))
+    assert (
+        binding["job"]["submission_id"]
+        == create["instance_id"]
+        == identity["submission_id"]
+    )
+    assert binding["job"]["remote_id"] == create["remote_id"]
+    assert (binding["job"]["endpoint"], binding["job"]["provider_state"]) == (
+        "/v1/responses",
+        "completed",
+    )
+    (diagnostic,) = [
+        row
+        for row in controls
+        if row.get("operation") == "result_row" and row["member_key"] == member_key
+    ]
+    assert (
+        diagnostic["binding_id"],
+        diagnostic["row_position"],
+        diagnostic["provider_code"],
+    ) == (
+        receipt["source_id"],
+        receipt["source_position"],
+        None if case == "unknown" else "batch_expired",
+    )
+    (success,) = [
+        row["evidence"]
+        for row in rows(settled, "members.jsonl")
+        if row["evidence"]["kind"] == "response"
+    ]
+    assert [
+        success["usage"][field]
+        for field in ("input_tokens", "output_tokens", "total_tokens")
+    ] == [20, 10, 30]
+    persisted = store_bytes(store)
+    assert b"PROHIBITED_ERROR_TEXT" not in persisted
+    assert b"PROHIBITED_UNKNOWN_CODE" not in persisted
+    assert b"PROHIBITED_KEY_VALUE" not in persisted
+    if case != "replaced_ahead":
+        error_position = 1 if case == "later_member" else 0
+        assert receipt["source_position"] == error_position
+        assert (
+            bytes_digest(
+                service.file("file-output_1")[0].splitlines()[error_position]
+            ).encode()
+            not in persisted
+        )
+
+    with ReadOnlyRepository(store, preserve_files=True) as repository:
+        run = repository.run_directory("001")
+        artifact = repository.get_registered_artifact(
+            "001", bytes_digest(canonical_bytes(receipt))
+        )
+    assert artifact.relative_path is not None
+    path = run / artifact.relative_path
+    raw = ArtifactStore(run, create=False, bounded_reads=True).read(artifact)
+    path.write_bytes(b" " * len(raw))
+    try:
+        with pytest.raises(
+            ArtifactIntegrityError,
+            match="retained artifact failed content verification",
+        ):
+            verify(settled)
+    finally:
+        path.write_bytes(raw)
+
+    if case == "receipt_cut":
+        # A pre-observation receipt can settle generically. Even a registered
+        # category commitment after its observation cannot backfill its history.
+        with (
+            Repository(store) as repository,
+            ExecutorOwnership(repository, "001") as owner,
+        ):
+            assert owner.owner is not None
+            with repository.execution_transaction("001", owner.owner.token):
+                _openai_batch_failure.bind_initial(
+                    repository,
+                    BatchMemberReceiptV1.model_validate_json(raw),
+                    "batch_expired",
+                )
+        latest = export_batch_audit("001", store)
+        assert verify(latest) is None
+        assert member(latest) == failed
+
+
+def test_responses_failure_inspection_rejects_aliased_run_before_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.execution import batch_exports
+    from judgmentllm.execution._openai_batch_failure import (
+        inspect_member_failure_category,
+    )
+    from judgmentllm.persistence.hashing import bytes_digest
+    from judgmentllm.persistence.models import IntegrityError
+
+    root, relocated = tmp_path / "store", tmp_path / "relocated"
+    runs = root / "runs"
+    runs.mkdir(parents=True)
+    relocated.mkdir()
+    try:
+        (runs / bytes_digest(b"001")).symlink_to(relocated, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("requires directory symlinks")
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("Aliased run reached named audit verification")
+
+    monkeypatch.setattr(batch_exports, "export_batch_audit", forbidden)
+    with pytest.raises(IntegrityError, match="requires the original run path"):
+        inspect_member_failure_category(
+            root,
+            "001",
+            bundle_id="unused",
+            attempt_id="unused",
+            member_key="unused",
+            scratch_directory=relocated,
+        )
+    assert list(relocated.iterdir()) == []
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])

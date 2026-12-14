@@ -7,6 +7,8 @@ from collections.abc import Iterator, Mapping
 from itertools import chain
 from typing import Literal, cast
 
+from pydantic import Field
+
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.evidence.usage import ReportedUsageInput
 from judgmentllm.openai_batch_transport import PreparedOpenAIBatchRequest
@@ -74,6 +76,18 @@ def _unsafe_decoded(decoded: object, active_key: str | None) -> bool:
 
 
 ScreenedResult = tuple[str, ProviderResponse, ReportedUsageInput, bytes, bool]
+OpenAIBatchFailureCategory = Literal["batch_expired", "invalid_json_line"]
+MEMBER_FAILURE_CATEGORIES: tuple[OpenAIBatchFailureCategory, ...] = (
+    "batch_expired",
+    "invalid_json_line",
+)
+
+
+class OpenAIBatchResponse(ProviderResponse):
+    # Decoded from the live Batch error envelope, never serialized in a row.
+    failure_category: OpenAIBatchFailureCategory | None = Field(
+        default=None, exclude=True, repr=False
+    )
 
 
 class ScreenedOpenAIBatchRowV1(EvidenceModel):
@@ -172,6 +186,7 @@ def screen_result(
         reported = ReportedUsageInput()
         kind, text, outcome = "provider_error", None, "provider_failure"
         exact = False
+        category = None
         if row.get("response") is not None:
             response = _mapping(row["response"])
             if set(response) - {
@@ -210,9 +225,21 @@ def screen_result(
             error = _mapping(row.get("error"))
             if set(error) - {"code", "message"}:
                 return None
-            # Error messages and arbitrary codes never enter durable evidence.
-            if error.get("code") == "batch_cancelled":
+            code = error.get("code")
+            if code == "batch_cancelled":
                 kind = "confirmed_cancellation"
+            elif (
+                endpoint == "responses"
+                and not allow_replay
+                and "api_key" not in row
+                and type(code) is str
+                and code in MEMBER_FAILURE_CATEGORIES
+                and (
+                    active_key is None
+                    or not contains_credential(code.encode(), active_key)
+                )
+            ):
+                category = code
         remote_id = reported_model = None
         if body is not None:
             remote_id = safe_id(
@@ -279,21 +306,25 @@ def screen_result(
                 )
             ):
                 return observation(saved, original, True)
-        return observation(saved, safe, False)
+        return observation(saved, safe, False, category)
     except (ValueError, TypeError, KeyError, UnicodeError):
         return None
 
 
 def observation(
-    saved: ScreenedOpenAIBatchRowV1, safe: bytes, exact: bool
+    saved: ScreenedOpenAIBatchRowV1,
+    safe: bytes,
+    exact: bool,
+    category: OpenAIBatchFailureCategory | None = None,
 ) -> ScreenedResult:
     key = semantic_digest(
         "batch-observation-v1",
         [saved.custom_id, "output" if saved.kind == "response" else "error"],
     )
-    response = ProviderResponse(
+    response = OpenAIBatchResponse(
         observation_key=key,
         kind=saved.kind,
+        failure_category=category,
         raw=canonical_bytes(saved),
         evidence=ProviderEvidence(
             provenance="provider_documented",
