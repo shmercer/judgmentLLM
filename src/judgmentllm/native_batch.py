@@ -334,6 +334,7 @@ def _prepare_batch(
             exhaustive_rendering=True,
             _batch_adapter=adapter,
             _batch_job_targets=job_targets,
+            _ordinary_openai_batch=openai and job_targets is None,
             _gemini_execution=enable_remote,
             _batch_phase=(lambda stage: report(stage, None)) if report else None,
         ):
@@ -579,7 +580,16 @@ def _batch_status(
                 gemini_direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
             )
             collection = None
+            original = None
             if isinstance(manifest, ExecutableRunManifestV13):
+                if manifest.ordinary_partition is not None:
+                    from judgmentllm.execution._openai_original_waves import (
+                        original_jobs,
+                    )
+
+                    assert run.manifest_sha256 is not None
+                    original = original_jobs(repository, manifest, run.manifest_sha256)
+
                 from judgmentllm.execution.openai_batch import collection_summary
 
                 collection = collection_summary(repository, identifier)
@@ -602,6 +612,7 @@ def _batch_status(
         directory = repository.run_directory(identifier)
         return BatchRunStatusV1(
             collection=collection,
+            original_jobs=original,
             run_id=identifier,
             run_status=run.state,
             source_manifest_sha256=run.manifest_sha256,
@@ -845,6 +856,34 @@ async def _control(
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.native_comparative
         )
+        if (
+            isinstance(manifest, ExecutableRunManifestV13)
+            and manifest.ordinary_partition is not None
+        ):
+            from judgmentllm.execution._openai_original_waves import (
+                control_original_waves,
+            )
+
+            return await control_original_waves(
+                action,
+                identifier,
+                root,
+                manifest,
+                budget,
+                spec=spec,
+                limits=submit_limits,
+                fault=_fault,
+                alternate_authorities=(
+                    openai_study_seal,
+                    gemini_keyring_seal,
+                    anthropic_study_seal,
+                    mock,
+                    retry,
+                    expected_create_proof_sha256,
+                ),
+                use_frozen_snapshot=use_frozen_snapshot,
+                publish_settled_cut=publish_settled_cut,
+            )
         ordinary_comparative = (
             comparative and openai_study_seal is None and action != "stop"
         )
@@ -1843,6 +1882,23 @@ def inspect_openai_batch_retry(
             preserve_files=True,
             scratch_directory=scratch,
         )
+    with (
+        _errors(identifier, root),
+        ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch
+        ) as repository,
+    ):
+        manifest = _load_manifest(
+            repository, identifier, unsealed=False, registered_manifest=True
+        )
+        if (
+            isinstance(manifest, ExecutableRunManifestV13)
+            and manifest.ordinary_partition is not None
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry requires an ordinary single-job OpenAI Responses Batch run",
+            )
     with _errors(identifier, root):
         return select_openai_batch_retry_candidates(
             root,

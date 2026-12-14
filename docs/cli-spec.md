@@ -1603,6 +1603,42 @@ Status without refresh is credential-free. Refresh, collect and resume on an
 ordinarily submitted job use the original credential and issue only provider reads.
 [Receipt and recovery contract](native-batch.md#ordinary-comparative-submission-and-recovery)
 
+### Ordinary OpenAI Responses multi-job execution
+
+Use the same configuration as the ordinary rubric or native forced-choice
+comparative route with full capture and an explicit output cap. Preparation
+automatically seals multiple jobs when the exact input exceeds the local job
+envelope. These commands operate on the original run and store.
+
+```console
+judgmentllm batch prepare --config CONFIG --run ID --store STORE --json
+judgmentllm batch submit --run ID --store STORE --json
+judgmentllm batch collect --run ID --store STORE --wait --json
+judgmentllm batch resume --run ID --store STORE --json
+judgmentllm batch collect --run ID --store STORE --wait --json
+judgmentllm results provenance --run ID --store STORE --json
+judgmentllm results provenance --run ID --store STORE --bundle-id BUNDLE_ID --json
+```
+
+Submit accepts one wave at a time with unknown account quota. After the active
+job's result sources are exhausted and its original member outcomes are
+retained, resume can dispatch the next sealed job using the original credential.
+Repeat wait or collect when a job has additional result sources. Exit 3 on
+remote controls reports pending work. Read `data.original_jobs` in seal order.
+`capacity_waiting` means a later job is waiting for a wave claim.
+`acceptance_uncertain` means an existing upload or create remains unresolved.
+`upload_accepted` identifies an original input File with a retained upload receipt.
+`ready` identifies an original job eligible for its first upload once the
+invocation has authority. An `accepted` entry has `acceptance.create_receipt`
+and its corresponding run, seal, shard and submission IDs. A receipt saved
+before projection can appear there before it contributes to `accepted_jobs`.
+Plain status and named audit reads require no credential. The optional submit
+limits apply to the total original workload and the per-member output cap.
+
+Save the original run, store and seal with each named audit ID for downstream
+reads. The [route contract](native-batch.md#ordinary-openai-responses-original-jobs)
+describes the envelopes, account binding, and recovery behavior.
+
 ### OpenAI Responses comparative admission
 
 Use the original #39 V3 comparative setup with independent forced choices,

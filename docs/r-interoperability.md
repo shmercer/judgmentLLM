@@ -1103,6 +1103,21 @@ echo before attaching a locally saved receipt to a collection outcome.
 Named V2 audit verification selects a result cut.
 [Original OpenAI create proof](cli-spec.md#original-openai-batch-create-proof)
 
+### Ordinary Responses multi-job result acceptance
+
+The installed CLI exposes the original per-job acceptance identities under
+`data.original_jobs`. Save the run ID, original store, manifest seal and a
+named provenance audit ID. Use that audit's result, job and member companions
+for one consistent cut. A partial cut can have prepared members with no
+receipt or result. Join by attempt and member identity across jobs. Sum usage
+from physical member receipts once per observation. Normalized results can
+contain several rubric traits for one physical request.
+
+The [R/jsonlite smoke](../tests/fixtures/openai_original_waves.R) reads actual
+partial and final installed-CLI exports in a fresh R process. It checks
+leading-zero IDs, complete score maps and null probabilities, outcome lineage
+and once-only usage across both original jobs.
+
 ### Retry eligible OpenAI Responses Batch requests
 
 Keep the store, run, original manifest seal and the original settled audit

@@ -33,7 +33,10 @@ from judgmentllm.execution._openai_batch_admission import (
     _sender_intents,  # pyright: ignore[reportPrivateUsage]
     requires_study_approval,
 )
-from judgmentllm.execution.batch_exports import BatchAuditManifestV2, export_batch_audit
+from judgmentllm.execution.batch_exports import (
+    BatchAuditManifestV2,
+    export_batch_audit,
+)
 from judgmentllm.execution.batch_settled import require_create_at_cut
 from judgmentllm.execution.openai_batch import (
     collector_eof_event,
@@ -344,8 +347,12 @@ def _verify_release(
     )
 
 
-def _require_collector_eof(
-    repository: Repository, cursor: BatchCursorV1, audit: BatchAuditManifestV2
+def require_collector_eof(
+    repository: Repository,
+    cursor: BatchCursorV1,
+    *,
+    fact_high_water_mark: int,
+    event_high_water_mark: int,
 ) -> None:
     binding = latest(
         repository,
@@ -369,8 +376,8 @@ def _require_collector_eof(
                 cursor.run_id,
                 cursor.source_id,
                 digest,
-                audit.cut.fact_high_water_mark,
-                audit.cut.event_high_water_mark,
+                fact_high_water_mark,
+                event_high_water_mark,
                 collector_eof_event(binding),
             ),
         ).fetchone()
@@ -517,7 +524,12 @@ def reserve_openai_followup_wave(
                 "OpenAI Batch release audit is stale or has conflicting evidence"
             )
         for cursor in cursors:
-            _require_collector_eof(repository, cursor, audit)
+            require_collector_eof(
+                repository,
+                cursor,
+                fact_high_water_mark=audit.cut.fact_high_water_mark,
+                event_high_water_mark=audit.cut.event_high_water_mark,
+            )
         current = read_openai_followup_wave(repository, run_id)
         if current is not None and current != claim:
             raise IntegrityError(

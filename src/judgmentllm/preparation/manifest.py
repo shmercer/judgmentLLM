@@ -1027,6 +1027,9 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
     batch_index_sha256: SHA256
     native_comparative: bool = Field(default=False, exclude_if=lambda value: not value)
     staged_partition: bool = Field(default=False, exclude_if=lambda value: not value)
+    ordinary_partition: OpenAIOrdinaryPartitionV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -1059,6 +1062,20 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
             or self.execution.cache_policy
             != ("explicit" if self.cache_policy_version == 3 else "off")
             or self.execution.tier is not None
+            or (
+                self.ordinary_partition is not None
+                and (
+                    self.staged_partition
+                    or self.batch_context.limits != BatchLimitsV1()
+                    or not 2 <= self.batch_shard_count <= OPENAI_ORDINARY_MAX_JOBS
+                    or self.batch_context.endpoint != "responses"
+                    or self.batch_context.model
+                    not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+                    or self.capture != "full"
+                    or self.execution.cache_policy != "off"
+                    or (self.task_kind == "pairwise" and not self.native_comparative)
+                )
+            )
             or (
                 self.staged_partition
                 and (
@@ -1101,7 +1118,13 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
         return self
 
 
-from judgmentllm.batch_models import AnthropicBatchContextV1, OpenAIBatchContextV1  # noqa: E402
+from judgmentllm.batch_models import (  # noqa: E402
+    OPENAI_ORDINARY_MAX_JOBS,
+    AnthropicBatchContextV1,
+    BatchLimitsV1,
+    OpenAIBatchContextV1,
+    OpenAIOrdinaryPartitionV1,
+)
 
 ExecutableRunManifestV13.model_rebuild()
 

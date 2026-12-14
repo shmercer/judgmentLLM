@@ -268,6 +268,8 @@ def _verify_openai_audit_controls(
     store: ArtifactStore,
     bundle: BatchAuditManifestV2,
     paths: dict[str, Path],
+    *,
+    original_waves: bool,
 ) -> None:
     run_id, cut = bundle.run_id, bundle.cut
     connection = repository.connection
@@ -295,7 +297,16 @@ def _verify_openai_audit_controls(
     controls = _openai_audit_rows(
         bundle, paths, "controls", OpenAIBatchControlProvenanceV1
     )
-    for control, row in zip_longest(controls, original):
+    from judgmentllm.execution._openai_original_waves import wave_record_type
+
+    public = (
+        row
+        for row in original
+        if not original_waves
+        or row["kind"] != "cursor"
+        or wave_record_type(row["entity_id"]) is None
+    )
+    for control, row in zip_longest(controls, public):
         if (
             control is None
             or row is None
@@ -356,6 +367,8 @@ def _verify_openai_audit_operations(
     store: ArtifactStore,
     bundle: BatchAuditManifestV2,
     paths: dict[str, Path],
+    *,
+    original_waves: bool,
 ) -> None:
     run_id, cut = bundle.run_id, bundle.cut
     original = repository.connection.execute(
@@ -408,6 +421,12 @@ def _verify_openai_audit_operations(
             )
         ):
             raise IntegrityError("OpenAI Batch audit operation differs from the cut")
+        if original_waves:
+            from judgmentllm.execution._openai_original_waves import (
+                verify_wave_operation,
+            )
+
+            verify_wave_operation(repository, intent, cut.event_high_water_mark)
         _verify_openai_audit_metadata(
             repository,
             store,
@@ -506,8 +525,13 @@ def verify_named_openai(
             "OpenAI Batch audit member or result count differs from the cut"
         )
 
-    _verify_openai_audit_controls(repository, store, bundle, paths)
-    _verify_openai_audit_operations(repository, store, bundle, paths)
+    original_waves = manifest.ordinary_partition is not None
+    _verify_openai_audit_controls(
+        repository, store, bundle, paths, original_waves=original_waves
+    )
+    _verify_openai_audit_operations(
+        repository, store, bundle, paths, original_waves=original_waves
+    )
     verify_audit_results(
         repository, bundle, manifest.task_kind, scratch_directory=scratch_directory
     )

@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from judgmentllm.batch_models import (
     OPENAI_BATCH_ROLES,
+    OPENAI_ORDINARY_RESULT_RECORD_BYTES,
     BatchCursorV1,
     BatchDiagnosticV1,
     BatchMemberReceiptV1,
@@ -246,6 +247,13 @@ class OpenAIBatchSession(BatchSession):
             self.collection_budget_unfit = False
             self.study_can_send = False
             self.ordinary_can_send = False
+            self.original_account_guard: Callable[[], None] | None = None
+            self.original_wave_guard: (
+                Callable[[BatchOperationIntentV1], None] | None
+            ) = None
+            self.original_creates: dict[
+                str, tuple[BatchOperationIntentV1, BatchOperationReceiptV1]
+            ] = {}
             self.study_expires_at: datetime | None = None
             self.verified_direct_create: (
                 tuple[BatchOperationIntentV1, BatchOperationReceiptV1] | None
@@ -301,6 +309,12 @@ class OpenAIBatchSession(BatchSession):
             require_current(self.study_expires_at)
         if self.verified_direct_create is not None:
             self._require_create_reference(*self.verified_direct_create)
+        if self.manifest.ordinary_partition is not None:
+            if self.original_account_guard is None:
+                raise IntegrityError("OpenAI Batch forward lacks its original account")
+            self.original_account_guard()
+            for original in self.original_creates.values():
+                self._require_create_reference(*original)
 
     def _require_create_reference(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
@@ -330,7 +344,10 @@ class OpenAIBatchSession(BatchSession):
             self._project_recovered_create(submission, intent, receipt)
         elif submission.certainty != "accepted":
             raise IntegrityError("OpenAI direct Batch create is not recoverable")
-        self.verified_direct_create = (intent, receipt)
+        if self.manifest.ordinary_partition is not None:
+            self.original_creates[intent.shard_id] = (intent, receipt)
+        else:
+            self.verified_direct_create = (intent, receipt)
         self.check_forward()
 
     @contextmanager
@@ -347,6 +364,12 @@ class OpenAIBatchSession(BatchSession):
 
     def forward_guard(self, intent: BatchOperationIntentV1) -> None:
         super().forward_guard(intent)
+        if self.manifest.ordinary_partition is not None:
+            if self.original_wave_guard is None:
+                raise IntegrityError(
+                    "OpenAI Batch forward lacks its wave authorization"
+                )
+            self.original_wave_guard(intent)
         if self.retry_forward is not None and self.retry_forward[0] == intent.shard_id:
             self.retry_forward[1]()
 
@@ -406,10 +429,15 @@ class OpenAIBatchSession(BatchSession):
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
     ) -> None:
         if (
-            self.retry_forward is not None
-            and self.retry_forward[0] == intent.shard_id
-            and intent.kind == "create"
+            intent.kind == "create"
             and receipt.outcome == "accepted"
+            and (
+                self.manifest.ordinary_partition is not None
+                or (
+                    self.retry_forward is not None
+                    and self.retry_forward[0] == intent.shard_id
+                )
+            )
         ):
             self.assert_create_projection_consistent(intent, receipt)
         super().accept_receipt(intent, receipt)
@@ -560,6 +588,10 @@ class OpenAIBatchSession(BatchSession):
             and (intent, receipt) != self.verified_direct_create
         ):
             raise IntegrityError("OpenAI direct Batch accepted create changed")
+        if self.manifest.ordinary_partition is not None and (
+            self.original_creates.get(intent.shard_id) != (intent, receipt)
+        ):
+            raise IntegrityError("OpenAI Batch read differs from its original create")
         self.verify_create_binding(intent)
         return intent, receipt
 
@@ -668,6 +700,7 @@ class OpenAIBatchSession(BatchSession):
                     self.study_expires_at is not None
                     or self.manifest.native_comparative
                     or self.verified_direct_create is not None
+                    or self.manifest.ordinary_partition is not None
                 ):
                     status = await self.budget.call(
                         lambda: self.adapter.status(
@@ -1393,6 +1426,9 @@ class OpenAIBatchSession(BatchSession):
         status: OpenAIBatchStatusV1,
         file_id: str,
     ) -> None:
+        record_limit = self.manifest.batch_context.limits.max_record_bytes
+        if self.manifest.ordinary_partition is not None:
+            record_limit = min(record_limit, OPENAI_ORDINARY_RESULT_RECORD_BYTES)
         source = ready.source_id
         binding = latest(
             self.repository,
@@ -1526,8 +1562,7 @@ class OpenAIBatchSession(BatchSession):
                                 return
                             line, separator, tail = buffer.partition(b"\n")
                             if (
-                                len(line) + len(separator)
-                                > self.manifest.batch_context.limits.max_record_bytes
+                                len(line) + len(separator) > record_limit
                                 or not line.strip()
                             ):
                                 call.reason = "body_decode"
@@ -1719,11 +1754,7 @@ class OpenAIBatchSession(BatchSession):
                             self.fail_source(source, "collection_partial", stalls=0)
                             return
                         buffer.extend(chunk)
-                        if (
-                            len(buffer)
-                            > self.manifest.batch_context.limits.max_record_bytes
-                            and b"\n" not in buffer
-                        ):
+                        if len(buffer) > record_limit and b"\n" not in buffer:
                             call.reason = "body_decode"
                             self.fail_source(source, "source_framing")
                             return
@@ -1747,9 +1778,14 @@ class OpenAIBatchSession(BatchSession):
             # exhaustion at the bound byte count and matching final metadata.
             # Store it on the cursor's own registration event in the same
             # transaction. Historical cursors alone cannot acquire the proof.
-            artifact_event_state = None
+            artifact_event_state = (
+                collector_eof_event(binding)
+                if self.manifest.ordinary_partition is not None
+                else None
+            )
             if (
-                self.manifest.batch_shard_count == 2
+                artifact_event_state is None
+                and self.manifest.batch_shard_count == 2
                 and self.manifest.capture == "full"
                 and self.manifest.task_kind == "rubric"
                 and self.adapter.endpoint == "responses"

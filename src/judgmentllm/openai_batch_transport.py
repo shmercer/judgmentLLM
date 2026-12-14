@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import field_validator
 
-from judgmentllm.batch_models import OpenAIBatchContextV1
+from judgmentllm.batch_models import OpenAIBatchContextV1, OpenAIOrdinaryPartitionV1
 from judgmentllm.cache_policy import (
     OPENAI_CACHE_MECHANISM,
     OPENAI_RESPONSES_BATCH_NATIVE_MODELS,
@@ -120,6 +120,24 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
             "OpenAI Batch requires cache OFF or the explicit study candidate"
         )
     return spec
+
+
+def ordinary_partition(spec: RunSpecification) -> OpenAIOrdinaryPartitionV1 | None:
+    if (
+        isinstance(spec, RunSpecV3)
+        and spec.provider == "openai"
+        and spec.endpoint == "responses"
+        and spec.model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+        and spec.prompt.structured_output == "native"
+        and spec.execution.cache_policy == "off"
+        and spec.capture == "full"
+        and spec.generation is not None
+        and spec.generation.max_output_tokens is not None
+        and spec.generation.temperature is None
+        and spec.generation.top_p is None
+    ):
+        return OpenAIOrdinaryPartitionV1()
+    return None
 
 
 def scope_for(endpoint: str, model: str) -> NativeProjectionScopeV1:
