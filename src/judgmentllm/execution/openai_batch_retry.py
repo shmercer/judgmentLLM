@@ -1,0 +1,509 @@
+"""Offline selection of original OpenAI Responses Batch retry candidates."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Literal, TypeVar
+
+from judgmentllm.batch_models import (
+    OPENAI_BATCH_ROLES,
+    BatchCursorV1,
+    OpenAIBatchAbsentV1,
+    OpenAIBatchAdmissionV1,
+    OpenAIBatchReadyV1,
+    OpenAIBatchSourceBindingV1,
+    OpenAIBatchStatusV1,
+)
+from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._openai_batch_admission import (
+    CREATE_EVIDENCE_ERRORS,
+    _read_original_create_receipt,
+    _sender_intents,
+)
+from judgmentllm.execution._openai_batch_failure import (
+    failure_inspection_paths,
+    read_member_failure_category,
+)
+from judgmentllm.execution.batch_exports import (
+    BatchAuditCutV1,
+    BatchAuditReportV2,
+    BatchMemberProvenanceV1,
+    BatchOperationProvenanceV1,
+    OpenAIBatchJobProvenanceV1,
+    audit_lines,
+    export_batch_audit,
+)
+from judgmentllm.execution.openai_batch import (
+    extend_result_prefix,
+    job_scope,
+    result_prefix,
+    source_id,
+)
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.models import ID
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import SHA256, IntegrityError
+from judgmentllm.persistence.native_batch import (
+    latest,
+    read_registered_metadata,
+    stopped,
+)
+from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+from judgmentllm.providers.openai_batch_response import OpenAIBatchFailureCategory
+
+# pyright: reportPrivateUsage=false
+
+RetryReason = Literal[
+    "verified_expiration",
+    "successful",
+    "response_received",
+    "superseded",
+    "stopped",
+    "missing_member_evidence",
+    "failure_unverified_or_disputed",
+    "invalid_json_line",
+    "failure_not_normalized_at_cut",
+    "original_job_or_sources_unverified",
+]
+_Record = TypeVar("_Record", bound=EvidenceModel)
+
+
+class OpenAIBatchRetryRequest(EvidenceModel):
+    request_uid: ID
+    task_ids: tuple[ID, ...]
+    original_attempt_id: ID
+    member_key: SHA256
+    shard_id: ID
+    submission_id: ID | None
+    reason: RetryReason
+    failure_category: OpenAIBatchFailureCategory | None = None
+
+
+class OpenAIBatchRetrySelection(EvidenceModel):
+    run_id: ID
+    bundle_id: SHA256
+    audit_manifest_sha256: SHA256
+    source_manifest_sha256: SHA256
+    requests: tuple[OpenAIBatchRetryRequest, ...]
+
+    @property
+    def candidates(self) -> tuple[OpenAIBatchRetryRequest, ...]:
+        return tuple(
+            row for row in self.requests if row.reason == "verified_expiration"
+        )
+
+
+def _companion_rows(
+    store: ArtifactStore, report: BatchAuditReportV2, name: str, model: type[_Record]
+) -> Iterator[_Record]:
+    file = next(file for file in report.manifest.files if file.name == name + ".jsonl")
+    if file.artifact.relative_path is None:
+        raise IntegrityError("retry inspection requires retained audit companions")
+    path = store.reference_path(file.artifact.relative_path)
+    for raw in audit_lines(path, file):
+        yield model.model_validate_json(raw)
+
+
+def _fact_at_cut(
+    repository: ReadOnlyRepository,
+    run_id: str,
+    cut: BatchAuditCutV1,
+    kind: Literal["status", "cursor"],
+    entity: str,
+    model: type[_Record],
+) -> _Record | None:
+    """Require the current fact to agree with the named cut."""
+    record = latest(
+        repository,
+        run_id,
+        kind,
+        entity,
+        model,
+        require_retained=True,
+        bounded_reads=True,
+    )
+    if (
+        record is not None
+        and repository.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind=? AND entity_id=? "
+            "AND receipt_sha256=? AND fact_seq<=?",
+            (
+                run_id,
+                kind,
+                entity,
+                bytes_digest(canonical_bytes(record)),
+                cut.fact_high_water_mark,
+            ),
+        ).fetchone()
+    ):
+        return record
+    return None
+
+
+def _covers_source(
+    repository: ReadOnlyRepository, cut: BatchAuditCutV1, cursor: BatchCursorV1
+) -> bool:
+    """Rebuild the exhausted prefix from exactly one audited receipt per position."""
+    source = cursor.source_id
+    prefix, count = result_prefix(source), 0
+    rows = repository.connection.execute(
+        "SELECT json_extract(b.record_json,'$.source_position'), "
+        "json_extract(b.record_json,'$.retained.sha256') "
+        "FROM batch_member_receipts b JOIN events e ON e.run_id=b.run_id "
+        "AND e.kind='observation_recorded' AND e.entity_kind='observation' "
+        "AND e.entity_id=b.observation_id AND e.event_seq<=? "
+        "WHERE b.run_id=? AND b.submission_id=? "
+        "AND json_extract(b.record_json,'$.source_id')=? ORDER BY 1",
+        (cut.event_high_water_mark, cursor.run_id, cursor.submission_id, source),
+    )
+    for position, digest in rows:
+        if position != count:
+            return False
+        prefix = extend_result_prefix(prefix, count, digest)
+        count += 1
+    return (count, prefix) == (cursor.position, cursor.prefix_sha256)
+
+
+def _settled_expiration_source(
+    repository: ReadOnlyRepository,
+    cut: BatchAuditCutV1,
+    job: OpenAIBatchJobProvenanceV1,
+    operations: list[BatchOperationProvenanceV1],
+) -> str | None:
+    """Verify the original accepted job and both result roles once for the job."""
+    shard, submission_id = job.preparation, job.submission_id
+    run_id, seal = shard.run_id, cut.source_manifest_sha256
+    if submission_id is None or len(operations) != 2:
+        return None
+    upload, create = operations
+    if (
+        upload.receipt is None
+        or create.receipt is None
+        or (create.intent.instance_id, create.receipt.remote_id)
+        != (submission_id, job.remote_id)
+    ):
+        return None
+    try:
+        intents = _sender_intents(
+            repository,
+            seal,
+            shard,
+            upload.intent.owner_token,
+            [
+                (
+                    canonical_bytes(row.intent).decode(),
+                    bytes_digest(canonical_bytes(row.intent)),
+                )
+                for row in operations
+            ],
+            bounded_reads=True,
+        )
+        for intent in intents:
+            logical = semantic_digest(
+                "batch-logical-operation-v1",
+                [run_id, shard.shard_id, intent.kind, intent.remote_id],
+            )
+            if (intent.logical_id, intent.instance_id) != (
+                logical,
+                semantic_digest("batch-operation-instance-v1", [logical, 1]),
+            ):
+                return None
+        receipt = _read_original_create_receipt(
+            repository,
+            seal,
+            OpenAIBatchAdapter(shard.context),
+            shard,
+            intents,
+            allow_missing=True,
+            direct=False,
+            bounded_reads=True,
+        )
+        if (
+            receipt != create.receipt
+            or latest(
+                repository,
+                run_id,
+                "operation",
+                upload.intent.instance_id,
+                type(upload.receipt),
+                require_retained=True,
+                bounded_reads=True,
+            )
+            != upload.receipt
+        ):
+            return None
+    except CREATE_EVIDENCE_ERRORS:
+        return None
+
+    status = _fact_at_cut(
+        repository, run_id, cut, "status", submission_id, OpenAIBatchStatusV1
+    )
+    if (
+        status is None
+        or (
+            status.submission_id,
+            status.remote_id,
+            status.input_file_id,
+            status.endpoint,
+        )
+        != (submission_id, job.remote_id, upload.receipt.remote_id, "/v1/responses")
+        or status.provider_state != "expired"
+        or status.error_file_id is None
+        or status.error_file_id == status.output_file_id
+    ):
+        return None
+
+    create_sha256 = bytes_digest(canonical_bytes(create.receipt))
+    covered_positions = 0
+    for role in OPENAI_BATCH_ROLES:
+        source = source_id(seal, shard.shard_id, submission_id, role)
+        ready = _fact_at_cut(
+            repository,
+            run_id,
+            cut,
+            "cursor",
+            "openai-ready:" + source,
+            OpenAIBatchReadyV1,
+        )
+        if ready is None or (
+            ready.run_id,
+            ready.manifest_sha256,
+            ready.shard_id,
+            ready.submission_id,
+            ready.source_id,
+            ready.role,
+        ) != (run_id, seal, shard.shard_id, submission_id, source, role):
+            return None
+        pinned = OpenAIBatchStatusV1.model_validate_json(
+            read_registered_metadata(repository, run_id, ready.status_sha256)
+        )
+        if (
+            job_scope(pinned) != job_scope(status)
+            or not pinned.knows_role(role)
+            or (pinned.file_for(role) != status.file_for(role))
+        ):
+            return None
+        if pinned.file_for(role) is None:
+            absent = _fact_at_cut(
+                repository,
+                run_id,
+                cut,
+                "cursor",
+                "openai-absent:" + source,
+                OpenAIBatchAbsentV1,
+            )
+            if absent is None or absent.ready != ready:
+                return None
+            continue
+        binding = _fact_at_cut(
+            repository,
+            run_id,
+            cut,
+            "cursor",
+            "openai-binding:" + source,
+            OpenAIBatchSourceBindingV1,
+        )
+        cursor = _fact_at_cut(repository, run_id, cut, "cursor", source, BatchCursorV1)
+        admission = latest(
+            repository,
+            run_id,
+            "cursor",
+            "openai-admission:" + source,
+            OpenAIBatchAdmissionV1,
+            require_retained=True,
+            bounded_reads=True,
+        )
+        if (
+            binding is None
+            or (binding.ready, binding.job, binding.create_receipt_sha256)
+            != (ready, pinned, create_sha256)
+            or cursor is None
+            or (cursor.run_id, cursor.submission_id, cursor.source_id)
+            != (run_id, submission_id, source)
+            or not cursor.exhausted
+            or admission is None
+            or (
+                admission.run_id,
+                admission.source_id,
+                admission.frontier,
+                admission.code,
+            )
+            != (run_id, source, cursor.position, "source_exhausted")
+            or not _covers_source(repository, cut, cursor)
+        ):
+            return None
+        covered_positions += cursor.position
+    (receipt_count,) = repository.connection.execute(
+        "SELECT count(*) FROM batch_member_receipts b JOIN events e ON e.run_id=b.run_id "
+        "AND e.kind='observation_recorded' AND e.entity_kind='observation' "
+        "AND e.entity_id=b.observation_id AND e.event_seq<=? "
+        "WHERE b.run_id=? AND b.submission_id=?",
+        (cut.event_high_water_mark, run_id, submission_id),
+    ).fetchone()
+    if covered_positions != receipt_count:
+        return None
+    return source_id(seal, shard.shard_id, submission_id, "error")
+
+
+def _evaluate(
+    repository: ReadOnlyRepository,
+    cut: BatchAuditCutV1,
+    member: BatchMemberProvenanceV1,
+    tasks: tuple[str, ...],
+    is_stopped: bool,
+) -> tuple[RetryReason | None, OpenAIBatchFailureCategory | None]:
+    original, receipt = member.preparation, member.evidence
+    run_id = original.run_id
+    if repository.connection.execute(
+        "SELECT 1 FROM attempts WHERE run_id=? AND request_uid=? AND attempt_number>1 LIMIT 1",
+        (run_id, original.request_uid),
+    ).fetchone():
+        return "superseded", None
+    results = repository.get_results_for_attempt(run_id, original.attempt_id)
+    if any(row.status == "complete" for row in results):
+        return "successful", None
+    if is_stopped:
+        return "stopped", None
+    if receipt is None:
+        return "missing_member_evidence", None
+    if receipt.kind == "response":
+        return "response_received", None
+    category = read_member_failure_category(
+        repository, receipt, through_event=cut.event_high_water_mark
+    )
+    if category is None:
+        return "failure_unverified_or_disputed", None
+    if category == "invalid_json_line":
+        return "invalid_json_line", category
+    if (
+        not tasks
+        or len(member.result_ids) != len(tasks)
+        or tuple(row.task_id for row in results) != tasks
+        or any(row.status != "errored" for row in results)
+        or repository.get_attempt(run_id, original.attempt_id).state != "normalized"
+    ):
+        return "failure_not_normalized_at_cut", category
+    # Caller still has to verify the original job and both result roles.
+    return None, category
+
+
+def select_openai_batch_retry_candidates(
+    root: Path,
+    run_id: str,
+    *,
+    bundle_id: str,
+    scratch_directory: Path,
+    request_uids: Sequence[str] | None = None,
+) -> OpenAIBatchRetrySelection:
+    """Evaluate all or explicitly selected original physical requests in one saved audit."""
+    if not bundle_id:
+        raise ValueError("retry inspection requires a named Batch audit")
+    selected = set(request_uids or ())
+    if request_uids is not None and (
+        isinstance(request_uids, str)
+        or not selected
+        or len(selected) != len(request_uids)
+    ):
+        raise ValueError(
+            "retry inspection requires a nonempty selection of unique request UIDs"
+        )
+    root, scratch_directory, run_directory = failure_inspection_paths(
+        root, run_id, scratch_directory
+    )
+    repository = ReadOnlyRepository(
+        root, preserve_files=True, scratch_directory=scratch_directory
+    )
+    with repository:
+        report = export_batch_audit(
+            run_id,
+            root,
+            bundle_id=bundle_id,
+            scratch_directory=scratch_directory,
+            _inspection=repository,
+        )
+        if not isinstance(report, BatchAuditReportV2):
+            raise LifecycleError(
+                "unsupported_capability",
+                "retry inspection requires an OpenAI Responses Batch audit",
+            )
+        artifacts = ArtifactStore(run_directory, create=False, bounded_reads=True)
+        jobs = {
+            row.preparation.shard_id: row
+            for row in _companion_rows(
+                artifacts, report, "jobs", OpenAIBatchJobProvenanceV1
+            )
+        }
+        if not jobs or any(
+            row.preparation.context.endpoint != "responses" for row in jobs.values()
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "retry inspection requires an OpenAI Responses Batch audit",
+            )
+        operations: dict[str, list[BatchOperationProvenanceV1]] = defaultdict(list)
+        for row in _companion_rows(
+            artifacts, report, "operations", BatchOperationProvenanceV1
+        ):
+            if row.intent.kind in ("upload", "create"):
+                operations[row.intent.shard_id].append(row)
+        cut = report.manifest.cut
+        is_stopped = stopped(repository, run_id)
+        verified_sources: dict[str, str | None] = {}
+        requests: list[OpenAIBatchRetryRequest] = []
+        for member in _companion_rows(
+            artifacts, report, "members", BatchMemberProvenanceV1
+        ):
+            original = member.preparation
+            if original.parent_receipt_sha256 is not None or (
+                request_uids is not None and original.request_uid not in selected
+            ):
+                continue
+            job = jobs[original.shard_id]
+            tasks = repository.request_task_ids(run_id, original.request_uid)
+            reason, category = _evaluate(repository, cut, member, tasks, is_stopped)
+            if reason is None:
+                if original.shard_id not in verified_sources:
+                    verified_sources[original.shard_id] = _settled_expiration_source(
+                        repository, cut, job, operations[original.shard_id]
+                    )
+                reason = (
+                    "verified_expiration"
+                    if member.evidence is not None
+                    and member.evidence.source_id == verified_sources[original.shard_id]
+                    else "original_job_or_sources_unverified"
+                )
+            requests.append(
+                OpenAIBatchRetryRequest(
+                    request_uid=original.request_uid,
+                    task_ids=tasks,
+                    original_attempt_id=original.attempt_id,
+                    member_key=original.member_key,
+                    shard_id=original.shard_id,
+                    submission_id=job.submission_id,
+                    reason=reason,
+                    failure_category=category,
+                )
+            )
+        if request_uids is not None and len(requests) != len(selected):
+            raise ValueError(
+                "retry inspection selection contains a request outside the named audit"
+            )
+        if len({row.request_uid for row in requests}) != len(requests):
+            raise IntegrityError(
+                "retry inspection found duplicate original physical requests"
+            )
+        return OpenAIBatchRetrySelection(
+            run_id=run_id,
+            bundle_id=bundle_id,
+            audit_manifest_sha256=bytes_digest(canonical_bytes(report.manifest)),
+            source_manifest_sha256=cut.source_manifest_sha256,
+            requests=tuple(requests),
+        )

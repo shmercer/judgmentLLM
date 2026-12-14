@@ -1426,6 +1426,45 @@ The returned code
 carries only the observed classification. Replay eligibility requires separate
 provider and account evidence.
 
+#### Offline selection of original Responses Batch retry candidates
+
+Backend callers can call
+`judgmentllm.execution.openai_batch_retry.select_openai_batch_retry_candidates`
+with the original store, run ID, saved V2 bundle ID and a private scratch
+directory outside the store. Omit `request_uids` to inspect every original
+physical request in the bundle. Supply a nonempty sequence of distinct
+`request_uid` values from `members.jsonl` to inspect a subset. Unknown request
+IDs fail the selection. Each request appears once in original order and
+retains its original attempt, member, shard, submission and logical task IDs.
+The report carries both the saved audit manifest digest and original source
+manifest digest. Its `requests` include a reason per physical request, and
+`candidates` selects the rows with `verified_expiration`.
+
+The selector verifies the named audit once and checks current disputes and
+later attempts in the same read-only registry snapshot. OpenAI documents that
+requests which did not execute within the window appear in the expired Batch's
+error file under their original `custom_id`. A candidate needs that independently
+bound `batch_expired` evidence, the original upload and accepted create
+receipts, the expired job's authorized error file, settled output and error
+roles, and an errored result for every task of the original attempt in the
+saved cut. An explicitly absent output role counts as settled. Present files
+require EOF and an exact prefix accounted for by the original member receipts.
+Use a newer named cut if collection or normalization completed after the saved
+cut. [OpenAI Batch expiration](https://developers.openai.com/api/docs/guides/batch#batch-expiration)
+
+A successful task excludes its entire physical request. A later attempt or
+stop also excludes the original request. Pending or uncertain acceptance,
+absent observations, historical failures without a bound category, and disputed
+evidence remain unresolved. `invalid_json_line` has no unchanged-request retry
+basis. Chat Completions and other providers are outside this selector's scope.
+
+This Python backend operation is read-only and has no dispatch path. It
+creates no attempt, retry authorization, or provider request. Dispatch in a
+later #134 slice must recheck eligibility and bind the original account,
+durably register the new attempt before sending, recover from its original
+reference, reconcile scientific results and attempt-level usage, and prevent
+duplicate sends across repeated or concurrent invocations.
+
 ### Pinned source bytes and real EOF
 
 A stable source slot binds manifest, shard, original accepted create/submission

@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import tempfile
 from collections.abc import Generator, Iterator
-from contextlib import closing
+from contextlib import closing, nullcontext
 from hashlib import file_digest, sha256
 from itertools import islice, zip_longest
 from pathlib import Path
@@ -581,16 +581,30 @@ def export_batch_audit(
     scratch_directory: Path | None = None,
     publish_settled_for: str | None = None,
     settled_audit_sha256: str | None = None,
+    _inspection: ReadOnlyRepository | None = None,
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
     settled_cut = None
     original_create = None
     registered = None
-    inspection = ReadOnlyRepository(
-        root,
-        preserve_files=bundle_id is not None or publish_settled_for is not None,
-        scratch_directory=scratch_directory,
+    # The offline retry reader continues on the same private registry snapshot.
+    if _inspection is not None and (
+        bundle_id is None
+        or scratch_directory is None
+        or publish_settled_for is not None
+        or settled_audit_sha256 is not None
+        or _inspection.root != root.resolve()
+    ):
+        raise ValueError("a borrowed inspection requires a bounded named audit")
+    inspection = (
+        _inspection
+        if _inspection is not None
+        else ReadOnlyRepository(
+            root,
+            preserve_files=bundle_id is not None or publish_settled_for is not None,
+            scratch_directory=scratch_directory,
+        )
     )
-    with inspection:
+    with nullcontext() if _inspection is not None else inspection:
         if bundle_id is None:
             preflight_run_write(inspection, run_id, gemini_execution=True)
         manifest = _load_manifest(
