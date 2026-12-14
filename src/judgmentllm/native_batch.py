@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import tempfile
 import uuid
 from asyncio import sleep
 from dataclasses import dataclass
@@ -69,6 +68,7 @@ from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
     Repository,
     run_directory_path,
+    verification_scratch_directory,
 )
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
@@ -449,41 +449,7 @@ def export_batch_crosswalk(
 
 
 def _batch_verification_scratch(root: Path) -> Path:
-    # tempfile.gettempdir() probes by writing a file. Select by metadata only
-    # and pass the approved directory explicitly to every scratch writer.
-    configured = (
-        [
-            Path(value).resolve()
-            for name in ("TMPDIR", "TEMP", "TMP")
-            if (value := os.environ.get(name))
-        ]
-        if tempfile.tempdir is None
-        else [Path(os.fsdecode(tempfile.tempdir)).resolve()]
-    )
-    if any(path.is_relative_to(root) for path in configured):
-        raise LifecycleError(
-            "validation", "verification scratch must be outside the execution store"
-        )
-    if os.name == "nt":
-        defaults = [
-            Path(value) / "Temp"
-            for name in ("LOCALAPPDATA", "SystemRoot")
-            if (value := os.environ.get(name))
-        ]
-    else:
-        defaults = [Path("/tmp"), Path("/var/tmp"), Path("/usr/tmp")]
-    for candidate in (*configured, root.parent, *defaults):
-        path = candidate.resolve()
-        if (
-            not path.is_relative_to(root)
-            and path.is_dir()
-            and os.access(path, os.W_OK | os.X_OK)
-        ):
-            return path
-    raise LifecycleError(
-        "validation",
-        "no verification scratch directory outside the execution store is available",
-    )
+    return verification_scratch_directory(root, reject_internal_config=True)
 
 
 def get_batch_result_cut(

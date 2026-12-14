@@ -1982,11 +1982,20 @@ uses the Developer wire origin. Named audit V4 reopen checks the carrier and
 HTTP link at the original cut. Older controls without this link retain their
 original representation and carry no new carrier assertion. A legacy private
 Developer scope file cannot establish carrier provenance for execution or
-audit. Named audit V4 also verifies the selected source marks and member
-links at the original cut. Member receipts must match observations recorded
-by the event high-water mark, and retained rows must match the screened source
-commitment. Synthetic evidence establishes no serving compatibility or
-activation authority.
+audit. Reopening a named V4 audit for comparative or rubric Batch checks the
+JSONL job and operation records and selected source marks at the original
+event and fact cut.
+When active WAL requires a private registry snapshot, run lookup and audit
+verification select scratch outside the resolved store and skip unusable
+default paths, including symlink loops. If no external scratch directory
+is available, reopening fails before creating a snapshot.
+For each accepted shard, the original named create receipt must match its
+projected acceptance and bind the exact sealed input File and member count.
+Each saved member receipt must match that accepted Job, its observation by
+the event high-water mark, and its screened position in the Job's output
+File. An earlier cut for an unsubmitted shard can still be reopened after
+that shard is accepted. Synthetic evidence establishes no serving
+compatibility or activation authority.
 
 The internal Gemini audit distinguishes missing or unreadable members, unsafe
 content, length mismatches, and digest mismatches. The public

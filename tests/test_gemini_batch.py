@@ -6,6 +6,8 @@ import asyncio
 import csv
 import io
 import json
+import os
+import tempfile
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path
@@ -421,6 +423,219 @@ def _forge_audit_companion(
         store.publish_reference(replacement, "batch/forged-audit-fixture.json").replace(
             store.reference_path(reference)
         )
+
+
+@pytest.mark.parametrize("pairwise", [False, True], ids=["rubric", "comparative"])
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        ("missing-create", "lacks its original named create receipt"),
+        ("job", "audit job differs from its submission"),
+        ("operation", "audit operation differs from the cut"),
+        ("sealed-input", "create differs from its sealed input File"),
+        ("file", "File binding differs"),
+        ("member", "named audit preparation differs"),
+        ("none", ""),
+    ],
+    ids=[
+        "missing-create",
+        "job",
+        "operation",
+        "sealed-input",
+        "file",
+        "member",
+        "consistent",
+    ],
+)
+def test_gemini_named_audit_verifies_original_execution(
+    tmp_path: Path, pairwise: bool, damage: str, reason: str
+) -> None:
+    config = write_case(tmp_path, pairwise=pairwise)
+    originals = {
+        path: path.read_bytes() for path in (config, *tmp_path.glob("*.jsonl"))
+    }
+    root = tmp_path / "store"
+    native_batch.prepare_batch(config, store=root, run_id="001", enable_remote=True)
+    service = Service(tmp_path)
+    unsubmitted = native_batch.export_batch_provenance("001", store=root)
+    with installed(service):
+        accept(root)
+        accepted = native_batch.export_batch_provenance("001", store=root)
+        assert isinstance(accepted, BatchAuditReportV4)
+        assert native_batch.collect_batch("001", store=root).outcome == "ok"
+    report = native_batch.export_batch_provenance("001", store=root)
+    assert isinstance(report, BatchAuditReportV4)
+    assert report.manifest.cut.member_receipt_count == 2
+
+    if damage == "missing-create":
+        (job,) = _audit_rows(root, report, "jobs.jsonl")
+        with ReadOnlyRepository(root, preserve_files=True) as repository:
+            directory = repository.run_directory("001")
+        (directory / f"batch/operations/{job['submission_id']}.json").unlink()
+    elif damage == "job":
+        records = _audit_rows(root, report, "jobs.jsonl")
+        records[0]["remote_id"] = "batches/OtherJob"
+        _forge_audit_companion(root, report, "jobs", records)
+    elif damage == "operation":
+        records = _audit_rows(root, report, "operations.jsonl")
+        create = next(row for row in records if row["intent"]["kind"] == "create")
+        create["receipt"]["input"]["file"] = "files/OtherInput"
+        _forge_audit_companion(root, report, "operations", records)
+    elif damage in ("sealed-input", "file"):
+        if damage == "sealed-input":
+            report = accepted
+        kind = (
+            "gemini_batch_create_v1"
+            if damage == "sealed-input"
+            else "gemini_batch_file_v1"
+        )
+        records = _audit_rows(root, report, "controls.jsonl")
+        control = next(
+            row for row in records if row["record"].get("record_type") == kind
+        )
+        update: dict[str, object] = (
+            {"input": control["record"]["input"] | {"sha256": "0" * 64}}
+            if damage == "sealed-input"
+            else {"name": "files/OtherOutput"}
+        )
+        _rewrite_gemini_fact(root, {"record_type": kind}, update)
+        control["record"].update(update)
+        control["receipt_sha256"] = sha256(
+            canonical_bytes(control["record"])
+        ).hexdigest()
+        _forge_audit_companion(root, report, "controls", records)
+    elif damage == "member":
+        records = _audit_rows(root, report, "members.jsonl")
+        records[0]["preparation"]["member_key"] = "0" * 64
+        _forge_audit_companion(root, report, "members", records)
+
+    calls = service.calls()
+    if damage == "none":
+        for saved in (unsubmitted, accepted, report):
+            reopened = native_batch.export_batch_provenance(
+                "001", store=root, bundle_id=saved.manifest.bundle_id
+            )
+            assert reopened.manifest == saved.manifest
+    else:
+        with pytest.raises(IntegrityError, match=reason):
+            export_batch_audit(
+                "001",
+                root,
+                bundle_id=report.manifest.bundle_id,
+                scratch_directory=tmp_path,
+            )
+    assert service.calls() == calls
+    assert {path: path.read_bytes() for path in originals} == originals
+
+
+@pytest.mark.parametrize(
+    "placement",
+    ["store", "alias", "external", "unavailable", "loop-first", "loop-last"],
+)
+def test_gemini_named_audit_keeps_wal_scratch_outside_store(
+    batch: tuple[Path, Service],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    placement: str,
+) -> None:
+    root, service = batch
+    accept(root)
+    assert native_batch.collect_batch("001", store=root).outcome == "ok"
+    saved = native_batch.export_batch_provenance("001", store=root)
+    scratch = root
+    if placement in ("external", "loop-first", "loop-last"):
+        scratch = tmp_path / "external-scratch"
+        scratch.mkdir()
+    elif placement == "alias":
+        scratch = tmp_path / "scratch-alias"
+        try:
+            scratch.symlink_to(root, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            pytest.skip("Directory symlinks are unavailable on this platform")
+    loop = tmp_path / "scratch-loop"
+    if placement in ("loop-first", "loop-last"):
+        try:
+            loop.symlink_to(loop, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            pytest.skip("Directory symlinks are unavailable on this platform")
+
+    def store_state() -> list[tuple[Path, int, int, bytes | None]]:
+        state: list[tuple[Path, int, int, bytes | None]] = []
+        for path in (root, *sorted(root.rglob("*"))):
+            stat = path.stat()
+            state.append(
+                (
+                    path,
+                    stat.st_mtime_ns,
+                    stat.st_ctime_ns,
+                    path.read_bytes() if path.is_file() else None,
+                )
+            )
+        return state
+
+    make_temporary = tempfile.TemporaryDirectory
+    snapshots: list[Path] = []
+
+    def tracked_temporary(
+        *, prefix: str, dir: str | Path | None = None
+    ) -> tempfile.TemporaryDirectory[str]:
+        assert dir is not None
+        temporary = make_temporary(prefix=prefix, dir=dir)
+        snapshots.append(Path(temporary.name).resolve())
+        return temporary
+
+    with Repository(root):
+        assert (root / "registry.sqlite3-wal").is_file()
+        assert (root / "registry.sqlite3-shm").is_file()
+        before, calls = store_state(), service.calls()
+        monkeypatch.setenv(
+            "TMPDIR", str(loop if placement == "loop-first" else scratch)
+        )
+        if placement in ("loop-first", "loop-last"):
+            monkeypatch.setenv(
+                "TEMP", str(loop if placement == "loop-last" else scratch)
+            )
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        monkeypatch.setattr(tempfile, "TemporaryDirectory", tracked_temporary)
+        if placement == "unavailable":
+            access = os.access
+
+            def deny_scratch(path: str | Path, mode: int, **kwargs: Any) -> bool:
+                return mode != (os.W_OK | os.X_OK) and access(path, mode, **kwargs)
+
+            monkeypatch.setattr(os, "access", deny_scratch)
+
+        envelope, _ = control(
+            [
+                "results",
+                "provenance",
+                "--run",
+                "001",
+                "--store",
+                str(root),
+                "--bundle-id",
+                saved.manifest.bundle_id,
+            ],
+            expected=2 if placement == "unavailable" else 0,
+        )
+        assert store_state() == before
+        assert service.calls() == calls
+        if placement == "unavailable":
+            assert (
+                "no verification scratch directory outside"
+                in envelope["error"]["message"]
+            )
+            assert not snapshots
+        else:
+            assert envelope["data"]["manifest"] == saved.manifest.model_dump(
+                mode="json"
+            )
+            assert snapshots and all(
+                not path.is_relative_to(root) and not path.exists()
+                for path in snapshots
+            )
+            if placement in ("external", "loop-first", "loop-last"):
+                assert all(path.parent == scratch for path in snapshots)
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])
@@ -3155,6 +3370,12 @@ def test_gemini_named_audit_rechecks_sealed_preparation_records(
             == 1
         )
         repository.connection.execute(trigger)
+    if damage == "index":
+        # Make the copied job agree with the altered registry shard so the
+        # reader still has to check the preparation index in the manifest.
+        jobs = _audit_rows(root, report, "jobs.jsonl")
+        jobs[0]["preparation"] = record
+        _forge_audit_companion(root, report, "jobs", jobs)
     with pytest.raises(IntegrityError, match=reason):
         export_batch_audit("001", root, bundle_id=report.manifest.bundle_id)
     assert not service.calls()
