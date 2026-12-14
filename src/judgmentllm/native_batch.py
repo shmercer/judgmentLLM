@@ -912,6 +912,7 @@ async def _control(
             if retry is not None:
                 raise LifecycleError(
                     "unsupported_capability",
+                    "OpenAI Batch retry requires a verified original account and new upload authority. "
                     "Use batch retry with a saved audit for ordinary OpenAI Responses Batch retries",
                 )
             if (

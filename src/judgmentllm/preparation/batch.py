@@ -662,10 +662,12 @@ def iter_verified_batch_shards(
             position += 1
         if not initial and isinstance(manifest, ExecutableRunManifestV13):
             from judgmentllm.execution._openai_batch_retry_dispatch import (
+                has_legacy_retry_authorization,
                 verify_retry_members,
             )
 
-            verify_retry_members(repository, manifest, shard, group)
+            if not has_legacy_retry_authorization(repository, manifest, shard, group):
+                verify_retry_members(repository, manifest, shard, group)
         yield shard, group
     if next(members, None) is not None or (
         initial_shards,
@@ -889,15 +891,19 @@ def verify_child_shard(
     members = tuple(members_for(prepared, shard.shard_id))
     if isinstance(manifest, ExecutableRunManifestV13):
         from judgmentllm.execution._openai_batch_retry_dispatch import (
+            has_legacy_retry_authorization,
             verify_retry_members,
         )
 
-        verify_retry_members(prepared.repository, manifest, shard, members)
-        for member in members:
-            prepared.store.verify(member.prompt)
-            prepared.store.verify(member.payload)
-        prepared.store.verify(shard.input)
-        return
+        if not has_legacy_retry_authorization(
+            prepared.repository, manifest, shard, members
+        ):
+            verify_retry_members(prepared.repository, manifest, shard, members)
+            for member in members:
+                prepared.store.verify(member.prompt)
+                prepared.store.verify(member.payload)
+            prepared.store.verify(shard.input)
+            return
     if shard.member_count != 1 or len(members) != 1:
         raise IntegrityError("retry shard must bind its one authorized attempt")
     member = members[0]

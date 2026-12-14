@@ -117,6 +117,68 @@ def read_plan(repository: Repository, run_id: str, retry_id: str) -> RetryPlan |
     return plan
 
 
+def has_legacy_retry_authorization(
+    repository: Repository,
+    manifest: ExecutableRunManifestV13,
+    shard: BatchShardV1,
+    members: tuple[BatchMemberV1, ...],
+) -> bool:
+    """Recognize legacy preparation for reads without granting dispatch authority."""
+    from judgmentllm.execution.retry import (
+        DEFAULT_RETRY_POLICY,
+        _authorization,
+        _prior_outcomes,
+    )
+
+    if (
+        not isinstance(shard, OpenAIBatchShardV1)
+        or shard.member_count != 1
+        or len(members) != 1
+    ):
+        return False
+    run_id = manifest.run_id
+    attempt = repository.get_attempt(run_id, members[0].attempt_id)
+    operation_id = attempt.authorization_id
+    if (
+        attempt.attempt_number <= 1
+        or attempt.request_uid != members[0].request_uid
+        or operation_id is None
+    ):
+        return False
+    row = repository.connection.execute(
+        "SELECT r.selector_sha256,r.allow_completed FROM retry_operations r "
+        "WHERE r.run_id=? AND r.operation_id=? AND NOT EXISTS ("
+        "SELECT 1 FROM artifacts a WHERE a.run_id=r.run_id AND a.sha256=r.selector_sha256)",
+        (run_id, operation_id),
+    ).fetchone()
+    if row is None:
+        return False
+    context = read_reference(
+        repository,
+        run_id,
+        f"batch/retry-contexts/{bytes_digest(operation_id.encode('utf-8'))}.json",
+        type(manifest.batch_context),
+        bounded_reads=True,
+    )
+    if context != shard.context:
+        return False
+
+    tasks = repository.attempt_task_ids(run_id, attempt.attempt_id)
+    prior = _prior_outcomes(
+        repository, run_id, attempt.request_uid, tasks, attempt.attempt_number
+    )
+    legacy = _authorization(
+        run_id,
+        operation_id,
+        attempt.request_uid,
+        tasks,
+        prior,
+        bool(row["allow_completed"]),
+        DEFAULT_RETRY_POLICY,
+    )
+    return legacy.selector_sha256 == row["selector_sha256"]
+
+
 def verify_retry_members(
     repository: Repository,
     manifest: ExecutableRunManifestV13,

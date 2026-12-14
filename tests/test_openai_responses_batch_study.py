@@ -286,6 +286,8 @@ def test_installed_named_audit_verifies_original_cut(
 
     prepared = publish()
     cli(tmp_path, "batch", "submit", *scope)
+    posts = [event for event in service.events() if event[0] == "POST"]
+    assert posts == [("POST", "/v1/files"), ("POST", "/v1/batches")]
     cli(tmp_path, "batch", "status", *scope, "--refresh")
     cli(tmp_path, "batch", "collect", *scope, "--max-result-rows", "1", exit_code=3)
     partial = publish()
@@ -411,6 +413,7 @@ def test_installed_named_audit_verifies_original_cut(
     assert cli(tmp_path, "batch", "status", *scope)["batch"]["accepted_jobs"] == 1
     assert cli(tmp_path, "results", "export", *scope)["row_count"] == 4
     assert service.events() == before
+    assert [event for event in service.events() if event[0] == "POST"] == posts
 
 
 def test_named_audit_rejects_mixed_watermarks_with_shared_conflict_receipt(

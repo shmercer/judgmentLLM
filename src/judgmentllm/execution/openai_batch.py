@@ -385,7 +385,7 @@ class OpenAIBatchSession(BatchSession):
         if shard.ordinal >= self.manifest.batch_shard_count:
             raise LifecycleError(
                 "unsupported_capability",
-                "OpenAI Batch follow-up jobs require explicit batch retry dispatch",
+                "OpenAI Batch retry requires a verified original account and new upload authority",
             )
         if (
             self.study_expires_at is None

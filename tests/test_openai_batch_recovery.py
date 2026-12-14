@@ -4572,7 +4572,7 @@ def test_one_step_ready_selection_cannot_authorize_openai_retry(
     events = service.events()
     from judgmentllm.lifecycle_models import LifecycleError
 
-    with pytest.raises(LifecycleError, match="verified original account"):
+    with pytest.raises(LifecycleError, match="verified original account") as rejected:
         resume_batch(
             "001",
             store=store,
@@ -4580,6 +4580,7 @@ def test_one_step_ready_selection_cannot_authorize_openai_retry(
             retry=retry,
             options=BatchControlOptionsV1(max_io_steps=1),
         )
+    assert rejected.value.category == "unsupported_capability"
     assert retry.model_dump_json() == original
     with ReadOnlyRepository(store) as repo:
         assert (
@@ -4699,8 +4700,9 @@ def test_legacy_scientific_retry_cannot_upload_on_resume(
         assert tuple(repo.iter_results("001")) == prior
     prepare_legacy_openai_retry(store, spec, retry)
     before = accepted_chain_snapshot(store)
-    with pytest.raises(LifecycleError, match="verified original account"):
+    with pytest.raises(LifecycleError, match="verified original account") as rejected:
         resume_batch("001", store=store, spec=spec)
+    assert rejected.value.category == "unsupported_capability"
     assert_accepted_chain_unchanged(store, before)
     assert [event for event in service.events() if event[0] == "POST"] == posts
     with ReadOnlyRepository(store) as repo:
