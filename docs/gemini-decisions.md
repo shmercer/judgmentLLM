@@ -74,11 +74,14 @@ Uncertain sends remain unresolved. Bound runs use their original store and
 proof seal on every start and permit no explicit subset retries. These
 contracts have synthetic offline evidence. Live qualification is separate.
 
-For grouped comparative scoring in ordinary live mode, use
+For comparative scoring, use
 [bound comparative preparation and sealed start](cli-spec.md#gemini-decisions-bound-comparative-start-and-recovery)
-with explicit pair presentations. The seal commits order, reversals, repeats
-and the original attempts. Each physical receipt records usage once for all
-its named questions. [JudgmentLLM #132 follow-up](https://github.com/shmercer/judgmentLLM/issues/132#issuecomment-7614896458) ·
+with explicit pair presentations. Use `request_grouping.mode: single` for
+independent questions in ordinary live or managed bulk-live. Automatic
+grouping is available in ordinary live. The seal commits order, reversals,
+repeats and the original attempts. The V2 in-store comparative result cut
+retains the original schedule and every result available at publication.
+Each physical receipt records usage once for all its named questions. [JudgmentLLM #132 follow-up](https://github.com/shmercer/judgmentLLM/issues/132#issuecomment-7614896458) ·
 [pairwiseLLM #351](https://github.com/shmercer/pairwiseLLM/issues/351) ·
 [Saved-cut recovery #386](https://github.com/shmercer/pairwiseLLM/pull/386) ·
 [Gemini scientific import #387](https://github.com/shmercer/pairwiseLLM/pull/387)
