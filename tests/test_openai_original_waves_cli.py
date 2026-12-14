@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import shutil
+import sqlite3
 import subprocess
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -16,6 +19,7 @@ from test_openai_responses_batch_study import MECHANISM, cli, companion, records
 
 from judgmentllm.config import load_run_spec
 from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.repository import run_directory_path
 
 POSTS = [("POST", "/v1/files"), ("POST", "/v1/batches")]
 
@@ -277,3 +281,125 @@ def test_interruption_before_first_forward(
     assert pending["original_jobs"][0]["state"] == state
     invoke("resume", *selection, exit_code=3)
     assert posts(service) == resumed_posts
+
+
+@contextmanager
+def corrupt_synthetic_registry(
+    db_path: Path, *triggers: str
+) -> Generator[sqlite3.Connection]:
+    """Restore the immutable schema after injecting damage into a disposable fixture."""
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("BEGIN")
+        definitions: list[str] = []
+        for trigger in triggers:
+            (definition,) = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?",
+                (trigger,),
+            ).fetchone()
+            assert isinstance(definition, str)
+            definitions.append(definition)
+            db.execute(f"DROP TRIGGER {trigger}")
+        yield db
+        for definition in definitions:
+            db.execute(definition)
+
+
+@pytest.mark.parametrize("residue", ["intent", "receipt", "submission-event"])
+def test_incomplete_create_journal_holds_original_wave(
+    tmp_path: Path, residue: str
+) -> None:
+    selection, service, _ = prepare(tmp_path)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, cut="after_batch_operation_receipt", exit_code=77)
+    cut = "create_receipt" if residue == "receipt" else "after_batch_intent"
+    invoke("resume", *selection, cut=cut, exit_code=77)
+    before = posts(service)
+    assert before == (POSTS if residue == "receipt" else POSTS[:1])
+
+    store = tmp_path / "store"
+    run = run_directory_path(store, "001")
+    db_path = store / "registry.sqlite3"
+    with corrupt_synthetic_registry(
+        db_path,
+        "batch_operations_immutable_delete",
+        "submissions_no_delete",
+        "events_no_delete",
+        "artifacts_no_delete",
+    ) as db:
+        (instance, digest) = db.execute(
+            "SELECT instance_id,intent_sha256 FROM batch_operations WHERE kind='create'"
+        ).fetchone()
+        db.execute("DELETE FROM batch_operations WHERE instance_id=?", (instance,))
+        db.execute("DELETE FROM submissions WHERE submission_id=?", (instance,))
+        if residue != "intent":
+            db.execute(
+                "DELETE FROM events WHERE entity_kind='artifact' AND entity_id=?",
+                (digest,),
+            )
+            db.execute("DELETE FROM artifacts WHERE sha256=?", (digest,))
+            (run / "objects" / digest[:2] / digest).unlink()
+        if residue != "submission-event":
+            db.execute(
+                "DELETE FROM events WHERE entity_kind='submission' AND entity_id=?",
+                (instance,),
+            )
+
+    try:
+        invoke("resume", *selection, exit_code=1, error_category="execution")
+    finally:
+        assert posts(service) == before
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute(
+            "SELECT count(*) FROM batch_operations WHERE kind='create'"
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM batches WHERE remote_id IS NOT NULL"
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT count(*) FROM batch_facts WHERE entity_id LIKE 'openai-original-wave:%'"
+        ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize("damage", ["missing-response", "different-result-observation"])
+def test_unverified_retained_member_holds_followup_wave(
+    tmp_path: Path, damage: str
+) -> None:
+    selection, service, _ = prepare(tmp_path)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    # Exhaust the output and empty error sources without advancing the send wave.
+    for _ in range(2):
+        invoke("collect", *selection, "--wait", exit_code=3)
+    audit = named_audit(tmp_path, selection)
+    first, second, later = records(companion(audit, "members.jsonl"))
+    assert first["evidence"] and second["evidence"] and later["evidence"] is None
+    assert posts(service) == POSTS
+
+    store = tmp_path / "store"
+    db_path = store / "registry.sqlite3"
+    if damage == "missing-response":
+        retained = first["evidence"]["retained"]["relative_path"]
+        (run_directory_path(store, "001") / retained).unlink()
+    else:
+        with corrupt_synthetic_registry(
+            db_path, "results_no_update", "results_identity", "results_evidence"
+        ) as db:
+            assert (
+                db.execute(
+                    "UPDATE results SET observation_id=? WHERE result_seq=?",
+                    (
+                        second["evidence"]["identity"]["observation_id"],
+                        first["result_ids"][0],
+                    ),
+                ).rowcount
+                == 1
+            )
+
+    try:
+        invoke("resume", *selection, exit_code=1, error_category="execution")
+    finally:
+        assert posts(service) == POSTS
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute(
+            "SELECT count(*) FROM batch_facts WHERE entity_id LIKE 'openai-original-wave:%'"
+        ).fetchone() == (1,)

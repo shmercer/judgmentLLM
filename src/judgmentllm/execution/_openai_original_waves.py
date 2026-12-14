@@ -63,8 +63,10 @@ from judgmentllm.execution.openai_batch import (
     result_prefix,
     source_id,
 )
+from judgmentllm.execution.openai_batch_audit import verify_openai_member_evidence
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -455,6 +457,7 @@ def _release(session: OpenAIBatchSession, job: OriginalJob) -> ReleasedJob | Non
             repository, cursor, fact_high_water_mark=facts, event_high_water_mark=events
         )
         observed[source] = (cursor, {})
+    store = ArtifactStore(session.store.root, create=False, bounded_reads=True)
     for member in job.members:
         linked = session._bound_member_receipt(member, submission)
         results_for_member = repository.get_results_for_attempt(
@@ -471,13 +474,40 @@ def _release(session: OpenAIBatchSession, job: OriginalJob) -> ReleasedJob | Non
         if (
             source is None
             or linked.source_position in source[1]
-            or not repository.connection.execute(
-                "SELECT 1 FROM batch_member_receipts WHERE run_id=? AND attempt_id=? AND receipt_sha256=?",
-                (run_id, member.attempt_id, _digest(linked)),
-            ).fetchone()
+            or linked.retained.relative_path is None
         ):
             raise IntegrityError(
                 "OpenAI Batch release member differs from its source evidence"
+            )
+        verify_openai_member_evidence(
+            repository,
+            store,
+            session.manifest,
+            member,
+            linked,
+            tasks,
+            submission_id=submission.submission_id,
+            event_high_water_mark=events,
+        )
+        if any(
+            (
+                row.run_id,
+                row.request_uid,
+                row.attempt_id,
+                row.manifest_sha256,
+                row.raw_response_path,
+            )
+            != (
+                run_id,
+                member.request_uid,
+                member.attempt_id,
+                session.manifest_sha256,
+                linked.retained.relative_path,
+            )
+            for row in results_for_member
+        ):
+            raise IntegrityError(
+                "OpenAI Batch release results differ from their member receipt"
             )
         source[1][linked.source_position] = linked.retained.sha256
     for source_id_value, (cursor, positions) in observed.items():
@@ -689,12 +719,12 @@ async def _dispatch(
         candidate.intents and (len(candidate.intents) != 1 or candidate.upload is None)
     ):
         return
+    if not _untouched(session, candidate.shard, uploaded=candidate.upload):
+        raise IntegrityError("OpenAI Batch cannot prove the next operation is unsent")
     prior = jobs[candidate.shard.ordinal - 1] if candidate.shard.ordinal else None
     release = _release(session, prior) if prior is not None else None
     if prior is not None and release is None:
         return
-    if not candidate.intents and not _untouched(session, candidate.shard):
-        raise IntegrityError("OpenAI Batch cannot prove the next job is unsent")
     from judgmentllm.native_batch import _batch_verification_scratch
 
     plan = _plan_batch_jobs(

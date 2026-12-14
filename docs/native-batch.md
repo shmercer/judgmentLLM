@@ -211,12 +211,14 @@ The provider's actual queue and token accounting remain unknown.
 Submit explicitly starts the first wave. Resume verifies the original bearer
 and uses the existing planner to admit at most one eligible original job in
 seal order. The next claim records the prior create receipt, terminal status
-and exact collector-owned EOF digests after all of that job's original
-members have durable outcomes. Missing, conflicting or unexhausted evidence
-holds capacity. Each upload and create uses the owned operation journal and
-a receipt published before projection. A retained upload receipt permits the
-first create against the original input File. An operation with unknown
-acceptance holds its slot across invocations. Status refresh, wait and collect
+and exact collector-owned EOF digests after verifying that job's member
+receipts, observations, retained response bytes and normalized result links.
+Missing, conflicting or unexhausted evidence holds capacity. Each upload and
+create uses the owned operation journal and a receipt published before
+projection. Resuming from a retained upload receipt requires the journal and
+durable evidence to establish that the create against the original input File
+is unsent. An operation with unknown acceptance holds its slot across
+invocations. Status refresh, wait and collect
 read only the original jobs with verified receipts. Local status and named
 provenance audit reads work offline.
 
