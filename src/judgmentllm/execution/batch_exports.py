@@ -626,7 +626,7 @@ def export_batch_audit(
             ):
                 raise IntegrityError("Batch settled audit differs from the sealed run")
             original_create = verify_settled_create(
-                inspection, manifest, seal, commitment
+                inspection, manifest, seal, commitment, bounded_reads=bounded
             )
         if gemini:
             from judgmentllm.execution.gemini_batch import (

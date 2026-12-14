@@ -42,6 +42,11 @@ from judgmentllm.execution.batch_exports import (
     BatchAuditReportV3,
     BatchAuditReportV4,
 )
+from judgmentllm.execution.batch_rubric_schedule import (
+    BatchRubricScheduleV1,
+    require_canonical_rubric_run_directory,
+    write_batch_rubric_schedule,
+)
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
@@ -60,7 +65,11 @@ from judgmentllm.lifecycle import (
 from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySelection
 from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
 from judgmentllm.persistence.ownership import ExecutorOwnership
-from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.repository import (
+    ReadOnlyRepository,
+    Repository,
+    run_directory_path,
+)
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
@@ -516,6 +525,50 @@ def get_batch_result_cut(
             crosswalk_store=Path(crosswalk_store)
             if crosswalk_store is not None
             else None,
+        )
+
+
+def export_batch_rubric_schedule(
+    run_id: str,
+    *,
+    store: str | Path,
+    destination: str | Path,
+    source_manifest_sha256: str,
+    bundle_id: str,
+    audit_manifest_sha256: str,
+    require_settled: bool = False,
+) -> BatchRubricScheduleV1:
+    """Verify a named ordinary rubric cut and write its original tasks outside the store."""
+    with _errors(run_id):
+        for label, value in (
+            ("preparation seal", source_manifest_sha256),
+            ("bundle ID", bundle_id),
+            ("audit manifest identity", audit_manifest_sha256),
+        ):
+            _require_sha256(value, label)
+        root = Path(store).resolve()
+    with _errors(run_id, root):
+        require_canonical_rubric_run_directory(root, run_directory_path(root, run_id))
+        output = Path(destination).resolve()
+        if (
+            not output.is_dir()
+            or output.is_relative_to(root)
+            or root.is_relative_to(output)
+        ):
+            raise LifecycleError(
+                "validation",
+                "rubric schedule requires an existing directory separate from the store",
+            )
+        scratch = _batch_verification_scratch(root)
+        return write_batch_rubric_schedule(
+            run_id,
+            root,
+            destination=output,
+            source_manifest_sha256=source_manifest_sha256,
+            bundle_id=bundle_id,
+            audit_manifest_sha256=audit_manifest_sha256,
+            require_settled=require_settled,
+            scratch_directory=scratch,
         )
 
 
