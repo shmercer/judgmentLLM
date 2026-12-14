@@ -1942,8 +1942,8 @@ seal execution intent as V16 in a dedicated schema-4 store. V15 is the default.
 Keep V16 roots exclusive to V16-aware binaries and use a new run ID after
 interrupted preparation. Reopen verifies unchanged originals, the exact
 original spec for Python-origin minimal capture, and the sealed crosswalk.
-Without explicit keyring admission, public submit, refresh, collect and resume
-reject before writable setup. Remote cancel remains disabled. Status, local
+Remote controls require either the configured-credential seal or the Linux
+keyring route described below. Remote cancel remains disabled. Status, local
 stop, and local result and audit exports are available for sealed V16 runs.
 The SDK and HTTPX pins are google-genai 3.5.0 and httpx2 2.16.0.
 
@@ -2113,7 +2113,7 @@ requests for each output condition and model. It compares prompts and canonical
 schemas with the archived previews and checks the synthetic upload and keyed
 result lifecycle. The additional output orders and explicit thinking levels are
 available for local preparation and the private synthetic lifecycle. They fail
-public keyring admission before credential selection. Real returned property
+public execution admission before credential selection. Real returned property
 order, exact serving and cache behavior remain unverified for these conditions.
 
 ### Offline thinking levels
@@ -2158,9 +2158,9 @@ one required `winner_id` and the two presented essay aliases. The original
 pair and item IDs stay in the sealed occurrence crosswalk. Original, reversed
 and repeated presentations each have their own member and attempt. Native
 projection errors fail preparation. `native_comparative: true` seals this
-scope and disables keyring approval and remote controls, including on a V16
-preparation. The private synthetic SDK fixture exercises submission and recovery
-from the original receipt.
+scope. Comparative execution uses the configured-credential route for an
+eligible single V16 job. The private synthetic SDK fixture also exercises
+submission and recovery from the original receipt across multiple jobs.
 
 The fixture requires one completed candidate with one final assessment text.
 Contradictory or unsupported completion evidence, blocked or incomplete
@@ -2175,6 +2175,38 @@ The reported winner maps through the sealed presentation. Probabilities and
 confidence remain missing.
 Attributable usage is recorded once per physical member across collection and
 replay. [Installed CLI and R checks](../tests/test_gemini_comparative_batch_cli.py)
+
+### Configured credential execution
+
+The `developer_configured_v1` route uses the public V16 execution-intent
+seal with the original configuration and inputs. It admits one native JSON
+Schema job for either of the two models above, with ordinary rubric scoring
+or independent forced-choice comparisons. Explicit thinking, separate
+explanation orders, multiple shards, frozen-source overrides, scientific
+retry and remote cancellation stay gated. The V16 cap remains 16 members
+and 16 MiB of keyed input, with a 64 KiB aggregate result File limit.
+
+The first explicit submit binds the selected Developer API key source and
+value to the run and the seal under executor ownership. The private verifier
+uses a random nonce and a keyed MAC. The carrier fact only carries its
+commitment. The guarded transport applies that binding to each upload,
+create, and named Job, File and media request. The Developer key scopes the
+provider account. An unrecognized credential or a source change stops before
+dispatch. No key value is retained. The receipt links the original create to
+the carrier and the exact verified upload File. Reads of accepted work also
+require the original named create receipt to match the projected acceptance.
+
+A later explicit submit may continue from a verified upload acknowledgment
+if there is no create intent. An acknowledged create is recovered locally,
+including after interruption before it was projected. A create intent with
+uncertain acceptance stays unresolved and never forwards a second create.
+The original Job and generated File govern partial collection and usage
+reconciliation. Audit V4 reopens against the original cut without resolving
+credentials. This route has installed CLI and R evidence with independent
+synthetic credentials and transport. Serving compatibility awaits live
+qualification.
+
+[CLI commands](cli-spec.md#submit-and-recover-with-a-configured-gemini-credential)
 
 ### Developer wire fixture and live admission
 

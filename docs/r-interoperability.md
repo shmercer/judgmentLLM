@@ -1209,6 +1209,13 @@ presented winners, invalid and errored outcomes, missing probabilities and
 confidence, and usage once per physical member across both jobs.
 [Comparative fixture](../tests/test_gemini_comparative_batch_cli.py)
 
+The configured-credential check uses an installed CLI for one sealed V16
+job per run. Its single-job comparison includes all 13 original criteria and
+two reversed presentations. R reads canonical JSONL, the R CSV and member
+evidence. A keyed provider error retains its outcome and missing usage, and
+grouped rubric scoring records usage once for the physical member. Audit reopen
+and export use the same credential-free interface.
+
 ## Checking a Decisions route before prepare
 
 Use the same installed executable for `plan --config FILE --preparation-binding

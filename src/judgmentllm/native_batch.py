@@ -214,6 +214,7 @@ class BatchContinuationV1(TypedDict, total=False):
     _fault: Fault | None
     retry: RetrySelection | None
     gemini_keyring_seal: str | None
+    gemini_developer_seal: str | None
     anthropic_study_seal: str | None
     openai_study_seal: str | None
     openai_keyring_seal: str | None
@@ -649,6 +650,7 @@ async def _control(
     _fault: Fault | None = None,
     retry: RetrySelection | None = None,
     gemini_keyring_seal: str | None = None,
+    gemini_developer_seal: str | None = None,
     anthropic_study_seal: str | None = None,
     openai_study_seal: str | None = None,
     openai_keyring_seal: str | None = None,
@@ -676,6 +678,35 @@ async def _control(
     )
     waiting = action == "wait"
     with _errors():
+        if gemini_developer_seal is not None:
+            _require_sha256(gemini_developer_seal, "Gemini Developer manifest")
+            if (
+                store is None
+                or any(
+                    value is not None
+                    for value in (
+                        gemini_keyring_seal,
+                        anthropic_study_seal,
+                        openai_study_seal,
+                        openai_keyring_seal,
+                        mock,
+                        retry,
+                        expected_create_proof_sha256,
+                        submit_limits,
+                    )
+                )
+                or use_frozen_snapshot
+                or publish_settled_cut
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Gemini Developer Batch requires an explicit store and its original sealed settings",
+                )
+            if action not in ("submit", "poll", "collect", "wait", "resume"):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Gemini Developer Batch supports only submit and read recovery",
+                )
         if publish_settled_cut and (
             action not in ("collect", "wait")
             or expected_create_proof_sha256 is None
@@ -781,6 +812,16 @@ async def _control(
             raise LifecycleError(
                 "unsupported_capability",
                 "Create proof requires ordinary Anthropic Batch collection",
+            )
+        if gemini_developer_seal is not None and (
+            type(manifest) is not ExecutableRunManifestV16
+            or manifest.batch_shard_count != 1
+            or gemini_developer_seal
+            != repository.get_manifest(identifier).artifact.sha256
+        ):
+            raise LifecycleError(
+                "validation",
+                "Gemini Developer Batch requires the exact V16 seal and one job",
             )
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
@@ -939,12 +980,14 @@ async def _control(
                 raise ValueError(
                     "Gemini Batch requires original sources and its sealed settings"
                 )
-            if gemini_keyring_seal is None:
+            if gemini_keyring_seal is None and gemini_developer_seal is None:
                 adapter = _admit_gemini_fixture(manifest.batch_context)
             else:
                 from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
 
-                adapter = GeminiBatchAdapter._developer_live(manifest.batch_context)  # pyright: ignore[reportPrivateUsage]
+                adapter = GeminiBatchAdapter._developer_live(  # pyright: ignore[reportPrivateUsage]
+                    manifest.batch_context, configured=gemini_developer_seal is not None
+                )
             gemini_budget = GeminiInvocationBudget(
                 options or BatchControlOptionsV1(), waiting=waiting, entered=entered
             )
@@ -959,6 +1002,7 @@ async def _control(
                 gemini_budget,
                 _fault,
                 gemini_keyring_seal=gemini_keyring_seal,
+                gemini_developer_seal=gemini_developer_seal,
             )
     anthropic_adapter = None
     if isinstance(manifest, ExecutableRunManifestV14):
@@ -1322,6 +1366,7 @@ async def _control_gemini(
     fault: Fault | None,
     *,
     gemini_keyring_seal: str | None = None,
+    gemini_developer_seal: str | None = None,
 ) -> BatchRunStatusV1:
     from judgmentllm._gemini_batch_wire import BatchWireError
     from judgmentllm.execution.gemini_batch import GeminiBatchSession
@@ -1332,7 +1377,15 @@ async def _control_gemini(
     with session:
         try:
             session.open_sources(spec, False)
-            if gemini_keyring_seal is None:
+            if gemini_developer_seal is not None:
+                admitted = session.admit_configured(
+                    gemini_developer_seal, submitting=action == "submit"
+                )
+                if admitted:
+                    if budget.scheduled is None or budget.scheduled.scope is None:
+                        await session.recover_operations()
+                    session.freeze_wait_jobs()
+            elif gemini_keyring_seal is None:
                 session.bind_carrier()
                 if action in ("submit", "resume"):
                     await session.recover_operations()

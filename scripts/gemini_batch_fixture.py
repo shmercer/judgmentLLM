@@ -13,18 +13,20 @@ import subprocess
 import sys
 from base64 import b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
+import httpx2
 from httpx2 import AsyncByteStream, MockTransport, Request, Response
 from httpx2._transports.default import AsyncResponseStream
 
 from judgmentllm import native_batch
 from judgmentllm._gemini_batch_wire import CancellationSafeStream
 from judgmentllm.batch_models import GeminiBatchExecutionContextV1
+from judgmentllm.execution.native_batch import BatchSession
 from judgmentllm.providers.gemini_batch import FIXTURE_KEY, GeminiBatchAdapter
 
 ORIGIN = "https://gemini-batch.invalid"
@@ -37,6 +39,7 @@ PRIVATE = "provider-error-private-sentinel"
 HOST = "https://generativelanguage.googleapis.com"
 SESSION_ID = "synthetic_private_upload_token"
 UPLOAD = f"{HOST}/upload/v1beta/files?upload_id={SESSION_ID}&upload_protocol=resumable"
+CONFIGURED_KEY = "synthetic-gemini-developer-original"
 MEDIA = f"{HOST}/download/v1beta/{OUTPUT}:download?alt=media"
 
 
@@ -326,9 +329,38 @@ async def developer_exchange(service: Service, key: str, request: Request) -> Re
 
 
 @contextmanager
-def installed(service: Service, *, developer_wire: bool = False) -> Generator[None]:
+def installed(
+    service: Service, *, developer_wire: bool = False, configured: bool = False
+) -> Generator[None]:
     async def developer_request(request: Request) -> Response:
-        return await developer_exchange(service, FIXTURE_KEY, request)
+        if configured:
+            service.set(
+                "configured_dispatches", (service.get("configured_dispatches") or 0) + 1
+            )
+        result = await developer_exchange(
+            service, CONFIGURED_KEY if configured else FIXTURE_KEY, request
+        )
+        if (
+            configured
+            and service.get("configured_cut") == "lost_create"
+            and (service.calls()[-1] == "create")
+        ):
+            os._exit(73)
+        return result
+
+    def configured_transport(**kwargs: object) -> MockTransport:
+        assert kwargs.get("trust_env") is False and kwargs.get("retries") == 0
+        return MockTransport(developer_request)
+
+    checkpoint = BatchSession.checkpoint
+
+    def configured_checkpoint(
+        session: BatchSession, stage: str, identity: str = ""
+    ) -> None:
+        cut = service.get("configured_cut")
+        if stage == "after_batch_operation_receipt" and cut == service.calls()[-1]:
+            os._exit(73)
+        checkpoint(session, stage, identity)
 
     def adapter(context: GeminiBatchExecutionContextV1) -> GeminiBatchAdapter:
         handler = developer_request if developer_wire else service.request
@@ -360,12 +392,24 @@ def installed(service: Service, *, developer_wire: bool = False) -> Generator[No
         original_connect(sock, cast(tuple[object, ...], address))
 
     with (
-        patch.object(native_batch, "_admit_gemini_fixture", adapter),
+        ExitStack() as stack,
         patch.object(socket, "getaddrinfo", denied),
         patch.object(socket, "create_connection", denied),
         patch.object(socket.socket, "connect", connect),
         patch.object(socket.socket, "connect_ex", denied),
     ):
+        if configured:
+            stack.enter_context(
+                patch.object(httpx2, "AsyncHTTPTransport", configured_transport)
+            )
+            if service.get("configured_cut") in ("finalize", "create"):
+                stack.enter_context(
+                    patch.object(BatchSession, "checkpoint", configured_checkpoint)
+                )
+        else:
+            stack.enter_context(
+                patch.object(native_batch, "_admit_gemini_fixture", adapter)
+            )
         yield
 
 
@@ -557,8 +601,12 @@ def main() -> None:
         verify_older_reader(root, Path(arguments[0]))
         return
     service = Service(root)
-    with installed(service, developer_wire=service.get("developer_wire") is True):
-        if command == "cli":
+    with installed(
+        service,
+        developer_wire=service.get("developer_wire") is True,
+        configured=command == "configured-cli",
+    ):
+        if command in ("cli", "configured-cli"):
             console, *options = arguments
             sys.argv = [console, *options]
             runpy.run_path(console, run_name="__main__")

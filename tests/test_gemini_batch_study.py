@@ -40,7 +40,12 @@ def batch_config(directory: Path, model: str, scenario: str) -> tuple[Path, str]
 
 
 def installed_cli(
-    directory: Path, *arguments: str, expected: int = 0, fixture: bool = True
+    directory: Path,
+    *arguments: str,
+    expected: int = 0,
+    fixture: bool = True,
+    configured: bool = False,
+    credential: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     console = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
@@ -50,7 +55,7 @@ def installed_cli(
         [
             sys.executable,
             str(ROOT / "scripts" / "gemini_batch_fixture.py"),
-            "cli",
+            "configured-cli" if configured else "cli",
             str(directory),
             str(console),
         ]
@@ -64,6 +69,8 @@ def installed_cli(
         in {"PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TEMP", "TMP"}
     }
     env.update(HOME=str(directory), USERPROFILE=str(directory))
+    if credential is not None:
+        env[credential[0]] = credential[1]
     completed = subprocess.run(
         [*command, *arguments, "--json"],
         cwd=directory,
@@ -74,6 +81,9 @@ def installed_cli(
         check=False,
     )
     assert completed.returncode == expected, (completed.stdout, completed.stderr)
+    if expected == 73:
+        assert not completed.stdout
+        return {}
     assert len(completed.stdout.splitlines()) == 1
     envelope = json.loads(completed.stdout)
     assert envelope["schema_version"] == 1
