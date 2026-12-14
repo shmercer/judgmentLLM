@@ -23,7 +23,7 @@ from judgmentllm.config import (
     load_run_spec,
 )
 from judgmentllm.decisions.records import project_presentation
-from judgmentllm.io import read_pairs
+from judgmentllm.io import read_pairs, write_jsonl
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
@@ -40,6 +40,7 @@ from judgmentllm.prepared_preview import (
     preview_prepared_request,
     private_preview_content,
 )
+from judgmentllm.reasoning import ReasoningSpec
 
 _DECISIONS = (
     ("openai", "decisions", "gpt-6-luna"),
@@ -139,6 +140,44 @@ def _native_batch(directory: Path) -> RunSpecV3:
             ),
             generation=GenerationSpec(max_output_tokens=128),
         )
+    )
+
+
+def _native_batch_choices(
+    directory: Path, generation: GenerationSpec | None = None
+) -> RunSpecV3:
+    spec = batch_preparation_case(directory, pairwise=True)
+    assert spec.pairs is not None
+    (reverse,) = read_pairs(spec.pairs)
+    forward = reverse.model_copy(
+        update={
+            "pair_uid": "000-forward",
+            "presented_order": reverse.original_order,
+            "is_reversal": False,
+            "source_pair_uid": "000-source",
+        }
+    )
+    reverse = reverse.model_copy(
+        update={"pair_uid": "000-reverse", "source_pair_uid": "000-source"}
+    )
+    write_jsonl(spec.pairs.path, (forward, reverse))
+    spec.input.path.write_text(
+        '{"item_id":"001","text":"First synthetic essay: snow 雪."}\n'
+        '{"item_id":"002","text":"Second synthetic essay: sun."}\n',
+        encoding="utf-8",
+    )
+    return spec.model_copy(
+        update={
+            "model": "gemini-3.5-flash-lite",
+            "capture": "full",
+            "prompt": spec.prompt.model_copy(
+                update={
+                    "structured_output": "native",
+                    "native_mechanism": "gemini.generate_content.response_json_schema",
+                }
+            ),
+        }
+        | ({"generation": generation} if generation is not None else {})
     )
 
 
@@ -847,7 +886,7 @@ def test_installed_gemini_batch_prepared_preview_fails_before_preparation_reads(
     )
     assert report["error"]["category"] == "unsupported_capability"
     message = report["error"]["message"]
-    assert "full Batch verification has no preview read bound" in message
+    assert "Gemini Developer native Batch forced-choice comparisons" in message
     assert report["data"] == {}
 
     path_open = Path.open
@@ -875,6 +914,197 @@ def test_installed_gemini_batch_prepared_preview_fails_before_preparation_reads(
         "unsupported_capability",
         message,
     )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_installed_gemini_native_choice_preview_matches_sealed_batch(
+    tmp_path: Path, explicit: bool
+) -> None:
+    generation = (
+        GenerationSpec(max_output_tokens=113, reasoning=ReasoningSpec(effort="minimal"))
+        if explicit
+        else None
+    )
+    spec = _native_batch_choices(tmp_path, generation)
+    if not explicit:
+        spec = spec.model_copy(update={"model": "gemini-3.8-flash"})
+    config = _config(tmp_path, spec)
+    if not explicit:
+        document = json.loads(config.read_bytes())
+        document.pop("generation", None)
+        config.write_text(json.dumps(document), encoding="utf-8")
+    snapshot = {
+        path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()
+    }
+    reports = [
+        _preview(config, "--pair-uid", uid)["data"]
+        for uid in ("000-forward", "000-reverse")
+    ]
+    assert {
+        path.name: path.read_bytes() for path in tmp_path.iterdir() if path.is_file()
+    } == snapshot
+    assert {path.name for path in tmp_path.iterdir() if path.is_dir()} == {"empty-home"}
+    assert not list((tmp_path / "empty-home").iterdir())
+    missing = _preview(config, "--pair-uid", "000-source", status=2)
+    assert missing["error"]["category"] == "not_found"
+
+    store = tmp_path / "independent"
+    prepared = _cli(
+        tmp_path,
+        "batch",
+        "prepare",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--run",
+        "preview",
+    )
+    assert prepared["data"]["batch"]["accepted_jobs"] == 0
+    crosswalk = _cli(
+        tmp_path, "batch", "crosswalk", "--store", str(store), "--run", "preview"
+    )["data"]["rows"]
+    with open_prepared_run("preview", store=store) as frozen:
+        assert isinstance(frozen.manifest, ExecutableRunManifestV15)
+        assert not isinstance(frozen.manifest, ExecutableRunManifestV16)
+        assert frozen.manifest.native_comparative
+        ((shard, members),) = iter_verified_batch_shards(
+            frozen.repository, frozen.manifest
+        )
+        sealed_rows = frozen.store.read(shard.input).splitlines(keepends=True)
+        for index, (report, member, row, link) in enumerate(
+            zip(reports, members, sealed_rows, crosswalk, strict=True)
+        ):
+            assert report["availability"] == "exact"
+            assert report["wire_format"] == "gemini-developer-batch-preparation-v1"
+            (entry,) = report["requests"]
+            assert entry["output_format"] == "native_json_schema"
+            assert entry["decisions"] is None
+            prompt = frozen.store.read(member.prompt)
+            body = frozen.store.read(member.payload)
+            assert entry["prompt_text"].encode() == prompt
+            assert entry["payload_text"].encode() == body
+            for artifact, raw in (("prompt", prompt), ("payload", body)):
+                assert entry[artifact] == {
+                    "sha256": bytes_digest(raw),
+                    "byte_length": len(raw),
+                }
+            for name in (
+                "request_uid",
+                "attempt_id",
+                "dependency_sha256",
+                "membership_sha256",
+            ):
+                assert entry[name] == getattr(member, name)
+            assert entry["tasks"][0]["pair_uid"] == link["pair_uid"]
+            assert entry["tasks"][0]["task_id"] == link["task_id"]
+            order = ["001", "002"] if index == 0 else ["002", "001"]
+            assert entry["batch_choice"] == {
+                "original_order": ["001", "002"],
+                "presented_order": order,
+                "choice_aliases": ["essay_01", "essay_02"],
+            }
+            assert link["presented_order"] == order
+            assert entry["batch_member"] == {
+                "shard_id": link["shard_id"],
+                "member_key": link["member_key"],
+                "position": index,
+                "row_sha256": bytes_digest(row),
+                "row_bytes": len(row),
+            }
+            assert json.loads(row) == {
+                "key": link["member_key"],
+                "request": json.loads(body),
+            }
+            wire = json.loads(body)
+            assert set(wire) == {"contents", "generationConfig"}
+            assert wire["contents"] == [
+                {"role": "user", "parts": [{"text": prompt.decode()}]}
+            ]
+            first, second = ("First", "Second") if index == 0 else ("Second", "First")
+            assert prompt.index(f"{first} synthetic essay".encode()) < prompt.index(
+                f"{second} synthetic essay".encode()
+            )
+            assert b"Required JSON schema:" not in prompt
+            assert wire["generationConfig"] == {
+                "candidateCount": 1,
+                "responseMimeType": "application/json",
+                "responseJsonSchema": {
+                    "type": "object",
+                    "properties": {
+                        "winner_id": {
+                            "type": "string",
+                            "enum": ["essay_01", "essay_02"],
+                        }
+                    },
+                    "required": ["winner_id"],
+                    "additionalProperties": False,
+                    "propertyOrdering": ["winner_id"],
+                },
+            } | (
+                {"maxOutputTokens": 113, "thinkingConfig": {"thinkingLevel": "MINIMAL"}}
+                if explicit
+                else {}
+            )
+
+
+def test_installed_gemini_choice_preview_capture_and_unsupported_settings(
+    tmp_path: Path,
+) -> None:
+    spec = _native_batch_choices(tmp_path).model_copy(update={"capture": "minimal"})
+    config = _config(tmp_path, spec)
+    selector = ("--pair-uid", "000-forward")
+    minimal = _preview(config, *selector)["data"]
+    assert minimal["availability"] == "minimal_capture"
+    assert minimal["requests"] == [] and minimal["model"] is None
+    for generation in (
+        GenerationSpec(temperature=0),
+        GenerationSpec(top_p=1),
+        GenerationSpec(reasoning=ReasoningSpec(effort="xhigh")),
+    ):
+        config = _config(tmp_path, spec.model_copy(update={"generation": generation}))
+        preview = _preview(config, *selector, status=2)
+        prepared = _cli(
+            tmp_path,
+            "batch",
+            "prepare",
+            "--config",
+            str(config),
+            "--store",
+            str(tmp_path / "should-not-exist"),
+            "--run",
+            "preview",
+            status=2,
+        )
+        assert (
+            preview["error"]["category"]
+            == prepared["error"]["category"]
+            == "validation"
+        )
+        assert preview["data"] == prepared["data"] == {}
+        assert not (tmp_path / "should-not-exist").exists()
+
+    config = _config(tmp_path, spec)
+    assert spec.pairs is not None
+    forward, reverse = read_pairs(spec.pairs)
+    private = "PROHIBITED_SYNTHETIC_MARKER"
+    reverse = reverse.model_copy(update={"metadata": {"note": private}})
+    write_jsonl(spec.pairs.path, (forward, reverse))
+    withheld = _preview(config, *selector, private=private)["data"]
+    assert withheld["availability"] == "withheld"
+    assert withheld["requests"] == [] and withheld["model"] is None
+
+
+def test_installed_gemini_choice_preview_bounds_the_unselected_source(
+    tmp_path: Path,
+) -> None:
+    spec = _native_batch_choices(tmp_path)
+    with spec.input.path.open("a", encoding="utf-8") as stream:
+        stream.write('{"item_id":"003","text":"' + "x" * (1024 * 1024) + '"}\n')
+    report = _preview(_config(tmp_path, spec), "--pair-uid", "000-forward", status=2)
+    assert report["error"]["category"] == "validation"
+    assert "source exceeds its byte bound" in report["error"]["message"].lower()
+    assert report["data"] == {}
 
 
 def _check_decisions_artifacts(
@@ -1208,9 +1438,15 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
     terra_report = _preview(
         _config(terra, _terra_spec(terra)), "--item-id", _TERRA_ITEM
     )
+    choice = tmp_path / "gemini-choice"
+    choice_report = _preview(
+        _config(choice, _native_batch_choices(choice)), "--pair-uid", "000-reverse"
+    )
     bundle = tmp_path / "previews.json"
     bundle.write_text(
-        json.dumps([batch_report, rubric_report, pair_report, terra_report]),
+        json.dumps(
+            [batch_report, rubric_report, pair_report, terra_report, choice_report]
+        ),
         encoding="utf-8",
     )
     rscript = shutil.which("Rscript")
@@ -1263,6 +1499,18 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
                       identical(terra$prompt_text, wire$input[[1]]$content[[1]]$text),
                       nchar(enc2utf8(terra$prompt_text), type = "bytes")
                         == terra$prompt$byte_length)
+            batch_choice <- reports[[5]]$data$requests[[1]]
+            body <- jsonlite::fromJSON(batch_choice$payload_text, simplifyVector = FALSE)
+            stopifnot(identical(batch_choice$tasks[[1]]$pair_uid, "000-reverse"),
+                      identical(batch_choice$batch_choice$original_order, list("001", "002")),
+                      identical(batch_choice$batch_choice$presented_order, list("002", "001")),
+                      identical(batch_choice$batch_choice$choice_aliases,
+                                body$generationConfig$responseJsonSchema$properties$winner_id$enum),
+                      identical(body$contents[[1]]$role, "user"),
+                      identical(body$contents[[1]]$parts[[1]]$text, batch_choice$prompt_text),
+                      is.null(body$generationConfig$maxOutputTokens),
+                      is.null(body$generationConfig$thinkingConfig))
+
             """,
             str(bundle),
         ],

@@ -373,13 +373,13 @@ judgmentllm templates preview --config FILE --item-id 001 --trait 02 --prepared 
 judgmentllm templates preview --config FILE --pair-uid PRESENTED_UID --prepared --json
 ```
 
-The first command returns the rendered display. For supported Decisions and
-OpenAI Responses Batch routes, `--prepared` returns the
+The first command returns the rendered display. For supported Decisions,
+OpenAI Responses Batch and Gemini Developer Batch routes, `--prepared` returns the
 [versioned artifact view](data-contracts.md#prepared-request-preview-v1)
 through the existing JSON control envelope. Decisions reads committed initial
-artifacts from a temporary local preparation. The OpenAI Batch preview compiles
-the initial requests and reproduces their commitments in memory. Both operate
-offline without credential lookup.
+artifacts from a temporary local preparation. Both Batch previews compile the
+initial requests and reproduce their commitments in memory. These previews
+operate offline without credential lookup.
 
 For rubric scoring, select an item. A trait selects its whole physical request.
 Omit the trait to inspect all initial partitions for that item in preparation
@@ -425,14 +425,28 @@ Over-budget inputs return `validation` with exit 2. Use a smaller review
 configuration or source file for whole-run limits and `--trait` to narrow a
 report selection.
 
-The Gemini Developer Batch rendered view uses its Batch renderer, with
-`gemini_batch_preview_version: 1`, `availability` and `text` in JSON. The
-rendered `exact` status refers to the local Batch prompt. Rendered Gemini
-Batch preview requires the supported V3 Developer route. Gemini Developer Batch
-`--prepared` returns `unsupported_capability` with exit 2 and empty data before
-loading referenced files or starting preparation. Local Batch preparation
-verifies the full Batch and its retained artifacts without a preview read
-bound. Use the rendered view to inspect the prompt.
+The Gemini Developer Batch prepared view supports RunSpec V3
+`models.generate_content` native forced-choice comparisons on
+`gemini-3.5-flash-lite` and `gemini-3.8-flash`. Use the exact scheduled
+`--pair-uid`, including the distinct UID for a reversed occurrence. The same
+local compiler as `batch prepare` supplies the GenerateContent body, prompt,
+native winner schema and keyed JSONL row commitment. The result includes the
+original and presented item order and the positional essay aliases. The
+[offline preparation settings](native-batch.md#native-comparative-preparation)
+apply, including omission of unset settings and rejection of unsupported
+controls. The view establishes offline preparation bytes only. Submission and
+serving qualification are outside its scope.
+
+Gemini prepared preview also limits combined source files to 1 MiB, limits
+`prompt.limits.max_output_bytes` to 16 MiB and compiles at most 64 physical
+requests. The full plan shares a 16 MiB prompt, body and row budget, with a
+conservative rendering allowance for JSON escaping. The selected output has
+a separate 16 MiB report budget. Both capture modes screen the bounded plan for
+private content. Other Gemini Batch configurations can use the rendered view,
+which reports `gemini_batch_preview_version: 1`, `availability` and `text`.
+Rendered `exact` refers to the local Batch prompt. Prepared inspection of
+Gemini rubric and non-native comparisons returns `unsupported_capability`
+before opening referenced files.
 
 ## Prepared Batch occurrence crosswalk
 

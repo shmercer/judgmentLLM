@@ -1238,10 +1238,13 @@ scale mappings and presented orientation. For OpenAI Responses native Batch
 on `gpt-6.1-terra` or `gpt-6-luna`, `prompt_text` is the committed prompt and
 the parsed body contains `text$format$schema`. Keep its property order, the
 ordered traits and exemplar IDs, and the `batch_member` identity when comparing
-with a local preparation using run ID `preview`. Gemini Developer Batch
-`--prepared` returns exit 2 with `unsupported_capability` and empty `data` because
-full Batch verification has no preview read bound. The rendered prompt command
-is available for that route. [CLI contract](cli-spec.md#offline-prepared-request-preview)
+with a local preparation using run ID `preview`. For Gemini Developer native
+Batch forced choice, read the winner schema from
+`generationConfig$responseJsonSchema` in the parsed body. Keep
+`batch_choice$original_order` and `batch_choice$presented_order` in their
+supplied order and map the aliases in `batch_choice$choice_aliases` by
+presented position. The exact `pair_uid` identifies the scheduled occurrence.
+[CLI contract](cli-spec.md#offline-prepared-request-preview)
 
 ## RubricLLM M6A study handoff (2026-12-04)
 

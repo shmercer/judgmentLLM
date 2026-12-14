@@ -1826,9 +1826,9 @@ supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
 off and non-strict capabilities. Use `text`, `auto`, or one of the explicit
 native scopes below. Local model-path and sampling checks apply
 even to empty inputs. `plan` reports counts. `templates preview` shows a rendered
-prompt. Gemini Developer Batch `--prepared` returns
-`unsupported_capability` before preparation because full Batch verification has
-no preview read bound. Preparation accepts the existing full and minimal
+prompt. `templates preview --prepared` offers a bounded, credential-free
+inspection of the exact initial request for the native comparative scope below.
+Preparation accepts the existing full and minimal
 capture policies and reports serving capability, tokens and price as unknown.
 [Preview contract](cli-spec.md#offline-prepared-request-preview)
 
