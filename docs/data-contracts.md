@@ -41,8 +41,9 @@ trustworthiness of the executable requires separate evidence.
 
 ## Grouped Decisions bound preparation v1
 
-For sealed V4 preparation of an eligible Decisions rubric, grouped OpenAI or
-Gemini comparative run, or independent Jev comparative run, CLI envelope 1 contains
+For sealed V4 preparation of an eligible Decisions rubric, grouped OpenAI
+comparative run, Gemini comparative run, or independent Jev comparative run,
+CLI envelope 1 contains
 the caller's `run_id`, the resolved
 `artifacts.store`, and
 `data.preparation` with `preparation_version: 1` and
@@ -52,8 +53,8 @@ comparative runs it matches the occurrence bundle's `source_manifest_sha256`.
 Run status and submission certainty use their existing fields and semantics.
 For OpenAI rubric scoring in either grouping mode, start and resume can use the
 registry seal directly. If the caller supplies an expected seal to start, it
-must match the original. For Gemini rubric and grouped comparative scoring
-and Jev rubric and independent comparative scoring, the caller must supply
+must match the original. For Gemini rubric and comparative scoring and Jev
+rubric and independent comparative scoring, the caller must supply
 the original seal to `runs start` for execution and recovery.
 The V10 and V11 manifests, registry attempt identities and physical receipts use their
 existing encodings.

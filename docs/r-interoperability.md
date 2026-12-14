@@ -85,6 +85,16 @@ IDs, score and confidence values, independent grouped retry ancestry, unequal
 Choice probabilities in both orientations, context rejection, explicit retry
 of an acknowledged refusal, and physical usage. [Gemini Decisions](gemini-decisions.md)
 
+For bound independent Gemini comparative runs in `live` or `bulk_live`,
+save the V2 in-store handoff digest with the original run ID, store and seal.
+Reopen with `results open-decisions` and use provenance V5 and physical rows
+V4. Join the complete occurrence schedule to the available results by run,
+request, attempt and task. An uncertain attempt can have a physical row
+without a result or usage. Use both original-order probabilities and the
+supplied winner and confidence from the result. Sum reported usage from the
+physical rows, once per attempt.
+[Comparative handoff](data-contracts.md#comparative-decisions-result-handoff-v2)
+
 ## PR D TypeSafe Decisions
 
 The strict local Jev test reopens installed CLI runs to export single and
@@ -1206,7 +1216,7 @@ Use the same installed executable for `plan --config FILE --preparation-binding
 status `ok`, and `data$preparation_binding$binding_version` equal to `1L` when
 decoded with `jsonlite::fromJSON(..., simplifyVector = FALSE)`. Compare the
 binding's provider and endpoint strings to the intended route before saving
-caller-side preparation intent. For grouped Gemini comparative work, the
+caller-side preparation intent. For Gemini comparative work, the
 values must be `gemini` and `decisions`. Require a 64-character lowercase
 hexadecimal `config_sha256` and pass it together with those expected route
 strings as the three `runs prepare` expectation options.

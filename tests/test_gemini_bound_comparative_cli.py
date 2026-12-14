@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ import pytest
 from fixture_artifacts import snapshot
 from test_bound_decisions_cli import config_for, occurrences, refusal
 from test_decisions_contracts import pair_spec
-from test_gemini_bound_rubric_cli import RUN, prepare_bound
+from test_gemini_bound_rubric_cli import RUN, handoff_files, prepare_bound
 from test_gemini_decisions import gemini_spec
 from test_gemini_decisions_processes import cli, config_path, control
 
@@ -411,7 +412,9 @@ def test_comparative_checks_the_exact_seal_and_original_sources(tmp_path: Path) 
     assert not (tmp_path / "forwards").exists()
 
 
-@pytest.mark.parametrize("unsupported", ["single", "bulk_live", "pairs", "no-identity"])
+@pytest.mark.parametrize(
+    "unsupported", ["implicit-single", "grouped-bulk-live", "pairs", "no-identity"]
+)
 def test_comparative_scope_is_checked_before_run_reservation(
     tmp_path: Path, unsupported: str
 ) -> None:
@@ -422,9 +425,9 @@ def test_comparative_scope_is_checked_before_run_reservation(
     spec = comparative_spec(tmp_path)
     config = Path(config_path(tmp_path, spec))
     document = json.loads(config.read_bytes())
-    if unsupported == "single":
-        document["execution"]["request_grouping"] = {"mode": "single"}
-    elif unsupported == "bulk_live":
+    if unsupported == "implicit-single":
+        del document["execution"]["request_grouping"]
+    elif unsupported == "grouped-bulk-live":
         document["execution"]["mode"] = "bulk_live"
     elif unsupported == "pairs":
         document["pairs"] = document.pop("pair_presentations")
@@ -446,3 +449,166 @@ def test_comparative_scope_is_checked_before_run_reservation(
         control(cli(tmp_path, "runs", "list", credentials=False))["data"]["runs"] == []
     )
     assert not (tmp_path / "forwards").exists()
+
+
+def recover_independent_comparative(
+    root: Path, mode: str
+) -> tuple[str, list[dict[str, Any]]]:
+    base = pair_spec(root / "input", criteria=1)
+    spec = gemini_spec(
+        base,
+        execution={
+            "mode": mode,
+            "concurrency": 1,
+            "request_grouping": {"mode": "single"},
+        },
+    )
+    _, proof = prepare_bound(root, spec, lose_reply=True)
+    seal = proof["data"]["source_manifest_sha256"]
+    before = occurrence_bundle(root)
+    assert before["data"]["manifest"]["source_manifest_sha256"] == seal
+    planned = occurrences(before)
+    assert [row["pair"]["presented_order"] for row in planned] == [
+        ["002", "001"],
+        ["001", "002"],
+        ["002", "001"],
+        ["001", "002"],
+    ]
+    assert [row["pair"]["repetition_index"] for row in planned] == [0, 0, 1, 1]
+    for field in ("task_id", "presentation_id"):
+        assert len({row[field] for row in planned}) == 4
+    identities = [row["identity"] for row in planned]
+    assert len({identity["attempt_id"] for identity in identities}) == 4
+    start = ("runs", "start", *RUN, "--preparation-seal", seal)
+    scenario = "bound-comparative-single"
+    # Interrupt receipt processing on the last request, after earlier results can settle.
+    for fault in ("forward", f"after_evidence_receipt:{identities[-1]['request_uid']}"):
+        lost = cli(root, *start, scenario=scenario, fault=fault, credentials=True)
+        assert lost.returncode == 79 and not lost.stdout, (lost.stdout, lost.stderr)
+    with ReadOnlyRepository(root / "store") as repo:
+        artifacts = ArtifactStore(repo.run_directory("001"), create=False)
+        pending = identities[-1]["submission_id"]
+        retained = read_evidence_receipt(artifacts, pending)
+        assert retained is not None
+        assert {row.task_id for row in repo.iter_results("001")} == {
+            row["task_id"] for row in planned[1:-1]
+        }
+        assert read_evidence_receipt(artifacts, identities[0]["submission_id"]) is None
+    status = control(cli(root, "runs", "status", *RUN, credentials=False))
+    assert status["data"]["recovery_required"] is True
+
+    recovered = control(cli(root, *start, credentials=False))
+    assert recovered["run_id"] == "001" and recovered["run_status"] == "partial"
+    data = recovered["data"]
+    assert data["preparation"] == status["data"]["preparation"]
+    assert data["attempts"] == 4 and data["results"] == 3
+    assert data["successful_results"] == 2 and data["retry_operations"] == 0
+    assert data["submission_certainty"]["unknown"] == 1
+    assert data["decisions"]["known_invocations"] == 3
+    assert data["decisions"]["usage_evidence"] == "partial"
+    assert data["decisions"]["input_tokens"] is None
+    with ReadOnlyRepository(root / "store") as repo:
+        assert [a.attempt_id for a in repo.iter_attempts("001")] == [
+            identity["attempt_id"] for identity in identities
+        ]
+        assert read_evidence_receipt(artifacts, pending) == retained
+        assert repo.usage_high_water_mark("001") == 3
+    ledger = root / "bound-forwards.jsonl"
+    forwards = ledger.read_bytes()
+    assert [json.loads(line) for line in forwards.splitlines()] == [
+        {
+            key: value
+            for key, value in identity.items()
+            if key
+            in {
+                "run_id",
+                "request_uid",
+                "attempt_id",
+                "submission_id",
+                "correlation_id",
+            }
+        }
+        for identity in identities
+    ]
+    replayed = control(cli(root, *start, credentials=False))["data"]
+    assert replayed | {"updated_at": data["updated_at"]} == data
+    assert ledger.read_bytes() == forwards
+    assert occurrences(occurrence_bundle(root)) == planned
+    return seal, planned
+
+
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+def test_independent_comparative_recovers_original_workset(
+    tmp_path: Path, mode: str
+) -> None:
+    seal, planned = recover_independent_comparative(tmp_path, mode)
+    report = occurrence_bundle(tmp_path)
+    with ReadOnlyRepository(tmp_path / "store") as repo:
+        results = {
+            row.task_id: row.model_dump(mode="json") for row in repo.iter_results("001")
+        }
+        directory = repo.run_directory("001")
+    physical_file = next(
+        file["artifact"]
+        for file in report["data"]["manifest"]["files"]
+        if file["name"] == "physical.jsonl"
+    )
+    physical = {
+        row["identity"]["attempt_id"]: row
+        for row in map(
+            json.loads,
+            (directory / physical_file["relative_path"]).read_bytes().splitlines(),
+        )
+    }
+    for index, occurrence in enumerate(planned):
+        identity = occurrence["identity"]
+        call = physical.pop(identity["attempt_id"])
+        assert call["identity"] == identity
+        assert (call.get("reservation") is not None) == (mode == "bulk_live")
+        task_id = occurrence["task_id"]
+        if index == 0:
+            assert call["invocation_evidence"] == "unknown"
+            assert call["selected_usage"] is None and task_id not in results
+            continue
+        usage = call["selected_usage"]
+        assert usage["submission_id"] == identity["submission_id"]
+        assert usage["input_tokens"] == 120 and usage["output_tokens"] == 0
+        row = results.pop(task_id)
+        assert all(
+            row[key] == identity[key] for key in ("run_id", "request_uid", "attempt_id")
+        )
+        assert all(row[key] == value for key, value in occurrence["pair"].items())
+        assert row["original_order"] == ["001", "002"]
+        assert row["manifest_sha256"] == seal and row["mode"] == mode
+        assert row["input_tokens"] is row["output_tokens"] is None
+        if index == 3:
+            assert (row["status"], row["error_kind"]) == ("invalid", "invalid_output")
+            assert (
+                row["winner_id"]
+                is row["p_left"]
+                is row["p_right"]
+                is row["confidence"]
+                is None
+            )
+            continue
+        assert row["status"] == "complete"
+        first, second = row["presented_order"]
+        assert row["winner_id"] == second and row["confidence"] == 0.5000001
+        assert (row["p_left"], row["p_right"]) == (
+            (0.5000004, 0.4999996) if first == "001" else (0.4999996, 0.5000004)
+        )
+    assert not results and not physical
+
+    if sys.platform == "linux":
+        published = control(
+            cli(tmp_path, "results", "publish-decisions", *RUN, credentials=False)
+        )
+        receipt, files = handoff_files(
+            published, handoff_version=2, provenance_version=5
+        )
+        assert receipt["source_manifest_sha256"] == seal
+        assert receipt["result_rows"] == receipt["usage_high_water_mark"] == 3
+        assert (
+            list(map(json.loads, files["occurrences.jsonl"].read_bytes().splitlines()))
+            == planned
+        )

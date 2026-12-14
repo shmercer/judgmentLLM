@@ -13,7 +13,10 @@ from typing import Any
 import pytest
 from test_decisions_contracts import pair_spec
 from test_decisions_lifecycle import native_spec
-from test_gemini_bound_comparative_cli import comparative_spec
+from test_gemini_bound_comparative_cli import (
+    comparative_spec,
+    recover_independent_comparative,
+)
 from test_gemini_bound_rubric_cli import RUN, handoff_files, prepare_bound, rubric_spec
 from test_gemini_decisions import gemini_spec
 from test_gemini_decisions_processes import (
@@ -219,3 +222,43 @@ def test_strict_gemini_exports_in_real_r(tmp_path: Path) -> None:
     )
     assert checked.returncode == 0, (checked.stdout, checked.stderr)
     assert "Gemini Decisions interoperability passed" in checked.stdout
+
+
+@pytest.mark.r_interop
+@pytest.mark.serial
+@pytest.mark.skipif(sys.platform != "linux", reason="Decisions handoff requires Linux")
+def test_r_opens_the_saved_independent_gemini_comparative_cut(tmp_path: Path) -> None:
+    rscript = shutil.which("Rscript")
+    assert rscript is not None, (
+        "Required for strict local Gemini Decisions R acceptance"
+    )
+    seal, _ = recover_independent_comparative(tmp_path, "bulk_live")
+    published = control(
+        cli(tmp_path, "results", "publish-decisions", *RUN, credentials=False)
+    )
+    checked = subprocess.run(
+        [
+            rscript,
+            "--vanilla",
+            str(HOOK / "independent_choice_interop.R"),
+            str(Path(sys.executable).with_name("judgmentllm")),
+            str(tmp_path / "store"),
+            seal,
+            published["data"]["handoff_sha256"],
+        ],
+        env=fixture_environment(tmp_path, "clean", "")
+        | {
+            "JLLM_GEMINI_DECISIONS_DENY_CREDENTIAL_LOOKUP": "1",
+            **{
+                key: os.environ[key]
+                for key in ("R_LIBS", "R_LIBS_USER")
+                if key in os.environ
+            },
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert checked.returncode == 0, (checked.stdout, checked.stderr)
+    assert "Independent Gemini Choice interoperability passed" in checked.stdout
+    assert not (tmp_path / "unexpected-credential-lookup").exists()

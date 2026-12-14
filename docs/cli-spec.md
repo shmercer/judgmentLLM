@@ -199,8 +199,10 @@ The existing bound start progress stream applies to grouped OpenAI rubric runs.
 ### Gemini Decisions bound comparative start and recovery
 
 Use RunSpec V4 with `task_kind: pairwise`, `gemini/decisions`, model
-`gemini-decision-1`, explicit `pair_presentations`,
-`execution.request_grouping.mode: auto` and `execution.mode: live`.
+`gemini-decision-1` and explicit `pair_presentations`. Use
+`execution.request_grouping.mode: single` explicitly for independent
+questions in `execution.mode: live` or `bulk_live`. Use
+`execution.request_grouping.mode: auto` for grouped questions in `live`.
 Save the caller-issued identity from `runs prepare-identity` before passing it
 to `runs prepare --preparation-identity ID`. Verify the committed preparation
 with `runs preparation-proof` using that same identity. Match the ordered
@@ -214,7 +216,11 @@ reply is lost, inspect `runs status` and repeat the same sealed start. It
 recovers retained receipts and sends only eligible untouched work from the
 original schedule. Successful and uncertain attempts keep their original
 identities. Ambiguous sends remain unresolved. Explicit retries require
-verified account continuity, which this route cannot establish.
+verified account continuity, which this route cannot establish. Use
+`results publish-decisions` in the original store and save the reported V2
+handoff digest to reopen the selected comparative result cut. The cut
+includes pending and uncertain members in provenance and canonical rows
+for the outcomes available at publication.
 [Preparation and proof](data-contracts.md#grouped-decisions-bound-preparation-v1)
 
 ### TypeSafe Jev bound rubric start and recovery

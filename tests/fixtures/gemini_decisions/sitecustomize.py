@@ -195,6 +195,16 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             answers[key].update(
                 score=2, confidence=1, probabilities={"0": 0, "1": 0, "2": 1}
             )
+        if scenario == "bound-comparative-single":
+            assert len(body["questions"]) == 1 and question["type"] == "choice"
+            answers[key] = dict(
+                type="choice",
+                choice="essay_02",
+                confidence=0.5000001,
+                probabilities={"essay_02": 0.4999996, "essay_01": 0.5000004},
+            )
+            if len((root / "forwards").read_text().splitlines()) == 4:
+                del answers[key]["confidence"]
         if scenario in {"bound-comparative", "bound-comparative-filtered"}:
             assert body["model"] == "gemini-decision-1" and question["type"] == "choice"
             ordinal = (
@@ -246,7 +256,7 @@ _checkpoint = ExecutionSession.checkpoint
 
 
 def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
-    if stage == fault:
+    if stage == fault or (args and f"{stage}:{args[0]}" == fault):
         os._exit(79)
     _checkpoint(self, stage, *args)
 

@@ -840,19 +840,20 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
                         "bound rubric preparation requires a saved identity"
                     )
             else:
+                gemini = type(self) is ExecutableRunManifestV11
                 if (
-                    (single and not self.bound_jev_choice)
+                    (single and not (gemini or self.bound_jev_choice))
                     or (
                         not single
                         and type(self)
                         not in (ExecutableRunManifestV9, ExecutableRunManifestV11)
                     )
                     or self.pair_presentations is None
-                    or self.execution.mode != "live"
+                    or (self.execution.mode != "live" and not (gemini and single))
                 ):
                     raise ValueError(
-                        "bound comparative start requires live Decisions with explicit "
-                        "pair presentations and grouping supported by the provider"
+                        "bound comparative start requires explicit pair presentations and "
+                        "a supported Decisions grouping and execution mode"
                     )
                 if self.requires_bound_seal and self.preparation_identity is None:
                     raise ValueError(

@@ -747,10 +747,12 @@ def prepare_decisions_run(
             _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
         if bound_start:
             single = spec.execution.request_grouping.mode == "single"
+            gemini = route == GEMINI_DECISIONS_ROUTE
             explicit_single = (
-                route == TYPESAFE_ROUTE
+                gemini
+                or route == TYPESAFE_ROUTE
                 or spec.task_kind == "rubric"
-                and route in {("openai", "decisions"), GEMINI_DECISIONS_ROUTE}
+                and route == ("openai", "decisions")
             ) and "request_grouping" in spec.execution.model_fields_set
             if origin is None or (single and not explicit_single):
                 raise PreparationError(
@@ -764,18 +766,18 @@ def prepare_decisions_run(
                     )
             else:
                 if (
-                    (single and route != TYPESAFE_ROUTE)
+                    (single and not (gemini or route == TYPESAFE_ROUTE))
                     or (
                         not single
                         and route
                         not in {("openai", "decisions"), GEMINI_DECISIONS_ROUTE}
                     )
                     or spec.pair_presentations is None
-                    or spec.execution.mode != "live"
+                    or (spec.execution.mode != "live" and not (gemini and single))
                 ):
                     raise PreparationError(
-                        "bound comparative start requires live Decisions with explicit "
-                        "pair presentations and grouping supported by the provider"
+                        "bound comparative start requires explicit pair presentations and "
+                        "a supported Decisions grouping and execution mode"
                     )
                 if route != ("openai", "decisions") and preparation_identity is None:
                     raise PreparationError(
