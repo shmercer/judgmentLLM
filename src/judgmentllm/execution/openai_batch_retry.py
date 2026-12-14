@@ -10,6 +10,7 @@ from typing import Literal, TypeVar
 from judgmentllm.batch_models import (
     OPENAI_BATCH_ROLES,
     BatchCursorV1,
+    BatchStopV1,
     OpenAIBatchAbsentV1,
     OpenAIBatchAdmissionV1,
     OpenAIBatchReadyV1,
@@ -52,6 +53,7 @@ from judgmentllm.persistence.hashing import (
 from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.native_batch import (
     latest,
+    read_reference,
     read_registered_metadata,
     stopped,
 )
@@ -312,14 +314,13 @@ def _settled_expiration_source(
             OpenAIBatchSourceBindingV1,
         )
         cursor = _fact_at_cut(repository, run_id, cut, "cursor", source, BatchCursorV1)
-        admission = latest(
+        admission = _fact_at_cut(
             repository,
             run_id,
+            cut,
             "cursor",
             "openai-admission:" + source,
             OpenAIBatchAdmissionV1,
-            require_retained=True,
-            bounded_reads=True,
         )
         if (
             binding is None
@@ -351,6 +352,21 @@ def _settled_expiration_source(
     if covered_positions != receipt_count:
         return None
     return source_id(seal, shard.shard_id, submission_id, "error")
+
+
+def _has_stop_command(repository: ReadOnlyRepository, run_id: str) -> bool:
+    """Recognize durable stop intent before its registry facts are projected."""
+    for kind in ("stop", "cancel_all"):
+        if stopped(repository, run_id, kind):
+            return True
+        command = read_reference(
+            repository, run_id, f"batch/{kind}.json", BatchStopV1, bounded_reads=True
+        )
+        if command is not None:
+            if (command.run_id, command.kind) != (run_id, kind):
+                raise IntegrityError("batch stop reference conflicts with its run")
+            return True
+    return False
 
 
 def _evaluate(
@@ -455,7 +471,7 @@ def select_openai_batch_retry_candidates(
             if row.intent.kind in ("upload", "create"):
                 operations[row.intent.shard_id].append(row)
         cut = report.manifest.cut
-        is_stopped = stopped(repository, run_id)
+        is_stopped = _has_stop_command(repository, run_id)
         verified_sources: dict[str, str | None] = {}
         requests: list[OpenAIBatchRetryRequest] = []
         for member in _companion_rows(

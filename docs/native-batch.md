@@ -1447,16 +1447,20 @@ error file under their original `custom_id`. A candidate needs that independentl
 bound `batch_expired` evidence, the original upload and accepted create
 receipts, the expired job's authorized error file, settled output and error
 roles, and an errored result for every task of the original attempt in the
-saved cut. An explicitly absent output role counts as settled. Present files
-require EOF and an exact prefix accounted for by the original member receipts.
+saved cut. An explicitly absent output role counts as settled. For present
+files, the saved cut must include both EOF and the matching
+`source_exhausted` admission record. Both must agree with current evidence.
+The original member receipts must account for the exact file prefix.
 Use a newer named cut if collection or normalization completed after the saved
 cut. [OpenAI Batch expiration](https://developers.openai.com/api/docs/guides/batch#batch-expiration)
 
-A successful task excludes its entire physical request. A later attempt or
-stop also excludes the original request. Pending or uncertain acceptance,
-absent observations, historical failures without a bound category, and disputed
-evidence remain unresolved. `invalid_json_line` has no unchanged-request retry
-basis. Chat Completions and other providers are outside this selector's scope.
+A successful task excludes its entire physical request. A later attempt,
+durable stop, or cancel-all command also excludes the original request, even
+when the command reference is still awaiting registry projection. Pending or
+uncertain acceptance, absent observations, historical failures without a bound
+category, and disputed evidence remain unresolved. `invalid_json_line` has no
+unchanged-request retry basis. Chat Completions and other providers are outside
+this selector's scope.
 
 This Python backend operation is read-only and has no dispatch path. It
 creates no attempt, retry authorization, or provider request. Dispatch in a

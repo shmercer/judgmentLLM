@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from fixture_artifacts import snapshot
 from openai_batch_fixture import Service, install, specification
+from test_openai_batch_recovery import setup
 
 from judgmentllm import (
     BatchControlOptionsV1,
@@ -18,12 +19,17 @@ from judgmentllm import (
     resume_batch,
     submit_batch,
 )
+from judgmentllm.batch_models import BatchStopV1
+from judgmentllm.config import RunSpecification
 from judgmentllm.execution import _openai_batch_failure, openai_batch_audit
 from judgmentllm.execution.batch_exports import export_batch_audit
+from judgmentllm.execution.openai_batch import OpenAIBatchSession
 from judgmentllm.execution.openai_batch_retry import (
     select_openai_batch_retry_candidates,
 )
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.native_batch import read_reference, record_stop, stopped
+from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.planning import stable_id
 from judgmentllm.providers import openai_batch
@@ -324,3 +330,121 @@ def test_chat_batch_cannot_use_responses_retry_contract(
             store, "001", bundle_id=audit.manifest.bundle_id, scratch_directory=scratch
         )
     assert service.events() == []
+
+
+@pytest.fixture
+def expired_error_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Service, RunSpecification, Path, Path]:
+    service, spec, store = setup(
+        tmp_path, monkeypatch, responses=1, ready=False, initial_status="expired"
+    )
+    scratch = tmp_path / "verification"
+    scratch.mkdir()
+    key = json.loads(service.file("file-output_1")[0])["custom_id"]
+    error = error_row(key, "batch_expired")
+    service.file("file-error_1", body=error, declared=len(error))
+    with service.connect() as db:
+        status = json.loads(db.execute("SELECT body FROM jobs").fetchone()[0])
+        status["output_file_id"] = None
+        db.execute("UPDATE jobs SET body=?", (json.dumps(status),))
+    poll_batch("001", store=store)
+    return service, spec, store, scratch
+
+
+def test_eof_without_exhausted_admission_at_cut_stays_ineligible(
+    expired_error_file: tuple[Service, RunSpecification, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, spec, store, scratch = expired_error_file
+    original = OpenAIBatchSession.fail_source
+    cuts = []
+
+    def publish_before_admission(session, source, code, **options):
+        if code == "source_exhausted":
+            cursor = session.cursor(source)
+            assert cursor is not None and cursor.exhausted
+            cuts.append(export_batch_audit("001", store))
+        return original(session, source, code, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OpenAIBatchSession, "fail_source", publish_before_admission)
+        assert not collect_batch("001", store=store, spec=spec).batch.recovery_required
+    (before_admission,) = cuts
+    settled = export_batch_audit("001", store)
+    assert (
+        before_admission.manifest.cut.fact_high_water_mark
+        < settled.manifest.cut.fact_high_water_mark
+    )
+
+    before = snapshot(store), service.events()
+    earlier = select_openai_batch_retry_candidates(
+        store,
+        "001",
+        bundle_id=before_admission.manifest.bundle_id,
+        scratch_directory=scratch,
+    )
+    latest = select_openai_batch_retry_candidates(
+        store,
+        "001",
+        bundle_id=settled.manifest.bundle_id,
+        scratch_directory=scratch,
+    )
+    assert (snapshot(store), service.events()) == before
+    assert not list(scratch.iterdir())
+    assert latest.candidates == latest.requests and len(latest.candidates) == 1
+    assert earlier.requests[0].failure_category == "batch_expired"
+    assert earlier.requests[0].reason == "original_job_or_sources_unverified"
+    assert earlier.candidates == ()
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["stop", "cancel-all"])
+def test_precommit_stop_reference_vetoes_retry_without_recovery(
+    expired_error_file: tuple[Service, RunSpecification, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    remote: bool,
+) -> None:
+    service, spec, store, scratch = expired_error_file
+    assert not collect_batch("001", store=store, spec=spec).batch.recovery_required
+    audit = export_batch_audit("001", store)
+
+    def select():
+        return select_openai_batch_retry_candidates(
+            store,
+            "001",
+            bundle_id=audit.manifest.bundle_id,
+            scratch_directory=scratch,
+        )
+
+    assert len(select().candidates) == 1
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt_before_projection(*_args):
+        raise Interrupted
+
+    with Repository(store) as repository, ExecutorOwnership(repository, "001") as owner:
+        assert owner.owner is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                repository, "execution_transaction", interrupt_before_projection
+            )
+            with pytest.raises(Interrupted):
+                record_stop(repository, "001", owner.owner.token, remote=remote)
+
+    kind = "cancel_all" if remote else "stop"
+    with ReadOnlyRepository(store, preserve_files=True) as repository:
+        assert read_reference(
+            repository, "001", f"batch/{kind}.json", BatchStopV1, bounded_reads=True
+        ) == BatchStopV1(run_id="001", kind=kind)
+        assert not stopped(repository, "001") and not stopped(
+            repository, "001", "cancel_all"
+        )
+
+    before = snapshot(store), service.events()
+    selection = select()
+    assert (snapshot(store), service.events()) == before
+    assert not list(scratch.iterdir())
+    assert selection.requests[0].reason == "stopped"
+    assert not selection.candidates
