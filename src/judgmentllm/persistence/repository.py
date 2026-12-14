@@ -85,6 +85,11 @@ def _text(row: sqlite3.Row, key: str) -> str:
     return cast(str, row[key])
 
 
+def run_directory_path(root: Path, run_id: str) -> Path:
+    """Derive a run's storage path without opening the registry."""
+    return root / "runs" / bytes_digest(run_id.encode("utf-8"))
+
+
 class Repository:
     """One process/thread's connection to a local durable registry.
 
@@ -350,7 +355,7 @@ class Repository:
     def run_directory(self, run_id: str) -> Path:
         """Avoid using caller-supplied identifiers as filesystem components."""
         self.get_run(run_id)
-        return self.root / "runs" / bytes_digest(run_id.encode("utf-8"))
+        return run_directory_path(self.root, run_id)
 
     def require_preparation_root(self, *, gemini_execution: bool) -> None:
         """Keep V16 runs, including incomplete preparations, in their own root."""

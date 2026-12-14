@@ -1302,6 +1302,77 @@ def test_named_responses_audit_binds_only_the_original_committed_category(
         assert member(latest) == failed
 
 
+def test_attributed_responses_replay_without_code_withholds_original_category(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm import resume_batch
+    from judgmentllm.batch_models import BatchControlOptionsV1, BatchMemberReceiptV1
+    from judgmentllm.execution._openai_batch_failure import (
+        inspect_member_failure_category,
+    )
+    from judgmentllm.execution.batch_exports import export_batch_audit
+    from judgmentllm.persistence.native_batch import read_reference
+
+    service, spec, store = setup(tmp_path, monkeypatch, capture="minimal")
+    first, sibling = service.file("file-output_1")[0].splitlines()
+    member_key = json.loads(first)["custom_id"]
+    scratch = tmp_path / "audit-scratch"
+    scratch.mkdir()
+
+    def set_error(error: dict[str, str]) -> None:
+        row = {"custom_id": member_key, "response": None, "error": error}
+        data = json.dumps(row).encode().ljust(256) + b"\n" + sibling + b"\n"
+        service.file("file-output_1", body=data, declared=len(data))
+
+    def receipt() -> BatchMemberReceiptV1:
+        with ReadOnlyRepository(store, preserve_files=True) as repository:
+            record = read_reference(
+                repository,
+                "001",
+                f"batch/members/{member_key}.json",
+                BatchMemberReceiptV1,
+                registered=True,
+            )
+        assert record is not None
+        return record
+
+    set_error({"code": "batch_expired", "message": "synthetic failure"})
+    collect_batch(
+        "001", store=store, spec=spec, options=BatchControlOptionsV1(max_result_rows=1)
+    )
+    original = receipt()
+    earlier = export_batch_audit("001", store)
+
+    def category(bundle_id: str) -> str | None:
+        return inspect_member_failure_category(
+            store,
+            "001",
+            bundle_id=bundle_id,
+            attempt_id=original.identity.attempt_id,
+            member_key=member_key,
+            scratch_directory=scratch,
+        )
+
+    assert category(earlier.manifest.bundle_id) == "batch_expired"
+    set_error({"message": "synthetic failure"})
+    for _ in range(4):
+        if not resume_batch("001", store=store, spec=spec).batch.recovery_required:
+            break
+    else:
+        pytest.fail("Original synthetic job did not settle")
+
+    assert category(earlier.manifest.bundle_id) is None
+    assert category(export_batch_audit("001", store).manifest.bundle_id) is None
+    assert receipt() == original
+    assert original.usage.provider_outcome == "provider_failure"
+    assert original.usage.total_tokens is None
+    with ReadOnlyRepository(store, preserve_files=True) as repository:
+        results = repository.get_results_for_attempt(
+            "001", original.identity.attempt_id
+        )
+        assert [result.status for result in results] == ["errored"]
+
+
 def test_responses_failure_inspection_rejects_aliased_run_before_scratch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

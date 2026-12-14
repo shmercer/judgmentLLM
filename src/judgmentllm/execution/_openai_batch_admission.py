@@ -153,14 +153,19 @@ class DirectSender(ComparativeSender):
     store_sha256: SHA256
 
 
-def has_study_approval(repository: Repository, run_id: str) -> bool:
+def has_study_approval(
+    repository: Repository, run_id: str, *, bounded_reads: bool = False
+) -> bool:
     return (
         repository.connection.execute(
             "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id IN (?,?) LIMIT 1",
             (run_id, APPROVAL, SENDER),
         ).fetchone()
         is not None
-        or read_reference(repository, run_id, REFERENCE, StudyApproval) is not None
+        or read_reference(
+            repository, run_id, REFERENCE, StudyApproval, bounded_reads=bounded_reads
+        )
+        is not None
     )
 
 
@@ -259,9 +264,14 @@ def _require_direct_generation(manifest: ExecutableRunManifestV13) -> None:
 
 
 def _verified_direct_shard(
-    repository: Repository, manifest: ExecutableRunManifestV13
+    repository: Repository,
+    manifest: ExecutableRunManifestV13,
+    *,
+    bounded_reads: bool = False,
 ) -> OpenAIBatchShardV1:
-    verified = iter_verified_batch_shards(repository, manifest)
+    verified = iter_verified_batch_shards(
+        repository, manifest, bounded_reads=bounded_reads
+    )
     first = next(verified, None)
     if first is None or next(verified, None) is not None:
         raise IntegrityError("OpenAI direct rubric Batch shard differs from its seal")
@@ -606,7 +616,11 @@ def _operation_rows(repository: Repository, run_id: str) -> list[tuple[str, str]
 
 
 def _ordinary_sender(
-    repository: Repository, run_id: str, store_identity: str | None
+    repository: Repository,
+    run_id: str,
+    store_identity: str | None,
+    *,
+    bounded_reads: bool = False,
 ) -> ComparativeSender | None:
     entity = DIRECT_SENDER if store_identity is not None else COMPARATIVE_SENDER
     _require_single_fact(repository, run_id, entity)
@@ -617,6 +631,7 @@ def _ordinary_sender(
         entity,
         DirectSender if store_identity is not None else ComparativeSender,
         require_retained=True,
+        bounded_reads=bounded_reads,
     )
     if isinstance(sender, DirectSender) and sender.store_sha256 != store_identity:
         raise IntegrityError("OpenAI direct rubric Batch requires its original store")
@@ -689,6 +704,8 @@ def read_ordinary_direct_create_proof(
     run_id: str,
     seal: str,
     expected_sha256: str | None,
+    *,
+    bounded_reads: bool = False,
 ) -> OpenAIBatchCreateProofV1:
     """Inspect the original journal without taking write ownership."""
     from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
@@ -709,7 +726,7 @@ def read_ordinary_direct_create_proof(
             or not _direct_manifest_scope(manifest)
             or manifest.staged_partition
             or manifest.batch_shard_count != 1
-            or has_study_approval(repository, run_id)
+            or has_study_approval(repository, run_id, bounded_reads=bounded_reads)
             or (
                 not _has_direct_sender(repository, run_id)
                 and not ordinary_direct_scope(
@@ -722,13 +739,23 @@ def read_ordinary_direct_create_proof(
                 "Create proof requires ordinary OpenAI direct rubric Batch",
             )
         _require_direct_generation(manifest)
-        shard = _verified_direct_shard(repository, manifest)
+        shard = _verified_direct_shard(
+            repository, manifest, bounded_reads=bounded_reads
+        )
         sender = _ordinary_sender(
-            repository, run_id, _direct_store_identity(repository)
+            repository,
+            run_id,
+            _direct_store_identity(repository),
+            bounded_reads=bounded_reads,
         )
         operations = _operation_rows(repository, run_id)
         intents = _sender_intents(
-            repository, seal, shard, sender.owner_token if sender else None, operations
+            repository,
+            seal,
+            shard,
+            sender.owner_token if sender else None,
+            operations,
+            bounded_reads=bounded_reads,
         )
         receipt = _read_original_create_receipt(
             repository,
@@ -738,6 +765,7 @@ def read_ordinary_direct_create_proof(
             intents,
             allow_missing=True,
             direct=True,
+            bounded_reads=bounded_reads,
         )
     except CREATE_EVIDENCE_ERRORS:
         return mismatch

@@ -273,6 +273,37 @@ successful cut verification. Two cuts may share the same crosswalk bytes
 and source seal while having different audit identities and result watermarks.
 A zero-result audit can prove an empty cut, including its prepared membership.
 
+## Verified original rubric Batch schedule
+
+`batch rubric-schedule --json` uses CLI envelope version 1. The envelope
+contains the original `run_id`, null `run_status`, and local paths in
+`artifacts.rubric_schedule` and `artifacts.audit_manifest`. The `data` fields
+are `rubric_schedule_version: 1`, `row_schema: "batch-rubric-task-v1"`,
+`requested_model` from the seal, `row_count`, `file`, and `audit`.
+The `file` identity gives the byte length, SHA-256, NDJSON media type and
+path relative to the destination. The `audit` has `schema_version: 1` and
+contains the selected `bundle_id`, exact audit manifest `manifest_sha256`, and `cut`, including
+the original `source_manifest_sha256` and result high-water mark.
+
+The UTF-8 JSONL contains one row per original logical assessment in sealed
+essay, group and trait order. Each row has these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `task_id` | Stable logical rubric task ID. |
+| `item_id`, `trait_id` | Original essay and trait IDs, preserved as strings. |
+| `request_uid`, `shard_id`, `member_key` | Original physical request and prepared Batch member. Grouped traits share these values. |
+| `score_requested`, `explanation_requested` | Boolean request flags. A rubric score is always requested on this route. |
+
+Save the descriptor with the JSONL and verify the byte length, SHA-256 and
+row count when reading the file. Use its named audit and original run to
+join results on `task_id` and `request_uid`, and audit members on
+`member_key`. Read observed attempts, result IDs and outcomes from the
+verified audit. A task without a result row remains in the planned
+denominator. The schedule has no condition field on this route. Different
+cuts of one run can share schedule bytes while carrying different audit
+identities.
+
 ## Comparative live occurrence crosswalk
 
 For V3 comparative managed bulk-live and ordinary live, `results provenance`

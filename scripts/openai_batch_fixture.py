@@ -716,7 +716,37 @@ def main() -> None:
                             patch.object(OpenAIBatchSession, method, forbidden)
                         )
 
+                reject_writes = (
+                    os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT")
+                    == "reject_filesystem_writes"
+                )
+
                 def audit(event: str, args: tuple[object, ...]) -> None:
+                    if reject_writes:
+                        if event in {"tempfile.mkdtemp", "tempfile.mkstemp"}:
+                            os._exit(79)
+                        if event in {
+                            "os.mkdir",
+                            "os.remove",
+                            "os.rename",
+                            "os.rmdir",
+                            "os.link",
+                            "os.symlink",
+                        }:
+                            os._exit(80)
+                        if (
+                            event == "open"
+                            and isinstance(args[2], int)
+                            and args[2]
+                            & (
+                                os.O_WRONLY
+                                | os.O_RDWR
+                                | os.O_CREAT
+                                | os.O_TRUNC
+                                | os.O_APPEND
+                            )
+                        ):
+                            os._exit(80)
                     if event in {
                         "socket.connect",
                         "socket.getaddrinfo",
