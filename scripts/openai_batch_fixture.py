@@ -812,6 +812,34 @@ def main() -> None:
                 stack.enter_context(
                     patch.object(openai_batch, "_resolve_credentials", lookup)
                 )
+                if service.get("original_wave_members") is not None:
+                    from judgmentllm import openai_batch_transport
+                    from judgmentllm.batch_models import OpenAIOrdinaryPartitionV1
+                    from judgmentllm.execution import _openai_original_waves
+
+                    ordinary_partition = openai_batch_transport.ordinary_partition
+
+                    def reduced_partition(spec: Any) -> Any:
+                        partition = ordinary_partition(spec)
+                        if partition is not None:
+                            return OpenAIOrdinaryPartitionV1(
+                                max_requests=service.get("original_wave_members"),
+                                max_input_bytes=32_768,
+                            )
+                        return None
+
+                    stack.enter_context(
+                        patch.object(
+                            openai_batch_transport,
+                            "ordinary_partition",
+                            reduced_partition,
+                        )
+                    )
+                    stack.enter_context(
+                        patch.object(
+                            _openai_original_waves, "_resolve_credentials", lookup
+                        )
+                    )
                 stack.enter_context(
                     patch.object(httpx2, "AsyncHTTPTransport", forbidden)
                 )

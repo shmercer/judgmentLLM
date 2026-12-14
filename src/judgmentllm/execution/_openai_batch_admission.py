@@ -454,6 +454,7 @@ def _read_original_create_receipt(
     allow_missing: bool,
     direct: bool,
     bounded_reads: bool = False,
+    per_shard: bool = False,
 ) -> BatchOperationReceiptV1 | None:
     from judgmentllm.execution.native_batch import BatchSession
 
@@ -508,9 +509,10 @@ def _read_original_create_receipt(
         if (
             direct
             and repository.connection.execute(
-                "SELECT 1 FROM submissions WHERE run_id=? "
-                "UNION ALL SELECT 1 FROM batches WHERE run_id=? AND remote_id IS NOT NULL LIMIT 1",
-                (run_id, run_id),
+                "SELECT 1 FROM submissions WHERE run_id=? AND (NOT ? OR batch_uid=?) "
+                "UNION ALL SELECT 1 FROM batches WHERE run_id=? AND (NOT ? OR batch_uid=?) "
+                "AND remote_id IS NOT NULL LIMIT 1",
+                (run_id, per_shard, shard.shard_id, run_id, per_shard, shard.shard_id),
             ).fetchone()
             is not None
         ):
@@ -556,8 +558,9 @@ def _read_original_create_receipt(
         if direct and (
             submission.remote_id is not None
             or repository.connection.execute(
-                "SELECT 1 FROM batches WHERE run_id=? AND remote_id IS NOT NULL LIMIT 1",
-                (run_id,),
+                "SELECT 1 FROM batches WHERE run_id=? AND (NOT ? OR batch_uid=?) "
+                "AND remote_id IS NOT NULL LIMIT 1",
+                (run_id, per_shard, shard.shard_id),
             ).fetchone()
             is not None
         ):
@@ -652,6 +655,7 @@ def _sender_intents(
     operations: list[tuple[str, str]],
     *,
     bounded_reads: bool = False,
+    owned_claim: str | None = None,
 ) -> list[BatchOperationIntentV1]:
     intents = [BatchOperationIntentV1.model_validate_json(row[0]) for row in operations]
     if [intent.kind for intent in intents] != ["upload", "create"][: len(intents)]:
@@ -670,7 +674,7 @@ def _sender_intents(
             shard.run_id,
             seal,
             shard.shard_id,
-            owner_token,
+            intent.owner_token if owned_claim is not None else owner_token,
             shard.context.service_id,
             1,
             operation[1],
@@ -678,6 +682,18 @@ def _sender_intents(
             raise IntegrityError(
                 "OpenAI Batch operation differs from its durable intent"
             )
+        if (
+            owned_claim is not None
+            and not repository.connection.execute(
+                "SELECT 1 FROM events i JOIN events c ON c.run_id=i.run_id "
+                "AND c.kind='artifact_registered' AND c.entity_kind='artifact' "
+                "AND c.entity_id=? AND c.owner_token IS NOT NULL AND c.event_seq<i.event_seq "
+                "WHERE i.run_id=? AND i.entity_id=? AND i.owner_token=? "
+                "AND i.kind='artifact_registered' AND i.entity_kind='artifact'",
+                (owned_claim, shard.run_id, digest, intent.owner_token),
+            ).fetchone()
+        ):
+            raise IntegrityError("OpenAI Batch intent lacks its owned wave claim")
         if bounded_reads:
             read_registered_metadata(repository, shard.run_id, digest)
         else:

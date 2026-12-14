@@ -190,15 +190,52 @@ diagnostics and receipts retain demand even when an operation row is
 missing. The claim conveys local eligibility. Public admission and create
 proof still require one shard.
 
-### Multi-job follow-ups
+### Ordinary OpenAI Responses original jobs
+
+A normal `batch prepare` partitions full-capture, cache-OFF V3 Responses
+native rubric and independent forced-choice comparative runs when the framed
+input needs more than one job. This scope requires an explicit generation
+output cap and omitted sampling. Preparation commits the exact original
+partitions to the seal and preserves request, task, occurrence and attempt
+IDs. A workload that fits in one job retains the single-job receipt contract.
+
+The local envelope is 32 requests and 131,072 encoded input bytes per job,
+with at most 32 original jobs per run. The V2 planner charges each complete
+UTF-8 request line, including native schema and exemplars, at twice its byte
+length plus 4,096, rounded up to the next 1,024 with an 8,192 minimum. The
+job envelope fits at most 425,984 padded estimated input tokens. An original
+multi-job result record has a 262,144-byte local bound and each result file
+retains the 8 MiB ceiling. These are local workload and collection limits.
+The provider's actual queue and token accounting remain unknown.
+
+Submit explicitly starts the first wave. Resume verifies the original bearer
+and uses the existing planner to admit at most one eligible original job in
+seal order. The next claim records the prior create receipt, terminal status
+and exact collector-owned EOF digests after verifying that job's member
+receipts, observations, retained response bytes and normalized result links.
+Missing, conflicting or unexhausted evidence holds capacity. Each upload and
+create uses the owned operation journal and a receipt published before
+projection. Resuming from a retained upload receipt requires the journal and
+durable evidence to establish that the create against the original input File
+is unsent. An operation with unknown acceptance holds its slot across
+invocations. Status refresh, wait and collect
+read only the original jobs with verified receipts. Local status and named
+provenance audit reads work offline.
+
+Multi-job scientific retries and the single-job settled-cut publication are
+outside this scope. Use a named V2 provenance audit for the selected partial
+or final cut. The [installed CLI fixtures](../tests/test_openai_original_waves_cli.py)
+use reduced limits and an independent synthetic forwarding ledger.
+
+### Multi-job development witness and follow-ups
 
 Developer-staged preparation can seal smaller job partitions for full-capture
 OpenAI Responses native rubric fixtures. The freezer checks its own config
 snapshot before reserving a run. The V13 seal identifies staged partitions and
-commits each shard and encoded input through the existing index. Local audit
-and plan verification can inspect these seals. Common remote controls refuse
-them before route selection. Ordinary preparation and the single-job create
-proof and settled-cut readers retain their existing contracts.
+commits each shard and encoded input through the existing index. Local audit and plan verification can inspect these privately staged seals.
+Common remote controls refuse these seals before route selection. The ordinary
+path uses its own seal field and leaves the single-job create proof and
+settled-cut contracts intact.
 
 1. Seal executable partitions from the exact framed payloads in a new
    commitment, preserving original member identities and historical receipts.

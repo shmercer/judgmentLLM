@@ -10,12 +10,14 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 
 from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 from judgmentllm.batch_models import (
+    OPENAI_ORDINARY_MAX_JOBS,
     AnthropicBatchContextV1,
     BatchContext,
     BatchLimitsV1,
     BatchMemberV1,
     BatchShardV1,
     GeminiBatchContextV1,
+    OpenAIOrdinaryPartitionV1,
     member_receipt_model,
     shard_model,
 )
@@ -255,6 +257,7 @@ def preseal_batches(
     checkpoint: Callable[[str, str | None], None],
     *,
     targets: BatchJobSizeV1 | None = None,
+    ordinary_partition: OpenAIOrdinaryPartitionV1 | None = None,
 ) -> tuple[int, int, str]:
     repository, run_id = builder.repository, builder.run_id
     index = sha256(b"judgmentllm.batch-index.v1\n")
@@ -263,13 +266,14 @@ def preseal_batches(
     shard_data = bytearray(prefix)
     shard_members: list[BatchMemberV1] = []
     limits = manifest.batch_context.limits
-    if targets is not None:
+    target = ordinary_partition or targets
+    if target is not None:
         # The target changes the partition while the shard retains the
         # original compiler and transport context.
         limits = limits.model_copy(
             update={
-                "max_members": min(limits.max_members, targets.max_requests),
-                "max_input_bytes": min(limits.max_input_bytes, targets.max_input_bytes),
+                "max_members": min(limits.max_members, target.max_requests),
+                "max_input_bytes": min(limits.max_input_bytes, target.max_input_bytes),
             }
         )
 
@@ -277,6 +281,10 @@ def preseal_batches(
         nonlocal shard_ordinal, shard_data, shard_members
         if not shard_members:
             return
+        if ordinary_partition is not None and shard_ordinal >= OPENAI_ORDINARY_MAX_JOBS:
+            raise ValueError(
+                "OpenAI Responses Batch exceeds the 32-job original run limit"
+            )
         shard_id = stable_id("native-batch-shard", run_id, shard_ordinal)
         membership = shard_membership_digest(manifest, shard_members)
         source = content(builder, bytes(shard_data) + suffix, media)

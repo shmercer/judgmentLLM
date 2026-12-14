@@ -20,6 +20,7 @@ from judgmentllm import __version__, gemini_types, vertex_types
 from judgmentllm.batch_models import (
     GEMINI_BATCH_EXECUTION,
     GEMINI_BATCH_PREPARATION,
+    BatchLimitsV1,
     GeminiBatchContextV1,
     GeminiBatchExecutionContextV1,
 )
@@ -432,6 +433,7 @@ def prepare_run(
     | None = None,
     _batch_adapter: BatchAdapter | None = None,
     _batch_job_targets: BatchJobSizeV1 | None = None,
+    _ordinary_openai_batch: bool = False,
     _gemini_execution: bool = False,
     _gemini_direct_envelope: bool = False,
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
@@ -735,6 +737,15 @@ def prepare_run(
                 )
                 if _batch_phase is not None:
                     _batch_phase("building_shards")
+                from judgmentllm.openai_batch_transport import ordinary_partition
+
+                partition = (
+                    ordinary_partition(spec)
+                    if _ordinary_openai_batch
+                    and isinstance(manifest, ExecutableRunManifestV13)
+                    and manifest.batch_context.limits == BatchLimitsV1()
+                    else None
+                )
                 shard_count, member_count, digest = preseal_batches(
                     builder,
                     spec,
@@ -743,6 +754,7 @@ def prepare_run(
                     _batch_adapter,
                     _checkpoint,
                     targets=_batch_job_targets,
+                    ordinary_partition=partition,
                 )
                 manifest = manifest.model_copy(
                     update={
@@ -751,6 +763,11 @@ def prepare_run(
                         "batch_index_sha256": digest,
                     }
                 )
+                if partition is not None and shard_count > 1:
+                    assert isinstance(manifest, ExecutableRunManifestV13)
+                    manifest = _revalidate_record(
+                        manifest.model_copy(update={"ordinary_partition": partition})
+                    )
                 if isinstance(manifest, ExecutableRunManifestV17):
                     try:
                         manifest = _revalidate_record(manifest)

@@ -301,6 +301,19 @@ class BatchSettledCutV1(EvidenceModel):
     audit_manifest_sha256: SHA256
 
 
+class OpenAIOriginalJobV1(EvidenceModel):
+    ordinal: int = Field(ge=0)
+    shard_id: ID
+    state: Literal[
+        "capacity_waiting",
+        "ready",
+        "upload_accepted",
+        "acceptance_uncertain",
+        "accepted",
+    ]
+    acceptance: OpenAIBatchCreateIdentityV1 | None = None
+
+
 class BatchRunStatusV1(EvidenceModel):
     run_id: ID
     run_status: RunState
@@ -319,9 +332,24 @@ class BatchRunStatusV1(EvidenceModel):
     create_proof_sha256: SHA256 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    original_jobs: tuple[OpenAIOriginalJobV1, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     settled_cut: BatchSettledCutV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+
+OPENAI_ORDINARY_MAX_JOBS = 32
+OPENAI_ORDINARY_RESULT_RECORD_BYTES = 262_144
+OPENAI_ORDINARY_ESTIMATED_INPUT_TOKENS = 425_984
+
+
+class OpenAIOrdinaryPartitionV1(EvidenceModel):
+    """Local envelopes for a single original Responses job with unknown quota."""
+
+    max_requests: int = Field(default=32, gt=0, le=32)
+    max_input_bytes: int = Field(default=131_072, gt=0, le=131_072)
 
 
 class OpenAIBatchContextV1(EvidenceModel):

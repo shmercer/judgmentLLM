@@ -9,7 +9,11 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import TypeVar
 
-from judgmentllm.batch_models import BatchDiagnosticV1, BatchMemberV1
+from judgmentllm.batch_models import (
+    BatchDiagnosticV1,
+    BatchMemberReceiptV1,
+    BatchMemberV1,
+)
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_admission import (
     APPROVAL,
@@ -147,22 +151,51 @@ def _verify_openai_audit_member(
                 "OpenAI Batch audit retry differs from its original member"
             )
 
+    result_ids = verify_openai_member_evidence(
+        repository,
+        store,
+        manifest,
+        member,
+        link.evidence,
+        tasks,
+        submission_id=job.submission_id,
+        event_high_water_mark=cut.event_high_water_mark,
+        result_high_water_mark=cut.result_high_water_mark,
+    )
+    if result_ids != link.result_ids:
+        raise IntegrityError("OpenAI Batch audit member results differ from the cut")
+
+
+def verify_openai_member_evidence(
+    repository: Repository,
+    store: ArtifactStore,
+    manifest: ExecutableRunManifestV13,
+    member: BatchMemberV1,
+    evidence: BatchMemberReceiptV1 | None,
+    tasks: tuple[str, ...],
+    *,
+    submission_id: str | None,
+    event_high_water_mark: int,
+    result_high_water_mark: int | None = None,
+) -> tuple[int, ...]:
+    """Verify one member's registered receipt, observation, artifacts and result links."""
+    run_id = manifest.run_id
+    connection = repository.connection
     bridge = connection.execute(
         "SELECT b.* FROM batch_member_receipts b JOIN events e ON e.run_id=b.run_id "
         "AND e.entity_kind='observation' AND e.entity_id=b.observation_id "
         "AND e.kind='observation_recorded' AND e.event_seq<=? "
         "WHERE b.run_id=? AND b.attempt_id=?",
-        (cut.event_high_water_mark, run_id, member.attempt_id),
+        (event_high_water_mark, run_id, member.attempt_id),
     ).fetchone()
-    evidence = link.evidence
     if (bridge is None) != (evidence is None):
         raise IntegrityError("OpenAI Batch audit member receipt differs from the cut")
     results = connection.execute(
         "SELECT result_seq,request_uid,task_id,observation_id FROM results "
-        "WHERE run_id=? AND attempt_id=? AND result_seq<=? ORDER BY result_seq",
-        (run_id, member.attempt_id, cut.result_high_water_mark),
+        "WHERE run_id=? AND attempt_id=? AND (? IS NULL OR result_seq<=?) ORDER BY result_seq",
+        (run_id, member.attempt_id, result_high_water_mark, result_high_water_mark),
     ).fetchall()
-    if tuple(row[0] for row in results) != link.result_ids or any(
+    if any(
         evidence is None
         or (row["request_uid"], row["observation_id"])
         != (member.request_uid, evidence.identity.observation_id)
@@ -170,8 +203,9 @@ def _verify_openai_audit_member(
         for row in results
     ):
         raise IntegrityError("OpenAI Batch audit member results differ from the cut")
+    result_ids = tuple(row[0] for row in results)
     if bridge is None or evidence is None:
-        return
+        return result_ids
     identity = evidence.identity
     observation = repository.get_observation(run_id, bridge["observation_id"])
     raw = canonical_bytes(evidence)
@@ -182,7 +216,7 @@ def _verify_openai_audit_member(
             identity.attempt_id,
             identity.submission_id,
         )
-        != (run_id, member.request_uid, member.attempt_id, job.submission_id)
+        != (run_id, member.request_uid, member.attempt_id, submission_id)
         or (evidence.member_key, evidence.capture)
         != (member.member_key, manifest.capture)
         or (
@@ -237,6 +271,7 @@ def _verify_openai_audit_member(
     else:
         store.read(repository.get_artifact(run_id, bridge["receipt_sha256"]))
         store.verify(evidence.retained)
+    return result_ids
 
 
 def _verify_openai_audit_metadata(
@@ -268,6 +303,8 @@ def _verify_openai_audit_controls(
     store: ArtifactStore,
     bundle: BatchAuditManifestV2,
     paths: dict[str, Path],
+    *,
+    original_waves: bool,
 ) -> None:
     run_id, cut = bundle.run_id, bundle.cut
     connection = repository.connection
@@ -295,7 +332,16 @@ def _verify_openai_audit_controls(
     controls = _openai_audit_rows(
         bundle, paths, "controls", OpenAIBatchControlProvenanceV1
     )
-    for control, row in zip_longest(controls, original):
+    from judgmentllm.execution._openai_original_waves import wave_record_type
+
+    public = (
+        row
+        for row in original
+        if not original_waves
+        or row["kind"] != "cursor"
+        or wave_record_type(row["entity_id"]) is None
+    )
+    for control, row in zip_longest(controls, public):
         if (
             control is None
             or row is None
@@ -356,6 +402,8 @@ def _verify_openai_audit_operations(
     store: ArtifactStore,
     bundle: BatchAuditManifestV2,
     paths: dict[str, Path],
+    *,
+    original_waves: bool,
 ) -> None:
     run_id, cut = bundle.run_id, bundle.cut
     original = repository.connection.execute(
@@ -408,6 +456,12 @@ def _verify_openai_audit_operations(
             )
         ):
             raise IntegrityError("OpenAI Batch audit operation differs from the cut")
+        if original_waves:
+            from judgmentllm.execution._openai_original_waves import (
+                verify_wave_operation,
+            )
+
+            verify_wave_operation(repository, intent, cut.event_high_water_mark)
         _verify_openai_audit_metadata(
             repository,
             store,
@@ -506,8 +560,13 @@ def verify_named_openai(
             "OpenAI Batch audit member or result count differs from the cut"
         )
 
-    _verify_openai_audit_controls(repository, store, bundle, paths)
-    _verify_openai_audit_operations(repository, store, bundle, paths)
+    original_waves = manifest.ordinary_partition is not None
+    _verify_openai_audit_controls(
+        repository, store, bundle, paths, original_waves=original_waves
+    )
+    _verify_openai_audit_operations(
+        repository, store, bundle, paths, original_waves=original_waves
+    )
     verify_audit_results(
         repository, bundle, manifest.task_kind, scratch_directory=scratch_directory
     )

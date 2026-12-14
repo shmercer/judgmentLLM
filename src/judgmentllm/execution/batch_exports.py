@@ -1098,6 +1098,16 @@ def export_batch_audit(
                             else None
                         )
                         if (
+                            isinstance(manifest, ExecutableRunManifestV13)
+                            and manifest.ordinary_partition is not None
+                            and kind == "cursor"
+                        ):
+                            from judgmentllm.execution._openai_original_waves import (
+                                wave_record_type,
+                            )
+
+                            private = wave_record_type(entity) or private
+                        if (
                             anthropic
                             and kind == "cursor"
                             and entity in (HAIKU_SENDER, SONNET_SENDER)
