@@ -306,6 +306,58 @@ def _position_matches(repository: Repository, receipt: BatchMemberReceiptV1) -> 
     )
 
 
+def failure_inspection_paths(
+    root: Path, run_id: str, scratch_directory: Path
+) -> tuple[Path, Path, Path]:
+    root = root.resolve()
+    scratch_directory = scratch_directory.resolve()
+    if scratch_directory.is_relative_to(root):
+        raise ValueError("verification scratch must be outside the execution store")
+    run = root / "runs" / bytes_digest(run_id.encode("utf-8"))
+    if run.resolve() != run:
+        raise IntegrityError(
+            "OpenAI Batch failure inspection requires the original run path"
+        )
+    return root, scratch_directory, run
+
+
+def read_member_failure_category(
+    repository: Repository, receipt: BatchMemberReceiptV1, *, through_event: int
+) -> OpenAIBatchFailureCategory | None:
+    """Read the original classification with current member and submission disputes."""
+    run_id = receipt.identity.run_id
+    if not _is_failure(receipt) or (
+        read_reference(
+            repository,
+            run_id,
+            f"batch/members/{receipt.member_key}.json",
+            BatchMemberReceiptV1,
+            registered=True,
+        )
+        != receipt
+    ):
+        return None
+    category = _bound_category(repository, receipt, through_event=through_event)
+    if category is None:
+        return None
+    # Disputes are read in the current snapshot, even for a saved earlier cut.
+    for key in (receipt.member_key, receipt.identity.submission_id):
+        if (
+            latest(
+                repository,
+                run_id,
+                "conflict",
+                key,
+                BatchDiagnosticV1,
+                require_retained=True,
+                bounded_reads=True,
+            )
+            is not None
+        ):
+            return None
+    return category
+
+
 def inspect_member_failure_category(
     root: Path,
     run_id: str,
@@ -323,15 +375,9 @@ def inspect_member_failure_category(
         export_batch_audit,
     )
 
-    root = root.resolve()
-    scratch_directory = scratch_directory.resolve()
-    if scratch_directory.is_relative_to(root):
-        raise ValueError("verification scratch must be outside the execution store")
-    run = root / "runs" / bytes_digest(run_id.encode("utf-8"))
-    if run.resolve() != run:
-        raise IntegrityError(
-            "OpenAI Batch failure inspection requires the original run path"
-        )
+    root, scratch_directory, run = failure_inspection_paths(
+        root, run_id, scratch_directory
+    )
     report = export_batch_audit(
         run_id, root, bundle_id=bundle_id, scratch_directory=scratch_directory
     )
@@ -359,37 +405,11 @@ def inspect_member_failure_category(
         root, preserve_files=True, scratch_directory=scratch_directory
     ) as repository:
         repository.connection.execute("BEGIN")
-        if (
-            read_reference(
-                repository,
-                run_id,
-                f"batch/members/{member_key}.json",
-                BatchMemberReceiptV1,
-                registered=True,
-            )
-            != receipt
-        ):
-            return None
-        category = _bound_category(
+        category = read_member_failure_category(
             repository, receipt, through_event=report.manifest.cut.event_high_water_mark
         )
         if category is None:
             return None
-        # Disputes are read in the current snapshot, even for a saved earlier cut.
-        for key in (member_key, receipt.identity.submission_id):
-            if (
-                latest(
-                    repository,
-                    run_id,
-                    "conflict",
-                    key,
-                    BatchDiagnosticV1,
-                    require_retained=True,
-                    bounded_reads=True,
-                )
-                is not None
-            ):
-                return None
         source = latest(
             repository,
             run_id,
