@@ -15,6 +15,7 @@ import stat
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from typing import BinaryIO, Literal, TypeVar, cast
 
@@ -1413,6 +1414,68 @@ class RegistrySnapshotChanged(IntegrityError):
         super().__init__("read-only registry changed during inspection")
 
 
+class RegistryScratchUnavailable(IntegrityError):
+    """A private registry snapshot needs usable scratch outside the source store."""
+
+
+def _resolved_scratch_candidates(candidates: Sequence[Path]) -> Iterator[Path]:
+    for candidate in candidates:
+        try:
+            path = candidate.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        yield path
+
+
+def verification_scratch_directory(
+    root: Path,
+    *,
+    requested: Path | None = None,
+    reject_internal_config: bool = False,
+) -> Path:
+    """Select resolved scratch by metadata before any temporary-file probe."""
+    root = root.resolve()
+    if requested is not None:
+        configured = [requested]
+    elif tempfile.tempdir is not None:
+        configured = [Path(os.fsdecode(tempfile.tempdir))]
+    else:
+        configured = [
+            Path(value)
+            for name in ("TMPDIR", "TEMP", "TMP")
+            if (value := os.environ.get(name))
+        ]
+    resolved = tuple(_resolved_scratch_candidates(configured))
+    if (requested is not None or reject_internal_config) and any(
+        path.is_relative_to(root) for path in resolved
+    ):
+        raise RegistryScratchUnavailable(
+            "verification scratch must be outside the execution store"
+        )
+    defaults: list[Path] = []
+    if requested is None:
+        defaults.append(root.parent)
+        if os.name == "nt":
+            defaults.extend(
+                Path(value) / "Temp"
+                for name in ("LOCALAPPDATA", "SystemRoot")
+                if (value := os.environ.get(name))
+            )
+        else:
+            defaults.extend((Path("/tmp"), Path("/var/tmp"), Path("/usr/tmp")))
+    for path in chain(resolved, _resolved_scratch_candidates(defaults)):
+        if path.is_relative_to(root):
+            continue
+        try:
+            if path.is_dir() and os.access(path, os.W_OK | os.X_OK):
+                return path
+        except (OSError, ValueError):
+            continue
+    raise RegistryScratchUnavailable(
+        "no verification scratch directory outside the execution store is available"
+    )
+
+
 class CheckpointedRegistryRequired(IntegrityError):
     """The explicitly quiescent read path requires a read-only, clean registry."""
 
@@ -1424,7 +1487,8 @@ class ReadOnlyRepository(Repository):
     coordination; unlike immutable readers they observe committed WAL changes.
     No application directory, schema, ownership or assessment artifact is created.
     ``preserve_files`` uses a verified point-in-time snapshot without touching
-    original SQLite coordination files. Protected text artifacts are not copied.
+    original SQLite coordination files. Private copies use scratch outside the
+    source store. Protected text artifacts are not copied.
     ``verify_registry`` verifies the open source of a strict private snapshot,
     even when the original registry is checkpointed or has no SHM sidecar.
     ``checkpointed_only`` opens the original immutable registry in place. The
@@ -1522,7 +1586,11 @@ class ReadOnlyRepository(Repository):
             self.connection.execute("PRAGMA query_only=ON")
             self.connection.execute("PRAGMA foreign_keys=ON")
             self.connection.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-            if scratch_directory is not None or checkpointed_only:
+            if (
+                self._inspection_snapshot is not None
+                or scratch_directory is not None
+                or checkpointed_only
+            ):
                 self.connection.execute("PRAGMA temp_store=MEMORY")
             self.connection.execute("BEGIN")
             verify(self.connection)
@@ -1554,6 +1622,9 @@ class ReadOnlyRepository(Repository):
             else self._verified_file_signature
         )
         try:
+            scratch = verification_scratch_directory(
+                self.root, requested=self._scratch_directory
+            )
             before = tuple(file_signature(path) for path in paths)
             bounded = self._scratch_directory is not None
             if bounded:
@@ -1562,9 +1633,14 @@ class ReadOnlyRepository(Repository):
                         raise IntegrityError(
                             "read-only registry input must be a regular file"
                         )
-            temporary = tempfile.TemporaryDirectory(
-                prefix="judgmentllm-readonly-", dir=self._scratch_directory
-            )
+            try:
+                temporary = tempfile.TemporaryDirectory(
+                    prefix="judgmentllm-readonly-", dir=scratch
+                )
+            except OSError:
+                raise RegistryScratchUnavailable(
+                    "verification scratch directory could not be opened"
+                ) from None
             self._inspection_snapshot = temporary
             target = Path(temporary.name) / self._database.name
             for path, original in zip(paths, before, strict=True):

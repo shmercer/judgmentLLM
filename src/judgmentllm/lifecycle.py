@@ -98,7 +98,11 @@ from judgmentllm.persistence.models import (
     PersistenceError,
     RetryAuthorizationError,
 )
-from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.repository import (
+    ReadOnlyRepository,
+    RegistryScratchUnavailable,
+    Repository,
+)
 from judgmentllm.planning import (
     CapabilityProfile,
     PreflightError,
@@ -478,6 +482,8 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
                 "unsupported_capability",
                 "filesystem creation identity for grouped preparation proof is unavailable",
             )
+        elif isinstance(error, RegistryScratchUnavailable):
+            category, message = "validation", str(error)
         elif isinstance(error, (IntegrityError, PersistenceError, sqlite3.Error)):
             category, message = (
                 "execution",

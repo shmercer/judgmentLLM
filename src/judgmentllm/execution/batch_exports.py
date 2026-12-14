@@ -802,9 +802,11 @@ def export_batch_audit(
                     cast(BatchAuditManifestV4, bundle),
                     direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
                 )
-                _verify_named_gemini_members(
-                    inspection, store, manifest, cast(BatchAuditManifestV4, bundle)
+                named = cast(BatchAuditManifestV4, bundle)
+                _verify_named_gemini_jobs_and_members(
+                    inspection, store, manifest, named
                 )
+                _verify_named_gemini_operations(inspection, store, named)
             return report(inspection, store, bundle, settled_cut)
     job_model = (
         GeminiBatchJobProvenanceV1
@@ -952,9 +954,10 @@ def export_batch_audit(
                     prepared_members = (
                         (
                             member
-                            for _, member in _sealed_gemini_members(
+                            for _, members in _sealed_gemini_shards(
                                 repository, manifest
                             )
+                            for member in members
                         )
                         if isinstance(manifest, ExecutableRunManifestV16)
                         and binds_gemini_member_outputs(manifest)
@@ -1746,9 +1749,9 @@ def _verify_named_gemini_controls(
         raise IntegrityError("Gemini Batch named audit row count differs")
 
 
-def _sealed_gemini_members(
+def _sealed_gemini_shards(
     repository: Repository, manifest: ExecutableRunManifestV16
-) -> Iterator[tuple[BatchShardV1, BatchMemberV1]]:
+) -> Iterator[tuple[GeminiBatchExecutionShardV1, tuple[BatchMemberV1, ...]]]:
     run_id = manifest.run_id
     sealed = rows(repository, "batch_prepared_members", run_id, BatchMemberV1)
     index = sha256(b"judgmentllm.batch-index.v1\n")
@@ -1791,15 +1794,114 @@ def _sealed_gemini_members(
             ):
                 raise IntegrityError("Gemini Batch audit member differs from the seal")
             position += 1
-            yield shard, member
         index.update(canonical_bytes(shard) + b"\n")
         shard_count += 1
+        yield shard, members
     if next(sealed, None) is not None or (shard_count, position, index.hexdigest()) != (
         manifest.batch_shard_count,
         manifest.batch_member_count,
         manifest.batch_index_sha256,
     ):
         raise IntegrityError("Gemini Batch audit preparation index differs")
+
+
+def _verify_gemini_job_at_cut(
+    repository: Repository,
+    store: ArtifactStore,
+    bundle: BatchAuditManifestV4,
+    job: GeminiBatchJobProvenanceV1,
+) -> GeminiBatchCreateReceiptV1 | None:
+    from judgmentllm.execution.gemini_batch import GeminiBatchSession
+    from judgmentllm.gemini_transport import model_path
+    from judgmentllm.providers.gemini_batch import create_body
+
+    run_id, cut, shard = bundle.run_id, bundle.cut, job.preparation
+    submissions = repository.connection.execute(
+        "SELECT s.submission_id,s.remote_id,s.correlation_id,s.payload_sha256 "
+        "FROM submissions s JOIN events e ON e.run_id=s.run_id "
+        "AND e.entity_kind='submission' AND e.entity_id=s.submission_id "
+        "AND e.kind='transition' AND e.new_state='acknowledged' AND e.event_seq<=? "
+        "WHERE s.run_id=? AND s.batch_uid=? AND s.certainty='accepted' LIMIT 2",
+        (cut.event_high_water_mark, run_id, shard.shard_id),
+    ).fetchall()
+    if len(submissions) > 1 or (job.submission_id, job.remote_id) != (
+        tuple(submissions[0])[:2] if submissions else (None, None)
+    ):
+        raise IntegrityError(
+            "Gemini Batch audit job differs from its submission at the cut"
+        )
+    creates = repository.connection.execute(
+        "SELECT o.record_json,o.intent_sha256,f.receipt_sha256 "
+        "FROM batch_operations o JOIN batch_facts f ON f.run_id=o.run_id "
+        "AND f.kind='operation' AND f.entity_id=o.instance_id AND f.fact_seq<=? "
+        "WHERE o.run_id=? AND o.shard_id=? AND o.kind='create' LIMIT 2",
+        (cut.fact_high_water_mark, run_id, shard.shard_id),
+    ).fetchall()
+    if not submissions and not creates:
+        return None
+    if len(creates) != 1 or not submissions:
+        raise IntegrityError(
+            "Gemini Batch audit job lacks its original acceptance at the cut"
+        )
+    intent_json, intent_digest, receipt_digest = creates[0]
+    intent = BatchOperationIntentV1.model_validate_json(intent_json)
+    receipt = GeminiBatchCreateReceiptV1.model_validate_json(
+        _read_audit_metadata(repository, store, run_id, receipt_digest)
+    )
+    if (receipt.instance_id, receipt.remote_id, receipt.outcome) != (
+        job.submission_id,
+        job.remote_id,
+        "accepted",
+    ) or (receipt.instance_id, receipt.intent_sha256) != (
+        intent.instance_id,
+        intent_digest,
+    ):
+        raise IntegrityError(
+            "Gemini Batch audit job differs from its original create receipt"
+        )
+    upload = repository.connection.execute(
+        "SELECT 1 FROM batch_operations WHERE run_id=? AND instance_id=? "
+        "AND shard_id=? AND kind='upload' AND sequence=1 "
+        "AND json_extract(record_json,'$.payload_sha256')=?",
+        (run_id, receipt.input.upload_intent, shard.shard_id, shard.input.sha256),
+    ).fetchone()
+    if (
+        (intent.shard_id, intent.service_id, intent.sequence, intent.remote_id)
+        != (shard.shard_id, shard.context.service_id, 1, receipt.input.file)
+        or (submissions[0]["correlation_id"], submissions[0]["payload_sha256"])
+        != (intent.instance_id, intent.payload_sha256)
+        or intent.payload_sha256 != bytes_digest(create_body(receipt.input.file))
+        or (
+            receipt.input.sha256,
+            receipt.input.size,
+            receipt.member_count,
+            receipt.model,
+        )
+        != (
+            shard.input.sha256,
+            shard.input.byte_length,
+            shard.member_count,
+            model_path(shard.context.model),
+        )
+        or upload is None
+    ):
+        raise IntegrityError(
+            "Gemini Batch audit create differs from its sealed input File"
+        )
+    if (
+        read_reference(
+            repository,
+            run_id,
+            GeminiBatchSession.receipt_reference(receipt.instance_id),
+            GeminiBatchCreateReceiptV1,
+            registered=store.bounded_reads,
+        )
+        != receipt
+    ):
+        raise IntegrityError(
+            "Gemini Batch audit lacks its original named create receipt"
+        )
+    return receipt
 
 
 def _read_gemini_audit_member(
@@ -1835,8 +1937,8 @@ def _verify_gemini_member_at_cut(
     store: ArtifactStore,
     bundle: BatchAuditManifestV4,
     capture: str,
-    shard: BatchShardV1,
     link: BatchMemberProvenanceV1,
+    receipt: GeminiBatchCreateReceiptV1 | None,
     *,
     direct_envelope: bool,
 ) -> bool:
@@ -1931,19 +2033,8 @@ def _verify_gemini_member_at_cut(
         or _read_audit_metadata(repository, store, run_id, digest) != raw
     ):
         raise IntegrityError("Gemini Batch audit member observation bridge differs")
-    accepted = _gemini_fact_at(
-        repository,
-        store,
-        run_id,
-        cut.fact_high_water_mark,
-        "operation",
-        identity.submission_id,
-    )
-    receipt = GeminiBatchCreateReceiptV1.model_validate_json(accepted)
-    intent_row = repository.connection.execute(
-        "SELECT shard_id FROM batch_operations WHERE run_id=? AND instance_id=? AND kind='create'",
-        (run_id, identity.submission_id),
-    ).fetchone()
+    if receipt is None or receipt.instance_id != identity.submission_id:
+        raise IntegrityError("Gemini Batch audit member differs from its accepted job")
     proof = (
         GeminiBatchEOFV2 if direct_envelope else GeminiBatchEOFV1
     ).model_validate_json(
@@ -1960,16 +2051,16 @@ def _verify_gemini_member_at_cut(
         (i for i, row in enumerate(proof.rows) if row.key == member.member_key), None
     )
     if (
-        intent_row is None
-        or intent_row[0] != shard.shard_id
-        or (receipt.input.sha256, receipt.input.size, receipt.member_count)
-        != (shard.input.sha256, shard.input.byte_length, shard.member_count)
-        or (
+        (
             proof.binding.submission_id,
             proof.binding.create_sha256,
             proof.binding.source_id,
         )
-        != (identity.submission_id, bytes_digest(accepted), evidence.source_id)
+        != (
+            identity.submission_id,
+            bytes_digest(canonical_bytes(receipt)),
+            evidence.source_id,
+        )
         or first is None
         or evidence.source_position != first
     ):
@@ -2002,38 +2093,104 @@ def _verify_gemini_member_at_cut(
     return True
 
 
-def _verify_named_gemini_members(
+def _verify_named_gemini_jobs_and_members(
     repository: Repository,
     store: ArtifactStore,
     manifest: ExecutableRunManifestV16,
     bundle: BatchAuditManifestV4,
 ) -> None:
-    companion = next(file for file in bundle.files if file.name == "members.jsonl")
-    path = store.verify(companion.artifact)
-    assert path is not None
-    count = receipts = 0
-    with closing(audit_lines(path, companion)) as source:
+    files = {file.name: file for file in bundle.files}
+    job_file, member_file = files["jobs.jsonl"], files["members.jsonl"]
+    job_path, member_path = (
+        store.verify(job_file.artifact),
+        store.verify(member_file.artifact),
+    )
+    assert job_path is not None and member_path is not None
+    jobs = members = receipts = 0
+    with (
+        closing(audit_lines(job_path, job_file)) as job_lines,
+        closing(audit_lines(member_path, member_file)) as member_lines,
+    ):
         for line, prepared in zip_longest(
-            source, _sealed_gemini_members(repository, manifest)
+            job_lines, _sealed_gemini_shards(repository, manifest)
         ):
             if line is None or prepared is None:
-                raise IntegrityError("Gemini Batch named audit member set differs")
-            shard, member = prepared
-            link = BatchMemberProvenanceV1.model_validate_json(line)
-            if canonical_bytes(link) + b"\n" != line or link.preparation != member:
-                raise IntegrityError("Gemini Batch named audit preparation differs")
-            receipts += _verify_gemini_member_at_cut(
-                repository,
-                store,
-                bundle,
-                manifest.capture,
-                shard,
-                link,
-                direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
-            )
-            count += 1
-    if (count, receipts) != (companion.rows, bundle.cut.member_receipt_count):
+                raise IntegrityError("Gemini Batch named audit job set differs")
+            shard, prepared_members = prepared
+            job = GeminiBatchJobProvenanceV1.model_validate_json(line)
+            if canonical_bytes(job) + b"\n" != line or job.preparation != shard:
+                raise IntegrityError(
+                    "Gemini Batch named audit job differs from the seal"
+                )
+            receipt = _verify_gemini_job_at_cut(repository, store, bundle, job)
+            for member in prepared_members:
+                line = next(member_lines, None)
+                if line is None:
+                    raise IntegrityError("Gemini Batch named audit member set differs")
+                link = BatchMemberProvenanceV1.model_validate_json(line)
+                if canonical_bytes(link) + b"\n" != line or link.preparation != member:
+                    raise IntegrityError("Gemini Batch named audit preparation differs")
+                receipts += _verify_gemini_member_at_cut(
+                    repository,
+                    store,
+                    bundle,
+                    manifest.capture,
+                    link,
+                    receipt,
+                    direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
+                )
+                members += 1
+            jobs += 1
+        if next(member_lines, None) is not None:
+            raise IntegrityError("Gemini Batch named audit member set differs")
+    if jobs != job_file.rows:
+        raise IntegrityError("Gemini Batch named audit job count differs")
+    if (members, receipts) != (member_file.rows, bundle.cut.member_receipt_count):
         raise IntegrityError("Gemini Batch named audit member count differs")
+
+
+def _verify_named_gemini_operations(
+    repository: Repository, store: ArtifactStore, bundle: BatchAuditManifestV4
+) -> None:
+    run_id, cut = bundle.run_id, bundle.cut
+    original = repository.connection.execute(
+        "SELECT o.intent_sha256, o.record_json, "
+        "(SELECT record_json FROM batch_facts f WHERE f.run_id=o.run_id "
+        "AND f.kind='operation' AND f.entity_id=o.instance_id AND f.fact_seq<=? "
+        "ORDER BY fact_seq DESC LIMIT 1) AS receipt "
+        "FROM batch_operations o JOIN events e ON e.run_id=o.run_id "
+        "AND e.entity_kind='artifact' AND e.entity_id=o.intent_sha256 "
+        "AND e.kind='artifact_registered' AND e.event_seq<=? "
+        "WHERE o.run_id=? ORDER BY o.rowid",
+        (cut.fact_high_water_mark, cut.event_high_water_mark, run_id),
+    )
+    companion = next(file for file in bundle.files if file.name == "operations.jsonl")
+    path = store.verify(companion.artifact)
+    assert path is not None
+    count = 0
+    with closing(audit_lines(path, companion)) as lines:
+        for line, row in zip_longest(lines, original):
+            if line is None or row is None:
+                raise IntegrityError(
+                    "Gemini Batch audit operation set differs from the cut"
+                )
+            operation = GeminiBatchOperationProvenanceV1.model_validate_json(line)
+            intent = canonical_bytes(operation.intent)
+            receipt = operation.receipt
+            if (
+                canonical_bytes(operation) + b"\n" != line
+                or intent.decode() != row["record_json"]
+                or _read_audit_metadata(repository, store, run_id, row["intent_sha256"])
+                != intent
+                or row["receipt"]
+                != (canonical_bytes(receipt).decode() if receipt is not None else None)
+            ):
+                raise IntegrityError(
+                    "Gemini Batch audit operation differs from the cut"
+                )
+            count += 1
+    if count != companion.rows or count != cut.operation_count:
+        raise IntegrityError("Gemini Batch audit operation count differs from the cut")
 
 
 def report(

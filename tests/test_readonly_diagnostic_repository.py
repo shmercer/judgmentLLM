@@ -15,7 +15,11 @@ from test_persistence_repository import _run
 
 import judgmentllm.persistence.repository as repository_module
 from judgmentllm.persistence.models import IntegrityError, NotFoundError
-from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.repository import (
+    ReadOnlyRepository,
+    RegistryScratchUnavailable,
+    Repository,
+)
 
 
 def checkpointed(root: Path) -> None:
@@ -64,6 +68,33 @@ def test_preserved_active_wal_is_a_stable_committed_snapshot(tmp_path: Path) -> 
             with ReadOnlyRepository(tmp_path, preserve_files=True) as reopened:
                 assert reopened.get_run("002").run_id == "002"
         assert writer.get_run("002").run_id == "002"
+
+
+@pytest.mark.parametrize(
+    ("symlink_loop", "message"),
+    [
+        pytest.param(False, "scratch must be outside", id="store-alias"),
+        pytest.param(True, "no verification scratch directory outside", id="loop"),
+    ],
+)
+def test_explicit_registry_scratch_rejects_invalid_alias_before_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink_loop: bool, message: str
+) -> None:
+    root = tmp_path / "store"
+    alias = tmp_path / "scratch"
+    with Repository(root) as writer:
+        _run(writer, "001")
+        try:
+            alias.symlink_to(alias if symlink_loop else root, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            pytest.skip("Directory symlinks are unavailable on this platform")
+
+        def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+            pytest.fail("snapshot allocation must not use an invalid alias")
+
+        monkeypatch.setattr(tempfile, "TemporaryDirectory", forbidden)
+        with pytest.raises(RegistryScratchUnavailable, match=message):
+            ReadOnlyRepository(root, preserve_files=True, scratch_directory=alias)
 
 
 @pytest.mark.parametrize("writer_closes", [False, True])
