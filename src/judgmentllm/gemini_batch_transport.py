@@ -47,7 +47,7 @@ _THINKING_LEVEL_FIELD = "generationConfig.thinkingConfig.thinkingLevel"
 def batch_generation_capabilities(
     spec: RunSpecification,
 ) -> GenerationCapabilities | None:
-    """Documented GenerateContent levels for explicit native Batch preparation."""
+    """Documented GenerateContent levels for explicit native Batch thinking."""
     if (
         not isinstance(spec, RunSpecV3)
         or (spec.provider, spec.endpoint, spec.execution.mode)
@@ -249,19 +249,19 @@ def batch_context(spec: RunSpecification) -> GeminiBatchContextV1:
     return GeminiBatchContextV1(model=require_gemini_batch(spec).model)
 
 
-def has_offline_controls(spec: RunSpecV3) -> bool:
+def has_study_controls(spec: RunSpecV3) -> bool:
     return spec.prompt.output_order != "together" or (
         spec.generation is not None and spec.generation.reasoning is not None
     )
 
 
 def batch_specification_bytes(spec: RunSpecification) -> bytes:
-    """Keep annotation order only for the new native offline controls."""
+    """Keep the existing specification bytes for each Batch settings scope."""
     if (
         isinstance(spec, RunSpecV3)
         and spec.exemplars
         and spec.prompt.structured_output == "native"
-        and has_offline_controls(spec)
+        and has_study_controls(spec)
     ):
         return spec.model_dump_json().encode("utf-8")
     return canonical_bytes(spec)
