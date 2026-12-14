@@ -7,6 +7,7 @@ import os
 import re
 import uuid
 from asyncio import sleep
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
@@ -29,6 +30,7 @@ from judgmentllm.batch_models import (
     OpenAIBatchCreateProofV1,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryStatusV1
 from judgmentllm.execution.batch_crosswalk import (
     BatchCrosswalkFileV1,
     BatchResultCutV1,
@@ -55,6 +57,10 @@ from judgmentllm.execution.native_batch import (
     GeminiInvocationBudget,
     InvocationBudget,
 )
+from judgmentllm.execution.openai_batch_retry import (
+    OpenAIBatchRetrySelection,
+    select_openai_batch_retry_candidates,
+)
 from judgmentllm.installed_identity import read_installed_identity
 from judgmentllm.lifecycle import (
     _checked_spec,  # pyright: ignore[reportPrivateUsage]
@@ -62,6 +68,7 @@ from judgmentllm.lifecycle import (
     _no_event_loop,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySelection
+from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import (
@@ -905,7 +912,7 @@ async def _control(
             if retry is not None:
                 raise LifecycleError(
                     "unsupported_capability",
-                    "OpenAI Batch retry requires a verified original account and new upload authority",
+                    "Use batch retry with a saved audit for ordinary OpenAI Responses Batch retries",
                 )
             if (
                 action != "stop"
@@ -1137,10 +1144,10 @@ async def _control(
                     raise
                 if receipt is not None:
                     verified_create_proof_sha256 = expected_create_proof_sha256
-                    if not ordinary_direct and (
+                    if (
                         not waiting
                         or (scheduled is not None and scheduled.scope is None)
-                    ):
+                    ) and (not ordinary_direct or action != "submit"):
                         session.recover_create_receipts()
                     if action == "submit":
                         create_receipt = receipt
@@ -1816,6 +1823,165 @@ async def acancel_batch(
     run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
 ) -> BatchRunStatusV1:
     return await _control("cancel", run_id, **kwargs)
+
+
+def inspect_openai_batch_retry(
+    run_id: str | Path,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    request_uids: Sequence[str] | None = None,
+) -> OpenAIBatchRetrySelection:
+    """Read the evidence for all or selected original requests without credentials."""
+    with _errors():
+        _require_sha256(bundle_id, "Batch audit bundle ID")
+        scratch = _batch_verification_scratch(Path(store).resolve())
+        identifier, root = resolve_run_for_inspection(
+            run_id,
+            store,
+            preserve_files=True,
+            scratch_directory=scratch,
+        )
+    with _errors(identifier, root):
+        return select_openai_batch_retry_candidates(
+            root,
+            identifier,
+            bundle_id=bundle_id,
+            request_uids=request_uids,
+            scratch_directory=scratch,
+        )
+
+
+async def aretry_openai_batch(
+    run_id: str | Path,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    retry_id: str,
+    request_uids: Sequence[str] | None = None,
+    spec: RunSpecification | None = None,
+    options: BatchControlOptionsV1 | None = None,
+) -> OpenAIBatchRetryStatusV1:
+    """Submit one explicitly authorized follow-up job, or recover that identity."""
+    from judgmentllm.execution._openai_batch_admission import (
+        control_ordinary_responses,
+        has_study_approval,
+        ordinary_direct_scope,
+    )
+    from judgmentllm.execution._openai_batch_retry_dispatch import (
+        dispatch_retry,
+        read_plan,
+        retry_command,
+        retry_counts,
+    )
+    from judgmentllm.execution.openai_batch import OpenAIBatchSession
+    from judgmentllm.openai_batch_transport import require_sdk
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+    with _errors():
+        command = retry_command(retry_id, bundle_id, request_uids)
+        spec = _checked_spec(spec) if spec is not None else None
+        identifier, root, _ = resolve_run(run_id, store, spec)
+        budget = InvocationBudget(options or BatchControlOptionsV1())
+        scratch = _batch_verification_scratch(root)
+    with _errors(identifier, root), ReadOnlyRepository(root) as repository:
+        manifest = _load_manifest(repository, identifier, unsealed=False)
+        if not (
+            isinstance(manifest, ExecutableRunManifestV13)
+            and manifest.batch_context.endpoint == "responses"
+            and manifest.batch_shard_count == 1
+            and not manifest.staged_partition
+            and manifest.cache_policy_version != 3
+            and not has_study_approval(repository, identifier)
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry requires an ordinary single-job OpenAI Responses Batch run",
+            )
+        direct = ordinary_direct_scope(repository, manifest, spec, polling=False)
+        if not direct and not manifest.native_comparative:
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry requires an ordinary OpenAI Responses Batch sender",
+            )
+        require_sdk()
+
+    adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
+    with (
+        _errors(identifier, root),
+        OpenAIBatchSession(identifier, root, adapter, budget) as session,
+    ):
+        assert isinstance(session, OpenAIBatchSession)
+        if session.manifest != manifest:
+            raise IntegrityError("OpenAI Batch retry source manifest changed")
+        create = None
+        try:
+            original = await control_ordinary_responses(
+                session,
+                submitting=False,
+                spec=spec,
+                use_frozen_snapshot=False,
+                limits=None,
+                direct=direct,
+                retrying=True,
+            )
+            if original is None:
+                raise LifecycleError(
+                    "validation",
+                    "OpenAI Batch retry requires the original accepted create receipt",
+                )
+            if session.prepared is None:
+                session.open_sources(spec, False)
+            plan, create = await dispatch_retry(session, command, scratch)
+        except (BudgetExhausted, TimeoutError, OSError, BatchEvidenceWithheld):
+            if budget.external_cancelled():
+                raise asyncio.CancelledError from None
+            plan = read_plan(session.repository, identifier, retry_id)
+            if plan is None:
+                raise LifecycleError(
+                    "partial_completion",
+                    "OpenAI Batch retry ended before authorization",
+                ) from None
+        finally:
+            await budget.close_reader(adapter)
+        counts = retry_counts(session.repository, plan, accepted=create is not None)
+        status = _batch_status(identifier, root)
+        return OpenAIBatchRetryStatusV1.model_validate(
+            {
+                **status.model_dump(),
+                "outcome": "partial" if create is None else "ok",
+                "create_receipt": create,
+                "retry_id": plan.retry_id,
+                "bundle_id": plan.command.bundle_id,
+                "audit_manifest_sha256": plan.audit_manifest_sha256,
+                "retry_shard_id": plan.shard.shard_id,
+                **counts,
+            }
+        )
+
+
+def retry_openai_batch(
+    run_id: str | Path,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    retry_id: str,
+    request_uids: Sequence[str] | None = None,
+    spec: RunSpecification | None = None,
+    options: BatchControlOptionsV1 | None = None,
+) -> OpenAIBatchRetryStatusV1:
+    _no_event_loop("retry_openai_batch")
+    return asyncio.run(
+        aretry_openai_batch(
+            run_id,
+            store=store,
+            bundle_id=bundle_id,
+            retry_id=retry_id,
+            request_uids=request_uids,
+            spec=spec,
+            options=options,
+        )
+    )
 
 
 def submit_batch(

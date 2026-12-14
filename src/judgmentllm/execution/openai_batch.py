@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from math import ceil
@@ -238,6 +238,7 @@ class OpenAIBatchSession(BatchSession):
                 self.adapter.upload_resolver = self.upload_bytes
             self.adapter.publish_diagnostic = self.publish_diagnostic
             self.adapter.before_forward = self.check_forward
+            self.retry_forward: tuple[str, Callable[[], None]] | None = None
             self.adapter.capture_ack = self.manifest.capture == "full"
             self.diagnostic_storage_failed = False
             self.selection_pending = False
@@ -344,6 +345,11 @@ class OpenAIBatchSession(BatchSession):
         else:
             self.check_diagnostic_storage()
 
+    def forward_guard(self, intent: BatchOperationIntentV1) -> None:
+        super().forward_guard(intent)
+        if self.retry_forward is not None and self.retry_forward[0] == intent.shard_id:
+            self.retry_forward[1]()
+
     async def mutate(
         self,
         shard: BatchShardV1,
@@ -351,9 +357,18 @@ class OpenAIBatchSession(BatchSession):
         payload: bytes,
         remote_id: str | None = None,
     ) -> BatchOperationReceiptV1 | None:
-        if self.manifest.native_comparative and (
-            kind not in ("upload", "create")
-            or not (self.study_can_send or self.ordinary_can_send)
+        retry_send = (
+            self.retry_forward is not None
+            and self.retry_forward[0] == shard.shard_id
+            and kind in ("upload", "create")
+        )
+        if (
+            self.manifest.native_comparative
+            and not retry_send
+            and (
+                kind not in ("upload", "create")
+                or not (self.study_can_send or self.ordinary_can_send)
+            )
         ):
             return None
         if self.study_expires_at is not None:
@@ -370,7 +385,7 @@ class OpenAIBatchSession(BatchSession):
         if shard.ordinal >= self.manifest.batch_shard_count:
             raise LifecycleError(
                 "unsupported_capability",
-                "OpenAI Batch retry requires a verified original account and new upload authority",
+                "OpenAI Batch follow-up jobs require explicit batch retry dispatch",
             )
         if (
             self.study_expires_at is None
@@ -390,6 +405,13 @@ class OpenAIBatchSession(BatchSession):
     def accept_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
     ) -> None:
+        if (
+            self.retry_forward is not None
+            and self.retry_forward[0] == intent.shard_id
+            and intent.kind == "create"
+            and receipt.outcome == "accepted"
+        ):
+            self.assert_create_projection_consistent(intent, receipt)
         super().accept_receipt(intent, receipt)
         self.adapter.publish_receipt_diagnostic(intent.instance_id)
         approved = self.adapter.approved_ack
@@ -534,6 +556,7 @@ class OpenAIBatchSession(BatchSession):
         intent, receipt = self.accepted_create(submission)
         if (
             self.verified_direct_create is not None
+            and intent.shard_id == self.verified_direct_create[0].shard_id
             and (intent, receipt) != self.verified_direct_create
         ):
             raise IntegrityError("OpenAI direct Batch accepted create changed")
@@ -541,6 +564,33 @@ class OpenAIBatchSession(BatchSession):
         return intent, receipt
 
     def verify_create_binding(self, intent: BatchOperationIntentV1) -> None:
+        retry = self.repository.connection.execute(
+            "SELECT record_json FROM batch_preparations WHERE run_id=? AND shard_id=? AND ordinal>=?",
+            (self.run_id, intent.shard_id, self.manifest.batch_shard_count),
+        ).fetchone()
+        if retry is not None:
+            from judgmentllm.execution._openai_batch_retry_dispatch import (
+                retry_receipt,
+                verify_retry_create,
+                verify_retry_members,
+            )
+            from judgmentllm.execution.native_batch import members_for_manifest
+
+            shard = self.shard_model.model_validate_json(retry[0])
+            plan = verify_retry_members(
+                self.repository,
+                self.manifest,
+                shard,
+                tuple(
+                    members_for_manifest(self.repository, self.run_id, intent.shard_id)
+                ),
+            )
+            verify_retry_create(self, plan, intent)
+            if retry_receipt(self, intent) is None:
+                raise IntegrityError(
+                    "OpenAI Batch retry lacks its accepted create receipt"
+                )
+            return
         upload_row = self.repository.connection.execute(
             "SELECT record_json,intent_sha256 FROM batch_operations WHERE run_id=? AND shard_id=? AND kind='upload' ORDER BY sequence DESC LIMIT 1",
             (self.run_id, intent.shard_id),

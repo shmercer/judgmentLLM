@@ -1462,12 +1462,56 @@ category, and disputed evidence remain unresolved. `invalid_json_line` has no
 unchanged-request retry basis. Chat Completions and other providers are outside
 this selector's scope.
 
-This Python backend operation is read-only and has no dispatch path. It
-creates no attempt, retry authorization, or provider request. Dispatch in a
-later #134 slice must recheck eligibility and bind the original account,
-durably register the new attempt before sending, recover from its original
-reference, reconcile scientific results and attempt-level usage, and prevent
-duplicate sends across repeated or concurrent invocations.
+The selector also backs the credential-free `batch retry --inspect` command.
+Inspection reports what the saved and current evidence establish. Dispatch has
+the additional ordinary sender and single-job requirements below.
+
+#### Explicit eligible-failure retry for ordinary Responses Batch
+
+`batch retry` opens one existing ordinary direct rubric or comparative
+Responses V13 run, verifies the original accepted job and the named V2 audit,
+and uses the same configured `OPENAI_API_KEY` through the transport. A
+different or unavailable original credential produces
+`retry_account_unverified`. Key rotation cannot prove continuity for this
+route. Staged, study-approved, explicit-cache, Chat Completions, legacy
+unbound and multi-shard original preparations are outside this scope.
+
+Each distinct retry ID freezes the requested selection in original order. With
+no selection the command takes every currently eligible original physical
+request at that cut. An explicit selection must consist entirely of eligible
+original request UIDs, including every task of each grouped request. The run
+owner verifies the saved evidence again immediately before each POST,
+including current disputes and stop or cancel-all references. One owned
+transaction registers the retry identity, every attempt and parent receipt
+link, and a single retry input shard. The exact sealed provider request bodies
+are reused with new Batch member keys. Each original request can acquire at
+most one retry attempt through this route.
+
+An interruption leaves the original retry identity recoverable. Reissue the
+same selection, audit bundle and retry ID. The executor projects an exact
+retained receipt or reconciles the same journaled operation using OpenAI's
+screened upload and create lookups. A matching upload requires the authorized
+file bytes. A matching create requires the exact job metadata, input and
+retrieval. An inconclusive lookup leaves the operation unresolved. The
+executor will never repeat an existing POST intent. A later create can proceed
+after accepted upload recovery if the selection is still eligible and the
+run remains open to sending. A different retry ID cannot claim an already
+registered request.
+
+Use ordinary `batch collect` or `batch resume` once the retry create is
+accepted. These controls use the original credential and the receipts for
+each accepted job. They can project a saved create acknowledgment locally.
+Further mutations require an explicit retry command. The original create
+proof and named audit cuts stay available. Publish an original-only settled
+cut or export its original rubric schedule before starting an operational
+retry. Use a new ordinary provenance bundle for the combined attempts.
+
+Scientific results retain both attempts. One physical observation accounts
+for each returned Batch member regardless of logical task count, repeated
+collection, or retry. Usage and cost follow the provider evidence for each
+attempt, with unavailable values left null. See the
+[installed command](cli-spec.md#retry-eligible-openai-responses-batch-failures)
+and [R contract](r-interoperability.md#retry-eligible-openai-responses-batch-requests).
 
 ### Pinned source bytes and real EOF
 

@@ -57,7 +57,7 @@ from judgmentllm.persistence.native_batch import (
     read_registered_metadata,
     stopped,
 )
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from judgmentllm.providers.openai_batch_response import OpenAIBatchFailureCategory
 
@@ -354,7 +354,7 @@ def _settled_expiration_source(
     return source_id(seal, shard.shard_id, submission_id, "error")
 
 
-def _has_stop_command(repository: ReadOnlyRepository, run_id: str) -> bool:
+def _has_stop_command(repository: Repository, run_id: str) -> bool:
     """Recognize durable stop intent before its registry facts are projected."""
     for kind in ("stop", "cancel_all"):
         if stopped(repository, run_id, kind):
@@ -375,12 +375,15 @@ def _evaluate(
     member: BatchMemberProvenanceV1,
     tasks: tuple[str, ...],
     is_stopped: bool,
+    operation_id: str | None,
 ) -> tuple[RetryReason | None, OpenAIBatchFailureCategory | None]:
     original, receipt = member.preparation, member.evidence
     run_id = original.run_id
     if repository.connection.execute(
-        "SELECT 1 FROM attempts WHERE run_id=? AND request_uid=? AND attempt_number>1 LIMIT 1",
-        (run_id, original.request_uid),
+        "SELECT 1 FROM attempts WHERE run_id=? AND request_uid=? AND attempt_number>1 "
+        "AND NOT (authorization_id IS ? AND ? IS NOT NULL "
+        "AND attempt_number=2 AND state='prepared') LIMIT 1",
+        (run_id, original.request_uid, operation_id, operation_id),
     ).fetchone():
         return "superseded", None
     results = repository.get_results_for_attempt(run_id, original.attempt_id)
@@ -420,6 +423,24 @@ def select_openai_batch_retry_candidates(
     request_uids: Sequence[str] | None = None,
 ) -> OpenAIBatchRetrySelection:
     """Evaluate all or explicitly selected original physical requests in one saved audit."""
+    return _select(
+        root,
+        run_id,
+        bundle_id=bundle_id,
+        scratch_directory=scratch_directory,
+        request_uids=request_uids,
+    )
+
+
+def _select(
+    root: Path,
+    run_id: str,
+    *,
+    bundle_id: str,
+    scratch_directory: Path,
+    request_uids: Sequence[str] | None,
+    operation_id: str | None = None,
+) -> OpenAIBatchRetrySelection:
     if not bundle_id:
         raise ValueError("retry inspection requires a named Batch audit")
     selected = set(request_uids or ())
@@ -484,7 +505,9 @@ def select_openai_batch_retry_candidates(
                 continue
             job = jobs[original.shard_id]
             tasks = repository.request_task_ids(run_id, original.request_uid)
-            reason, category = _evaluate(repository, cut, member, tasks, is_stopped)
+            reason, category = _evaluate(
+                repository, cut, member, tasks, is_stopped, operation_id
+            )
             if reason is None:
                 if original.shard_id not in verified_sources:
                     verified_sources[original.shard_id] = _settled_expiration_source(

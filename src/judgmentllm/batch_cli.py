@@ -13,7 +13,13 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
 )
-from judgmentllm.cli_controls import LifecycleGroup, batch_progress, fail, perform
+from judgmentllm.cli_controls import (
+    LifecycleGroup,
+    batch_progress,
+    diagnostic,
+    fail,
+    perform,
+)
 from judgmentllm.config import load_run_spec
 from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
@@ -32,9 +38,11 @@ from judgmentllm.native_batch import (
     get_batch_crosswalk,
     get_batch_result_cut,
     get_batch_status,
+    inspect_openai_batch_retry,
     poll_batch,
     prepare_batch,
     resume_batch,
+    retry_openai_batch,
     submit_batch,
 )
 
@@ -70,6 +78,72 @@ def register_commands(app: typer.Typer) -> None:
             ),
             inspect_on_error=False,
         )
+
+    @group.command("retry")
+    def retry_openai(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option("--store")],
+        bundle_id: Annotated[
+            str, typer.Option(help="ID of the verified original OpenAI Batch audit.")
+        ],
+        retry_id: Annotated[
+            str | None,
+            typer.Option(help="Stable identity to reuse after interruption."),
+        ] = None,
+        request_uid: Annotated[list[str] | None, typer.Option("--request-uid")] = None,
+        config: Annotated[Path | None, typer.Option("--config")] = None,
+        inspect: Annotated[
+            bool, typer.Option("--inspect", help="Read eligibility offline.")
+        ] = False,
+        progress_jsonl: Annotated[bool, typer.Option("--progress-jsonl")] = False,
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Inspect or retry verified expired requests in an ordinary OpenAI Responses Batch run."""
+        if inspect:
+            if retry_id is not None or config is not None or progress_jsonl:
+                fail(
+                    "validation",
+                    "Batch retry inspection takes only the saved run, audit and request UIDs",
+                )
+            perform(
+                lambda: inspect_openai_batch_retry(
+                    run,
+                    store=store,
+                    bundle_id=bundle_id,
+                    request_uids=request_uid or None,
+                ),
+                inspect_on_error=False,
+            )
+            return
+        if retry_id is None:
+            fail("validation", "Batch retry dispatch requires --retry-id")
+            return
+        if progress_jsonl and not json_output:
+            fail("validation", "--progress-jsonl requires --json")
+            return
+
+        def dispatch():
+            if progress_jsonl:
+                diagnostic("checking", "Checking the saved Batch retry.", progress=True)
+            result = retry_openai_batch(
+                run,
+                store=store,
+                bundle_id=bundle_id,
+                retry_id=retry_id,
+                request_uids=request_uid or None,
+                spec=load_run_spec(config) if config else None,
+            )
+            if progress_jsonl:
+                diagnostic(
+                    "accepted" if result.create_receipt is not None else "pending",
+                    "Batch retry has an accepted receipt."
+                    if result.create_receipt is not None
+                    else "Batch retry acceptance is pending.",
+                    progress=True,
+                )
+            return result
+
+        perform(dispatch, processing=True, inspect_on_error=False)
 
     @group.command("crosswalk")
     def crosswalk(

@@ -82,14 +82,22 @@ def read_direct_create_proof(
     return proof["data"]
 
 
-def prepare(root: Path, *, grouped: bool) -> tuple[Path, Service, dict[str, Any]]:
+def prepare(
+    root: Path, *, grouped: bool, items: int = 1
+) -> tuple[Path, Service, dict[str, Any]]:
     sources = PACKAGE / "sources/rubric"
     rubric = yaml.safe_load((sources / "rubric_12_traits.yaml").read_text())
     if not grouped:
         rubric["traits"] = rubric["traits"][:1]
     traits = [trait["trait_id"] for trait in rubric["traits"]]
     responses = root / "responses.csv"
-    responses.write_text("item_id,text\n0001,A synthetic argument.\n", encoding="utf-8")
+    responses.write_text(
+        "item_id,text\n"
+        + "".join(
+            f"{item:04d},A synthetic argument.\n" for item in range(1, items + 1)
+        ),
+        encoding="utf-8",
+    )
     source = (
         "all_12_score_explanation.txt" if grouped else "one_trait_score_explanation.txt"
     )
@@ -159,7 +167,9 @@ def prepare(root: Path, *, grouped: bool) -> tuple[Path, Service, dict[str, Any]
     )
     prepared = cli(root, "results", "provenance", *selection)
     (job,) = records(companion(prepared, "jobs.jsonl"))
-    (member,) = records(companion(prepared, "members.jsonl"))
+    members = records(companion(prepared, "members.jsonl"))
+    assert len(members) == items
+    member = members[0]
     assert job["remote_id"] is None and member["evidence"] is None
     output = {
         "scores": [{"trait_id": trait, "category_label": "0"} for trait in traits],
@@ -169,14 +179,15 @@ def prepare(root: Path, *, grouped: bool) -> tuple[Path, Service, dict[str, Any]
     assert prepared["manifest"]["schema_version"] == 2
     run = run_directory(store)
     wire = (run / job["preparation"]["input"]["relative_path"]).read_bytes()
-    row = json.loads(wire)
+    first_line = wire.splitlines(keepends=True)[0]
+    row = json.loads(first_line)
     body = row["body"]
     native = body["text"]["format"]
     assert (
         row["url"] == "/v1/responses"
         and row["custom_id"] == member["preparation"]["member_key"]
     )
-    assert bytes_digest(wire) == member["preparation"]["row_sha256"]
+    assert bytes_digest(first_line) == member["preparation"]["row_sha256"]
     assert (body["model"], body["reasoning"], body["max_output_tokens"]) == (
         model,
         reasoning,
@@ -192,12 +203,15 @@ def prepare(root: Path, *, grouped: bool) -> tuple[Path, Service, dict[str, Any]
     for score in ("1", "2"):
         assert f'": "{score}"' in rendered
     with service.connect() as db:
-        db.execute(
+        db.executemany(
             "INSERT INTO outputs VALUES (?,?)",
-            (
-                row["custom_id"],
-                json.dumps({key: output[key] for key in keys}, ensure_ascii=False),
-            ),
+            [
+                (
+                    known["preparation"]["member_key"],
+                    json.dumps({key: output[key] for key in keys}, ensure_ascii=False),
+                )
+                for known in members
+            ],
         )
     assert service.events() == []
     return store, service, prepared

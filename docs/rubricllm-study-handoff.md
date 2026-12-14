@@ -63,10 +63,13 @@ For [#134](https://github.com/shmercer/judgmentLLM/issues/134) and
 [rubricLLM #13](https://github.com/shmercer/rubricLLM/issues/13), use the exact
 approved seal for OpenAI Responses study submit and receipt recovery. The
 wrapper can pass the original store, run ID and seal. The store owner supplies
-the credential and records approval through the backend. Keep OpenAI Batch
-scientific retry unavailable in the wrapper pending a public account-binding
-contract and explicit new-upload authority.
-[Installed CLI contract](cli-spec.md#openai-responses-study-admission)
+the credential and records approval through the backend. For ordinary
+single-job Responses Batch use the published eligible-failure retry contract
+with the original credential and a verified saved audit. Pin the reviewed
+merged backend wheel before adopting that command. Study-approved jobs
+continue to use receipt-backed recovery.
+[Study CLI contract](cli-spec.md#openai-responses-study-admission) ·
+[Ordinary retry CLI contract](cli-spec.md#retry-eligible-openai-responses-batch-failures)
 
 For [#144](https://github.com/shmercer/judgmentllm/issues/144) and
 [rubricLLM #30](https://github.com/shmercer/rubricLLM/issues/30), read the
