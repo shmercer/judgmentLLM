@@ -1,4 +1,4 @@
-"""Private evidence records for the synthetic Gemini Developer Batch lifecycle."""
+"""Evidence records for the Gemini Developer Batch lifecycle."""
 
 from typing import Annotated, Literal, Self
 
@@ -21,7 +21,11 @@ JobName = Annotated[str, Field(pattern=r"^batches/[A-Za-z0-9_-]{1,160}$")]
 RPCCode = Annotated[int, Field(ge=1, le=16)]
 MemberCount = Annotated[int, Field(ge=1, le=16)]
 Stage = Literal["start", "finalize", "input", "create", "job", "file", "media"]
-BatchRoute = Literal["fixture", "developer_wire_fixture", "developer_live"]
+CONFIGURED_DEVELOPER_ROUTE = "developer_configured_v1"
+BatchRoute = Literal[
+    "fixture", "developer_wire_fixture", "developer_live", "developer_configured_v1"
+]
+GeminiCredentialSource = Literal["GOOGLE_API_KEY", "GEMINI_API_KEY"]
 FailureCode = Literal["source_integrity", "collection_no_progress"]
 ScreenedBatchRow = tuple[str, ProviderResponse, ReportedUsageInput, bytes, bool]
 
@@ -207,7 +211,9 @@ class GeminiBatchCarrierV1(EvidenceModel):
     record_type: Literal["gemini_batch_carrier_v1"] = "gemini_batch_carrier_v1"
     run_id: ID
     manifest_sha256: SHA256
-    carrier: Literal["synthetic_fixture", "local_keyring"] = "synthetic_fixture"
+    carrier: Literal["synthetic_fixture", "local_keyring", "configured_credential"] = (
+        "synthetic_fixture"
+    )
     route: BatchRoute
     store_sha256: SHA256 | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -216,19 +222,41 @@ class GeminiBatchCarrierV1(EvidenceModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    credential_binding_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @property
+    def authenticated(self) -> bool:
+        return self.route in ("developer_live", CONFIGURED_DEVELOPER_ROUTE)
+
     @model_validator(mode="after")
     def route_scope(self) -> Self:
-        live = self.route == "developer_live"
+        keyring = self.route == "developer_live"
+        configured = self.route == CONFIGURED_DEVELOPER_ROUTE
         if (
-            live != (self.carrier == "local_keyring")
-            or live != (self.store_sha256 is not None)
-            or live != (self.grant_sha256 is not None)
+            keyring != (self.carrier == "local_keyring")
+            or keyring != (self.store_sha256 is not None)
+            or keyring != (self.grant_sha256 is not None)
+            or configured != (self.carrier == "configured_credential")
+            or configured != (self.credential_binding_sha256 is not None)
         ):
             raise ValueError("Gemini Batch carrier has incompatible route authority")
         return self
 
 
 GEMINI_BATCH_CREDENTIAL_SELECTOR = "provider=gemini"
+
+
+class GeminiBatchCredentialBindingV1(EvidenceModel):
+    """Private account binding. Only its commitment belongs in an audit."""
+
+    record_type: Literal["gemini_batch_credential_binding_v1"] = (
+        "gemini_batch_credential_binding_v1"
+    )
+    scope_sha256: SHA256
+    nonce: SHA256 = Field(repr=False)
+    key_mac: SHA256 = Field(repr=False)
 
 
 class GeminiBatchKeyringGrantV1(EvidenceModel):

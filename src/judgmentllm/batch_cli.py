@@ -396,6 +396,12 @@ def register_commands(app: typer.Typer) -> None:
                 help="Match the Gemini V16 manifest SHA-256 to the local keyring approval."
             ),
         ] = None,
+        gemini_developer_seal: Annotated[
+            str | None,
+            typer.Option(
+                help="Use the configured Gemini credential with this exact V16 manifest SHA-256."
+            ),
+        ] = None,
         anthropic_study_seal: Annotated[
             str | None,
             typer.Option(
@@ -537,6 +543,11 @@ def register_commands(app: typer.Typer) -> None:
                     raise LifecycleError(
                         "validation", "Gemini keyring Batch status requires --refresh"
                     )
+                if gemini_developer_seal is not None:
+                    raise LifecycleError(
+                        "validation",
+                        "Gemini Developer Batch status requires --refresh when given a seal",
+                    )
                 result = get_batch_status(run, store=store)
                 if _mock_supplied(ctx):
                     from judgmentllm.lifecycle import get_run
@@ -581,6 +592,7 @@ def register_commands(app: typer.Typer) -> None:
                 publish_settled_cut=publish_settled_cut,
                 retry=retry,
                 gemini_keyring_seal=gemini_keyring_seal,
+                gemini_developer_seal=gemini_developer_seal,
                 anthropic_study_seal=anthropic_study_seal,
                 openai_study_seal=openai_study_seal,
                 openai_keyring_seal=openai_keyring_seal,

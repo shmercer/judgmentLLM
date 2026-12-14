@@ -33,6 +33,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.execution.native_batch import BudgetExhausted, GeminiInvocationBudget
 from judgmentllm.gemini_batch_models import (
+    CONFIGURED_DEVELOPER_ROUTE,
     BatchRoute,
     GeminiBatchCreateReceiptV1,
     GeminiBatchHTTPV1,
@@ -155,10 +156,14 @@ class GeminiBatchAdapter:
 
     @classmethod
     def _developer_live(
-        cls, context: GeminiBatchExecutionContextV1
+        cls, context: GeminiBatchExecutionContextV1, *, configured: bool = False
     ) -> GeminiBatchAdapter:
         adapter = cls.__new__(cls)
-        adapter._configure(context, "developer_live", None)
+        adapter._configure(
+            context,
+            CONFIGURED_DEVELOPER_ROUTE if configured else "developer_live",
+            None,
+        )
         return adapter
 
     def _configure(
@@ -173,6 +178,7 @@ class GeminiBatchAdapter:
         self._origin = _DEVELOPER_ORIGIN if route != "fixture" else FIXTURE_ORIGIN
         self._route_label = {
             "developer_live": "Developer",
+            CONFIGURED_DEVELOPER_ROUTE: "Developer",
             "developer_wire_fixture": "Developer fixture",
             "fixture": "fixture",
         }[route]
@@ -197,7 +203,7 @@ class GeminiBatchAdapter:
 
     @property
     def live(self) -> bool:
-        return self._route == "developer_live"
+        return self._route in ("developer_live", CONFIGURED_DEVELOPER_ROUTE)
 
     @property
     def developer_wire(self) -> bool:
@@ -222,7 +228,7 @@ class GeminiBatchAdapter:
         self._budget = budget
         self._diagnostic = diagnostic
 
-    def _bind_keyring(self, key: str, check_owner: Callable[[], None]) -> None:
+    def _bind_live_key(self, key: str, check_owner: Callable[[], None]) -> None:
         if not self.live or self._key is not None or self._transport is not None:
             raise IntegrityError("Gemini Batch cannot attach a key to this transport")
         check_owner()
@@ -232,7 +238,7 @@ class GeminiBatchAdapter:
     def _dispatch_key(self) -> str:
         if self.live:
             if self._live_owner is None:
-                raise IntegrityError("Gemini Batch has no owned keyring grant")
+                raise IntegrityError("Gemini Batch has no owned credential binding")
             self._live_owner()
         if self._key is None:
             raise IntegrityError("Gemini Batch credential is unavailable")
@@ -261,7 +267,7 @@ class GeminiBatchAdapter:
         return screened_error_diagnostic(raw, key, credential=self._dispatch_key())
 
     def _prepare_upload(self) -> None:
-        """Initialize the local client before a sealed submit consumes approval."""
+        """Initialize the local client before registering an upload intent."""
         logging_scope = _SDK_LOGGING.set(True)
         try:
             self._initialize()
@@ -275,7 +281,11 @@ class GeminiBatchAdapter:
             raise LifecycleError(
                 "unsupported_capability",
                 "Gemini Batch requires compatible google-genai 3.5.0 and httpx2 2.16.0. "
-                "Install the reviewed wheel with the gemini-batch-keyring extra.",
+                + (
+                    "Install the reviewed Gemini Batch SDK and HTTP versions."
+                    if self.route == CONFIGURED_DEVELOPER_ROUTE
+                    else "Install the reviewed wheel with the gemini-batch-keyring extra."
+                ),
             ) from None
         finally:
             _SDK_LOGGING.reset(logging_scope)

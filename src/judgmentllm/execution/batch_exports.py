@@ -1484,10 +1484,9 @@ def _verify_gemini_control(
         carrier_sha = carrier_at_cut()
         if (
             carrier_sha is not None
-            and GeminiBatchCarrierV1.model_validate_json(
+            and not GeminiBatchCarrierV1.model_validate_json(
                 retained("cursor", CARRIER, carrier_sha)
-            ).route
-            != "developer_live"
+            ).authenticated
         ):
             carrier_sha = None
         if receipt.carrier_sha256 != carrier_sha:
@@ -1593,12 +1592,10 @@ def _verify_gemini_control(
                 "USING(run_id,shard_id) WHERE o.run_id=? AND o.kind='create' AND o.instance_id=?",
                 (run_id, record.binding.submission_id),
             )
-            routes = (
-                ("developer_wire_fixture",)
-                if direct_envelope
-                else ("developer_wire_fixture", "developer_live")
-            )
-            if carrier.route not in routes or {row[0] for row in members} != {
+            if not (
+                carrier.route == "developer_wire_fixture"
+                or (carrier.authenticated and not direct_envelope)
+            ) or {row[0] for row in members} != {
                 *(row.key for row in record.rows),
                 *record.scan.invalid_keys,
                 *record.scan.conflicting_keys,

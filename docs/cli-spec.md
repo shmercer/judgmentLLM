@@ -1874,8 +1874,36 @@ explanation orders are offline only, including with `--enable-remote`.
 Both Gemini Developer models also accept offline native comparative preparation
 with the same mechanism and `grouping: independent`. Use winner-only forced
 choice and inspect original and presented order with `batch crosswalk`.
-Comparative seals disable keyring approval and remote controls.
+Comparative seals use the configured-credential route for eligible one-job runs.
 [Native comparative contract](native-batch.md#native-comparative-preparation)
+
+### Submit and recover with a configured Gemini credential
+
+For native JSON Schema rubric and forced-choice comparative runs that seal
+exactly one job, use the configured Developer credential with
+`--gemini-developer-seal`. Obtain `SHA256` from `data.source_manifest_sha256`
+in the JSON output of prepare or local status. Install google-genai 3.5.0
+and HTTPX2 2.16.0. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` in the process
+environment. The ordinary Gemini precedence applies, with `GOOGLE_API_KEY`
+selected first.
+
+```bash
+judgmentllm batch submit --run ID --store STORE --gemini-developer-seal SHA256 --json
+judgmentllm batch status --refresh --run ID --store STORE --gemini-developer-seal SHA256 --json
+judgmentllm batch collect --run ID --store STORE --gemini-developer-seal SHA256 --json
+judgmentllm batch resume --run ID --store STORE --gemini-developer-seal SHA256 --json
+```
+
+The Python controls accept `gemini_developer_seal`. Use `--config FILE` if
+reopen requires the original RunSpec. Use the original credential source and
+value on each remote control. Submit can bill for one job. Resume recovers a
+retained acceptance and continues collection from the original Job and output
+File. After an uncertain create with no retained acknowledgment, local status
+shows an unresolved operation and further controls leave it unresolved. Local
+status and provenance reopen are credential-free.
+[Configured execution contract](native-batch.md#configured-credential-execution)
+
+### Linux keyring approvals
 
 The installed CLI supports sealed controls for a one-shard V16 run in an
 owner-only Linux store, with access to the same unlocked GNOME Secret Service

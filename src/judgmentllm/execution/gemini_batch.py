@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal, TypeVar, cast
 from uuid import uuid4
 
+from judgmentllm._auth import _inspect_credentials  # pyright: ignore[reportPrivateUsage]
 from judgmentllm._gemini_batch_wire import (
     MEDIA_LIMIT,
     BatchWireCleanupError,
@@ -45,11 +46,13 @@ from judgmentllm.execution.native_batch import (
     GeminiInvocationBudget,
 )
 from judgmentllm.gemini_batch_models import (
+    CONFIGURED_DEVELOPER_ROUTE,
     GEMINI_BATCH_CREDENTIAL_SELECTOR,
     FailureCode,
     GeminiBatchAdmissionV1,
     GeminiBatchCarrierV1,
     GeminiBatchCreateReceiptV1,
+    GeminiBatchCredentialBindingV1,
     GeminiBatchEOFV1,
     GeminiBatchEOFV2,
     GeminiBatchFailureV1,
@@ -64,6 +67,7 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchKeyringItemV1,
     GeminiBatchRowV1,
     GeminiBatchSelectionV1,
+    GeminiCredentialSource,
     ScreenedBatchRow,
 )
 from judgmentllm.gemini_batch_transport import has_offline_controls
@@ -119,6 +123,7 @@ _Record = TypeVar("_Record", bound=EvidenceModel)
 CARRIER = "gemini-carrier"
 _DEVELOPER_FILE_RECORD_LIMIT = 32
 _KEYRING_GRANT = "batch/gemini-keyring-grant.json"
+_CONFIGURED_BINDING = "batch/gemini-configured-credential.json"
 
 
 def reject_unbound_developer_scope(store: ArtifactStore) -> None:
@@ -283,7 +288,10 @@ class GeminiBatchSession(BatchSession):
             if (
                 not isinstance(self.manifest, ExecutableRunManifestV16)
                 or self.manifest.batch_context != adapter.context()
-                or (self.manifest.native_comparative and adapter.live)
+                or (
+                    self.manifest.native_comparative
+                    and adapter.route == "developer_live"
+                )
                 or (self.direct_envelope and adapter.route != "developer_wire_fixture")
             ):
                 raise IntegrityError("Gemini Batch adapter differs from the seal")
@@ -365,9 +373,13 @@ class GeminiBatchSession(BatchSession):
         self.io.read_ready()
 
     def bind_carrier(
-        self, *, store_sha256: str | None = None, grant_sha256: str | None = None
+        self,
+        *,
+        store_sha256: str | None = None,
+        grant_sha256: str | None = None,
+        credential_binding_sha256: str | None = None,
     ) -> None:
-        current = self._carrier(store_sha256, grant_sha256)
+        current = self._carrier(store_sha256, grant_sha256, credential_binding_sha256)
         prior = self._load(CARRIER, GeminiBatchCarrierV1)
         if (
             prior is not None
@@ -395,15 +407,143 @@ class GeminiBatchSession(BatchSession):
         )
 
     def _carrier(
-        self, store_sha256: str | None, grant_sha256: str | None
+        self,
+        store_sha256: str | None,
+        grant_sha256: str | None,
+        credential_binding_sha256: str | None = None,
     ) -> GeminiBatchCarrierV1:
         return GeminiBatchCarrierV1(
             run_id=self.run_id,
             manifest_sha256=self.manifest_sha256,
             route=self.transport.route,
-            carrier="local_keyring" if self.transport.live else "synthetic_fixture",
+            carrier=(
+                "configured_credential"
+                if self.transport.route == CONFIGURED_DEVELOPER_ROUTE
+                else "local_keyring"
+                if self.transport.live
+                else "synthetic_fixture"
+            ),
             store_sha256=store_sha256,
             grant_sha256=grant_sha256,
+            credential_binding_sha256=credential_binding_sha256,
+        )
+
+    def admit_configured(self, seal: str, *, submitting: bool) -> bool:
+        """Bind the configured Developer key under the same owner as the wire intent."""
+        prepared = self.prepared
+        if (
+            self.transport.route != CONFIGURED_DEVELOPER_ROUTE
+            or seal != self.manifest_sha256
+            or self.manifest.batch_shard_count != 1
+            or prepared is None
+            or not isinstance(prepared.spec, RunSpecV3)
+            or prepared.spec.prompt.structured_output != "native"
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Gemini Developer Batch requires the exact native JSON Schema seal and one job",
+            )
+        if stopped(self.repository, self.run_id) and submitting:
+            return False
+
+        def check_owner() -> None:
+            self.ownership._require_owner()  # pyright: ignore[reportPrivateUsage]
+            self.repository.require_owner(self.run_id, self.token)
+            self.io.read_ready()
+
+        check_owner()
+        anchors = self.repository.connection.execute(
+            "SELECT receipt_sha256 FROM batch_facts WHERE run_id=? AND kind='cursor' "
+            "AND entity_id=? LIMIT 2",
+            (self.run_id, CARRIER),
+        ).fetchall()
+        prior = self._load(CARRIER, GeminiBatchCarrierV1)
+        if (
+            len(anchors) > 1
+            or (prior is not None and prior.route != CONFIGURED_DEVELOPER_ROUTE)
+            or self.store.reference_path(_KEYRING_GRANT).exists()
+        ):
+            raise IntegrityError("Gemini Batch credential carrier differs from the run")
+        binding = read_reference(
+            self.repository,
+            self.run_id,
+            _CONFIGURED_BINDING,
+            GeminiBatchCredentialBindingV1,
+            bounded_reads=True,
+        )
+        if prior is None:
+            if (
+                self.repository.connection.execute(
+                    "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1",
+                    (self.run_id,),
+                ).fetchone()
+                is not None
+            ):
+                raise IntegrityError(
+                    "Gemini Batch operation lacks its original credential binding"
+                )
+            if not submitting:
+                raise LifecycleError(
+                    "validation", "Gemini Developer Batch has no configured submission"
+                )
+        elif binding is None or prior.credential_binding_sha256 != bytes_digest(
+            canonical_bytes(binding)
+        ):
+            raise IntegrityError(
+                "Gemini Batch original credential binding is unavailable"
+            )
+
+        source, key = self._configured_key()
+        scope = semantic_digest(
+            "gemini-batch-configured-credential-scope-v1",
+            [self.run_id, seal, self.transport.route, self.transport.identity, source],
+        )
+        nonce = binding.nonce if binding is not None else secrets.token_hex(32)
+        mac = hmac.digest(
+            key.encode("ascii"), canonical_bytes([scope, nonce]), "sha256"
+        ).hex()
+        if binding is None:
+            binding = GeminiBatchCredentialBindingV1(
+                scope_sha256=scope, nonce=nonce, key_mac=mac
+            )
+            check_owner()
+            put(self.repository, self.run_id, binding, reference=_CONFIGURED_BINDING)
+        elif binding.scope_sha256 != scope or not hmac.compare_digest(
+            binding.key_mac, mac
+        ):
+            raise LifecycleError(
+                "validation",
+                "Configured Gemini credential differs from the original submission",
+            )
+        self.bind_carrier(
+            credential_binding_sha256=bytes_digest(canonical_bytes(binding))
+        )
+
+        def check_credential() -> None:
+            check_owner()
+            current_source, current_key = self._configured_key()
+            if current_source != source or not hmac.compare_digest(current_key, key):
+                raise LifecycleError(
+                    "validation",
+                    "Configured Gemini credential differs from the original submission",
+                )
+
+        self.transport._bind_live_key(key, check_credential)  # pyright: ignore[reportPrivateUsage]
+        return True
+
+    @staticmethod
+    def _configured_key() -> tuple[GeminiCredentialSource, str]:
+        resolved = _inspect_credentials("gemini")
+        if resolved.status == "configured" and resolved.source in (
+            "GOOGLE_API_KEY",
+            "GEMINI_API_KEY",
+        ):
+            key = resolved._api_key()  # pyright: ignore[reportPrivateUsage]
+            if key.isascii() and key != FIXTURE_KEY:
+                return resolved.source, key
+        raise LifecycleError(
+            "validation",
+            "Configure a valid GOOGLE_API_KEY or GEMINI_API_KEY for Gemini Batch",
         )
 
     def _keyring_store_identity(self) -> str:
@@ -442,7 +582,7 @@ class GeminiBatchSession(BatchSession):
     ) -> bool:
         if (
             type(self.transport) is not GeminiBatchAdapter
-            or not self.transport.live
+            or self.transport.route != "developer_live"
             or sys.platform != "linux"
             or seal != self.manifest_sha256
             or self.manifest.batch_shard_count != 1
@@ -653,7 +793,7 @@ class GeminiBatchSession(BatchSession):
                 "validation",
                 "Gemini keyring credential differs from the original grant",
             )
-        self.transport._bind_keyring(key, check_owner)  # pyright: ignore[reportPrivateUsage]
+        self.transport._bind_live_key(key, check_owner)  # pyright: ignore[reportPrivateUsage]
         if submission is not None:
             self._accepted(shard, submission)
         return True
@@ -777,7 +917,9 @@ class GeminiBatchSession(BatchSession):
                     self.block_mutations = True
                     continue
                 if kind == "create":
-                    self._check_create(shard, intent, receipt)
+                    create = self._check_create(shard, intent, receipt)
+                    if self.transport.route == CONFIGURED_DEVELOPER_ROUTE:
+                        self._require_named_create(create)
                 projected = self.repository.connection.execute(
                     "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='operation' AND entity_id=?",
                     (self.run_id, intent.instance_id),
@@ -946,7 +1088,23 @@ class GeminiBatchSession(BatchSession):
             raise IntegrityError(
                 "Gemini Batch job differs from its original submission"
             )
-        return self._check_create(shard, intent, receipt)
+        original = self._check_create(shard, intent, receipt)
+        if self.transport.route == CONFIGURED_DEVELOPER_ROUTE:
+            self._require_named_create(original)
+        return original
+
+    def _require_named_create(self, receipt: GeminiBatchCreateReceiptV1) -> None:
+        if (
+            read_reference(
+                self.repository,
+                self.run_id,
+                self.receipt_reference(receipt.instance_id),
+                GeminiBatchCreateReceiptV1,
+                bounded_reads=True,
+            )
+            != receipt
+        ):
+            raise IntegrityError("Gemini Batch lacks its original named create receipt")
 
     @staticmethod
     def _check_status(
