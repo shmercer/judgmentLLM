@@ -1676,6 +1676,13 @@ and results even after later collection. A grouped request contributes one
 physical usage record across replay and scoring fan-out.
 [CLI usage](cli-spec.md#ordinary-openai-responses-direct-rubric-submit)
 
+Use [`batch rubric-schedule`](cli-spec.md#verify-an-original-rubric-batch-schedule)
+to read the original planned score and explanation requests for that cut.
+The reader checks the original create receipt at the selected cut, validates
+the sealed essay index and trait grouping against the audit's physical
+members, and includes tasks with no result rows. The schedule stays separate
+from attempt and usage evidence in the existing audit.
+
 ### OpenAI Responses study approval
 
 For [#134](https://github.com/shmercer/judgmentLLM/issues/134), native rubric

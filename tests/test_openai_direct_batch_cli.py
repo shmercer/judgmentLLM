@@ -29,6 +29,7 @@ from judgmentllm._batch_wave_reservation import (
     reserve_initial_wave,
 )
 from judgmentllm.batch_models import BatchMemberV1, BatchShardV1
+from judgmentllm.config import load_run_spec
 from judgmentllm.execution import _openai_batch_admission
 from judgmentllm.execution.batch_exports import (
     BatchAuditReportV2,
@@ -41,6 +42,7 @@ from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import ArtifactIntegrityError
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.planning import stable_id
 from judgmentllm.preparation import PreparedRun, _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
@@ -535,6 +537,276 @@ def test_bounded_named_direct_audit_records_outcome_and_receipts(
             assert reopen(published) == audit
     assert snapshot(store) == before and service.events() == traffic
     assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("capture", "explanations"), [("full", True), ("minimal", False)]
+)
+def test_installed_rubric_schedule_reopens_exact_original_tasks(
+    tmp_path: Path, capture: str, explanations: bool
+) -> None:
+    source = specification(
+        tmp_path, responses=2, traits=2, capture=capture, explanations=explanations
+    )
+    data = source.model_dump(mode="json")
+    data.pop("account_scope")
+    trait_order = ("001", "000")
+    data["execution"]["groups"] = [trait_order]
+    data["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
+    data["generation"] = {"max_output_tokens": 256}
+    config = tmp_path / "scoring.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    store = tmp_path / "store"
+    store.mkdir()
+    destination = tmp_path / "schedule"
+    destination.mkdir()
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    service = Service(tmp_path / "service.sqlite")
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    publish = partial(cli, tmp_path, "results", "provenance", *selection)
+    invoke("prepare", *selection, "--config", str(config), key="")
+    prepared = publish()
+    seal = prepared["manifest"]["cut"]["source_manifest_sha256"]
+    service.configure(store, load_run_spec(config))
+    invocation = (
+        "rubric-schedule",
+        *selection,
+        "--source-manifest-sha256",
+        seal,
+    )
+
+    def schedule(
+        audit: dict[str, Any],
+        *options: str,
+        output: Path = destination,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        before_store, before_service = snapshot(store), service.events()
+        envelope = invoke(
+            *invocation,
+            "--bundle-id",
+            audit["manifest"]["bundle_id"],
+            "--audit-manifest-sha256",
+            bytes_digest(Path(audit["manifest_path"]).read_bytes()),
+            "--destination",
+            str(output),
+            *options,
+            key="",
+            full_envelope=True,
+            **kwargs,
+        )
+        assert envelope["command"] == "batch rubric-schedule"
+        assert (snapshot(store), service.events()) == (before_store, before_service)
+        return envelope
+
+    submitted = invoke("submit", *selection)
+    proof = read_direct_create_proof(tmp_path, store, service, seal)
+    zero = publish()
+    schedule(prepared, output=denied, exit_code=1, error_category="execution")
+    invoke("status", *selection, "--refresh")
+    invoke("collect", *selection, "--max-result-rows", "1", exit_code=3)
+    partial_cut = publish()
+    assert [r["item_id"] for r in records(companion(partial_cut, "results.jsonl"))] == [
+        "001",
+        "001",
+    ]
+    original_members = records(companion(zero, "members.jsonl"))
+    assert [link["result_ids"] for link in original_members] == [[], []]
+    assert [
+        len(link["result_ids"])
+        for link in records(companion(partial_cut, "members.jsonl"))
+    ] == [0, 2]
+    # The collector visits the separate empty error source before returning to output.
+    invoke("collect", *selection, exit_code=3)
+    collected = invoke(
+        "collect",
+        *selection,
+        "--wait",
+        "--publish-settled-cut",
+        "--expected-create-proof-sha256",
+        proof["create_proof_sha256"],
+    )
+    settled = collected["settled_cut"]
+    final = publish(
+        "--bundle-id",
+        settled["bundle_id"],
+        "--settled-audit-sha256",
+        settled["audit_manifest_sha256"],
+    )
+    assert len(records(companion(final, "results.jsonl"))) == 4
+    source.input.path.unlink()
+    config.unlink()
+    schedules = [
+        schedule(zero),
+        schedule(partial_cut),
+        schedule(final, "--require-settled"),
+    ]
+    for audit, result in zip((zero, partial_cut, final), schedules, strict=True):
+        descriptor = result["data"]
+        assert result["run_id"] == "001" and result["run_status"] is None
+        assert descriptor["rubric_schedule_version"] == 1
+        assert descriptor["row_schema"] == "batch-rubric-task-v1"
+        assert descriptor["row_count"] == 4
+        assert descriptor["requested_model"] == "gpt-6-luna"
+        assert descriptor["audit"] == {
+            "schema_version": 1,
+            "bundle_id": audit["manifest"]["bundle_id"],
+            "manifest_sha256": bytes_digest(Path(audit["manifest_path"]).read_bytes()),
+            "cut": audit["manifest"]["cut"],
+        }
+        path = Path(result["artifacts"]["rubric_schedule"])
+        assert path.is_relative_to(destination)
+        raw = path.read_bytes()
+        assert descriptor["file"]["sha256"] == bytes_digest(raw)
+        assert descriptor["file"]["byte_length"] == len(raw)
+        assert records(path) == [
+            {
+                "task_id": stable_id("task", "rubric", item_id, trait_id),
+                "item_id": item_id,
+                "trait_id": trait_id,
+                "request_uid": link["preparation"]["request_uid"],
+                "member_key": link["preparation"]["member_key"],
+                "shard_id": link["preparation"]["shard_id"],
+                "score_requested": True,
+                "explanation_requested": explanations,
+            }
+            for item_id, link in zip(("000", "001"), original_members, strict=True)
+            for trait_id in trait_order
+        ]
+    assert len({result["data"]["file"]["sha256"] for result in schedules}) == 1
+    if capture == "full":
+        for option, value in (
+            ("--source-manifest-sha256", "0" * 64),
+            ("--audit-manifest-sha256", settled["audit_manifest_sha256"]),
+            ("--bundle-id", "0" * 64),
+        ):
+            schedule(
+                partial_cut,
+                option,
+                value,
+                output=denied,
+                exit_code=1,
+                error_category="execution",
+            )
+        schedule(
+            partial_cut,
+            "--require-settled",
+            output=denied,
+            exit_code=1,
+            error_category="execution",
+        )
+        schedule(partial_cut, output=store, exit_code=2, error_category="validation")
+        with Repository(store) as repository:
+            (trigger,) = repository.connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='tasks_identity'"
+            ).fetchone()
+
+            def edit_synthetic_identity(trait_id: str) -> None:
+                with repository.transaction():
+                    repository.connection.execute("DROP TRIGGER tasks_identity")
+                    repository.connection.execute(
+                        "UPDATE tasks SET trait_id=? WHERE run_id='001' AND scheduling_ordinal=0",
+                        (trait_id,),
+                    )
+                    repository.connection.execute(trigger)
+
+            edit_synthetic_identity("000")
+            try:
+                schedule(
+                    partial_cut, output=denied, exit_code=1, error_category="execution"
+                )
+            finally:
+                edit_synthetic_identity("001")
+            assert (store / "registry.sqlite3-wal").stat().st_size > 0
+            assert (store / "registry.sqlite3-shm").is_file()
+            assert schedule(partial_cut) == schedules[1]
+        receipt = submitted["create_receipt"]["instance_id"]
+        original = run_directory(store) / "batch" / "operations" / f"{receipt}.json"
+        retained = original.read_bytes()
+        original.write_bytes(b"{}")
+        try:
+            schedule(
+                partial_cut, output=denied, exit_code=1, error_category="execution"
+            )
+        finally:
+            original.write_bytes(retained)
+    assert list(denied.iterdir()) == []
+
+
+def test_installed_rubric_schedule_rejects_aliased_source_before_scratch(
+    tmp_path: Path,
+) -> None:
+    store, service, _ = prepare(tmp_path, grouped=True)
+    selection = ("--run", "001", "--store", str(store))
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    output = tmp_path / "output"
+    output.mkdir()
+
+    with Repository(store) as repository:
+        invoke("submit", *selection)
+        audit = cli(tmp_path, "results", "provenance", *selection)
+        cut = audit["manifest"]
+        digest = bytes_digest(Path(audit["manifest_path"]).read_bytes())
+        run = repository.run_directory("001")
+        assert (store / "registry.sqlite3-wal").stat().st_size > 0
+        assert (store / "registry.sqlite3-shm").is_file()
+
+        def rejects(destination: Path, *, category: str = "execution") -> None:
+            result = invoke(
+                "rubric-schedule",
+                *selection,
+                "--source-manifest-sha256",
+                cut["cut"]["source_manifest_sha256"],
+                "--bundle-id",
+                cut["bundle_id"],
+                "--audit-manifest-sha256",
+                digest,
+                "--destination",
+                str(destination),
+                cut="reject_filesystem_writes",
+                key="",
+                exit_code=2 if category == "validation" else 1,
+                error_category=category,
+                error_message=(
+                    "rubric schedule requires an existing directory separate from the store"
+                    if category == "validation"
+                    else "rubric Batch run directory must be canonical and inside its store"
+                ),
+                full_envelope=True,
+            )
+            assert result["artifacts"] == {}
+
+        original, traffic = snapshot(store), service.events()
+        for source, moved in (
+            (run, tmp_path / "outside-run"),
+            (run.parent, store / "inside-runs"),
+        ):
+            source.rename(moved)
+            try:
+                try:
+                    source.symlink_to(moved, target_is_directory=True)
+                except OSError as error:
+                    if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+                        pytest.skip(
+                            "creating directory symlinks requires Windows privilege"
+                        )
+                    raise
+                before, relocated = snapshot(store), snapshot(moved)
+                rejects(output)
+                if source == run:
+                    # The lexical store check accepted the physical source as an output.
+                    rejects(moved)
+                assert snapshot(store) == before and snapshot(moved) == relocated
+                assert list(output.iterdir()) == [] and source.resolve() == moved
+            finally:
+                source.unlink(missing_ok=True)
+                moved.rename(source)
+        alias = tmp_path / "destination-alias"
+        alias.symlink_to(run, target_is_directory=True)
+        rejects(alias, category="validation")
+        assert snapshot(store) == original and service.events() == traffic
 
 
 @pytest.mark.parametrize("grouped", [True, False], ids=["luna", "terra"])

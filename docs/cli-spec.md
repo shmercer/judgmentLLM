@@ -465,6 +465,28 @@ directory outside the execution store. The same descriptor and immutable
 object layout apply there. This works for preparation crosswalks and named
 audit cuts.
 
+## Verify an original rubric Batch schedule
+
+```bash
+judgmentllm batch rubric-schedule --run RUN --store STORE \
+  --source-manifest-sha256 PREPARATION_SHA256 --bundle-id BUNDLE_ID \
+  --audit-manifest-sha256 AUDIT_SHA256 --destination DIRECTORY --json
+```
+
+Use the exact original preparation seal and the ID and digest of an
+already published V2 audit. This command supports ordinary direct OpenAI
+Responses rubric Batch with verified original acceptance at the cut,
+including accepted cuts with zero results. Add `--require-settled` to
+verify the run's saved settled-cut registration as well.
+
+Use an existing destination directory separate from the execution store.
+The command verifies the original store read-only, then writes the
+content-addressed [schedule JSONL](data-contracts.md#verified-original-rubric-batch-schedule)
+in that directory. Verification scratch stays outside the execution store.
+The source run directory must resolve to its canonical path inside the store.
+The reader rejects source directory aliases before creating verification scratch.
+The Python entry point is `export_batch_rubric_schedule`.
+
 ## Verify a comparative Batch result cut
 
 ```console

@@ -208,6 +208,10 @@ from judgmentllm.execution.batch_crosswalk import (  # noqa: E402
     BatchCrosswalkFileV1,
     BatchResultCutV1,
 )
+from judgmentllm.execution.batch_rubric_schedule import (  # noqa: E402
+    BatchRubricScheduleV1,
+    BatchRubricTaskV1,
+)
 from judgmentllm.native_batch import (  # noqa: E402
     acancel_batch,
     acollect_batch,
@@ -218,6 +222,7 @@ from judgmentllm.native_batch import (  # noqa: E402
     collect_batch,
     export_batch_crosswalk,
     export_batch_provenance,
+    export_batch_rubric_schedule,
     get_batch_create_proof,
     get_batch_crosswalk,
     get_batch_result_cut,
@@ -253,6 +258,9 @@ __all__ += [
     "get_batch_crosswalk",
     "get_batch_result_cut",
     "export_batch_crosswalk",
+    "export_batch_rubric_schedule",
+    "BatchRubricScheduleV1",
+    "BatchRubricTaskV1",
     "poll_batch",
     "apoll_batch",
     "collect_batch",

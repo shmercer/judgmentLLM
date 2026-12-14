@@ -27,6 +27,7 @@ from judgmentllm.native_batch import (
     cancel_batch,
     collect_batch,
     export_batch_crosswalk,
+    export_batch_rubric_schedule,
     get_batch_create_proof,
     get_batch_crosswalk,
     get_batch_result_cut,
@@ -133,6 +134,47 @@ def register_commands(app: typer.Typer) -> None:
                 reader_sha256=reader_sha256,
                 audit_manifest_sha256=audit_manifest_sha256,
                 crosswalk_store=crosswalk_store,
+            ),
+            inspect_on_error=False,
+        )
+
+    @group.command("rubric-schedule")
+    def rubric_schedule(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option("--store")],
+        destination: Annotated[
+            Path,
+            typer.Option(
+                help="Write JSONL to an existing directory outside the store."
+            ),
+        ],
+        source_manifest_sha256: Annotated[
+            str, typer.Option(help="Exact preparation seal.")
+        ],
+        bundle_id: Annotated[
+            str, typer.Option(help="ID of the published Batch audit.")
+        ],
+        audit_manifest_sha256: Annotated[
+            str, typer.Option(help="Exact audit manifest SHA-256.")
+        ],
+        require_settled: Annotated[
+            bool,
+            typer.Option(
+                "--require-settled", help="Verify the settled cut registration."
+            ),
+        ] = False,
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Export original rubric task IDs for a verified OpenAI Responses cut."""
+        perform(
+            lambda: export_batch_rubric_schedule(
+                run,
+                store=store,
+                destination=destination,
+                source_manifest_sha256=source_manifest_sha256,
+                bundle_id=bundle_id,
+                audit_manifest_sha256=audit_manifest_sha256,
+                require_settled=require_settled,
             ),
             inspect_on_error=False,
         )

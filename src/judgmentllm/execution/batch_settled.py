@@ -63,6 +63,8 @@ def verify_settled_create(
     manifest: NativeBatchManifest,
     seal: str,
     commitment: str,
+    *,
+    bounded_reads: bool = False,
 ) -> tuple[str, str]:
     if manifest.task_kind == "rubric" and isinstance(
         manifest, ExecutableRunManifestV13
@@ -72,7 +74,7 @@ def verify_settled_create(
         )
 
         proof = read_ordinary_direct_create_proof(
-            repository, manifest.run_id, seal, commitment
+            repository, manifest.run_id, seal, commitment, bounded_reads=bounded_reads
         )
     elif manifest.task_kind == "rubric" and isinstance(
         manifest, ExecutableRunManifestV14
