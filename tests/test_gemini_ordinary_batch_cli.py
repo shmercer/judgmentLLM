@@ -17,14 +17,24 @@ from test_gemini_batch_study import (
 )
 from test_gemini_comparative_batch_cli import CJ, expected_rows, study_spec
 
+from judgmentllm.gemini_prompts import RenderedGeminiPromptV1
 from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.preparation import open_prepared_run
 from judgmentllm.study.sources import archive
 from scripts.gemini_batch_fixture import CONFIGURED_KEY, INPUT, JOB, OUTPUT, Service
 
 CHANGED_KEY = "synthetic-gemini-developer-changed"
+THOUGHT = "private_synthetic_thought"
 
 
-def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Path]:
+def exercise(
+    root: Path,
+    model: str,
+    comparative: bool,
+    *,
+    effort: str | None = None,
+    order: tuple[str, ...] = (),
+) -> tuple[Path, Path, Path]:
     service = Service(root)
     service.set("model", f"models/{model}")
     source = "GEMINI_API_KEY" if model == MODELS[0] else "GOOGLE_API_KEY"
@@ -60,6 +70,14 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
         count = 12 if scenario.startswith("independent") else 1
         rubric_explanations = scenario.endswith("explanations")
 
+    if effort is not None or order:
+        data = json.loads(config.read_bytes())
+        if effort is not None:
+            data["generation"]["reasoning"] = {"effort": effort}
+        if order:
+            data["prompt"]["output_order"] = f"{order[0]}_first"
+        config.write_text(json.dumps(data), encoding="utf-8")
+
     def cli(
         *args: str, expected: int = 0, credential: tuple[str, str] | None = original
     ) -> dict[str, Any]:
@@ -77,7 +95,14 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
     )
     manifest_path = Path(prepared["artifacts"]["manifest"])
     run = manifest_path.parent
-    seal = bytes_digest(manifest_path.read_bytes())
+    manifest_bytes = manifest_path.read_bytes()
+    seal = bytes_digest(manifest_bytes)
+    manifest = json.loads(manifest_bytes)
+    assert manifest["schema_version"] == 16
+    assert manifest["execution"]["cache_policy"] == "off"
+    assert manifest["generation"]["settings"].get("reasoning") == (
+        {"effort": effort} if effort is not None else None
+    )
     remote = ("--gemini-developer-seal", seal)
     assert prepared["data"]["batch"]["jobs"] == 1
     assert service.get("configured_dispatches") is None
@@ -137,7 +162,7 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
     assessments: dict[str, dict[str, Any]] = {}
     if comparative:
         links = cli("batch", "crosswalk", credential=None)["data"]["rows"]
-        expected = expected_rows(model, schedule, links)
+        expected = expected_rows(model, schedule, links, effort)
         assert keys == [row["member_key"] for row in links]
         upload = b"".join(expected[key] for key in keys)
         assessments = dict.fromkeys(keys, {"winner_id": "essay_01"})
@@ -148,9 +173,30 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
             if row["configuration_id"] == configuration_id
         ]
         rows: list[bytes] = []
-        for key, golden in zip(keys, goldens, strict=True):
+        rendered: list[RenderedGeminiPromptV1] = []
+        if order:
+            with open_prepared_run("001", store=root / "store") as frozen:
+                for dependency in frozen.iter_request_dependencies():
+                    prompt = frozen.render(dependency)
+                    assert isinstance(prompt, RenderedGeminiPromptV1)
+                    rendered.append(prompt)
+        for index, (key, golden) in enumerate(zip(keys, goldens, strict=True)):
             body = json.loads(golden["00.payload.json"])
             assert body.pop("serviceTier") == "standard"
+            generation = body["generationConfig"]
+            if order:
+                ordered_rubric_request(
+                    body, rendered[index], golden["00.prompt.txt"], order
+                )
+            if effort is not None:
+                generation["thinkingConfig"] = {"thinkingLevel": effort.upper()}
+            assert generation["responseMimeType"] == "application/json"
+            assert set(generation) == {
+                "candidateCount",
+                "maxOutputTokens",
+                "responseMimeType",
+                "responseJsonSchema",
+            } | ({"thinkingConfig"} if effort is not None else set())
             rows.append(
                 b'{"key":"'
                 + key.encode()
@@ -163,14 +209,29 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
             scores = [
                 {
                     "trait_id": option["properties"]["trait_id"]["const"],
-                    "category_label": "2",
+                    "category_label": str((index + position) % 3) if order else "2",
                 }
-                for option in options
+                for position, option in enumerate(options)
             ]
-            if rubric_explanations:
-                for score in scores:
-                    score["explanation"] = "Synthetic explanation."
-            assessments[key] = {"scores": scores}
+            if order:
+                fields = {
+                    "scores": scores,
+                    "explanations": [
+                        {
+                            "trait_id": score["trait_id"],
+                            "text": f"Synthetic explanation for {score['trait_id']}.",
+                        }
+                        for score in reversed(scores)
+                    ],
+                }
+                # One independent response ignores the requested root order.
+                observed = order[::-1] if count > 1 and index == 0 else order
+                assessments[key] = {name: fields[name] for name in observed}
+            else:
+                if rubric_explanations:
+                    for score in scores:
+                        score["explanation"] = "Synthetic explanation."
+                assessments[key] = {"scores": scores}
         upload = b"".join(rows)
 
     digest = bytes_digest(upload)
@@ -179,6 +240,14 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
         digest,
         len(upload),
     )
+
+    def parts(key: str) -> list[dict[str, object]]:
+        assessment: dict[str, object] = {"text": json.dumps(assessments[key])}
+        if effort is None:
+            return [assessment]
+        # Inject an unexpected thought part to exercise privacy screening.
+        return [{"thought": True, "text": THOUGHT}, assessment]
+
     output_rows: list[dict[str, Any]] = [
         {
             "key": key,
@@ -188,7 +257,7 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
                         "finishReason": "STOP",
                         "content": {
                             "role": "model",
-                            "parts": [{"text": json.dumps(assessments[key])}],
+                            "parts": parts(key),
                         },
                     }
                 ],
@@ -197,6 +266,7 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
                     "promptTokenCount": 7,
                     "candidatesTokenCount": 3,
                     "totalTokenCount": 10,
+                    **({"thoughtsTokenCount": 0} if effort is not None else {}),
                 },
             },
         }
@@ -247,6 +317,25 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
     assert sum(row["evidence"]["usage"]["total_tokens"] or 0 for row in members) == (
         (count - int(comparative)) * 10
     )
+    for member in members:
+        evidence = member["evidence"]
+        key = evidence["member_key"]
+        if effort is not None:
+            assert "output_commitment_sha256" in member["preparation"]
+        reasoning = (
+            0 if effort is not None and (not comparative or key != keys[0]) else None
+        )
+        assert evidence["usage"]["reasoning_tokens"] == reasoning
+        if order:
+            assert evidence["original"] is None
+            retained = json.loads(
+                (run / evidence["retained"]["relative_path"]).read_bytes()
+            )
+            # Check the screened assessment itself, before the ID join and export.
+            assert retained["assessment"] == json.dumps(assessments[key])
+            actual_order = tuple(json.loads(retained["assessment"]))
+            observed = order[::-1] if count > 1 and key == keys[0] else order
+            assert actual_order == observed
     if comparative:
         by_attempt = {row["attempt_id"]: row for row in results}
         for index, link in enumerate(links):
@@ -257,11 +346,22 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
             assert row["status"] == ("complete" if index else "errored")
             assert row["p_left"] is None and row["confidence"] is None
     else:
+        category_by_trait = {
+            score["trait_id"]: score["category_label"]
+            for assessment in assessments.values()
+            for score in assessment["scores"]
+        }
+        assert len(category_by_trait) == len(results)
         assert all(
-            row["category_label"] == "2"
-            and row["numeric_category_value"] == 2
+            row["category_label"] == category_by_trait[row["trait_id"]]
+            and row["numeric_category_value"] == int(row["category_label"])
             and row["probabilities"] is None
-            and row["explanation"] == "Synthetic explanation."
+            and row["explanation"]
+            == (
+                f"Synthetic explanation for {row['trait_id']}."
+                if order
+                else "Synthetic explanation."
+            )
             for row in results
         )
 
@@ -309,7 +409,9 @@ def exercise(root: Path, model: str, comparative: bool) -> tuple[Path, Path, Pat
         if path.is_file():
             raw = path.read_bytes()
             assert (
-                CONFIGURED_KEY.encode() not in raw and CHANGED_KEY.encode() not in raw
+                CONFIGURED_KEY.encode() not in raw
+                and CHANGED_KEY.encode() not in raw
+                and THOUGHT.encode() not in raw
             )
     return result_path, audit_file(report, "results_r.csv"), member_path
 
@@ -320,6 +422,115 @@ def test_installed_configured_gemini_batch(
     tmp_path: Path, model: str, comparative: bool
 ) -> None:
     exercise(tmp_path, model, comparative)
+
+
+def ordered_rubric_request(
+    body: dict[str, Any],
+    rendered: RenderedGeminiPromptV1,
+    original: str,
+    order: tuple[str, ...],
+) -> None:
+    before, after = original.split("## Output Format", 1)
+    _, essay = after.split("## Student Essay", 1)
+    assert rendered.text.startswith(before + "## Output Format")
+    assert rendered.text.endswith("## Student Essay" + essay)
+    assert 'Include "{}" before "{}".'.format(*order) in rendered.text
+    assert "Provide exactly one concise sentence per scored trait" in rendered.text
+    projection = rendered.output_commitment.projection
+    assert projection is not None
+    body["contents"][0]["parts"][0]["text"] = rendered.text
+    generation = body["generationConfig"]
+    generation.update(json.loads(projection.format_fragment_text))
+    schema = generation["responseJsonSchema"]
+    assert (
+        list(schema["properties"])
+        == schema["required"]
+        == schema["propertyOrdering"]
+        == list(order)
+    )
+    assert schema["additionalProperties"] is False
+    scores = schema["properties"]["scores"]
+    explanations = schema["properties"]["explanations"]
+    traits: list[str] = []
+    for choice in scores["items"]["anyOf"]:
+        assert choice["propertyOrdering"] == ["trait_id", "category_label"]
+        fields = choice["properties"]
+        (trait,) = fields["trait_id"]["enum"]
+        traits.append(trait)
+        assert fields["category_label"]["enum"] == ["0", "1", "2"]
+    assert explanations["items"]["propertyOrdering"] == ["trait_id", "text"]
+    assert explanations["items"]["properties"]["trait_id"]["enum"] == traits
+    for array in (scores, explanations):
+        assert array["minItems"] == array["maxItems"] == len(traits)
+
+
+@pytest.mark.parametrize(
+    ("model", "comparative", "effort", "order"),
+    [
+        (MODELS[0], False, "minimal", ("scores", "explanations")),
+        (MODELS[1], False, "medium", ("explanations", "scores")),
+        (MODELS[0], True, "high", ()),
+        (MODELS[1], True, "low", ()),
+    ],
+    ids=["lite-rubric", "flash-rubric", "lite-comparative", "flash-comparative"],
+)
+def test_installed_configured_gemini_study_controls(
+    tmp_path: Path, model: str, comparative: bool, effort: str, order: tuple[str, ...]
+) -> None:
+    exercise(tmp_path, model, comparative, effort=effort, order=order)
+
+
+@pytest.mark.parametrize(
+    ("model", "comparative", "effort", "order"),
+    [
+        (MODELS[1], True, "minimal", None),
+        (MODELS[0], False, "xhigh", None),
+        (MODELS[0] + "-preview", False, "minimal", None),
+        (MODELS[1], True, "medium", "explanations_first"),
+        (MODELS[0], False, "minimal", "scores_first"),
+    ],
+    ids=[
+        "flash-minimal",
+        "lite-xhigh",
+        "other-model",
+        "comparative-order",
+        "scores-only-order",
+    ],
+)
+def test_configured_gemini_study_controls_reject_unsupported_preparation(
+    tmp_path: Path, model: str, comparative: bool, effort: str, order: str | None
+) -> None:
+    service = Service(tmp_path)
+    if comparative:
+        data = study_spec(model)
+        config = tmp_path / "config.json"
+    else:
+        config, _ = batch_config(tmp_path, MODELS[0], "grouped_scores")
+        data = json.loads(config.read_bytes())
+        data["model"] = model
+    data["generation"]["reasoning"] = {"effort": effort}
+    if order is not None:
+        data["prompt"]["output_order"] = order
+    config.write_text(json.dumps(data), encoding="utf-8")
+    store = tmp_path / "store"
+    rejected = installed_cli(
+        tmp_path,
+        "batch",
+        "prepare",
+        "--enable-remote",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--run",
+        "001",
+        expected=2,
+        configured=True,
+        credential=("GOOGLE_API_KEY", CONFIGURED_KEY),
+    )
+    assert rejected["error"]["category"] == "validation"
+    assert not store.exists() and not service.calls()
+    assert service.get("configured_dispatches") is None
 
 
 def test_uncertain_configured_create_never_repeats(tmp_path: Path) -> None:
@@ -397,7 +608,13 @@ def test_configured_gemini_rejects_two_sealed_jobs(tmp_path: Path) -> None:
 @pytest.mark.r_interop
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
 def test_r_reads_configured_gemini_exports(tmp_path: Path, comparative: bool) -> None:
-    results, csv, members = exercise(tmp_path, MODELS[1], comparative)
+    results, csv, members = exercise(
+        tmp_path,
+        MODELS[1],
+        comparative,
+        effort="low" if comparative else "medium",
+        order=() if comparative else ("explanations", "scores"),
+    )
     subprocess.run(
         [
             "Rscript",
@@ -416,12 +633,17 @@ def test_r_reads_configured_gemini_exports(tmp_path: Path, comparative: bool) ->
                     all(is.na(tab$p_left)),
                     identical(results$pair_uid, tab$pair_uid[matches]),
                     identical(results$winner_id, tab$winner_id[matches]),
-                    sum(members$evidence$usage$total_tokens, na.rm = TRUE) == 140L)
+                    sum(members$evidence$usage$total_tokens, na.rm = TRUE) == 140L,
+                    sum(members$evidence$usage$reasoning_tokens == 0L, na.rm = TRUE) == 14L)
         } else {
           stopifnot(nrow(results) == 12L, nrow(tab) == 12L, nrow(members) == 1L,
-                    all(results$category_label == "2"),
-                    all(results$numeric_category_value == 2L),
-                    members$evidence$usage$total_tokens == 10L)
+                    setequal(results$category_label, c("0", "1", "2")),
+                    identical(results$category_label, tab$category_label),
+                    all(results$numeric_category_value == as.integer(results$category_label)),
+                    all(results$explanation ==
+                        paste0("Synthetic explanation for ", results$trait_id, ".")),
+                    members$evidence$usage$total_tokens == 10L,
+                    members$evidence$usage$reasoning_tokens == 0L)
         }
         """,
             str(results),

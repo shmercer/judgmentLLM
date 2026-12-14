@@ -70,7 +70,7 @@ from judgmentllm.gemini_batch_models import (
     GeminiCredentialSource,
     ScreenedBatchRow,
 )
-from judgmentllm.gemini_batch_transport import has_offline_controls
+from judgmentllm.gemini_batch_transport import has_study_controls
 from judgmentllm.gemini_transport import model_path
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.output_contracts import decode_assessment_output
@@ -363,12 +363,14 @@ class GeminiBatchSession(BatchSession):
             checked, RunSpecV3
         ):
             raise IntegrityError("Gemini Batch seal changed during reopen")
-        if (self.transport.live or self.direct_envelope) and has_offline_controls(
-            checked
-        ):
+        if (
+            self.transport.live
+            and self.transport.route != CONFIGURED_DEVELOPER_ROUTE
+            or self.direct_envelope
+        ) and has_study_controls(checked):
             raise LifecycleError(
                 "unsupported_capability",
-                "Gemini Batch explicit thinking and separate explanation orders are offline only",
+                "Gemini Batch explicit thinking and separate explanation orders are offline only on this route",
             )
         self.io.read_ready()
 

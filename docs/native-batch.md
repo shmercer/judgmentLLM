@@ -2097,7 +2097,7 @@ with optional human rationales. With explicit thinking or a separate explanation
 order, the specification seal preserves exemplar annotation key order for exact
 reconstruction. Omitted-thinking `together` runs retain canonical specification
 encoding. Use `execution.cache_policy: off`, omit temperature, top-p, tier and
-account scope, and leave `strict_capabilities` false for offline preparation.
+account scope, and leave `strict_capabilities` false.
 
 The existing output commitment records unknown native support and a
 qualification probe for the exact model. Keyed upload rows carry
@@ -2111,12 +2111,14 @@ submission, including the exact model and request bytes.
 The Issue #39 fixture covers one grouped request and twelve independent
 requests for each output condition and model. It compares prompts and canonical
 schemas with the archived previews and checks the synthetic upload and keyed
-result lifecycle. The additional output orders and explicit thinking levels are
-available for local preparation and the private synthetic lifecycle. They fail
-public execution admission before credential selection. Real returned property
-order, exact serving and cache behavior remain unverified for these conditions.
+result lifecycle. Both separate orders are also available for configured V16
+execution. The screened assessment preserves the order of the returned JSON
+text, while scientific results join scores and explanations by trait ID. The
+installed CLI fixtures verify that an out-of-order response remains observable
+as returned. Actual provider adherence to the requested order awaits live
+qualification.
 
-### Offline thinking levels
+### Thinking levels
 
 Use `generation.reasoning.effort` for the exact models above. `gemini-3.5-flash-lite`
 accepts `minimal`, `low`, `medium`, and `high`. `gemini-3.8-flash` accepts
@@ -2134,8 +2136,9 @@ compare the recomputed commitment even when the keyed request bytes match.
 Omission keeps the historical member and shard digest format and the original
 output commitment digest. An explicit output cap is limited to 65,536 tokens
 when a thinking level is set. Thinking modes,
-`none`, `xhigh`, `max`, budgets and thought summaries are outside this preparation
-scope.
+`none`, `xhigh`, `max`, budgets and thought summaries are outside this scope.
+Configured V16 execution uses the same compiled fields. The documented
+defaults can be requested explicitly. Omission leaves the choice to the provider.
 [Gemini thinking guide](https://aistudio.google.com/docs/thinking?generate-content=true) ·
 [GenerateContent API reference](https://aistudio.google.com/api-reference/generate-content) ·
 [Batch input file guide](https://aistudio.google.com/docs/batch-api#input-file)
@@ -2150,8 +2153,8 @@ Use `execution.mode: batch_native`, `grouping: independent`, `output_order: toge
 Use forced choice with explanations and ties disabled, cache policy `off` and
 non-strict capabilities. Omit tier, account scope, temperature and top-p.
 Omission is the original reasoning condition. The same documented thinking
-levels are available for separate offline forced-choice controls. The study's
-explicit 2,048-token cap is retained.
+levels are available for native forced choice. The study's explicit 2,048-token
+cap is retained.
 
 Each keyed GenerateContent member sends one criterion and a JSON Schema with
 one required `winner_id` and the two presented essay aliases. The original
@@ -2181,9 +2184,11 @@ replay. [Installed CLI and R checks](../tests/test_gemini_comparative_batch_cli.
 The `developer_configured_v1` route uses the public V16 execution-intent
 seal with the original configuration and inputs. It admits one native JSON
 Schema job for either of the two models above, with ordinary rubric scoring
-or independent forced-choice comparisons. Explicit thinking, separate
-explanation orders, multiple shards, frozen-source overrides, scientific
-retry and remote cancellation stay gated. The V16 cap remains 16 members
+or independent forced-choice comparisons. Both accept the documented thinking
+levels above. Rubric requests with explanations can use any of the three
+output orders. The separate Linux keyring route retains its original settings
+scope. Multiple shards, frozen-source overrides, scientific retry and remote
+cancellation stay gated. The V16 cap remains 16 members
 and 16 MiB of keyed input, with a 64 KiB aggregate result File limit.
 
 The first explicit submit binds the selected Developer API key source and
@@ -2203,8 +2208,8 @@ uncertain acceptance stays unresolved and never forwards a second create.
 The original Job and generated File govern partial collection and usage
 reconciliation. Audit V4 reopens against the original cut without resolving
 credentials. This route has installed CLI and R evidence with independent
-synthetic credentials and transport. Serving compatibility awaits live
-qualification.
+synthetic credentials and transport. These checks verify the exact SDK upload
+bytes and screened collection. Serving compatibility awaits live qualification.
 
 [CLI commands](cli-spec.md#submit-and-recover-with-a-configured-gemini-credential)
 

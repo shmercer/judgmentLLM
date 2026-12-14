@@ -1212,9 +1212,11 @@ confidence, and usage once per physical member across both jobs.
 The configured-credential check uses an installed CLI for one sealed V16
 job per run. Its single-job comparison includes all 13 original criteria and
 two reversed presentations. R reads canonical JSONL, the R CSV and member
-evidence. A keyed provider error retains its outcome and missing usage, and
-grouped rubric scoring records usage once for the physical member. Audit reopen
-and export use the same credential-free interface.
+evidence. The fixture exercises explicit thinking for winner-only comparisons
+and grouped rubric scoring with explanations first. A keyed provider error
+retains its outcome and missing usage. Grouped rubric scoring joins explanations
+by trait ID and records usage once for the physical member. Audit reopen and
+export use the same credential-free interface.
 
 ## Checking a Decisions route before prepare
 

@@ -530,7 +530,7 @@ def prepare_run(
             from judgmentllm.gemini_batch_transport import (
                 batch_context,
                 execution_context,
-                has_offline_controls,
+                has_study_controls,
             )
 
             gemini_batch = (
@@ -539,7 +539,7 @@ def prepare_run(
             if _gemini_direct_envelope and (
                 not isinstance(spec, RunSpecV3)
                 or spec.task_kind != "rubric"
-                or has_offline_controls(spec)
+                or has_study_controls(spec)
             ):
                 raise PreparationError(
                     "The Gemini direct fixture requires ordinary rubric settings"
