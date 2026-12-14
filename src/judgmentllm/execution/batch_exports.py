@@ -6,7 +6,7 @@ import csv
 import tempfile
 from collections.abc import Generator, Iterator
 from contextlib import closing
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from itertools import islice, zip_longest
 from pathlib import Path
 from typing import Literal, cast
@@ -534,6 +534,39 @@ def write_audit_results(
     return export_pairwise_r_csv(
         path, (r for r in records if isinstance(r, PairwiseResult))
     )
+
+
+def verify_audit_results(
+    repository: Repository,
+    bundle: BatchAuditManifestV2 | BatchAuditManifestV3,
+    task_kind: str,
+    *,
+    scratch_directory: Path | None,
+) -> None:
+    """Compare each published result view to its original registry projection."""
+    with tempfile.TemporaryDirectory(
+        prefix="judgmentllm-audit-", dir=scratch_directory
+    ) as temporary:
+        for file in bundle.files:
+            if file.name.startswith("results"):
+                path = Path(temporary) / file.name
+                count = write_audit_results(
+                    repository, bundle.run_id, bundle.cut, task_kind, path
+                )
+                with open_regular_file(
+                    path, byte_length=file.artifact.byte_length
+                ) as stream:
+                    digest = file_digest(stream, "sha256").hexdigest()
+                if (count, digest) != (file.rows, file.artifact.sha256):
+                    provider = (
+                        "OpenAI"
+                        if isinstance(bundle, BatchAuditManifestV2)
+                        else "Anthropic"
+                    )
+                    raise IntegrityError(
+                        f"{provider} Batch audit results differ from the cut"
+                    )
+                path.unlink()
 
 
 def _openai_audit_cut_state(cut: BatchAuditCutV1) -> str:

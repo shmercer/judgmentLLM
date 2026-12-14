@@ -165,7 +165,7 @@ def register_commands(app: typer.Typer) -> None:
         ] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Export original rubric task IDs for a verified OpenAI Responses cut."""
+        """Export original rubric task IDs for a verified Responses or Messages cut."""
         perform(
             lambda: export_batch_rubric_schedule(
                 run,

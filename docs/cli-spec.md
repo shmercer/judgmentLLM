@@ -473,11 +473,13 @@ judgmentllm batch rubric-schedule --run RUN --store STORE \
   --audit-manifest-sha256 AUDIT_SHA256 --destination DIRECTORY --json
 ```
 
-Use the exact original preparation seal and the ID and digest of an
-already published V2 audit. This command supports ordinary direct OpenAI
-Responses rubric Batch with verified original acceptance at the cut,
-including accepted cuts with zero results. Add `--require-settled` to
-verify the run's saved settled-cut registration as well.
+Use the exact original preparation seal and the ID and digest of an already
+published audit. This command supports ordinary direct OpenAI Responses
+rubric Batch (audit V2) and ordinary Anthropic Messages rubric Batch for
+Haiku and Sonnet (audit V3). The cut must contain verified original
+acceptance and may have zero results. Anthropic verification requires the
+original create receipt and committed create binding. Add `--require-settled`
+to verify the run's saved settled-cut registration as well.
 
 Use an existing destination directory separate from the execution store.
 The command verifies the original store read-only, then writes the

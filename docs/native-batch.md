@@ -1068,6 +1068,16 @@ reads use that verified identity. A lost acknowledgment still cannot authorize
 another create. Audit version 3 continues to reopen by explicit bundle ID.
 [CLI proof contract](cli-spec.md#original-anthropic-batch-create-proof)
 
+For ordinary rubric Batch, [`batch rubric-schedule`](cli-spec.md#verify-an-original-rubric-batch-schedule)
+verifies the named V3 audit against the original create receipt, the sealed
+shard and its ordered members. It checks the event and fact watermarks against
+the original job projection and artifact registrations, and compares the
+three normalized result companions with the registry projection at the cut.
+Both capture modes retain the metadata needed
+to recover planned tasks, including tasks without result rows. An earlier
+digest-only create binding requires the original named receipt bytes to prove
+acceptance. The original prompts and input data are unnecessary for this read.
+
 ### Haiku local keyring approval fixture
 
 The private issuer seam for #114/#140 also accepts a distinct one-job policy

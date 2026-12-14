@@ -283,7 +283,9 @@ are `rubric_schedule_version: 1`, `row_schema: "batch-rubric-task-v1"`,
 The `file` identity gives the byte length, SHA-256, NDJSON media type and
 path relative to the destination. The `audit` has `schema_version: 1` and
 contains the selected `bundle_id`, exact audit manifest `manifest_sha256`, and `cut`, including
-the original `source_manifest_sha256` and result high-water mark.
+the original `source_manifest_sha256` and result high-water mark. This
+descriptor and row schema apply to OpenAI Responses audit V2 and Anthropic
+Messages audit V3.
 
 The UTF-8 JSONL contains one row per original logical assessment in sealed
 essay, group and trait order. Each row has these fields.

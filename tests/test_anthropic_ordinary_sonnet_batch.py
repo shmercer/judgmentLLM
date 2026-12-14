@@ -24,15 +24,30 @@ from test_anthropic_study_batch_cli import (
     store_bytes,
 )
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
-from test_openai_responses_batch_study import PACKAGE, companion, records
+from test_openai_responses_batch_study import (
+    PACKAGE,
+    companion,
+    records,
+    replace_companions,
+)
 from test_openai_responses_batch_study import archived_previews as archived_previews
 
-from judgmentllm import BatchProgressEventV1
+from judgmentllm import BatchProgressEventV1, export_batch_rubric_schedule
 from judgmentllm.config import load_run_spec
-from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.io import export_results_csv, write_results_jsonl
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.persistence.models import NotFoundError
-from judgmentllm.persistence.repository import ReadOnlyRepository
-from scripts.anthropic_batch_fixture import Service
+from judgmentllm.persistence.native_batch import register
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.planning import stable_id
+from judgmentllm.r_exports import export_rubric_r_csv
+from judgmentllm.results import RubricResult
+from scripts.anthropic_batch_fixture import Service, write_case
 
 DirectRun = tuple[Path, dict[str, Any], dict[str, Any], list[str], dict[str, Any], int]
 
@@ -66,6 +81,276 @@ def prepare_case(
         scope,
         Path(prepared["artifacts"]["manifest"]),
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "capture", "explanations"),
+    [(HAIKU, "minimal", False), (SONNET, "full", True)],
+)
+def test_ordinary_messages_schedule_reopens_the_sealed_plan(
+    tmp_path: Path, model: str, capture: str, explanations: bool
+) -> None:
+    spec = json.loads(write_case(tmp_path, capture=capture).read_bytes())
+    spec["model"] = model
+    spec["prompt"] = {
+        "structured_output": "native",
+        "native_mechanism": MECHANISM,
+        "output_order": "together",
+    }
+    traits = ("02", "01")
+    spec["execution"].update(groups=[traits], explanations=explanations)
+    spec["generation"] = {"max_output_tokens": 2048}
+    service, scope, manifest = prepare_case(tmp_path, spec)
+    store = tmp_path / "store"
+    seal = bytes_digest(manifest.read_bytes())
+    output, denied = tmp_path / "schedule", tmp_path / "denied"
+    output.mkdir()
+    denied.mkdir()
+    service.set(
+        "message_override",
+        json.dumps(
+            {
+                "scores": [
+                    {"trait_id": trait, "category_label": "top"}
+                    | (
+                        {"explanation": "Synthetic result explanation"}
+                        if explanations
+                        else {}
+                    )
+                    for trait in traits
+                ]
+            }
+        ),
+    )
+
+    def audit(*options: str) -> dict[str, Any]:
+        return cli(tmp_path, "results", "provenance", *scope, *options, mode="closed")[
+            "data"
+        ]
+
+    def schedule(
+        report: dict[str, Any],
+        *options: str,
+        code: int = 0,
+    ) -> dict[str, Any]:
+        before, traffic = store_bytes(tmp_path), service.events()
+        envelope = cli(
+            tmp_path,
+            "batch",
+            "rubric-schedule",
+            *scope,
+            "--source-manifest-sha256",
+            seal,
+            "--bundle-id",
+            report["manifest"]["bundle_id"],
+            "--audit-manifest-sha256",
+            bytes_digest(Path(report["manifest_path"]).read_bytes()),
+            "--destination",
+            str(denied if code else output),
+            *options,
+            mode="closed",
+            code=code,
+        )
+        assert (store_bytes(tmp_path), service.events()) == (before, traffic)
+        return envelope
+
+    prepared = audit()
+    ordinary(tmp_path, "batch", "submit", *scope)
+    proof = read_create_proof(tmp_path, scope, seal)
+    zero = audit()
+    collect = (
+        *scope,
+        "--wait",
+        "--publish-settled-cut",
+        "--expected-create-proof-sha256",
+        proof["create_proof_sha256"],
+    )
+    ordinary(tmp_path, "batch", "collect", *collect, "--max-result-rows", "1", code=3)
+    partial = audit()
+    settled = ordinary(tmp_path, "batch", "collect", *collect)["data"]["settled_cut"]
+    final = audit(
+        "--bundle-id",
+        settled["bundle_id"],
+        "--settled-audit-sha256",
+        settled["audit_manifest_sha256"],
+    )
+    Path(spec["input"]).unlink()
+    (tmp_path / "config.json").unlink()
+    original = records(companion(prepared, "members.jsonl"))
+    assert len(original) == 2
+    keys = [entry["custom_id"] for entry in json.loads(service.body())["requests"]]
+    assert keys == [entry["preparation"]["member_key"] for entry in original]
+    expected = [
+        {
+            "item_id": item,
+            "trait_id": trait,
+            "task_id": stable_id("task", "rubric", item, trait),
+            "request_uid": entry["preparation"]["request_uid"],
+            "shard_id": entry["preparation"]["shard_id"],
+            "member_key": key,
+            "score_requested": True,
+            "explanation_requested": explanations,
+        }
+        for item, key, entry in zip(("001", "002"), keys, original, strict=True)
+        for trait in traits
+    ]
+    schedule_paths: set[Path] = set()
+    cuts: tuple[tuple[dict[str, Any], set[str], tuple[str, ...]], ...] = (
+        (zero, {"001", "002"}, ()),
+        (partial, {"001"}, ()),
+        (final, set(), ("--require-settled",)),
+    )
+    for report, missing, options in cuts:
+        result = schedule(report, *options)
+        descriptor = result["data"]
+        assert (result["run_id"], result["run_status"]) == ("001", None)
+        assert (descriptor["rubric_schedule_version"], descriptor["row_schema"]) == (
+            1,
+            "batch-rubric-task-v1",
+        )
+        assert (descriptor["row_count"], descriptor["requested_model"]) == (4, model)
+        assert descriptor["audit"] == {
+            "schema_version": 1,
+            "bundle_id": report["manifest"]["bundle_id"],
+            "manifest_sha256": bytes_digest(Path(report["manifest_path"]).read_bytes()),
+            "cut": report["manifest"]["cut"],
+        }
+        path = Path(result["artifacts"]["rubric_schedule"])
+        schedule_paths.add(path)
+        raw = path.read_bytes()
+        assert descriptor["file"]["sha256"] == bytes_digest(raw)
+        assert descriptor["file"]["byte_length"] == len(raw)
+        assert path.is_relative_to(output) and records(path) == expected
+        by_task = {row["task_id"]: row for row in expected}
+        observed = records(companion(report, "results.jsonl"))
+        for row in observed:
+            assert all(
+                row[field] == by_task[row["task_id"]][field]
+                for field in ("item_id", "trait_id", "request_uid")
+            )
+        assert {
+            row["item_id"]
+            for row in expected
+            if row["task_id"]
+            not in {observed_row["task_id"] for observed_row in observed}
+        } == missing
+        assert len(observed) == 2 * (2 - len(missing))
+    assert len(schedule_paths) == 1
+    schedule(prepared, code=1)
+    schedule(partial, "--require-settled", code=1)
+    for option, pin in (
+        ("--source-manifest-sha256", "0" * 64),
+        ("--bundle-id", "0" * 64),
+        ("--audit-manifest-sha256", settled["audit_manifest_sha256"]),
+    ):
+        schedule(partial, option, pin, code=1)
+
+    if capture == "full":
+        working = tmp_path / "historical"
+        copied = working / "store"
+        shutil.copytree(store, copied)
+        partial_manifest = Path(partial["manifest_path"])
+        copied_manifest = copied / partial_manifest.relative_to(store)
+        before = store_bytes(working)
+        copied_schedule = export_batch_rubric_schedule(
+            "001",
+            store=copied,
+            destination=output,
+            source_manifest_sha256=seal,
+            bundle_id=partial["manifest"]["bundle_id"],
+            audit_manifest_sha256=bytes_digest(copied_manifest.read_bytes()),
+        )
+        assert copied_schedule.file.sha256 == bytes_digest(
+            next(iter(schedule_paths)).read_bytes()
+        )
+        assert store_bytes(working) == before
+
+        # Keep the V3 publication and pins valid while mislinking another member's results.
+        forged = partial | {"manifest_path": str(copied_manifest)}
+        member_rows = records(companion(partial, "members.jsonl"))
+        member_rows[0]["result_ids"] = member_rows[1]["result_ids"]
+        replace_companions(copied, forged, "members", member_rows)
+        before = store_bytes(working)
+        reopened = audit(
+            "--store", str(copied), "--bundle-id", partial["manifest"]["bundle_id"]
+        )
+        assert reopened["manifest_path"] == str(copied_manifest)
+        rejected = schedule(reopened, "--store", str(copied), code=1)
+        assert rejected["error"]["category"] == "execution"
+        assert store_bytes(working) == before
+
+        def reject_inconsistent(
+            bundle: dict[str, Any], replacement: Path | None = None
+        ) -> None:
+            # Anchor the synthetic audit and any replacement companion under their exact digests.
+            run_id = bundle["run_id"]
+            reference = f"batch/audits/{bundle['bundle_id']}.json"
+            with Repository(copied) as repository, repository.transaction():
+                artifacts = ArtifactStore(
+                    repository.run_directory(run_id), create=False
+                )
+                if replacement is not None:
+                    entry = next(
+                        file
+                        for file in bundle["files"]
+                        if file["name"] == replacement.name
+                    )
+                    value = artifacts.put(
+                        replacement.read_bytes(), entry["artifact"]["media_type"]
+                    )
+                    register(repository, run_id, value)
+                    entry["artifact"] = value.model_dump(mode="json")
+                identity = artifacts.put(canonical_bytes(bundle), "application/json")
+                register(repository, run_id, identity)
+                artifacts.reference_path(reference).unlink(missing_ok=True)
+                artifacts.publish_reference(identity, reference)
+            snapshot = store_bytes(working)
+            named = audit("--store", str(copied), "--bundle-id", bundle["bundle_id"])
+            assert (
+                bytes_digest(Path(named["manifest_path"]).read_bytes())
+                == identity.sha256
+            )
+            assert (
+                schedule(named, "--store", str(copied), code=1)["error"]["category"]
+                == "execution"
+            )
+            assert store_bytes(working) == snapshot
+
+        # A valid, differently scored result can keep every original row identity, count and size.
+        changed = records(companion(partial, "results.jsonl"))
+        assert changed[0]["primary_score"] == 7
+        changed[0].update(
+            category_label="001", numeric_category_value=1, primary_score=1
+        )
+        scores = [RubricResult.model_validate(row) for row in changed]
+        for name, write_view in (
+            ("results.jsonl", write_results_jsonl),
+            ("results.csv", export_results_csv),
+            ("results_r.csv", export_rubric_r_csv),
+        ):
+            replacement = working / name
+            assert write_view(replacement, scores) == len(scores)
+            assert replacement.stat().st_size == companion(partial, name).stat().st_size
+            reject_inconsistent(copy.deepcopy(partial["manifest"]), replacement)
+
+        # Both watermarks are authentic, and the donor controls match the fact watermark.
+        for event_report, fact_report in ((partial, zero), (zero, partial)):
+            mixed = copy.deepcopy(event_report["manifest"])
+            fact_bundle = fact_report["manifest"]
+            mixed["cut"]["fact_high_water_mark"] = fact_bundle["cut"][
+                "fact_high_water_mark"
+            ]
+            controls = {
+                f["name"]: f
+                for f in fact_bundle["files"]
+                if f["name"].startswith("controls.")
+            }
+            mixed["files"] = [controls.get(f["name"], f) for f in mixed["files"]]
+            mixed["bundle_id"] = semantic_digest(
+                "native-batch-audit-v1", [mixed["run_id"], mixed["cut"]]
+            )
+            reject_inconsistent(mixed)
+    assert list(denied.iterdir()) == []
 
 
 @pytest.fixture(

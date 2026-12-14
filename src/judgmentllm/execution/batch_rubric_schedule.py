@@ -1,20 +1,26 @@
-"""Project original rubric tasks against a verified OpenAI Responses audit cut."""
+"""Project original rubric tasks against a verified direct Batch audit cut."""
 
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import ExitStack, closing
 from itertools import zip_longest
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import ConfigDict, Field
 
+from judgmentllm.batch_models import AnthropicBatchCreateIdentityV1, BatchMemberV1
 from judgmentllm.execution.batch_crosswalk import BatchCrosswalkAuditV1
 from judgmentllm.execution.batch_exports import (
+    AnthropicBatchJobProvenanceV1,
+    AnthropicBatchMemberProvenanceV1,
+    AnthropicBatchOperationProvenanceV1,
     BatchAuditFileV1,
     BatchAuditReportV2,
+    BatchAuditReportV3,
     BatchMemberProvenanceV1,
     audit_lines,
     export_batch_audit,
+    verify_audit_results,
 )
 from judgmentllm.execution.batch_settled import require_create_at_cut
 from judgmentllm.lifecycle_models import LifecycleError
@@ -32,13 +38,21 @@ from judgmentllm.persistence.models import (
     IntegrityError,
     NotFoundError,
 )
+from judgmentllm.persistence.native_batch import read_registered_metadata
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     _verify_metadata,  # pyright: ignore[reportPrivateUsage]
 )
-from judgmentllm.preparation.manifest import ExecutableRunManifestV13
+from judgmentllm.preparation.batch import (
+    initial_batch_member_ids,
+    iter_verified_batch_shards,
+)
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV13,
+    ExecutableRunManifestV14,
+)
 from judgmentllm.results import RubricResult
 
 
@@ -90,11 +104,268 @@ def require_canonical_rubric_run_directory(root: Path, directory: Path) -> None:
         )
 
 
+_AuditRow = TypeVar("_AuditRow", bound=StrictModel)
+
+
+def _audit_records(
+    directory: Path, file: BatchAuditFileV1, model: type[_AuditRow]
+) -> Generator[_AuditRow]:
+    relative = file.artifact.relative_path
+    assert relative is not None
+    with closing(audit_lines(directory / relative, file)) as lines:
+        for line in lines:
+            yield model.model_validate_json(line)
+
+
+def _require_artifact_at_cut(
+    repository: ReadOnlyRepository, run_id: str, digest: str, event_cut: int
+) -> None:
+    if not repository.connection.execute(
+        "SELECT 1 FROM events WHERE run_id=? AND entity_kind='artifact' "
+        "AND kind='artifact_registered' AND entity_id=? AND event_seq<=?",
+        (run_id, digest, event_cut),
+    ).fetchone():
+        raise IntegrityError(
+            "Anthropic rubric audit artifact was unavailable at the cut"
+        )
+
+
+def _verify_anthropic_cut(
+    repository: ReadOnlyRepository,
+    audit: BatchAuditReportV3,
+    acceptance: AnthropicBatchCreateIdentityV1,
+    audit_sha256: str,
+) -> None:
+    run_id, cut = audit.run_id, audit.manifest.cut
+    event_cut, fact_cut = cut.event_high_water_mark, cut.fact_high_water_mark
+    connection = repository.connection
+    acknowledged = connection.execute(
+        "SELECT min(event_seq) FROM events WHERE run_id=? AND entity_id=? "
+        "AND entity_kind='submission' AND kind='transition' AND new_state='acknowledged'",
+        (run_id, acceptance.submission_id),
+    ).fetchone()[0]
+    if (
+        acknowledged is None
+        or acknowledged > event_cut
+        or not connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND event_seq=?",
+            (run_id, event_cut),
+        ).fetchone()
+        or not connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND entity_kind='run' AND entity_id=? "
+            "AND kind='manifest_sealed' AND event_seq<=?",
+            (run_id, run_id, event_cut),
+        ).fetchone()
+        or not connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND entity_kind='artifact' AND entity_id=? "
+            "AND kind='artifact_registered' AND event_seq>?",
+            (run_id, audit_sha256, event_cut),
+        ).fetchone()
+    ):
+        raise IntegrityError(
+            "Anthropic rubric audit lacks its historical event boundary"
+        )
+
+    receipt = acceptance.create_receipt
+    receipt_digest = bytes_digest(canonical_bytes(receipt))
+    for digest in (cut.source_manifest_sha256, receipt.intent_sha256, receipt_digest):
+        _require_artifact_at_cut(repository, run_id, digest, event_cut)
+
+    # Ordinary facts register their typed evidence in the fact transaction.
+    # Create is the exception: receipt bytes can be committed before job projection.
+    # Use the acknowledged submission event from the transaction that inserted that fact.
+    last_event = last_fact_at_cut = 0
+    for sequence, kind, entity, digest, registered in connection.execute(
+        "SELECT f.fact_seq,f.kind,f.entity_id,f.receipt_sha256,e.event_seq "
+        "FROM batch_facts f LEFT JOIN events e ON e.run_id=f.run_id "
+        "AND e.entity_kind='artifact' AND e.kind='artifact_registered' "
+        "AND e.entity_id=f.receipt_sha256 WHERE f.run_id=? ORDER BY f.fact_seq",
+        (run_id,),
+    ):
+        visible = registered
+        if kind == "operation":
+            if (entity, digest) != (acceptance.submission_id, receipt_digest) or (
+                registered is None or registered > acknowledged
+            ):
+                raise IntegrityError(
+                    "Anthropic rubric audit operation lacks a projection event"
+                )
+            visible = acknowledged
+        if (
+            visible is None
+            or visible <= last_event
+            or (sequence <= fact_cut) != (visible <= event_cut)
+        ):
+            raise IntegrityError("Anthropic rubric audit fact and event cuts differ")
+        if visible <= event_cut:
+            last_fact_at_cut = sequence
+        last_event = visible
+    if last_fact_at_cut != fact_cut:
+        raise IntegrityError("Anthropic rubric audit fact watermark lacks its event")
+
+
+def _anthropic_members(
+    repository: ReadOnlyRepository,
+    manifest: ExecutableRunManifestV14,
+    directory: Path,
+    audit: BatchAuditReportV3,
+    acceptance: AnthropicBatchCreateIdentityV1,
+) -> Generator[BatchMemberV1]:
+    run_id, cut = audit.run_id, audit.manifest.cut
+    files = {file.name: file for file in audit.manifest.files}
+    ((shard, members),) = tuple(
+        iter_verified_batch_shards(repository, manifest, through=0, bounded_reads=True)
+    )
+    connection = repository.connection
+    _require_artifact_at_cut(
+        repository,
+        run_id,
+        bytes_digest(canonical_bytes(shard)),
+        cut.event_high_water_mark,
+    )
+    with closing(
+        _audit_records(directory, files["jobs.jsonl"], AnthropicBatchJobProvenanceV1)
+    ) as jobs:
+        job = next(jobs, None)
+        if (
+            job is None
+            or next(jobs, None) is not None
+            or (
+                job.preparation,
+                job.submission_id,
+                job.remote_id,
+            )
+            != (shard, acceptance.submission_id, acceptance.create_receipt.remote_id)
+        ):
+            raise IntegrityError("Anthropic rubric audit job differs from the original")
+    operation_file = files["operations.jsonl"]
+    with closing(
+        _audit_records(directory, operation_file, AnthropicBatchOperationProvenanceV1)
+    ) as operations:
+        operation = next(operations, None)
+        if (
+            (cut.operation_count, operation_file.rows) != (1, 1)
+            or operation is None
+            or next(operations, None) is not None
+            or operation.receipt != acceptance.create_receipt
+            or bytes_digest(canonical_bytes(operation.intent))
+            != acceptance.create_receipt.intent_sha256
+        ):
+            raise IntegrityError(
+                "Anthropic rubric audit create differs from the original"
+            )
+
+    receipts = results = 0
+    with closing(
+        _audit_records(
+            directory, files["members.jsonl"], AnthropicBatchMemberProvenanceV1
+        )
+    ) as links:
+        for member, link in zip_longest(members, links):
+            if member is None or link is None or link.preparation != member:
+                raise IntegrityError(
+                    "Anthropic rubric audit members differ from preparation"
+                )
+            _require_artifact_at_cut(
+                repository,
+                run_id,
+                bytes_digest(canonical_bytes(member)),
+                cut.event_high_water_mark,
+            )
+            evidence = link.evidence
+            bridge = connection.execute(
+                "SELECT b.submission_id,b.shard_id,b.member_key,b.observation_id,b.receipt_sha256 "
+                "FROM batch_member_receipts b WHERE b.run_id=? AND b.attempt_id=? AND EXISTS ("
+                "SELECT 1 FROM events e WHERE e.run_id=b.run_id AND e.entity_kind='observation' "
+                "AND e.kind='observation_recorded' AND e.entity_id=b.observation_id AND e.event_seq<=?)",
+                (run_id, member.attempt_id, cut.event_high_water_mark),
+            ).fetchone()
+            if (bridge is None) != (evidence is None):
+                raise IntegrityError(
+                    "Anthropic rubric audit receipt differs from the cut"
+                )
+            observation_id = None
+            if evidence is not None:
+                assert bridge is not None
+                observation_id = evidence.identity.observation_id
+                raw = canonical_bytes(evidence)
+                digest = bytes_digest(raw)
+                _require_artifact_at_cut(
+                    repository, run_id, digest, cut.event_high_water_mark
+                )
+                if (
+                    tuple(bridge)
+                    != (
+                        acceptance.submission_id,
+                        member.shard_id,
+                        member.member_key,
+                        observation_id,
+                        digest,
+                    )
+                    or (
+                        evidence.identity.run_id,
+                        evidence.identity.request_uid,
+                        evidence.identity.attempt_id,
+                        evidence.identity.submission_id,
+                        evidence.member_key,
+                    )
+                    != (
+                        run_id,
+                        member.request_uid,
+                        member.attempt_id,
+                        acceptance.submission_id,
+                        member.member_key,
+                    )
+                    or read_registered_metadata(repository, run_id, digest) != raw
+                ):
+                    raise IntegrityError(
+                        "Anthropic rubric audit receipt differs from its member"
+                    )
+                receipts += 1
+            result_ids = (
+                row[0]
+                for row in connection.execute(
+                    "SELECT r.result_seq FROM results r JOIN attempt_tasks t "
+                    "ON t.run_id=r.run_id AND t.attempt_id=r.attempt_id AND t.task_id=r.task_id "
+                    "WHERE r.run_id=? AND r.attempt_id=? AND r.request_uid=? AND r.observation_id=? "
+                    "AND r.result_seq<=? ORDER BY r.result_seq",
+                    (
+                        run_id,
+                        member.attempt_id,
+                        member.request_uid,
+                        observation_id,
+                        cut.result_high_water_mark,
+                    ),
+                )
+            )
+            if tuple(result_ids) != link.result_ids:
+                raise IntegrityError(
+                    "Anthropic rubric audit member results differ from the cut"
+                )
+            results += len(link.result_ids)
+            yield member
+
+    result_count, last_result = connection.execute(
+        "SELECT count(*),coalesce(max(r.result_seq),0) FROM results r "
+        "WHERE r.run_id=? AND EXISTS (SELECT 1 FROM events e WHERE e.run_id=r.run_id "
+        "AND e.entity_kind='result' AND e.entity_id=CAST(r.result_seq AS TEXT) "
+        "AND e.kind='result_recorded' AND e.event_seq<=?)",
+        (run_id, cut.event_high_water_mark),
+    ).fetchone()
+    if (receipts, results, cut.result_high_water_mark) != (
+        cut.member_receipt_count,
+        result_count,
+        last_result,
+    ) or results != files["results.jsonl"].rows:
+        raise IntegrityError(
+            "Anthropic rubric audit membership counts differ from the cut"
+        )
+
+
 def _planned_rows(
     repository: ReadOnlyRepository,
-    manifest: ExecutableRunManifestV13,
-    directory: Path,
-    member_file: BatchAuditFileV1,
+    manifest: ExecutableRunManifestV13 | ExecutableRunManifestV14,
+    members: Iterator[BatchMemberV1],
 ) -> Generator[BatchRubricTaskV1, None, None]:
     run_id = manifest.run_id
     groups = manifest.trait_groups
@@ -112,48 +383,69 @@ def _planned_rows(
         for essay in repository.iter_input_records(run_id, "response")
         for group in groups
     )
-    relative = member_file.artifact.relative_path
-    assert relative is not None
     ordinal = 0
-    with closing(audit_lines(directory / relative, member_file)) as lines:
-        for position, (planned, line) in enumerate(zip_longest(expected, lines)):
-            if planned is None or line is None:
-                raise IntegrityError("rubric Batch members differ from the sealed plan")
-            item_id, group = planned
-            member = BatchMemberProvenanceV1.model_validate_json(line).preparation
-            task_ids = tuple(
-                stable_id("task", "rubric", item_id, trait_id) for trait_id in group
-            )
+    for position, (planned, member) in enumerate(zip_longest(expected, members)):
+        if planned is None or member is None:
+            raise IntegrityError("rubric Batch members differ from the sealed plan")
+        item_id, group = planned
+        task_ids = tuple(
+            stable_id("task", "rubric", item_id, trait_id) for trait_id in group
+        )
+        if isinstance(manifest, ExecutableRunManifestV14):
+            request = repository.get_request(run_id, member.request_uid)
+            attempt = repository.get_attempt(run_id, member.attempt_id)
             if (
-                member.position != position
-                or member.membership_sha256
-                != semantic_digest("attempt-membership", list(task_ids))
-                or repository.request_task_ids(run_id, member.request_uid) != task_ids
-                or repository.attempt_task_ids(run_id, member.attempt_id) != task_ids
+                (member.attempt_id, member.member_key)
+                != initial_batch_member_ids(run_id, member.request_uid)
+                or member.parent_receipt_sha256 is not None
+                or (request.scheduling_ordinal, request.dependency_sha256)
+                != (position, member.dependency_sha256)
+                or (
+                    attempt.request_uid,
+                    attempt.attempt_number,
+                    attempt.authorization_id,
+                )
+                != (member.request_uid, 1, None)
+                or (
+                    attempt.prompt_sha256,
+                    attempt.payload_sha256,
+                    attempt.membership_sha256,
+                )
+                != (
+                    member.prompt.sha256,
+                    member.payload.sha256,
+                    member.membership_sha256,
+                )
             ):
                 raise IntegrityError(
-                    "rubric Batch member differs from its planned tasks"
+                    "Anthropic rubric member differs from its original attempt"
                 )
-            for task_id, trait_id in zip(task_ids, group, strict=True):
-                task = repository.get_task(run_id, task_id)
-                if (task.item_id, task.trait_id, task.scheduling_ordinal) != (
-                    item_id,
-                    trait_id,
-                    ordinal,
-                ):
-                    raise IntegrityError(
-                        "rubric Batch task differs from the sealed plan"
-                    )
-                ordinal += 1
-                yield BatchRubricTaskV1(
-                    task_id=task_id,
-                    item_id=item_id,
-                    trait_id=trait_id,
-                    request_uid=member.request_uid,
-                    shard_id=member.shard_id,
-                    member_key=member.member_key,
-                    explanation_requested=manifest.execution.explanations,
-                )
+        if (
+            member.position != position
+            or member.membership_sha256
+            != semantic_digest("attempt-membership", list(task_ids))
+            or repository.request_task_ids(run_id, member.request_uid) != task_ids
+            or repository.attempt_task_ids(run_id, member.attempt_id) != task_ids
+        ):
+            raise IntegrityError("rubric Batch member differs from its planned tasks")
+        for task_id, trait_id in zip(task_ids, group, strict=True):
+            task = repository.get_task(run_id, task_id)
+            if (task.item_id, task.trait_id, task.scheduling_ordinal) != (
+                item_id,
+                trait_id,
+                ordinal,
+            ):
+                raise IntegrityError("rubric Batch task differs from the sealed plan")
+            ordinal += 1
+            yield BatchRubricTaskV1(
+                task_id=task_id,
+                item_id=item_id,
+                trait_id=trait_id,
+                request_uid=member.request_uid,
+                shard_id=member.shard_id,
+                member_key=member.member_key,
+                explanation_requested=manifest.execution.explanations,
+            )
     if repository.connection.execute(
         "SELECT 1 FROM tasks WHERE run_id=? AND scheduling_ordinal>=? "
         "UNION ALL SELECT 1 FROM requests WHERE run_id=? AND scheduling_ordinal>=? "
@@ -164,7 +456,9 @@ def _planned_rows(
 
 
 def _verify_result_links(
-    repository: ReadOnlyRepository, directory: Path, audit: BatchAuditReportV2
+    repository: ReadOnlyRepository,
+    directory: Path,
+    audit: BatchAuditReportV2 | BatchAuditReportV3,
 ) -> None:
     cut, run_id = audit.manifest.cut, audit.run_id
     file = next(file for file in audit.manifest.files if file.name == "results.jsonl")
@@ -228,18 +522,32 @@ def write_batch_rubric_schedule(
             manifest = _load_manifest(
                 repository, run_id, unsealed=False, registered_manifest=True
             )
-            if not isinstance(manifest, ExecutableRunManifestV13) or (
-                not _has_direct_sender(repository, run_id)
+            if (
+                not isinstance(
+                    manifest, ExecutableRunManifestV13 | ExecutableRunManifestV14
+                )
+                or manifest.task_kind != "rubric"
+                or isinstance(manifest, ExecutableRunManifestV13)
+                and not _has_direct_sender(repository, run_id)
             ):
                 raise LifecycleError(
                     "unsupported_capability",
-                    "rubric schedule requires an accepted ordinary OpenAI Responses Batch",
+                    "rubric schedule requires ordinary direct OpenAI Responses or Anthropic Messages Batch",
                 )
             if repository.get_run(run_id).manifest_sha256 != source_manifest_sha256:
                 raise IntegrityError("rubric Batch preparation differs from its pin")
-            proof = read_ordinary_direct_create_proof(
-                repository, run_id, source_manifest_sha256, None, bounded_reads=True
-            )
+            if isinstance(manifest, ExecutableRunManifestV14):
+                from judgmentllm.execution.anthropic_batch import (
+                    read_ordinary_create_proof,
+                )
+
+                proof = read_ordinary_create_proof(
+                    repository, run_id, source_manifest_sha256, None
+                )
+            else:
+                proof = read_ordinary_direct_create_proof(
+                    repository, run_id, source_manifest_sha256, None, bounded_reads=True
+                )
             if proof.state != "accepted" or proof.acceptance is None:
                 raise IntegrityError("rubric Batch lacks its original create receipt")
             audit = export_batch_audit(
@@ -249,7 +557,7 @@ def write_batch_rubric_schedule(
                 scratch_directory=scratch_directory,
                 settled_audit_sha256=audit_manifest_sha256 if require_settled else None,
             )
-            if not isinstance(audit, BatchAuditReportV2) or (
+            if not isinstance(audit, BatchAuditReportV2 | BatchAuditReportV3) or (
                 audit.manifest.cut.source_manifest_sha256 != source_manifest_sha256
                 or bytes_digest(canonical_bytes(audit.manifest))
                 != audit_manifest_sha256
@@ -277,14 +585,46 @@ def write_batch_rubric_schedule(
                 )
             _verify_result_links(repository, directory, audit)
             require_canonical_rubric_run_directory(root, directory)
-            planned = _planned_rows(repository, manifest, directory, member_file)
-            with closing(planned):
-                staged = staging.enter_context(
-                    output.staged_stream(
-                        (canonical_bytes(row) + b"\n" for row in planned),
-                        "application/x-ndjson",
+            with ExitStack() as reading:
+                if isinstance(manifest, ExecutableRunManifestV14):
+                    if not isinstance(audit, BatchAuditReportV3) or not isinstance(
+                        acceptance, AnthropicBatchCreateIdentityV1
+                    ):
+                        raise IntegrityError(
+                            "rubric Batch audit differs from its provider"
+                        )
+                    _verify_anthropic_cut(
+                        repository, audit, acceptance, audit_manifest_sha256
                     )
-                )
+                    verify_audit_results(
+                        repository,
+                        audit.manifest,
+                        manifest.task_kind,
+                        scratch_directory=scratch_directory,
+                    )
+                    members = reading.enter_context(
+                        closing(
+                            _anthropic_members(
+                                repository, manifest, directory, audit, acceptance
+                            )
+                        )
+                    )
+                else:
+                    records = reading.enter_context(
+                        closing(
+                            _audit_records(
+                                directory, member_file, BatchMemberProvenanceV1
+                            )
+                        )
+                    )
+                    members = (link.preparation for link in records)
+                with closing(_planned_rows(repository, manifest, members)) as planned:
+                    staged = staging.enter_context(
+                        output.staged_stream(
+                            (canonical_bytes(row) + b"\n" for row in planned),
+                            "application/x-ndjson",
+                        )
+                    )
         identity = staged.identity
         assert identity.relative_path is not None
         report = BatchRubricScheduleV1(

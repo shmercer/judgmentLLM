@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import csv
-import tempfile
 from collections.abc import Iterator
 from contextlib import closing
-from hashlib import file_digest
 from itertools import zip_longest
 from pathlib import Path
 from typing import TypeVar
@@ -27,9 +25,9 @@ from judgmentllm.execution.batch_exports import (
     OpenAIBatchControlProvenanceV1,
     OpenAIBatchJobProvenanceV1,
     audit_lines,
-    write_audit_results,
+    verify_audit_results,
 )
-from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -510,23 +508,6 @@ def verify_named_openai(
 
     _verify_openai_audit_controls(repository, store, bundle, paths)
     _verify_openai_audit_operations(repository, store, bundle, paths)
-    # The normalized views use the same streaming serializers as publication.
-    # Stage one expected file at a time outside the original run store.
-    with tempfile.TemporaryDirectory(
-        prefix="judgmentllm-audit-", dir=scratch_directory
-    ) as temporary:
-        for file in bundle.files:
-            if file.name.startswith("results"):
-                path = Path(temporary) / file.name
-                count = write_audit_results(
-                    repository, run_id, cut, manifest.task_kind, path
-                )
-                with open_regular_file(
-                    path, byte_length=file.artifact.byte_length
-                ) as stream:
-                    digest = file_digest(stream, "sha256").hexdigest()
-                if (count, digest) != (file.rows, file.artifact.sha256):
-                    raise IntegrityError(
-                        "OpenAI Batch audit results differ from the cut"
-                    )
-                path.unlink()
+    verify_audit_results(
+        repository, bundle, manifest.task_kind, scratch_directory=scratch_directory
+    )
