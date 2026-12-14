@@ -22,6 +22,7 @@ from judgmentllm.cli_controls import (
 )
 from judgmentllm.config import load_run_spec
 from judgmentllm.gemini_batch_models import GEMINI_BATCH_CREDENTIAL_SELECTOR
+from judgmentllm.gemini_batch_preflight import verify_gemini_batch_preparation
 from judgmentllm.lifecycle_models import LifecycleError, RetrySelection
 from judgmentllm.models import StrictModel
 from judgmentllm.native_batch import (
@@ -57,6 +58,24 @@ def register_commands(app: typer.Typer) -> None:
         cls=LifecycleGroup, help="Offline native batch preparation and durable control."
     )
     app.add_typer(group, name="batch")
+
+    @group.command("verify-gemini-preparation")
+    def verify_gemini_preparation(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option("--store")],
+        config: Annotated[Path, typer.Option("--config")],
+        manifest_sha256: Annotated[
+            str, typer.Option(help="Exact V16 preparation seal.")
+        ],
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Verify the original configured Gemini Batch preparation offline."""
+        perform(
+            lambda: verify_gemini_batch_preparation(
+                run, store=store, config=config, manifest_sha256=manifest_sha256
+            ),
+            inspect_on_error=False,
+        )
 
     @group.command("create-proof")
     def create_proof(

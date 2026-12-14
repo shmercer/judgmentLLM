@@ -1962,6 +1962,35 @@ choice and inspect original and presented order with `batch crosswalk`.
 Comparative seals use the configured-credential route for eligible one-job runs.
 [Native comparative contract](native-batch.md#native-comparative-preparation)
 
+### Verify the original Gemini preparation before a submit claim
+
+```console
+judgmentllm batch verify-gemini-preparation --run ID --store STORE --config FILE --manifest-sha256 SHA256 --json
+```
+
+Pass the saved run ID, explicit store, original staged configuration file and
+exact `data.source_manifest_sha256` from preparation. This command verifies a
+file-backed, native JSON Schema V16 seal with one original job. It reopens the
+configuration, checks original file content and generation, verifies retained
+copies in full capture, and verifies the committed Batch index. The proof
+checks that the verified originals, retained objects, manifest and registry
+remain stable through a common point in the check. A detected change causes
+the check to fail.
+
+For rubricLLM and pairwiseLLM, require exit 0, envelope `schema_version: 1`,
+`command: "batch verify-gemini-preparation"`, `status: "ok"`, and an exact string
+match for `run_id`. Require `data.preparation_proof_version: 1` and match
+`data.store`, `data.config`, and `data.source_manifest_sha256` to the resolved
+store and configuration paths and the saved seal. `run_status` and `error` are
+null and `artifacts` is empty. On any failure, including an unavailable registry
+snapshot, resolve the local problem before creating the permanent submit claim.
+
+The check uses a file-preserving registry snapshot and leaves store files and
+SQLite sidecars untouched. It reads no credentials and performs no provider
+operations. Success is a point-in-time preparation check. Submit still
+revalidates the inputs under its executor owner and applies its credential,
+dispatch and recovery rules. Keep the permanent claim after invoking submit.
+
 ### Submit and recover with a configured Gemini credential
 
 For native JSON Schema rubric and forced-choice comparative runs that seal
