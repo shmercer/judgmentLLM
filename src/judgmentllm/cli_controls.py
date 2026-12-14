@@ -141,6 +141,7 @@ def _command_name(args: Sequence[str]) -> str:
             "crosswalk",
             "result-cut",
             "rubric-schedule",
+            "retry",
             "create-proof",
             "approve-anthropic-submit",
             "approve-gemini-submit",

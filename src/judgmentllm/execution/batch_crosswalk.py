@@ -44,6 +44,7 @@ from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.batch_crosswalk import iter_batch_crosswalk
 from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
     NativeBatchManifest,
@@ -241,12 +242,18 @@ def _batch_crosswalk(
                 files = {file.name: file for file in bundle.files}
                 shard_count = files["jobs.jsonl"].rows
                 member_file = files["members.jsonl"]
-                if (
-                    shard_count < manifest.batch_shard_count
-                    or member_file.rows
-                    != manifest.batch_member_count
+                minimum_members = (
+                    manifest.batch_member_count
                     + shard_count
                     - manifest.batch_shard_count
+                )
+                if (
+                    shard_count < manifest.batch_shard_count
+                    or member_file.rows < minimum_members
+                    or (
+                        not isinstance(manifest, ExecutableRunManifestV13)
+                        and member_file.rows != minimum_members
+                    )
                 ):
                     raise IntegrityError(
                         "Batch crosswalk audit membership count differs"

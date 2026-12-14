@@ -1790,6 +1790,48 @@ outcome before proof admission may omit the echo. Continue to select
 result cuts with `results provenance --bundle-id`.
 [Proof fields and commitment](data-contracts.md#original-openai-batch-create-proof-v1)
 
+## Retry eligible OpenAI Responses Batch failures
+
+Collect the original ordinary single-job Responses run to a settled cut and
+save the bundle ID from `results provenance`. Inspect or explicitly retry
+using the same store and run ID.
+
+```console
+judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --inspect --json
+judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --retry-id RETRY_ID --json
+judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --retry-id RETRY_ID --request-uid REQUEST_UID --json
+```
+
+Inspection returns `data.requests` with stable original request, attempt,
+member and task identities and per-request reasons. `verified_expiration`
+identifies an eligible physical request. Dispatch rechecks eligibility against
+the audit and current local evidence. Repeat `--request-uid` for a subset,
+or omit it to select every eligible request. Use the original credential.
+Supply `--config` with the original settings when needed to reopen a
+minimal-capture run. Optional `--progress-jsonl` emits up to two redacted
+progress records on stderr. The version-1 envelope remains one line on stdout.
+
+Exit 0 means the retry job has a verified accepted create receipt in
+`data.create_receipt`. Save that receipt, `data.retry_id`,
+`data.retry_shard_id`, `data.bundle_id`, `data.audit_manifest_sha256` and
+`data.source_manifest_sha256`. `eligible_requests` counts all eligible
+original requests at authorization. `selected_requests` counts its frozen
+subset. `retried_requests` counts selected requests in the accepted job.
+`successful_requests` counts selected requests whose new attempts are
+complete for every logical task. `remaining_failed_requests` counts the
+rest of that subset, including requests still awaiting results.
+
+Exit 3 indicates partial completion. Repeat the exact command with the same
+retry ID and selection to recover the existing intent, upload or create.
+An unresolved acknowledgment does not authorize a new POST. Exit 2 with
+`retry_account_unverified` requires the original configured credential.
+After acceptance, use ordinary collection or resume, then publish a new
+provenance bundle for the combined attempts. Replay the same retry command
+to read the saved receipt and refreshed subset counts. The Python functions
+are `native_batch.inspect_openai_batch_retry`,
+`native_batch.retry_openai_batch` and `native_batch.aretry_openai_batch`.
+[Eligibility and transport contract](native-batch.md#explicit-eligible-failure-retry-for-ordinary-responses-batch)
+
 ## Settled direct rubric Batch audit
 
 Use `batch collect --publish-settled-cut --expected-create-proof-sha256 SHA256`

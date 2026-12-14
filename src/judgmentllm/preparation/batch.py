@@ -585,6 +585,16 @@ def iter_verified_batch_shards(
         + max(0, through + 1 - manifest.batch_shard_count)
         - 1
     )
+    if (
+        isinstance(manifest, ExecutableRunManifestV13)
+        and through is not None
+        and through >= manifest.batch_shard_count
+    ):
+        member_end = repository.connection.execute(
+            "SELECT max(m.position) FROM batch_prepared_members m JOIN batch_preparations p "
+            "ON p.run_id=m.run_id AND p.shard_id=m.shard_id WHERE p.run_id=? AND p.ordinal<=?",
+            (run_id, through),
+        ).fetchone()[0]
     members = rows(
         repository,
         "batch_prepared_members",
@@ -619,7 +629,10 @@ def iter_verified_batch_shards(
             index.update(canonical_bytes(shard) + b"\n")
             initial_shards += 1
             initial_members += shard.member_count
-        elif isinstance(manifest, ExecutableRunManifestV15) or shard.member_count != 1:
+        elif isinstance(manifest, ExecutableRunManifestV15) or (
+            not isinstance(manifest, ExecutableRunManifestV13)
+            and shard.member_count != 1
+        ):
             raise IntegrityError("Batch contains an unexpected child shard")
         group = tuple(islice(members, shard.member_count))
         registered = repository.connection.execute(
@@ -647,6 +660,14 @@ def iter_verified_batch_shards(
             ):
                 raise IntegrityError("Batch member position differs from preparation")
             position += 1
+        if not initial and isinstance(manifest, ExecutableRunManifestV13):
+            from judgmentllm.execution._openai_batch_retry_dispatch import (
+                has_legacy_retry_authorization,
+                verify_retry_members,
+            )
+
+            if not has_legacy_retry_authorization(repository, manifest, shard, group):
+                verify_retry_members(repository, manifest, shard, group)
         yield shard, group
     if next(members, None) is not None or (
         initial_shards,
@@ -868,6 +889,21 @@ def verify_child_shard(
     from judgmentllm.execution.retry import subset_dependency
 
     members = tuple(members_for(prepared, shard.shard_id))
+    if isinstance(manifest, ExecutableRunManifestV13):
+        from judgmentllm.execution._openai_batch_retry_dispatch import (
+            has_legacy_retry_authorization,
+            verify_retry_members,
+        )
+
+        if not has_legacy_retry_authorization(
+            prepared.repository, manifest, shard, members
+        ):
+            verify_retry_members(prepared.repository, manifest, shard, members)
+            for member in members:
+                prepared.store.verify(member.prompt)
+                prepared.store.verify(member.payload)
+            prepared.store.verify(shard.input)
+            return
     if shard.member_count != 1 or len(members) != 1:
         raise IntegrityError("retry shard must bind its one authorized attempt")
     member = members[0]

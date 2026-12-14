@@ -1103,6 +1103,29 @@ echo before attaching a locally saved receipt to a collection outcome.
 Named V2 audit verification selects a result cut.
 [Original OpenAI create proof](cli-spec.md#original-openai-batch-create-proof)
 
+### Retry eligible OpenAI Responses Batch requests
+
+Keep the store, run, original manifest seal and the original settled audit
+bundle. Use `batch retry --inspect --json` to read eligibility. Keep
+`request_uid`, `task_ids`, `original_attempt_id` and `member_key` as
+character values. Record one retry ID before invoking the same command with
+`--retry-id` and either repeated `--request-uid` or no selection. On exit
+3, retain the same retry ID, original bundle and selection for reconciliation.
+Exit 2 with `retry_account_unverified` requires the original credential.
+Save the new accepted create receipt separately from the original receipt
+and use ordinary collection on the same run.
+[Installed retry command](cli-spec.md#retry-eligible-openai-responses-batch-failures)
+
+Read a newly published named V2 bundle to get both scientific attempts.
+Join results by run and attempt ID. Join retry members to the original
+physical request by `request_uid` and preserve `parent_receipt_sha256`.
+The comparative file crosswalk retains both attempts with the same pair
+and presentation order. Count provider-reported usage once per
+`evidence.identity.observation_id` in `members.jsonl`. Keep unavailable
+usage and cost as missing values. Derive the analysis dataset using an
+explicit outcome and attempt policy. The original named audit remains
+available to reconstruct the pre-retry results.
+
 ## M5 PR4 Anthropic Batch acceptance
 
 The existing seventh installed gate also exercises a full-capture grouped

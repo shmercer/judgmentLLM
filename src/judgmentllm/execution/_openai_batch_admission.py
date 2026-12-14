@@ -270,7 +270,7 @@ def _verified_direct_shard(
     bounded_reads: bool = False,
 ) -> OpenAIBatchShardV1:
     verified = iter_verified_batch_shards(
-        repository, manifest, bounded_reads=bounded_reads
+        repository, manifest, through=0, bounded_reads=bounded_reads
     )
     first = next(verified, None)
     if first is None or next(verified, None) is not None:
@@ -542,7 +542,8 @@ def _read_original_create_receipt(
             row is None
             or row[0] != canonical_bytes(create).decode()
             or repository.connection.execute(
-                "SELECT count(*) FROM submissions WHERE run_id=?", (run_id,)
+                "SELECT count(*) FROM submissions WHERE run_id=? AND batch_uid=?",
+                (run_id, shard.shard_id),
             ).fetchone()[0]
             != 1
         ):
@@ -608,10 +609,15 @@ def _require_single_fact(
         raise IntegrityError("OpenAI Batch has conflicting journal facts")
 
 
-def _operation_rows(repository: Repository, run_id: str) -> list[tuple[str, str]]:
+def _operation_rows(
+    repository: Repository, run_id: str, *, original_shard: str | None = None
+) -> list[tuple[str, str]]:
     return repository.connection.execute(
-        "SELECT record_json,intent_sha256 FROM batch_operations WHERE run_id=? ORDER BY rowid LIMIT 3",
-        (run_id,),
+        "SELECT record_json,intent_sha256 FROM batch_operations o WHERE run_id=? "
+        "AND (? IS NULL OR shard_id=? OR NOT EXISTS (SELECT 1 FROM batch_preparations p "
+        "WHERE p.run_id=o.run_id AND p.shard_id=o.shard_id AND p.ordinal>0)) "
+        "ORDER BY rowid LIMIT 3",
+        (run_id, original_shard, original_shard),
     ).fetchall()
 
 
@@ -748,7 +754,7 @@ def read_ordinary_direct_create_proof(
             _direct_store_identity(repository),
             bounded_reads=bounded_reads,
         )
-        operations = _operation_rows(repository, run_id)
+        operations = _operation_rows(repository, run_id, original_shard=shard.shard_id)
         intents = _sender_intents(
             repository,
             seal,
@@ -784,6 +790,13 @@ def read_ordinary_direct_create_proof(
     )
 
 
+def _retry_account_error() -> LifecycleError:
+    return LifecycleError(
+        "retry_account_unverified",
+        "OpenAI Batch retry requires its original credential",
+    )
+
+
 async def control_ordinary_responses(
     session: OpenAIBatchSession,
     *,
@@ -793,6 +806,7 @@ async def control_ordinary_responses(
     limits: BatchSubmitLimitsV1 | None,
     direct: bool,
     expected_create_proof_sha256: str | None = None,
+    retrying: bool = False,
 ) -> BatchOperationReceiptV1 | None:
     """Admit an initial explicit send, or verify the original job for recovery."""
     repository, run_id = session.repository, session.run_id
@@ -833,7 +847,9 @@ async def control_ordinary_responses(
         identity = _direct_store_identity(repository)
     else:
         shards = tuple(
-            rows(repository, "batch_preparations", run_id, OpenAIBatchShardV1)
+            rows(
+                repository, "batch_preparations", run_id, OpenAIBatchShardV1, through=0
+            )
         )
         if len(shards) != 1 or shards[0].context != manifest.batch_context:
             raise IntegrityError(f"{label} shard differs from its seal")
@@ -847,7 +863,7 @@ async def control_ordinary_responses(
         return None
     sender_entity = DIRECT_SENDER if direct else COMPARATIVE_SENDER
     sender = _ordinary_sender(repository, run_id, identity)
-    operations = _operation_rows(repository, run_id)
+    operations = _operation_rows(repository, run_id, original_shard=shard.shard_id)
 
     def key_mac(key: str, nonce: str) -> str:
         return hmac.digest(
@@ -937,7 +953,7 @@ async def control_ordinary_responses(
         session.write_fact("cursor", sender_entity, sender)
         session.ordinary_can_send = True
         await session.submit_shard(shard, payload)
-        operations = _operation_rows(repository, run_id)
+        operations = _operation_rows(repository, run_id, original_shard=shard.shard_id)
 
     if direct and sender is None:
         raise IntegrityError(f"{label} lacks its original sender")
@@ -966,8 +982,13 @@ async def control_ordinary_responses(
     if receipt is not None and not submitting:
         assert sender is not None
         session.budget.remaining()
-        key = _resolve_credentials("openai")._api_key()
+        credentials = _resolve_credentials("openai")
+        if retrying and credentials.status != "configured":
+            raise _retry_account_error()
+        key = credentials._api_key()
         if not hmac.compare_digest(sender.key_mac, key_mac(key, sender.nonce)):
+            if retrying:
+                raise _retry_account_error()
             raise LifecycleError(
                 "validation",
                 f"{label} requires its original credential",

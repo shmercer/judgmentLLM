@@ -317,7 +317,7 @@ class Service:
                     "data": [
                         json.loads(r[0]) for r in db.execute("SELECT body FROM jobs")
                     ],
-                    "has_more": False,
+                    "has_more": self.get("incomplete_batch_listing", False),
                     "object": "list",
                 }
         elif path == "/v1/files":
@@ -767,10 +767,39 @@ def main() -> None:
                     session: OpenAIBatchSession, stage: str, identity: str
                 ) -> None:
                     cut = os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT", "")
-                    if stage == cut or (
-                        cut == "create_receipt"
-                        and stage == "after_batch_operation_receipt"
-                        and ("POST", "/v1/batches") in service.events()
+                    if (
+                        cut == "rotate_retry_credential"
+                        and stage == "after_openai_retry_attempts"
+                    ):
+                        os.environ["OPENAI_API_KEY"] = "synthetic-replacement-key"
+                    if (
+                        cut == "dispute_at_retry_forward"
+                        and stage == "before_batch_forward"
+                    ):
+                        from judgmentllm.batch_models import BatchDiagnosticV1
+
+                        selected = service.get("disputed_original_member")
+                        session.write_fact(
+                            "conflict",
+                            selected,
+                            BatchDiagnosticV1(code="conflicting_member"),
+                        )
+                    if (
+                        stage == cut
+                        or (
+                            cut == "create_receipt"
+                            and stage == "after_batch_operation_receipt"
+                            and ("POST", "/v1/batches") in service.events()
+                        )
+                        or (
+                            cut in ("upload-receipt", "create-receipt")
+                            and stage == "after_batch_operation_receipt"
+                            and sum(
+                                event == ("POST", "/v1/batches")
+                                for event in service.events()
+                            )
+                            == (2 if cut == "create-receipt" else 1)
+                        )
                     ):
                         os._exit(77)
                     checkpoint(session, stage, identity)
