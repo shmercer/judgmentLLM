@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import socket
+from collections.abc import Hashable, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import pytest
 from fixture_artifacts import snapshot
@@ -19,20 +21,36 @@ from judgmentllm import (
     resume_batch,
     submit_batch,
 )
-from judgmentllm.batch_models import BatchStopV1
+from judgmentllm.batch_models import (
+    BatchMemberReceiptV1,
+    BatchStopV1,
+    OpenAIBatchAdmissionV1,
+)
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution import _openai_batch_failure, openai_batch_audit
-from judgmentllm.execution.batch_exports import export_batch_audit
+from judgmentllm.execution.batch_exports import (
+    BatchAuditManifestV2,
+    BatchAuditReportV1,
+    export_batch_audit,
+)
 from judgmentllm.execution.openai_batch import OpenAIBatchSession
 from judgmentllm.execution.openai_batch_retry import (
+    OpenAIBatchRetryRequest,
+    OpenAIBatchRetrySelection,
     select_openai_batch_retry_candidates,
 )
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.native_batch import read_reference, record_stop, stopped
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.planning import stable_id
+from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 from judgmentllm.providers import openai_batch
+from judgmentllm.providers.openai_batch_response import OpenAIBatchFailureCategory
+
+if TYPE_CHECKING:
+    from scripts.openai_batch_fixture import Service as SyntheticService
 
 
 def error_row(member: str, code: str) -> bytes:
@@ -93,7 +111,11 @@ def test_select_original_grouped_requests_once(
 
     bind_initial = _openai_batch_failure.bind_initial
 
-    def bind_except_historical(repository, receipt, category):
+    def bind_except_historical(
+        repository: Repository,
+        receipt: BatchMemberReceiptV1,
+        category: OpenAIBatchFailureCategory,
+    ) -> None:
         # Simulate a receipt committed before the classification feature.
         if receipt.member_key != historical:
             bind_initial(repository, receipt, category)
@@ -115,19 +137,36 @@ def test_select_original_grouped_requests_once(
     calls = 0
     verify_named = openai_batch_audit.verify_named_openai
 
-    def verify_once(*args, **kwargs):
+    def verify_once(
+        repository: Repository,
+        store: ArtifactStore,
+        manifest: ExecutableRunManifestV13,
+        bundle: BatchAuditManifestV2,
+        paths: dict[str, Path],
+        *,
+        scratch_directory: Path | None = None,
+    ) -> None:
         nonlocal calls
         calls += 1
-        return verify_named(*args, **kwargs)
+        verify_named(
+            repository,
+            store,
+            manifest,
+            bundle,
+            paths,
+            scratch_directory=scratch_directory,
+        )
 
-    def forbidden(*_args, **_kwargs):
+    def forbidden(*_args: object, **_kwargs: object) -> NoReturn:
         pytest.fail(
             "Selection attempted credentials, I/O to the provider, or registry writes"
         )
 
     monkeypatch.setattr(openai_batch_audit, "verify_named_openai", verify_once)
 
-    def select(report, request_uids=None):
+    def select(
+        report: BatchAuditReportV1, request_uids: Sequence[str] | None = None
+    ) -> OpenAIBatchRetrySelection:
         previous = calls
         before, network = snapshot(store), service.events()
         with monkeypatch.context() as patch:
@@ -175,7 +214,11 @@ def test_select_original_grouped_requests_once(
     assert partial_rows[expired].reason == "original_job_or_sources_unverified"
     chosen = select(settled, [by_key[success].request_uid, by_key[expired].request_uid])
     assert chosen.candidates == (by_key[expired],)
-    assert set(chosen.requests) == {by_key[success], by_key[expired]}
+    # Pydantic supplies the hash for frozen evidence models at runtime.
+    assert set(chosen.requests) == {
+        cast(Hashable, by_key[success]),
+        cast(Hashable, by_key[expired]),
+    }
     assert chosen.audit_manifest_sha256 == all_rows.audit_manifest_sha256
 
     for ids in ([], [by_key[expired].request_uid] * 2, ["absent-request"]):
@@ -231,7 +274,7 @@ def test_attributed_replay_disagreement_vetoes_earlier_expiration(
     service.file("file-output_1", body=b"", declared=0)
     service.file("file-error_1", body=errors, declared=len(errors))
 
-    def inspect(report):
+    def inspect(report: BatchAuditReportV1) -> OpenAIBatchRetryRequest:
         selection = select_openai_batch_retry_candidates(
             store, "001", bundle_id=report.manifest.bundle_id, scratch_directory=scratch
         )
@@ -335,10 +378,11 @@ def test_chat_batch_cannot_use_responses_retry_contract(
 @pytest.fixture
 def expired_error_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> tuple[Service, RunSpecification, Path, Path]:
-    service, spec, store = setup(
+) -> tuple[SyntheticService, RunSpecification, Path, Path]:
+    prepared: tuple[SyntheticService, RunSpecification, Path] = setup(
         tmp_path, monkeypatch, responses=1, ready=False, initial_status="expired"
     )
+    service, spec, store = prepared
     scratch = tmp_path / "verification"
     scratch.mkdir()
     key = json.loads(service.file("file-output_1")[0])["custom_id"]
@@ -353,14 +397,16 @@ def expired_error_file(
 
 
 def test_eof_without_exhausted_admission_at_cut_stays_ineligible(
-    expired_error_file: tuple[Service, RunSpecification, Path, Path],
+    expired_error_file: tuple[SyntheticService, RunSpecification, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service, spec, store, scratch = expired_error_file
     original = OpenAIBatchSession.fail_source
-    cuts = []
+    cuts: list[BatchAuditReportV1] = []
 
-    def publish_before_admission(session, source, code, **options):
+    def publish_before_admission(
+        session: OpenAIBatchSession, source: str, code: str, **options: int | None
+    ) -> OpenAIBatchAdmissionV1:
         if code == "source_exhausted":
             cursor = session.cursor(source)
             assert cursor is not None and cursor.exhausted
@@ -400,7 +446,7 @@ def test_eof_without_exhausted_admission_at_cut_stays_ineligible(
 
 @pytest.mark.parametrize("remote", [False, True], ids=["stop", "cancel-all"])
 def test_precommit_stop_reference_vetoes_retry_without_recovery(
-    expired_error_file: tuple[Service, RunSpecification, Path, Path],
+    expired_error_file: tuple[SyntheticService, RunSpecification, Path, Path],
     monkeypatch: pytest.MonkeyPatch,
     remote: bool,
 ) -> None:
@@ -408,7 +454,7 @@ def test_precommit_stop_reference_vetoes_retry_without_recovery(
     assert not collect_batch("001", store=store, spec=spec).batch.recovery_required
     audit = export_batch_audit("001", store)
 
-    def select():
+    def select() -> OpenAIBatchRetrySelection:
         return select_openai_batch_retry_candidates(
             store,
             "001",
@@ -421,7 +467,7 @@ def test_precommit_stop_reference_vetoes_retry_without_recovery(
     class Interrupted(BaseException):
         pass
 
-    def interrupt_before_projection(*_args):
+    def interrupt_before_projection(*_args: object) -> NoReturn:
         raise Interrupted
 
     with Repository(store) as repository, ExecutorOwnership(repository, "001") as owner:
