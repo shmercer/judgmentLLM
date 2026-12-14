@@ -8,7 +8,14 @@ from typing import Literal
 
 from pydantic import field_validator
 
-from judgmentllm.batch_models import OpenAIBatchContextV1, OpenAIOrdinaryPartitionV1
+from judgmentllm.batch_models import (
+    OPENAI_ORDINARY_MAX_INPUT_BYTES,
+    OPENAI_ORDINARY_MAX_REQUESTS,
+    OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+    OpenAIBatchContextV1,
+    OpenAIJobOptionsV1,
+    OpenAIOrdinaryPartitionV1,
+)
 from judgmentllm.cache_policy import (
     OPENAI_CACHE_MECHANISM,
     OPENAI_RESPONSES_BATCH_NATIVE_MODELS,
@@ -136,8 +143,36 @@ def ordinary_partition(spec: RunSpecification) -> OpenAIOrdinaryPartitionV1 | No
         and spec.generation.temperature is None
         and spec.generation.top_p is None
     ):
-        return OpenAIOrdinaryPartitionV1()
+        return _ordinary_job_partition(spec.model, OpenAIJobOptionsV1())
     return None
+
+
+def _ordinary_job_partition(
+    model: str, options: OpenAIJobOptionsV1
+) -> OpenAIOrdinaryPartitionV1:
+    # Lowest documented eligible paid tier, checked 2026-12-14.
+    # https://developers.openai.com/api/docs/models/gpt-6-luna
+    # https://developers.openai.com/api/docs/models/gpt-6.1-terra
+    baseline = {"gpt-6-luna": 20_000_000, "gpt-6.1-terra": 3_000_000}
+    requests = min(options.max_requests, OPENAI_ORDINARY_MAX_REQUESTS)
+    return OpenAIOrdinaryPartitionV1(
+        max_requests=requests,
+        max_input_bytes=min(options.max_input_bytes, OPENAI_ORDINARY_MAX_INPUT_BYTES),
+        max_result_source_bytes=requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+        queue_input_tokens=options.queue_input_tokens or baseline[model],
+        utilization_percent=options.utilization_percent,
+        queue_source="caller" if options.queue_input_tokens else "openai_build_2026_12",
+    )
+
+
+def ordinary_partition_override(
+    spec: RunSpecification, options: OpenAIJobOptionsV1
+) -> OpenAIOrdinaryPartitionV1:
+    if ordinary_partition(spec) is None:
+        raise ValueError(
+            "OpenAI job options require native Responses Batch, full capture and an output cap"
+        )
+    return _ordinary_job_partition(spec.model, options)
 
 
 def scope_for(endpoint: str, model: str) -> NativeProjectionScopeV1:

@@ -1328,6 +1328,39 @@ exit 130 after owned read cleanup. A fresh invocation can use the existing
 receipts and durable collection evidence while the original approval permits it.
 [Accepted-job contract and route limits](native-batch.md#extended-collection-wait)
 
+### Run and collect original OpenAI Responses waves
+
+```console
+judgmentllm batch collect --run ID --store STORE --wait --advance-waves --json
+```
+
+Use this command on a sealed ordinary Responses wave run to start or continue
+its original jobs. It authorizes uploads and creates for as-yet-unsent jobs.
+Those are ordinary billable Batch requests. The command defaults to a
+24-hour invocation bound. Set `--wait-seconds` for a shorter
+wait. The provider's completion window starts separately for each accepted job.
+With only `--wait`, the existing accepted-job collection behavior applies.
+
+The command checkpoints verified results and usage before moving on. It
+releases the run lock between passes and uses the existing poll interval floor
+when a provider job remains pending. Use the same command and store after exit 3
+or interruption. The run keeps every original receipt. A missing member,
+unverified result source or uncertain send holds the slot. The command sends
+no replacement jobs automatically. For POSIX progress, add `--progress-jsonl`.
+
+Prepare with full capture, native structured outputs, cache off and an explicit
+output-token cap. To set job targets before sealing, use `--max-job-requests`
+and `--max-job-input-bytes`. The executable caps are currently 48 physical
+requests and 2 MiB of encoded input per job, with a further estimated
+input-token bound. `--queue-input-tokens` accepts a known model queue allowance,
+and `--queue-utilization-percent` defaults to 80. Supplying these job controls
+explicitly selects the wave lifecycle for a one-job run too. The same
+ordinary controls remain available for older seals.
+
+Probe the installed executable with `judgmentllm --capabilities`. Look for
+`openai-responses-original-wave-wait-v1` before passing the new flags.
+[Wave admission and collection bounds](native-batch.md#ordinary-openai-responses-original-waves)
+
 ### Batch collection progress
 
 Add `--progress-jsonl` to `batch collect --json` to receive advisory

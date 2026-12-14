@@ -28,6 +28,7 @@ from judgmentllm.batch_models import (
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
     OpenAIBatchCreateProofV1,
+    OpenAIJobOptionsV1,
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryStatusV1
@@ -237,6 +238,7 @@ def prepare_batch(
     run_id: str | None = None,
     mock: BatchMockOptions | None = None,
     enable_remote: bool = False,
+    openai_job_options: OpenAIJobOptionsV1 | None = None,
     progress: BatchProgress | None = None,
 ) -> BatchRunStatusV1:
     """Freeze all members and shards offline, with optional advisory progress."""
@@ -246,6 +248,7 @@ def prepare_batch(
         run_id=run_id,
         mock=mock,
         enable_remote=enable_remote,
+        openai_job_options=openai_job_options,
         progress=progress,
     )
 
@@ -258,6 +261,7 @@ def _prepare_batch(
     mock: BatchMockOptions | None = None,
     enable_remote: bool = False,
     job_targets: BatchJobSizeV1 | None = None,
+    openai_job_options: OpenAIJobOptionsV1 | None = None,
     progress: BatchProgress | None = None,
 ) -> BatchRunStatusV1:
     """Allow targeted partitions only for developer-staged preparation."""
@@ -268,10 +272,23 @@ def _prepare_batch(
         if enable_remote and spec.provider != "gemini":
             raise ValueError("only Gemini Batch accepts execution preparation intent")
         openai = spec.provider == "openai" and spec.schema_version == 3
+        partition_override = None
+        if openai_job_options is not None and (not openai or job_targets is not None):
+            raise ValueError(
+                "OpenAI job options require ordinary OpenAI Batch preparation"
+            )
         if openai:
-            from judgmentllm.openai_batch_transport import require_openai_batch
+            from judgmentllm.openai_batch_transport import (
+                ordinary_partition_override,
+                require_openai_batch,
+            )
 
             require_openai_batch(spec)
+            if openai_job_options is not None:
+                options = OpenAIJobOptionsV1.model_validate_json(
+                    openai_job_options.model_dump_json()
+                )
+                partition_override = ordinary_partition_override(spec, options)
             if mock is not None:
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
         elif spec.provider == "anthropic":
@@ -335,6 +352,7 @@ def _prepare_batch(
             _batch_adapter=adapter,
             _batch_job_targets=job_targets,
             _ordinary_openai_batch=openai and job_targets is None,
+            _openai_partition_override=partition_override,
             _gemini_execution=enable_remote,
             _batch_phase=(lambda stage: report(stage, None)) if report else None,
         ):
@@ -856,6 +874,18 @@ async def _control(
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.native_comparative
         )
+        if (
+            scheduled is not None
+            and scheduled.advance_waves
+            and not (
+                isinstance(manifest, ExecutableRunManifestV13)
+                and manifest.ordinary_partition is not None
+            )
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Advancing waves requires an ordinary OpenAI Responses wave run",
+            )
         if (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.ordinary_partition is not None
@@ -1697,11 +1727,19 @@ async def acollect_batch(
     *,
     wait: bool = False,
     wait_seconds: float | None = None,
+    advance_waves: bool = False,
     progress: BatchProgress | None = None,
     **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     """Collect one pass, or schedule bounded accepted-job passes with an overall wait."""
     entered = asyncio.get_running_loop().time()
+    if advance_waves:
+        if not wait:
+            raise LifecycleError(
+                "validation", "advance_waves requires batch collect --wait"
+            )
+        if wait_seconds is None:
+            wait_seconds = MAX_COLLECT_WAIT_SECONDS
     if wait_seconds is not None:
         if not wait:
             raise LifecycleError(
@@ -1711,7 +1749,12 @@ async def acollect_batch(
     async def collect(reporter: BatchProgressReporter | None) -> BatchRunStatusV1:
         if wait_seconds is not None:
             status = await _wait_for_batch(
-                run_id, wait_seconds, entered=entered, reporter=reporter, **kwargs
+                run_id,
+                wait_seconds,
+                entered=entered,
+                reporter=reporter,
+                advance_waves=advance_waves,
+                **kwargs,
             )
         else:
             status = await _control(
@@ -1774,6 +1817,7 @@ async def _wait_for_batch(
     *,
     entered: float,
     reporter: BatchProgressReporter | None = None,
+    advance_waves: bool = False,
     **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     if kwargs.get("anthropic_study_seal") is not None:
@@ -1813,7 +1857,7 @@ async def _wait_for_batch(
     scope: CollectWaitScope | None = None
     first_pass_entry = entered if reporter is not None else None
     while True:
-        scheduled = CollectWaitPass(deadline, scope=scope)
+        scheduled = CollectWaitPass(deadline, scope=scope, advance_waves=advance_waves)
         status = await _control(
             "wait",
             run_id,
@@ -1843,7 +1887,7 @@ async def _wait_for_batch(
             expiry = scheduled.approval_expires_at
             if expiry is not None:
                 remaining = min(remaining, study_seconds_remaining(expiry))
-            await sleep(min(interval, remaining))
+            await sleep(0 if scheduled.local_progress else min(interval, remaining))
             if loop.time() >= deadline:
                 return status
             if expiry is not None:
@@ -2060,13 +2104,19 @@ def collect_batch(
     *,
     wait: bool = False,
     wait_seconds: float | None = None,
+    advance_waves: bool = False,
     progress: BatchProgress | None = None,
     **kwargs: Unpack[BatchContinuationV1],
 ) -> BatchRunStatusV1:
     _no_event_loop("collect_batch")
     return asyncio.run(
         acollect_batch(
-            run_id, wait=wait, wait_seconds=wait_seconds, progress=progress, **kwargs
+            run_id,
+            wait=wait,
+            wait_seconds=wait_seconds,
+            advance_waves=advance_waves,
+            progress=progress,
+            **kwargs,
         )
     )
 

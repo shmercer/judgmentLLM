@@ -342,14 +342,86 @@ class BatchRunStatusV1(EvidenceModel):
 
 OPENAI_ORDINARY_MAX_JOBS = 32
 OPENAI_ORDINARY_RESULT_RECORD_BYTES = 262_144
-OPENAI_ORDINARY_ESTIMATED_INPUT_TOKENS = 425_984
+OPENAI_ORDINARY_LEGACY_SOURCE_BYTES = 8 * 1024**2
+OPENAI_ORDINARY_RESULT_SOURCE_BYTES = 12 * 1024**2
+OPENAI_ORDINARY_MAX_REQUESTS = (
+    OPENAI_ORDINARY_RESULT_SOURCE_BYTES // OPENAI_ORDINARY_RESULT_RECORD_BYTES
+)
+OPENAI_ORDINARY_MAX_INPUT_BYTES = 2 * 1024**2
+OPENAI_ORDINARY_MAX_ESTIMATED_INPUT_TOKENS = (
+    2 * OPENAI_ORDINARY_MAX_INPUT_BYTES + 8192 * OPENAI_ORDINARY_MAX_REQUESTS
+)
+
+
+def padded_input_tokens(row_bytes: int) -> int:
+    # The row includes the complete prompt and native schema. Charge a second
+    # copy of the byte count as padding for possible schema repetition, and
+    # include a fixed allowance for provider framing and injected instructions.
+    padded = 2 * row_bytes + 4096
+    return max(8192, ((padded + 1023) // 1024) * 1024)
+
+
+class OpenAIJobOptionsV1(EvidenceModel):
+    """Optional targets and a caller-supplied model queue limit in input tokens."""
+
+    max_requests: int = Field(default=5_000, gt=0, le=50_000)
+    max_input_bytes: int = Field(default=32 * 1024**2, gt=0, le=200_000_000)
+    queue_input_tokens: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    utilization_percent: int = Field(default=80, ge=1, le=100)
 
 
 class OpenAIOrdinaryPartitionV1(EvidenceModel):
-    """Local envelopes for a single original Responses job with unknown quota."""
+    """Sealed local envelopes for one original Responses job."""
 
-    max_requests: int = Field(default=32, gt=0, le=32)
-    max_input_bytes: int = Field(default=131_072, gt=0, le=131_072)
+    # Defaults retain the immutable encoding of existing ordinary wave runs.
+    max_requests: int = Field(default=32, gt=0, le=OPENAI_ORDINARY_MAX_REQUESTS)
+    max_input_bytes: int = Field(
+        default=131_072, gt=0, le=OPENAI_ORDINARY_MAX_INPUT_BYTES
+    )
+    max_result_source_bytes: int | None = Field(
+        default=None,
+        gt=0,
+        le=OPENAI_ORDINARY_RESULT_SOURCE_BYTES,
+        exclude_if=lambda value: value is None,
+    )
+    queue_input_tokens: int | None = Field(
+        default=None,
+        gt=0,
+        le=2**63 - 1,
+        exclude_if=lambda value: value is None,
+    )
+    utilization_percent: int | None = Field(
+        default=None,
+        ge=1,
+        le=100,
+        exclude_if=lambda value: value is None,
+    )
+    queue_source: Literal["openai_build_2026_12", "caller"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+    )
+
+    @property
+    def source_bytes(self) -> int:
+        return self.max_result_source_bytes or OPENAI_ORDINARY_LEGACY_SOURCE_BYTES
+
+    @property
+    def queue_budget(self) -> int | None:
+        if self.queue_input_tokens is None or self.utilization_percent is None:
+            return None
+        return self.queue_input_tokens * self.utilization_percent // 100
+
+    @model_validator(mode="after")
+    def paired_bounds(self) -> Self:
+        if self.max_requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES > self.source_bytes:
+            raise ValueError("OpenAI job size exceeds its result source envelope")
+        if self.max_result_source_bytes is None and self.max_input_bytes > 131_072:
+            raise ValueError("Historical OpenAI wave input bound differs")
+        if (self.utilization_percent is None) != (self.queue_input_tokens is None) or (
+            self.queue_source is None
+        ) != (self.queue_input_tokens is None):
+            raise ValueError("OpenAI queue limit requires its utilization and source")
+        return self
 
 
 class OpenAIBatchContextV1(EvidenceModel):

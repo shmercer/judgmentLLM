@@ -220,6 +220,10 @@ class Service:
             if self.get("lose_upload_ack"):
                 raise OSError("synthetic lost upload acknowledgment")
         elif request.method == "POST" and path == "/v1/batches":
+            if self.get("reject_create_for_capacity"):
+                return httpx2.Response(
+                    429, json={"error": {"code": "rate_limit_exceeded"}}
+                )
             values = json.loads(request.content)
             initial_status = self.get("initial_status", "completed")
             with self.connect() as db:

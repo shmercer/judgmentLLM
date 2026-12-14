@@ -1035,6 +1035,16 @@ streams and check the original process exit.
 
 ## M5 PR3 OpenAI Batch acceptance
 
+The optional protocol ID `openai-responses-original-wave-wait-v1` advertises
+advancing original OpenAI waves in one installed CLI invocation.
+Use `batch collect --wait --advance-waves --json` only when starting or continuing
+work is intended. Keep the saved run and store across subprocesses. The final
+JSON stdout envelope, exit codes, per-job original receipts, and saved audit
+companions use the existing contracts. Treat exit 3 as recoverable/incomplete
+and read current state with local `batch status`. The existing `--wait`
+continues to collect accepted jobs only.
+
+
 For a saved V2 audit, invoke `results provenance --bundle-id BUNDLE_ID --json`
 with the original run and store, then use the returned manifest after a
 successful exit. The backend verifies original identities at the saved cut.
