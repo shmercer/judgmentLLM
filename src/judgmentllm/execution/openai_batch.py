@@ -35,6 +35,7 @@ from judgmentllm.batch_models import (
     OpenAIBatchStatusV1,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.execution import _openai_batch_failure
 from judgmentllm.execution._openai_batch_admission import (
     require_current,
     requires_study_approval,
@@ -50,6 +51,7 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.persistence.models import (
     IntegrityError,
+    ObservationRecord,
     PersistenceError,
     SubmissionRecord,
 )
@@ -77,9 +79,11 @@ from judgmentllm.providers.openai_batch_diagnostics import (
     OpenAIBatchResultScreenV1,
 )
 from judgmentllm.providers.openai_batch_response import (
+    OpenAIBatchResponse,
     ScreenedResult,
     uses_responses_request_uuid,
 )
+from judgmentllm.providers.protocol import ProviderResponse
 
 _TERMINAL_ERRORS = frozenset(
     {
@@ -449,6 +453,26 @@ class OpenAIBatchSession(BatchSession):
             raise PersistenceError(
                 "OpenAI Batch member evidence could not be durably published"
             ) from None
+
+    def _record_member_observation(
+        self,
+        observation: ObservationRecord,
+        receipt: BatchMemberReceiptV1,
+        response: ProviderResponse,
+        *,
+        fresh_receipt: bool,
+    ) -> None:
+        super()._record_member_observation(
+            observation, receipt, response, fresh_receipt=fresh_receipt
+        )
+        if (
+            fresh_receipt
+            and isinstance(response, OpenAIBatchResponse)
+            and response.failure_category is not None
+        ):
+            _openai_batch_failure.bind_initial(
+                self.repository, receipt, response.failure_category
+            )
 
     def _bound_member_receipt(
         self,
@@ -1528,6 +1552,32 @@ class OpenAIBatchSession(BatchSession):
                                 )
                                 else None
                             )
+                            response = screened[1] if screened is not None else None
+                            if (
+                                legacy_withheld is None
+                                and self.adapter.endpoint == "responses"
+                                and isinstance(response, OpenAIBatchResponse)
+                                and response.kind == "provider_error"
+                            ):
+                                assert screened is not None
+                                prior = (
+                                    committed[0]
+                                    if committed is not None
+                                    else (
+                                        self._bound_member_receipt(
+                                            by_key[screened[0]], submission
+                                        )
+                                        if position < target
+                                        else None
+                                    )
+                                )
+                                if prior is not None:
+                                    _openai_batch_failure.compare_replay(
+                                        self.repository,
+                                        self.token,
+                                        prior,
+                                        response.failure_category,
+                                    )
                             if legacy_withheld is not None:
                                 digest = legacy_withheld
                             elif screened is None:

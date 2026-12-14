@@ -1395,6 +1395,27 @@ Local status, audit inspection, and export can read the existing `BatchCursorV1`
 schema in either version without replaying provider rows. Exhaustion closes the
 source to backfill.
 
+#### Original Responses Batch failure categories
+
+The private offline member reader takes a saved V2 audit bundle ID and the
+original attempt and member keys. It can return `batch_expired` or
+`invalid_json_line` from the top-level Batch error of an original Responses
+member. A hash-only artifact binds the allowlisted code to the exact member
+receipt in the owned transaction that commits the observation. The screened
+row, receipt, cursor, audit companions, and generic outcome and usage keep
+their existing formats. Neither capture mode retains an original error body
+or its digest.
+
+Pending members, historical receipts without the commitment, and unknown
+errors yield no category. A different or absent code on attributed replay
+withholds the original category, including from old audit cuts. The reader
+also checks for a conflicting member, source, or committed cursor step and
+verifies the named audit and original receipt without credentials or provider
+access. A position-based row diagnostic can predate the committed observation.
+The returned code
+carries only the observed classification. Replay eligibility requires separate
+provider and account evidence.
+
 ### Pinned source bytes and real EOF
 
 A stable source slot binds manifest, shard, original accepted create/submission
