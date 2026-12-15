@@ -104,8 +104,9 @@ def screen_row(
     live: bool = False,
     native_comparative: bool = False,
     committed_rows: Mapping[str, str] | None = None,
+    record_limit: int = MEDIA_LIMIT,
 ) -> ScreenedBatchRow:
-    if not raw or len(raw) > MEDIA_LIMIT or b"\r" in raw or b"\n" in raw:
+    if not raw or len(raw) > record_limit or b"\r" in raw or b"\n" in raw:
         raise BatchWireError(_ERROR)
     if has_private_batch_value(raw, credential, developer=live):
         raise BatchWireError(_ERROR)
@@ -133,7 +134,9 @@ def screen_row(
                 ),
             )
         else:
-            _, body = project_result_row(raw, expected_keys=keys)
+            _, body = project_result_row(
+                raw, expected_keys=keys, record_limit=record_limit
+            )
             kind, text, outcome = _assessment(
                 body, native_comparative=native_comparative
             )
@@ -194,7 +197,7 @@ def screen_row(
             raise BatchWireError(_ERROR)
         normalized = canonical_bytes(saved)
         safe = canonical_bytes(row) if exact else normalized
-        if len(safe) > MEDIA_LIMIT or any(
+        if len(safe) > record_limit or any(
             has_private_batch_value(body, credential, developer=live)
             for body in (normalized, safe)
         ):

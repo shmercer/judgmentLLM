@@ -357,6 +357,13 @@ def register_commands(app: typer.Typer) -> None:
                 help="Seal a 128 KiB result File for one configured Gemini Developer job.",
             ),
         ] = False,
+        gemini_stream_result_file: Annotated[
+            bool,
+            typer.Option(
+                "--gemini-stream-result-file",
+                help="Seal an 8 MiB streamed result File for one configured Gemini Developer job.",
+            ),
+        ] = False,
         progress_jsonl: Annotated[
             bool,
             typer.Option(
@@ -385,6 +392,7 @@ def register_commands(app: typer.Typer) -> None:
                 run_id=run,
                 enable_remote=enable_remote,
                 gemini_expanded_result_file=gemini_expanded_result_file,
+                gemini_stream_result_file=gemini_stream_result_file,
                 openai_job_options=OpenAIJobOptionsV1.model_validate(job_values)
                 if job_values
                 else None,
@@ -582,9 +590,16 @@ def register_commands(app: typer.Typer) -> None:
         gemini_developer_seal: Annotated[
             str | None,
             typer.Option(
-                help="Use the configured Gemini credential with this exact V16 or V18 manifest SHA-256."
+                help="Use the configured Gemini credential with this exact V16, V18 or V19 manifest SHA-256."
             ),
         ] = None,
+        gemini_retry_download: Annotated[
+            bool,
+            typer.Option(
+                "--gemini-retry-download",
+                help="Allow one result download for the original V19 Job after automatic collection pauses.",
+            ),
+        ] = False,
         anthropic_study_seal: Annotated[
             str | None,
             typer.Option(
@@ -653,6 +668,11 @@ def register_commands(app: typer.Typer) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if gemini_retry_download and (name != "collect" or wait):
+                raise LifecycleError(
+                    "validation",
+                    "--gemini-retry-download requires batch collect without --wait",
+                )
             if publish_settled_cut and name != "collect":
                 raise LifecycleError(
                     "validation", "--publish-settled-cut requires batch collect"
@@ -790,6 +810,7 @@ def register_commands(app: typer.Typer) -> None:
                 retry=retry,
                 gemini_keyring_seal=gemini_keyring_seal,
                 gemini_developer_seal=gemini_developer_seal,
+                gemini_retry_download=gemini_retry_download,
                 anthropic_study_seal=anthropic_study_seal,
                 openai_study_seal=openai_study_seal,
                 openai_keyring_seal=openai_keyring_seal,

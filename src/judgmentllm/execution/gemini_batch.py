@@ -10,8 +10,10 @@ import secrets
 import stat
 import sys
 from collections.abc import Iterator, Mapping
+from contextlib import ExitStack
 from itertools import chain
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import Literal, TypeVar, cast
 from uuid import uuid4
 
@@ -26,7 +28,6 @@ from judgmentllm._gemini_batch_wire import (
     checked_file,
     checked_generated_file,
     checked_job,
-    unambiguous_result_key,
 )
 from judgmentllm.batch_models import (
     BatchCursorV1,
@@ -40,13 +41,22 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._gemini_batch_file import (
+    DEVELOPER_FILE_RECORD_LIMIT,
+    DeveloperFileScan,
+    StagedFrame,
+    StreamedFile,
+)
 from judgmentllm.execution.native_batch import (
     BatchSession,
+    BudgetExhausted,
     Fault,
     GeminiInvocationBudget,
 )
 from judgmentllm.gemini_batch_models import (
     CONFIGURED_DEVELOPER_ROUTE,
+    EOF_MODELS,
+    FILE_MODELS,
     GEMINI_BATCH_CREDENTIAL_SELECTOR,
     FailureCode,
     GeminiBatchAdmissionV1,
@@ -54,12 +64,8 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchCreateReceiptV1,
     GeminiBatchCredentialBindingV1,
     GeminiBatchEOFV1,
-    GeminiBatchEOFV2,
     GeminiBatchFailureV1,
-    GeminiBatchFileScanV1,
-    GeminiBatchFileScanV2,
     GeminiBatchFileV1,
-    GeminiBatchFileV2,
     GeminiBatchHTTPV1,
     GeminiBatchInputV1,
     GeminiBatchJobV1,
@@ -68,12 +74,12 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchRowV1,
     GeminiBatchSelectionV1,
     GeminiCredentialSource,
+    GeminiFileVersion,
     ScreenedBatchRow,
 )
 from judgmentllm.gemini_batch_transport import has_study_controls
 from judgmentllm.gemini_transport import model_path
 from judgmentllm.lifecycle_models import LifecycleError
-from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -104,6 +110,7 @@ from judgmentllm.providers.batch_protocol import BatchAdapter
 from judgmentllm.providers.gemini_batch import (
     FIXTURE_KEY,
     MAX_RESPONSE_ADVANCES,
+    MAX_STREAM_RESPONSE_ADVANCES,
     GeminiBatchAdapter,
     create_body,
 )
@@ -121,7 +128,7 @@ SOURCE = "gemini-source:"
 SELECTION = "gemini-selection:"
 _Record = TypeVar("_Record", bound=EvidenceModel)
 CARRIER = "gemini-carrier"
-_DEVELOPER_FILE_RECORD_LIMIT = 32
+_MEDIA_STALL_LIMIT = 3
 _KEYRING_GRANT = "batch/gemini-keyring-grant.json"
 _CONFIGURED_BINDING = "batch/gemini-configured-credential.json"
 
@@ -134,17 +141,19 @@ def reject_unbound_developer_scope(store: ArtifactStore) -> None:
 
 
 def collection_summary(
-    repository: Repository, run_id: str, *, expanded_file: bool = False
+    repository: Repository, run_id: str, *, file_version: GeminiFileVersion = 1
 ) -> OpenAIBatchCollectionV1:
     failures = repository.connection.execute(
         "SELECT DISTINCT json_extract(record_json,'$.code') FROM batch_facts "
-        "WHERE run_id=? AND kind='cursor' AND entity_id LIKE 'gemini-failure:%'",
-        (run_id,),
+        "WHERE run_id=? AND kind='cursor' AND entity_id LIKE 'gemini-failure:%' "
+        "AND (?=0 OR json_extract(record_json,'$.code') IS NOT 'collection_no_progress')",
+        (run_id, file_version == 3),
     ).fetchall()
     failed, pending = repository.connection.execute(
         "SELECT coalesce(sum(failed),0),coalesce(sum(NOT failed AND NOT settled),0) FROM ("
         "SELECT EXISTS(SELECT 1 FROM batch_facts f WHERE f.run_id=s.run_id "
-        "AND f.kind='cursor' AND f.entity_id='gemini-failure:'||s.submission_id) failed, "
+        "AND f.kind='cursor' AND f.entity_id='gemini-failure:'||s.submission_id "
+        "AND (?=0 OR json_extract(f.record_json,'$.code') IS NOT 'collection_no_progress')) failed, "
         "(EXISTS(SELECT 1 FROM batch_facts f WHERE f.run_id=s.run_id AND f.kind='status' "
         "AND f.entity_id=s.submission_id AND json_extract(f.record_json,'$.state') "
         "IN ('failed','cancelled')) OR EXISTS(SELECT 1 FROM batch_facts f "
@@ -153,9 +162,27 @@ def collection_summary(
         "AND json_extract(f.record_json,'$.exhausted')=1)) settled "
         "FROM submissions s WHERE s.run_id=? AND s.batch_uid IS NOT NULL "
         "AND s.certainty='accepted')",
-        (run_id,),
+        (file_version == 3, run_id),
     ).fetchone()
     codes = {row[0] for row in failures}
+    if file_version == 3 and pending and not stopped(repository, run_id):
+        (identity,) = repository.connection.execute(
+            "SELECT submission_id FROM submissions WHERE run_id=? "
+            "AND batch_uid IS NOT NULL AND certainty='accepted'",
+            (run_id,),
+        ).fetchone()
+        admission = latest(
+            repository, run_id, "cursor", ADMISSION + identity, GeminiBatchAdmissionV1
+        )
+        if admission is not None and admission.stalls == _MEDIA_STALL_LIMIT:
+            cursor = latest(
+                repository, run_id, "cursor", SOURCE + identity, BatchCursorV1
+            )
+            proof = latest(
+                repository, run_id, "cursor", EOF + identity, EOF_MODELS[file_version]
+            )
+            if _stalls_at(admission, cursor, proof) == _MEDIA_STALL_LIMIT:
+                codes.add("collection_retry_download_required")
     scans = repository.connection.execute(
         "SELECT record_json FROM batch_facts WHERE run_id=? AND kind='cursor' "
         "AND entity_id LIKE 'gemini-eof:%' AND json_type(record_json,'$.scan')='object'",
@@ -163,9 +190,7 @@ def collection_summary(
     )
     has_scan = False
     for (raw,) in scans:
-        proof = (
-            GeminiBatchEOFV2 if expanded_file else GeminiBatchEOFV1
-        ).model_validate_json(raw)
+        proof = EOF_MODELS[file_version].model_validate_json(raw)
         scan = proof.scan
         assert scan is not None
         has_scan = True
@@ -201,16 +226,30 @@ def collection_summary(
     )
 
 
+def _stalls_at(
+    admission: GeminiBatchAdmissionV1,
+    cursor: BatchCursorV1 | None,
+    proof: GeminiBatchEOFV1 | None,
+) -> int:
+    frontier = cursor.position if cursor else 0
+    if admission.frontier > frontier or admission.had_eof and proof is None:
+        raise IntegrityError("Gemini Batch admission differs from its source")
+    progressed = (
+        frontier > admission.frontier or proof is not None and not admission.had_eof
+    )
+    return 0 if progressed else admission.stalls
+
+
 def file_binding(
     status: GeminiBatchJobV1,
     receipt: GeminiBatchCreateReceiptV1,
     size: int | None,
     *,
-    expanded_file: bool = False,
+    file_version: GeminiFileVersion = 1,
 ) -> GeminiBatchFileV1:
     created = bytes_digest(canonical_bytes(receipt))
     job = bytes_digest(canonical_bytes(status))
-    return (GeminiBatchFileV2 if expanded_file else GeminiBatchFileV1).model_validate(
+    return FILE_MODELS[file_version].model_validate(
         dict(
             submission_id=status.submission_id,
             create_sha256=created,
@@ -245,9 +284,11 @@ def read_retained_member(
     *,
     transport: GeminiBatchAdapter | None = None,
     fixture: bool = True,
+    record_limit: int = MEDIA_LIMIT,
+    native_comparative: bool = False,
 ) -> tuple[bytes, ScreenedBatchRow]:
     path = f"objects/{identity.sha256[:2]}/{identity.sha256}"
-    if identity.relative_path != path or not 0 < identity.byte_length <= MEDIA_LIMIT:
+    if identity.relative_path != path or not 0 < identity.byte_length <= record_limit:
         raise IntegrityError("Gemini Batch retained member identity is invalid")
     try:
         with store.reference_path(path).open("rb") as stream:
@@ -257,9 +298,18 @@ def read_retained_member(
     if len(raw) != identity.byte_length:
         raise IntegrityError("Gemini Batch retained member length differs")
     screened = (
-        screen_row(raw, {key}, credential=FIXTURE_KEY if fixture else None, replay=True)
+        screen_row(
+            raw,
+            {key},
+            credential=FIXTURE_KEY if fixture else None,
+            replay=True,
+            record_limit=record_limit,
+            native_comparative=native_comparative,
+        )
         if transport is None
-        else transport.screen_member(raw, {key}, replay=True)
+        else transport.screen_member(
+            raw, {key}, replay=True, native_comparative=native_comparative
+        )
     )
     if screened[3] != raw or bytes_digest(raw) != identity.sha256:
         raise IntegrityError("Gemini Batch retained member digest differs")
@@ -276,8 +326,11 @@ class GeminiBatchSession(BatchSession):
         adapter: GeminiBatchAdapter,
         budget: GeminiInvocationBudget,
         fault: Fault | None,
+        *,
+        retry_download: bool = False,
     ):
         self.transport = adapter
+        self.retry_download = retry_download
         self.io = budget
         self._carrier_sha256: str | None = None
         # This session uses only the common receipt and interpretation methods
@@ -297,13 +350,9 @@ class GeminiBatchSession(BatchSession):
                 )
             ):
                 raise IntegrityError("Gemini Batch adapter differs from the seal")
-            self.expanded_file = self.manifest.expanded_file_route is not None
-            self._file_model = (
-                GeminiBatchFileV2 if self.expanded_file else GeminiBatchFileV1
-            )
-            self._eof_model = (
-                GeminiBatchEOFV2 if self.expanded_file else GeminiBatchEOFV1
-            )
+            self.file_version: GeminiFileVersion = self.manifest.gemini_file_version
+            self._file_model = FILE_MODELS[self.file_version]
+            self._eof_model = EOF_MODELS[self.file_version]
             self.status_model = GeminiBatchJobV1
             self.model = model_path(adapter.context().model)
             self.native_comparative = self.manifest.native_comparative
@@ -407,7 +456,7 @@ class GeminiBatchSession(BatchSession):
             if prior is None
             else bytes_digest(canonical_bytes(prior))
         )
-        self.transport.bind(self.io, self._diagnostic, expanded_file=self.expanded_file)
+        self.transport.bind(self.io, self._diagnostic, file_version=self.file_version)
 
     def _carrier(
         self,
@@ -1226,7 +1275,7 @@ class GeminiBatchSession(BatchSession):
             binding is not None
             and binding
             != file_binding(
-                status, receipt, binding.size, expanded_file=self.expanded_file
+                status, receipt, binding.size, file_version=self.file_version
             )
             or proof is not None
             and proof.binding != binding
@@ -1242,23 +1291,35 @@ class GeminiBatchSession(BatchSession):
             )
         return binding, proof, cursor
 
+    def _source_failed(self, identity: str) -> bool:
+        failure = self._load(FAILURE + identity, GeminiBatchFailureV1)
+        return failure is not None and (
+            self.file_version != 3 or failure.code != "collection_no_progress"
+        )
+
     def wait_sources(
         self,
         shard: BatchShardV1,
         submission: SubmissionRecord,
         status: BatchStatusEvidenceV1,
     ) -> Literal["ready", "pending", "settled", "failed"]:
-        if (
-            self._load(FAILURE + submission.submission_id, GeminiBatchFailureV1)
-            is not None
-        ):
+        if self._source_failed(submission.submission_id):
             return "failed"
         receipt = self._accepted(shard, submission)
         verified = self._check_status(status, receipt)
         if verified.state != "completed":
             return "settled"
-        _, _, cursor = self._retained_source(verified, receipt)
-        return "settled" if cursor is not None and cursor.exhausted else "ready"
+        _, proof, cursor = self._retained_source(verified, receipt)
+        if cursor is not None and cursor.exhausted:
+            return "settled"
+        if (
+            self.file_version == 3
+            and not self.retry_download
+            and self._stalls(submission.submission_id, cursor, proof)[1]
+            == _MEDIA_STALL_LIMIT
+        ):
+            return "pending"
+        return "ready"
 
     def wait_create_receipt(
         self, shard: BatchShardV1, submission: SubmissionRecord
@@ -1440,17 +1501,9 @@ class GeminiBatchSession(BatchSession):
         if last is None:
             return None, 0
         binding = self._load(FILE + identity, self._file_model)
-        frontier = cursor.position if cursor else 0
-        if (
-            binding is None
-            or last.source_id != binding.source_id
-            or last.frontier > frontier
-            or last.had_eof
-            and proof is None
-        ):
+        if binding is None or last.source_id != binding.source_id:
             raise IntegrityError("Gemini Batch admission differs from its source")
-        progressed = frontier > last.frontier or proof is not None and not last.had_eof
-        return last, 0 if progressed else last.stalls
+        return last, _stalls_at(last, cursor, proof)
 
     async def _collect(
         self,
@@ -1477,9 +1530,15 @@ class GeminiBatchSession(BatchSession):
                 return
             cursor = self._load(SOURCE + identity, BatchCursorV1)
         last, stalls = self._stalls(identity, cursor, proof)
-        if stalls >= 3:
-            self._fail(identity, "collection_no_progress")
-            return
+        retry_of = None
+        if stalls == _MEDIA_STALL_LIMIT:
+            if self.file_version != 3:
+                self._fail(identity, "collection_no_progress")
+                return
+            if not self.retry_download:
+                return
+            assert last is not None
+            retry_of = bytes_digest(canonical_bytes(last))
 
         if await self._read_job(receipt) != status:
             raise BatchWireError("Gemini Batch job binding changed")
@@ -1499,7 +1558,7 @@ class GeminiBatchSession(BatchSession):
         # A provider checksum is an in-memory transfer check until the original
         # is independently eligible. It is not part of the durable File identity.
         observed = file_binding(
-            status, receipt, file.size, expanded_file=self.expanded_file
+            status, receipt, file.size, file_version=self.file_version
         )
         if binding is not None and binding != observed:
             raise BatchWireError("Gemini Batch File binding changed")
@@ -1509,9 +1568,21 @@ class GeminiBatchSession(BatchSession):
 
         def admit() -> None:
             scan_steps = (
-                _DEVELOPER_FILE_RECORD_LIMIT if developer else 2 * shard.member_count
+                DEVELOPER_FILE_RECORD_LIMIT if developer else 2 * shard.member_count
             )
-            needed = 3 * (1 + MAX_RESPONSE_ADVANCES) + 1 + scan_steps + 1
+            media_steps = (
+                MAX_STREAM_RESPONSE_ADVANCES
+                if self.file_version == 3
+                else MAX_RESPONSE_ADVANCES
+            )
+            needed = (
+                2 * (1 + MAX_RESPONSE_ADVANCES) + (1 + media_steps) + 1 + scan_steps + 1
+            )
+            if self.file_version == 3:
+                needed += min(
+                    shard.member_count,
+                    self.io.options.max_result_rows - self.io.result_rows,
+                )
             if (
                 self.io.options.max_io_steps - self.io.steps < needed
                 or self.io.byte_limit - self.io.bytes
@@ -1529,7 +1600,8 @@ class GeminiBatchSession(BatchSession):
                     sequence=last.sequence + 1 if last else 1,
                     frontier=position,
                     had_eof=proof is not None,
-                    stalls=stalls + 1,
+                    stalls=min(stalls + 1, _MEDIA_STALL_LIMIT),
+                    retry_of=retry_of,
                 ),
             )
             self._media_admitted = True
@@ -1540,61 +1612,118 @@ class GeminiBatchSession(BatchSession):
             if observed.size is not None
             else self.transport.max_source_bytes
         )
+        committed_rows = (
+            {row.key: row.screened_sha256 for row in proof.rows}
+            if proof is not None and self.native_comparative
+            else None
+        )
         try:
-            raw = await self.transport.read(
-                "media",
-                identity,
-                observed.name,
-                size=observed.size,
-                provider_sha256=file.provider_sha256,
-                before=admit,
-            )
-            if (
-                await self.transport.metadata(
-                    "file",
+            with ExitStack() as scratch:
+                spool = None
+                scanner: DeveloperFileScan[StagedFrame] | None = None
+                if self.file_version == 3:
+                    spool = StreamedFile(
+                        scratch.enter_context(TemporaryFile("w+b", buffering=0)),
+                        self.transport,
+                        diagnostics=self.manifest.capture == "full",
+                    )
+                    scanner = DeveloperFileScan(
+                        self.transport,
+                        self.io,
+                        members.keys(),
+                        version=self.file_version,
+                        native_comparative=self.native_comparative,
+                        committed_rows=committed_rows,
+                        stage=spool.stage,
+                    )
+
+                def consume(chunk: bytes) -> None:
+                    assert spool is not None and scanner is not None
+                    spool.receive(chunk, scanner.frame)
+
+                raw = await self.transport.read(
+                    "media",
                     identity,
                     observed.name,
-                    project_file,
+                    size=observed.size,
+                    provider_sha256=file.provider_sha256,
+                    before=admit,
+                    consume=consume if spool is not None else None,
                 )
-                != file
-                or await self._read_job(receipt) != status
-            ):
-                raise BatchWireError("Gemini Batch File or job confirmation changed")
-            committed_rows = (
-                {row.key: row.screened_sha256 for row in proof.rows}
-                if proof is not None and self.native_comparative
-                else None
-            )
-            if developer:
-                screened, candidate = self._scan_developer_file(
-                    raw,
-                    observed,
-                    members,
-                    checksum_verified=file.provider_sha256 is not None,
-                    committed_rows=committed_rows,
-                )
-            else:
-                screened, candidate = self._screen_file(
-                    raw, observed, members, committed_rows=committed_rows
-                )
-            if proof is not None and proof != candidate:
-                raise BatchWireError("Gemini Batch screened source changed")
-            self.io.read_ready()
-            self._fact(EOF + identity, candidate)
-            self.checkpoint("after_gemini_batch_eof", identity)
-            if not screened:
-                self._cursor(candidate, 0)
-            for index in range(position, len(screened)):
-                if self.io.result_rows == self.io.options.max_result_rows:
-                    break
-                line, projected = screened[index]
-                self._import_row(submission, candidate, members, index, line, projected)
+                if (
+                    await self.transport.metadata(
+                        "file", identity, observed.name, project_file
+                    )
+                    != file
+                    or await self._read_job(receipt) != status
+                ):
+                    raise BatchWireError(
+                        "Gemini Batch File or job confirmation changed"
+                    )
+
+                frames: list[StagedFrame] = []
+                screened: list[tuple[bytes, ScreenedBatchRow]] = []
+                if spool is not None and scanner is not None:
+                    spool.finish(scanner.frame)
+                    frames, candidate = scanner.finish(
+                        observed,
+                        spool.length,
+                        spool.digest.hexdigest(),
+                        checksum_verified=file.provider_sha256 is not None,
+                    )
+                elif developer:
+                    screened, candidate = self._scan_developer_file(
+                        raw,
+                        observed,
+                        members,
+                        checksum_verified=file.provider_sha256 is not None,
+                        committed_rows=committed_rows,
+                    )
+                else:
+                    screened, candidate = self._screen_file(
+                        raw, observed, members, committed_rows=committed_rows
+                    )
+                if proof is not None and proof != candidate:
+                    raise BatchWireError("Gemini Batch screened source changed")
+                self.io.read_ready()
+                self._fact(EOF + identity, candidate)
+                self.checkpoint("after_gemini_batch_eof", identity)
+                if not candidate.rows:
+                    self._cursor(candidate, 0)
+                for index in range(position, len(candidate.rows)):
+                    if self.io.result_rows == self.io.options.max_result_rows:
+                        break
+                    diagnostic = None
+                    if spool is not None:
+                        self.io.read_ready()
+                        staged = frames[index]
+                        line, projected = spool.read(
+                            staged,
+                            candidate.rows[index],
+                            native_comparative=self.native_comparative,
+                        )
+                        diagnostic = staged.diagnostic
+                    else:
+                        line, projected = screened[index]
+                    self._import_row(
+                        submission,
+                        candidate,
+                        members,
+                        index,
+                        line,
+                        projected,
+                        staged_diagnostic=diagnostic,
+                    )
+        except BudgetExhausted:
+            if self.file_version == 3:
+                self.collection_budget_unfit = True
+            raise
         except BatchWirePending:
-            if self._media_admitted:
+            if self._media_admitted and self.file_version != 3:
                 self.io.read_ready()
                 current = self._load(SOURCE + identity, BatchCursorV1)
                 retained = self._load(EOF + identity, self._eof_model)
-                if self._stalls(identity, current, retained)[1] >= 3:
+                if self._stalls(identity, current, retained)[1] == _MEDIA_STALL_LIMIT:
                     self._fail(identity, "collection_no_progress")
             raise
 
@@ -1652,116 +1781,30 @@ class GeminiBatchSession(BatchSession):
     ) -> tuple[list[tuple[bytes, ScreenedBatchRow]], GeminiBatchEOFV1]:
         self.io.physical_step()
         lines = (
-            raw.removesuffix(b"\n").split(b"\n", _DEVELOPER_FILE_RECORD_LIMIT)
+            raw.removesuffix(b"\n").split(b"\n", DEVELOPER_FILE_RECORD_LIMIT)
             if raw
             else []
         )
-        if len(lines) > _DEVELOPER_FILE_RECORD_LIMIT:
+        if len(lines) > DEVELOPER_FILE_RECORD_LIMIT:
             raise BatchWireError("Gemini Batch result has too many physical records")
-        candidates: dict[str, tuple[bytes, ScreenedBatchRow]] = {}
-        invalid: set[str] = set()
-        conflicts: set[str] = set()
-        malformed = missing_key = unknown = withheld = 0
+        scanner = DeveloperFileScan(
+            self.transport,
+            self.io,
+            members.keys(),
+            version=self.file_version,
+            native_comparative=self.native_comparative,
+            committed_rows=committed_rows,
+            stage=lambda line, projected: (line, projected),
+        )
         for line in lines:
-            self.io.physical_step()
-            if self.transport.unsafe_live_media(line):
-                withheld += 1
-                key = unambiguous_result_key(line)
-                if key is not None and key in members:
-                    if self.transport.unsafe_live_media(key.encode()):
-                        raise BatchWireError(
-                            "Gemini Batch media member identity is unsafe"
-                        )
-                    if key in candidates:
-                        conflicts.add(key)
-                    invalid.add(key)
-                continue
-            if (
-                self.expanded_file
-                and self.transport.route == CONFIGURED_DEVELOPER_ROUTE
-                and len(line) > MEDIA_LIMIT
-            ):
-                # A frame above the record limit cannot establish a member key.
-                malformed += 1
-                continue
-            try:
-                body = decode_assessment_output(line)
-            except ValueError:
-                malformed += 1
-                key = unambiguous_result_key(line)
-                if key is not None and key in members:
-                    if key in candidates:
-                        conflicts.add(key)
-                    invalid.add(key)
-                continue
-            key = (
-                cast(dict[str, object], body).get("key")
-                if isinstance(body, dict)
-                else None
-            )
-            if not isinstance(key, str) or not key:
-                missing_key += 1
-                continue
-            if key not in members:
-                unknown += 1
-                continue
-            prior = candidates.get(key)
-            if prior is not None:
-                if prior[0] != line:
-                    conflicts.add(key)
-                continue
-            try:
-                projected = self.transport.screen_member(
-                    line,
-                    members.keys(),
-                    native_comparative=self.native_comparative,
-                    committed_rows=committed_rows,
-                )
-            except BatchWireError:
-                invalid.add(key)
-                continue
-            if key in invalid:
-                conflicts.add(key)
-            candidates[key] = line, projected
+            scanner.frame(line)
         self.io.read_ready()
-        if not withheld and self.transport.unsafe_live_media(raw):
+        if not scanner.withheld and self.transport.unsafe_live_media(raw):
             raise BatchWireError(
                 "Gemini Batch media privacy boundaries are unclassifiable"
             )
-        selected = [value for key, value in candidates.items() if key not in conflicts]
-        exact_file = not (
-            malformed or missing_key or unknown or withheld or conflicts or invalid
-        ) and all(projected[4] for _, projected in selected)
-        verified_rows = tuple(
-            GeminiBatchRowV1(
-                key=projected[0],
-                screened_sha256=bytes_digest(projected[3]),
-                original_sha256=bytes_digest(line) if projected[4] else None,
-            )
-            for line, projected in selected
-        )
-        scan_model = (
-            GeminiBatchFileScanV2 if self.expanded_file else GeminiBatchFileScanV1
-        )
-        return selected, self._eof_model.model_validate(
-            dict(
-                binding=binding,
-                rows=verified_rows,
-                scan=scan_model(
-                    local_sha256=bytes_digest(raw) if exact_file else None,
-                    byte_length=len(raw) if exact_file else None,
-                    provider_checksum_verified=True if checksum_verified else None,
-                    malformed_rows=malformed,
-                    missing_key_rows=missing_key,
-                    unknown_key_rows=unknown,
-                    withheld_rows=withheld,
-                    invalid_keys=tuple(sorted(invalid - conflicts)),
-                    conflicting_keys=tuple(sorted(conflicts)),
-                    missing_keys=tuple(
-                        sorted(members.keys() - candidates.keys() - invalid)
-                    ),
-                ),
-            )
+        return scanner.finish(
+            binding, len(raw), bytes_digest(raw), checksum_verified=checksum_verified
         )
 
     def _member_receipt(
@@ -1830,7 +1873,13 @@ class GeminiBatchSession(BatchSession):
                 break
             try:
                 raw, screened = read_retained_member(
-                    self.store, prior.retained, row.key, transport=self.transport
+                    self.store,
+                    prior.retained,
+                    row.key,
+                    transport=self.transport,
+                    record_limit=self.transport.max_record_bytes,
+                    native_comparative=self.native_comparative
+                    and self.file_version == 3,
                 )
             finally:
                 self.io.read_ready()
@@ -1846,6 +1895,8 @@ class GeminiBatchSession(BatchSession):
         position: int,
         raw: bytes,
         screened: ScreenedBatchRow,
+        *,
+        staged_diagnostic: bytes | None = None,
     ) -> None:
         row = proof.rows[position]
         member = members[row.key]
@@ -1864,7 +1915,11 @@ class GeminiBatchSession(BatchSession):
             )
             self._claim(submission.submission_id)
             if self.manifest.capture == "full" and screened[1].kind == "provider_error":
-                diagnostic = self.transport.member_diagnostic(raw, row.key)
+                diagnostic = (
+                    staged_diagnostic
+                    if self.file_version == 3
+                    else self.transport.member_diagnostic(raw, row.key)
+                )
                 if diagnostic is not None:
                     self.io.read_ready()
                     self.store.publish_reference(

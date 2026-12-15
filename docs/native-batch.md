@@ -55,7 +55,8 @@ retained input from full capture. The Python report keeps its jobs in memory
 and carries no raw request text. Retries are outside its initial membership.
 The Gemini File ceiling in the table is the default. The optional
 [configured V18 envelope](#configured-credential-execution) reports its sealed
-128 KiB File ceiling in the same plan.
+128 KiB File ceiling in the same plan. The V19 streaming envelope reports
+its 8 MiB File and 512 KiB record ceilings.
 
 ### Offline input-token estimates (issue #221)
 
@@ -2439,12 +2440,52 @@ A fresh process can reread the same named File from byte zero after an
 interrupted transfer, and use the screened EOF and saved member checkpoint
 after partial import. Already committed physical usage is counted once. The
 installed offline fixtures collect 74,848 bytes for rubric scoring and
-77,856 bytes for comparative scoring with 16 members each. Collection beyond
-this envelope requires a separately verified source strategy that can finish
-the complete output under bounded memory, steps, and replay. Such a strategy
-would need to preserve the original File identity and verify EOF without
-repeatedly reading an unfit prefix. An existing V16 job above its sealed
-ceiling cannot be upgraded by resealing its receipt.
+77,856 bytes for comparative scoring with 16 members each. An existing V16 or V18 job stays under its original seal.
+
+For a new configured run, `batch prepare --enable-remote
+--gemini-stream-result-file` seals V19 on the same rubric and comparative
+routes. V19 accepts one job of up to 16 members with at most 16 MiB of
+input. Collection admits one result File up to 8 MiB, up to 32 physical
+JSONL records, and at most 512 KiB per delimiter-free record. A frame above
+that limit fails the source because the collector cannot screen it. The
+input and output ceilings apply independently. Larger inputs and multiple
+jobs remain outside this route.
+
+V19 uses the documented Developer media GET for the File named by the
+original Job. A File size, provider checksum, or HTTP Content-Length is
+required. The collector checks every declared length and checksum, reaches
+EOF, closes the stream, and reconfirms the Job and File before writing File
+EOF evidence V3. It reads at most 640 media advances, including EOF, within
+the invocation byte and deadline budgets. With no File size the step and
+byte reserve covers the full configured ceiling. Each transfer holds one
+bounded frame and stages only screened frames in one private temporary
+file of at most 8 MiB. Scratch is discarded on exit. Minimal capture keeps
+its existing hash-only durable response evidence. File and EOF evidence V3
+use the existing audit V4 and named verification checks.
+
+The reserve check reports `collection_budget_unfit` before requesting media
+if the remaining steps or bytes cannot cover the pass. A pass that runs out
+of time also reports this code. An interrupted transfer
+can be read again from byte zero under the same Job, File and bound
+credential. A fresh read compares any saved screened EOF proof before importing
+more members. Each pass admits one media transfer. After three admissions
+at the same frontier without a new EOF or member checkpoint, V19 pauses
+automatic collection and reports `collection_retry_download_required`.
+The original Job is still accepted and the source is pending.
+
+Use a fresh `batch collect --gemini-retry-download` with the same store,
+run, V19 seal and configured credential to admit one download at that
+frontier. The retry is journaled against the preceding admission. Another
+interruption leaves automatic collection paused. A verified EOF or member
+checkpoint restores the usual automatic allowance. Older V19 runs that
+recorded `collection_no_progress` at the same frontier support the same
+explicit retry. The original receipt, Job, File, source integrity and local
+stop checks still govern collection.
+
+A row-limited pass can require another complete download of the same File.
+Leave the result-row budget at its default to import the whole verified
+File in one pass.
+[Google’s Batch download flow](https://ai.google.dev/gemini-api/docs/batch-api)
 
 The first explicit submit binds the selected Developer API key source and
 value to the run and the seal under executor ownership. The private verifier

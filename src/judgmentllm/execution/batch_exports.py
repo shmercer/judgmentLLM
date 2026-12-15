@@ -73,18 +73,23 @@ from judgmentllm.execution.batch_settled import (
     verify_settled_create,
 )
 from judgmentllm.gemini_batch_models import (
+    EOF_MODELS,
+    FILE_MODELS,
     BatchRoute,
     GeminiBatchAdmissionV1,
     GeminiBatchCarrierV1,
     GeminiBatchCreateReceiptV1,
     GeminiBatchEOFV1,
     GeminiBatchEOFV2,
+    GeminiBatchEOFV3,
     GeminiBatchFailureV1,
     GeminiBatchFileV1,
     GeminiBatchFileV2,
+    GeminiBatchFileV3,
     GeminiBatchHTTPV1,
     GeminiBatchJobV1,
     GeminiBatchSelectionV1,
+    GeminiFileVersion,
 )
 from judgmentllm.io import export_results_csv, write_results_jsonl
 from judgmentllm.output_contracts import decode_assessment_output
@@ -359,8 +364,10 @@ class GeminiBatchControlProvenanceV1(BatchControlProvenanceV1):
         | GeminiBatchJobV1
         | GeminiBatchFileV1
         | GeminiBatchFileV2
+        | GeminiBatchFileV3
         | GeminiBatchEOFV1
         | GeminiBatchEOFV2
+        | GeminiBatchEOFV3
         | GeminiBatchAdmissionV1
         | GeminiBatchCarrierV1
         | GeminiBatchFailureV1
@@ -422,9 +429,11 @@ _GEMINI_CURSORS = {
         GeminiBatchCarrierV1,
         GeminiBatchEOFV1,
         GeminiBatchEOFV2,
+        GeminiBatchEOFV3,
         GeminiBatchFailureV1,
         GeminiBatchFileV1,
         GeminiBatchFileV2,
+        GeminiBatchFileV3,
         GeminiBatchHTTPV1,
         GeminiBatchSelectionV1,
     )
@@ -815,6 +824,7 @@ def export_batch_audit(
                     store,
                     cast(BatchAuditManifestV4, bundle),
                     expanded_file_route=manifest.expanded_file_route,
+                    file_version=manifest.gemini_file_version,
                 )
                 named = cast(BatchAuditManifestV4, bundle)
                 _verify_named_gemini_jobs_and_members(
@@ -1001,9 +1011,16 @@ def export_batch_audit(
                                     "batch audit member differs from its bridge"
                                 )
                             store.verify(repository.get_artifact(run_id, row[1]))
-                            if gemini and evidence.retained.relative_path is not None:
+                            if (
+                                isinstance(manifest, ExecutableRunManifestV16)
+                                and evidence.retained.relative_path is not None
+                            ):
                                 _read_gemini_audit_member(
-                                    store, evidence, fixture=fixture
+                                    store,
+                                    evidence,
+                                    fixture=fixture,
+                                    file_version=manifest.gemini_file_version,
+                                    native_comparative=manifest.native_comparative,
                                 )
                             else:
                                 store.verify(evidence.retained)
@@ -1179,6 +1196,7 @@ def export_batch_audit(
                                 entity,
                                 record,
                                 expanded_file_route=manifest.expanded_file_route,
+                                file_version=manifest.gemini_file_version,
                             )
                         yield control_model.model_validate(
                             dict(
@@ -1438,6 +1456,7 @@ def _verify_gemini_control(
     record: EvidenceModel,
     *,
     expanded_file_route: BatchRoute | None,
+    file_version: GeminiFileVersion,
 ) -> None:
     from judgmentllm.execution.gemini_batch import (
         ADMISSION,
@@ -1451,8 +1470,6 @@ def _verify_gemini_control(
         cursor_for,
         file_binding,
     )
-
-    expanded_file = expanded_file_route is not None
 
     def retained(event: str, key: str, digest: str | None = None) -> bytes:
         return _gemini_fact_at(
@@ -1598,12 +1615,12 @@ def _verify_gemini_control(
             status,
             accepted(record.submission_id),
             record.size,
-            expanded_file=expanded_file,
+            file_version=file_version,
         ):
             raise IntegrityError("Gemini Batch audit File binding differs")
     elif isinstance(record, GeminiBatchEOFV1):
         expected_kind, expected_entity = "cursor", EOF + record.binding.submission_id
-        if isinstance(record, GeminiBatchEOFV2) != expanded_file or canonical_bytes(
+        if type(record) is not EOF_MODELS[file_version] or canonical_bytes(
             record.binding
         ) != retained("cursor", FILE + record.binding.submission_id):
             raise IntegrityError("Gemini Batch audit EOF lacks its File")
@@ -1631,9 +1648,7 @@ def _verify_gemini_control(
                 )
     elif isinstance(record, BatchCursorV1):
         expected_kind, expected_entity = "cursor", SOURCE + record.submission_id
-        proof = (
-            GeminiBatchEOFV2 if expanded_file else GeminiBatchEOFV1
-        ).model_validate_json(
+        proof = EOF_MODELS[file_version].model_validate_json(
             retained("cursor", EOF + record.submission_id, record.index_sha256)
         )
         if record.position > len(proof.rows) or record != cursor_for(
@@ -1643,12 +1658,48 @@ def _verify_gemini_control(
     elif isinstance(record, GeminiBatchAdmissionV1):
         if not entity.startswith(ADMISSION):
             raise IntegrityError("Gemini Batch audit admission namespace differs")
-        binding = (
-            GeminiBatchFileV2 if expanded_file else GeminiBatchFileV1
-        ).model_validate_json(retained("cursor", FILE + entity[len(ADMISSION) :]))
+        binding = FILE_MODELS[file_version].model_validate_json(
+            retained("cursor", FILE + entity[len(ADMISSION) :])
+        )
         if binding.source_id != record.source_id:
             raise IntegrityError("Gemini Batch audit admission differs")
         expected_kind, expected_entity = "cursor", ADMISSION + binding.submission_id
+        repeated_retry = False
+        if file_version == 3 and record.sequence > 1:
+            previous_raw = retained("cursor", expected_entity)
+            previous = GeminiBatchAdmissionV1.model_validate_json(previous_raw)
+            if (
+                record.sequence != previous.sequence + 1
+                or record.source_id != previous.source_id
+                or record.frontier < previous.frontier
+                or previous.had_eof
+                and not record.had_eof
+            ):
+                raise IntegrityError("Gemini Batch audit admission sequence differs")
+            progressed = (
+                record.frontier > previous.frontier
+                or record.had_eof
+                and not previous.had_eof
+            )
+            stalls = 1 if progressed else min(previous.stalls + 1, 3)
+            repeated_retry = not progressed and previous.stalls == 3
+            if record.stalls != stalls or (
+                repeated_retry and record.retry_of != bytes_digest(previous_raw)
+            ):
+                raise IntegrityError(
+                    "Gemini Batch audit download retry differs from its admission"
+                )
+        if (record.retry_of is not None) != repeated_retry or (
+            repeated_retry
+            and repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='stop' AND fact_seq<? LIMIT 1",
+                (run_id, sequence),
+            ).fetchone()
+            is not None
+        ):
+            raise IntegrityError(
+                "Gemini Batch audit download retry differs from its admission"
+            )
     elif isinstance(record, GeminiBatchFailureV1):
         expected_kind, expected_entity = "cursor", FAILURE + record.submission_id
         accepted(record.submission_id)
@@ -1677,13 +1728,15 @@ def _verify_gemini_control(
         ).fetchone()
         blocked = repository.connection.execute(
             "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND fact_seq<? "
-            "AND (entity_id IN (?,?) OR (entity_id=? AND json_extract(record_json,'$.exhausted')=1)) "
-            "LIMIT 1",
+            "AND (entity_id=? OR "
+            "(entity_id=? AND (?=0 OR json_extract(record_json,'$.code') IS NOT 'collection_no_progress')) "
+            "OR (entity_id=? AND json_extract(record_json,'$.exhausted')=1)) LIMIT 1",
             (
                 run_id,
                 sequence,
                 expected_entity,
                 FAILURE + record.submission_id,
+                file_version == 3,
                 SOURCE + record.submission_id,
             ),
         ).fetchone()
@@ -1722,6 +1775,7 @@ def _verify_named_gemini_controls(
     bundle: BatchAuditManifestV4,
     *,
     expanded_file_route: BatchRoute | None,
+    file_version: GeminiFileVersion,
 ) -> None:
     companion = next(file for file in bundle.files if file.name == "controls.jsonl")
     path = store.verify(companion.artifact)
@@ -1765,6 +1819,7 @@ def _verify_named_gemini_controls(
                 control.entity_id,
                 control.record,
                 expanded_file_route=expanded_file_route,
+                file_version=file_version,
             )
             count += 1
     if count != companion.rows:
@@ -1927,15 +1982,29 @@ def _verify_gemini_job_at_cut(
 
 
 def _read_gemini_audit_member(
-    store: ArtifactStore, evidence: BatchMemberReceiptV1, *, fixture: bool
+    store: ArtifactStore,
+    evidence: BatchMemberReceiptV1,
+    *,
+    fixture: bool,
+    file_version: GeminiFileVersion,
+    native_comparative: bool,
 ) -> None:
+    from judgmentllm._gemini_batch_wire import MEDIA_LIMIT
+    from judgmentllm.batch_models import GEMINI_STREAM_RESULT_RECORD_BYTES
     from judgmentllm.execution.gemini_batch import read_retained_member
 
     if store.bounded_reads:
         store.verify(evidence.retained)
     try:
         _, (_, response, reported, _, exact) = read_retained_member(
-            store, evidence.retained, evidence.member_key, fixture=fixture
+            store,
+            evidence.retained,
+            evidence.member_key,
+            fixture=fixture,
+            record_limit=GEMINI_STREAM_RESULT_RECORD_BYTES
+            if file_version == 3
+            else MEDIA_LIMIT,
+            native_comparative=native_comparative and file_version == 3,
         )
     except BatchWireError:
         raise IntegrityError("Gemini Batch audit retained member is unsafe") from None
@@ -1962,7 +2031,8 @@ def _verify_gemini_member_at_cut(
     link: BatchMemberProvenanceV1,
     receipt: GeminiBatchCreateReceiptV1 | None,
     *,
-    expanded_file: bool,
+    file_version: GeminiFileVersion,
+    native_comparative: bool,
 ) -> bool:
     from judgmentllm.execution.gemini_batch import EOF
 
@@ -2057,9 +2127,7 @@ def _verify_gemini_member_at_cut(
         raise IntegrityError("Gemini Batch audit member observation bridge differs")
     if receipt is None or receipt.instance_id != identity.submission_id:
         raise IntegrityError("Gemini Batch audit member differs from its accepted job")
-    proof = (
-        GeminiBatchEOFV2 if expanded_file else GeminiBatchEOFV1
-    ).model_validate_json(
+    proof = EOF_MODELS[file_version].model_validate_json(
         _gemini_fact_at(
             repository,
             store,
@@ -2110,7 +2178,11 @@ def _verify_gemini_member_at_cut(
         raise IntegrityError("Gemini Batch audit retained identity differs")
     if capture == "full":
         _read_gemini_audit_member(
-            store, evidence, fixture=receipt.carrier_sha256 is None
+            store,
+            evidence,
+            fixture=receipt.carrier_sha256 is None,
+            file_version=file_version,
+            native_comparative=native_comparative,
         )
     return True
 
@@ -2159,7 +2231,8 @@ def _verify_named_gemini_jobs_and_members(
                     manifest.capture,
                     link,
                     receipt,
-                    expanded_file=manifest.expanded_file_route is not None,
+                    file_version=manifest.gemini_file_version,
+                    native_comparative=manifest.native_comparative,
                 )
                 members += 1
             jobs += 1

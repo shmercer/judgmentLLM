@@ -1598,7 +1598,7 @@ async def aresume_run(
                 # sources under ownership before any eligible attempt can dispatch.
                 _preparation_seal = run.manifest_sha256
         decisions_manifest = None
-        if sealed is not None and sealed.schema_version in (12, 13, 14, 16, 17, 18):
+        if sealed is not None and sealed.schema_version in (12, 13, 14, 16, 17, 18, 19):
             from judgmentllm.batch_models import BatchMockOptions
             from judgmentllm.native_batch import aresume_batch
 
@@ -1791,7 +1791,7 @@ def export_run_provenance(
             raise ValueError(
                 "explicit occurrence export requires a frozen V4 Decisions run"
             )
-        if manifest.schema_version in (12, 13, 14, 16, 17, 18):
+        if manifest.schema_version in (12, 13, 14, 16, 17, 18, 19):
             from judgmentllm.native_batch import export_batch_provenance
 
             return export_batch_provenance(identifier, store=root)
@@ -1841,7 +1841,7 @@ def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunSta
             preflight_run_write(repository, identifier, gemini_execution=True)
             batch = (
                 _load_manifest(repository, identifier, unsealed=False).schema_version
-                in (12, 13, 14, 16)
+                in (12, 13, 14, 16, 19)
                 if repository.get_run(identifier).manifest_sha256 is not None
                 else False
             )
