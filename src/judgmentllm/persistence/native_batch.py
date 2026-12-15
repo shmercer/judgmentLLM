@@ -309,7 +309,7 @@ def detail(
     run_id: str,
     shard_count: int,
     *,
-    gemini_direct_envelope: bool = False,
+    gemini_expanded_file: bool = False,
 ) -> BatchDetailV1:
     connection = repository.connection
     shard_count = int(
@@ -386,7 +386,7 @@ def detail(
         from judgmentllm.execution.gemini_batch import collection_summary
 
         collection = collection_summary(
-            repository, run_id, direct_envelope=gemini_direct_envelope
+            repository, run_id, expanded_file=gemini_expanded_file
         )
         unread_sources = bool(collection.pending_sources or collection.failed_sources)
     return BatchDetailV1(

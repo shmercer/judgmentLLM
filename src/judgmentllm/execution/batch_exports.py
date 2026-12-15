@@ -73,6 +73,7 @@ from judgmentllm.execution.batch_settled import (
     verify_settled_create,
 )
 from judgmentllm.gemini_batch_models import (
+    BatchRoute,
     GeminiBatchAdmissionV1,
     GeminiBatchCarrierV1,
     GeminiBatchCreateReceiptV1,
@@ -121,7 +122,6 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV16,
-    ExecutableRunManifestV17,
     NativeBatchManifest,
 )
 from judgmentllm.providers.openai_batch_diagnostics import (
@@ -814,7 +814,7 @@ def export_batch_audit(
                     inspection,
                     store,
                     cast(BatchAuditManifestV4, bundle),
-                    direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
+                    expanded_file_route=manifest.expanded_file_route,
                 )
                 named = cast(BatchAuditManifestV4, bundle)
                 _verify_named_gemini_jobs_and_members(
@@ -1168,7 +1168,7 @@ def export_batch_audit(
                                 entity,
                                 record,
                             )
-                        if gemini:
+                        if isinstance(manifest, ExecutableRunManifestV16):
                             _verify_gemini_control(
                                 repository,
                                 store,
@@ -1178,9 +1178,7 @@ def export_batch_audit(
                                 kind,
                                 entity,
                                 record,
-                                direct_envelope=isinstance(
-                                    manifest, ExecutableRunManifestV17
-                                ),
+                                expanded_file_route=manifest.expanded_file_route,
                             )
                         yield control_model.model_validate(
                             dict(
@@ -1439,7 +1437,7 @@ def _verify_gemini_control(
     entity: str,
     record: EvidenceModel,
     *,
-    direct_envelope: bool,
+    expanded_file_route: BatchRoute | None,
 ) -> None:
     from judgmentllm.execution.gemini_batch import (
         ADMISSION,
@@ -1453,6 +1451,8 @@ def _verify_gemini_control(
         cursor_for,
         file_binding,
     )
+
+    expanded_file = expanded_file_route is not None
 
     def retained(event: str, key: str, digest: str | None = None) -> bytes:
         return _gemini_fact_at(
@@ -1521,8 +1521,8 @@ def _verify_gemini_control(
         if (
             carrier_at_cut() is not None
             or (record.run_id, record.manifest_sha256) != (run_id, seal)
-            or direct_envelope
-            and record.route != "developer_wire_fixture"
+            or expanded_file_route is not None
+            and record.route != expanded_file_route
         ):
             raise IntegrityError("Gemini Batch audit carrier differs from the run")
         expected_kind, expected_entity = "cursor", CARRIER
@@ -1598,12 +1598,12 @@ def _verify_gemini_control(
             status,
             accepted(record.submission_id),
             record.size,
-            direct_envelope=direct_envelope,
+            expanded_file=expanded_file,
         ):
             raise IntegrityError("Gemini Batch audit File binding differs")
     elif isinstance(record, GeminiBatchEOFV1):
         expected_kind, expected_entity = "cursor", EOF + record.binding.submission_id
-        if isinstance(record, GeminiBatchEOFV2) != direct_envelope or canonical_bytes(
+        if isinstance(record, GeminiBatchEOFV2) != expanded_file or canonical_bytes(
             record.binding
         ) != retained("cursor", FILE + record.binding.submission_id):
             raise IntegrityError("Gemini Batch audit EOF lacks its File")
@@ -1617,8 +1617,9 @@ def _verify_gemini_control(
                 (run_id, record.binding.submission_id),
             )
             if not (
-                carrier.route == "developer_wire_fixture"
-                or (carrier.authenticated and not direct_envelope)
+                carrier.route == expanded_file_route
+                if expanded_file_route is not None
+                else carrier.route == "developer_wire_fixture" or carrier.authenticated
             ) or {row[0] for row in members} != {
                 *(row.key for row in record.rows),
                 *record.scan.invalid_keys,
@@ -1631,7 +1632,7 @@ def _verify_gemini_control(
     elif isinstance(record, BatchCursorV1):
         expected_kind, expected_entity = "cursor", SOURCE + record.submission_id
         proof = (
-            GeminiBatchEOFV2 if direct_envelope else GeminiBatchEOFV1
+            GeminiBatchEOFV2 if expanded_file else GeminiBatchEOFV1
         ).model_validate_json(
             retained("cursor", EOF + record.submission_id, record.index_sha256)
         )
@@ -1643,7 +1644,7 @@ def _verify_gemini_control(
         if not entity.startswith(ADMISSION):
             raise IntegrityError("Gemini Batch audit admission namespace differs")
         binding = (
-            GeminiBatchFileV2 if direct_envelope else GeminiBatchFileV1
+            GeminiBatchFileV2 if expanded_file else GeminiBatchFileV1
         ).model_validate_json(retained("cursor", FILE + entity[len(ADMISSION) :]))
         if binding.source_id != record.source_id:
             raise IntegrityError("Gemini Batch audit admission differs")
@@ -1720,7 +1721,7 @@ def _verify_named_gemini_controls(
     store: ArtifactStore,
     bundle: BatchAuditManifestV4,
     *,
-    direct_envelope: bool,
+    expanded_file_route: BatchRoute | None,
 ) -> None:
     companion = next(file for file in bundle.files if file.name == "controls.jsonl")
     path = store.verify(companion.artifact)
@@ -1763,7 +1764,7 @@ def _verify_named_gemini_controls(
                 control.kind,
                 control.entity_id,
                 control.record,
-                direct_envelope=direct_envelope,
+                expanded_file_route=expanded_file_route,
             )
             count += 1
     if count != companion.rows:
@@ -1961,7 +1962,7 @@ def _verify_gemini_member_at_cut(
     link: BatchMemberProvenanceV1,
     receipt: GeminiBatchCreateReceiptV1 | None,
     *,
-    direct_envelope: bool,
+    expanded_file: bool,
 ) -> bool:
     from judgmentllm.execution.gemini_batch import EOF
 
@@ -2057,7 +2058,7 @@ def _verify_gemini_member_at_cut(
     if receipt is None or receipt.instance_id != identity.submission_id:
         raise IntegrityError("Gemini Batch audit member differs from its accepted job")
     proof = (
-        GeminiBatchEOFV2 if direct_envelope else GeminiBatchEOFV1
+        GeminiBatchEOFV2 if expanded_file else GeminiBatchEOFV1
     ).model_validate_json(
         _gemini_fact_at(
             repository,
@@ -2158,7 +2159,7 @@ def _verify_named_gemini_jobs_and_members(
                     manifest.capture,
                     link,
                     receipt,
-                    direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
+                    expanded_file=manifest.expanded_file_route is not None,
                 )
                 members += 1
             jobs += 1

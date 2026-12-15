@@ -214,15 +214,18 @@ class GeminiBatchAdapter:
         budget: GeminiInvocationBudget,
         diagnostic: Callable[[GeminiBatchHTTPV1], str],
         *,
-        direct_envelope: bool = False,
+        expanded_file: bool = False,
     ) -> None:
-        if direct_envelope and self.route != "developer_wire_fixture":
+        if expanded_file and self.route not in (
+            "developer_wire_fixture",
+            CONFIGURED_DEVELOPER_ROUTE,
+        ):
             raise IntegrityError(
-                "Gemini direct result envelope requires the Developer-wire fixture"
+                "Gemini expanded result File requires a supported Developer route"
             )
         self.max_source_bytes = (
             GEMINI_DIRECT_RESULT_FILE_BYTES
-            if direct_envelope
+            if expanded_file
             else self._context.max_source_bytes
         )
         self._budget = budget

@@ -99,6 +99,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
     ExecutableRunManifestV17,
+    ExecutableRunManifestV18,
     ExemplarCommitment,
     FrozenSnapshotAuthorization,
     NativeBatchManifest,
@@ -164,6 +165,7 @@ def _manifest(
     *,
     gemini_batch: GeminiBatchContextV1 | None = None,
     gemini_direct_envelope: bool = False,
+    gemini_expanded_result_file: bool = False,
     staged_batch_partition: bool = False,
 ) -> ExecutableManifest:
     assert not isinstance(spec, RunSpecV4)
@@ -277,7 +279,9 @@ def _manifest(
         from judgmentllm.gemini_batch_transport import is_native_comparative
 
         gemini_manifest_type = (
-            ExecutableRunManifestV17
+            ExecutableRunManifestV18
+            if gemini_expanded_result_file
+            else ExecutableRunManifestV17
             if gemini_direct_envelope
             else ExecutableRunManifestV16
             if isinstance(gemini_batch, GeminiBatchExecutionContextV1)
@@ -290,7 +294,7 @@ def _manifest(
             batch_member_count=0,
             batch_index_sha256="0" * 64,
         )
-        if gemini_direct_envelope:
+        if gemini_direct_envelope or gemini_expanded_result_file:
             from judgmentllm.batch_models import GEMINI_DIRECT_RESULT_FILE_BYTES
 
             manifest_data["max_result_file_bytes"] = GEMINI_DIRECT_RESULT_FILE_BYTES
@@ -445,6 +449,7 @@ def prepare_run(
     _openai_partition_override: OpenAIOrdinaryPartitionV1 | None = None,
     _gemini_execution: bool = False,
     _gemini_direct_envelope: bool = False,
+    _gemini_expanded_result_file: bool = False,
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
     | None = None,
 ) -> PreparedRun:
@@ -463,7 +468,17 @@ def prepare_run(
         raise PreparationError(
             "The Gemini direct fixture requires Batch execution preparation"
         )
+    if _gemini_expanded_result_file and (
+        not _gemini_execution or _gemini_direct_envelope
+    ):
+        raise PreparationError(
+            "The expanded Gemini File requires configured Batch preparation"
+        )
     if isinstance(spec_or_path, RunSpecV4):
+        if _gemini_expanded_result_file:
+            raise PreparationError(
+                "The expanded Gemini File requires native JSON Schema Batch"
+            )
         if _batch_job_targets is not None:
             _require_staged_batch_scope(spec_or_path)
         from judgmentllm.preparation.decisions import prepare_decisions_run
@@ -547,6 +562,13 @@ def prepare_run(
             gemini_batch = (
                 execution_context(spec) if _gemini_execution else batch_context(spec)
             )
+            if _gemini_expanded_result_file and (
+                not isinstance(spec, RunSpecV3)
+                or spec.prompt.structured_output != "native"
+            ):
+                raise PreparationError(
+                    "The expanded Gemini File requires native JSON Schema Batch"
+                )
             if _gemini_direct_envelope and (
                 not isinstance(spec, RunSpecV3)
                 or spec.task_kind != "rubric"
@@ -715,6 +737,7 @@ def prepare_run(
                 transport_context,
                 gemini_batch=gemini_batch,
                 gemini_direct_envelope=_gemini_direct_envelope,
+                gemini_expanded_result_file=_gemini_expanded_result_file,
                 staged_batch_partition=_batch_job_targets is not None,
             )
             if _batch_adapter is not None:
@@ -789,6 +812,13 @@ def prepare_run(
                                 update={"ordinary_partition": partition}
                             )
                         )
+                if isinstance(manifest, ExecutableRunManifestV18) and shard_count != 1:
+                    from judgmentllm.lifecycle_models import LifecycleError
+
+                    raise LifecycleError(
+                        "validation",
+                        "The expanded Gemini File requires exactly one native Batch job",
+                    )
                 if isinstance(manifest, ExecutableRunManifestV17):
                     try:
                         manifest = _revalidate_record(manifest)
@@ -1426,11 +1456,12 @@ def open_original_gemini_batch_run(
             repository, run_id, unsealed=False, artifacts=artifacts, published_raw=raw
         )
         if (
-            type(manifest) is not ExecutableRunManifestV16
+            not isinstance(manifest, ExecutableRunManifestV16)
+            or isinstance(manifest, ExecutableRunManifestV17)
             or manifest.batch_shard_count != 1
         ):
             raise PreparationError(
-                "Gemini Batch requires a V16 preparation with one job"
+                "Gemini Batch requires a V16 or V18 preparation with one job"
             )
         if manifest.configuration_location != str(config):
             raise PreparationError(

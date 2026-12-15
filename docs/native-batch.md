@@ -53,6 +53,9 @@ and commas. A request exactly at the cap fits, and a request too large for an
 empty job fails with its position and byte requirement. Nonempty plans require
 retained input from full capture. The Python report keeps its jobs in memory
 and carries no raw request text. Retries are outside its initial membership.
+The Gemini File ceiling in the table is the default. The optional
+[configured V18 envelope](#configured-credential-execution) reports its sealed
+128 KiB File ceiling in the same plan.
 
 ### Offline input-token estimates (issue #221)
 
@@ -2241,8 +2244,8 @@ rejects a second shard before publishing the manifest.
 The fixture resumes the 66,448-byte File with known and unknown lengths,
 and rejects a 132,896-byte File in both cases. The 64 KiB row limit, the
 32-physical-record scan limit and the invocation budgets still apply.
-Public execution preparation continues to seal V16 and keyring admission
-remains V16-only.
+Default execution preparation and Linux keyring admission use V16. The
+configured route can explicitly seal the expanded V18 envelope below.
 
 ### Explicit native rubric output
 
@@ -2354,6 +2357,37 @@ output orders. The separate Linux keyring route retains its original settings
 scope. Multiple shards, frozen-source overrides, scientific retry and remote
 cancellation stay gated. The V16 cap remains 16 members
 and 16 MiB of keyed input, with a 64 KiB aggregate result File limit.
+
+For a new configured run, add `--gemini-expanded-result-file` to
+`batch prepare --enable-remote` to seal V18. It accepts the same native rubric
+and independent forced-choice comparative settings and requires exactly one
+job. The input limits stay at 16 physical members and 16 MiB. The result limits
+are 131,072 bytes per File, 65,536 bytes per delimiter-free record and 32
+physical records per scan. V18 requires the configured Developer route and uses
+File and EOF evidence V2 within audit V4. Prior V15, V16 and fixture V17 seals
+and named audit cuts retain their original meanings.
+
+Known File sizes above the sealed ceiling fail before requesting media. When
+the size is absent, admission reserves the entire File ceiling. Reads require
+valid HTTP framing and matching supplied lengths and checksums through EOF.
+Each invocation keeps the existing deadline, byte and physical-step accounting,
+with at most one admitted media transfer and at most 128 stream advances per
+response. The collector holds the bounded File in memory, screens its records
+and reconfirms the original Job and File before committing EOF. An oversized
+frame is excluded without an attributable result or usage. Verified siblings
+remain collectible. A tight invocation budget can report
+`collection_budget_unfit` before requesting media.
+
+A fresh process can reread the same named File from byte zero after an
+interrupted transfer, and use the screened EOF and saved member checkpoint
+after partial import. Already committed physical usage is counted once. The
+installed offline fixtures collect 74,848 bytes for rubric scoring and
+77,856 bytes for comparative scoring with 16 members each. Collection beyond
+this envelope requires a separately verified source strategy that can finish
+the complete output under bounded memory, steps, and replay. Such a strategy
+would need to preserve the original File identity and verify EOF without
+repeatedly reading an unfit prefix. An existing V16 job above its sealed
+ceiling cannot be upgraded by resealing its receipt.
 
 The first explicit submit binds the selected Developer API key source and
 value to the run and the seal under executor ownership. The private verifier
