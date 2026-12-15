@@ -248,6 +248,25 @@ def _batch_crosswalk(
                     - manifest.batch_shard_count
                 )
                 if (
+                    isinstance(manifest, ExecutableRunManifestV14)
+                    and shard_count > manifest.batch_shard_count
+                ):
+                    from judgmentllm.execution.anthropic_batch_retry import read_plan
+
+                    plan = read_plan(
+                        repository,
+                        run_id,
+                        through_event=bundle.cut.event_high_water_mark,
+                    )
+                    if plan is not None:
+                        if shard_count != manifest.batch_shard_count + 1:
+                            raise IntegrityError(
+                                "Anthropic Batch crosswalk has unexpected retry jobs"
+                            )
+                        minimum_members = (
+                            manifest.batch_member_count + plan.shard.member_count
+                        )
+                if (
                     shard_count < manifest.batch_shard_count
                     or member_file.rows < minimum_members
                     or (

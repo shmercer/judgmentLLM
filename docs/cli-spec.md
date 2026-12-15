@@ -1914,6 +1914,37 @@ are `native_batch.inspect_openai_batch_retry`,
 `native_batch.retry_openai_batch` and `native_batch.aretry_openai_batch`.
 [Eligibility and transport contract](native-batch.md#explicit-eligible-failure-retry-for-ordinary-responses-batch)
 
+## Retry eligible Anthropic Messages Batch expirations
+
+After collecting the original job, save its named V3 bundle ID from
+`results provenance`. On that same store and run ID, run
+`batch retry --bundle-id BUNDLE --inspect --json` to read the eligibility
+of each original request without resolving credentials. The CLI advertises
+`anthropic-messages-expiration-retry-v1` in `--capabilities`.
+
+Use `batch retry --bundle-id BUNDLE --retry-id RETRY_ID --json` with the
+original configured credential. Omit `--request-uid` to select all eligible
+requests, or repeat it for a subset of the original request UIDs. Include
+the original `--config` when required to reconstruct the sealed inputs.
+Supply `--expected-create-proof-sha256` to check a saved original create
+proof on inspection, retry and collection. Only `verified_expiration`
+qualifies. There is one follow-up job per run in this scope. Choose its
+entire selection before dispatch.
+
+Exit 0 includes the follow-up receipt in `data.create_receipt`. Keep
+that receipt, the original bundle, the retry ID and the exact selection.
+On exit 3, reissue the same command. A saved acknowledgment can be
+recovered, while an unresolved create intent stays pending without a
+second POST. Anthropic does not supply an exact lost-create lookup for
+this route. Once accepted, ordinary `batch collect` or `batch resume`
+collects the follow-up receipt on the same run. Open `results provenance
+--bundle-id BUNDLE` to read the historical original cut, or publish a new
+bundle for both attempts. The retry counts have the meanings described
+for Responses Batch above. The public Python entry points are
+`inspect_anthropic_batch_retry`, `retry_anthropic_batch` and
+`aretry_anthropic_batch`.
+[Messages Batch retry contract](native-batch.md#explicit-retry-of-ordinary-messages-batch-expirations)
+
 ## Settled direct rubric Batch audit
 
 Use `batch collect --publish-settled-cut --expected-create-proof-sha256 SHA256`

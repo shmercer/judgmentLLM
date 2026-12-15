@@ -1291,6 +1291,40 @@ OpenAI Batch separately requires verified original account continuity and new
 upload authority.
 [Issue #134 failure-evidence discussion](https://github.com/shmercer/judgmentLLM/issues/134#issuecomment-7658302028)
 
+### Explicit retry of ordinary Messages Batch expirations
+
+Ordinary configured native Messages Batch supports one follow-up create
+for one original single-job direct rubric or comparative run. Anthropic's
+[Batch processing guide](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
+specifies that an `expired` request never reached the model and is unbilled.
+The [results endpoint](https://platform.claude.com/docs/en/api/http/messages/batches/results)
+keys its outcome to the submitted request by `custom_id`. The retry
+requires a screened, attributable `expired` row and its original
+observation receipt from the exact accepted job's ended result stream.
+The original named cut must include the pinned source and verified EOF.
+Every original member must account for the terminal counts without gaps,
+duplicates, disputed rows, cancellation, or ambiguous evidence. A
+pending, missing, errored, canceled or successfully returned request
+remains outside the eligible class.
+
+The owned registration appends a physical attempt for each selected
+request and seals one follow-up job. Provider parameters, logical
+membership and comparative presentations are preserved. The only wire
+request change is a new deterministic `custom_id`. The original
+credential binding covers the new sender, and the accepted receipt is
+committed before projection. Messages Batch sends the request body in
+the create POST itself. Collection can project a saved acknowledgment
+after restart. A pending or missing acknowledgment cannot authorize
+a repeat create. A different retry ID cannot take that slot.
+
+After collection, a new V3 audit retains both attempts, and a named
+original audit retains its earlier results and usage. The comparative
+crosswalk links both attempts to the original occurrence and order.
+Aggregate usage once per physical observation. Unavailable token counts
+and reported or estimated costs remain null in the audit. Original-only
+settled rubric cuts should be saved before retry registration.
+[Installed command](cli-spec.md#retry-eligible-anthropic-messages-batch-expirations)
+
 ## OpenAI generative Batch (M5 PR3)
 
 Use the existing public batch services and CLI with V3 `openai/responses` or

@@ -105,6 +105,7 @@ def main(
             (
                 "openai-responses-original-wave-wait-v1",
                 "openai-responses-wave-retry-v1",
+                "anthropic-messages-expiration-retry-v1",
             )
         )
         typer.echo(json.dumps(protocols))

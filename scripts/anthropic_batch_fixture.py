@@ -173,7 +173,9 @@ class Service:
             if ordinal == 1 and position == 0
             else "succeeded"
         )
-        if kind == "expired":
+        if kind == "expired" or (
+            ordinal == 1 and position in self.get("expire_original_positions", [])
+        ):
             return {"type": "expired"}
         if kind == "errored":
             return {
@@ -198,7 +200,9 @@ class Service:
         return {
             "type": "succeeded",
             "message": {
-                "id": f"msg_{position}",
+                "id": f"msg_{position}"
+                if ordinal == 1
+                else f"msg_{ordinal}_{position}",
                 "type": "message",
                 "role": "assistant",
                 "model": model,

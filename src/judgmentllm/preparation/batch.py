@@ -12,6 +12,7 @@ from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 from judgmentllm.batch_models import (
     OPENAI_ORDINARY_MAX_JOBS,
     AnthropicBatchContextV1,
+    AnthropicBatchShardV1,
     BatchContext,
     BatchLimitsV1,
     BatchMemberV1,
@@ -621,6 +622,22 @@ def iter_verified_batch_shards(
             "ON p.run_id=m.run_id AND p.shard_id=m.shard_id WHERE p.run_id=? AND p.ordinal<=?",
             (run_id, through),
         ).fetchone()[0]
+    if (
+        isinstance(manifest, ExecutableRunManifestV14)
+        and through is not None
+        and through >= manifest.batch_shard_count
+    ):
+        from judgmentllm.execution.anthropic_batch_retry import read_plan
+
+        plan = read_plan(repository, run_id)
+        if plan is not None:
+            # The ordinary retry seals one child with its own physical count.
+            # Earlier cuts still use only the original member prefix.
+            if plan.shard.member_count > min(
+                manifest.batch_member_count, manifest.batch_context.limits.max_members
+            ):
+                raise IntegrityError("Anthropic Batch retry exceeds its member bound")
+            member_end = manifest.batch_member_count + plan.shard.member_count - 1
     members = rows(
         repository,
         "batch_prepared_members",
@@ -657,6 +674,7 @@ def iter_verified_batch_shards(
             initial_members += shard.member_count
         elif isinstance(manifest, ExecutableRunManifestV15) or (
             not isinstance(manifest, ExecutableRunManifestV13)
+            and not isinstance(manifest, ExecutableRunManifestV14)
             and shard.member_count != 1
         ):
             raise IntegrityError("Batch contains an unexpected child shard")
@@ -694,6 +712,22 @@ def iter_verified_batch_shards(
 
             if not has_legacy_retry_authorization(repository, manifest, shard, group):
                 verify_retry_members(repository, manifest, shard, group)
+        if not initial and isinstance(manifest, ExecutableRunManifestV14):
+            from judgmentllm.execution.anthropic_batch_retry import (
+                read_plan,
+                verify_retry_members,
+            )
+
+            if read_plan(repository, run_id) is not None:
+                if not isinstance(shard, AnthropicBatchShardV1):
+                    raise IntegrityError(
+                        "Anthropic Batch retry has another provider shard"
+                    )
+                verify_retry_members(repository, manifest, shard, group)
+            elif len(group) != 1:
+                raise IntegrityError(
+                    "Anthropic Batch contains an unexpected child shard"
+                )
         yield shard, group
     if next(members, None) is not None or (
         initial_shards,
@@ -927,6 +961,21 @@ def verify_child_shard(
         if not has_legacy_retry_authorization(
             prepared.repository, manifest, shard, members
         ):
+            verify_retry_members(prepared.repository, manifest, shard, members)
+            for member in members:
+                prepared.store.verify(member.prompt)
+                prepared.store.verify(member.payload)
+            prepared.store.verify(shard.input)
+            return
+    if isinstance(manifest, ExecutableRunManifestV14):
+        from judgmentllm.execution.anthropic_batch_retry import (
+            read_plan,
+            verify_retry_members,
+        )
+
+        if read_plan(prepared.repository, manifest.run_id) is not None:
+            if not isinstance(shard, AnthropicBatchShardV1):
+                raise IntegrityError("Anthropic Batch retry has another provider shard")
             verify_retry_members(prepared.repository, manifest, shard, members)
             for member in members:
                 prepared.store.verify(member.prompt)
