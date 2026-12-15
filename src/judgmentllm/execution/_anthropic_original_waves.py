@@ -603,12 +603,33 @@ def _release(session: AnthropicBatchSession, job: OriginalJob) -> ReleasedJob | 
     )
 
 
+def _verify_released_prefix(
+    session: AnthropicBatchSession, jobs: tuple[OriginalJob, ...]
+) -> list[ReleasedJob] | None:
+    """Recheck each claimed release under the current run owner."""
+    releases: list[ReleasedJob] = []
+    for job, successor in zip(jobs, jobs[1:], strict=False):
+        if successor.claim is None:
+            break
+        release = _release(session, job)
+        if release is None:
+            return None
+        if release != successor.claim.previous_release:
+            raise IntegrityError(
+                "Anthropic Batch wave differs from its earlier release"
+            )
+        releases.append(release)
+    return releases
+
+
 async def _dispatch(
     session: AnthropicBatchSession,
     candidate: OriginalJob,
     previous: OriginalJob | None,
     account: WaveAccount,
     spec: RunSpecification | None,
+    *,
+    verified_previous_release: ReleasedJob | None,
 ) -> AnthropicBatchCreateReceiptV1 | None:
     repository, run_id, seal = (
         session.repository,
@@ -630,9 +651,11 @@ async def _dispatch(
         raise IntegrityError(
             "Anthropic original wave cannot prove the create is unsent"
         )
-    release = _release(session, previous) if previous is not None else None
+    release = verified_previous_release
     if previous is not None and release is None:
-        return None
+        release = _release(session, previous)
+        if release is None:
+            return None
 
     if session.prepared is None:
         session.open_sources(spec, False)
@@ -766,6 +789,14 @@ async def _drive(
     if not accepted and not sending:
         return "partial"
 
+    settling = action in ("wait", "resume", "collect")
+    verified_releases: list[ReleasedJob] = []
+    if settling:
+        releases = _verify_released_prefix(session, jobs)
+        if releases is None:
+            return "partial"
+        verified_releases = releases
+
     # Use the same configured-key admission as one-job execution. The binding
     # uses the first sealed shard and the stable store for the whole run.
     anchor = jobs[0]
@@ -816,10 +847,21 @@ async def _drive(
         if scheduled is not None and scheduled.local_progress:
             scheduled.pending = True
             return "partial"
-        previous = (
-            jobs[candidate.shard.ordinal - 1] if candidate.shard.ordinal else None
+        previous_index = candidate.shard.ordinal - 1
+        if previous_index > len(verified_releases):
+            return "partial"
+        receipt = await _dispatch(
+            session,
+            candidate,
+            jobs[previous_index] if previous_index >= 0 else None,
+            account,
+            spec,
+            verified_previous_release=(
+                verified_releases[previous_index]
+                if 0 <= previous_index < len(verified_releases)
+                else None
+            ),
         )
-        receipt = await _dispatch(session, candidate, previous, account, spec)
         if receipt is not None and scheduled is not None:
             scope = scheduled.scope
             assert scope is not None
@@ -833,7 +875,9 @@ async def _drive(
         or detail(repository, run_id, manifest.batch_shard_count).recovery_required
     ):
         return "partial"
-    if action in ("wait", "resume", "collect") and _release(session, jobs[-1]) is None:
+    if settling and (
+        len(verified_releases) != len(jobs) - 1 or _release(session, jobs[-1]) is None
+    ):
         return "partial"
     return "ok"
 

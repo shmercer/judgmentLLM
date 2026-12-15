@@ -230,6 +230,7 @@ class BatchContinuationV1(TypedDict, total=False):
     retry: RetrySelection | None
     gemini_keyring_seal: str | None
     gemini_developer_seal: str | None
+    gemini_retry_download: bool
     anthropic_study_seal: str | None
     openai_study_seal: str | None
     openai_keyring_seal: str | None
@@ -246,6 +247,7 @@ def prepare_batch(
     mock: BatchMockOptions | None = None,
     enable_remote: bool = False,
     gemini_expanded_result_file: bool = False,
+    gemini_stream_result_file: bool = False,
     openai_job_options: OpenAIJobOptionsV1 | None = None,
     progress: BatchProgress | None = None,
 ) -> BatchRunStatusV1:
@@ -257,6 +259,7 @@ def prepare_batch(
         mock=mock,
         enable_remote=enable_remote,
         gemini_expanded_result_file=gemini_expanded_result_file,
+        gemini_stream_result_file=gemini_stream_result_file,
         openai_job_options=openai_job_options,
         progress=progress,
     )
@@ -270,6 +273,7 @@ def _prepare_batch(
     mock: BatchMockOptions | None = None,
     enable_remote: bool = False,
     gemini_expanded_result_file: bool = False,
+    gemini_stream_result_file: bool = False,
     job_targets: BatchJobSizeV1 | None = None,
     openai_job_options: OpenAIJobOptionsV1 | None = None,
     progress: BatchProgress | None = None,
@@ -279,8 +283,12 @@ def _prepare_batch(
         spec = _checked_spec(spec_or_path)
         if job_targets is not None:
             job_targets = BatchJobSizeV1.model_validate(job_targets)
-        if gemini_expanded_result_file and not enable_remote:
-            raise ValueError("The expanded Gemini File requires --enable-remote")
+        if gemini_expanded_result_file and gemini_stream_result_file:
+            raise ValueError("Choose one Gemini result File envelope")
+        if (
+            gemini_expanded_result_file or gemini_stream_result_file
+        ) and not enable_remote:
+            raise ValueError("Gemini result File options require --enable-remote")
         if enable_remote and spec.provider != "gemini":
             raise ValueError("only Gemini Batch accepts execution preparation intent")
         openai = spec.provider == "openai" and spec.schema_version == 3
@@ -368,6 +376,7 @@ def _prepare_batch(
             _openai_partition_override=partition_override,
             _gemini_execution=enable_remote,
             _gemini_expanded_result_file=gemini_expanded_result_file,
+            _gemini_stream_result_file=gemini_stream_result_file,
             _batch_phase=(lambda stage: report(stage, None)) if report else None,
         ):
             pass
@@ -568,6 +577,7 @@ def export_batch_rubric_schedule(
     bundle_id: str,
     audit_manifest_sha256: str,
     require_settled: bool = False,
+    create_receipt_sha256: str | None = None,
 ) -> BatchRubricScheduleV1:
     """Verify a named ordinary rubric cut and write its original tasks outside the store."""
     with _errors(run_id):
@@ -577,6 +587,8 @@ def export_batch_rubric_schedule(
             ("audit manifest identity", audit_manifest_sha256),
         ):
             _require_sha256(value, label)
+        if create_receipt_sha256 is not None:
+            _require_sha256(create_receipt_sha256, "Gemini create receipt")
         root = Path(store).resolve()
     with _errors(run_id, root):
         require_canonical_rubric_run_directory(root, run_directory_path(root, run_id))
@@ -599,6 +611,7 @@ def export_batch_rubric_schedule(
             bundle_id=bundle_id,
             audit_manifest_sha256=audit_manifest_sha256,
             require_settled=require_settled,
+            create_receipt_sha256=create_receipt_sha256,
             scratch_directory=scratch,
         )
 
@@ -633,8 +646,10 @@ def _batch_status(
                 repository,
                 identifier,
                 manifest.batch_shard_count,
-                gemini_expanded_file=isinstance(
-                    manifest, (ExecutableRunManifestV17, ExecutableRunManifestV18)
+                gemini_file_version=(
+                    manifest.gemini_file_version
+                    if isinstance(manifest, ExecutableRunManifestV16)
+                    else 1
                 ),
             )
             collection = None
@@ -672,7 +687,7 @@ def _batch_status(
                 collection = collection_summary(
                     repository,
                     identifier,
-                    expanded_file=manifest.expanded_file_route is not None,
+                    file_version=manifest.gemini_file_version,
                 )
         finally:
             repository.connection.execute("ROLLBACK")
@@ -736,6 +751,7 @@ async def _control(
     retry: RetrySelection | None = None,
     gemini_keyring_seal: str | None = None,
     gemini_developer_seal: str | None = None,
+    gemini_retry_download: bool = False,
     anthropic_study_seal: str | None = None,
     openai_study_seal: str | None = None,
     openai_keyring_seal: str | None = None,
@@ -763,6 +779,13 @@ async def _control(
     )
     waiting = action == "wait"
     with _errors():
+        if gemini_retry_download and (
+            action != "collect" or gemini_developer_seal is None
+        ):
+            raise LifecycleError(
+                "validation",
+                "Gemini download retry requires batch collect without --wait and the original V19 seal",
+            )
         if gemini_developer_seal is not None:
             _require_sha256(gemini_developer_seal, "Gemini Developer manifest")
             if (
@@ -898,6 +921,13 @@ async def _control(
                 "unsupported_capability",
                 "Create proof requires ordinary Anthropic Batch collection",
             )
+        if gemini_retry_download and (
+            not isinstance(manifest, ExecutableRunManifestV16)
+            or manifest.gemini_file_version != 3
+        ):
+            raise LifecycleError(
+                "validation", "Gemini download retry requires a V19 preparation"
+            )
         if gemini_developer_seal is not None and (
             not isinstance(manifest, ExecutableRunManifestV16)
             or isinstance(manifest, ExecutableRunManifestV17)
@@ -907,7 +937,8 @@ async def _control(
         ):
             raise LifecycleError(
                 "validation",
-                "Gemini Developer Batch requires the exact V16 seal and one job, or an exact V18 seal and one job",
+                "Gemini Developer Batch requires the exact V16 seal and one job, "
+                "or an exact V18 or V19 seal and one job",
             )
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
@@ -1180,6 +1211,7 @@ async def _control(
                 _fault,
                 gemini_keyring_seal=gemini_keyring_seal,
                 gemini_developer_seal=gemini_developer_seal,
+                gemini_retry_download=gemini_retry_download,
             )
     anthropic_adapter = None
     if isinstance(manifest, ExecutableRunManifestV14):
@@ -1544,22 +1576,36 @@ async def _control_gemini(
     *,
     gemini_keyring_seal: str | None = None,
     gemini_developer_seal: str | None = None,
+    gemini_retry_download: bool = False,
 ) -> BatchRunStatusV1:
     from judgmentllm._gemini_batch_wire import BatchWireError
     from judgmentllm.execution.gemini_batch import GeminiBatchSession
+    from judgmentllm.persistence.native_batch import stopped
 
     outcome: Literal["ok", "partial", "error"] = "ok"
-    session = GeminiBatchSession(identifier, root, adapter, budget, fault)
+    session = GeminiBatchSession(
+        identifier, root, adapter, budget, fault, retry_download=gemini_retry_download
+    )
     cleanup_failed = False
     with session:
         try:
+            if gemini_retry_download and (
+                stopped(session.repository, identifier)
+                or session.repository.get_run(identifier).state == "cancelled"
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Gemini download retry requires a run without a local stop",
+                )
             session.open_sources(spec, False)
             if gemini_developer_seal is not None:
                 admitted = session.admit_configured(
                     gemini_developer_seal, submitting=action == "submit"
                 )
                 if admitted:
-                    if budget.scheduled is None or budget.scheduled.scope is None:
+                    if not gemini_retry_download and (
+                        budget.scheduled is None or budget.scheduled.scope is None
+                    ):
                         await session.recover_operations()
                     session.freeze_wait_jobs()
             elif gemini_keyring_seal is None:

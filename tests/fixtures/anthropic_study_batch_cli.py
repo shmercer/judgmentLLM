@@ -267,6 +267,15 @@ with ExitStack() as stack:
         patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
     )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if fault == "before_wave_finish":
+
+        def interrupt_wave_finish(session: AnthropicBatchSession) -> None:
+            assert session.original_waves
+            os._exit(77)
+
+        stack.enter_context(
+            patch.object(AnthropicBatchSession, "finish", interrupt_wave_finish)
+        )
     if ordinary and (record_limit := service.get("reduced_result_record_limit")):
         result_limits = anthropic_batch.ordinary_result_limits
 

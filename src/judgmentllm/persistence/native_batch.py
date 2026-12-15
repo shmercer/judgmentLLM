@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from judgmentllm.batch_models import (
     GEMINI_BATCH_EXECUTION,
@@ -309,7 +309,7 @@ def detail(
     run_id: str,
     shard_count: int,
     *,
-    gemini_expanded_file: bool = False,
+    gemini_file_version: Literal[1, 2, 3] = 1,
 ) -> BatchDetailV1:
     connection = repository.connection
     shard_count = int(
@@ -386,7 +386,7 @@ def detail(
         from judgmentllm.execution.gemini_batch import collection_summary
 
         collection = collection_summary(
-            repository, run_id, expanded_file=gemini_expanded_file
+            repository, run_id, file_version=gemini_file_version
         )
         unread_sources = bool(collection.pending_sources or collection.failed_sources)
     return BatchDetailV1(

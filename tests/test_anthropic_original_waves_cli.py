@@ -19,13 +19,17 @@ from test_openai_responses_batch_study import companion, records
 from scripts.anthropic_batch_fixture import Service, write_case
 
 
-def prepare(root: Path, comparative: bool) -> tuple[Service, tuple[str, ...], str]:
+def prepare(
+    root: Path, comparative: bool, *, jobs: int = 2
+) -> tuple[Service, tuple[str, ...], str]:
     service = Service(root / "service.sqlite")
     service.set("original_wave_requests", 2)
     if comparative:
-        service, scope, manifest, _ = comparative_case(root, HAIKU, repeats=2)
+        service, scope, manifest, _ = comparative_case(
+            root, HAIKU, repeats=2 * jobs - 2
+        )
     else:
-        spec = json.loads(write_case(root, capture="full", count=4).read_bytes())
+        spec = json.loads(write_case(root, capture="full", count=2 * jobs).read_bytes())
         spec.update(
             model=HAIKU,
             generation={"max_output_tokens": 2048},
@@ -34,8 +38,8 @@ def prepare(root: Path, comparative: bool) -> tuple[Service, tuple[str, ...], st
         service, scope, manifest = prepare_case(root, spec)
     parsed = json.loads(manifest.read_bytes())
     assert parsed["ordinary_partition"]["max_requests"] == 2
-    assert parsed["batch_shard_count"] == 2
-    assert parsed["batch_member_count"] == 4
+    assert parsed["batch_shard_count"] == jobs
+    assert parsed["batch_member_count"] == 2 * jobs
     return service, scope, hashlib.sha256(manifest.read_bytes()).hexdigest()
 
 
@@ -309,3 +313,64 @@ def test_repeat_message_id_from_prior_job_gets_no_second_observation(
     rows = records(companion(_audit(tmp_path, scope), "members.jsonl"))
     assert [row["evidence"] is not None for row in rows] == [True, True, False, False]
     assert _posts(service) == [("POST", BATCH)] * 2
+
+
+@pytest.mark.parametrize("transition", ["advance", "complete"])
+def test_missing_first_wave_receipt_blocks_later_transition(
+    tmp_path: Path, transition: str
+) -> None:
+    service, scope, _ = prepare(tmp_path, False, jobs=3)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    ordinary(tmp_path, "batch", "resume", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    if transition == "complete":
+        ordinary(tmp_path, "batch", "resume", *scope, code=3)
+        ordinary(
+            tmp_path,
+            "batch",
+            "collect",
+            *scope,
+            "--wait",
+            fault="before_wave_finish",
+            code=77,
+        )
+    accepted = 2 if transition == "advance" else 3
+    assert _posts(service) == [("POST", BATCH)] * accepted
+    status = cli(tmp_path, "batch", "status", *scope, mode="closed")
+    batch = status["data"]["batch"]
+    assert status["run_status"] != "completed"
+    assert batch["accepted_jobs"] == accepted
+    assert batch["missing_members"] == 2 * (3 - accepted)
+    assert batch["recovery_required"] == (transition == "advance")
+
+    # Leave the registry bridge, normalized rows and owned EOF in place.
+    # Aggregate counts cannot see that the first job lost its named receipt.
+    cut = _audit(tmp_path, scope)
+    first, *_ = records(companion(cut, "members.jsonl"))
+    assert (
+        first["evidence"]["identity"]["submission_id"]
+        == (status["data"]["original_jobs"][0]["acceptance"]["submission_id"])
+    )
+    key = first["preparation"]["member_key"]
+    (
+        Path(status["artifacts"]["run_directory"]) / "batch" / "members" / f"{key}.json"
+    ).unlink()
+    assert _status(tmp_path, scope)["batch"] == batch
+
+    before = service.events()
+    commands: list[tuple[str, ...]] = [
+        ("resume",),
+        ("collect", "--wait", "--advance-waves"),
+    ]
+    if transition == "complete":
+        commands.append(("collect", "--wait"))
+    for action, *options in commands:
+        try:
+            ordinary(tmp_path, "batch", action, *scope, *options, code=1)
+        finally:
+            assert service.events() == before
+
+    reopened = cli(tmp_path, "batch", "status", *scope, mode="closed")
+    assert reopened["data"]["batch"] == batch
+    assert reopened["run_status"] == status["run_status"]

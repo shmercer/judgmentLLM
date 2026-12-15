@@ -285,8 +285,11 @@ The `file` identity gives the byte length, SHA-256, NDJSON media type and
 path relative to the destination. The `audit` has `schema_version: 1` and
 contains the selected `bundle_id`, exact audit manifest `manifest_sha256`, and `cut`, including
 the original `source_manifest_sha256` and result high-water mark. This
-descriptor and row schema apply to OpenAI Responses audit V2 and Anthropic
-Messages audit V3.
+descriptor and row schema apply to OpenAI Responses audit V2, Anthropic
+Messages audit V3 and configured Gemini Developer audit V4. Gemini adds
+`audit_manifest`, the existing V4 manifest verified in the same operation,
+and `create_receipt_sha256`, the digest of the bound original named create
+receipt. The Gemini additions also appear in the Python descriptor.
 
 The UTF-8 JSONL contains one row per original logical assessment in sealed
 essay, group and trait order. Each row has these fields.
@@ -306,6 +309,13 @@ verified audit. A task without a result row remains in the planned
 denominator. The schedule has no condition field on this route. Different
 cuts of one run can share schedule bytes while carrying different audit
 identities.
+
+For scientific coverage, admit a score from a `complete` normalized rubric
+result with a primary score. Count a nonblank explanation on an admitted
+result against the plan only when the plan requested it. Keep each
+physical member's usage once, including for grouped scores. A reported
+zero is a known value and a null counter has no reported value at that cut.
+An unresolved member supplies no retry eligibility evidence.
 
 ## Comparative live occurrence crosswalk
 

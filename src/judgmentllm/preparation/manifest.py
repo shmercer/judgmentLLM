@@ -1310,6 +1310,12 @@ class ExecutableRunManifestV16(ExecutableRunManifestV15):
     ) -> Literal["developer_wire_fixture", "developer_configured_v1"] | None:
         return None
 
+    @property
+    def gemini_file_version(self) -> Literal[1, 2, 3]:
+        if isinstance(self, ExecutableRunManifestV19):
+            return 3
+        return 2 if self.expanded_file_route is not None else 1
+
     @field_validator("schema_version", mode="before")
     @classmethod
     def _version(cls, value: object) -> object:
@@ -1397,6 +1403,20 @@ class ExecutableRunManifestV18(ExecutableRunManifestV16):
         return self
 
 
+class ExecutableRunManifestV19(ExecutableRunManifestV18):
+    """Streamed result File envelope for one configured native Gemini job."""
+
+    schema_version: Literal[19] = 19  # pyright: ignore[reportIncompatibleVariableOverride]
+    max_result_file_bytes: Literal[8_388_608]  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 19:
+            raise ValueError("schema_version must be the supported integer 19")
+        return value
+
+
 NativeBatchManifest = (
     ExecutableRunManifestV12
     | ExecutableRunManifestV13
@@ -1404,6 +1424,7 @@ NativeBatchManifest = (
     | ExecutableRunManifestV16
     | ExecutableRunManifestV17
     | ExecutableRunManifestV18
+    | ExecutableRunManifestV19
 )
 
 ExecutableManifest = (
@@ -1425,6 +1446,7 @@ ExecutableManifest = (
     | ExecutableRunManifestV16
     | ExecutableRunManifestV17
     | ExecutableRunManifestV18
+    | ExecutableRunManifestV19
 )
 
 
@@ -1440,6 +1462,8 @@ def parse_executable_manifest(raw: bytes) -> ExecutableManifest:
         if isinstance(value, dict)
         else None
     )
+    if type(version) is int and version == 19:
+        return ExecutableRunManifestV19.model_validate_json(raw)
     if type(version) is int and version == 18:
         return ExecutableRunManifestV18.model_validate_json(raw)
     if type(version) is int and version == 17:

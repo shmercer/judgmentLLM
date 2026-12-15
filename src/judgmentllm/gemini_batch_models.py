@@ -6,6 +6,7 @@ from pydantic import Field, model_validator
 
 from judgmentllm.batch_models import (
     GEMINI_DIRECT_RESULT_FILE_BYTES,
+    GEMINI_STREAM_RESULT_FILE_BYTES,
     BatchOperationReceiptV1,
     BatchStatusEvidenceV1,
 )
@@ -182,6 +183,36 @@ class GeminiBatchEOFV2(GeminiBatchEOFV1):
     scan: GeminiBatchFileScanV2 = Field()  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+class GeminiBatchFileV3(GeminiBatchFileV1):
+    record_type: Literal["gemini_batch_file_v3"] = "gemini_batch_file_v3"  # pyright: ignore[reportIncompatibleVariableOverride]
+    size: int | None = Field(ge=0, le=GEMINI_STREAM_RESULT_FILE_BYTES)
+
+
+class GeminiBatchFileScanV3(GeminiBatchFileScanV1):
+    byte_length: int | None = Field(
+        default=None,
+        ge=0,
+        le=GEMINI_STREAM_RESULT_FILE_BYTES,
+        exclude_if=lambda value: value is None,
+    )
+
+
+class GeminiBatchEOFV3(GeminiBatchEOFV1):
+    record_type: Literal["gemini_batch_eof_v3"] = "gemini_batch_eof_v3"  # pyright: ignore[reportIncompatibleVariableOverride]
+    binding: GeminiBatchFileV3  # pyright: ignore[reportIncompatibleVariableOverride]
+    scan: GeminiBatchFileScanV3 = Field()  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+GeminiFileVersion = Literal[1, 2, 3]
+FILE_MODELS = {1: GeminiBatchFileV1, 2: GeminiBatchFileV2, 3: GeminiBatchFileV3}
+EOF_MODELS = {1: GeminiBatchEOFV1, 2: GeminiBatchEOFV2, 3: GeminiBatchEOFV3}
+SCAN_MODELS = {
+    1: GeminiBatchFileScanV1,
+    2: GeminiBatchFileScanV2,
+    3: GeminiBatchFileScanV3,
+}
+
+
 class GeminiBatchAdmissionV1(EvidenceModel):
     record_type: Literal["gemini_batch_admission_v1"] = "gemini_batch_admission_v1"
     source_id: SHA256
@@ -189,6 +220,9 @@ class GeminiBatchAdmissionV1(EvidenceModel):
     frontier: int = Field(ge=0, le=32)
     had_eof: bool
     stalls: int = Field(ge=1, le=3)
+    retry_of: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class GeminiBatchSelectionV1(EvidenceModel):
