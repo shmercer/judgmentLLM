@@ -1532,15 +1532,24 @@ class OpenAIBatchSession(BatchSession):
         # The initial metadata is already charged; C bounds the final metadata.
         required_bytes = 2 * size + CONTROL_MAX_BYTES
         options = self.budget.options
-        io_steps = options.max_io_steps
-        if expanded_original and "max_io_steps" not in options.model_fields_set:
-            io_steps = max(io_steps, required + 128)
+        read_options = options
         if (
-            io_steps - self.budget.steps < required
-            or io_steps * 65_536 - self.budget.bytes < required_bytes
+            expanded_original
+            and "max_io_steps" not in options.model_fields_set
+            and required + 128 > options.max_io_steps
         ):
-            self.collection_budget_unfit = self.selection_pending = True
-            return
+            read_options = options.model_copy(update={"max_io_steps": required + 128})
+        # Measure the ceiling enforced by transport under the same read options.
+        self.budget.options = read_options
+        try:
+            if (
+                read_options.max_io_steps - self.budget.steps < required
+                or self.budget.byte_limit - self.budget.bytes < required_bytes
+            ):
+                self.collection_budget_unfit = self.selection_pending = True
+                return
+        finally:
+            self.budget.options = options
         self.budget.remaining()
         admission = self.admit(ready)
         if admission is None:
@@ -1568,8 +1577,7 @@ class OpenAIBatchSession(BatchSession):
         eof = False
         # Scope the additional I/O to this original file. A later mutation
         # still uses the original invocation limit and the same spent counters.
-        if io_steps != options.max_io_steps:
-            self.budget.options = options.model_copy(update={"max_io_steps": io_steps})
+        self.budget.options = read_options
         try:
             binding_id = bytes_digest(canonical_bytes(binding))
             with (
