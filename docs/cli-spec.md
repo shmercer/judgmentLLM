@@ -1996,7 +1996,7 @@ as needed. With explanations, `prompt.output_order` accepts `together`,
 model-specific `generation.reasoning.effort`. Use cache off, non-strict
 capabilities and omitted temperature and top-p. For explicit thinking or
 separate explanation orders, use configured-credential execution with a
-one-job V16 seal.
+one-job configured V16 or V18 seal.
 [Native rubric contract](native-batch.md#explicit-native-rubric-output) ·
 [Thinking levels](native-batch.md#thinking-levels)
 
@@ -2014,7 +2014,7 @@ judgmentllm batch verify-gemini-preparation --run ID --store STORE --config FILE
 
 Pass the saved run ID, explicit store, original staged configuration file and
 exact `data.source_manifest_sha256` from preparation. This command verifies a
-file-backed, native JSON Schema V16 seal with one original job. It reopens the
+file-backed, native JSON Schema V16 or V18 seal with one original job. It reopens the
 configuration, checks original file content and generation, verifies retained
 copies in full capture, and verifies the committed Batch index. The proof
 checks that the verified originals, retained objects, manifest and registry
@@ -2044,6 +2044,16 @@ in the JSON output of prepare or local status. Install google-genai 3.5.0
 and HTTPX2 2.16.0. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` in the process
 environment. The ordinary Gemini precedence applies, with `GOOGLE_API_KEY`
 selected first.
+
+For a new configured run with a 128 KiB result File allowance, prepare V18
+offline. The same one-job input and 64 KiB per-record limits apply.
+
+```console
+judgmentllm batch prepare --run ID --store STORE --config FILE --enable-remote --gemini-expanded-result-file --json
+```
+
+The Python preparation option is `gemini_expanded_result_file=True` with
+`enable_remote=True`. Use the returned seal for the same configured controls.
 
 ```bash
 judgmentllm batch submit --run ID --store STORE --gemini-developer-seal SHA256 --json

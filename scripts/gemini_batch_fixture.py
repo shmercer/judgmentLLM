@@ -73,6 +73,18 @@ class Parts(AsyncByteStream, CancellationSafeStream):
             await self.on_close()
 
 
+class ConfiguredMedia(Parts):
+    def __init__(self, raw: bytes, *, interrupt: bool):
+        super().__init__(raw)
+        self.interrupt = interrupt
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for offset in range(0, len(self.raw), 32_768):
+            yield self.raw[offset : offset + 32_768]
+            if self.interrupt:
+                os._exit(73)
+
+
 class Service:
     def __init__(self, directory: Path):
         self.directory = directory
@@ -219,6 +231,17 @@ class Service:
             assert len(raw) == self.get("size", slot) and raw.endswith(b"\n")
             rows = [json.loads(line) for line in raw.splitlines()]
             assert all(set(row) == {"key", "request"} for row in rows)
+            expected_prompt = self.get("native_prompt_prefix", slot)
+            if expected_prompt is not None:
+                for row in rows:
+                    request_body = row["request"]
+                    generation = request_body["generationConfig"]
+                    assert generation["responseMimeType"] == "application/json"
+                    assert "responseJsonSchema" in generation
+                    assert generation["maxOutputTokens"] == 2048
+                    assert request_body["contents"][0]["parts"][0]["text"].startswith(
+                        expected_prompt
+                    )
             self.set("keys", [row["key"] for row in rows], slot)
             self.set(
                 "digest", b64encode(sha256(raw).hexdigest().encode()).decode(), slot
@@ -269,6 +292,7 @@ class Service:
                     }
                 ).encode()
             elif stage == "file":
+                declared = self.get("declared_result_size", slot)
                 body = json.dumps(
                     {
                         "name": output_name,
@@ -276,7 +300,11 @@ class Service:
                         **(
                             {}
                             if self.get("omit_result_size", slot)
-                            else {"sizeBytes": str(len(result))}
+                            else {
+                                "sizeBytes": str(
+                                    len(result) if declared is None else declared
+                                )
+                            }
                         ),
                     }
                 ).encode()
@@ -290,7 +318,12 @@ class Service:
             supplied = self.override(stage, body)
             if supplied is not None:
                 return supplied
-        return Response(200, headers=headers, stream=Parts(body))
+        stream = (
+            ConfiguredMedia(body, interrupt=self.get("configured_cut") == "media")
+            if stage == "media" and self.get("configured_media_chunks")
+            else Parts(body)
+        )
+        return Response(200, headers=headers, stream=stream)
 
 
 def shard_resource(name: str, slot: int) -> str:

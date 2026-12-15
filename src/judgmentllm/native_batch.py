@@ -93,6 +93,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
     ExecutableRunManifestV17,
+    ExecutableRunManifestV18,
     NativeBatchManifest,
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
@@ -239,6 +240,7 @@ def prepare_batch(
     run_id: str | None = None,
     mock: BatchMockOptions | None = None,
     enable_remote: bool = False,
+    gemini_expanded_result_file: bool = False,
     openai_job_options: OpenAIJobOptionsV1 | None = None,
     progress: BatchProgress | None = None,
 ) -> BatchRunStatusV1:
@@ -249,6 +251,7 @@ def prepare_batch(
         run_id=run_id,
         mock=mock,
         enable_remote=enable_remote,
+        gemini_expanded_result_file=gemini_expanded_result_file,
         openai_job_options=openai_job_options,
         progress=progress,
     )
@@ -261,6 +264,7 @@ def _prepare_batch(
     run_id: str | None = None,
     mock: BatchMockOptions | None = None,
     enable_remote: bool = False,
+    gemini_expanded_result_file: bool = False,
     job_targets: BatchJobSizeV1 | None = None,
     openai_job_options: OpenAIJobOptionsV1 | None = None,
     progress: BatchProgress | None = None,
@@ -270,6 +274,8 @@ def _prepare_batch(
         spec = _checked_spec(spec_or_path)
         if job_targets is not None:
             job_targets = BatchJobSizeV1.model_validate(job_targets)
+        if gemini_expanded_result_file and not enable_remote:
+            raise ValueError("The expanded Gemini File requires --enable-remote")
         if enable_remote and spec.provider != "gemini":
             raise ValueError("only Gemini Batch accepts execution preparation intent")
         openai = spec.provider == "openai" and spec.schema_version == 3
@@ -355,6 +361,7 @@ def _prepare_batch(
             _ordinary_openai_batch=openai and job_targets is None,
             _openai_partition_override=partition_override,
             _gemini_execution=enable_remote,
+            _gemini_expanded_result_file=gemini_expanded_result_file,
             _batch_phase=(lambda stage: report(stage, None)) if report else None,
         ):
             pass
@@ -596,7 +603,9 @@ def _batch_status(
                 repository,
                 identifier,
                 manifest.batch_shard_count,
-                gemini_direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
+                gemini_expanded_file=isinstance(
+                    manifest, (ExecutableRunManifestV17, ExecutableRunManifestV18)
+                ),
             )
             collection = None
             original = None
@@ -624,7 +633,7 @@ def _batch_status(
                 collection = collection_summary(
                     repository,
                     identifier,
-                    direct_envelope=isinstance(manifest, ExecutableRunManifestV17),
+                    expanded_file=manifest.expanded_file_route is not None,
                 )
         finally:
             repository.connection.execute("ROLLBACK")
@@ -662,7 +671,7 @@ def _sealed_gemini_manifest(
 ) -> ExecutableRunManifestV16:
     if (
         not isinstance(manifest, ExecutableRunManifestV16)
-        or isinstance(manifest, ExecutableRunManifestV17)
+        or isinstance(manifest, (ExecutableRunManifestV17, ExecutableRunManifestV18))
         or seal != repository.get_manifest(identifier).artifact.sha256
     ):
         raise LifecycleError(
@@ -851,14 +860,15 @@ async def _control(
                 "Create proof requires ordinary Anthropic Batch collection",
             )
         if gemini_developer_seal is not None and (
-            type(manifest) is not ExecutableRunManifestV16
+            not isinstance(manifest, ExecutableRunManifestV16)
+            or isinstance(manifest, ExecutableRunManifestV17)
             or manifest.batch_shard_count != 1
             or gemini_developer_seal
             != repository.get_manifest(identifier).artifact.sha256
         ):
             raise LifecycleError(
                 "validation",
-                "Gemini Developer Batch requires the exact V16 seal and one job",
+                "Gemini Developer Batch requires the exact V16 seal and one job, or an exact V18 seal and one job",
             )
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
@@ -1048,6 +1058,14 @@ async def _control(
                 raise LifecycleError(
                     "unsupported_capability",
                     "Gemini direct result envelope is fixture only",
+                )
+            if (
+                isinstance(manifest, ExecutableRunManifestV18)
+                and gemini_developer_seal is None
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "The expanded Gemini File requires the configured Developer seal",
                 )
             if action in ("cancel", "stop"):
                 raise LifecycleError(

@@ -66,7 +66,7 @@ def register_commands(app: typer.Typer) -> None:
         store: Annotated[Path, typer.Option("--store")],
         config: Annotated[Path, typer.Option("--config")],
         manifest_sha256: Annotated[
-            str, typer.Option(help="Exact V16 preparation seal.")
+            str, typer.Option(help="Exact V16 or V18 preparation seal.")
         ],
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
@@ -312,6 +312,13 @@ def register_commands(app: typer.Typer) -> None:
                 "--enable-remote", help="Seal Gemini execution intent offline."
             ),
         ] = False,
+        gemini_expanded_result_file: Annotated[
+            bool,
+            typer.Option(
+                "--gemini-expanded-result-file",
+                help="Seal a 128 KiB result File for one configured Gemini Developer job.",
+            ),
+        ] = False,
         progress_jsonl: Annotated[
             bool,
             typer.Option(
@@ -339,6 +346,7 @@ def register_commands(app: typer.Typer) -> None:
                 store=store,
                 run_id=run,
                 enable_remote=enable_remote,
+                gemini_expanded_result_file=gemini_expanded_result_file,
                 openai_job_options=OpenAIJobOptionsV1.model_validate(job_values)
                 if job_values
                 else None,
@@ -530,7 +538,7 @@ def register_commands(app: typer.Typer) -> None:
         gemini_developer_seal: Annotated[
             str | None,
             typer.Option(
-                help="Use the configured Gemini credential with this exact V16 manifest SHA-256."
+                help="Use the configured Gemini credential with this exact V16 or V18 manifest SHA-256."
             ),
         ] = None,
         anthropic_study_seal: Annotated[

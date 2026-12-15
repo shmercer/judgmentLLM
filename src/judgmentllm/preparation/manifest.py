@@ -1275,6 +1275,12 @@ class ExecutableRunManifestV16(ExecutableRunManifestV15):
     schema_version: Literal[16] = 16  # pyright: ignore[reportIncompatibleVariableOverride]
     batch_context: GeminiBatchExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
 
+    @property
+    def expanded_file_route(
+        self,
+    ) -> Literal["developer_wire_fixture", "developer_configured_v1"] | None:
+        return None
+
     @field_validator("schema_version", mode="before")
     @classmethod
     def _version(cls, value: object) -> object:
@@ -1288,6 +1294,10 @@ class ExecutableRunManifestV17(ExecutableRunManifestV16):
 
     schema_version: Literal[17] = 17  # pyright: ignore[reportIncompatibleVariableOverride]
     max_result_file_bytes: Literal[131_072]
+
+    @property
+    def expanded_file_route(self) -> Literal["developer_wire_fixture"]:
+        return "developer_wire_fixture"
 
     @field_validator("max_result_file_bytes", mode="before")
     @classmethod
@@ -1314,12 +1324,57 @@ class ExecutableRunManifestV17(ExecutableRunManifestV16):
         return self
 
 
+class ExecutableRunManifestV18(ExecutableRunManifestV16):
+    """Expanded result File envelope for one configured native Gemini job."""
+
+    schema_version: Literal[18] = 18  # pyright: ignore[reportIncompatibleVariableOverride]
+    max_result_file_bytes: Literal[131_072]
+
+    @property
+    def expanded_file_route(self) -> Literal["developer_configured_v1"]:
+        from judgmentllm.gemini_batch_models import CONFIGURED_DEVELOPER_ROUTE
+
+        return CONFIGURED_DEVELOPER_ROUTE
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 18:
+            raise ValueError("schema_version must be the supported integer 18")
+        return value
+
+    @field_validator("max_result_file_bytes", mode="before")
+    @classmethod
+    def _file_bytes(cls, value: object) -> object:
+        if type(value) is not int:
+            raise ValueError(
+                "Gemini configured envelope requires an integer File ceiling"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def configured_result_envelope(self) -> Self:
+        from judgmentllm.gemini_batch_transport import GEMINI_BATCH_NATIVE_MODELS
+
+        if (
+            self.batch_context.model not in GEMINI_BATCH_NATIVE_MODELS
+            or self.task_kind == "pairwise"
+            and not self.native_comparative
+            or self.batch_shard_count > 1
+        ):
+            raise ValueError(
+                "Gemini configured envelope requires at most one native job"
+            )
+        return self
+
+
 NativeBatchManifest = (
     ExecutableRunManifestV12
     | ExecutableRunManifestV13
     | ExecutableRunManifestV14
     | ExecutableRunManifestV16
     | ExecutableRunManifestV17
+    | ExecutableRunManifestV18
 )
 
 ExecutableManifest = (
@@ -1340,6 +1395,7 @@ ExecutableManifest = (
     | ExecutableRunManifestV15
     | ExecutableRunManifestV16
     | ExecutableRunManifestV17
+    | ExecutableRunManifestV18
 )
 
 
@@ -1355,6 +1411,8 @@ def parse_executable_manifest(raw: bytes) -> ExecutableManifest:
         if isinstance(value, dict)
         else None
     )
+    if type(version) is int and version == 18:
+        return ExecutableRunManifestV18.model_validate_json(raw)
     if type(version) is int and version == 17:
         return ExecutableRunManifestV17.model_validate_json(raw)
     if type(version) is int and version == 16:
