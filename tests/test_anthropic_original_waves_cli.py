@@ -471,9 +471,29 @@ def test_practical_grouped_results_replay_above_legacy_source_bound(
     )
     checkpoint = _status(tmp_path, scope)
     assert checkpoint["batch"]["missing_members"] == count - 1
-    ordinary(tmp_path, "batch", "resume", *scope)
+
+    # Resume through fresh, row-bounded passes under the normal deadline.
+    # Each pass verifies the saved prefix before importing more rows.
+    rows_per_pass = 100
+    for imported in range(1 + rows_per_pass, count, rows_per_pass):
+        partial = ordinary(
+            tmp_path,
+            "batch",
+            "resume",
+            *scope,
+            "--max-result-rows",
+            str(rows_per_pass),
+            code=3,
+        )["data"]
+        assert partial["batch"]["missing_members"] == count - imported
+        assert partial["batch"]["recovery_required"]
+        assert partial["collection"]["codes"] == []
+
+    settled = ordinary(tmp_path, "batch", "collect", *scope, "--wait")
+    assert settled["run_status"] == "completed"
     final = _status(tmp_path, scope)
     assert final["batch"]["missing_members"] == 0
+    assert not final["batch"]["recovery_required"]
     assert _proof(tmp_path, scope, seal, planned[0]) == proof
     cut = _audit(tmp_path, scope)
     members = records(companion(cut, "members.jsonl"))
