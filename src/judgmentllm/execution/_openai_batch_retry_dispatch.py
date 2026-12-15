@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field
 
 from judgmentllm.batch_models import (
+    OPENAI_ORDINARY_RETRY_MAX_INPUT_BYTES,
+    OPENAI_ORDINARY_RETRY_MAX_REQUESTS,
     BatchMemberReceiptV1,
     BatchMemberV1,
     BatchOperationIntentV1,
@@ -28,6 +30,7 @@ from judgmentllm.execution.openai_batch_retry import (
 )
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
+from judgmentllm.openai_batch_transport import row_framing
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -51,7 +54,6 @@ from judgmentllm.planning import stable_id
 from judgmentllm.preparation.batch import (
     encode_row,
     frame_shard,
-    members_for,
     reconstruct,
 )
 
@@ -256,6 +258,78 @@ def _selection_exceeds_wave() -> LifecycleError:
     )
 
 
+def _bounded_retry_inputs(
+    session: OpenAIBatchSession,
+    candidates: tuple[OpenAIBatchRetryRequest, ...],
+) -> list[BatchMemberV1]:
+    """Fit the selection using registered receipts before rebuilding any body."""
+    context = session.manifest.batch_context
+    partition = session.manifest.ordinary_partition
+    if len(candidates) > context.limits.max_members:
+        raise IntegrityError("OpenAI Batch retry exceeds the saved job limits")
+    if partition is not None and len(candidates) > min(
+        partition.max_requests, OPENAI_ORDINARY_RETRY_MAX_REQUESTS
+    ):
+        raise _selection_exceeds_wave()
+
+    repository, run_id = session.repository, session.run_id
+    originals: list[BatchMemberV1] = []
+    input_bytes = estimated_tokens = 0
+    for candidate in candidates:
+        session.budget.remaining()
+        indexed = repository.connection.execute(
+            "SELECT receipt_sha256,record_json FROM batch_prepared_members "
+            "WHERE run_id=? AND member_key=?",
+            (run_id, candidate.member_key),
+        ).fetchone()
+        if indexed is None:
+            raise IntegrityError("OpenAI Batch retry lacks its original preparation")
+        raw = read_registered_metadata(repository, run_id, indexed["receipt_sha256"])
+        original = BatchMemberV1.model_validate_json(indexed["record_json"])
+        if (
+            canonical_bytes(original) != raw
+            or (
+                original.run_id,
+                original.shard_id,
+                original.request_uid,
+                original.attempt_id,
+                original.member_key,
+            )
+            != (
+                run_id,
+                candidate.shard_id,
+                candidate.request_uid,
+                candidate.original_attempt_id,
+                candidate.member_key,
+            )
+            or original.parent_receipt_sha256 is not None
+        ):
+            raise IntegrityError(
+                "OpenAI Batch retry preparation differs from its receipt"
+            )
+
+        # Both custom IDs are SHA-256 hex strings, so swapping them preserves
+        # the exact UTF-8 JSONL framing length, including its newline.
+        prefix, suffix = row_framing(original.member_key, context.endpoint)
+        row_bytes = len(prefix) + original.payload.byte_length + len(suffix)
+        if row_bytes != original.row_bytes:
+            raise IntegrityError("OpenAI Batch retry row differs from its sealed size")
+        input_bytes += original.row_bytes
+        if input_bytes > context.limits.max_input_bytes:
+            raise IntegrityError("OpenAI Batch retry exceeds the saved job limits")
+        if partition is not None:
+            estimated_tokens += padded_input_tokens(original.row_bytes)
+            if input_bytes > min(
+                partition.max_input_bytes, OPENAI_ORDINARY_RETRY_MAX_INPUT_BYTES
+            ) or (
+                partition.queue_budget is not None
+                and estimated_tokens > partition.queue_budget
+            ):
+                raise _selection_exceeds_wave()
+        originals.append(original)
+    return originals
+
+
 def _prepare(
     session: OpenAIBatchSession,
     command: OpenAIBatchRetryCommand,
@@ -271,19 +345,11 @@ def _prepare(
         (run_id, run_id),
     ).fetchone()
     shard_id = stable_id("native-batch-retry-shard", run_id, command.retry_id)
-    originals = {
-        (member.shard_id, member.request_uid): member
-        for shard_id in dict.fromkeys(candidate.shard_id for candidate in candidates)
-        for member in members_for(prepared, shard_id)
-    }
-    partition = session.manifest.ordinary_partition
-    if partition is not None and len(candidates) > partition.max_requests:
-        raise _selection_exceeds_wave()
+    originals = _bounded_retry_inputs(session, candidates)
     rows: list[bytes] = []
     members: list[tuple[AttemptRecord, BatchMemberV1, tuple[str, ...]]] = []
-    for candidate in candidates:
+    for candidate, original in zip(candidates, originals, strict=True):
         session.budget.remaining()
-        original = originals[candidate.shard_id, candidate.request_uid]
         parent = read_reference(
             repository,
             run_id,
@@ -315,6 +381,8 @@ def _prepare(
             "batch-member-key-v1", [run_id, candidate.request_uid, attempt_id]
         )
         row = encode_row(key, wire)
+        if len(row) != original.row_bytes:
+            raise IntegrityError("OpenAI Batch retry row differs from its sealed size")
         member = original.model_copy(
             update={
                 "shard_id": shard_id,
@@ -331,12 +399,15 @@ def _prepare(
     context = session.manifest.batch_context
     body, media = frame_shard(context, rows)
     if (
-        len(body) > context.limits.max_input_bytes
+        len(body) != sum(original.row_bytes for original in originals)
+        or len(body) > context.limits.max_input_bytes
         or len(members) > context.limits.max_members
     ):
         raise IntegrityError("OpenAI Batch retry exceeds the saved job limits")
+    partition = session.manifest.ordinary_partition
     if partition is not None and (
-        len(body) > partition.max_input_bytes
+        len(body)
+        > min(partition.max_input_bytes, OPENAI_ORDINARY_RETRY_MAX_INPUT_BYTES)
         or (
             partition.queue_budget is not None
             and sum(padded_input_tokens(len(row)) for row in rows)

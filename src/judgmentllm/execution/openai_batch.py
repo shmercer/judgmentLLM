@@ -17,6 +17,7 @@ from typing import Any, Literal
 from judgmentllm.batch_models import (
     OPENAI_BATCH_ROLES,
     OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+    OPENAI_ORDINARY_RETRY_SOURCE_BYTES,
     BatchCursorV1,
     BatchDiagnosticV1,
     BatchMemberReceiptV1,
@@ -1451,6 +1452,11 @@ class OpenAIBatchSession(BatchSession):
         assert self.prepared is not None
         members = list(members_for(self.prepared, ready.shard_id))
         by_key = {member.member_key: member for member in members}
+        if source_limit > OPENAI_ORDINARY_RETRY_SOURCE_BYTES and any(
+            member.parent_receipt_sha256 is not None for member in members
+        ):
+            source_limit = OPENAI_ORDINARY_RETRY_SOURCE_BYTES
+        expanded_original = source_limit > OPENAI_ORDINARY_RETRY_SOURCE_BYTES
         compiled = {
             member.member_key: reconstruct(self.prepared, self.adapter, member)[1]
             for member in members
@@ -1519,13 +1525,19 @@ class OpenAIBatchSession(BatchSession):
         if size > source_limit:
             self.fail_source(source, "source_limit")
             return
-        # Reserve a complete replay, unread tail, real EOF and post-EOF metadata.
-        required = 64 + 4 * ceil(size / 65_536) + 2
+        # Reserve replay, unread tail, real EOF and post-EOF metadata.
+        # Expanded jobs budget for physical advances of a more fragmented stream.
+        read_block = 16_384 if expanded_original else 65_536
+        required = 66 + 4 * ceil(size / read_block)
         # The initial metadata is already charged; C bounds the final metadata.
         required_bytes = 2 * size + CONTROL_MAX_BYTES
+        options = self.budget.options
+        io_steps = options.max_io_steps
+        if expanded_original and "max_io_steps" not in options.model_fields_set:
+            io_steps = max(io_steps, required + 128)
         if (
-            self.budget.options.max_io_steps - self.budget.steps < required
-            or self.budget.byte_limit - self.budget.bytes < required_bytes
+            io_steps - self.budget.steps < required
+            or io_steps * 65_536 - self.budget.bytes < required_bytes
         ):
             self.collection_budget_unfit = self.selection_pending = True
             return
@@ -1554,6 +1566,10 @@ class OpenAIBatchSession(BatchSession):
         buffer = bytearray()
         stream = self.adapter.content(file_id, size)
         eof = False
+        # Scope the additional I/O to this original file. A later mutation
+        # still uses the original invocation limit and the same spent counters.
+        if io_steps != options.max_io_steps:
+            self.budget.options = options.model_copy(update={"max_io_steps": io_steps})
         try:
             binding_id = bytes_digest(canonical_bytes(binding))
             with (
@@ -1856,3 +1872,5 @@ class OpenAIBatchSession(BatchSession):
                 "collection_partial" if stalls < 3 else "collection_no_progress",
                 stalls=stalls,
             )
+        finally:
+            self.budget.options = options
