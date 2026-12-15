@@ -454,6 +454,7 @@ def prepare_run(
     _batch_adapter: BatchAdapter | None = None,
     _batch_job_targets: BatchJobSizeV1 | None = None,
     _ordinary_openai_batch: bool = False,
+    _ordinary_anthropic_batch: bool = False,
     _openai_partition_override: OpenAIOrdinaryPartitionV1 | None = None,
     _gemini_execution: bool = False,
     _gemini_direct_envelope: bool = False,
@@ -786,6 +787,9 @@ def prepare_run(
                 )
                 if _batch_phase is not None:
                     _batch_phase("building_shards")
+                from judgmentllm.anthropic_batch_transport import (
+                    ordinary_partition as anthropic_partition,
+                )
                 from judgmentllm.openai_batch_transport import ordinary_partition
 
                 partition = (
@@ -793,6 +797,13 @@ def prepare_run(
                     if _ordinary_openai_batch
                     and isinstance(manifest, ExecutableRunManifestV13)
                     and manifest.batch_context.limits == BatchLimitsV1()
+                    else None
+                )
+                messages_partition = (
+                    anthropic_partition(spec)
+                    if _ordinary_anthropic_batch
+                    and isinstance(manifest, ExecutableRunManifestV14)
+                    and _batch_job_targets is None
                     else None
                 )
                 shard_count, member_count, digest = preseal_batches(
@@ -803,7 +814,7 @@ def prepare_run(
                     _batch_adapter,
                     _checkpoint,
                     targets=_batch_job_targets,
-                    ordinary_partition=partition,
+                    ordinary_partition=partition or messages_partition,
                 )
                 manifest = manifest.model_copy(
                     update={
@@ -826,6 +837,13 @@ def prepare_run(
                                 update={"ordinary_partition": partition}
                             )
                         )
+                if messages_partition is not None and shard_count > 1:
+                    assert isinstance(manifest, ExecutableRunManifestV14)
+                    manifest = _revalidate_record(
+                        manifest.model_copy(
+                            update={"ordinary_partition": messages_partition}
+                        )
+                    )
                 if isinstance(manifest, ExecutableRunManifestV18) and shard_count != 1:
                     from judgmentllm.lifecycle_models import LifecycleError
 

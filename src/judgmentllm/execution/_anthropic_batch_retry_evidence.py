@@ -69,7 +69,25 @@ def _original_receipt(
     attempt_id: str,
     member_key: str,
 ) -> AnthropicBatchMemberReceiptV1 | None:
-    run_id = manifest.run_id
+    receipt = committed_member_receipt(
+        repository, manifest.run_id, attempt_id=attempt_id, member_key=member_key
+    )
+    if receipt is not None:
+        run = repository.get_run(manifest.run_id)
+        assert run.manifest_sha256 is not None
+        submission = repository.get_submission(
+            manifest.run_id, receipt.identity.submission_id
+        )
+        verify_ordinary_ready_source(
+            repository, manifest, run.manifest_sha256, submission, receipt.source_id
+        )
+    return receipt
+
+
+def committed_member_receipt(
+    repository: Repository, run_id: str, *, attempt_id: str, member_key: str
+) -> AnthropicBatchMemberReceiptV1 | None:
+    """Verify the immutable member receipt and its committed observation."""
     attempt = repository.get_attempt(run_id, attempt_id)
     if attempt.attempt_number != 1 or member_key != semantic_digest(
         "batch-member-key-v1", [run_id, attempt.request_uid, attempt_id]
@@ -152,9 +170,6 @@ def _original_receipt(
         raise IntegrityError(
             "Anthropic Batch receipt differs from its committed observation"
         )
-    verify_ordinary_ready_source(
-        repository, manifest, manifest_sha256, submission, receipt.source_id
-    )
     return receipt
 
 

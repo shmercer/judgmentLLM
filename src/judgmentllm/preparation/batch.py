@@ -13,6 +13,7 @@ from judgmentllm.batch_models import (
     OPENAI_ORDINARY_MAX_JOBS,
     AnthropicBatchContextV1,
     AnthropicBatchShardV1,
+    AnthropicOrdinaryPartitionV1,
     BatchContext,
     BatchLimitsV1,
     BatchMemberV1,
@@ -260,7 +261,9 @@ def preseal_batches(
     checkpoint: Callable[[str, str | None], None],
     *,
     targets: BatchJobSizeV1 | None = None,
-    ordinary_partition: OpenAIOrdinaryPartitionV1 | None = None,
+    ordinary_partition: OpenAIOrdinaryPartitionV1
+    | AnthropicOrdinaryPartitionV1
+    | None = None,
 ) -> tuple[int, int, str]:
     repository, run_id = builder.repository, builder.run_id
     index = sha256(b"judgmentllm.batch-index.v1\n")
@@ -268,7 +271,23 @@ def preseal_batches(
     prefix, separator, suffix, media = shard_framing(manifest.batch_context)
     shard_data = bytearray(prefix)
     queued_tokens = 0
-    queue_budget = ordinary_partition.queue_budget if ordinary_partition else None
+    from judgmentllm.anthropic_batch_transport import ORDINARY_MAX_JOBS
+
+    queue_budget = (
+        ordinary_partition.queue_budget
+        if isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
+        else None
+    )
+    job_limit = (
+        ORDINARY_MAX_JOBS
+        if isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
+        else OPENAI_ORDINARY_MAX_JOBS
+    )
+    route = (
+        "Anthropic Messages"
+        if isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
+        else "OpenAI Responses"
+    )
     shard_members: list[BatchMemberV1] = []
     limits = manifest.batch_context.limits
     target = ordinary_partition or targets
@@ -286,9 +305,9 @@ def preseal_batches(
         nonlocal shard_ordinal, shard_data, shard_members, queued_tokens
         if not shard_members:
             return
-        if ordinary_partition is not None and shard_ordinal >= OPENAI_ORDINARY_MAX_JOBS:
+        if ordinary_partition is not None and shard_ordinal >= job_limit:
             raise ValueError(
-                "OpenAI Responses Batch exceeds the 32-job original run limit"
+                f"{route} Batch exceeds the {job_limit}-job original run limit"
             )
         shard_id = stable_id("native-batch-shard", run_id, shard_ordinal)
         membership = shard_membership_digest(manifest, shard_members)
@@ -404,7 +423,7 @@ def preseal_batches(
                 if ordinary_partition is not None:
                     raise LifecycleError(
                         "validation",
-                        f"One OpenAI Responses request needs {len(prefix) + framed_size} "
+                        f"One {route} request needs {len(prefix) + framed_size} "
                         f"encoded bytes, above the {limits.max_input_bytes}-byte Batch job limit",
                     )
                 raise IntegrityError("one batch member exceeds the sealed input limit")

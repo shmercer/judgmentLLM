@@ -1705,6 +1705,29 @@ inconsistent durable evidence. Both states return null for `acceptance` and
 `create_proof_sha256`. The optional collection echo uses the same field name.
 [CLI usage](cli-spec.md#original-anthropic-batch-create-proof)
 
+### Ordinary Anthropic original partition and cuts
+
+A multi-job ordinary full-capture V14 seal has an `ordinary_partition` with
+the encoded input byte and physical request limits per job. The existing
+shard index commits each original shard, the ordered member identities and
+its exact framed input. Earlier and one-job V14 encodings omit this field.
+
+Each wave status under `original_jobs` reports its original ordinal and
+shard ID. An accepted wave carries the same version-1 Anthropic create
+identity as a single job and that identity's `create_proof_sha256`. The
+proof also checks the owned account, per-shard claim, original create intent
+and the committed receipt binding. The per-job proof uses the manifest seal
+and explicit original shard ID. A retained receipt can precede submission
+projection.
+
+Multi-job V3 audit companions keep the existing record shapes and IDs. A
+wave cut commits the event, fact and result watermarks and covers the whole
+sealed job list. Before acceptance or collection, a prepared job or member
+can have a null submission or null evidence. A later cut can add exact
+observations and outcomes without changing a previously published cut.
+Proof-pinned settled publication and explicit retry retain their single-job
+scope.
+
 ### Original OpenAI Batch create proof v1
 
 For an ordinary direct OpenAI Responses rubric batch,

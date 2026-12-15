@@ -20,9 +20,11 @@ import judgmentllm
 from judgmentllm import _auth, _gemini_batch_keyring, native_batch
 from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
+    AnthropicOrdinaryPartitionV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
 )
+from judgmentllm.config import RunSpecification
 from judgmentllm.execution import _anthropic_batch_admission, anthropic_batch
 from judgmentllm.execution._anthropic_batch_admission import (
     HaikuStudyKeyringPolicyV1,
@@ -265,6 +267,15 @@ with ExitStack() as stack:
         patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
     )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if fault == "before_wave_finish":
+
+        def interrupt_wave_finish(session: AnthropicBatchSession) -> None:
+            assert session.original_waves
+            os._exit(77)
+
+        stack.enter_context(
+            patch.object(AnthropicBatchSession, "finish", interrupt_wave_finish)
+        )
     if ordinary and (record_limit := service.get("reduced_result_record_limit")):
         result_limits = anthropic_batch.ordinary_result_limits
 
@@ -279,6 +290,21 @@ with ExitStack() as stack:
             patch.object(
                 anthropic_batch, "ordinary_result_limits", reduced_result_limits
             )
+        )
+    if arguments[:2] == ["batch", "prepare"] and (
+        target := service.get("original_wave_requests")
+    ):
+        from judgmentllm import anthropic_batch_transport
+
+        partition = anthropic_batch_transport.ordinary_partition
+
+        def smaller_jobs(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 | None:
+            result = partition(spec)
+            assert result is not None and 0 < target < result.max_requests
+            return result.model_copy(update={"max_requests": target})
+
+        stack.enter_context(
+            patch.object(anthropic_batch_transport, "ordinary_partition", smaller_jobs)
         )
     if fault == "historical_named_receipt":
         stack.enter_context(

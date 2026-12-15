@@ -1132,6 +1132,7 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
 from judgmentllm.batch_models import (  # noqa: E402
     OPENAI_ORDINARY_MAX_JOBS,
     AnthropicBatchContextV1,
+    AnthropicOrdinaryPartitionV1,
     BatchLimitsV1,
     OpenAIBatchContextV1,
     OpenAIOrdinaryPartitionV1,
@@ -1154,6 +1155,9 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
     batch_member_count: int = Field(ge=0)
     batch_index_sha256: SHA256
     native_comparative: bool = Field(default=False, exclude_if=lambda value: not value)
+    ordinary_partition: AnthropicOrdinaryPartitionV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -1178,8 +1182,33 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
 
     @model_validator(mode="after")
     def batch_scope(self) -> Self:
-        from judgmentllm.anthropic_batch_transport import ANTHROPIC_BATCH_NATIVE_MODELS
+        from judgmentllm.anthropic_batch_transport import (
+            ANTHROPIC_BATCH_NATIVE_MODELS,
+            ORDINARY_COMPARATIVE_MAX_MEMBERS,
+            ORDINARY_MAX_INPUT_BYTES,
+            ORDINARY_MAX_JOBS,
+            ORDINARY_RUBRIC_MAX_MEMBERS,
+        )
 
+        partition = self.ordinary_partition
+        if partition is not None and (
+            self.capture != "full"
+            or not 2 <= self.batch_shard_count <= ORDINARY_MAX_JOBS
+            or not self.batch_shard_count
+            <= self.batch_member_count
+            <= self.batch_shard_count * partition.max_requests
+            or partition.max_input_bytes > ORDINARY_MAX_INPUT_BYTES
+            or partition.max_requests
+            > (
+                ORDINARY_COMPARATIVE_MAX_MEMBERS
+                if self.native_comparative
+                else ORDINARY_RUBRIC_MAX_MEMBERS
+            )
+            or (self.task_kind != "rubric" and not self.native_comparative)
+        ):
+            raise ValueError(
+                "Anthropic Batch seal has incompatible original partitions"
+            )
         if (
             (self.generation.provider, self.generation.endpoint, self.generation.model)
             != ("anthropic", self.batch_context.endpoint, self.batch_context.model)

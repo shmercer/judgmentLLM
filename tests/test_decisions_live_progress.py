@@ -449,6 +449,7 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         "openai-responses-original-wave-wait-v1",
         "openai-responses-wave-retry-v1",
         "anthropic-messages-expiration-retry-v1",
+        "anthropic-messages-original-wave-wait-v1",
     ]
     help_result = CliRunner().invoke(
         app, ["runs", "start", "--help"], terminal_width=120

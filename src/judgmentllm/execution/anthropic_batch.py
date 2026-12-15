@@ -266,6 +266,10 @@ def _terminal(status: AnthropicBatchStatusV1) -> tuple[object, ...]:
     return status.created_at, status.expires_at, status.ended_at, status.counts
 
 
+def collector_eof_event(ready: AnthropicBatchReadyV1) -> str:
+    return "anthropic-collector-eof-v1:" + bytes_digest(canonical_bytes(ready))
+
+
 def _verify_ready_identity(
     ready: AnthropicBatchReadyV1,
     seal: str,
@@ -305,6 +309,7 @@ class AnthropicBatchSession(BatchSession):
         _study_submit_carrier: str | None = None,
         _ordinary_scope: OrdinaryBatchScope | None = None,
         _expected_create: AnthropicBatchCreateIdentityV1 | None = None,
+        original_waves: bool = False,
     ):
         if not isinstance(adapter, AnthropicBatchAdapter):
             raise IntegrityError("Anthropic Batch session requires its route adapter")
@@ -329,6 +334,10 @@ class AnthropicBatchSession(BatchSession):
             self._study_submit_carrier = _study_submit_carrier
             self._ordinary_scope = _ordinary_scope
             self._expected_create = _expected_create
+            self.original_waves = original_waves
+            self.wave_forward_guard: Callable[[BatchOperationIntentV1], None] | None = (
+                None
+            )
             self.ordinary_sender: BatchCredentialSenderV1 | None = None
             self.retry_sender: BatchCredentialSenderV1 | None = None
             self.selection_pending = False
@@ -500,6 +509,11 @@ class AnthropicBatchSession(BatchSession):
                 "Anthropic Batch job is already bound to another shard"
             )
         super().accept_receipt(intent, receipt)
+
+    def forward_guard(self, intent: BatchOperationIntentV1) -> None:
+        super().forward_guard(intent)
+        if self.wave_forward_guard is not None:
+            self.wave_forward_guard(intent)
 
     def bind_intent(self, intent: BatchOperationIntentV1) -> None:
         if self.retry_sender is not None:
@@ -1218,6 +1232,20 @@ class AnthropicBatchSession(BatchSession):
         )
         message_members: dict[str, str] = {}
 
+        prior_message_ids: set[str] = (
+            {
+                str(row[0])
+                for row in self.repository.connection.execute(
+                    "SELECT json_extract(record_json,'$.usage.remote_response_id') "
+                    "FROM batch_member_receipts WHERE run_id=? AND shard_id<>?",
+                    (self.run_id, shard.shard_id),
+                )
+                if row[0] is not None
+            }
+            if self.original_waves
+            else set()
+        )
+
         def bind_message(
             member_key: str, model: str | None, message_id: str | None
         ) -> bool:
@@ -1226,6 +1254,7 @@ class AnthropicBatchSession(BatchSession):
             return (
                 model == self.manifest.generation.model
                 and message_id is not None
+                and message_id not in prior_message_ids
                 and message_members.setdefault(message_id, member_key) == member_key
             )
 
@@ -1536,6 +1565,8 @@ class AnthropicBatchSession(BatchSession):
                     ),
                 )
                 self.checkpoint("after_batch_cursor", source)
+                if self.original_waves and self.budget.scheduled is not None:
+                    self.budget.scheduled.local_progress = True
                 self.budget.result_rows += 1
             position += 1
             prefix = next_prefix
@@ -1601,18 +1632,26 @@ class AnthropicBatchSession(BatchSession):
                 check=validate_status,
             )
         )
-        self.write_fact(
-            "cursor",
-            source,
-            BatchCursorV1(
-                run_id=self.run_id,
-                submission_id=job.submission_id,
-                source_id=source,
-                position=position,
-                prefix_sha256=prefix,
-                exhausted=True,
-            ),
+        cursor = BatchCursorV1(
+            run_id=self.run_id,
+            submission_id=job.submission_id,
+            source_id=source,
+            position=position,
+            prefix_sha256=prefix,
+            exhausted=True,
         )
+        if self.original_waves:
+            self.budget.read_ready()
+            artifact = put(self.repository, self.run_id, cursor)
+            with self.repository.execution_transaction(self.run_id, self.token):
+                self.repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
+                    self.run_id, artifact, event_state=collector_eof_event(ready)
+                )
+                self.write_fact("cursor", source, cursor)
+            if self.budget.scheduled is not None:
+                self.budget.scheduled.local_progress = True
+        else:
+            self.write_fact("cursor", source, cursor)
 
 
 class _FixtureBinding(EvidenceModel):
@@ -1867,7 +1906,9 @@ def _ordinary_sender(
     senders = repository.connection.execute(
         "SELECT entity_id,receipt_sha256,record_json FROM batch_facts "
         "WHERE run_id=? AND kind='cursor' AND entity_id IN (?,?) LIMIT 2",
-        (run_id, HAIKU_SENDER, SONNET_SENDER),
+        (run_id, scope.sender_entity, scope.sender_entity)
+        if scope.sender_entity.startswith("anthropic-wave-sender:")
+        else (run_id, HAIKU_SENDER, SONNET_SENDER),
     ).fetchall()
     if not senders:
         return None
@@ -1961,7 +2002,7 @@ def _bound_ordinary_receipt(
     return receipt
 
 
-def _study_stopped(repository: ReadOnlyRepository, run_id: str) -> bool:
+def _study_stopped(repository: Repository, run_id: str) -> bool:
     if stopped(repository, run_id):
         return True
     # A durable stop can precede its registry projection.
@@ -2217,7 +2258,7 @@ def ordinary_batch_scope(
 ) -> OrdinaryBatchScope | None:
     settings = manifest.generation.settings
     if (
-        manifest.batch_shard_count != 1
+        (manifest.batch_shard_count != 1 and manifest.ordinary_partition is None)
         or settings is None
         or settings.max_output_tokens is None
     ):
@@ -2227,9 +2268,9 @@ def ordinary_batch_scope(
         # The original #39 witness covers 13 criteria in both orientations
         # and one repeat. Keep this envelope separate from direct rubric.
         if (
-            1 <= manifest.batch_member_count <= ORDINARY_COMPARATIVE_MAX_MEMBERS
-            and settings.max_output_tokens <= 2048
-        ):
+            manifest.ordinary_partition is not None
+            or 1 <= manifest.batch_member_count <= ORDINARY_COMPARATIVE_MAX_MEMBERS
+        ) and settings.max_output_tokens <= 2048:
             return {"claude-haiku-5-5": _HAIKU, "claude-sonnet-5-5": _SONNET}.get(model)
         return None
     if manifest.task_kind != "rubric":
@@ -2245,9 +2286,9 @@ def ordinary_batch_scope(
         # Keep historical single-member runs on their original receipt/replay path.
         return _HAIKU
     if (
-        1 <= manifest.batch_member_count <= ORDINARY_RUBRIC_MAX_MEMBERS
-        and settings.max_output_tokens <= 8192
-    ):
+        manifest.ordinary_partition is not None
+        or 1 <= manifest.batch_member_count <= ORDINARY_RUBRIC_MAX_MEMBERS
+    ) and settings.max_output_tokens <= 8192:
         if model == "claude-haiku-5-5" and manifest.execution.grouping in (
             "independent",
             "grouped",
@@ -2493,6 +2534,11 @@ def _read_ordinary_create(
     AnthropicBatchCreateReceiptV1 | None,
 ]:
     run_id = manifest.run_id
+    if manifest.ordinary_partition is not None:
+        raise LifecycleError(
+            "unsupported_capability",
+            "The single-job Anthropic create proof requires a single original job",
+        )
     plan = _ordinary_retry_plan(repository, manifest)
     shard, remote_id = _fixture_shard(repository, manifest, has_retry=plan is not None)
     if shard.input.byte_length > ORDINARY_MAX_INPUT_BYTES:

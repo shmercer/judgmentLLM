@@ -221,6 +221,7 @@ def _job_limits(
             manifest.batch_context.max_source_bytes,
         )
     elif isinstance(manifest, ExecutableRunManifestV14):
+        partition = manifest.ordinary_partition
         record_bytes, source_bytes = ordinary_result_limits(
             native_comparative=manifest.native_comparative
         )
@@ -232,11 +233,15 @@ def _job_limits(
         ), BatchJobRouteLimitsV1(
             input=BatchJobSizeV1(
                 max_requests=(
-                    ORDINARY_COMPARATIVE_MAX_MEMBERS
+                    partition.max_requests
+                    if partition is not None
+                    else ORDINARY_COMPARATIVE_MAX_MEMBERS
                     if manifest.task_kind == "pairwise"
                     else ORDINARY_RUBRIC_MAX_MEMBERS
                 ),
-                max_input_bytes=ORDINARY_MAX_INPUT_BYTES,
+                max_input_bytes=partition.max_input_bytes
+                if partition is not None
+                else ORDINARY_MAX_INPUT_BYTES,
             ),
             max_result_record_bytes=record_bytes,
             max_result_source_bytes=source_bytes,

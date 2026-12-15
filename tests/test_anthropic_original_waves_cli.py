@@ -1,0 +1,376 @@
+"""Installed ordinary Messages Batch original jobs with a synthetic SDK service."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_anthropic_comparative_batch_cli import MECHANISM
+from test_anthropic_ordinary_comparative_batch import comparative_case, verify_cut
+from test_anthropic_ordinary_haiku_batch import ordinary
+from test_anthropic_ordinary_sonnet_batch import prepare_case
+from test_anthropic_study_batch_cli import BATCH, HAIKU, cli
+from test_anthropic_study_batch_cli import pytestmark as pytestmark
+from test_openai_original_waves_cli import corrupt_synthetic_registry
+from test_openai_responses_batch_study import companion, records
+
+from scripts.anthropic_batch_fixture import Service, write_case
+
+
+def prepare(
+    root: Path, comparative: bool, *, jobs: int = 2
+) -> tuple[Service, tuple[str, ...], str]:
+    service = Service(root / "service.sqlite")
+    service.set("original_wave_requests", 2)
+    if comparative:
+        service, scope, manifest, _ = comparative_case(
+            root, HAIKU, repeats=2 * jobs - 2
+        )
+    else:
+        spec = json.loads(write_case(root, capture="full", count=2 * jobs).read_bytes())
+        spec.update(
+            model=HAIKU,
+            generation={"max_output_tokens": 2048},
+            prompt={"structured_output": "native", "native_mechanism": MECHANISM},
+        )
+        service, scope, manifest = prepare_case(root, spec)
+    parsed = json.loads(manifest.read_bytes())
+    assert parsed["ordinary_partition"]["max_requests"] == 2
+    assert parsed["batch_shard_count"] == jobs
+    assert parsed["batch_member_count"] == 2 * jobs
+    return service, scope, hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+def _posts(service: Service) -> list[tuple[str, str]]:
+    return [event for event in service.events() if event[0] == "POST"]
+
+
+def _audit(root: Path, scope: tuple[str, ...], *args: str) -> dict[str, Any]:
+    return cli(root, "results", "provenance", *scope, *args, mode="closed")["data"]
+
+
+def _status(root: Path, scope: tuple[str, ...]) -> dict[str, Any]:
+    return cli(root, "batch", "status", *scope, mode="closed")["data"]
+
+
+def _proof(
+    root: Path, scope: tuple[str, ...], seal: str, job: dict[str, Any], *args: str
+) -> dict[str, Any]:
+    return cli(
+        root,
+        "batch",
+        "create-proof",
+        *scope,
+        "--manifest-sha256",
+        seal,
+        "--shard-id",
+        job["shard_id"],
+        *args,
+        mode="closed",
+        fault="forbid_ordinary_auth",
+    )["data"]
+
+
+@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+def test_installed_original_waves(tmp_path: Path, comparative: bool) -> None:
+    service, scope, seal = prepare(tmp_path, comparative)
+    planned = _status(tmp_path, scope)["original_jobs"]
+    assert [j["state"] for j in planned] == ["ready", "capacity_waiting"]
+    assert _proof(tmp_path, scope, seal, planned[0])["state"] == "unresolved"
+
+    service.set("first_result", "errored")
+    ordinary(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="after_ordinary_create_binding",
+        code=77,
+    )
+    assert _posts(service) == [("POST", BATCH)]
+    first = _proof(tmp_path, scope, seal, planned[0])
+    assert first["state"] == "accepted"
+    assert first["acceptance"]["create_receipt"]["remote_id"] == "msgbatch_1"
+    assert _proof(tmp_path, scope, seal, planned[1])["state"] == "unresolved"
+
+    # Reopen after the saved acknowledgment and again after one durable row.
+    ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        fault="after_batch_cursor",
+        code=77,
+    )
+    interrupted = _audit(tmp_path, scope)
+    assert (
+        sum(
+            m["evidence"] is not None
+            for m in records(companion(interrupted, "members.jsonl"))
+        )
+        == 1
+    )
+    collect = ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)["data"]
+    assert collect["batch"]["accepted_jobs"] == 1
+    assert collect["batch"]["missing_members"] == 2
+    assert _posts(service) == [("POST", BATCH)]
+    partial = _audit(tmp_path, scope)
+    cli(tmp_path, "batch", "resume", *scope, mode="ordinary-replaced", code=2)
+    ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "10",
+        fault="elapsed_preflight",
+        code=3,
+    )
+    assert _posts(service) == [("POST", BATCH)]
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    assert _posts(service) == [("POST", BATCH)]
+
+    # Both explicit ways of advancing use the same saved run.
+    if comparative:
+        ordinary(tmp_path, "batch", "resume", *scope, code=3)
+        assert _posts(service) == [("POST", BATCH)] * 2
+        ordinary(tmp_path, "batch", "collect", *scope, "--wait")
+    else:
+        ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+    assert _posts(service) == [("POST", BATCH)] * 2
+    final_status = _status(tmp_path, scope)
+    assert final_status["batch"]["accepted_jobs"] == 2
+    assert final_status["batch"]["missing_members"] == 0
+    assert not final_status["batch"]["recovery_required"]
+    accepted = final_status["original_jobs"]
+    for index, job in enumerate(accepted, 1):
+        proof = _proof(
+            tmp_path,
+            scope,
+            seal,
+            job,
+            "--expected-create-proof-sha256",
+            job["create_proof_sha256"],
+        )
+        assert proof["acceptance"] == job["acceptance"]
+        assert proof["acceptance"]["create_receipt"]["remote_id"] == f"msgbatch_{index}"
+        assert proof["acceptance"]["shard_id"] == planned[index - 1]["shard_id"]
+    assert (
+        _proof(
+            tmp_path,
+            scope,
+            seal,
+            accepted[1],
+            "--expected-create-proof-sha256",
+            first["create_proof_sha256"],
+        )["state"]
+        == "mismatch"
+    )
+    final = _audit(tmp_path, scope)
+    assert (
+        _audit(tmp_path, scope, "--bundle-id", partial["manifest"]["bundle_id"])[
+            "manifest"
+        ]
+        == partial["manifest"]
+    )
+    rows = records(companion(final, "members.jsonl"))
+    assert [row["evidence"]["provider_result"] for row in rows] == [
+        "errored",
+        "succeeded",
+        "succeeded",
+        "succeeded",
+    ]
+    for index, job in enumerate(accepted, 1):
+        submitted = [
+            r["custom_id"] for r in json.loads(service.body(index))["requests"]
+        ]
+        observed = [
+            r
+            for r in rows
+            if r["evidence"]["identity"]["submission_id"]
+            == job["acceptance"]["submission_id"]
+        ]
+        assert [r["preparation"]["member_key"] for r in observed] == submitted
+        assert [r["evidence"]["source_position"] for r in observed] == [1, 0]
+    if comparative:
+        reader = (
+            cli(tmp_path, "installed-identity", mode="closed")["data"]
+            if os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
+            else None
+        )
+        assert records(verify_cut(tmp_path, scope, final, reader, seal)) == records(
+            verify_cut(tmp_path, scope, partial, reader, seal)
+        )
+    (tmp_path / "wave-cuts.json").write_text(
+        json.dumps(
+            {
+                "partial": partial["manifest_path"],
+                "final": final["manifest_path"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ordinary(tmp_path, "batch", "resume", *scope)
+    assert _posts(service) == [("POST", BATCH)] * 2
+    replayed = _audit(tmp_path, scope)
+    assert records(companion(replayed, "members.jsonl")) == rows
+    physical_usage = [
+        r["evidence"]["usage"]
+        for r in rows
+        if r["evidence"]["provider_result"] == "succeeded"
+    ]
+    assert len({u["remote_response_id"] for u in physical_usage}) == 3
+    assert sum(u["input_tokens"] for u in physical_usage) == 21
+    assert sum(u["output_tokens"] for u in physical_usage) == 9
+
+
+@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+def test_missing_member_holds_the_next_original_job(
+    tmp_path: Path, comparative: bool
+) -> None:
+    service, scope, _ = prepare(tmp_path, comparative)
+    service.set("missing", True)
+    if not comparative:
+        ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves", code=3)
+    ordinary(tmp_path, "batch", "resume", *scope, code=3)
+    assert _posts(service) == [("POST", BATCH)]
+    report = _audit(tmp_path, scope)
+    (tmp_path / "wave-cuts.json").write_text(
+        json.dumps({"missing": report["manifest_path"]}), encoding="utf-8"
+    )
+    rows = records(companion(report, "members.jsonl"))
+    assert [m["evidence"] is not None for m in rows] == [False, True, False, False]
+    assert _status(tmp_path, scope)["batch"]["missing_members"] == 3
+    cli(
+        tmp_path,
+        "batch",
+        "retry",
+        *scope,
+        "--bundle-id",
+        report["manifest"]["bundle_id"],
+        "--inspect",
+        mode="closed",
+        fault="forbid_ordinary_auth",
+        code=2,
+    )
+
+
+def test_uncertain_second_create_is_never_reissued(tmp_path: Path) -> None:
+    service, scope, _ = prepare(tmp_path, False)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    ordinary(tmp_path, "batch", "resume", *scope, fault="after_batch_forward", code=77)
+    assert _posts(service) == [("POST", BATCH)] * 2
+    for action in ("submit", "resume"):
+        ordinary(tmp_path, "batch", action, *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves", code=3)
+    assert _posts(service) == [("POST", BATCH)] * 2
+    status = _status(tmp_path, scope)
+    assert [j["state"] for j in status["original_jobs"]] == [
+        "accepted",
+        "acceptance_uncertain",
+    ]
+    assert status["batch"]["unresolved_operations"] == 1
+
+
+def test_exhausted_cursor_cannot_replace_a_missing_committed_receipt(
+    tmp_path: Path,
+) -> None:
+    service, scope, _ = prepare(tmp_path, False)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    before = service.events()
+    with corrupt_synthetic_registry(
+        tmp_path / "store" / "registry.sqlite3",
+        "batch_member_receipts_immutable_delete",
+    ) as registry:
+        registry.execute(
+            "DELETE FROM batch_member_receipts WHERE rowid=(SELECT min(rowid) FROM batch_member_receipts)"
+        )
+    ordinary(tmp_path, "batch", "resume", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves", code=3)
+    assert service.events() == before
+
+
+def test_repeat_message_id_from_prior_job_gets_no_second_observation(
+    tmp_path: Path,
+) -> None:
+    service, scope, _ = prepare(tmp_path, False)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    ordinary(tmp_path, "batch", "resume", *scope, code=3)
+    second = json.loads(service.body(2))["requests"]
+    first_row = service.result_rows(2, second, False)[0]
+    first_row["result"]["message"]["id"] = "msg_1"
+    service.set("wire_overrides", {"0": json.dumps(first_row)})
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=1)
+    rows = records(companion(_audit(tmp_path, scope), "members.jsonl"))
+    assert [row["evidence"] is not None for row in rows] == [True, True, False, False]
+    assert _posts(service) == [("POST", BATCH)] * 2
+
+
+@pytest.mark.parametrize("transition", ["advance", "complete"])
+def test_missing_first_wave_receipt_blocks_later_transition(
+    tmp_path: Path, transition: str
+) -> None:
+    service, scope, _ = prepare(tmp_path, False, jobs=3)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    ordinary(tmp_path, "batch", "resume", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    if transition == "complete":
+        ordinary(tmp_path, "batch", "resume", *scope, code=3)
+        ordinary(
+            tmp_path,
+            "batch",
+            "collect",
+            *scope,
+            "--wait",
+            fault="before_wave_finish",
+            code=77,
+        )
+    accepted = 2 if transition == "advance" else 3
+    assert _posts(service) == [("POST", BATCH)] * accepted
+    status = cli(tmp_path, "batch", "status", *scope, mode="closed")
+    batch = status["data"]["batch"]
+    assert status["run_status"] != "completed"
+    assert batch["accepted_jobs"] == accepted
+    assert batch["missing_members"] == 2 * (3 - accepted)
+    assert batch["recovery_required"] == (transition == "advance")
+
+    # Leave the registry bridge, normalized rows and owned EOF in place.
+    # Aggregate counts cannot see that the first job lost its named receipt.
+    cut = _audit(tmp_path, scope)
+    first, *_ = records(companion(cut, "members.jsonl"))
+    assert (
+        first["evidence"]["identity"]["submission_id"]
+        == (status["data"]["original_jobs"][0]["acceptance"]["submission_id"])
+    )
+    key = first["preparation"]["member_key"]
+    (
+        Path(status["artifacts"]["run_directory"]) / "batch" / "members" / f"{key}.json"
+    ).unlink()
+    assert _status(tmp_path, scope)["batch"] == batch
+
+    before = service.events()
+    commands: list[tuple[str, ...]] = [
+        ("resume",),
+        ("collect", "--wait", "--advance-waves"),
+    ]
+    if transition == "complete":
+        commands.append(("collect", "--wait"))
+    for action, *options in commands:
+        try:
+            ordinary(tmp_path, "batch", action, *scope, *options, code=1)
+        finally:
+            assert service.events() == before
+
+    reopened = cli(tmp_path, "batch", "status", *scope, mode="closed")
+    assert reopened["data"]["batch"] == batch
+    assert reopened["run_status"] == status["run_status"]

@@ -332,8 +332,8 @@ class BatchRunStatusV1(EvidenceModel):
     create_proof_sha256: SHA256 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    original_jobs: tuple[OpenAIOriginalJobV1, ...] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+    original_jobs: tuple[OpenAIOriginalJobV1 | AnthropicOriginalJobV1, ...] | None = (
+        Field(default=None, exclude_if=lambda value: value is None)
     )
     settled_cut: BatchSettledCutV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -618,6 +618,13 @@ class OpenAIBatchCollectionV1(EvidenceModel):
     codes: tuple[str, ...] = ()
 
 
+class AnthropicOrdinaryPartitionV1(EvidenceModel):
+    """Sealed per-job targets for serial original Messages Batch waves."""
+
+    max_requests: int = Field(gt=0)
+    max_input_bytes: int = Field(gt=0)
+
+
 class AnthropicBatchContextV1(EvidenceModel):
     protocol: Literal["anthropic-native-batch-v1"] = "anthropic-native-batch-v1"
     service_id: Literal["anthropic-v1"] = "anthropic-v1"
@@ -788,6 +795,14 @@ class OpenAIBatchCreateProofV1(EvidenceModel):
         elif acceptance is not None or self.create_proof_sha256 is not None:
             raise ValueError("unverified create proof cannot carry an acceptance")
         return self
+
+
+class AnthropicOriginalJobV1(EvidenceModel):
+    ordinal: int = Field(ge=0)
+    shard_id: ID
+    state: Literal["capacity_waiting", "ready", "acceptance_uncertain", "accepted"]
+    acceptance: AnthropicBatchCreateIdentityV1 | None = None
+    create_proof_sha256: SHA256 | None = None
 
 
 class AnthropicBatchReadyV1(EvidenceModel):
