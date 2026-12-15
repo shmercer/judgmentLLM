@@ -1856,7 +1856,9 @@ async def _wait_for_batch(
         )
     options = kwargs.get("options") or BatchControlOptionsV1()
     with _errors():
-        options = BatchControlOptionsV1.model_validate_json(options.model_dump_json())
+        options = BatchControlOptionsV1.model_validate_json(
+            options.model_dump_json(exclude_unset=True)
+        )
     if (
         options.deadline_seconds > 30
         or options.max_polls > 30
@@ -1868,7 +1870,9 @@ async def _wait_for_batch(
             "a positive poll interval and at most 30 polling rounds per pass",
         )
     # Sleeping between passes keeps the run lock free between polling rounds.
-    kwargs["options"] = options.model_copy(update={"max_polls": 1})
+    kwargs["options"] = BatchControlOptionsV1.model_validate(
+        {**options.model_dump(exclude_unset=True), "max_polls": 1}
+    )
     deadline = entered + wait_seconds
     if reporter is not None:
         reporter.deadline = deadline

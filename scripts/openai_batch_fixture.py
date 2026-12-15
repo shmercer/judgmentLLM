@@ -868,6 +868,19 @@ def main() -> None:
                         )
                     )
                 cut = os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT")
+                if cut == "retry_before_reconstruction":
+                    from judgmentllm.execution import _openai_batch_retry_dispatch
+
+                    def reconstruction_started(*args: Any, **kwargs: Any) -> None:
+                        os._exit(77)
+
+                    stack.enter_context(
+                        patch.object(
+                            _openai_batch_retry_dispatch,
+                            "reconstruct",
+                            reconstruction_started,
+                        )
+                    )
                 if cut in ("expired", "expire_after_metadata"):
 
                     def future(tz: tzinfo) -> datetime:

@@ -21,8 +21,12 @@ from test_openai_batch_retry_selection import error_row
 from test_openai_comparative_batch_cli import MODELS, study_config
 from test_openai_responses_batch_study import MECHANISM, cli, companion, records
 
-from judgmentllm import acollect_batch, native_batch
-from judgmentllm.batch_models import BatchControlOptionsV1, BatchStopV1
+from judgmentllm import acollect_batch, native_batch, plan_batch_jobs
+from judgmentllm.batch_models import (
+    BatchControlOptionsV1,
+    BatchStopV1,
+    padded_input_tokens,
+)
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution import _openai_original_waves
 from judgmentllm.lifecycle_models import BatchProgressEventV1
@@ -45,6 +49,7 @@ def prepare(
     comparative: bool = False,
     requests: int = 3,
     explanations: int = 0,
+    input_padding: int = 0,
     job_options: tuple[str, ...] = (),
     expected_jobs: int | None = None,
 ):
@@ -87,6 +92,15 @@ def prepare(
         ).model_dump(mode="json")
         config["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
         config["generation"] = {"max_output_tokens": 32_768 if explanations else 1024}
+        if input_padding:
+            source = Path(config["input"]["path"])
+            items = [json.loads(line) for line in source.read_text().splitlines()]
+            for item in items:
+                item["text"] += "é" * input_padding
+            source.write_text(
+                "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items),
+                encoding="utf-8",
+            )
     path = root / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     store = root / "store"
@@ -126,7 +140,13 @@ def named_audit(root: Path, selection: tuple[str, ...]):
 def exercise_original_waves(
     tmp_path: Path, comparative: bool, *, automatic: bool = False
 ):
-    selection, service, prepared = prepare(tmp_path, comparative=comparative)
+    selection, service, prepared = prepare(
+        tmp_path,
+        comparative=comparative,
+        job_options=("--max-job-requests", "25000", "--queue-input-tokens", "22000")
+        if automatic
+        else (),
+    )
     invoke = partial(cli, tmp_path, "batch", study=True)
     assert [j["state"] for j in prepared["original_jobs"]] == [
         "ready",
@@ -576,6 +596,145 @@ def test_preparation_splits_on_estimated_quota_and_collects_larger_frames(
     assert posts(service) == POSTS * 2
 
 
+def test_installed_expanded_original_upload_and_stream_recovery(tmp_path: Path) -> None:
+    # More than the former 48 members / 2 MiB input / 12 MiB output, on two
+    # jobs well below the new ceilings. The SDK receives 16 KiB fragments.
+    first_count, total = 53, 54
+    selection, service, prepared = prepare(
+        tmp_path,
+        requests=total,
+        input_padding=23_000,
+        explanations=123_000,
+        job_options=("--max-job-requests", str(first_count)),
+        expected_jobs=2,
+    )
+    service.set("fragment_bytes", 16_384)
+    plan = plan_batch_jobs("001", store=tmp_path / "store", schema_version=2)
+    assert [len(job.members) for job in plan.jobs] == [first_count, 1]
+    first = plan.jobs[0]
+    assert first.input_bytes > 2 * 1024**2
+    assert first.estimated_input_tokens == sum(
+        member.estimated_input_tokens or 0 for member in first.members
+    )
+    assert first.estimated_input_tokens is not None
+    assert first.estimated_input_tokens < 16_000_000
+
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke(
+        "submit",
+        *selection,
+        "--max-input-bytes",
+        str(sum(job.input_bytes for job in plan.jobs) - 1),
+        exit_code=2,
+        error_message="OpenAI Responses Batch exceeds its run submission limits",
+    )
+    assert service.events() == []
+    submitted = invoke("submit", *selection, exit_code=3)
+    receipt = submitted["original_jobs"][0]["acceptance"]
+    assert submitted["source_manifest_sha256"] == prepared["source_manifest_sha256"]
+    wire, uploaded = service.file("file-input_1")
+    assert uploaded == len(wire) == first.input_bytes
+    assert [
+        (len(row), bytes_digest(row)) for row in wire.splitlines(keepends=True)
+    ] == [(member.row_bytes, member.row_sha256) for member in first.members]
+    body, size = service.file("file-output_1")
+    assert size == len(body) > 12 * 1024**2
+    frames = body.splitlines(keepends=True)
+    assert len(frames) == first_count
+    assert all(len(row) < 256 * 1024 for row in frames)
+
+    # Make the output the only ready source so a fresh pass revisits it.
+    with service.connect() as db:
+        db.execute(
+            "UPDATE jobs SET body=json_set(body, '$.error_file_id', NULL) WHERE id='batch_1'"
+        )
+
+    # The explicit budget remains binding. A fresh process using the automatic
+    # budget can checkpoint, reopen without credentials, and continue collection.
+    unfit = invoke(
+        "collect", *selection, "--wait", "--max-io-steps", "1024", exit_code=3
+    )
+    assert "collection_budget_unfit" in unfit["collection"]["codes"]
+    assert ("GET", "/v1/files/file-output_1/content") not in service.events()
+    invoke(
+        "collect",
+        *selection,
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "20",
+        cut="after_openai_batch_cursor",
+        exit_code=77,
+    )
+    traffic = service.events()
+    saved = invoke("status", *selection, key="")
+    assert service.events() == traffic
+    assert saved["batch"]["missing_members"] == total - 1
+    assert saved["original_jobs"][0]["acceptance"] == receipt
+    assert posts(service) == POSTS
+
+    # Keep each pass well inside its deadline even on slower test runners.
+    for missing in (37, 21, 5, 1):
+        partial_status = invoke(
+            "collect", *selection, "--wait", "--max-result-rows", "16", exit_code=3
+        )
+        assert partial_status["batch"]["missing_members"] == missing
+        assert partial_status["original_jobs"][0]["acceptance"] == receipt
+        assert posts(service) == POSTS
+    with service.connect() as db:
+        chunks, transferred = db.execute(
+            "SELECT count(*),sum(byte_count) FROM reads WHERE file='file-output_1'"
+        ).fetchone()
+    assert chunks > 512 and transferred >= size
+    final = invoke(
+        "collect", *selection, "--wait", "--advance-waves", "--wait-seconds", "20"
+    )
+    assert final["batch"]["missing_members"] == 0
+    assert final["original_jobs"][0]["acceptance"] == receipt
+    assert posts(service) == POSTS * 2
+    audit = named_audit(tmp_path, selection)
+    members = records(companion(audit, "members.jsonl"))
+    assert len({member["preparation"]["attempt_id"] for member in members}) == total
+    assert sum(len(member["result_ids"]) for member in members) == 2 * total
+    assert (
+        sum(member["evidence"]["usage"]["input_tokens"] for member in members)
+        == 20 * total
+    )
+    assert (
+        sum(member["evidence"]["usage"]["output_tokens"] for member in members)
+        == 10 * total
+    )
+
+
+def test_expanded_source_limit_uses_sealed_job_target(tmp_path: Path) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        comparative=True,
+        job_options=(
+            "--max-job-requests",
+            "25000",
+            "--max-job-input-bytes",
+            "134217728",
+        ),
+        expected_jobs=1,
+    )
+    plan = plan_batch_jobs("001", store=tmp_path / "store")
+    assert plan.effective_limits.max_requests == 128
+    assert plan.effective_limits.max_input_bytes == 16 * 1024**2
+    assert plan.route_limits is not None
+    assert plan.route_limits.max_result_source_bytes == 32 * 1024**2
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    submitted = invoke("submit", *selection)
+    service.file(
+        "file-output_1", declared=plan.route_limits.max_result_source_bytes + 1
+    )
+    result = invoke("collect", *selection, "--wait", exit_code=1)
+    assert "source_limit" in result["collection"]["codes"]
+    assert result["original_jobs"] == submitted["original_jobs"]
+    assert ("GET", "/v1/files/file-output_1/content") not in service.events()
+    assert posts(service) == POSTS
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interrupt", [False, True], ids=["deadline", "interrupt"])
 async def test_original_wave_wait_reports_progress_and_preserves_accepted_work(
@@ -591,7 +750,8 @@ async def test_original_wave_wait_reports_progress_and_preserves_accepted_work(
 
     monkeypatch.setattr(_openai_original_waves, "_resolve_credentials", credentials)
     events: list[BatchProgressEventV1] = []
-    with batch_clock(monkeypatch) as clock:
+    # Keep the split virtual sleeps exact across the 24-hour wait.
+    with batch_clock(monkeypatch, origin=2400.0) as clock:
 
         async def idle(seconds: float) -> None:
             with ReadOnlyRepository(store) as repo:
@@ -788,8 +948,21 @@ def expire_wave(service: Service, ordinal: int, *, count: int) -> list[str]:
     return expired
 
 
-def prepare_expired_waves(tmp_path: Path, *, comparative: bool, overflow: bool = False):
-    saved, service, _ = prepare(tmp_path, comparative=comparative, requests=4)
+def prepare_expired_waves(
+    tmp_path: Path,
+    *,
+    comparative: bool,
+    overflow: bool = False,
+    input_padding: int = 0,
+    job_options: tuple[str, ...] = (),
+):
+    saved, service, _ = prepare(
+        tmp_path,
+        comparative=comparative,
+        requests=4,
+        input_padding=input_padding,
+        job_options=job_options,
+    )
     invoke = partial(cli, tmp_path, "batch", study=True)
     service.set("initial_status", "expired")
     invoke("submit", *saved, exit_code=3)
@@ -830,6 +1003,71 @@ def prepare_expired_waves(tmp_path: Path, *, comparative: bool, overflow: bool =
     invoke("resume", *saved)
     original = named_audit(tmp_path, saved)
     return saved, service, invoke, original, failed
+
+
+@pytest.mark.parametrize("bound", ["bytes", "queue"])
+def test_wave_retry_rejects_unfit_selection_before_reconstruction(
+    tmp_path: Path, bound: str
+) -> None:
+    input_padding, options = (
+        (360_000, ("--max-job-input-bytes", "2100000"))
+        if bound == "bytes"
+        else (0, ("--queue-input-tokens", "22000"))
+    )
+    saved, service, invoke, original, failed = prepare_expired_waves(
+        tmp_path,
+        comparative=False,
+        overflow=True,
+        input_padding=input_padding,
+        job_options=("--max-job-requests", "4", *options),
+    )
+    members = [
+        member["preparation"]
+        for member in records(companion(original, "members.jsonl"))
+        if member["preparation"]["member_key"] in failed
+    ]
+    assert len(members) == 3 and len({member["shard_id"] for member in members}) == 2
+    assert (sum(member["row_bytes"] for member in members) > 2 * 1024**2) == (
+        bound == "bytes"
+    )
+    estimated_tokens = sum(
+        padded_input_tokens(member["row_bytes"]) for member in members
+    )
+    queue_allowance = 17_600 if bound == "queue" else 16_000_000
+    assert (estimated_tokens > queue_allowance) == (bound == "queue")
+
+    def retry_state() -> tuple[int, ...]:
+        with ReadOnlyRepository(tmp_path / "store") as repo:
+            return tuple(
+                repo.connection.execute(statement).fetchone()[0]
+                for statement in (
+                    "SELECT count(*) FROM retry_operations",
+                    "SELECT count(*) FROM attempts",
+                    "SELECT count(*) FROM batch_preparations",
+                    "SELECT count(*) FROM batch_operations",
+                    "SELECT count(*) FROM artifacts",
+                )
+            )
+
+    before = retry_state()
+    traffic = service.events()
+    invoke(
+        "retry",
+        *saved,
+        "--bundle-id",
+        original["manifest"]["bundle_id"],
+        "--retry-id",
+        "unfit",
+        cut="retry_before_reconstruction",
+        exit_code=2,
+        error_category="unsupported_capability",
+        error_message="Select fewer request UIDs to fit the retry within one sealed OpenAI Batch job",
+    )
+    assert retry_state() == before
+    assert [
+        event for event in service.events()[len(traffic) :] if event[0] != "LOOKUP"
+    ] == []
+    assert posts(service) == POSTS * 2
 
 
 def exercise_wave_retry(

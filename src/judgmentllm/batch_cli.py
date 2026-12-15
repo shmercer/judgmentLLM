@@ -524,7 +524,13 @@ def register_commands(app: typer.Typer) -> None:
             int | None,
             typer.Option(min=1, help="Polling rounds (up to 30 with --wait)."),
         ] = None,
-        max_io_steps: Annotated[int, typer.Option(min=1)] = 1024,
+        max_io_steps: Annotated[
+            int,
+            typer.Option(
+                min=1,
+                help="I/O step limit. Expanded original OpenAI results size it automatically when omitted.",
+            ),
+        ] = 1024,
         max_result_rows: Annotated[int, typer.Option(min=1)] = 128,
         retry_task: Annotated[list[str] | None, typer.Option("--retry-task")] = None,
         retry_id: Annotated[str | None, typer.Option("--retry-id")] = None,
@@ -716,14 +722,17 @@ def register_commands(app: typer.Typer) -> None:
 
         def run_control() -> BatchRunStatusV1:
             retry = retry_selection()
-            options = BatchControlOptionsV1(
-                deadline_seconds=deadline_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-                max_io_steps=max_io_steps,
-                max_result_rows=max_result_rows,
-            )
+            controls: dict[str, int | float] = {
+                "deadline_seconds": deadline_seconds,
+                "poll_interval_seconds": poll_interval_seconds,
+                "max_result_rows": max_result_rows,
+            }
+            io_source = ctx.get_parameter_source("max_io_steps")
+            if io_source is not None and io_source.name != "DEFAULT":
+                controls["max_io_steps"] = max_io_steps
             if max_polls is not None:
-                options = options.model_copy(update={"max_polls": max_polls})
+                controls["max_polls"] = max_polls
+            options = BatchControlOptionsV1.model_validate(controls)
             arguments = BatchContinuationV1(
                 store=store,
                 spec=load_run_spec(config) if config else None,

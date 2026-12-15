@@ -124,9 +124,11 @@ class InvocationBudget:
                     "batch wait requires a positive poll interval and at most 30 rounds",
                 )
             if "max_polls" not in options.model_fields_set:
-                options = options.model_copy(update={"max_polls": 30})
+                options = BatchControlOptionsV1.model_validate(
+                    {**options.model_dump(exclude_unset=True), "max_polls": 30}
+                )
         self.options = BatchControlOptionsV1.model_validate_json(
-            options.model_dump_json()
+            options.model_dump_json(exclude_unset=True)
         )
         self.waiting = waiting
         self.scheduled: CollectWaitPass | None = None

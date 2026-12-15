@@ -30,7 +30,7 @@ dimension. Public Batch job limits from provider docs use decimal MB/GB.
 
 | Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
 | --- | --- | --- | --- |
-| OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | Frozen preparation, ordinarily 1,000 requests and 16 MiB | 1 MiB per record and 8 MiB per source. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
+| OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | New ordinary Responses waves clip to 128 requests and 16 MiB. Other OpenAI routes use frozen preparation limits. | New original Responses waves allow 256 KiB per record and up to 32 MiB per source. See [wave bounds](#ordinary-openai-responses-original-waves) for older seals and retries. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
 | Anthropic Messages | 100,000 requests, 256 MB POST body | Current ordinary pilot bounds of 27 comparative or 128 rubric requests and 100,000 bytes | 64 KiB per record. Ordinary native comparative sources have a 1,769,472-byte ceiling and ordinary direct rubric sources have an 8 MiB ceiling. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
 | Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
 | Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
@@ -203,11 +203,10 @@ The wave contract applies to multi-job runs, single jobs above the historical
 32-request or 128 KiB input envelope, and single jobs prepared with explicit
 OpenAI job controls. Other one-job runs use the existing single-job receipt.
 
-New wave seals support up to 48 requests or 2 MiB of encoded input per job
-and at most 32 jobs per run. Output and error files each allow up to 12 MiB,
-based on the sealed request target and a 256 KiB framed-record ceiling.
-Earlier wave seals keep their 32-request, 128 KiB input and 8 MiB per-file
-ceilings. [Queue planning and collection bounds](#ordinary-openai-responses-original-waves)
+New wave seals support up to 128 requests or 16 MiB of encoded input per job
+and at most 32 jobs per run. Output and error files allow up to 32 MiB each,
+with a 256 KiB framed-record ceiling. Older seals keep their committed input
+and result limits. [Queue planning and collection bounds](#ordinary-openai-responses-original-waves)
 
 `batch submit` starts the first original wave. `batch resume` can advance one
 eligible original job in seal order. `batch collect --wait --advance-waves`
@@ -1552,10 +1551,12 @@ most one retry attempt through this route.
 For an ordinary wave run, all original jobs must be accepted and settled
 before a retry can send. A retry can include failures from several original
 jobs if the selection fits one job within the sealed request, byte and queue
-limits. Select fewer request UIDs if the full selection exceeds those limits.
-An interrupted or uncertain retry holds that slot until the same retry is
-reconciled and collected. A subsequent retry can select other eligible
-original requests after the previous retry has verified terminal results.
+limits. The executor checks those limits against the registered original row
+lengths before rebuilding request bodies. It then checks the rebuilt bytes
+before registering the retry. Select fewer request UIDs if the full selection
+exceeds those limits. An interrupted or uncertain retry holds that slot until
+the same retry is reconciled and collected. A subsequent retry can select
+other eligible original requests after the previous retry has verified terminal results.
 Plain collection reads accepted retry jobs using their own receipts alongside
 the original jobs. The `original_jobs` field continues to report the sealed
 original jobs, and the combined audit includes each registered retry job
@@ -1679,11 +1680,13 @@ not included in diagnostics.
 
 The ordinary full-capture, native-structured route uses sealed physical JSONL
 rows for both grouped rubric requests and supported comparisons. Preparation
-clips the 5,000-request/32-MiB targets to 48 requests and 2 MiB, whichever comes
-first, and splits earlier if its padded encoded-input token estimate would
-exceed the queue planning allowance. The estimate charges the complete row,
-including the schema, with byte padding and per-request overhead. It is separate
-from reported usage. The previous 32-job run ceiling still applies.
+clips job targets to 128 physical requests or 16 MiB of UTF-8 JSONL, whichever
+comes first. This counts the newline, exact JSON escaping, prompt and native
+schema. The queue estimate rounds twice the complete row size plus 4,096 up to
+a multiple of 1,024, with a floor of 8,192 tokens per request. Preparation
+splits sooner if the sum would exceed the queue planning allowance. The estimate
+allows for schema repetition and provider framing. Actual usage comes from
+collected member evidence. The existing 32-job run ceiling still applies.
 
 The documented Build tier allowances checked December 14, 2026 are 20 million
 model input tokens for [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)
@@ -1694,16 +1697,36 @@ is 80 percent. Other work, including discounted Background requests, can share
 the queue. The scheduler uses one slot per run and makes no headroom claim from
 an empty local ledger. It never requires account discovery. [OpenAI Batch rate limits](https://developers.openai.com/api/docs/guides/batch#rate-limits)
 
-Each present output or error file is independently capped at the sealed
-per-job request target times 256 KiB, up to 12 MiB per file. Each complete
-row, including its delimiter, also has a 256 KiB ceiling.
-A source at 12 MiB needs at most 834 reserved steps under the existing formula
-and at most 25 MiB of remaining byte budget after initial metadata. Full
-capture retains exact or screened permitted row evidence for release and
-recovery. Oversized or conflicting sources retain prior verified results and
-hold the slot. Older seals retain their 8 MiB per-file and 256 KiB per-row limits.
-The configured output-token cap alone does not establish how many encoded
-bytes a provider will return.
+An expanded original job permits up to 256 KiB per complete result frame
+including its delimiter. Its output and error files are each capped at 256 KiB
+times the sealed request target, at most 32 MiB. Existing wave seals
+retain their sealed source bounds, including the earlier 8 MiB and 12 MiB
+ceilings. The retry path still uses at most 48 requests, 2 MiB of input and
+12 MiB per file, or the original partition's smaller limits.
+
+The collector streams an admitted file, commits screened member evidence and
+a cursor per row, and verifies the cursor prefix again on a later pass. It
+requires exact EOF and final matching metadata. For an expanded original file,
+the default read budget uses its pinned byte size and allows up to 8,386 I/O
+steps at 32 MiB, including headroom for 16 KiB transport fragments. It reserves
+8,258 steps and 65 MiB of remaining byte budget at that size before reading.
+The additional steps apply only while collecting that file. The 30-second
+pass deadline and 128-row checkpoint limit still apply. A very slow or
+heavily fragmented read can exhaust the pass. An explicit lower
+`--max-io-steps` that cannot fit the source returns `collection_budget_unfit`.
+Reopen the original run with the flag omitted to use automatic sizing. A file
+above its bound returns `source_limit`. An oversized or malformed frame returns
+`source_framing`. Both preserve verified rows and hold the slot. The requested
+output-token cap alone cannot bound the provider's encoded row size.
+
+The 5,000-request/32-MiB default target and 25,000-request/128-MiB override
+target in [#221](https://github.com/shmercer/judgmentllm/issues/221) need larger
+verified execution envelopes. The upload guard currently verifies buffered
+multipart bytes within the 16 MiB shard limit. At 5,000 maximum framed rows,
+a result file would need up to 1,250 MiB, and the current collector downloads
+the committed prefix again after a partial pass. The next capacity step is a
+bounded verified upload path and durable source indexing that avoids repeatedly
+fetching that prefix. User overrides are clipped to the executable envelope.
 
 Opt-in wave wait uses the original account, a durable intent and one accepted
 create receipt per original job. It advances after terminal status, verified
