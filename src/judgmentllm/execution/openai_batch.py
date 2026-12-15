@@ -1365,7 +1365,15 @@ class OpenAIBatchSession(BatchSession):
     async def collect_wait_ready(
         self, spec: RunSpecification | None, use_frozen_snapshot: bool
     ) -> None:
+        prior_rows = self.budget.result_rows
         await self.collect_ready(spec, use_frozen_snapshot)
+        scheduled = self.budget.scheduled
+        if (
+            scheduled is not None
+            and scheduled.advance_waves
+            and self.budget.result_rows > prior_rows
+        ):
+            scheduled.local_progress = True
 
     async def collect_ready(
         self, spec: RunSpecification | None, use_frozen_snapshot: bool
@@ -1427,8 +1435,11 @@ class OpenAIBatchSession(BatchSession):
         file_id: str,
     ) -> None:
         record_limit = self.manifest.batch_context.limits.max_record_bytes
-        if self.manifest.ordinary_partition is not None:
+        source_limit = self.manifest.batch_context.max_source_bytes
+        partition = self.manifest.ordinary_partition
+        if partition is not None:
             record_limit = min(record_limit, OPENAI_ORDINARY_RESULT_RECORD_BYTES)
+            source_limit = partition.source_bytes
         source = ready.source_id
         binding = latest(
             self.repository,
@@ -1487,7 +1498,7 @@ class OpenAIBatchSession(BatchSession):
                     call.reason = "binding"
                     self.fail_source(source, "source_conflict")
                     return
-                if candidate.byte_size > self.manifest.batch_context.max_source_bytes:
+                if candidate.byte_size > source_limit:
                     call.reason = "bounds"
         except BatchEvidenceWithheld:
             self.fail_source(
@@ -1505,7 +1516,7 @@ class OpenAIBatchSession(BatchSession):
             )
             binding = candidate
         size = binding.byte_size
-        if size > self.manifest.batch_context.max_source_bytes:
+        if size > source_limit:
             self.fail_source(source, "source_limit")
             return
         # Reserve a complete replay, unread tail, real EOF and post-EOF metadata.
@@ -1819,6 +1830,9 @@ class OpenAIBatchSession(BatchSession):
                     )
                     self.write_fact("cursor", source, exhausted)
             self.fail_source(source, "source_exhausted", stalls=0)
+            scheduled = self.budget.scheduled
+            if scheduled is not None and scheduled.advance_waves:
+                scheduled.local_progress = True
             if artifact_event_state is not None:
                 self.checkpoint("after_openai_batch_eof", source)
         except BatchEvidenceWithheld:

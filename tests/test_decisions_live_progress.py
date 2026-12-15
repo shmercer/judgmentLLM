@@ -444,7 +444,10 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         else []
     )
     assert result.exit_code == 0 and result.stderr == ""
-    assert json.loads(result.stdout) == expected
+    assert json.loads(result.stdout) == [
+        *expected,
+        "openai-responses-original-wave-wait-v1",
+    ]
     help_result = CliRunner().invoke(
         app, ["runs", "start", "--help"], terminal_width=120
     )

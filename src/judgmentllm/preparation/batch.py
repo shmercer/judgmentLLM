@@ -19,10 +19,12 @@ from judgmentllm.batch_models import (
     GeminiBatchContextV1,
     OpenAIOrdinaryPartitionV1,
     member_receipt_model,
+    padded_input_tokens,
     shard_model,
 )
 from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
 from judgmentllm.config import RunSpecification
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ResponseItem
 from judgmentllm.output_commitments import SchemaSelectionV2
 from judgmentllm.persistence.artifacts import open_regular_file
@@ -264,6 +266,8 @@ def preseal_batches(
     ordinal = task_ordinal = shard_ordinal = 0
     prefix, separator, suffix, media = shard_framing(manifest.batch_context)
     shard_data = bytearray(prefix)
+    queued_tokens = 0
+    queue_budget = ordinary_partition.queue_budget if ordinary_partition else None
     shard_members: list[BatchMemberV1] = []
     limits = manifest.batch_context.limits
     target = ordinary_partition or targets
@@ -278,7 +282,7 @@ def preseal_batches(
         )
 
     def flush() -> None:
-        nonlocal shard_ordinal, shard_data, shard_members
+        nonlocal shard_ordinal, shard_data, shard_members, queued_tokens
         if not shard_members:
             return
         if ordinary_partition is not None and shard_ordinal >= OPENAI_ORDINARY_MAX_JOBS:
@@ -337,7 +341,7 @@ def preseal_batches(
                 )
         index.update(canonical_bytes(shard) + b"\n")
         shard_ordinal += 1
-        shard_data, shard_members = bytearray(prefix), []
+        shard_data, shard_members, queued_tokens = bytearray(prefix), [], 0
 
     gemini = isinstance(manifest, ExecutableRunManifestV15)
     if not gemini:
@@ -396,14 +400,28 @@ def preseal_batches(
                 task_ids = wire.task_ids
             framed_size = len(row) + len(suffix)
             if len(prefix) + framed_size > limits.max_input_bytes:
+                if ordinary_partition is not None:
+                    raise LifecycleError(
+                        "validation",
+                        f"One OpenAI Responses request needs {len(prefix) + framed_size} "
+                        f"encoded bytes, above the {limits.max_input_bytes}-byte Batch job limit",
+                    )
                 raise IntegrityError("one batch member exceeds the sealed input limit")
+            demand = padded_input_tokens(len(row)) if queue_budget is not None else 0
+            if queue_budget is not None and demand > queue_budget:
+                raise LifecycleError(
+                    "validation",
+                    f"One OpenAI Responses request has an estimated demand of {demand} "
+                    f"input tokens, above the {queue_budget}-token Batch planning allowance",
+                )
             if starts_shard(
                 limits,
                 len(shard_members),
                 len(shard_data),
                 len(separator) + framed_size,
-            ):
+            ) or (queue_budget is not None and queued_tokens + demand > queue_budget):
                 flush()
+            queued_tokens += demand
             prompt = content(builder, prompt_bytes, "text/plain")
             payload = content(builder, payload_bytes, "application/json")
             member = BatchMemberV1(

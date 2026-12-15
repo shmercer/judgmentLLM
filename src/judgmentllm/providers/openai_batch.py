@@ -434,23 +434,30 @@ class OpenAIBatchAdapter:
                         "OpenAI Batch forwarding was already consumed"
                     )
                 call = _DIAGNOSTIC.get()
-                if adapter.budget.waiting and (
-                    method != "GET"
-                    or call is None
-                    or call.operation
-                    not in (
+                if adapter.budget.waiting:
+                    operation = call.operation if call is not None else None
+                    wait_read = method == "GET" and operation in (
                         "job_get",
                         "file_metadata_initial",
                         "file_content",
                         "file_metadata_final",
                     )
-                ):
-                    raise ProviderIntegrityError(
-                        "OpenAI Batch wait requires a job/result read"
+                    advance_waves = adapter.budget.advances_original_waves
+                    wave_send = advance_waves and (method, path, operation) in (
+                        ("POST", "/v1/files", "upload_post"),
+                        ("POST", "/v1/batches", "create_post"),
                     )
+                    if not (wait_read or wave_send):
+                        message = "OpenAI Batch wait requires a job/result read"
+                        if advance_waves:
+                            message += " or an authorized original wave"
+                        raise ProviderIntegrityError(message)
                 adapter.budget.read_ready()
                 guard()
                 adapter.before_forward()
+                if adapter.budget.waiting:
+                    # Synchronous ownership and receipt checks may consume the deadline.
+                    adapter.budget.read_ready()
                 forwarded["sent"] = True
                 if call is not None:
                     call.forwarded = True

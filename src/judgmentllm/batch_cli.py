@@ -12,6 +12,7 @@ from judgmentllm.batch_models import (
     BatchMockOptions,
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
+    OpenAIJobOptionsV1,
 )
 from judgmentllm.cli_controls import (
     LifecycleGroup,
@@ -281,6 +282,30 @@ def register_commands(app: typer.Typer) -> None:
         mock_ledger: Annotated[Path | None, typer.Option()] = None,
         mock_fixture: Annotated[Path | None, typer.Option()] = None,
         mock_max_members: Annotated[int, typer.Option(min=1)] = 1000,
+        max_job_requests: Annotated[
+            int | None,
+            typer.Option(min=1, max=50_000, help="OpenAI requests per job target."),
+        ] = None,
+        max_job_input_bytes: Annotated[
+            int | None,
+            typer.Option(
+                min=1, max=200_000_000, help="OpenAI encoded bytes per job target."
+            ),
+        ] = None,
+        queue_input_tokens: Annotated[
+            int | None,
+            typer.Option(
+                min=1,
+                max=2**63 - 1,
+                help="OpenAI model Batch queue limit in input tokens.",
+            ),
+        ] = None,
+        queue_utilization_percent: Annotated[
+            int | None,
+            typer.Option(
+                min=1, max=100, help="Share of the OpenAI queue used for planning."
+            ),
+        ] = None,
         enable_remote: Annotated[
             bool,
             typer.Option(
@@ -298,12 +323,25 @@ def register_commands(app: typer.Typer) -> None:
     ) -> None:
         if progress_jsonl and not json_output:
             fail("validation", "--progress-jsonl requires batch prepare --json")
+        job_values = {
+            name: value
+            for name, value in (
+                ("max_requests", max_job_requests),
+                ("max_input_bytes", max_job_input_bytes),
+                ("queue_input_tokens", queue_input_tokens),
+                ("utilization_percent", queue_utilization_percent),
+            )
+            if value is not None
+        }
         perform(
             lambda: prepare_batch(
                 config,
                 store=store,
                 run_id=run,
                 enable_remote=enable_remote,
+                openai_job_options=OpenAIJobOptionsV1.model_validate(job_values)
+                if job_values
+                else None,
                 progress=batch_progress if progress_jsonl else None,
                 mock=BatchMockOptions(
                     ledger_path=mock_ledger,
@@ -534,6 +572,13 @@ def register_commands(app: typer.Typer) -> None:
                 help="Require a prepared output cap at or below this per-member limit.",
             ),
         ] = None,
+        advance_waves: Annotated[
+            bool,
+            typer.Option(
+                "--advance-waves",
+                help="Submit remaining original OpenAI wave jobs during collect --wait.",
+            ),
+        ] = False,
         progress_jsonl: Annotated[
             bool,
             typer.Option(
@@ -583,6 +628,10 @@ def register_commands(app: typer.Typer) -> None:
             if wait_seconds is not None and (name != "collect" or not wait):
                 raise LifecycleError(
                     "validation", "--wait-seconds requires batch collect --wait"
+                )
+            if advance_waves and (name != "collect" or not wait):
+                raise LifecycleError(
+                    "validation", "--advance-waves requires batch collect --wait"
                 )
             interval_source = ctx.get_parameter_source("poll_interval_seconds")
             if (
@@ -705,6 +754,7 @@ def register_commands(app: typer.Typer) -> None:
                     run,
                     wait=wait,
                     wait_seconds=wait_seconds,
+                    advance_waves=advance_waves,
                     progress=batch_progress if progress_jsonl else None,
                     **arguments,
                 )

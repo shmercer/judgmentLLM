@@ -96,13 +96,13 @@ def main(
         typer.echo(f"judgmentllm {__version__}")
         raise typer.Exit()
     if capabilities:
-        typer.echo(
-            json.dumps(
-                [_SCORING_RECEIPT_PROGRESS, _BOUND_START_PROGRESS]
-                if os.name == "posix"
-                else []
-            )
+        protocols = (
+            [_SCORING_RECEIPT_PROGRESS, _BOUND_START_PROGRESS]
+            if os.name == "posix"
+            else []
         )
+        protocols.append("openai-responses-original-wave-wait-v1")
+        typer.echo(json.dumps(protocols))
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
         typer.echo(ctx.get_help())

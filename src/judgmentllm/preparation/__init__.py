@@ -24,6 +24,7 @@ from judgmentllm.batch_models import (
     BatchLimitsV1,
     GeminiBatchContextV1,
     GeminiBatchExecutionContextV1,
+    OpenAIOrdinaryPartitionV1,
 )
 from judgmentllm.config import (
     InputSpec,
@@ -441,6 +442,7 @@ def prepare_run(
     _batch_adapter: BatchAdapter | None = None,
     _batch_job_targets: BatchJobSizeV1 | None = None,
     _ordinary_openai_batch: bool = False,
+    _openai_partition_override: OpenAIOrdinaryPartitionV1 | None = None,
     _gemini_execution: bool = False,
     _gemini_direct_envelope: bool = False,
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
@@ -737,7 +739,10 @@ def prepare_run(
                 isinstance(manifest, ExecutableRunManifestV15)
                 or _batch_adapter is not None
             ):
-                from judgmentllm.preparation.batch import preseal_batches
+                from judgmentllm.preparation.batch import (
+                    iter_verified_batch_shards,
+                    preseal_batches,
+                )
 
                 assert isinstance(
                     manifest, NativeBatchManifest | ExecutableRunManifestV15
@@ -747,7 +752,7 @@ def prepare_run(
                 from judgmentllm.openai_batch_transport import ordinary_partition
 
                 partition = (
-                    ordinary_partition(spec)
+                    (_openai_partition_override or ordinary_partition(spec))
                     if _ordinary_openai_batch
                     and isinstance(manifest, ExecutableRunManifestV13)
                     and manifest.batch_context.limits == BatchLimitsV1()
@@ -770,11 +775,20 @@ def prepare_run(
                         "batch_index_sha256": digest,
                     }
                 )
-                if partition is not None and shard_count > 1:
+                if partition is not None and shard_count:
                     assert isinstance(manifest, ExecutableRunManifestV13)
-                    manifest = _revalidate_record(
-                        manifest.model_copy(update={"ordinary_partition": partition})
-                    )
+                    wave_run = shard_count > 1 or _openai_partition_override is not None
+                    if not wave_run:
+                        ((shard, _),) = iter_verified_batch_shards(repository, manifest)
+                        wave_run = (
+                            member_count > 32 or shard.input.byte_length > 131_072
+                        )
+                    if wave_run:
+                        manifest = _revalidate_record(
+                            manifest.model_copy(
+                                update={"ordinary_partition": partition}
+                            )
+                        )
                 if isinstance(manifest, ExecutableRunManifestV17):
                     try:
                         manifest = _revalidate_record(manifest)

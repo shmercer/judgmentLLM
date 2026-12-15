@@ -1070,7 +1070,15 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
                 and (
                     self.staged_partition
                     or self.batch_context.limits != BatchLimitsV1()
-                    or not 2 <= self.batch_shard_count <= OPENAI_ORDINARY_MAX_JOBS
+                    or not (
+                        (
+                            2
+                            if self.ordinary_partition.max_result_source_bytes is None
+                            else 1
+                        )
+                        <= self.batch_shard_count
+                        <= OPENAI_ORDINARY_MAX_JOBS
+                    )
                     or self.batch_context.endpoint != "responses"
                     or self.batch_context.model
                     not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS

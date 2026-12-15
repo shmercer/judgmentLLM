@@ -110,6 +110,8 @@ class CollectWaitPass:
     approval_expires_at: datetime | None = None
     pending: bool = False
     interrupted: bool = False
+    advance_waves: bool = False
+    local_progress: bool = False
 
 
 class InvocationBudget:
@@ -145,6 +147,10 @@ class InvocationBudget:
     def schedule_pass(self, scheduled: CollectWaitPass) -> None:
         self.scheduled = scheduled
         self.deadline = min(self.deadline, scheduled.deadline)
+
+    @property
+    def advances_original_waves(self) -> bool:
+        return self.scheduled is not None and self.scheduled.advance_waves
 
     def latch_wait_cancellation(self, error: asyncio.CancelledError) -> None:
         if (
@@ -406,7 +412,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 raise IntegrityError("run is not a native batch preparation")
             owner = self.ownership.acquire()
             self.token = owner.token
-            if not self.budget.waiting:
+            if not self.budget.waiting or self.budget.advances_original_waves:
                 restore_stops(self.repository, run_id, self.token)
             self.manifest = manifest
             self.shard_model = shard_model(manifest.batch_context)
@@ -1164,6 +1170,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         self, spec: RunSpecification | None, use_frozen_snapshot: bool
     ) -> Literal["ok", "partial", "error"]:
         self.freeze_wait_jobs()
+        scheduled = self.budget.scheduled
         rounds = 0
         collected = terminal_progress = False
         self.budget.read_ready()
@@ -1176,11 +1183,12 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 if status is None or status.state == "running":
                     poll.append((shard, submission))
                 else:
-                    if self.budget.scheduled is not None and status.state in (
-                        "failed",
-                        "cancelled",
+                    if (
+                        scheduled is not None
+                        and not scheduled.advance_waves
+                        and status.state in ("failed", "cancelled")
                     ):
-                        self.budget.scheduled.interrupted = True
+                        scheduled.interrupted = True
                     sources = self.wait_sources(shard, submission, status)
                     if sources == "pending":
                         poll.append((shard, submission))
@@ -1217,6 +1225,8 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                     if self.budget.closed or self.budget.scheduled is not None:
                         raise
                 if terminal_progress:
+                    if scheduled is not None and scheduled.advance_waves:
+                        scheduled.local_progress = True
                     break
 
     def _withheld_result_digest(self, source_id: str, position: int) -> str:

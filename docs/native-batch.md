@@ -193,34 +193,33 @@ proof still require one shard.
 ### Ordinary OpenAI Responses original jobs
 
 A normal `batch prepare` partitions full-capture, cache-OFF V3 Responses
-native rubric and independent forced-choice comparative runs when the framed
-input needs more than one job. This scope requires an explicit generation
-output cap and omitted sampling. Preparation commits the exact original
-partitions to the seal and preserves request, task, occurrence and attempt
-IDs. A workload that fits in one job retains the single-job receipt contract.
+native rubric and independent forced-choice comparative runs. This scope
+requires an explicit generation output cap and omitted sampling. Preparation
+commits the exact encoded input and original partition membership to the seal.
+The wave contract applies to multi-job runs, single jobs above the historical
+32-request or 128 KiB input envelope, and single jobs prepared with explicit
+OpenAI job controls. Other one-job runs use the existing single-job receipt.
 
-The local envelope is 32 requests and 131,072 encoded input bytes per job,
-with at most 32 original jobs per run. The V2 planner charges each complete
-UTF-8 request line, including native schema and exemplars, at twice its byte
-length plus 4,096, rounded up to the next 1,024 with an 8,192 minimum. The
-job envelope fits at most 425,984 padded estimated input tokens. An original
-multi-job result record has a 262,144-byte local bound and each result file
-retains the 8 MiB ceiling. These are local workload and collection limits.
-The provider's actual queue and token accounting remain unknown.
+New wave seals support up to 48 requests or 2 MiB of encoded input per job
+and at most 32 jobs per run. Output and error files each allow up to 12 MiB,
+based on the sealed request target and a 256 KiB framed-record ceiling.
+Earlier wave seals keep their 32-request, 128 KiB input and 8 MiB per-file
+ceilings. [Queue planning and collection bounds](#ordinary-openai-responses-original-waves)
 
-Submit explicitly starts the first wave. Resume verifies the original bearer
-and uses the existing planner to admit at most one eligible original job in
-seal order. The next claim records the prior create receipt, terminal status
-and exact collector-owned EOF digests after verifying that job's member
-receipts, observations, retained response bytes and normalized result links.
-Missing, conflicting or unexhausted evidence holds capacity. Each upload and
-create uses the owned operation journal and a receipt published before
-projection. Resuming from a retained upload receipt requires the journal and
-durable evidence to establish that the create against the original input File
-is unsent. An operation with unknown acceptance holds its slot across
-invocations. Status refresh, wait and collect
-read only the original jobs with verified receipts. Local status and named
-provenance audit reads work offline.
+`batch submit` starts the first original wave. `batch resume` can advance one
+eligible original job in seal order. `batch collect --wait --advance-waves`
+can start the first wave and continue through eligible original jobs within
+the bounded invocation. Plain status refresh, wait and collect operate on
+accepted jobs. Local status and named provenance audit reads work offline.
+
+The next claim records the prior create receipt, terminal status and exact
+collector-owned EOF digests after verifying the member receipts, observations,
+retained response bytes and normalized result links. Missing, conflicting or
+unexhausted evidence holds capacity. Each upload and create uses the owned
+operation journal and publishes a receipt before local projection. A retained
+upload receipt can support the create against the original input file when
+the journal proves that create is unsent. Unknown acceptance holds its slot
+across invocations.
 
 Multi-job scientific retries and the single-job settled-cut publication are
 outside this scope. Use a named V2 provenance audit for the selected partial
@@ -1566,6 +1565,7 @@ output and error. This is a local safety limit, not the provider's maximum file
 size. A legal larger provider file fails collection with `source_limit`, before
 content retrieval, and never triggers another submission. Existing input limits
 remain 1,000 members/16 MiB per shard and 1 MiB per result record.
+Ordinary original waves use their own sealed input and source envelope.
 
 Actual content bytes are counted from zero on every complete download, including
 replayed prefixes, UTF-8, CRLF, whitespace and lookahead. Before parsing or hashing
@@ -1634,6 +1634,51 @@ poll-only; a collector-only resume does not consume a deferred explicit retry.
 Continuation SDK readiness failures use the public safe diagnostic boundary before
 adapter/client construction, credentials or HTTP; untrusted version/error text is
 not included in diagnostics.
+
+### Ordinary OpenAI Responses original waves
+
+The ordinary full-capture, native-structured route uses sealed physical JSONL
+rows for both grouped rubric requests and supported comparisons. Preparation
+clips the 5,000-request/32-MiB targets to 48 requests and 2 MiB, whichever comes
+first, and splits earlier if its padded encoded-input token estimate would
+exceed the queue planning allowance. The estimate charges the complete row,
+including the schema, with byte padding and per-request overhead. It is separate
+from reported usage. The previous 32-job run ceiling still applies.
+
+The documented Build tier allowances checked December 14, 2026 are 20 million
+model input tokens for [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)
+and 3 million for [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
+They are fallback planning values. A caller can supply the account's published
+allowance for that model and set the utilization to 1–100 percent. The default
+is 80 percent. Other work, including discounted Background requests, can share
+the queue. The scheduler uses one slot per run and makes no headroom claim from
+an empty local ledger. It never requires account discovery. [OpenAI Batch rate limits](https://developers.openai.com/api/docs/guides/batch#rate-limits)
+
+Each present output or error file is independently capped at the sealed
+per-job request target times 256 KiB, up to 12 MiB per file. Each complete
+row, including its delimiter, also has a 256 KiB ceiling.
+A source at 12 MiB needs at most 834 reserved steps under the existing formula
+and at most 25 MiB of remaining byte budget after initial metadata. Full
+capture retains exact or screened permitted row evidence for release and
+recovery. Oversized or conflicting sources retain prior verified results and
+hold the slot. Older seals retain their 8 MiB per-file and 256 KiB per-row limits.
+The configured output-token cap alone does not establish how many encoded
+bytes a provider will return.
+
+Opt-in wave wait uses the original account, a durable intent and one accepted
+create receipt per original job. It advances after terminal status, verified
+EOF of every present source and exact result evidence for every member.
+An omitted/disputed role, an incomplete result set or an uncertain send holds
+the slot. A complete error-only result set can settle. A new wait invocation
+can continue local collection and original unsent work after a timeout or
+interrupt. In this mode, an unfit collection budget returns partial with
+`collection_budget_unfit` and keeps the original checkpoint for a fresh
+invocation. A ready-source pass can run again immediately when a collection
+cursor advances or a source reaches verified EOF. The SDK's automatic retries
+are disabled. Provider refusals of a
+forwarded create remain held until authoritative recovery is available.
+The provider's per-job 24-hour window and the local invocation deadline are
+independent. [CLI workflow](cli-spec.md#run-and-collect-original-openai-responses-waves)
 
 ### Acceptance and later gates
 

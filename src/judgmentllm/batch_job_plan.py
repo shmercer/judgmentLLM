@@ -13,7 +13,12 @@ from judgmentllm.anthropic_batch_transport import (
     ORDINARY_RUBRIC_MAX_MEMBERS,
     ordinary_result_limits,
 )
-from judgmentllm.batch_models import BatchLimitsV1, GeminiBatchExecutionContextV1
+from judgmentllm.batch_models import (
+    OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+    BatchLimitsV1,
+    GeminiBatchExecutionContextV1,
+)
+from judgmentllm.batch_models import padded_input_tokens as _padded_input_tokens
 from judgmentllm.lifecycle import _errors  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID, StrictModel, VersionedModel
@@ -139,14 +144,6 @@ class BatchJobPlanV2(_BatchJobPlan):
 _DEFAULT_TARGETS = BatchJobSizeV1(max_requests=5_000, max_input_bytes=32 * 1024**2)
 
 
-def _padded_input_tokens(row_bytes: int) -> int:
-    # The row includes the complete prompt and native schema. Charge a second
-    # copy of the byte count as padding for possible schema repetition, and
-    # include a fixed allowance for provider framing and injected instructions.
-    padded = 2 * row_bytes + 4096
-    return max(8192, ((padded + 1023) // 1024) * 1024)
-
-
 def _sum_estimates(estimates: Iterable[_TokenEstimate]) -> _TokenEstimate:
     total = 0
     for estimate in estimates:
@@ -207,6 +204,16 @@ def _job_limits(
         provider = BatchProviderJobLimitsV1(
             max_requests=50_000, max_input_bytes=200_000_000
         )
+        partition = manifest.ordinary_partition
+        if partition is not None:
+            return provider, BatchJobRouteLimitsV1(
+                input=BatchJobSizeV1(
+                    max_requests=partition.max_requests,
+                    max_input_bytes=partition.max_input_bytes,
+                ),
+                max_result_record_bytes=OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+                max_result_source_bytes=partition.source_bytes,
+            )
         limits, source_bytes = (
             manifest.batch_context.limits,
             manifest.batch_context.max_source_bytes,
@@ -271,6 +278,10 @@ def _plan_jobs(
     jobs: list[BatchPlannedJobV1] = []
     job_members: list[BatchJobMemberV1] = []
     size = overhead
+    queue_budget = None
+    if isinstance(manifest, ExecutableRunManifestV13) and manifest.ordinary_partition:
+        queue_budget = manifest.ordinary_partition.queue_budget
+    queued_tokens = 0
     # Historical or later scientific retries are outside this initial plan.
     for shard, members in iter_verified_batch_shards(
         repository,
@@ -292,13 +303,21 @@ def _plan_jobs(
                     f"{overhead + row_bytes} input bytes including framing, "
                     f"above the effective {limits.max_input_bytes}-byte limit",
                 )
-            if starts_shard(limits, len(job_members), size, len(separator) + row_bytes):
+            demand = _padded_input_tokens(row_bytes) if queue_budget is not None else 0
+            if queue_budget is not None and demand > queue_budget:
+                raise IntegrityError(
+                    "Prepared OpenAI request exceeds its queue planning allowance"
+                )
+            if starts_shard(
+                limits, len(job_members), size, len(separator) + row_bytes
+            ) or (queue_budget is not None and queued_tokens + demand > queue_budget):
                 jobs.append(
                     BatchPlannedJobV1(
                         ordinal=len(jobs), input_bytes=size, members=tuple(job_members)
                     )
                 )
-                job_members, size = [], overhead
+                job_members, size, queued_tokens = [], overhead, 0
+            queued_tokens += demand
             if job_members:
                 size += len(separator)
             size += row_bytes

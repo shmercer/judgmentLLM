@@ -1,4 +1,4 @@
-"""Dispatch original sealed Responses jobs in order with one unknown-quota slot."""
+"""Dispatch and collect sealed original Responses jobs in order."""
 
 from __future__ import annotations
 
@@ -12,17 +12,10 @@ from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from pydantic import Field
 
 from judgmentllm._auth import _resolve_credentials
-from judgmentllm._batch_wave_policy import (
-    _job_key,
-    _JobKey,
-    _JobState,
-    select_capacity_wave,
-)
 from judgmentllm._batch_wave_reservation import require_wave_run_open
-from judgmentllm.batch_job_plan import BatchJobPlanV2, BatchJobSizeV1, _plan_batch_jobs
 from judgmentllm.batch_models import (
     OPENAI_BATCH_ROLES,
-    OPENAI_ORDINARY_ESTIMATED_INPUT_TOKENS,
+    OPENAI_ORDINARY_MAX_ESTIMATED_INPUT_TOKENS,
     BatchCursorV1,
     BatchMemberV1,
     BatchOperationIntentV1,
@@ -31,6 +24,7 @@ from judgmentllm.batch_models import (
     BatchSubmitLimitsV1,
     OpenAIBatchShardV1,
     OpenAIOriginalJobV1,
+    padded_input_tokens,
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.evidence._base import EvidenceModel
@@ -46,7 +40,6 @@ from judgmentllm.execution._openai_batch_admission import (
     requires_study_approval,
 )
 from judgmentllm.execution._openai_batch_wave import (
-    _sealed_partition,
     _untouched,
     require_collector_eof,
 )
@@ -54,6 +47,7 @@ from judgmentllm.execution.batch_settled import require_create_at_cut
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
+    CollectWaitScope,
     Fault,
     InvocationBudget,
 )
@@ -74,7 +68,11 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.native_batch import latest, put, read_reference, stopped
-from judgmentllm.preparation.batch import iter_verified_batch_shards
+from judgmentllm.preparation.batch import (
+    initial_batch_member_ids,
+    iter_verified_batch_shards,
+    verified_shard_rows,
+)
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
@@ -100,7 +98,9 @@ class OriginalWaveClaim(EvidenceModel):
     shard_id: ID
     account_sha256: SHA256
     previous_release: ReleasedJob | None
-    estimated_input_tokens: int = Field(gt=0, le=OPENAI_ORDINARY_ESTIMATED_INPUT_TOKENS)
+    estimated_input_tokens: int = Field(
+        gt=0, le=OPENAI_ORDINARY_MAX_ESTIMATED_INPUT_TOKENS
+    )
 
 
 def wave_record_type(entity: str) -> type[EvidenceModel] | None:
@@ -117,6 +117,7 @@ class OriginalJob:
     intents: tuple[BatchOperationIntentV1, ...]
     upload: BatchOperationReceiptV1 | None
     create: BatchOperationReceiptV1 | None
+    estimated_input_tokens: int
 
 
 def _digest(model: EvidenceModel) -> str:
@@ -253,6 +254,23 @@ def _read_jobs(
             or shard.input.byte_length > partition.max_input_bytes
         ):
             raise IntegrityError("OpenAI Batch job exceeds its sealed envelope")
+        if (
+            any(
+                member.parent_receipt_sha256 is not None
+                or (member.attempt_id, member.member_key)
+                != initial_batch_member_ids(run_id, member.request_uid)
+                for member in members
+            )
+            or sum(member.row_bytes for member in members) != shard.input.byte_length
+        ):
+            raise IntegrityError(
+                "OpenAI Batch prepared members differ from their sealed input"
+            )
+        estimate = sum(padded_input_tokens(member.row_bytes) for member in members)
+        if partition.queue_budget is not None and estimate > partition.queue_budget:
+            raise IntegrityError(
+                "OpenAI Batch job exceeds its sealed queue planning allowance"
+            )
         claim = _owned_fact(
             repository, run_id, CLAIM + shard.shard_id, OriginalWaveClaim
         )
@@ -272,10 +290,11 @@ def _read_jobs(
                 ).fetchone()
             ):
                 raise IntegrityError("OpenAI Batch operation lacks its original wave")
-            job = OriginalJob(shard, members, None, (), None, None)
+            job = OriginalJob(shard, members, None, (), None, None, estimate)
         else:
             if (
                 account is None
+                or claim.estimated_input_tokens != estimate
                 or (shard.ordinal != 0 and previous is None)
                 or (
                     claim.source_manifest_sha256,
@@ -316,7 +335,9 @@ def _read_jobs(
                 bounded_reads=True,
                 per_shard=True,
             )
-            job = OriginalJob(shard, members, claim, tuple(intents), upload, create)
+            job = OriginalJob(
+                shard, members, claim, tuple(intents), upload, create, estimate
+            )
         jobs.append(job)
         previous = job.create
     return tuple(jobs)
@@ -412,6 +433,7 @@ def _release(session: OpenAIBatchSession, job: OriginalJob) -> ReleasedJob | Non
     receipt = job.create
     assert receipt is not None
     repository, run_id = session.repository, session.run_id
+    session.budget.read_ready()
     submission = repository.get_submission(run_id, receipt.instance_id)
     status = session.status_fact(
         receipt.instance_id, require_retained=True, bounded_reads=True
@@ -459,6 +481,7 @@ def _release(session: OpenAIBatchSession, job: OriginalJob) -> ReleasedJob | Non
         observed[source] = (cursor, {})
     store = ArtifactStore(session.store.root, create=False, bounded_reads=True)
     for member in job.members:
+        session.budget.read_ready()
         linked = session._bound_member_receipt(member, submission)
         results_for_member = repository.get_results_for_attempt(
             run_id, member.attempt_id
@@ -520,6 +543,7 @@ def _release(session: OpenAIBatchSession, job: OriginalJob) -> ReleasedJob | Non
             prefix = extend_result_prefix(prefix, position, positions[position])
         if prefix != cursor.prefix_sha256:
             raise IntegrityError("OpenAI Batch release differs from its EOF prefix")
+    session.budget.read_ready()
     return ReleasedJob(
         create_sha256=_digest(receipt),
         terminal_status_sha256=_digest(status),
@@ -583,8 +607,12 @@ async def control_original_waves(
                 if action == "stop":
                     session.stop(remote=False)
                 else:
-                    await _drive(session, action=action, limits=limits, spec=spec)
-                    if action == "wait":
+                    wave_outcome = await _drive(
+                        session, action=action, limits=limits, spec=spec
+                    )
+                    if wave_outcome is not None:
+                        outcome = wave_outcome
+                    elif action == "wait":
                         outcome = await session.wait_collect(spec, False)
                     if outcome == "ok":
                         session.finish()
@@ -603,10 +631,25 @@ async def control_original_waves(
             finally:
                 await budget.close_reader(adapter)
             status = _batch_status(run_id, root)
+        if session.selection_pending and status.collection is not None:
+            codes = set(status.collection.codes)
+            if session.collection_budget_unfit:
+                codes.add("collection_budget_unfit")
+            status = status.model_copy(
+                update={
+                    "collection": status.collection.model_copy(
+                        update={
+                            "selection_pending": True,
+                            "codes": tuple(sorted(codes)),
+                        }
+                    )
+                }
+            )
         if status.outcome == "error" or status.batch.conflicts:
             outcome = "error"
         elif outcome == "ok" and (
-            status.batch.unresolved_operations
+            session.selection_pending
+            or status.batch.unresolved_operations
             or (
                 action in ("submit", "poll")
                 and status.batch.accepted_jobs < status.batch.jobs
@@ -626,7 +669,7 @@ async def _drive(
     action: str,
     limits: BatchSubmitLimitsV1 | None,
     spec: RunSpecification | None,
-) -> None:
+) -> Literal["ok", "partial", "error"] | None:
     repository, run_id, manifest = session.repository, session.run_id, session.manifest
     seal = session.manifest_sha256
     account = _account(repository, run_id)
@@ -654,14 +697,24 @@ async def _drive(
             raise LifecycleError(
                 "validation", "OpenAI Responses Batch exceeds its run submission limits"
             )
-    send = action in ("submit", "resume") and not stopped(repository, run_id)
+    scheduled = session.budget.scheduled
+    advance = scheduled if scheduled is not None and scheduled.advance_waves else None
+    if (
+        advance is not None
+        and advance.scope is not None
+        and advance.scope != _scope(seal, jobs)
+    ):
+        raise IntegrityError("OpenAI Batch accepted wave scope changed during wait")
+    send = (action in ("submit", "resume") or advance is not None) and not stopped(
+        repository, run_id
+    )
     if account is None:
-        if action != "submit" or not send:
-            return
+        if not send or (action != "submit" and advance is None):
+            return None
         if not all(_untouched(session, job.shard) for job in jobs):
             raise IntegrityError("OpenAI Batch waves lack their original account")
     elif not send and not any(job.create is not None for job in jobs):
-        return
+        return None
     session.budget.remaining()
     key = _resolve_credentials("openai")._api_key()
     if account is None:
@@ -692,8 +745,25 @@ async def _drive(
     for job in jobs:
         if job.create is not None:
             session.recover_verified_create(job.intents[-1], job.create)
+    if advance is not None:
+        outcome = await session.wait_collect(spec, False)
+        if outcome != "ok" or not send or advance.interrupted:
+            return outcome
+        if jobs[-1].create is not None:
+            return "ok" if _release(session, jobs[-1]) is not None else "partial"
+        if advance.local_progress:
+            # Give the next upload a fresh pass after a collection checkpoint.
+            advance.pending = True
+            return "partial"
+        receipt = await _dispatch(session, jobs, account, spec)
+        if receipt is not None:
+            accepted = _scope(seal, jobs).receipts
+            accepted[receipt.instance_id] = _digest(receipt)
+            advance.scope = CollectWaitScope(seal, accepted)
+            advance.pending = advance.local_progress = True
+        return "partial"
     if action == "wait":
-        return
+        return None
     if action in ("collect", "resume"):
         selected = await session.collect_ready(spec, False)
         if action == "resume" and not selected:
@@ -703,6 +773,14 @@ async def _drive(
         await session.poll()
     if send:
         await _dispatch(session, jobs, account, spec)
+    return None
+
+
+def _scope(seal: str, jobs: tuple[OriginalJob, ...]) -> CollectWaitScope:
+    return CollectWaitScope(
+        seal,
+        {job.create.instance_id: _digest(job.create) for job in jobs if job.create},
+    )
 
 
 async def _dispatch(
@@ -710,55 +788,25 @@ async def _dispatch(
     jobs: tuple[OriginalJob, ...],
     account: DirectSender,
     spec: RunSpecification | None,
-) -> None:
+) -> BatchOperationReceiptV1 | None:
     repository, run_id, manifest = session.repository, session.run_id, session.manifest
-    partition = manifest.ordinary_partition
-    assert partition is not None
     candidate = next((job for job in jobs if job.create is None), None)
     if candidate is None or (
         candidate.intents and (len(candidate.intents) != 1 or candidate.upload is None)
     ):
-        return
+        return None
     if not _untouched(session, candidate.shard, uploaded=candidate.upload):
         raise IntegrityError("OpenAI Batch cannot prove the next operation is unsent")
     prior = jobs[candidate.shard.ordinal - 1] if candidate.shard.ordinal else None
     release = _release(session, prior) if prior is not None else None
     if prior is not None and release is None:
-        return
-    from judgmentllm.native_batch import _batch_verification_scratch
-
-    plan = _plan_batch_jobs(
-        run_id,
-        repository.root,
-        BatchJobSizeV1(
-            max_requests=partition.max_requests,
-            max_input_bytes=partition.max_input_bytes,
-        ),
-        None,
-        2,
-        scratch_directory=_batch_verification_scratch(repository.root),
-    )
-    assert isinstance(plan, BatchJobPlanV2)
-    if len(plan.jobs) != len(jobs):
-        raise IntegrityError("OpenAI Batch plan differs from its sealed job count")
-    states: dict[_JobKey, _JobState] = {}
-    for planned, job in zip(plan.jobs, jobs, strict=True):
-        _sealed_partition(planned, job.shard, job.members)
-        state: _JobState = (
-            "verified_terminal"
-            if job.shard.ordinal < candidate.shard.ordinal
-            else "eligible_unsent"
-        )
-        states[_job_key(plan, planned)] = state
-    wave = select_capacity_wave(plan, states)
-    if wave.job_ordinals != (candidate.shard.ordinal,) or wave.planned_demand is None:
-        raise IntegrityError("OpenAI Batch could not reserve one unknown-quota wave")
+        return None
     claim = OriginalWaveClaim(
         source_manifest_sha256=session.manifest_sha256,
         shard_id=candidate.shard.shard_id,
         account_sha256=_digest(account),
         previous_release=release,
-        estimated_input_tokens=wave.planned_demand,
+        estimated_input_tokens=candidate.estimated_input_tokens,
     )
     entity = CLAIM + candidate.shard.shard_id
     if candidate.claim is not None and candidate.claim != claim:
@@ -771,6 +819,11 @@ async def _dispatch(
             "OpenAI Batch wave differs from its original Responses configuration"
         )
     _require_direct_generation(manifest)
+    verified_shard_rows(
+        ArtifactStore(session.store.root, create=False, bounded_reads=True),
+        candidate.shard,
+        candidate.members,
+    )
     payload = session.shard_payload(candidate.shard)
     budget = session.budget
     budget.remaining()
@@ -813,4 +866,5 @@ async def _dispatch(
             session.project_receipt(
                 intent, candidate.upload, put(repository, run_id, candidate.upload)
             )
-    await session.submit_shard(candidate.shard, payload)
+    receipt = await session.submit_shard(candidate.shard, payload)
+    return receipt if receipt is not None and receipt.outcome == "accepted" else None
