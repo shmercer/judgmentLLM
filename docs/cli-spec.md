@@ -244,8 +244,12 @@ start after an interrupted execution. [TypeSafe route contract](typesafe-decisio
 ### TypeSafe Jev bound comparative start and recovery
 
 Use RunSpec V4 with `task_kind: pairwise`, `typesafe/systemone`, model
-`jev-1.14.0`, explicit `pair_presentations`, `execution.mode: live`, and
-explicit `execution.request_grouping.mode: single`. Save the caller-issued
+`jev-1.14.0`, and explicit `pair_presentations`. For grouped requests use
+`execution.mode: live` with `execution.request_grouping.mode: auto` and
+`max_questions_per_request`. For independent requests explicitly set
+`execution.request_grouping.mode: single` and choose `live` or managed
+`bulk_live`. Bound grouped `bulk_live` is rejected before run reservation.
+Save the caller-issued
 preparation identity before prepare. Verify the committed seal using
 `runs preparation-proof` and match the V5 occurrence schedule from
 `results provenance --include-occurrences` to that seal.
@@ -275,11 +279,13 @@ sealed occurrence schedule is present in each cut. Save the returned digest
 alongside the original run ID, store and executable manifest seal. It selects
 the same cut even after the run advances.
 
-Bound independent Jev Choice uses in-store publication for a settled original
-cut, including terminal invalid results and definitive rejections. A prepared,
-in-flight or unresolved run cannot publish that handoff. Its V2 handoff binds
+Bound Jev Choice supports in-store publication and, for grouped runs, separate
+publication of a settled original cut, including terminal invalid results and
+definitive rejections. A prepared, in-flight or unresolved run cannot publish
+that handoff, even when all result rows are already durable. Its V2 handoff binds
 V5 provenance with question rows V1, Jev physical rows V3, and the ordered
-occurrence schedule. Reopen uses the original store and saved handoff digest.
+occurrence schedule. Grouped questions share their original physical attempt
+and its usage row. Reopen uses the original store and saved handoff digest.
 [Comparative receipt](data-contracts.md#comparative-decisions-result-handoff-v2)
 
 For a separate publication of an automatically grouped V4 comparative cut,

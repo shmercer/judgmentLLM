@@ -1,4 +1,4 @@
-"""Exercise independent bound Jev Choice through the installed CLI."""
+"""Exercise bound Jev Choice through the installed CLI."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -34,21 +35,24 @@ def _offline(root: Path, *args: str) -> dict[str, Any]:
     return control(proc)
 
 
-def _refusal(root: Path, *args: str) -> None:
+def _refusal(root: Path, *args: str) -> dict[str, Any]:
     proc = cli(root, *args, deny_credentials=True)
     assert proc.returncode in {1, 2}, (proc.stdout, proc.stderr)
     reply = json.loads(proc.stdout)
     assert reply["status"] == "error"
     if args[0] == "results":
         assert reply["artifacts"] == {}
+    return reply
 
 
-def _choice_config(root: Path, capture: str) -> Path:
+def _choice_config(
+    root: Path, capture: str, *, grouping: str, mode: str, repetitions: int
+) -> Path:
     base = pair_spec(root / "input", seed=42)
     assert base.pair_presentations is not None
     source = base.pair_presentations.path
     schedule = json.loads(source.read_bytes())
-    schedule["schedule"]["repetitions"] = 1
+    schedule["schedule"]["repetitions"] = repetitions
     source.write_text(json.dumps(schedule) + "\n")
     return Path(
         config_path(
@@ -57,8 +61,12 @@ def _choice_config(root: Path, capture: str) -> Path:
                 base,
                 capture=capture,
                 execution={
-                    "mode": "live",
-                    "request_grouping": {"mode": "single"},
+                    "mode": mode,
+                    "request_grouping": (
+                        {"mode": "auto", "max_questions_per_request": 3}
+                        if grouping == "auto"
+                        else {"mode": grouping}
+                    ),
                     "concurrency": 1,
                 },
             ),
@@ -66,8 +74,17 @@ def _choice_config(root: Path, capture: str) -> Path:
     )
 
 
-def _prepare(root: Path, capture: str) -> tuple[str, list[dict[str, Any]]]:
-    path = _choice_config(root, capture)
+def _prepare(
+    root: Path,
+    capture: str,
+    *,
+    grouping: str = "single",
+    mode: str = "live",
+    repetitions: int = 1,
+) -> tuple[str, list[dict[str, Any]]]:
+    path = _choice_config(
+        root, capture, grouping=grouping, mode=mode, repetitions=repetitions
+    )
     config = str(path)
     plan = _offline(root, "plan", "--config", config, "--preparation-binding")
     binding = plan["data"]["preparation_binding"]
@@ -109,24 +126,42 @@ def _prepare(root: Path, capture: str) -> tuple[str, list[dict[str, Any]]]:
     )
     assert manifest["preparation_identity"] == saved[-1]
     assert manifest["production_context"]["credential_source"] == "TYPESAFE_API_KEY"
-    assert (
-        prepared["data"]["planned_tasks"] == prepared["data"]["planned_requests"] == 6
-    )
+    calls = repetitions * (2 if grouping == "auto" else 6)
+    assert prepared["data"]["planned_tasks"] == repetitions * 6
+    assert prepared["data"]["planned_requests"] == calls
     report = _offline(root, "results", "provenance", *RUN, "--include-occurrences")
     assert report["data"]["manifest"]["source_manifest_sha256"] == seal
     run_dir = Path(proof["artifacts"]["manifest"]).parent
     occurrence_file = report["data"]["manifest"]["files"][-1]["artifact"]
     planned = _rows(run_dir / occurrence_file["relative_path"])
-    assert len({row["identity"]["attempt_id"] for row in planned}) == 6
+    orders = [["001", "002"], ["002", "001"]]
+    if repetitions == 2:
+        orders.extend([["002", "001"], ["001", "002"]])
+    assert len({row["identity"]["attempt_id"] for row in planned}) == calls
+    assert len({row["task_id"] for row in planned}) == repetitions * 6
+    assert len({row["presentation_id"] for row in planned}) == repetitions * 2
     assert [row["pair"]["presented_order"] for row in planned] == [
-        ["001", "002"]
-    ] * 3 + [["002", "001"]] * 3
+        order for order in orders for _ in range(3)
+    ]
+    assert [row["pair"]["repetition_index"] for row in planned] == [
+        index for index in range(repetitions) for _ in range(6)
+    ]
+    assert [row["pair"]["is_reversal"] for row in planned] == [
+        False,
+        False,
+        False,
+        True,
+        True,
+        True,
+    ] * repetitions
     assert not (root / "forwards").exists()
     return seal, planned
 
 
 def test_bound_jev_choice_scope_refuses_before_reserving_run(tmp_path: Path) -> None:
-    config = _choice_config(tmp_path, "minimal")
+    config = _choice_config(
+        tmp_path, "minimal", grouping="single", mode="live", repetitions=1
+    )
     original = config.read_bytes()
     issued = _offline(tmp_path, "runs", "prepare-identity", *RUN)
     prepare = (
@@ -138,15 +173,21 @@ def test_bound_jev_choice_scope_refuses_before_reserving_run(tmp_path: Path) -> 
         "--preparation-identity",
         issued["data"]["preparation_identity"],
     )
-    for grouping, mode in ((None, "live"), ("auto", "live"), ("single", "bulk_live")):
+    for grouping, mode in ((None, "live"), ("auto", "bulk_live")):
         spec = json.loads(original)
         spec["execution"]["mode"] = mode
         if grouping is None:
             del spec["execution"]["request_grouping"]
         else:
             spec["execution"]["request_grouping"]["mode"] = grouping
+            spec["execution"]["request_grouping"]["max_questions_per_request"] = 3
         config.write_text(json.dumps(spec))
-        _refusal(tmp_path, *prepare)
+        reply = _refusal(tmp_path, *prepare)
+        if grouping == "auto":
+            assert reply["error"]["category"] == "unsupported_capability"
+            assert "grouped live or independent live and managed bulk-live" in str(
+                reply["error"]["message"]
+            )
         assert not (tmp_path / "store" / "runs").exists()
         assert not (tmp_path / "forwards").exists()
 
@@ -161,9 +202,13 @@ def _rows(path: Path) -> list[dict[str, Any]]:
 
 
 def _settle(
-    root: Path, capture: str
+    root: Path, capture: str, grouping: str, mode: str
 ) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
-    seal, planned = _prepare(root, capture)
+    seal, planned = _prepare(root, capture, grouping=grouping, mode=mode, repetitions=2)
+    members: dict[str, list[str]] = defaultdict(list)
+    for occurrence in planned:
+        members[occurrence["identity"]["attempt_id"]].append(occurrence["question_key"])
+    calls = len(members)
     start = ("runs", "start", *RUN, "--preparation-seal", seal)
     publish = ("results", "publish-decisions", *RUN)
     before = snapshot(root / "store")
@@ -181,14 +226,16 @@ def _settle(
     scored = cli(root, *start, deny_credentials=True)
     assert scored.returncode == 3, (scored.stdout, scored.stderr)
     data = control(scored)["data"]
-    assert data["results"] == data["attempts"] == 6
-    assert data["successful_results"] == 2 and data["unresolved_submissions"] == 0
-    assert data["decisions"]["known_invocations"] == 6
-    assert data["decisions"]["input_tokens"] == 732
-    assert control(cli(root, *start, deny_credentials=True))["data"]["attempts"] == 6
-    assert (root / "forwards").read_text().splitlines() == ["systemone"] * 6
+    assert data["results"] == 12 and data["attempts"] == calls
+    assert data["successful_results"] == 4 and data["unresolved_submissions"] == 0
+    assert data["decisions"]["known_invocations"] == calls
+    assert data["decisions"]["input_tokens"] == (504 if grouping == "auto" else 1464)
+    assert (
+        control(cli(root, *start, deny_credentials=True))["data"]["attempts"] == calls
+    )
+    assert (root / "forwards").read_text().splitlines() == ["systemone"] * calls
     wire = _rows(root / "wire.jsonl")
-    assert [r["keys"] for r in wire] == [[r["question_key"]] for r in planned]
+    assert [r["keys"] for r in wire] == list(members.values())
     assert all(r["body"]["model"] == "jev-1.14.0" for r in wire)
     state = _execution_rows(root / "store")
     publication = _offline(root, *publish)
@@ -196,30 +243,46 @@ def _settle(
     return seal, planned, publication
 
 
-@pytest.mark.parametrize("capture", ["full", "minimal"])
-def test_bound_jev_choice_public_cut(tmp_path: Path, capture: str) -> None:
-    seal, planned, published = _settle(tmp_path, capture)
+@pytest.mark.parametrize(
+    "capture,grouping,mode",
+    [
+        ("full", "single", "live"),
+        ("minimal", "single", "live"),
+        ("full", "auto", "live"),
+        ("minimal", "auto", "live"),
+        ("minimal", "single", "bulk_live"),
+    ],
+)
+def test_bound_jev_choice_public_cut(
+    tmp_path: Path, capture: str, grouping: str, mode: str
+) -> None:
+    seal, planned, published = _settle(tmp_path, capture, grouping, mode)
     pin = published["data"]["handoff_sha256"]
     receipt, files = handoff_files(
         published, handoff_version=2, physical_version=3, provenance_version=5
     )
     assert receipt["source_manifest_sha256"] == seal
-    assert receipt["result_rows"] == receipt["usage_high_water_mark"] == 6
+    grouped = grouping == "auto"
+    physical = _rows(files["physical.jsonl"])
+    calls = {row["identity"]["attempt_id"]: row for row in physical}
+    assert len(physical) == len(calls) == receipt["usage_high_water_mark"]
+    assert len(calls) == (4 if grouped else 12)
+    assert receipt["result_rows"] == 12
     assert _rows(files["occurrences.jsonl"]) == planned
     results = {r["task_id"]: r for r in _rows(files["results"])}
-    for occurrence, question, call in zip(
-        planned,
-        _rows(files["questions.jsonl"]),
-        _rows(files["physical.jsonl"]),
-        strict=True,
+    for occurrence, question in zip(
+        planned, _rows(files["questions.jsonl"]), strict=True
     ):
         identity = occurrence["identity"]
+        call = calls[identity["attempt_id"]]
         result = results[occurrence["task_id"]]
         assert identity == question["identity"] == call["identity"]
         assert all(
             result[k] == identity[k] for k in ("run_id", "request_uid", "attempt_id")
         )
         assert all(result[k] == v for k, v in occurrence["pair"].items())
+        assert result["mode"] == mode
+        assert (call.get("reservation") is not None) == (mode == "bulk_live")
         assert result["original_order"] == ["001", "002"]
         assert result["input_tokens"] is result["output_tokens"] is None
         usage = call["selected_usage"]
@@ -229,7 +292,12 @@ def test_bound_jev_choice_public_cut(tmp_path: Path, capture: str) -> None:
             == call["observation_id"]
             == question["observation_id"]
         )
-        assert usage["input_tokens"] == 120 + int(result["trait_id"])
+        assert usage["input_tokens"] == 120 + (
+            6 if grouped else int(result["trait_id"])
+        )
+        assert usage["output_tokens"] == (
+            0 if grouped or result["trait_id"] == "03" else None
+        )
         assert usage["reported_cost"] is None
         first, second = result["presented_order"]
         answer = question["answer"]
@@ -240,7 +308,7 @@ def test_bound_jev_choice_public_cut(tmp_path: Path, capture: str) -> None:
             assert (result["p_left"], result["p_right"]) == (
                 (0.8, 0.2) if first == "001" else (0.2, 0.8)
             )
-            assert answer["answer_type"] == "choice" and usage["output_tokens"] == 0
+            assert answer["answer_type"] == "choice"
         else:
             assert (result["status"], result["error_kind"]) == (
                 "invalid",
@@ -262,9 +330,10 @@ def test_bound_jev_choice_public_cut(tmp_path: Path, capture: str) -> None:
                 "confidence": None,
                 "confidence_state": "omitted" if omitted else "null",
             }
-            assert usage["output_tokens"] is None
         expected_capture = (
-            "original" if result["status"] == "complete" else "filtered_replay"
+            "original"
+            if result["status"] == "complete" and not grouped
+            else "filtered_replay"
         )
         assert call["retained_kind"] == expected_capture
         assert (call["retained_response"]["relative_path"] is not None) == (
@@ -290,17 +359,85 @@ def test_bound_jev_choice_public_cut(tmp_path: Path, capture: str) -> None:
     _refusal(tmp_path, *opened)
 
 
-def test_bound_jev_choice_uncertain_send_blocks_settled_cut(tmp_path: Path) -> None:
-    seal, _ = _prepare(tmp_path, "minimal")
+def test_bound_jev_choice_both_publications_require_original_settlement(
+    tmp_path: Path,
+) -> None:
+    seal, planned = _prepare(tmp_path, "minimal", grouping="auto", repetitions=2)
+    start = ("runs", "start", *RUN, "--preparation-seal", seal)
+    publish = ("results", "publish-decisions", *RUN)
+    output = tmp_path / "exports"
+    output.mkdir(mode=0o700)
+    destination = output / "cut"
+    outside = ("--destination", str(destination))
+    separate = (*publish, *outside, "--source-quiescent")
+    store = tmp_path / "store"
+    lost = cli(
+        tmp_path,
+        *start,
+        key=KEY,
+        response="bound_choice_confidence",
+        fault="before_final_status",
+    )
+    assert lost.returncode == 79 and lost.stdout == ""
+    sent = (tmp_path / "forwards").read_bytes()
+    assert sent.splitlines() == [b"systemone"] * 4
+    status = _offline(tmp_path, "runs", "status", *RUN)
+    assert status["run_status"] == "running"
+    assert status["data"]["recovery_required"] and not status["data"]["executor_active"]
+    assert status["data"]["results"] == len(planned) == 12
+    assert status["data"]["unresolved_submissions"] == 0
+    before = snapshot(store / "runs")
+    state = _execution_rows(store)
+    for command in (publish, separate):
+        refused = _refusal(tmp_path, *command)
+        assert refused["error"]["category"] == "validation"
+        assert (
+            refused["error"]["message"]
+            == "handoff requires a settled Jev comparative run"
+        )
+    assert not list(output.iterdir())
+    assert snapshot(store / "runs") == before
+    assert _execution_rows(store) == state
+
+    recovered = control(cli(tmp_path, *start, deny_credentials=True))
+    assert not recovered["data"]["recovery_required"]
+    assert recovered["data"]["results"] == 12 and recovered["data"]["attempts"] == 4
+    report = _offline(tmp_path, *separate)
+    pin = ("--handoff-sha256", report["data"]["handoff_sha256"])
+    assert _offline(tmp_path, "results", "open-decisions", *RUN, *outside, *pin) == (
+        report | {"command": "results open-decisions"}
+    )
+    inside = _offline(tmp_path, *publish)
+    local_receipt = json.loads(Path(inside["artifacts"]["handoff"]).read_bytes())
+    external_receipt = json.loads(Path(report["artifacts"]["handoff"]).read_bytes())
+    # Each publication issues a fresh store binding for the same scientific cut.
+    del local_receipt["store_identity"], external_receipt["store_identity"]
+    assert local_receipt == external_receipt
+    local_pin = ("--handoff-sha256", inside["data"]["handoff_sha256"])
+    assert _offline(tmp_path, "results", "open-decisions", *RUN, *local_pin) == (
+        inside | {"command": "results open-decisions"}
+    )
+    assert (tmp_path / "forwards").read_bytes() == sent
+
+
+@pytest.mark.parametrize(
+    "grouping,mode", [("single", "live"), ("auto", "live"), ("single", "bulk_live")]
+)
+def test_bound_jev_choice_uncertain_send_blocks_settled_cut(
+    tmp_path: Path, grouping: str, mode: str
+) -> None:
+    seal, _ = _prepare(tmp_path, "minimal", grouping=grouping, mode=mode)
     start = ("runs", "start", *RUN, "--preparation-seal", seal)
     lost = cli(tmp_path, *start, key=KEY, fault="forward")
     assert lost.returncode == 79 and lost.stdout == ""
     recovered = control(cli(tmp_path, *start, key=KEY, response="clean"))["data"]
-    assert recovered["attempts"] == 6 and recovered["successful_results"] == 5
+    calls = 2 if grouping == "auto" else 6
+    assert recovered["attempts"] == calls
+    assert recovered["successful_results"] == (3 if grouping == "auto" else 5)
     assert recovered["submission_certainty"]["unknown"] == 1
     _refusal(tmp_path, "results", "publish-decisions", *RUN)
     assert _offline(tmp_path, "runs", "status", *RUN)["data"]["recovery_required"]
-    assert (tmp_path / "forwards").read_text().splitlines() == ["systemone"] * 6
+    assert (tmp_path / "forwards").read_text().splitlines() == ["systemone"] * calls
 
 
 def test_bound_jev_choice_definitive_rejections_settle(tmp_path: Path) -> None:
@@ -326,10 +463,13 @@ def test_bound_jev_choice_definitive_rejections_settle(tmp_path: Path) -> None:
 
 @pytest.mark.r_interop
 @pytest.mark.serial
-def test_bound_jev_choice_fresh_r_open(tmp_path: Path) -> None:
+@pytest.mark.parametrize("grouping,mode", [("auto", "live"), ("single", "bulk_live")])
+def test_bound_jev_choice_fresh_r_open(
+    tmp_path: Path, grouping: str, mode: str
+) -> None:
     rscript = shutil.which("Rscript")
     assert rscript is not None, "Required for strict local Jev R acceptance"
-    seal, _, publication = _settle(tmp_path, "minimal")
+    seal, _, publication = _settle(tmp_path, "minimal", grouping, mode)
     before = snapshot(tmp_path)
     result = subprocess.run(
         [
@@ -340,6 +480,8 @@ def test_bound_jev_choice_fresh_r_open(tmp_path: Path) -> None:
             str(tmp_path),
             seal,
             publication["data"]["handoff_sha256"],
+            grouping,
+            mode,
         ],
         env={
             "HOME": str(tmp_path),

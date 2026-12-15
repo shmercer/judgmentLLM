@@ -260,7 +260,8 @@ def analyze(
     received = cast(dict[str, Any], raw_answers) if recognizable else {}
     ordinals = {key: i for i, key in enumerate(received) if key in questions}
     unexpected = len(received) - len(ordinals)
-    safe = recognizable and not findings and not unexpected
+    attributable = recognizable and not findings and not unexpected
+    safe = attributable
     members: list[ReplayMemberV1] = []
     answers: list[dict[str, JsonValue] | None] = []
     choice_evidence: dict[str, ChoiceEvidenceV1] = {}
@@ -289,7 +290,7 @@ def analyze(
             else:
                 if isinstance(checked, ChoiceAnswerV1) and checked.confidence is None:
                     failure = "invalid_output"
-                    if safe and len(commitment.questions) == 1:
+                    if attributable:
                         assert committed_question.pair is not None
                         choice_evidence[key] = ChoiceEvidenceV1(
                             winner_id=committed_question.pair.presented_order[
@@ -375,21 +376,22 @@ def verify_replay(
             "TypeSafe replay differs from committed invocation"
         )
     verify_reported_model(metadata)
-    if replay.choice_evidence:
-        member = metadata.members[0]
-        question = commitment.questions[0]
-        choice = replay.choice_evidence.get(question.key)
+    if replay.choice_evidence.keys() - {
+        question.key for question in commitment.questions
+    }:
+        raise ProviderIntegrityError("Jev Choice evidence has unknown member")
+    for question, member in zip(commitment.questions, metadata.members, strict=True):
+        if (choice := replay.choice_evidence.get(question.key)) is None:
+            continue
         if (
-            len(commitment.questions) != 1
-            or len(replay.choice_evidence) != 1
-            or choice is None
-            or not metadata.recognizable
+            not metadata.recognizable
             or metadata.findings
             or metadata.unexpected_members
             or metadata.unattributable_members
             or member.failure != "invalid_output"
             or member.answer_type != "choice"
-            or member.answer_ordinals != (0,)
+            or len(member.answer_ordinals) != 1
+            or not 0 <= member.answer_ordinals[0] < len(commitment.questions)
             or question.pair is None
             or choice.winner_id not in question.pair.presented_order
             or abs(math.fsum(choice.probabilities) - 1)

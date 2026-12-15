@@ -42,7 +42,7 @@ trustworthiness of the executable requires separate evidence.
 ## Grouped Decisions bound preparation v1
 
 For sealed V4 preparation of an eligible Decisions rubric, grouped OpenAI
-comparative run, Gemini comparative run, or independent Jev comparative run,
+comparative run, Gemini comparative run, or eligible Jev comparative run,
 CLI envelope 1 contains
 the caller's `run_id`, the resolved
 `artifacts.store`, and
@@ -54,7 +54,7 @@ Run status and submission certainty use their existing fields and semantics.
 For OpenAI rubric scoring in either grouping mode, start and resume can use the
 registry seal directly. If the caller supplies an expected seal to start, it
 must match the original. For Gemini rubric and comparative scoring and Jev
-rubric and independent comparative scoring, the caller must supply
+rubric and comparative scoring, the caller must supply
 the original seal to `runs start` for execution and recovery.
 The V10 and V11 manifests, registry attempt identities and physical receipts use their
 existing encodings.
@@ -524,9 +524,14 @@ the handoff. Resolve descriptors relative to the directory three levels up
 from `artifacts.handoff` and verify the same bytes the consumer parses.
 
 For bound V10 `typesafe/systemone` `jev-1.14.0` Choice, the same V2 receipt
-identifies an in-store settled cut with V5 provenance and physical rows V3.
-Each occurrence has exactly one original named question, terminal canonical
-result and physical attempt. Publication checks the ordered initial commitments
+identifies a settled cut with V5 provenance and physical rows V3.
+Both publication paths require the original run to reach a terminal state with
+zero unresolved submissions. For a separate grouped cut, the publisher verifies
+settlement and the bound preparation identity before staging, using the same
+registry snapshot as the cut.
+Each occurrence has exactly one original named question and terminal canonical
+result linked to its physical attempt. Several grouped questions can share
+an attempt and its single usage row. Publication checks the ordered initial commitments
 and their response or definitive rejection links. Reopen also verifies the
 saved preparation identity, occurrence, result and physical usage links.
 A supplied numeric confidence of zero passes the confidence check and

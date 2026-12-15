@@ -81,7 +81,7 @@ originals or filtered replay, and minimal capture retains hashes and safe metada
 A conflicting served model raises an integrity error after the physical evidence
 and usage are recorded, including when the run is reopened.
 
-For an independent, single-question Choice, omitted or null confidence leaves
+For a Choice answer, omitted or null confidence leaves
 the canonical result `invalid` with `invalid_output`. If the response otherwise
 passes the Jev checks, the sealed question row includes the optional
 `answer.choice_evidence` with `choice_evidence_version: 1`. It records the supplied
@@ -107,9 +107,12 @@ settled cut for credential-free consumers.
 [Jev rubric handoff](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)
 
 Bound comparative runs use the same commands with an explicit pair-presentation
-source, `request_grouping.mode: single` and `execution.mode: live`. The caller
+source. Use `request_grouping.mode: auto` with a maximum in `live`, or
+explicit `request_grouping.mode: single` in `live` or `bulk_live`. Bound
+grouped `bulk_live` is unsupported. The caller
 saves the preparation identity and starts with its proven seal. A settled run
 publishes an in-store comparative V2 handoff with V5 provenance, including
 physical rows V3 and the ordered occurrence crosswalk. Recovery and the
-published cut keep the original physical attempt and usage for each forced
-choice. [Bound comparative lifecycle](cli-spec.md#typesafe-jev-bound-comparative-start-and-recovery)
+published cut keep each forced choice linked to its original physical attempt,
+with one usage row per call even when it carries several questions.
+[Bound comparative lifecycle](cli-spec.md#typesafe-jev-bound-comparative-start-and-recovery)
