@@ -8,6 +8,7 @@ import re
 import uuid
 from asyncio import sleep
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
@@ -363,6 +364,7 @@ def _prepare_batch(
             _batch_adapter=adapter,
             _batch_job_targets=job_targets,
             _ordinary_openai_batch=openai and job_targets is None,
+            _ordinary_anthropic_batch=spec.provider == "anthropic",
             _openai_partition_override=partition_override,
             _gemini_execution=enable_remote,
             _gemini_expanded_result_file=gemini_expanded_result_file,
@@ -392,6 +394,7 @@ def get_batch_create_proof(
     store: str | Path,
     manifest_sha256: str,
     expected_create_proof_sha256: str | None = None,
+    shard_id: str | None = None,
 ) -> AnthropicBatchCreateProofV1 | OpenAIBatchCreateProofV1:
     """Read the original ordinary create from the exact sealed run."""
     from judgmentllm.execution._openai_batch_admission import (
@@ -411,6 +414,29 @@ def get_batch_create_proof(
         )
         with repository:
             repository.connection.execute("BEGIN")
+            if shard_id is not None:
+                from judgmentllm.execution._anthropic_original_waves import (
+                    read_wave_create_proof,
+                )
+
+                manifest = _load_manifest(
+                    repository, run_id, unsealed=False, registered_manifest=True
+                )
+                if (
+                    not isinstance(manifest, ExecutableRunManifestV14)
+                    or manifest.ordinary_partition is None
+                ):
+                    raise LifecycleError(
+                        "unsupported_capability",
+                        "A shard selector requires an Anthropic original wave run",
+                    )
+                return read_wave_create_proof(
+                    repository,
+                    manifest,
+                    manifest_sha256,
+                    shard_id,
+                    expected_create_proof_sha256,
+                )
             if repository.get_run(run_id).provider == "openai":
                 return read_ordinary_direct_create_proof(
                     repository, run_id, manifest_sha256, expected_create_proof_sha256
@@ -631,6 +657,15 @@ def _batch_status(
                 )
 
                 collection = anthropic_collection_summary(repository, identifier)
+                if manifest.ordinary_partition is not None:
+                    from judgmentllm.execution._anthropic_original_waves import (
+                        original_jobs as anthropic_original_jobs,
+                    )
+
+                    assert run.manifest_sha256 is not None
+                    original = anthropic_original_jobs(
+                        repository, manifest, run.manifest_sha256
+                    )
             if isinstance(manifest, ExecutableRunManifestV16):
                 from judgmentllm.execution.gemini_batch import collection_summary
 
@@ -848,12 +883,12 @@ async def _control(
             budget.deadline = min(
                 budget.deadline, entered + budget.options.deadline_seconds
             )
-    with (
-        _errors(identifier, root),
-        ReadOnlyRepository(
-            root, preserve_files=preserve, allow_wal_appends=preserve
-        ) as repository,
-    ):
+    with _errors(identifier, root), ExitStack() as inspection:
+        repository = inspection.enter_context(
+            ReadOnlyRepository(
+                root, preserve_files=preserve, allow_wal_appends=preserve
+            )
+        )
         preflight_run_write(repository, identifier, gemini_execution=True)
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if expected_create_proof_sha256 is not None and not isinstance(
@@ -893,14 +928,56 @@ async def _control(
             scheduled is not None
             and scheduled.advance_waves
             and not (
-                isinstance(manifest, ExecutableRunManifestV13)
+                isinstance(
+                    manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+                )
                 and manifest.ordinary_partition is not None
             )
         ):
             raise LifecycleError(
                 "unsupported_capability",
-                "Advancing waves requires an ordinary OpenAI Responses wave run",
+                "Advancing waves requires an ordinary Batch wave run",
             )
+        if (
+            isinstance(manifest, ExecutableRunManifestV14)
+            and manifest.ordinary_partition is not None
+        ):
+            from judgmentllm.execution._anthropic_original_waves import (
+                control_original_waves as control_messages_waves,
+            )
+
+            inspection.close()
+            if action in ("collect", "resume"):
+                ordinary_budget = InvocationBudget(budget.options, waiting=True)
+                ordinary_budget.deadline = min(
+                    ordinary_budget.deadline, budget.deadline
+                )
+                budget = ordinary_budget
+            result = await control_messages_waves(
+                action,
+                identifier,
+                root,
+                manifest,
+                budget,
+                spec=spec,
+                limits=submit_limits,
+                fault=_fault,
+                unsupported=any(
+                    value is not None
+                    for value in (
+                        mock,
+                        retry,
+                        openai_study_seal,
+                        anthropic_study_seal,
+                        gemini_keyring_seal,
+                        gemini_developer_seal,
+                        expected_create_proof_sha256,
+                    )
+                )
+                or use_frozen_snapshot
+                or publish_settled_cut,
+            )
+            return _anthropic_control_status(identifier, root, budget, result)
         if (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.ordinary_partition is not None
@@ -1983,10 +2060,13 @@ def inspect_anthropic_batch_retry(
         if expected_create_proof_sha256 is not None:
             _require_sha256(expected_create_proof_sha256, "Original create proof")
         manifest = _load_manifest(repository, identifier, unsealed=False)
-        if not isinstance(manifest, ExecutableRunManifestV14):
+        if (
+            not isinstance(manifest, ExecutableRunManifestV14)
+            or manifest.ordinary_partition is not None
+        ):
             raise LifecycleError(
                 "unsupported_capability",
-                "Retry requires an ordinary Anthropic Messages Batch",
+                "Retry requires an ordinary single-job Anthropic Messages Batch",
             )
         return inspect(
             repository,
@@ -2031,6 +2111,7 @@ async def aretry_anthropic_batch(
         scope = (
             ordinary_batch_scope(manifest)
             if isinstance(manifest, ExecutableRunManifestV14)
+            and manifest.ordinary_partition is None
             else None
         )
         if scope is None:

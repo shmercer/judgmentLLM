@@ -1818,6 +1818,41 @@ using the installed [result-cut verifier](#verify-a-comparative-batch-result-cut
 The audit companions contain the original occurrences and attempts, observed
 winners, and per-member usage. A partial cut retains its original watermark.
 
+## Run and collect original Anthropic Messages waves
+
+Check `judgmentllm --capabilities` for
+`anthropic-messages-original-wave-wait-v1`. Use the ordinary native Anthropic
+Messages configuration with full capture. Preparation seals original jobs
+automatically when the input exceeds one verified job envelope. Keep the
+same run and store throughout.
+
+```console
+judgmentllm batch prepare --config CONFIG --run ID --store STORE --json
+judgmentllm batch submit --run ID --store STORE --json
+judgmentllm batch collect --run ID --store STORE --wait --json
+judgmentllm batch resume --run ID --store STORE --json
+judgmentllm batch collect --run ID --store STORE --wait --advance-waves --json
+judgmentllm batch create-proof --run ID --store STORE --manifest-sha256 SEAL --shard-id SHARD --json
+judgmentllm results provenance --run ID --store STORE --json
+```
+
+Plain collection and status refresh read accepted jobs. Resume can collect
+and advance one original job, and `--advance-waves` opts in to repeated
+advancement within `--wait-seconds`. An exit of 3 retains pending or
+unresolved work. Read the sealed job order in `data.original_jobs`.
+`capacity_waiting` identifies a prepared job awaiting release, `ready`
+identifies the first job or an owned unsent claim, and
+`acceptance_uncertain` identifies a create that cannot be safely repeated.
+
+Use each `accepted` job's `shard_id` and `create_proof_sha256` to reopen the
+proof offline with `batch create-proof --shard-id` and optionally
+`--expected-create-proof-sha256`. Multi-job collection verifies all relevant
+creates internally. The existing single-job collection pin, rubric schedule,
+settled-cut publication and explicit retry remain single-job operations.
+Reopen wave cuts by the ID from `results provenance` and use the normal
+comparative crosswalk when applicable.
+[Wave and collection bounds](native-batch.md#ordinary-anthropic-messages-original-waves)
+
 ## Original Anthropic Batch create proof
 
 Use the original run ID, store and preparation seal for an ordinary Haiku or

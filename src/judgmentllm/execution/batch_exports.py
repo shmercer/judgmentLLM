@@ -573,6 +573,10 @@ def _openai_audit_cut_state(cut: BatchAuditCutV1) -> str:
     return f"openai-batch-audit-cut-v1:{cut.event_high_water_mark}:{cut.fact_high_water_mark}"
 
 
+def _anthropic_wave_audit_cut_state(cut: BatchAuditCutV1) -> str:
+    return "anthropic-original-wave-cut-v1:" + bytes_digest(canonical_bytes(cut))
+
+
 def export_batch_audit(
     run_id: str,
     root: Path,
@@ -618,6 +622,7 @@ def export_batch_audit(
             raise ValueError("batch audit requires a native batch manifest")
         openai = isinstance(manifest, ExecutableRunManifestV13)
         anthropic = isinstance(manifest, ExecutableRunManifestV14)
+        anthropic_waves = anthropic and manifest.ordinary_partition is not None
         gemini = isinstance(manifest, ExecutableRunManifestV16)
         bundle_model = (
             BatchAuditManifestV4
@@ -682,7 +687,7 @@ def export_batch_audit(
 
             reject_unbound_developer_scope(store)
         if bundle_id is not None:
-            if not settled and (openai or gemini):
+            if not settled and (openai or gemini or anthropic_waves):
                 inspection.connection.execute("BEGIN")
             verify_named = (
                 type(manifest) is ExecutableRunManifestV12
@@ -749,6 +754,17 @@ def export_batch_audit(
                 ):
                     raise IntegrityError(
                         "OpenAI Batch audit lacks a verified publication cut"
+                    )
+                if (
+                    anthropic_waves
+                    and not inspection.connection.execute(
+                        "SELECT 1 FROM events WHERE run_id=? AND kind='artifact_registered' "
+                        "AND entity_kind='artifact' AND entity_id=? AND new_state=?",
+                        (run_id, digest, _anthropic_wave_audit_cut_state(bundle.cut)),
+                    ).fetchone()
+                ):
+                    raise IntegrityError(
+                        "Anthropic Batch audit lacks its verified wave cut"
                     )
                 if (
                     len(bundle.files) != len(_V1_COMPANIONS)
@@ -883,6 +899,22 @@ def export_batch_audit(
                 ),
             )
             identifier = semantic_digest("native-batch-audit-v1", [run_id, cut])
+            wave_receipts: dict[str, AnthropicBatchCreateReceiptV1] = {}
+            if (
+                isinstance(manifest, ExecutableRunManifestV14)
+                and manifest.ordinary_partition is not None
+            ):
+                from judgmentllm.execution._anthropic_original_waves import (
+                    original_jobs,
+                )
+
+                wave_receipts = {
+                    job.acceptance.submission_id: job.acceptance.create_receipt
+                    for job in original_jobs(
+                        repository, manifest, cut.source_manifest_sha256
+                    )
+                    if job.acceptance is not None
+                }
             files: list[BatchAuditFileV1] = []
             with tempfile.TemporaryDirectory(
                 prefix=".batch-export-", dir=store.root
@@ -1055,6 +1087,14 @@ def export_batch_audit(
                                 if anthropic
                                 else "Gemini Batch audit receipt differs from its intent"
                             )
+                        if (
+                            anthropic_waves
+                            and receipt is not None
+                            and receipt != wave_receipts.get(intent.instance_id)
+                        ):
+                            raise IntegrityError(
+                                "Anthropic audit operation differs from its verified wave receipt"
+                            )
                         yield operation_model(intent=intent, receipt=receipt)
 
                 companion("jobs", jobs(), job_model)
@@ -1113,6 +1153,16 @@ def export_batch_audit(
                             and entity in (HAIKU_SENDER, SONNET_SENDER)
                         ):
                             private = BatchCredentialSenderV1
+                        if (
+                            isinstance(manifest, ExecutableRunManifestV14)
+                            and manifest.ordinary_partition is not None
+                            and kind == "cursor"
+                        ):
+                            from judgmentllm.execution._anthropic_original_waves import (
+                                wave_record_type as anthropic_wave_record_type,
+                            )
+
+                            private = anthropic_wave_record_type(entity) or private
                         if private is not None:
                             record = private.model_validate_json(raw)
                         else:
@@ -1281,9 +1331,25 @@ def export_batch_audit(
                 repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
                     run_id, identity, event_state=_openai_audit_cut_state(cut)
                 )
+            if anthropic_waves:
+                if (
+                    high("events", "event_seq"),
+                    high("results", "result_seq"),
+                    high("batch_facts", "fact_seq"),
+                ) != (
+                    cut.event_high_water_mark,
+                    cut.result_high_water_mark,
+                    cut.fact_high_water_mark,
+                ):
+                    raise IntegrityError(
+                        "Anthropic Batch wave cut advanced during publication"
+                    )
+                repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
+                    run_id, identity, event_state=_anthropic_wave_audit_cut_state(cut)
+                )
             for file in bundle.files:
                 register(repository, run_id, file.artifact)
-            if not openai:
+            if not openai and not anthropic_waves:
                 register(repository, run_id, identity)
             if publish_settled_for is not None:
                 # Commit the designation only after its named audit can be opened.

@@ -20,7 +20,10 @@ from judgmentllm.anthropic_transport import (
     build_anthropic_request_body,
     project_anthropic_schema,
 )
-from judgmentllm.batch_models import AnthropicBatchContextV1
+from judgmentllm.batch_models import (
+    AnthropicBatchContextV1,
+    AnthropicOrdinaryPartitionV1,
+)
 from judgmentllm.config import RunSpecification, RunSpecV3, validate_run_spec
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.native_schema import NativeProjectionScopeV1
@@ -58,6 +61,40 @@ ANTHROPIC_BATCH_NATIVE_MODELS = frozenset({"claude-haiku-5-5", "claude-sonnet-5-
 ORDINARY_COMPARATIVE_MAX_MEMBERS = 27
 ORDINARY_RUBRIC_MAX_MEMBERS = 128
 ORDINARY_MAX_INPUT_BYTES = 100_000
+ORDINARY_MAX_JOBS = 32
+
+
+def ordinary_partition(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 | None:
+    """Choose job targets within the verified collector and ordinary route."""
+    if not (
+        isinstance(spec, RunSpecV3)
+        and spec.capture == "full"
+        and spec.prompt.structured_output == "native"
+        and spec.prompt.native_mechanism == "anthropic.messages.output_config.format"
+        and spec.generation is not None
+        and spec.generation.max_output_tokens is not None
+    ):
+        return None
+    comparative = is_native_comparative(spec)
+    if not comparative and spec.task_kind != "rubric":
+        return None
+    if spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS or (
+        spec.model == "claude-haiku-5-5"
+        and not comparative
+        and (
+            spec.generation.reasoning is not None
+            or spec.prompt.output_order != "together"
+        )
+    ):
+        return None
+    if spec.generation.max_output_tokens > (2048 if comparative else 8192):
+        return None
+    return AnthropicOrdinaryPartitionV1(
+        max_requests=ORDINARY_COMPARATIVE_MAX_MEMBERS
+        if comparative
+        else ORDINARY_RUBRIC_MAX_MEMBERS,
+        max_input_bytes=ORDINARY_MAX_INPUT_BYTES,
+    )
 
 
 def ordinary_result_limits(*, native_comparative: bool) -> tuple[int, int]:

@@ -20,9 +20,11 @@ import judgmentllm
 from judgmentllm import _auth, _gemini_batch_keyring, native_batch
 from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
+    AnthropicOrdinaryPartitionV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
 )
+from judgmentllm.config import RunSpecification
 from judgmentllm.execution import _anthropic_batch_admission, anthropic_batch
 from judgmentllm.execution._anthropic_batch_admission import (
     HaikuStudyKeyringPolicyV1,
@@ -279,6 +281,21 @@ with ExitStack() as stack:
             patch.object(
                 anthropic_batch, "ordinary_result_limits", reduced_result_limits
             )
+        )
+    if arguments[:2] == ["batch", "prepare"] and (
+        target := service.get("original_wave_requests")
+    ):
+        from judgmentllm import anthropic_batch_transport
+
+        partition = anthropic_batch_transport.ordinary_partition
+
+        def smaller_jobs(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 | None:
+            result = partition(spec)
+            assert result is not None and 0 < target < result.max_requests
+            return result.model_copy(update={"max_requests": target})
+
+        stack.enter_context(
+            patch.object(anthropic_batch_transport, "ordinary_partition", smaller_jobs)
         )
     if fault == "historical_named_receipt":
         stack.enter_context(

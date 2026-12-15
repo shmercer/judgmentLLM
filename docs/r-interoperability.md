@@ -1221,6 +1221,20 @@ that derived table. Installed public R adoption and live qualification
 have separate acceptance gates.
 [Ordinary comparative fixture](../tests/test_anthropic_ordinary_comparative_batch.py)
 
+### Read original Messages Batch waves
+
+Save the manifest seal, per-shard create proofs and each named V3 provenance
+cut for the original run. Join `members.jsonl` to `jobs.jsonl` by shard and
+check the submission ID. Join normalized rows by run, request and attempt.
+Prepared members without a receipt remain missing. Sum reported counters
+once per physical observation, retaining null counters on failures and null
+probabilities where Anthropic does not report them. For comparisons, keep
+both original and presented order.
+
+The [R/jsonlite fixture](../tests/fixtures/anthropic_original_waves.R) reads
+the actual partial, reconciled and missing-member cuts. Pass the scoring kind
+(`rubric` or `pairwise`) followed by the three audit manifest paths.
+
 ### Read Anthropic Messages Batch retry evidence
 
 Check for `anthropic-messages-expiration-retry-v1` in the installed CLI

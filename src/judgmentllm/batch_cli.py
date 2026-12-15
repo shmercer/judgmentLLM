@@ -89,6 +89,9 @@ def register_commands(app: typer.Typer) -> None:
         expected_create_proof_sha256: Annotated[
             str | None, typer.Option(help="Verify this saved create proof commitment.")
         ] = None,
+        shard_id: Annotated[
+            str | None, typer.Option(help="Original shard ID for Anthropic wave runs.")
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         """Verify the original ordinary Batch create receipt offline."""
@@ -98,6 +101,7 @@ def register_commands(app: typer.Typer) -> None:
                 store=store,
                 manifest_sha256=manifest_sha256,
                 expected_create_proof_sha256=expected_create_proof_sha256,
+                shard_id=shard_id,
             ),
             inspect_on_error=False,
         )
@@ -628,7 +632,7 @@ def register_commands(app: typer.Typer) -> None:
             bool,
             typer.Option(
                 "--advance-waves",
-                help="Submit remaining original OpenAI wave jobs during collect --wait.",
+                help="Submit eligible original wave jobs during collect --wait.",
             ),
         ] = False,
         progress_jsonl: Annotated[

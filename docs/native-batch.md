@@ -31,7 +31,7 @@ dimension. Public Batch job limits from provider docs use decimal MB/GB.
 | Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
 | --- | --- | --- | --- |
 | OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | New ordinary Responses waves clip to 128 requests and 16 MiB. Other OpenAI routes use frozen preparation limits. | New original Responses waves allow 256 KiB per record and up to 32 MiB per source. See [wave bounds](#ordinary-openai-responses-original-waves) for older seals and retries. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
-| Anthropic Messages | 100,000 requests, 256 MB POST body | Current ordinary pilot bounds of 27 comparative or 128 rubric requests and 100,000 bytes | 64 KiB per record. Ordinary native comparative sources have a 1,769,472-byte ceiling and ordinary direct rubric sources have an 8 MiB ceiling. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| Anthropic Messages | 100,000 requests, 256 MB POST body | Verified ordinary per-job bounds of 27 comparative or 128 rubric requests and 100,000 encoded bytes | 64 KiB per record. Ordinary native comparative sources have a 1,769,472-byte ceiling and ordinary direct rubric sources have an 8 MiB ceiling. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
 | Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
 | Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
 
@@ -1195,16 +1195,16 @@ without another verified row remain missing. A discarded tail without a
 newline ends collection with `source_framing`. The collector still requires
 observed EOF and matching final job metadata before settling a source.
 
-The ordinary direct route admits one job with up to 128 members and an 8 MiB
-result source. The comparative route admits one job with up to 27 members and
-a 1,769,472-byte result source. The 100,000-byte encoded input ceiling applies
+An ordinary direct job admits up to 128 members and an 8 MiB result
+source. An ordinary comparative job admits up to 27 members and a
+1,769,472-byte result source. The 100,000-byte encoded input ceiling applies
 to both. Each collection pass allows up to 30 seconds, 1,024 I/O steps and
 128 result rows. Replay starts at the beginning of the accepted result source.
 The replayed prefix consumes elapsed time, transfer bytes and transport steps
 in the current pass. Only newly processed rows count toward its row quota. A
-source above its total byte ceiling reports `source_limit`. Automatic Anthropic
-partitioning and wave scheduling and a larger verified collection envelope
-remain open under #221.
+source above its total byte ceiling reports `source_limit`.
+[Ordinary original waves](#ordinary-anthropic-messages-original-waves) apply
+these independently verified limits to each sealed job.
 
 Fragmentation can end an invocation before these upper bounds. Cleanup closes
 unread bodies and awaits owned work. Row quotas, a matching length and a stall
@@ -1290,6 +1290,50 @@ permitting resubmission of the exact unchanged request for that outcome.
 OpenAI Batch separately requires verified original account continuity and new
 upload authority.
 [Issue #134 failure-evidence discussion](https://github.com/shmercer/judgmentLLM/issues/134#issuecomment-7658302028)
+
+### Ordinary Anthropic Messages original waves
+
+Full-capture ordinary native rubric and independent forced-choice comparative
+preparation automatically splits Messages requests in seal order at the
+verified per-job request count or encoded POST byte limit. The exact bytes
+include the JSON wrapper, commas, prompt and native schema. The release keeps
+up to 32 original jobs in one run. Single jobs within the original envelope
+keep their existing create proof and retry contracts. An individual request
+above the local job byte bound needs a smaller encoded input to enter this
+route.
+
+The documented Standard Start tier allows 200,000 queued physical requests
+across models and 1,000 Batch API calls per minute. Evaluation organizations
+and workspaces can have lower limits, and other activity can occupy the same
+queue. Original wave execution uses one outstanding job per run, with no
+tier or headroom assumption from the local ledger. It uses the original
+configured credential and store. The provider's 24-hour processing window and
+29-day result availability period are independent of the invocation deadline.
+[Messages Batch limits](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
+[Shared rate and queue limits](https://platform.claude.com/docs/en/api/rate-limits#message-batches-api)
+
+`batch submit` starts the first job. `batch resume` can advance one sealed
+job. `batch collect --wait --advance-waves` can start and advance the run
+within the existing overall wait and poll period. Collection without
+`--advance-waves` reads accepted jobs. A named per-shard create proof can be
+read offline, including after a receipt is retained and before its job is
+projected. An intent with uncertain acceptance keeps its slot across
+reopens. The original create is issued at most once.
+
+The next job requires the preceding job's original create, terminal status,
+collector-owned EOF with matching final metadata and exact member receipts
+through that frontier. Each member's committed observation and normalized
+result links must agree with the original partition. Missing, withheld,
+duplicated or disputed rows hold the slot. A complete set of attributable
+provider failures can settle. The published V3 provenance cut preserves all
+prepared jobs and the accepted subset at its watermark. Grouped rubric tasks
+share the physical observation and count usage once.
+
+Multi-job retries, multi-job single-proof settled publication and larger
+per-job result envelopes remain outside this increment. The per-job limits
+are collector verification bounds and can move with separately verified
+source handling.
+[CLI workflow](cli-spec.md#run-and-collect-original-anthropic-messages-waves)
 
 ### Explicit retry of ordinary Messages Batch expirations
 
