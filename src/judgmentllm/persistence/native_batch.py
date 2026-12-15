@@ -229,6 +229,7 @@ def rows(
     after: int = -1,
     through: int | None = None,
     bounded_reads: bool = False,
+    artifacts: ArtifactStore | None = None,
 ) -> Iterator[T]:
     # Callers choose a static table; keyset pages never retain the run product.
     columns = {"batch_preparations": "ordinal", "batch_prepared_members": "position"}
@@ -258,7 +259,7 @@ def rows(
                 result.ordinal,
             ) != (row["shard_id"], row["ordinal"]):
                 raise IntegrityError("Batch shard index differs from its receipt")
-            store = ArtifactStore(
+            store = artifacts or ArtifactStore(
                 repository.run_directory(run_id),
                 create=False,
                 bounded_reads=bounded_reads,

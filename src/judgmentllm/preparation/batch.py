@@ -689,7 +689,9 @@ def iter_verified_batch_shards(
         raise IntegrityError("Batch shard index differs from the seal")
 
 
-def verify_batches(prepared: PreparedRun) -> None:
+def verify_batches(
+    prepared: PreparedRun, *, artifacts: ArtifactStore | None = None
+) -> None:
     manifest = prepared.manifest
     if not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15):
         return
@@ -721,6 +723,7 @@ def verify_batches(prepared: PreparedRun) -> None:
         "batch_preparations",
         manifest.run_id,
         shard_model(manifest.batch_context),
+        artifacts=artifacts,
     ):
         if shard.ordinal >= manifest.batch_shard_count:
             if isinstance(manifest, ExecutableRunManifestV15):

@@ -177,6 +177,7 @@ class PreparedRun:
         authorized_sources: frozenset[str] = frozenset(),
         historical_wire: HistoricalWire | None = None,
         record_reader: RecordReader = read_record,
+        artifacts: ArtifactStore | None = None,
         transport_context: TransportContext
         | ProductionContext
         | AnthropicProductionContext
@@ -192,7 +193,8 @@ class PreparedRun:
         self.capabilities = capabilities
         self.transport_context = transport_context
         self._transport_index_verified = False
-        self.store = ArtifactStore(
+        self._inspection_artifacts = artifacts
+        self.store = artifacts or ArtifactStore(
             repository.run_directory(manifest.run_id),
             create=not isinstance(manifest, ExecutableRunManifestV15),
         )
@@ -873,7 +875,7 @@ class PreparedRun:
         """Verify the complete initial index once, never select a replacement."""
         from judgmentllm.preparation.batch import verify_batches
 
-        verify_batches(self)
+        verify_batches(self, artifacts=self._inspection_artifacts)
         if (
             isinstance(
                 self.manifest,

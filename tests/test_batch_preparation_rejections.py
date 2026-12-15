@@ -20,6 +20,7 @@ from judgmentllm import (
 from judgmentllm.batch_models import BatchMemberReceiptV1, BatchMemberV1, BatchShardV1
 from judgmentllm.execution.native_batch import BatchSession
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import AttemptRecord, IntegrityError
 from judgmentllm.persistence.native_batch import register, rows
@@ -156,7 +157,16 @@ async def test_initial_batch_crosschecks_every_frozen_membership_layer(
             update={"batch_index_sha256": "f" * 64}
         )
 
-    def altered_shards(*args: object) -> Iterator[BatchShardV1]:
+    def altered_shards(
+        repository: Repository,
+        table: str,
+        run_id: str,
+        model: type[BatchShardV1],
+        *,
+        artifacts: ArtifactStore | None = None,
+    ) -> Iterator[BatchShardV1]:
+        (original,) = rows(repository, table, run_id, model, artifacts=artifacts)
+        assert original.shard_id == shard.shard_id
         yield shard
 
     monkeypatch.setattr(batch, "rows", altered_shards)
@@ -172,7 +182,7 @@ async def test_initial_batch_crosschecks_every_frozen_membership_layer(
         "index": "preparation index",
     }
     with pytest.raises(IntegrityError, match=messages[fault]):
-        batch.verify_batches(prepared)
+        batch.verify_batches(prepared, artifacts=prepared.store)
     assert (
         session.repository.connection.execute(
             "SELECT count(*) FROM submissions"

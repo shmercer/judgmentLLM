@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager
 from functools import lru_cache
+from io import BufferedReader
 from pathlib import Path
 from typing import BinaryIO
 
+from judgmentllm.persistence.artifacts import open_regular_file
 from judgmentllm.persistence.models import ExecutionModel, IntegrityError
 
 CHUNK_SIZE = 1024 * 1024
@@ -164,6 +167,41 @@ def verify_original(
         raise PreparationError("required source is missing or unreadable") from None
     if actual != (sha256, byte_length):
         raise PreparationError("source content differs from its frozen identity")
+
+
+class FileGenerationWitnesses:
+    """Bind verified bytes to file generations through one local check."""
+
+    def __init__(self) -> None:
+        self._files: dict[Path, FileSignature] = {}
+
+    def record(self, path: Path, expected: FileSignature | None = None) -> None:
+        self._remember(path, signature(path), expected)
+
+    def _remember(
+        self,
+        path: Path,
+        observed: FileSignature,
+        expected: FileSignature | None = None,
+    ) -> None:
+        first = self._files.setdefault(
+            path, expected if expected is not None else observed
+        )
+        if not observed.inode or first != observed:
+            raise PreparationError("preparation files changed during verification")
+
+    @contextmanager
+    def open(self, path: Path, byte_length: int) -> Generator[BufferedReader]:
+        with open_regular_file(path, byte_length=byte_length) as stream:
+            observed = signature(path, stream)
+            self._remember(path, observed)
+            yield stream
+            require_signature(path, observed, stream)
+
+    def require_unchanged(self) -> None:
+        # Each verified generation spans the start of this final metadata pass.
+        for path, expected in self._files.items():
+            require_signature(path, expected)
 
 
 class HashingReader:

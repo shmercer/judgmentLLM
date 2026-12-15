@@ -143,6 +143,7 @@ def _command_name(args: Sequence[str]) -> str:
             "rubric-schedule",
             "retry",
             "create-proof",
+            "verify-gemini-preparation",
             "approve-anthropic-submit",
             "approve-gemini-submit",
             "approve-openai-submit",
@@ -425,6 +426,7 @@ def fail(
         and invocation.inspect_on_error
         and invocation.command
         not in {
+            "batch verify-gemini-preparation",
             "runs preparation-proof",
             "results publish-decisions",
             "results open-decisions",

@@ -7,8 +7,8 @@ import hashlib
 import os
 import stat
 import tempfile
-from collections.abc import Generator, Iterable
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable
+from contextlib import AbstractContextManager, contextmanager
 from io import BufferedReader
 from pathlib import Path
 
@@ -135,10 +135,17 @@ class ArtifactStore:
     """
 
     def __init__(
-        self, root: str | Path, *, create: bool = True, bounded_reads: bool = False
+        self,
+        root: str | Path,
+        *,
+        create: bool = True,
+        bounded_reads: bool = False,
+        verify_open: Callable[[Path, int], AbstractContextManager[BufferedReader]]
+        | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.bounded_reads = bounded_reads
+        self._verify_open = verify_open
         if not create:
             try:
                 if not self.root.is_dir():
@@ -220,11 +227,13 @@ class ArtifactStore:
         try:
             digest = hashlib.sha256()
             length = 0
-            with (
-                open_regular_file(path, byte_length=identity.byte_length)
-                if self.bounded_reads
-                else path.open("rb")
-            ) as stream:
+            if self._verify_open is not None:
+                reader = self._verify_open(path, identity.byte_length)
+            elif self.bounded_reads:
+                reader = open_regular_file(path, byte_length=identity.byte_length)
+            else:
+                reader = path.open("rb")
+            with reader as stream:
                 while chunk := stream.read(
                     min(1024 * 1024, identity.byte_length - length + 1)
                 ):

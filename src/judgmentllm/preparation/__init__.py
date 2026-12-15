@@ -7,10 +7,11 @@ never restart under the same run identity.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, closing
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast
 
@@ -32,6 +33,7 @@ from judgmentllm.config import (
     RunSpecV3,
     RunSpecV4,
     _load_run_spec,  # pyright: ignore[reportPrivateUsage]
+    load_run_spec,
     parse_document,
     validate_run_spec,
     validate_run_spec_json,
@@ -56,12 +58,17 @@ from judgmentllm.persistence.models import (
     utc_now,
 )
 from judgmentllm.persistence.ownership import ExecutorOwnership
-from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.repository import (
+    ReadOnlyRepository,
+    Repository,
+    verification_scratch_directory,
+)
 from judgmentllm.persistence.schema import _CHECKSUMS  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.persistence.sources import SourceRecord
 from judgmentllm.planning import CapabilityProfile, ValidationIssue, plan_run
 from judgmentllm.preparation.capture import SourceBuilder as _Builder  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.freezing import (
+    FileGenerationWitnesses,
     FileSignature,
     PreparationError,
     chunks,
@@ -895,6 +902,8 @@ def _load_manifest(
     allow_v12_posix_read: bool = False,
     registered_manifest: bool = False,
     max_manifest_bytes: int | None = None,
+    artifacts: ArtifactStore | None = None,
+    published_raw: bytes | None = None,
 ) -> ExecutableManifest:
     directory = repository.run_directory(run_id)
     fixed = directory / "manifest.json"
@@ -902,7 +911,9 @@ def _load_manifest(
         raise PreparationError(
             "no complete published manifest; incomplete preparation requires a new run"
         )
-    store = ArtifactStore(directory, create=False, bounded_reads=registered_manifest)
+    store = artifacts or ArtifactStore(
+        directory, create=False, bounded_reads=registered_manifest
+    )
     try:
         if registered_manifest:
             from judgmentllm.persistence.native_batch import BATCH_METADATA_MAX_BYTES
@@ -928,7 +939,7 @@ def _load_manifest(
             if store.verify(identity) is None:
                 raise PreparationError("published manifest lacks its retained object")
         else:
-            raw = fixed.read_bytes()
+            raw = fixed.read_bytes() if published_raw is None else published_raw
         manifest = parse_executable_manifest(raw)
     except (ValueError, OSError):
         raise PreparationError("published manifest is invalid or incomplete") from None
@@ -1158,8 +1169,9 @@ def _restore_context(
     historical_wire: HistoricalWire | None = None,
     *,
     read_only: bool = False,
+    artifacts: ArtifactStore | None = None,
 ) -> tuple[RunSpecification, str | None]:
-    store = ArtifactStore(
+    store = artifacts or ArtifactStore(
         repository.run_directory(manifest.run_id),
         create=not read_only and not isinstance(manifest, ExecutableRunManifestV15),
         bounded_reads=read_only,
@@ -1349,6 +1361,118 @@ def open_prepared_run(
                 "Gemini Batch reopen requires a sealed run with unchanged originals"
             )
     repository = ReadOnlyRepository(root) if gemini_batch else Repository(root)
+    return _reopen_prepared_run(
+        repository,
+        run_id,
+        scope=scope,
+        spec=spec,
+        capabilities=capabilities,
+        capability_resolver=capability_resolver,
+        use_frozen_snapshot=use_frozen_snapshot,
+        owner_token=owner_token,
+        transport_context=transport_context,
+        gemini_owner_token=_gemini_owner_token,
+    )
+
+
+@contextmanager
+def open_original_gemini_batch_run(
+    run_id: str, *, root: Path, config: Path, manifest_sha256: str
+) -> Generator[PreparedRun]:
+    """Open the original configured Gemini Batch preparation for local inspection."""
+    with ExitStack() as cleanup:
+        database = root / "registry.sqlite3"
+        wal = root / "registry.sqlite3-wal"
+        journal = root / "registry.sqlite3-journal"
+        if os.path.lexists(journal):
+            raise PreparationError("Gemini Batch registry has a rollback journal")
+        if not database.is_file():
+            raise NotFoundError("durable registry was not found")
+        files = FileGenerationWitnesses()
+        files.record(database)
+        has_wal = os.path.lexists(wal)
+        if has_wal:
+            files.record(wal)
+        scratch = verification_scratch_directory(root, reject_internal_config=True)
+        repository = ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch
+        )
+        cleanup.callback(repository.close)
+        repository.connection.execute("BEGIN")
+        if repository.get_run(run_id).manifest_sha256 != manifest_sha256:
+            raise PreparationError("Gemini Batch requires the exact preparation seal")
+        directory = repository.run_directory(run_id)
+        identity = repository.get_registered_artifact(run_id, manifest_sha256)
+        with files.open(directory / "manifest.json", identity.byte_length) as stream:
+            raw = stream.read(identity.byte_length + 1)
+        artifacts = ArtifactStore(
+            directory, create=False, bounded_reads=True, verify_open=files.open
+        )
+        manifest = _load_manifest(
+            repository, run_id, unsealed=False, artifacts=artifacts, published_raw=raw
+        )
+        if (
+            type(manifest) is not ExecutableRunManifestV16
+            or manifest.batch_shard_count != 1
+        ):
+            raise PreparationError(
+                "Gemini Batch requires a V16 preparation with one job"
+            )
+        if manifest.configuration_location != str(config):
+            raise PreparationError(
+                "Gemini Batch requires the original configuration path"
+            )
+        for source in manifest.sources:
+            files.record(Path(source.original_location), source.generation)
+        retained = (
+            manifest.specification,
+            *(
+                source.snapshot
+                for source in manifest.sources
+                if source.snapshot is not None
+            ),
+        )
+        for artifact in retained:
+            path = artifacts._path(artifact)  # pyright: ignore[reportPrivateUsage]
+            if path is not None:
+                files.record(path)
+        cleanup.pop_all()  # The reopened session now owns the repository.
+    with _reopen_prepared_run(
+        repository,
+        run_id,
+        scope=GEMINI_BATCH_EXECUTION,
+        checked_manifest=manifest,
+        original_config=config,
+        checked_artifacts=artifacts,
+    ) as prepared:
+        files.require_unchanged()
+        if has_wal != os.path.lexists(wal) or os.path.lexists(journal):
+            raise PreparationError("Gemini Batch registry changed during verification")
+        yield prepared
+
+
+def _reopen_prepared_run(
+    repository: Repository,
+    run_id: str,
+    *,
+    scope: str | None,
+    spec: RunSpecification | None = None,
+    capabilities: CapabilityProfile | None = None,
+    capability_resolver: Callable[[RunSpecification], CapabilityProfile] | None = None,
+    use_frozen_snapshot: bool = False,
+    owner_token: str | None = None,
+    transport_context: TransportContext
+    | ProductionContext
+    | AnthropicProductionContext
+    | vertex_types.VertexProductionContext
+    | gemini_types.GeminiProductionContext
+    | None = None,
+    gemini_owner_token: str | None = None,
+    checked_manifest: ExecutableManifest | None = None,
+    original_config: Path | None = None,
+    checked_artifacts: ArtifactStore | None = None,
+) -> PreparedRun:
+    gemini_batch = scope is not None
     prepared: PreparedRun | None = None
     try:
         run = repository.get_run(run_id)
@@ -1358,15 +1482,17 @@ def open_prepared_run(
             )
         unsealed = run.manifest_sha256 is None
         with ExitStack() as stack:
-            if _gemini_owner_token is not None:
-                repository.require_owner(run_id, _gemini_owner_token)
+            if gemini_owner_token is not None:
+                repository.require_owner(run_id, gemini_owner_token)
             elif owner_token is not None:
                 owner = repository.get_owner(run_id)
                 if owner is None or owner.token != owner_token:
                     raise OwnershipError("executor owner token does not match")
             elif unsealed or use_frozen_snapshot:
                 stack.enter_context(ExecutorOwnership(repository, run_id))
-            manifest = _load_manifest(repository, run_id, unsealed=unsealed)
+            manifest = checked_manifest or _load_manifest(
+                repository, run_id, unsealed=unsealed
+            )
             if (
                 isinstance(manifest, ExecutableRunManifestV8)
                 and (manifest.task_kind == "rubric" or manifest.requires_bound_seal)
@@ -1382,7 +1508,7 @@ def open_prepared_run(
             ):
                 raise PreparationError("Gemini Batch seal scope changed during reopen")
             _verify_metadata(repository, manifest)
-            artifacts = ArtifactStore(
+            artifacts = checked_artifacts or ArtifactStore(
                 repository.run_directory(run_id), create=not gemini_batch
             )
             historical_wire = None
@@ -1424,8 +1550,15 @@ def open_prepared_run(
                 raise PreparationError(
                     "original sources changed or disappeared; continuation is blocked"
                 )
+            if original_config is not None:
+                spec = load_run_spec(original_config)
+                if (
+                    not isinstance(spec, RunSpecV3)
+                    or spec.prompt.structured_output != "native"
+                ):
+                    raise PreparationError("Gemini Batch requires native JSON Schema")
             current, template = _restore_context(
-                repository, manifest, spec, historical_wire
+                repository, manifest, spec, historical_wire, artifacts=checked_artifacts
             )
             if isinstance(manifest, ExecutableRunManifestV13):
                 from judgmentllm.openai_batch_transport import is_native_comparative
@@ -1468,6 +1601,7 @@ def open_prepared_run(
                 template,
                 profile,
                 record_reader=_read_record,
+                artifacts=checked_artifacts,
                 transport_context=transport_context,
                 historical_wire=historical_wire,
                 authorized_sources=frozenset(d.source_id for d in discrepancies)
