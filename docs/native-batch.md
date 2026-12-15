@@ -1182,6 +1182,28 @@ Partial responses, ranges, multipart responses and ambiguous framing are
 rejected before row ingestion. Already buffered bytes are charged before
 framing validation. Each row is checked against the invocation budget even
 when one transport chunk contains several rows.
+
+Ordinary Haiku and Sonnet direct and comparative collection can continue
+after a JSONL frame over 65,536 bytes. The reader discards the frame through
+its newline within the same source and invocation budgets, counts it toward
+the invocation's row quota, and records `limit_exhausted` at that source
+position in the named audit's `controls.jsonl`. It keeps no bytes, content
+digest, member attribution or usage for the discarded frame. Affected members
+without another verified row remain missing. A discarded tail without a
+newline ends collection with `source_framing`. The collector still requires
+observed EOF and matching final job metadata before settling a source.
+
+The ordinary direct route admits one job with up to 128 members and an 8 MiB
+result source. The comparative route admits one job with up to 27 members and
+a 1,769,472-byte result source. The 100,000-byte encoded input ceiling applies
+to both. Each collection pass allows up to 30 seconds, 1,024 I/O steps and
+128 result rows. Replay starts at the beginning of the accepted result source.
+The replayed prefix consumes elapsed time, transfer bytes and transport steps
+in the current pass. Only newly processed rows count toward its row quota. A
+source above its total byte ceiling reports `source_limit`. Automatic Anthropic
+partitioning and wave scheduling and a larger verified collection envelope
+remain open under #221.
+
 Fragmentation can end an invocation before these upper bounds. Cleanup closes
 unread bodies and awaits owned work. Row quotas, a matching length and a stall
 after the last row supply no EOF evidence. Valid committed prefix rows and

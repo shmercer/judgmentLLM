@@ -1307,6 +1307,8 @@ class AnthropicBatchSession(BatchSession):
         prefix = semantic_digest("anthropic-batch-prefix-v1", [source])
         position = 0
         buffer = bytearray()
+        record_limit = self.adapter.max_record_bytes
+        oversized = False
         seen: dict[str, tuple[str, str]] = {}
         counts: Counter[str] = Counter()
         close_code: AnthropicBatchInterruption | None = None
@@ -1333,18 +1335,24 @@ class AnthropicBatchSession(BatchSession):
                 _anthropic_batch_failure.dispute(self.repository, self.token, binding)
                 failures[member] = None
 
-        def process(line: bytes, *, terminated: bool) -> None:
+        def process(line: bytes | None, *, terminated: bool) -> None:
             nonlocal prefix, position
             self.budget.remaining()
-            try:
-                screened = self.adapter.screen_result(line, by_key)
-            except SourceError as error:
-                # A newline isolates a malformed record. A malformed EOF tail
-                # can be a truncated source and must still fail.
-                if not terminated or error.code != "source_framing":
-                    raise
-                screened = None
-            digest = semantic_digest("batch-withheld-v1", [source, position])
+            screened = None
+            if line is not None:
+                try:
+                    screened = self.adapter.screen_result(line, by_key)
+                except SourceError as error:
+                    # A newline isolates a malformed record. A malformed EOF tail
+                    # can be a truncated source and must still fail.
+                    if not terminated or error.code != "source_framing":
+                        raise
+            digest = semantic_digest(
+                "anthropic-batch-record-limit-v1"
+                if line is None
+                else "batch-withheld-v1",
+                [source, position],
+            )
             first = False
             disputed = False
             if screened is not None:
@@ -1452,7 +1460,11 @@ class AnthropicBatchSession(BatchSession):
                     self.write_fact(
                         "withheld",
                         f"{source}:{position}",
-                        BatchDiagnosticV1(code="unsafe_evidence"),
+                        BatchDiagnosticV1(
+                            code="limit_exhausted"
+                            if line is None
+                            else "unsafe_evidence"
+                        ),
                     )
                 elif disputed:
                     self.write_fact(
@@ -1461,6 +1473,7 @@ class AnthropicBatchSession(BatchSession):
                         BatchDiagnosticV1(code="conflicting_member"),
                     )
                 elif first:
+                    assert line is not None
                     self.save_member(
                         by_key[screened[0]], submission, source, position, line
                     )
@@ -1485,15 +1498,20 @@ class AnthropicBatchSession(BatchSession):
                 try:
                     chunk = await self.budget.call(lambda: anext(stream))
                 except StopAsyncIteration:
+                    if oversized:
+                        raise SourceError("source_framing") from None
                     if buffer:
                         process(bytes(buffer), terminated=False)
                     break
                 for index, part in enumerate(chunk.split(b"\n")):
                     if index:
-                        if len(buffer) >= self.adapter.max_record_bytes:
+                        # The delimiter also counts toward the framed record bound.
+                        over_limit = oversized or len(buffer) == record_limit
+                        if over_limit and self._ordinary_scope is None:
                             raise SourceError("source_framing")
-                        process(bytes(buffer), terminated=True)
+                        process(None if over_limit else bytes(buffer), terminated=True)
                         buffer.clear()
+                        oversized = False
                         if (
                             position >= target
                             and self.budget.result_rows
@@ -1501,8 +1519,16 @@ class AnthropicBatchSession(BatchSession):
                         ):
                             close_code = "row_quota"
                             return
-                    if len(buffer) + len(part) > self.adapter.max_record_bytes:
-                        raise SourceError("source_framing")
+                    if oversized:
+                        continue
+                    if len(buffer) + len(part) > record_limit:
+                        if self._ordinary_scope is None:
+                            raise SourceError("source_framing")
+                        # Discard through the next delimiter under the same I/O
+                        # budget, without attributing or retaining any row bytes.
+                        oversized = True
+                        buffer.clear()
+                        continue
                     buffer.extend(part)
         except SourceError:
             close_code = "unsafe_response"
