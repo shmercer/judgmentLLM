@@ -442,18 +442,16 @@ class OpenAIBatchAdapter:
                         "file_content",
                         "file_metadata_final",
                     )
-                    wave_send = adapter.budget.advances_original_waves and (
-                        method,
-                        path,
-                        operation,
-                    ) in (
+                    advance_waves = adapter.budget.advances_original_waves
+                    wave_send = advance_waves and (method, path, operation) in (
                         ("POST", "/v1/files", "upload_post"),
                         ("POST", "/v1/batches", "create_post"),
                     )
                     if not (wait_read or wave_send):
-                        raise ProviderIntegrityError(
-                            "OpenAI Batch wait requires a job/result read or an authorized original wave"
-                        )
+                        message = "OpenAI Batch wait requires a job/result read"
+                        if advance_waves:
+                            message += " or an authorized original wave"
+                        raise ProviderIntegrityError(message)
                 adapter.budget.read_ready()
                 guard()
                 adapter.before_forward()
