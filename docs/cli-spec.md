@@ -502,10 +502,19 @@ judgmentllm batch rubric-schedule --run RUN --store STORE \
 Use the exact original preparation seal and the ID and digest of an already
 published audit. This command supports ordinary direct OpenAI Responses
 rubric Batch (audit V2) and ordinary Anthropic Messages rubric Batch for
-Haiku and Sonnet (audit V3). The cut must contain verified original
-acceptance and may have zero results. Anthropic verification requires the
-original create receipt and committed create binding. Add `--require-settled`
-to verify the run's saved settled-cut registration as well.
+Haiku and Sonnet (audit V3). It also supports an accepted, one-job configured
+Gemini Developer native JSON Schema rubric run sealed as V16, V18 or V19
+for Gemini 3.5 Flash-Lite or Gemini 3.8 Flash (audit V4).
+
+The cut must contain verified original acceptance and may have zero results.
+Anthropic verification requires the original create receipt and committed
+create binding. Gemini verification binds the original named create receipt,
+configured route, input File and physical members to the chosen audit.
+Use `--create-receipt-sha256` if you also saved the Gemini create receipt digest.
+Add `--require-settled` to check the saved OpenAI or Anthropic registration,
+or to require that the named Gemini cut records an exhausted source and
+a receipt for every original physical member. A final Gemini cut can still
+contain unsuccessful assessments.
 
 Use an existing destination directory separate from the execution store.
 The command verifies the original store read-only, then writes the
@@ -513,6 +522,9 @@ content-addressed [schedule JSONL](data-contracts.md#verified-original-rubric-ba
 in that directory. Verification scratch stays outside the execution store.
 The source run directory must resolve to its canonical path inside the store.
 The reader rejects source directory aliases before creating verification scratch.
+Historical Gemini verification uses the sealed preparation and registered
+evidence in the original store. It can reopen an earlier cut after collection
+has advanced or the original config and inputs have been removed.
 The Python entry point is `export_batch_rubric_schedule`.
 
 ## Verify a comparative Batch result cut

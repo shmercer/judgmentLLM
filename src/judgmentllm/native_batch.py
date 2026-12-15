@@ -551,6 +551,7 @@ def export_batch_rubric_schedule(
     bundle_id: str,
     audit_manifest_sha256: str,
     require_settled: bool = False,
+    create_receipt_sha256: str | None = None,
 ) -> BatchRubricScheduleV1:
     """Verify a named ordinary rubric cut and write its original tasks outside the store."""
     with _errors(run_id):
@@ -560,6 +561,8 @@ def export_batch_rubric_schedule(
             ("audit manifest identity", audit_manifest_sha256),
         ):
             _require_sha256(value, label)
+        if create_receipt_sha256 is not None:
+            _require_sha256(create_receipt_sha256, "Gemini create receipt")
         root = Path(store).resolve()
     with _errors(run_id, root):
         require_canonical_rubric_run_directory(root, run_directory_path(root, run_id))
@@ -582,6 +585,7 @@ def export_batch_rubric_schedule(
             bundle_id=bundle_id,
             audit_manifest_sha256=audit_manifest_sha256,
             require_settled=require_settled,
+            create_receipt_sha256=create_receipt_sha256,
             scratch_directory=scratch,
         )
 

@@ -17,14 +17,18 @@ from judgmentllm.execution.batch_exports import (
     AnthropicBatchMemberProvenanceV1,
     AnthropicBatchOperationProvenanceV1,
     BatchAuditFileV1,
+    BatchAuditManifestV4,
     BatchAuditReportV2,
     BatchAuditReportV3,
+    BatchAuditReportV4,
     BatchMemberProvenanceV1,
     audit_lines,
     export_batch_audit,
     verify_audit_results,
 )
 from judgmentllm.execution.batch_settled import require_create_at_cut
+from judgmentllm.gemini_batch_models import CONFIGURED_DEVELOPER_ROUTE
+from judgmentllm.gemini_batch_transport import GEMINI_BATCH_NATIVE_MODELS
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID, StrictModel
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -50,10 +54,13 @@ from judgmentllm.preparation import (
 from judgmentllm.preparation.batch import (
     initial_batch_member_ids,
     iter_verified_batch_shards,
+    verified_shard_rows,
 )
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
+    ExecutableRunManifestV16,
+    ExecutableRunManifestV17,
 )
 from judgmentllm.results import RubricResult
 
@@ -84,6 +91,12 @@ class BatchRubricScheduleV1(ExecutionModel):
     file: ArtifactIdentity
     audit: BatchCrosswalkAuditV1
     artifacts: dict[Literal["rubric_schedule", "audit_manifest"], str]
+    audit_manifest: BatchAuditManifestV4 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    create_receipt_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def require_canonical_rubric_run_directory(root: Path, directory: Path) -> None:
@@ -400,7 +413,9 @@ def _anthropic_members(
 
 def _planned_rows(
     repository: ReadOnlyRepository,
-    manifest: ExecutableRunManifestV13 | ExecutableRunManifestV14,
+    manifest: ExecutableRunManifestV13
+    | ExecutableRunManifestV14
+    | ExecutableRunManifestV16,
     members: Iterator[BatchMemberV1],
 ) -> Generator[BatchRubricTaskV1, None, None]:
     run_id = manifest.run_id
@@ -427,7 +442,7 @@ def _planned_rows(
         task_ids = tuple(
             stable_id("task", "rubric", item_id, trait_id) for trait_id in group
         )
-        if isinstance(manifest, ExecutableRunManifestV14):
+        if isinstance(manifest, ExecutableRunManifestV14 | ExecutableRunManifestV16):
             request = repository.get_request(run_id, member.request_uid)
             attempt = repository.get_attempt(run_id, member.attempt_id)
             if (
@@ -454,7 +469,7 @@ def _planned_rows(
                 )
             ):
                 raise IntegrityError(
-                    "Anthropic rubric member differs from its original attempt"
+                    "rubric Batch member differs from its original attempt"
                 )
         if (
             member.position != position
@@ -528,6 +543,182 @@ def _verify_result_links(
                 )
 
 
+def _verify_gemini_schedule_cut(
+    repository: ReadOnlyRepository,
+    audit: BatchAuditReportV4,
+    manifest: ExecutableRunManifestV16,
+    *,
+    audit_sha256: str,
+    expected_receipt: str | None,
+    require_settled: bool,
+    scratch_directory: Path,
+) -> str:
+    """Bind the already-verified V4 evidence and normalized rows to the plan."""
+    from judgmentllm.execution.gemini_batch import CARRIER, SOURCE
+
+    run_id, cut = audit.run_id, audit.manifest.cut
+    connection = repository.connection
+    create = connection.execute(
+        "SELECT o.instance_id,f.receipt_sha256 FROM batch_operations o "
+        "JOIN batch_facts f ON f.run_id=o.run_id AND f.kind='operation' "
+        "AND f.entity_id=o.instance_id AND f.fact_seq<=? "
+        "JOIN batch_facts c ON c.run_id=f.run_id AND c.kind='cursor' "
+        "AND c.entity_id=? AND c.fact_seq<f.fact_seq "
+        "AND c.receipt_sha256=json_extract(f.record_json,'$.carrier_sha256') "
+        "AND json_extract(c.record_json,'$.route')=? "
+        "WHERE o.run_id=? AND o.kind='create' "
+        "AND json_extract(f.record_json,'$.outcome')='accepted' LIMIT 2",
+        (cut.fact_high_water_mark, CARRIER, CONFIGURED_DEVELOPER_ROUTE, run_id),
+    ).fetchall()
+    if len(create) != 1 or (
+        expected_receipt is not None and create[0][1] != expected_receipt
+    ):
+        raise IntegrityError(
+            "Gemini rubric audit lacks its original configured create receipt"
+        )
+    submission, receipt_sha256 = create[0]
+    event_cut = cut.event_high_water_mark
+    if (
+        not connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND event_seq=?",
+            (run_id, event_cut),
+        ).fetchone()
+        or not connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND entity_kind='run' AND entity_id=? "
+            "AND kind='manifest_sealed' AND event_seq<=?",
+            (run_id, run_id, event_cut),
+        ).fetchone()
+        or not connection.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND entity_kind='artifact' "
+            "AND kind='artifact_registered' AND entity_id=? AND event_seq>?",
+            (run_id, audit_sha256, event_cut),
+        ).fetchone()
+    ):
+        raise IntegrityError("Gemini rubric audit lacks its historical event boundary")
+
+    # Configured Gemini registers each fact artifact in its projection transaction.
+    fact_frontier, late_facts = connection.execute(
+        "SELECT coalesce(max(CASE WHEN e.event_seq<=? THEN f.fact_seq END),0),"
+        "count(CASE WHEN f.fact_seq<=? AND (e.event_seq IS NULL OR e.event_seq>?) THEN 1 END) "
+        "FROM batch_facts f LEFT JOIN events e ON e.run_id=f.run_id "
+        "AND e.entity_kind='artifact' AND e.kind='artifact_registered' "
+        "AND e.entity_id=f.receipt_sha256 WHERE f.run_id=?",
+        (event_cut, cut.fact_high_water_mark, event_cut, run_id),
+    ).fetchone()
+    if (fact_frontier, late_facts) != (cut.fact_high_water_mark, 0):
+        raise IntegrityError("Gemini rubric audit fact and event cuts differ")
+
+    result_count, last_result = connection.execute(
+        "SELECT count(*),coalesce(max(r.result_seq),0) FROM results r "
+        "JOIN events e ON e.run_id=r.run_id AND e.entity_kind='result' "
+        "AND e.entity_id=CAST(r.result_seq AS TEXT) "
+        "AND e.kind='result_recorded' AND e.event_seq<=? WHERE r.run_id=?",
+        (event_cut, run_id),
+    ).fetchone()
+    if last_result != cut.result_high_water_mark or any(
+        file.rows != result_count
+        for file in audit.manifest.files
+        if file.name.startswith("results")
+    ):
+        raise IntegrityError("Gemini rubric audit results differ from the event cut")
+    if require_settled and (
+        cut.member_receipt_count != manifest.batch_member_count
+        or not connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? "
+            "AND fact_seq<=? AND json_extract(record_json,'$.exhausted')=1",
+            (run_id, SOURCE + submission, cut.fact_high_water_mark),
+        ).fetchone()
+    ):
+        raise IntegrityError("Gemini rubric audit is not a final named cut")
+
+    # All result views must agree with the registry. Check the result's own
+    # rubric IDs and provenance against the original attempt's task mapping.
+    verify_audit_results(
+        repository,
+        audit.manifest,
+        manifest.task_kind,
+        scratch_directory=scratch_directory,
+    )
+    links = connection.execute(
+        "SELECT r.task_id,r.request_uid,r.attempt_id,t.item_id,t.trait_id,r.status "
+        "FROM results r JOIN tasks t ON t.run_id=r.run_id AND t.task_id=r.task_id "
+        "JOIN attempt_tasks a ON a.run_id=r.run_id AND a.attempt_id=r.attempt_id AND a.task_id=r.task_id "
+        "JOIN batch_prepared_members m ON m.run_id=r.run_id AND m.attempt_id=r.attempt_id "
+        "JOIN attempts p ON p.run_id=r.run_id AND p.attempt_id=m.attempt_id AND p.request_uid=r.request_uid "
+        "JOIN batch_member_receipts b ON b.run_id=r.run_id AND b.attempt_id=r.attempt_id "
+        "AND b.observation_id=r.observation_id AND b.submission_id=? "
+        "WHERE r.run_id=? AND r.result_seq<=? ORDER BY r.result_seq",
+        (submission, run_id, cut.result_high_water_mark),
+    )
+    for result, row in zip_longest(
+        repository.iter_results(run_id, high_water_mark=cut.result_high_water_mark),
+        links,
+    ):
+        if (
+            not isinstance(result, RubricResult)
+            or row is None
+            or (
+                (
+                    result.task_id,
+                    result.request_uid,
+                    result.attempt_id,
+                    result.item_id,
+                    result.trait_id,
+                    result.status,
+                )
+                != tuple(row)
+                or (
+                    result.run_id,
+                    result.manifest_sha256,
+                    result.provider,
+                    result.endpoint,
+                    result.model,
+                    result.mode,
+                )
+                != (
+                    run_id,
+                    cut.source_manifest_sha256,
+                    "gemini",
+                    manifest.batch_context.endpoint,
+                    manifest.batch_context.model,
+                    "batch_native",
+                )
+            )
+        ):
+            raise IntegrityError(
+                "Gemini rubric audit result differs from its original task"
+            )
+    return receipt_sha256
+
+
+def _gemini_planned_members(
+    repository: ReadOnlyRepository,
+    directory: Path,
+    manifest: ExecutableRunManifestV16,
+) -> Iterator[BatchMemberV1]:
+    store = ArtifactStore(directory, create=False, bounded_reads=True)
+    if (
+        repository.get_registered_artifact(
+            manifest.run_id, manifest.specification.sha256
+        )
+        != manifest.specification
+    ):
+        raise IntegrityError("Gemini rubric specification differs from the seal")
+    store.verify(manifest.specification)
+    for source in manifest.sources:
+        if source.snapshot is not None:
+            store.verify(source.snapshot)
+    for shard, members in iter_verified_batch_shards(
+        repository, manifest, bounded_reads=True
+    ):
+        if manifest.capture == "full":
+            verified_shard_rows(store, shard, members)
+        for member in members:
+            store.verify(member.prompt)
+            store.verify(member.payload)
+            yield member
+
+
 def write_batch_rubric_schedule(
     run_id: str,
     root: Path,
@@ -538,6 +729,7 @@ def write_batch_rubric_schedule(
     audit_manifest_sha256: str,
     require_settled: bool,
     scratch_directory: Path,
+    create_receipt_sha256: str | None = None,
 ) -> BatchRubricScheduleV1:
     from judgmentllm.execution._openai_batch_admission import (
         _has_direct_sender,  # pyright: ignore[reportPrivateUsage]
@@ -560,56 +752,103 @@ def write_batch_rubric_schedule(
             )
             if (
                 not isinstance(
-                    manifest, ExecutableRunManifestV13 | ExecutableRunManifestV14
+                    manifest,
+                    ExecutableRunManifestV13
+                    | ExecutableRunManifestV14
+                    | ExecutableRunManifestV16,
                 )
                 or manifest.task_kind != "rubric"
                 or isinstance(manifest, ExecutableRunManifestV13)
                 and not _has_direct_sender(repository, run_id)
+                or isinstance(manifest, ExecutableRunManifestV16)
+                and (
+                    isinstance(manifest, ExecutableRunManifestV17)
+                    or manifest.batch_shard_count != 1
+                    or manifest.batch_context.model not in GEMINI_BATCH_NATIVE_MODELS
+                )
             ):
                 raise LifecycleError(
                     "unsupported_capability",
-                    "rubric schedule requires ordinary direct OpenAI Responses or Anthropic Messages Batch",
+                    "rubric schedule requires ordinary direct OpenAI, Anthropic or configured Gemini Batch",
                 )
             if repository.get_run(run_id).manifest_sha256 != source_manifest_sha256:
                 raise IntegrityError("rubric Batch preparation differs from its pin")
-            if isinstance(manifest, ExecutableRunManifestV14):
-                from judgmentllm.execution.anthropic_batch import (
-                    read_ordinary_create_proof,
+            receipt_sha256 = None
+            acceptance = None
+            if isinstance(manifest, ExecutableRunManifestV16):
+                audit = export_batch_audit(
+                    run_id,
+                    root,
+                    bundle_id=bundle_id,
+                    scratch_directory=scratch_directory,
+                    _expected_manifest_sha256=audit_manifest_sha256,
+                    _inspection=repository,
                 )
-
-                proof = read_ordinary_create_proof(
-                    repository, run_id, source_manifest_sha256, None
+                if not isinstance(audit, BatchAuditReportV4):
+                    raise IntegrityError("rubric Batch audit differs from its provider")
+                receipt_sha256 = _verify_gemini_schedule_cut(
+                    repository,
+                    audit,
+                    manifest,
+                    audit_sha256=audit_manifest_sha256,
+                    expected_receipt=create_receipt_sha256,
+                    require_settled=require_settled,
+                    scratch_directory=scratch_directory,
                 )
             else:
-                proof = read_ordinary_direct_create_proof(
-                    repository, run_id, source_manifest_sha256, None, bounded_reads=True
+                if create_receipt_sha256 is not None:
+                    raise LifecycleError(
+                        "validation",
+                        "the create receipt pin is for configured Gemini Batch",
+                    )
+                if isinstance(manifest, ExecutableRunManifestV14):
+                    from judgmentllm.execution.anthropic_batch import (
+                        read_ordinary_create_proof,
+                    )
+
+                    proof = read_ordinary_create_proof(
+                        repository, run_id, source_manifest_sha256, None
+                    )
+                else:
+                    proof = read_ordinary_direct_create_proof(
+                        repository,
+                        run_id,
+                        source_manifest_sha256,
+                        None,
+                        bounded_reads=True,
+                    )
+                if proof.state != "accepted" or proof.acceptance is None:
+                    raise IntegrityError(
+                        "rubric Batch lacks its original create receipt"
+                    )
+                acceptance = proof.acceptance
+                audit = export_batch_audit(
+                    run_id,
+                    root,
+                    bundle_id=bundle_id,
+                    scratch_directory=scratch_directory,
+                    settled_audit_sha256=audit_manifest_sha256
+                    if require_settled
+                    else None,
                 )
-            if proof.state != "accepted" or proof.acceptance is None:
-                raise IntegrityError("rubric Batch lacks its original create receipt")
-            audit = export_batch_audit(
-                run_id,
-                root,
-                bundle_id=bundle_id,
-                scratch_directory=scratch_directory,
-                settled_audit_sha256=audit_manifest_sha256 if require_settled else None,
-            )
-            if not isinstance(audit, BatchAuditReportV2 | BatchAuditReportV3) or (
+                if not isinstance(audit, BatchAuditReportV2 | BatchAuditReportV3):
+                    raise IntegrityError("rubric Batch audit differs from its provider")
+                require_create_at_cut(
+                    repository,
+                    run_id,
+                    audit.manifest.cut.fact_high_water_mark,
+                    (
+                        acceptance.submission_id,
+                        bytes_digest(canonical_bytes(acceptance.create_receipt)),
+                    ),
+                )
+            if (
                 audit.manifest.cut.source_manifest_sha256 != source_manifest_sha256
                 or bytes_digest(canonical_bytes(audit.manifest))
                 != audit_manifest_sha256
             ):
                 raise IntegrityError("rubric Batch audit differs from its pinned cut")
             cut = audit.manifest.cut
-            acceptance = proof.acceptance
-            require_create_at_cut(
-                repository,
-                run_id,
-                cut.fact_high_water_mark,
-                (
-                    acceptance.submission_id,
-                    bytes_digest(canonical_bytes(acceptance.create_receipt)),
-                ),
-            )
             files = {file.name: file for file in audit.manifest.files}
             member_file = files["members.jsonl"]
             if (
@@ -619,10 +858,13 @@ def write_batch_rubric_schedule(
                 raise IntegrityError(
                     "rubric Batch cut differs from original membership"
                 )
-            _verify_result_links(repository, directory, audit)
+            if isinstance(audit, BatchAuditReportV2 | BatchAuditReportV3):
+                _verify_result_links(repository, directory, audit)
             require_canonical_rubric_run_directory(root, directory)
             with ExitStack() as reading:
-                if isinstance(manifest, ExecutableRunManifestV14):
+                if isinstance(manifest, ExecutableRunManifestV16):
+                    members = _gemini_planned_members(repository, directory, manifest)
+                elif isinstance(manifest, ExecutableRunManifestV14):
                     if not isinstance(audit, BatchAuditReportV3) or not isinstance(
                         acceptance, AnthropicBatchCreateIdentityV1
                     ):
@@ -676,6 +918,10 @@ def write_batch_rubric_schedule(
             audit=BatchCrosswalkAuditV1(
                 bundle_id=bundle_id, manifest_sha256=audit_manifest_sha256, cut=cut
             ),
+            audit_manifest=audit.manifest
+            if isinstance(audit, BatchAuditReportV4)
+            else None,
+            create_receipt_sha256=receipt_sha256,
             artifacts={
                 "rubric_schedule": str(output.root / identity.relative_path),
                 "audit_manifest": audit.manifest_path,
