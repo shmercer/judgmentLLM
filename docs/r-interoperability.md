@@ -1,5 +1,114 @@
 # R interoperability: explicit audit and analysis views
 
+## Shared setup for R and RStudio
+
+This guide is for researchers using `rubricLLM` for direct scores and
+`pairwiseLLM` for comparisons. The coordinated study builds and a single
+researcher installer are **not yet frozen**. Do not assume that installing the
+usual stable pairwiseLLM release also supplies the study workflow. Use the
+reviewed study builds and **one compatible JudgmentLLM installation** selected
+for your intended workflow by the study maintainers. The R packages do not
+install or update the backend for you. A backend that passes a setup check is
+not necessarily compatible with every workflow.
+
+For the existing package-specific instructions and offline examples, see the
+[rubricLLM README](https://github.com/shmercer/rubricLLM#readme) and the
+[pairwiseLLM README](https://github.com/shmercer/pairwiseLLM#readme). The
+latter also describes the stable package; use the coordinated study build for
+the study workflows. Follow the instructions supplied with the reviewed
+artifacts; there is not yet a published shared, researcher-ready installation
+path for Linux, macOS or Windows. Ask the study maintainers for the compatible
+builds and their instructions rather than installing an arbitrary latest backend.
+
+### Check a fresh session
+
+After installing the reviewed builds, start a fresh R session and run these
+public checks. The package names matter because both export `check_setup()`.
+
+```r
+rubricLLM::check_setup(quiet = FALSE)
+pairwiseLLM::check_setup(quiet = FALSE)
+```
+
+If automatic discovery does not find the same reviewed backend for both
+packages, ask the study maintainers which executable to use. In an interactive
+R session, choose that executable once in the file dialog (on Windows, choose
+the console `.exe`), then set both options to the selected path **before**
+running the checks again:
+
+```r
+backend <- normalizePath(file.choose(), winslash = "/", mustWork = TRUE)
+options(rubricllm.backend = backend, pairwisellm.backend = backend)
+rubricLLM::check_setup(quiet = FALSE)
+pairwiseLLM::check_setup(quiet = FALSE)
+```
+
+These options apply only to the current R session. Repeat this selection in a
+new session when needed, including a fresh RStudio session. Selecting the same
+file does not itself establish that it is compatible with your workflow.
+
+Read both messages. If either backend is missing, unusable, incompatible or
+unrecognized, follow that package's setup guidance or ask the study maintainers
+for the reviewed build. A verified build is a local identity check, not approval
+of every provider or study route. Maintainer acceptance must also confirm that
+both packages discover the same installed backend and that the intended
+workflows work with it; two successful messages or matching version numbers
+alone do not establish this. Technical acceptance can use `details = TRUE` on
+both checks to compare the resolved executable and installed payload.
+
+Close R, open your project in RStudio, start a fresh R session there, and run
+the same two checks again. R and RStudio can start with different environments;
+a successful check in one does not establish that the other finds the same
+installation. Restart after changing environment settings. Do not proceed with
+a study route until its compatibility is confirmed.
+
+### Provider credentials
+
+For a provider that uses an environment variable, request the optional local
+presence check, for example:
+
+```r
+rubricLLM::check_setup(provider = "openai", quiet = FALSE)
+pairwiseLLM::check_setup(provider = "openai", quiet = FALSE)
+```
+
+Choose the provider named in your workflow. These checks do not send a request
+or reveal a credential value. Presence only means a nonblank variable is
+visible in that session; it does not establish that the credential is valid,
+that the account can use a model, or that the route is authorized. Other
+credential methods such as cloud identity or keyrings may not appear in this
+check. Follow the package's credential guidance for the provider.
+
+If a key is visible in standalone R but missing in RStudio, check that both
+sessions opened the intended project. R reads a project-level `.Renviron` at
+startup in preference to the user-level file; a project file can therefore
+change which settings are loaded. Inspect the project file privately in a text
+editor for the required **variable name**, without sharing its contents or
+printing the key. Add the required setting securely according to your provider
+and institution's instructions, save it outside version control, and restart R
+or RStudio. A line has the form `OPENAI_API_KEY=<your-key>`; the placeholder is
+not a credential. Run the presence check again. Never put real keys in scripts,
+shared documents, issue reports or run artifacts.
+
+### What has been verified
+
+On Pop!_OS, installed public R workflows have used one backend in fresh
+sessions for limited synthetic offline preparation, saved-result reopening and
+usage inspection. Additional synthetic Anthropic Batch original-wave recovery
+has been exercised on one shared backend. These are bounded examples, not a
+complete installed researcher walkthrough, live-provider qualification or
+study freeze. See [shared preparation](https://github.com/shmercer/judgmentLLM/issues/222#issuecomment-7675021080),
+[saved-result and usage evidence](https://github.com/shmercer/judgmentLLM/issues/222#issuecomment-7675489239),
+and [the original-wave record](https://github.com/shmercer/judgmentLLM/issues/222).
+
+Linux, macOS and Windows are intended platforms, but the coordinated clean
+installation and independent end-to-end researcher walkthrough have not yet
+been established across them. Exact compatible artifacts, installation steps,
+platform coverage and remaining limitations must be recorded at freeze; see
+[compatibility tracking](https://github.com/shmercer/rubricLLM/issues/21).
+No production study use is authorized by these checks; a separate maintainer
+go/no-go is required.
+
 ## Managed bulk-live
 
 Read bulk-live assessment exports through the existing normalized and R audit
