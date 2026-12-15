@@ -292,12 +292,19 @@ def register_commands(app: typer.Typer) -> None:
         require_settled: Annotated[
             bool,
             typer.Option(
-                "--require-settled", help="Verify the settled cut registration."
+                "--require-settled",
+                help="Verify the settled registration or final Gemini cut.",
             ),
         ] = False,
+        create_receipt_sha256: Annotated[
+            str | None,
+            typer.Option(
+                help="Optional original configured Gemini create receipt SHA-256."
+            ),
+        ] = None,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Export original rubric task IDs for a verified Responses or Messages cut."""
+        """Export the original rubric tasks for a verified native Batch cut."""
         perform(
             lambda: export_batch_rubric_schedule(
                 run,
@@ -307,6 +314,7 @@ def register_commands(app: typer.Typer) -> None:
                 bundle_id=bundle_id,
                 audit_manifest_sha256=audit_manifest_sha256,
                 require_settled=require_settled,
+                create_receipt_sha256=create_receipt_sha256,
             ),
             inspect_on_error=False,
         )

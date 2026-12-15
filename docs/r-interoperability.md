@@ -1252,6 +1252,17 @@ reopen the settled audit without provider credentials.
 
 ## Gemini Developer Batch synthetic acceptance
 
+For one accepted configured direct rubric job sealed as V16, V18 or V19,
+use the [verified rubric schedule](cli-spec.md#verify-an-original-rubric-batch-schedule)
+to reopen a selected V4 cut. Pass the original preparation seal and the
+exact bundle ID and manifest digest from the saved cut. The response gives
+the schedule and the verified V4 manifest for that same cut. The R reader
+can consume the existing audit reader's normalized results and member
+usage in the same operation, checking the consumed files against the
+manifest. For a saved final named Gemini cut, pass `--require-settled`.
+Reopening a historical cut uses only local evidence and leaves its
+planned denominator available even when the cut contains zero results.
+
 The installed CLI/R lifecycle check includes grouped full-capture and
 reversed-pair minimal-capture V16 cases. Separate installed-console processes
 exercise the private synthetic fixture. R reads partial and completed audit V4

@@ -547,7 +547,7 @@ def write_audit_results(
 
 def verify_audit_results(
     repository: Repository,
-    bundle: BatchAuditManifestV2 | BatchAuditManifestV3,
+    bundle: BatchAuditManifestV2 | BatchAuditManifestV3 | BatchAuditManifestV4,
     task_kind: str,
     *,
     scratch_directory: Path | None,
@@ -567,11 +567,9 @@ def verify_audit_results(
                 ) as stream:
                     digest = file_digest(stream, "sha256").hexdigest()
                 if (count, digest) != (file.rows, file.artifact.sha256):
-                    provider = (
-                        "OpenAI"
-                        if isinstance(bundle, BatchAuditManifestV2)
-                        else "Anthropic"
-                    )
+                    provider = {2: "OpenAI", 3: "Anthropic", 4: "Gemini"}[
+                        bundle.schema_version
+                    ]
                     raise IntegrityError(
                         f"{provider} Batch audit results differ from the cut"
                     )
@@ -590,6 +588,7 @@ def export_batch_audit(
     scratch_directory: Path | None = None,
     publish_settled_for: str | None = None,
     settled_audit_sha256: str | None = None,
+    _expected_manifest_sha256: str | None = None,
     _inspection: ReadOnlyRepository | None = None,
 ) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
     settled_cut = None
@@ -691,7 +690,11 @@ def export_batch_audit(
 
             reject_unbound_developer_scope(store)
         if bundle_id is not None:
-            if not settled and (openai or gemini):
+            if (
+                not settled
+                and (openai or gemini)
+                and not inspection.connection.in_transaction
+            ):
                 inspection.connection.execute("BEGIN")
             verify_named = (
                 type(manifest) is ExecutableRunManifestV12
@@ -726,6 +729,11 @@ def export_batch_audit(
                 ):
                     raise IntegrityError("batch audit cut differs from the bundle ID")
                 digest = bytes_digest(canonical_bytes(bundle))
+                if (
+                    _expected_manifest_sha256 is not None
+                    and digest != _expected_manifest_sha256
+                ):
+                    raise IntegrityError("Batch audit differs from its pinned manifest")
                 if settled_cut is not None:
                     assert original_create is not None and registered is not None
                     _, registration_event = registered
@@ -782,6 +790,14 @@ def export_batch_audit(
                         raise IntegrityError(
                             "Batch audit companion differs from registration"
                         )
+                if gemini and file.name in (
+                    "jobs.jsonl",
+                    "members.jsonl",
+                    "operations.jsonl",
+                    "controls.jsonl",
+                ):
+                    # The V4 verifiers hash each of these while parsing its records.
+                    continue
                 retained = store.verify(file.artifact)
                 if verify_named and retained is None:
                     raise IntegrityError(
@@ -1778,8 +1794,7 @@ def _verify_named_gemini_controls(
     file_version: GeminiFileVersion,
 ) -> None:
     companion = next(file for file in bundle.files if file.name == "controls.jsonl")
-    path = store.verify(companion.artifact)
-    assert path is not None
+    path = _gemini_audit_path(store, companion)
     facts = repository.connection.execute(
         "SELECT fact_seq,kind,entity_id,receipt_sha256,record_json FROM batch_facts "
         "WHERE run_id=? AND fact_seq<=? ORDER BY fact_seq",
@@ -2196,10 +2211,9 @@ def _verify_named_gemini_jobs_and_members(
     files = {file.name: file for file in bundle.files}
     job_file, member_file = files["jobs.jsonl"], files["members.jsonl"]
     job_path, member_path = (
-        store.verify(job_file.artifact),
-        store.verify(member_file.artifact),
+        _gemini_audit_path(store, job_file),
+        _gemini_audit_path(store, member_file),
     )
-    assert job_path is not None and member_path is not None
     jobs = members = receipts = 0
     with (
         closing(audit_lines(job_path, job_file)) as job_lines,
@@ -2260,8 +2274,7 @@ def _verify_named_gemini_operations(
         (cut.fact_high_water_mark, cut.event_high_water_mark, run_id),
     )
     companion = next(file for file in bundle.files if file.name == "operations.jsonl")
-    path = store.verify(companion.artifact)
-    assert path is not None
+    path = _gemini_audit_path(store, companion)
     count = 0
     with closing(audit_lines(path, companion)) as lines:
         for line, row in zip_longest(lines, original):
@@ -2286,6 +2299,13 @@ def _verify_named_gemini_operations(
             count += 1
     if count != companion.rows or count != cut.operation_count:
         raise IntegrityError("Gemini Batch audit operation count differs from the cut")
+
+
+def _gemini_audit_path(store: ArtifactStore, file: BatchAuditFileV1) -> Path:
+    path = store._path(file.artifact)  # pyright: ignore[reportPrivateUsage]
+    if path is None:
+        raise IntegrityError("Gemini Batch audit companion bytes were not retained")
+    return path
 
 
 def report(
