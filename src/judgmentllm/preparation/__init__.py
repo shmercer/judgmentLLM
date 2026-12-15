@@ -788,6 +788,10 @@ def prepare_run(
                 if _batch_phase is not None:
                     _batch_phase("building_shards")
                 from judgmentllm.anthropic_batch_transport import (
+                    ORDINARY_MAX_INPUT_BYTES,
+                    pilot_member_limit,
+                )
+                from judgmentllm.anthropic_batch_transport import (
                     ordinary_partition as anthropic_partition,
                 )
                 from judgmentllm.openai_batch_transport import ordinary_partition
@@ -837,13 +841,24 @@ def prepare_run(
                                 update={"ordinary_partition": partition}
                             )
                         )
-                if messages_partition is not None and shard_count > 1:
+                if messages_partition is not None and shard_count:
                     assert isinstance(manifest, ExecutableRunManifestV14)
-                    manifest = _revalidate_record(
-                        manifest.model_copy(
-                            update={"ordinary_partition": messages_partition}
+                    wave_run = shard_count > 1
+                    if not wave_run:
+                        ((shard, _),) = iter_verified_batch_shards(repository, manifest)
+                        wave_run = (
+                            member_count
+                            > pilot_member_limit(
+                                native_comparative=manifest.native_comparative
+                            )
+                            or shard.input.byte_length > ORDINARY_MAX_INPUT_BYTES
                         )
-                    )
+                    if wave_run:
+                        manifest = _revalidate_record(
+                            manifest.model_copy(
+                                update={"ordinary_partition": messages_partition}
+                            )
+                        )
                 if isinstance(manifest, ExecutableRunManifestV18) and shard_count != 1:
                     from judgmentllm.lifecycle_models import LifecycleError
 

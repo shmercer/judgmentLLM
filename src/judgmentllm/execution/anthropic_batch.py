@@ -2728,6 +2728,7 @@ def _authenticate_ordinary_batch(
     receipt: AnthropicBatchCreateReceiptV1 | None,
     *,
     native_comparative: bool,
+    result_limits: tuple[int, int] | None = None,
 ) -> tuple[AnthropicBatchAdapter, str]:
     require_sdk()
     budget.read_ready()
@@ -2746,7 +2747,8 @@ def _authenticate_ordinary_batch(
     adapter = AnthropicBatchAdapter(
         shard.context,
         _credential_grant=_CredentialGrant(nonce[:32], key),
-        _result_limits=ordinary_result_limits(native_comparative=native_comparative),
+        _result_limits=result_limits
+        or ordinary_result_limits(native_comparative=native_comparative),
     )
     if create is not None and receipt is not None:
         adapter._screen_control_evidence(canonical_bytes(create.intent))  # pyright: ignore[reportPrivateUsage]

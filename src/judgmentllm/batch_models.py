@@ -623,6 +623,9 @@ class AnthropicOrdinaryPartitionV1(EvidenceModel):
 
     max_requests: int = Field(gt=0)
     max_input_bytes: int = Field(gt=0)
+    max_result_source_bytes: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
 
 
 class AnthropicBatchContextV1(EvidenceModel):

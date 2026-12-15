@@ -14,6 +14,7 @@ from pydantic import Field, ValidationError
 from judgmentllm._batch_wave_reservation import require_wave_run_open
 from judgmentllm.anthropic_batch_transport import (
     batch_source_id,
+    ordinary_result_limits,
     require_anthropic_batch,
 )
 from judgmentllm.batch_models import (
@@ -39,6 +40,7 @@ from judgmentllm.execution._openai_batch_admission import _direct_store_identity
 from judgmentllm.execution._original_batch_operation import operation_is_unsent
 from judgmentllm.execution.anthropic_batch import (
     _READY,
+    CHUNK_BYTES,
     AnthropicBatchSession,
     BoundBatchOutcome,
     OrdinaryBatchScope,
@@ -814,6 +816,10 @@ async def _drive(
         None,
         None,
         native_comparative=manifest.native_comparative,
+        result_limits=ordinary_result_limits(
+            native_comparative=manifest.native_comparative,
+            partition=manifest.ordinary_partition,
+        ),
     )
     session.use_adapter(adapter)
     if account is None:
@@ -899,12 +905,32 @@ async def control_original_waves(
             "unsupported_capability",
             "Anthropic original waves require ordinary controls and the sealed route",
         )
+    partition = manifest.ordinary_partition
+    assert partition is not None
     options = budget.options
+    source_bytes = partition.max_result_source_bytes
+    max_steps, max_rows = 1024, 128
+    if source_bytes is not None:
+        # Budget both the transport read and collector step, including
+        # fragmentation and replay of the saved prefix. The transport still
+        # enforces the sealed source byte ceiling independently.
+        source_blocks = (source_bytes + CHUNK_BYTES - 1) // CHUNK_BYTES
+        max_steps = 128 + 64 * source_blocks
+        max_rows = max(max_rows, partition.max_requests + 1)
+        defaults = {
+            name: value
+            for name, value in (
+                ("max_io_steps", max_steps),
+                ("max_result_rows", max_rows),
+            )
+            if name not in options.model_fields_set
+        }
+        options = budget.options = options.model_copy(update=defaults)
     if (
         options.deadline_seconds > 30
         or options.max_polls > 30
-        or options.max_io_steps > 1024
-        or options.max_result_rows > 128
+        or options.max_io_steps > max_steps
+        or options.max_result_rows > max_rows
     ):
         raise LifecycleError(
             "validation",
