@@ -1184,31 +1184,45 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
     def batch_scope(self) -> Self:
         from judgmentllm.anthropic_batch_transport import (
             ANTHROPIC_BATCH_NATIVE_MODELS,
-            ORDINARY_COMPARATIVE_MAX_MEMBERS,
             ORDINARY_MAX_INPUT_BYTES,
             ORDINARY_MAX_JOBS,
-            ORDINARY_RUBRIC_MAX_MEMBERS,
+            ORDINARY_RESULT_RECORD_BYTES,
+            PRACTICAL_MAX_INPUT_BYTES,
+            PRACTICAL_MAX_REQUESTS,
+            PRACTICAL_MAX_RESULT_BYTES,
+            pilot_member_limit,
         )
 
         partition = self.ordinary_partition
-        if partition is not None and (
-            self.capture != "full"
-            or not 2 <= self.batch_shard_count <= ORDINARY_MAX_JOBS
-            or not self.batch_shard_count
-            <= self.batch_member_count
-            <= self.batch_shard_count * partition.max_requests
-            or partition.max_input_bytes > ORDINARY_MAX_INPUT_BYTES
-            or partition.max_requests
-            > (
-                ORDINARY_COMPARATIVE_MAX_MEMBERS
-                if self.native_comparative
-                else ORDINARY_RUBRIC_MAX_MEMBERS
-            )
-            or (self.task_kind != "rubric" and not self.native_comparative)
-        ):
-            raise ValueError(
-                "Anthropic Batch seal has incompatible original partitions"
-            )
+        if partition is not None:
+            source_bytes = partition.max_result_source_bytes
+            if (
+                self.capture != "full"
+                or not 1 <= self.batch_shard_count <= ORDINARY_MAX_JOBS
+                or not self.batch_shard_count
+                <= self.batch_member_count
+                <= self.batch_shard_count * partition.max_requests
+                or (self.task_kind != "rubric" and not self.native_comparative)
+            ):
+                raise ValueError(
+                    "Anthropic Batch seal has incompatible original partitions"
+                )
+            if source_bytes is None:
+                if (
+                    self.batch_shard_count < 2
+                    or partition.max_input_bytes > ORDINARY_MAX_INPUT_BYTES
+                    or partition.max_requests
+                    > pilot_member_limit(native_comparative=self.native_comparative)
+                ):
+                    raise ValueError("Historical Anthropic Batch job limits differ")
+            elif (
+                partition.max_requests > PRACTICAL_MAX_REQUESTS
+                or partition.max_input_bytes > PRACTICAL_MAX_INPUT_BYTES
+                or not partition.max_requests * ORDINARY_RESULT_RECORD_BYTES
+                <= source_bytes
+                <= PRACTICAL_MAX_RESULT_BYTES
+            ):
+                raise ValueError("Anthropic Batch job exceeds its practical envelope")
         if (
             (self.generation.provider, self.generation.endpoint, self.generation.model)
             != ("anthropic", self.batch_context.endpoint, self.batch_context.model)

@@ -62,6 +62,19 @@ ORDINARY_COMPARATIVE_MAX_MEMBERS = 27
 ORDINARY_RUBRIC_MAX_MEMBERS = 128
 ORDINARY_MAX_INPUT_BYTES = 100_000
 ORDINARY_MAX_JOBS = 32
+ORDINARY_RESULT_RECORD_BYTES = 64 * 1024
+# Clip the shared planner's target to the executable create and read envelope.
+PRACTICAL_MAX_REQUESTS = 512
+PRACTICAL_MAX_INPUT_BYTES = 4 * 1024**2
+PRACTICAL_MAX_RESULT_BYTES = PRACTICAL_MAX_REQUESTS * ORDINARY_RESULT_RECORD_BYTES
+
+
+def pilot_member_limit(*, native_comparative: bool) -> int:
+    return (
+        ORDINARY_COMPARATIVE_MAX_MEMBERS
+        if native_comparative
+        else ORDINARY_RUBRIC_MAX_MEMBERS
+    )
 
 
 def ordinary_partition(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 | None:
@@ -90,18 +103,25 @@ def ordinary_partition(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 |
     if spec.generation.max_output_tokens > (2048 if comparative else 8192):
         return None
     return AnthropicOrdinaryPartitionV1(
-        max_requests=ORDINARY_COMPARATIVE_MAX_MEMBERS
-        if comparative
-        else ORDINARY_RUBRIC_MAX_MEMBERS,
-        max_input_bytes=ORDINARY_MAX_INPUT_BYTES,
+        max_requests=PRACTICAL_MAX_REQUESTS,
+        max_input_bytes=PRACTICAL_MAX_INPUT_BYTES,
+        max_result_source_bytes=PRACTICAL_MAX_RESULT_BYTES,
     )
 
 
-def ordinary_result_limits(*, native_comparative: bool) -> tuple[int, int]:
-    """Return the ordinary reader's framed record and source byte ceilings."""
-    # The source ceilings cover one maximum-size frame per current pilot
-    # member. Re-evaluate the result envelope when input admission changes.
-    return 65_536, 1_769_472 if native_comparative else 8_388_608
+def ordinary_result_limits(
+    *,
+    native_comparative: bool,
+    partition: AnthropicOrdinaryPartitionV1 | None = None,
+) -> tuple[int, int]:
+    """Return the framed record and source byte ceilings for this seal."""
+    source_bytes = partition.max_result_source_bytes if partition else None
+    return (
+        ORDINARY_RESULT_RECORD_BYTES,
+        source_bytes
+        or pilot_member_limit(native_comparative=native_comparative)
+        * ORDINARY_RESULT_RECORD_BYTES,
+    )
 
 
 def batch_source_id(manifest_sha256: str, shard_id: str, submission_id: str) -> str:

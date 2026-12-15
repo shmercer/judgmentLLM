@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from test_anthropic_comparative_batch_cli import MECHANISM
+from test_anthropic_direct_collection_envelope import explanation, prepare_grouped
 from test_anthropic_ordinary_comparative_batch import comparative_case, verify_cut
 from test_anthropic_ordinary_haiku_batch import ordinary
 from test_anthropic_ordinary_sonnet_batch import prepare_case
@@ -16,6 +17,7 @@ from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_original_waves_cli import corrupt_synthetic_registry
 from test_openai_responses_batch_study import companion, records
 
+from judgmentllm import plan_batch_jobs
 from scripts.anthropic_batch_fixture import Service, write_case
 
 
@@ -24,6 +26,7 @@ def prepare(
 ) -> tuple[Service, tuple[str, ...], str]:
     service = Service(root / "service.sqlite")
     service.set("original_wave_requests", 2)
+    service.set("original_wave_legacy", not comparative)
     if comparative:
         service, scope, manifest, _ = comparative_case(
             root, HAIKU, repeats=2 * jobs - 2
@@ -374,3 +377,153 @@ def test_missing_first_wave_receipt_blocks_later_transition(
     reopened = cli(tmp_path, "batch", "status", *scope, mode="closed")
     assert reopened["data"]["batch"] == batch
     assert reopened["run_status"] == status["run_status"]
+
+
+def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
+    service, scope, manifest, schedule = comparative_case(tmp_path, HAIKU, repeats=511)
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    plan = plan_batch_jobs("001", store=tmp_path / "store")
+    assert plan.targets.max_requests == 5000
+    assert plan.effective_limits.max_requests == 512
+    assert [len(job.members) for job in plan.jobs] == [512, 1]
+    assert all(job.input_bytes < 4 * 1024**2 for job in plan.jobs)
+    assert plan.queue is not None and plan.queue.available is None
+    assert plan.queue.demand == len(schedule)
+
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--max-result-rows",
+        "129",
+        code=3,
+    )
+    partial = _status(tmp_path, scope)
+    assert partial["batch"]["missing_members"] == 384
+    first = _proof(tmp_path, scope, seal, partial["original_jobs"][0])
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    assert _posts(service) == [("POST", BATCH)]
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+    final = _status(tmp_path, scope)
+    assert _proof(tmp_path, scope, seal, final["original_jobs"][0]) == first
+    assert final["batch"]["accepted_jobs"] == 2
+    assert final["batch"]["missing_members"] == 0
+    assert _posts(service) == [("POST", BATCH)] * 2
+    report = _audit(tmp_path, scope)
+    evidence = records(companion(report, "members.jsonl"))
+    assert len({row["evidence"]["usage"]["observation_id"] for row in evidence}) == 513
+    for index, job in enumerate(plan.jobs, 1):
+        body = service.body(index)
+        assert len(body) == job.input_bytes
+        assert [row["custom_id"] for row in json.loads(body)["requests"]] == [
+            member.member_key for member in job.members
+        ]
+
+
+def test_practical_grouped_results_replay_above_legacy_source_bound(
+    tmp_path: Path,
+) -> None:
+    count = 400
+    service, scope, manifest = prepare_grouped(tmp_path, count)
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    planned = _status(tmp_path, scope)["original_jobs"]
+    assert len(planned) == 1
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    proof = _proof(tmp_path, scope, seal, planned[0])
+    explanations = {trait: explanation("001", trait) for trait in ("01", "02")}
+    service.set(
+        "message_override",
+        json.dumps(
+            {
+                "scores": [
+                    {
+                        "trait_id": trait,
+                        "category_label": "middle",
+                        "explanation": value,
+                    }
+                    for trait, value in explanations.items()
+                ]
+            }
+        ),
+    )
+    requests = json.loads(service.body())["requests"]
+    frames = [
+        len(json.dumps(row, separators=(",", ":")).encode()) + 1
+        for row in service.result_rows(1, requests, False)
+    ]
+    assert len(frames) == count
+    assert max(frames) < 64 * 1024
+    assert 8 * 1024**2 < sum(frames) < 32 * 1024**2
+    service.set("fragment_bytes", 4093)
+    service.set("declared_length", sum(frames))
+
+    ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        fault="after_batch_cursor",
+        code=77,
+    )
+    checkpoint = _status(tmp_path, scope)
+    assert checkpoint["batch"]["missing_members"] == count - 1
+    ordinary(tmp_path, "batch", "resume", *scope)
+    final = _status(tmp_path, scope)
+    assert final["batch"]["missing_members"] == 0
+    assert _proof(tmp_path, scope, seal, planned[0]) == proof
+    cut = _audit(tmp_path, scope)
+    members = records(companion(cut, "members.jsonl"))
+    assert (
+        len(members)
+        == len({row["evidence"]["usage"]["observation_id"] for row in members})
+        == count
+    )
+    rows = records(companion(cut, "results.jsonl"))
+    assert len(rows) == count * 2
+    assert {row["item_id"] for row in rows} == {f"{i:03}" for i in range(1, count + 1)}
+    assert all(row["explanation"] == explanations[row["trait_id"]] for row in rows)
+    traffic = service.events()
+    assert _posts(service) == [("POST", BATCH)]
+    ordinary(tmp_path, "batch", "resume", *scope)
+    assert service.events() == traffic
+
+
+def test_practical_byte_split_uses_encoded_messages_post(tmp_path: Path) -> None:
+    count = 30
+    spec = json.loads(write_case(tmp_path, capture="full", count=count).read_bytes())
+    spec.update(
+        model=HAIKU,
+        generation={"max_output_tokens": 2048},
+        prompt={"structured_output": "native", "native_mechanism": MECHANISM},
+    )
+    text = 'Water was measured near the lower bank. 雪 "sample" retained.\n' * 2500
+    (tmp_path / "responses.jsonl").write_text(
+        "".join(
+            json.dumps({"item_id": f"{i:03}", "text": text}) + "\n"
+            for i in range(1, count + 1)
+        ),
+        encoding="utf-8",
+    )
+    service, scope, _ = prepare_case(tmp_path, spec)
+    plan = plan_batch_jobs("001", store=tmp_path / "store")
+    limit = plan.effective_limits.max_input_bytes
+    assert limit == 4 * 1024**2
+    first, second = plan.jobs
+    assert len(first.members) + len(second.members) == count
+    assert (
+        first.input_bytes <= limit < first.input_bytes + 1 + second.members[0].row_bytes
+    )
+    assert second.input_bytes > 100_000
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+    for index, job in enumerate(plan.jobs, 1):
+        body = service.body(index)
+        assert len(body) == job.input_bytes
+        assert len(json.loads(body)["requests"]) == len(job.members)
+    complete = _status(tmp_path, scope)
+    assert complete["batch"]["accepted_jobs"] == 2
+    assert complete["batch"]["missing_members"] == 0
+    assert _posts(service) == [("POST", BATCH)] * 2

@@ -586,7 +586,7 @@ def register_commands(app: typer.Typer) -> None:
             int,
             typer.Option(
                 min=1,
-                help="I/O step limit. Expanded original OpenAI results size it automatically when omitted.",
+                help="I/O step limit. Expanded original Batch routes can size it automatically when omitted.",
             ),
         ] = 1024,
         max_result_rows: Annotated[int, typer.Option(min=1)] = 128,
@@ -795,8 +795,10 @@ def register_commands(app: typer.Typer) -> None:
             controls: dict[str, int | float] = {
                 "deadline_seconds": deadline_seconds,
                 "poll_interval_seconds": poll_interval_seconds,
-                "max_result_rows": max_result_rows,
             }
+            row_source = ctx.get_parameter_source("max_result_rows")
+            if row_source is not None and row_source.name != "DEFAULT":
+                controls["max_result_rows"] = max_result_rows
             io_source = ctx.get_parameter_source("max_io_steps")
             if io_source is not None and io_source.name != "DEFAULT":
                 controls["max_io_steps"] = max_io_steps

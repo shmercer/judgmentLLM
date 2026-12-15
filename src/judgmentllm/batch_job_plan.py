@@ -223,7 +223,7 @@ def _job_limits(
     elif isinstance(manifest, ExecutableRunManifestV14):
         partition = manifest.ordinary_partition
         record_bytes, source_bytes = ordinary_result_limits(
-            native_comparative=manifest.native_comparative
+            native_comparative=manifest.native_comparative, partition=partition
         )
         if manifest.task_kind == "pairwise" and not manifest.native_comparative:
             # Text comparisons are offline preparations outside ordinary collection.

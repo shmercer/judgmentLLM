@@ -301,7 +301,13 @@ with ExitStack() as stack:
         def smaller_jobs(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 | None:
             result = partition(spec)
             assert result is not None and 0 < target < result.max_requests
-            return result.model_copy(update={"max_requests": target})
+            changes: dict[str, int | None] = {"max_requests": target}
+            if service.get("original_wave_legacy"):
+                changes.update(
+                    max_input_bytes=anthropic_batch_transport.ORDINARY_MAX_INPUT_BYTES,
+                    max_result_source_bytes=None,
+                )
+            return result.model_copy(update=changes)
 
         stack.enter_context(
             patch.object(anthropic_batch_transport, "ordinary_partition", smaller_jobs)
