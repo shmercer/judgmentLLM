@@ -1,6 +1,7 @@
 """Launch the installed console with only synthetic study policy and transport."""
 
 import asyncio
+import json
 import logging
 import os
 import runpy
@@ -121,6 +122,24 @@ class StudyClock(datetime):
 
 
 def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None:
+    if fault == "trace_result_budget" and stage in (
+        "after_anthropic_batch_admission",
+        "after_batch_cursor",
+    ):
+        budget = session.budget
+        service.record(
+            "BUDGET",
+            json.dumps(
+                {
+                    "stage": stage,
+                    "remaining": budget.remaining(),
+                    "deadline": budget.deadline,
+                    "steps": budget.steps,
+                    "bytes": budget.bytes,
+                    "rows": budget.result_rows,
+                }
+            ),
+        )
     if stage == fault or (
         fault == "historical_named_receipt" and stage == "after_batch_operation_receipt"
     ):
@@ -246,6 +265,21 @@ with ExitStack() as stack:
         patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
     )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if ordinary and (record_limit := service.get("reduced_result_record_limit")):
+        result_limits = anthropic_batch.ordinary_result_limits
+
+        def reduced_result_limits(*, native_comparative: bool) -> tuple[int, int]:
+            record_bytes, source_bytes = result_limits(
+                native_comparative=native_comparative
+            )
+            assert 0 < record_limit < record_bytes
+            return record_limit, source_bytes
+
+        stack.enter_context(
+            patch.object(
+                anthropic_batch, "ordinary_result_limits", reduced_result_limits
+            )
+        )
     if fault == "historical_named_receipt":
         stack.enter_context(
             patch.object(anthropic_batch, "register", register_historical_binding)

@@ -7,10 +7,12 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+import pytest
 from test_anthropic_batch import records as facts
+from test_anthropic_ordinary_comparative_batch import comparative_case
 from test_anthropic_ordinary_haiku_batch import ordinary
 from test_anthropic_ordinary_sonnet_batch import prepare_case
-from test_anthropic_study_batch_cli import BATCH, SONNET, cli, read_create_proof
+from test_anthropic_study_batch_cli import BATCH, HAIKU, SONNET, cli, read_create_proof
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_responses_batch_study import companion, records
 
@@ -30,6 +32,7 @@ SOURCE_BYTES = 8_388_608
 RECORD_BYTES = 65_536
 OUTPUT_CAP = 8192
 OUTPUT_TOKENS = 7800
+SOURCE_CURSORS = "kind='cursor' AND json_extract(record_json,'$.position') IS NOT NULL"
 TOPICS = (
     (
         "upstream baseline",
@@ -279,10 +282,7 @@ def test_ordinary_direct_collects_above_previous_source_ceiling(tmp_path: Path) 
     assert partial["create_proof_sha256"] == pin[1]
     assert partial["batch"]["missing_members"] == count - 2
     assert [event.stage for event in progress] == ["started", "partial"]
-    source_cursors = (
-        "kind='cursor' AND json_extract(record_json,'$.position') IS NOT NULL"
-    )
-    cursor = facts(tmp_path, source_cursors)[-1]
+    cursor = facts(tmp_path, SOURCE_CURSORS)[-1]
     assert cursor["position"] == 2 and not cursor.get("exhausted", False)
     checkpoint = cli(tmp_path, "results", "provenance", *scope, mode="closed")["data"]
     saved_results = companion(checkpoint, "results.jsonl")
@@ -295,7 +295,7 @@ def test_ordinary_direct_collects_above_previous_source_ceiling(tmp_path: Path) 
     assert settled["data"]["create_proof_sha256"] == pin[1]
     assert settled["data"]["batch"]["missing_members"] == 0
     assert settled["data"]["collection"]["codes"] == []
-    final_cursor = facts(tmp_path, source_cursors)[-1]
+    final_cursor = facts(tmp_path, SOURCE_CURSORS)[-1]
     assert final_cursor["position"] == count and final_cursor["exhausted"]
     assert final_cursor["source_id"] == cursor["source_id"]
     assert final_cursor["submission_id"] == receipt["instance_id"]
@@ -385,6 +385,213 @@ def test_ordinary_direct_rejects_oversize_source_before_body(tmp_path: Path) -> 
     resumed = ordinary(tmp_path, "batch", "resume", *scope, *pin, code=1)["data"]
     assert resumed["collection"] == result["collection"]
     assert service.events() == traffic
+    assert (
+        read_create_proof(tmp_path, scope, proof["source_manifest_sha256"], *pin)
+        == proof
+    )
+
+
+@pytest.mark.parametrize("case", ["direct", "comparative", "unterminated"])
+def test_ordinary_collection_bounds_one_oversized_record(
+    tmp_path: Path, case: str
+) -> None:
+    if case == "direct":
+        service, scope, manifest = prepare_grouped(tmp_path, 3)
+    else:
+        service, scope, manifest, _ = comparative_case(tmp_path, HAIKU)
+    receipt, proof, pin = submit_and_pin(tmp_path, scope, manifest)
+    requests = json.loads(service.body())["requests"]
+    wire_rows = service.result_rows(1, requests, False)
+    expected_explanations: dict[tuple[str, str], str] = {}
+    if case == "direct":
+        for item, row in zip(("003", "002", "001"), wire_rows, strict=True):
+            explanations = {trait: explanation(item, trait) for trait in ("01", "02")}
+            expected_explanations.update(
+                {(item, trait): value for trait, value in explanations.items()}
+            )
+            message = row["result"]["message"]
+            message["content"][0]["text"] = json.dumps(
+                {
+                    "scores": [
+                        {
+                            "trait_id": trait,
+                            "category_label": "middle",
+                            "explanation": value,
+                        }
+                        for trait, value in explanations.items()
+                    ]
+                }
+            )
+            message["usage"]["output_tokens"] = OUTPUT_TOKENS
+    over_index = 2 if case == "unterminated" else 1
+    marker = "msg_oversized_private_result_canary"
+    wire_rows[over_index]["result"]["message"]["id"] = marker
+    encoded = [json.dumps(row, separators=(",", ":")) for row in wire_rows]
+    record_limit = 24 * 1024 if case == "direct" else 1024
+    assert max(len(row.encode()) for row in encoded) < record_limit
+    sizes = [record_limit] * len(encoded)
+    # Direct discards across multiple reads. Comparative is one byte over the
+    # framed limit. The unterminated case exceeds the limit before EOF.
+    sizes[over_index] = {
+        "direct": record_limit * 2 + 7,
+        "comparative": record_limit + 1,
+        "unterminated": record_limit + 2,
+    }[case]
+    service.set("reduced_result_record_limit", record_limit)
+    service.set("frame_size", sizes)
+    service.set("wire_overrides", dict(enumerate(encoded)))
+    service.set("track_result_reads", True)
+    fragment_bytes = 4093
+    service.set("fragment_bytes", fragment_bytes)
+    service.set("cut_final_newline", case == "unterminated")
+    trace = "trace_result_budget" if case == "direct" else ""
+
+    ordinary(
+        tmp_path, "batch", "collect", *scope, *pin, fault="after_batch_cursor", code=77
+    )
+    (cursor,) = facts(tmp_path, SOURCE_CURSORS)
+    assert cursor["position"] == 1 and not cursor.get("exhausted", False)
+    assert cursor["submission_id"] == receipt["instance_id"]
+    if case != "unterminated":
+        partial = ordinary(
+            tmp_path,
+            "batch",
+            "resume",
+            *scope,
+            *pin,
+            "--max-result-rows",
+            "1",
+            fault=trace,
+            code=3,
+        )["data"]
+        assert partial["batch"]["missing_members"] == 2
+        checkpoint = facts(tmp_path, SOURCE_CURSORS)[-1]
+        assert checkpoint["position"] == 2 and not checkpoint.get("exhausted", False)
+
+    result = ordinary(
+        tmp_path,
+        "batch",
+        "resume",
+        *scope,
+        *pin,
+        "--max-result-rows",
+        "2",
+        fault=trace,
+        code=1 if case == "unterminated" else 3,
+    )["data"]
+    assert result["create_proof_sha256"] == pin[1]
+    assert result["batch"]["missing_members"] == 1
+    final = facts(tmp_path, SOURCE_CURSORS)[-1]
+    assert (final["source_id"], final["submission_id"]) == (
+        cursor["source_id"],
+        receipt["instance_id"],
+    )
+    if case == "unterminated":
+        assert result["collection"]["codes"] == ["source_framing"]
+        assert final["position"] == 2 and not final.get("exhausted", False)
+    else:
+        assert result["collection"]["codes"] == []
+        assert final["position"] == 3 and final["exhausted"]
+
+    report = cli(tmp_path, "results", "provenance", *scope, mode="closed")["data"]
+    assert (
+        cli(
+            tmp_path,
+            "results",
+            "provenance",
+            *scope,
+            "--bundle-id",
+            report["manifest"]["bundle_id"],
+            mode="closed",
+        )["data"]
+        == report
+    )
+    (operation,) = records(companion(report, "operations.jsonl"))
+    assert operation["receipt"] == receipt
+    withheld = [
+        row
+        for row in records(companion(report, "controls.jsonl"))
+        if row["kind"] == "withheld"
+    ]
+    if case == "unterminated":
+        assert withheld == []
+    else:
+        (bounded,) = withheld
+        assert bounded["entity_id"] == f"{cursor['source_id']}:{over_index}"
+        assert bounded["record"] == {"schema_version": 1, "code": "limit_exhausted"}
+    evidence = {
+        row["preparation"]["member_key"]: row["evidence"]
+        for row in records(companion(report, "members.jsonl"))
+    }
+    assert set(evidence) == {row["custom_id"] for row in wire_rows}
+    assert evidence[wire_rows[over_index]["custom_id"]] is None
+    results = records(companion(report, "results.jsonl"))
+    assert len(results) == (4 if case == "direct" else 2)
+    attempts: set[str] = set()
+    observations: set[str] = set()
+    for index, row in enumerate(wire_rows):
+        if index == over_index:
+            continue
+        retained = evidence[row["custom_id"]]
+        assert retained["source_position"] == index
+        usage = retained["usage"]
+        assert usage["submission_id"] == receipt["instance_id"]
+        assert usage["remote_response_id"] == row["result"]["message"]["id"]
+        assert (usage["input_tokens"], usage["output_tokens"]) == (
+            7,
+            OUTPUT_TOKENS if case == "direct" else 3,
+        )
+        attempts.add(usage["attempt_id"])
+        observations.add(usage["observation_id"])
+    assert len(attempts) == len(observations) == 2
+    assert {row["attempt_id"] for row in results} == attempts
+    with closing(sqlite3.connect(tmp_path / "store" / "registry.sqlite3")) as registry:
+        assert registry.execute("SELECT count(*) FROM observations").fetchone() == (2,)
+    if case == "direct":
+        assert {
+            (row["item_id"], row["trait_id"]): row["explanation"] for row in results
+        } == {
+            key: value
+            for key, value in expected_explanations.items()
+            if key[0] != "002"
+        }
+    raw = encoded[over_index].encode().ljust(sizes[over_index] - 1)
+    rejected = hashlib.sha256(raw).hexdigest()
+    for path in (tmp_path / "store").rglob("*"):
+        if path.is_file():
+            payload = path.read_bytes()
+            assert marker.encode() not in payload
+            assert rejected != path.name and rejected.encode() not in payload
+    traffic = service.events()
+    assert traffic.count(("POST", BATCH)) == 1
+    assert traffic.count(("READ", "/results")) == (2 if case == "unterminated" else 3)
+    if case == "direct":
+        samples = [json.loads(value) for event, value in traffic if event == "BUDGET"]
+        first_admission, second_cursor, second_admission, final_cursor = samples
+        for admitted, committed, frames in (
+            (first_admission, second_cursor, sizes[:2]),
+            (second_admission, final_cursor, sizes),
+        ):
+            assert (admitted["stage"], committed["stage"]) == (
+                "after_anthropic_batch_admission",
+                "after_batch_cursor",
+            )
+            # At the first new cursor, replay has consumed transfer bytes and
+            # transport steps from this pass, while the new-row count is zero.
+            assert admitted["rows"] == committed["rows"] == 0
+            assert committed["bytes"] - admitted["bytes"] == sum(frames)
+            fragments = sum(
+                (size + fragment_bytes - 1) // fragment_bytes for size in frames
+            )
+            assert committed["steps"] - admitted["steps"] >= 2 * fragments
+            assert admitted["deadline"] == committed["deadline"]
+            assert 0 < committed["remaining"] < admitted["remaining"]
+        confirmations = [
+            row["interruption"]
+            for row in facts(tmp_path)
+            if (row["stage"], row["phase"]) == ("results_confirmation", "completion")
+        ]
+        assert confirmations == [None]
     assert (
         read_create_proof(tmp_path, scope, proof["source_manifest_sha256"], *pin)
         == proof
