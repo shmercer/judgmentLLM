@@ -2029,7 +2029,7 @@ as needed. With explanations, `prompt.output_order` accepts `together`,
 model-specific `generation.reasoning.effort`. Use cache off, non-strict
 capabilities and omitted temperature and top-p. For explicit thinking or
 separate explanation orders, use configured-credential execution with a
-one-job configured V16 or V18 seal.
+one-job configured V16, V18 or V19 seal.
 [Native rubric contract](native-batch.md#explicit-native-rubric-output) ·
 [Thinking levels](native-batch.md#thinking-levels)
 
@@ -2047,7 +2047,7 @@ judgmentllm batch verify-gemini-preparation --run ID --store STORE --config FILE
 
 Pass the saved run ID, explicit store, original staged configuration file and
 exact `data.source_manifest_sha256` from preparation. This command verifies a
-file-backed, native JSON Schema V16 or V18 seal with one original job. It reopens the
+file-backed, native JSON Schema V16, V18 or V19 seal with one original job. It reopens the
 configuration, checks original file content and generation, verifies retained
 copies in full capture, and verifies the committed Batch index. The proof
 checks that the verified originals, retained objects, manifest and registry
@@ -2078,15 +2078,19 @@ and HTTPX2 2.16.0. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` in the process
 environment. The ordinary Gemini precedence applies, with `GOOGLE_API_KEY`
 selected first.
 
-For a new configured run with a 128 KiB result File allowance, prepare V18
-offline. The same one-job input and 64 KiB per-record limits apply.
+For a new configured run with an 8 MiB result File allowance, prepare V19
+offline. It accepts one job with up to 16 members and 16 MiB of input, and
+streams result records up to 512 KiB each.
 
 ```console
-judgmentllm batch prepare --run ID --store STORE --config FILE --enable-remote --gemini-expanded-result-file --json
+judgmentllm batch prepare --run ID --store STORE --config FILE --enable-remote --gemini-stream-result-file --json
 ```
 
-The Python preparation option is `gemini_expanded_result_file=True` with
-`enable_remote=True`. Use the returned seal for the same configured controls.
+The Python option is `gemini_stream_result_file=True` with
+`enable_remote=True`. The existing `--gemini-expanded-result-file` and
+`gemini_expanded_result_file=True` select V18 with its 128 KiB aggregate File
+and 64 KiB record limits. Choose one option at preparation. Use that run's
+exact returned seal for configured controls.
 
 ```bash
 judgmentllm batch submit --run ID --store STORE --gemini-developer-seal SHA256 --json
@@ -2101,7 +2105,26 @@ value on each remote control. Submit can bill for one job. Resume recovers a
 retained acceptance and continues collection from the original Job and output
 File. After an uncertain create with no retained acknowledgment, local status
 shows an unresolved operation and further controls leave it unresolved. Local
-status and provenance reopen are credential-free.
+status and provenance reopen are credential-free. If collection returns
+`collection_budget_unfit`, use the same run and seal with a larger
+`--max-io-steps` budget or a longer `--deadline-seconds` for V19. The default
+1,024 steps cover a V19 pass's step reserve. Allow time for a complete
+download, confirmation and local import. A
+result-row cap controls how many members are imported per pass and can
+require another download on the next pass.
+
+If V19 reports `collection_retry_download_required`, use a fresh collection
+invocation for the same run, original seal and configured credential:
+
+```console
+judgmentllm batch collect --run ID --store STORE --gemini-developer-seal SHA256 --gemini-retry-download --json
+```
+
+The Python option is `gemini_retry_download=True` on `collect_batch` without
+wait. This admits one download at the paused frontier. If it is interrupted,
+repeat the explicit command after resolving the interruption. Normal
+collection resumes its automatic allowance after verified EOF or another
+member checkpoint.
 [Configured execution contract](native-batch.md#configured-credential-execution)
 
 ### Linux keyring approvals

@@ -74,14 +74,17 @@ class Parts(AsyncByteStream, CancellationSafeStream):
 
 
 class ConfiguredMedia(Parts):
-    def __init__(self, raw: bytes, *, interrupt: bool):
+    def __init__(self, raw: bytes, *, interrupt_at: int | None, first_delay: float):
         super().__init__(raw)
-        self.interrupt = interrupt
+        self.interrupt_at = interrupt_at
+        self.first_delay = first_delay
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        for offset in range(0, len(self.raw), 32_768):
-            yield self.raw[offset : offset + 32_768]
-            if self.interrupt:
+        for offset in range(0, len(self.raw), 16_384):
+            yield self.raw[offset : offset + 16_384]
+            if offset == 0 and self.first_delay:
+                await asyncio.sleep(self.first_delay)
+            if self.interrupt_at is not None and offset + 16_384 >= self.interrupt_at:
                 os._exit(73)
 
 
@@ -293,10 +296,22 @@ class Service:
                 ).encode()
             elif stage == "file":
                 declared = self.get("declared_result_size", slot)
+                digest = self.get("result_checksum", slot)
                 body = json.dumps(
                     {
                         "name": output_name,
                         "source": "GENERATED",
+                        **(
+                            {
+                                "sha256Hash": b64encode(
+                                    sha256(
+                                        result if digest == "body" else b"wrong-result"
+                                    ).digest()
+                                ).decode()
+                            }
+                            if digest
+                            else {}
+                        ),
                         **(
                             {}
                             if self.get("omit_result_size", slot)
@@ -319,7 +334,15 @@ class Service:
             if supplied is not None:
                 return supplied
         stream = (
-            ConfiguredMedia(body, interrupt=self.get("configured_cut") == "media")
+            ConfiguredMedia(
+                body,
+                first_delay=self.get("configured_media_delay") or 0,
+                interrupt_at=(
+                    self.get("configured_media_cut_bytes") or 32_768
+                    if self.get("configured_cut") == "media"
+                    else None
+                ),
+            )
             if stage == "media" and self.get("configured_media_chunks")
             else Parts(body)
         )
@@ -391,7 +414,12 @@ def installed(
         session: BatchSession, stage: str, identity: str = ""
     ) -> None:
         cut = service.get("configured_cut")
-        if stage == "after_batch_operation_receipt" and cut == service.calls()[-1]:
+        if (
+            stage == "after_batch_operation_receipt"
+            and cut == service.calls()[-1]
+            or stage == "after_batch_member_receipt"
+            and cut == "member_receipt"
+        ):
             os._exit(73)
         checkpoint(session, stage, identity)
 
@@ -435,7 +463,11 @@ def installed(
             stack.enter_context(
                 patch.object(httpx2, "AsyncHTTPTransport", configured_transport)
             )
-            if service.get("configured_cut") in ("finalize", "create"):
+            if service.get("configured_cut") in (
+                "finalize",
+                "create",
+                "member_receipt",
+            ):
                 stack.enter_context(
                     patch.object(BatchSession, "checkpoint", configured_checkpoint)
                 )

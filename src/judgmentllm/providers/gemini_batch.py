@@ -8,11 +8,13 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass, field
+from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, TypeVar
 from urllib.parse import unquote_to_bytes
 
 from judgmentllm._gemini_batch_wire import (
+    MEDIA_LIMIT,
     UPLOAD_SESSION_PATH,
     BatchWireCleanupError,
     BatchWireError,
@@ -27,6 +29,8 @@ from judgmentllm._gemini_batch_wire import (
 )
 from judgmentllm.batch_models import (
     GEMINI_DIRECT_RESULT_FILE_BYTES,
+    GEMINI_STREAM_RESULT_FILE_BYTES,
+    GEMINI_STREAM_RESULT_RECORD_BYTES,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     GeminiBatchExecutionContextV1,
@@ -37,6 +41,7 @@ from judgmentllm.gemini_batch_models import (
     BatchRoute,
     GeminiBatchCreateReceiptV1,
     GeminiBatchHTTPV1,
+    GeminiFileVersion,
     ScreenedBatchRow,
     Stage,
 )
@@ -64,6 +69,7 @@ FIXTURE_ORIGIN = "https://gemini-batch.invalid"
 FIXTURE_KEY = "synthetic-batch-fixture"
 _DEVELOPER_ORIGIN = "https://generativelanguage.googleapis.com"
 MAX_RESPONSE_ADVANCES = 128
+MAX_STREAM_RESPONSE_ADVANCES = 640
 UPLOAD_MIME = "application/jsonl"
 _SESSION = re.compile(
     re.escape(FIXTURE_ORIGIN + UPLOAD_SESSION_PATH) + r"[A-Za-z0-9_-]{1,80}"
@@ -129,6 +135,7 @@ class _Exchange:
     provider_sha256: str | None = None
     before: Callable[[], None] | None = None
     eof: Callable[[bytes], None] | None = None
+    consume: Callable[[bytes], None] | None = None
     forwarded: bool = False
     raw: bytes | None = field(default=None, repr=False)
     session: str | None = field(default=None, repr=False)
@@ -173,6 +180,7 @@ class GeminiBatchAdapter:
             canonical_bytes(context)
         )
         self.max_source_bytes: int = self._context.max_source_bytes
+        self.max_record_bytes = MEDIA_LIMIT
         self.identity = self._context.service_id
         self._route: BatchRoute = route
         self._origin = _DEVELOPER_ORIGIN if route != "fixture" else FIXTURE_ORIGIN
@@ -214,19 +222,26 @@ class GeminiBatchAdapter:
         budget: GeminiInvocationBudget,
         diagnostic: Callable[[GeminiBatchHTTPV1], str],
         *,
-        expanded_file: bool = False,
+        file_version: GeminiFileVersion = 1,
     ) -> None:
-        if expanded_file and self.route not in (
+        if file_version > 1 and self.route not in (
             "developer_wire_fixture",
             CONFIGURED_DEVELOPER_ROUTE,
         ):
             raise IntegrityError(
                 "Gemini expanded result File requires a supported Developer route"
             )
-        self.max_source_bytes = (
-            GEMINI_DIRECT_RESULT_FILE_BYTES
-            if expanded_file
-            else self._context.max_source_bytes
+        if file_version == 3 and self.route != CONFIGURED_DEVELOPER_ROUTE:
+            raise IntegrityError(
+                "Gemini streamed File requires the configured Developer route"
+            )
+        self.max_source_bytes = {
+            1: self._context.max_source_bytes,
+            2: GEMINI_DIRECT_RESULT_FILE_BYTES,
+            3: GEMINI_STREAM_RESULT_FILE_BYTES,
+        }[file_version]
+        self.max_record_bytes = (
+            GEMINI_STREAM_RESULT_RECORD_BYTES if file_version == 3 else MEDIA_LIMIT
         )
         self._budget = budget
         self._diagnostic = diagnostic
@@ -264,6 +279,7 @@ class GeminiBatchAdapter:
             live=self.live,
             native_comparative=native_comparative,
             committed_rows=committed_rows,
+            record_limit=self.max_record_bytes,
         )
 
     def member_diagnostic(self, raw: bytes, key: str) -> bytes | None:
@@ -383,6 +399,12 @@ class GeminiBatchAdapter:
 
     def unsafe_live_media(self, raw: bytes) -> bool:
         return self.live and self._unsafe(raw)
+
+    def check_stream_frame(self, raw: bytes) -> None:
+        # Authentication echoes are classified by the member scanner. Other
+        # transport secrets invalidate the media transfer, as on older seals.
+        if self._unsafe(raw, include_key=False):
+            raise BatchWireError("Gemini Batch control evidence is unsafe")
 
     def _echoes_cookie(self, raw: bytes) -> bool:
         return has_escaped_batch_value(raw, self._cookie_values)
@@ -591,6 +613,19 @@ class GeminiBatchAdapter:
                     for value in response.headers.get_list(name)
                 ):
                     raise BatchWireError("Gemini Batch response framing is unsafe")
+                if exchange.consume is not None:
+                    if (
+                        exchange.size is None
+                        and exchange.provider_sha256 is None
+                        and "content-length" not in response.headers
+                    ):
+                        raise BatchWireError(
+                            "Gemini Batch streamed File lacks a length or checksum"
+                        )
+                    # A delimiter cannot participate in a private match across
+                    # frames. Escaping never deletes the literal JSONL LF.
+                    if any(b"\n" in value for value in self._cookie_values):
+                        raise BatchWireError("Gemini Batch response cookie is invalid")
                 if (
                     self.developer_wire
                     and exchange.stage == "media"
@@ -612,7 +647,23 @@ class GeminiBatchAdapter:
                 )
                 raise
 
+            stream_digest = sha256() if exchange.consume is not None else None
+
+            def consume(chunk: bytes) -> None:
+                assert stream_digest is not None and exchange.consume is not None
+                stream_digest.update(chunk)
+                exchange.consume(chunk)
+
             def at_eof(raw: bytes) -> None:
+                if stream_digest is not None:
+                    if (
+                        exchange.provider_sha256 is not None
+                        and stream_digest.hexdigest() != exchange.provider_sha256
+                    ):
+                        raise BatchWireError(
+                            "Gemini Batch media differs from the File checksum"
+                        )
+                    return
                 if (
                     self._echoes_cookie(raw)
                     if exchange.stage == "media" and self._origin == FIXTURE_ORIGIN
@@ -669,9 +720,12 @@ class GeminiBatchAdapter:
                     budget.read_ready,
                     budget.receive_bytes,
                     at_eof,
-                    MAX_RESPONSE_ADVANCES,
+                    MAX_RESPONSE_ADVANCES
+                    if exchange.consume is None
+                    else MAX_STREAM_RESPONSE_ADVANCES,
                     budget.cancellation_requested,
                 ),
+                consume=consume if exchange.consume is not None else None,
             )
             budget.read_ready()
             outcome = "observed"
@@ -854,6 +908,7 @@ class GeminiBatchAdapter:
         provider_sha256: str | None = None,
         before: Callable[[], None] | None = None,
         verify: Callable[[bytes], object] | None = None,
+        consume: Callable[[bytes], None] | None = None,
     ) -> bytes:
         if not (_JOB_NAME if stage == "job" else _FILE_NAME).fullmatch(name):
             raise IntegrityError("Gemini Batch read differs from its named route")
@@ -862,6 +917,12 @@ class GeminiBatchAdapter:
             raise IntegrityError("Gemini Batch media requires a bound File size")
         if provider_sha256 is not None and not developer_media:
             raise IntegrityError("Gemini Batch checksum requires Developer media")
+        if consume is not None and (
+            not developer_media
+            or self.max_source_bytes != GEMINI_STREAM_RESULT_FILE_BYTES
+            or verify is not None
+        ):
+            raise IntegrityError("Gemini Batch stream differs from its sealed route")
         suffix = ":download?alt=media" if stage == "media" else ""
         prefix = "/download/v1beta/" if developer_media else "/v1beta/"
         url = f"{self._origin}{prefix}{name}{suffix}"
@@ -891,6 +952,7 @@ class GeminiBatchAdapter:
                 provider_sha256=provider_sha256,
                 before=before,
                 eof=eof,
+                consume=consume,
             ),
             fetch,
         )

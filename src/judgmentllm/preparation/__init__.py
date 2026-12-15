@@ -100,6 +100,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV16,
     ExecutableRunManifestV17,
     ExecutableRunManifestV18,
+    ExecutableRunManifestV19,
     ExemplarCommitment,
     FrozenSnapshotAuthorization,
     NativeBatchManifest,
@@ -166,6 +167,7 @@ def _manifest(
     gemini_batch: GeminiBatchContextV1 | None = None,
     gemini_direct_envelope: bool = False,
     gemini_expanded_result_file: bool = False,
+    gemini_stream_result_file: bool = False,
     staged_batch_partition: bool = False,
 ) -> ExecutableManifest:
     assert not isinstance(spec, RunSpecV4)
@@ -279,7 +281,9 @@ def _manifest(
         from judgmentllm.gemini_batch_transport import is_native_comparative
 
         gemini_manifest_type = (
-            ExecutableRunManifestV18
+            ExecutableRunManifestV19
+            if gemini_stream_result_file
+            else ExecutableRunManifestV18
             if gemini_expanded_result_file
             else ExecutableRunManifestV17
             if gemini_direct_envelope
@@ -294,7 +298,11 @@ def _manifest(
             batch_member_count=0,
             batch_index_sha256="0" * 64,
         )
-        if gemini_direct_envelope or gemini_expanded_result_file:
+        if gemini_stream_result_file:
+            from judgmentllm.batch_models import GEMINI_STREAM_RESULT_FILE_BYTES
+
+            manifest_data["max_result_file_bytes"] = GEMINI_STREAM_RESULT_FILE_BYTES
+        elif gemini_direct_envelope or gemini_expanded_result_file:
             from judgmentllm.batch_models import GEMINI_DIRECT_RESULT_FILE_BYTES
 
             manifest_data["max_result_file_bytes"] = GEMINI_DIRECT_RESULT_FILE_BYTES
@@ -450,6 +458,7 @@ def prepare_run(
     _gemini_execution: bool = False,
     _gemini_direct_envelope: bool = False,
     _gemini_expanded_result_file: bool = False,
+    _gemini_stream_result_file: bool = False,
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
     | None = None,
 ) -> PreparedRun:
@@ -468,14 +477,18 @@ def prepare_run(
         raise PreparationError(
             "The Gemini direct fixture requires Batch execution preparation"
         )
-    if _gemini_expanded_result_file and (
-        not _gemini_execution or _gemini_direct_envelope
+    configured_file = _gemini_expanded_result_file or _gemini_stream_result_file
+    if configured_file and (
+        not _gemini_execution
+        or _gemini_direct_envelope
+        or _gemini_expanded_result_file
+        and _gemini_stream_result_file
     ):
         raise PreparationError(
             "The expanded Gemini File requires configured Batch preparation"
         )
     if isinstance(spec_or_path, RunSpecV4):
-        if _gemini_expanded_result_file:
+        if configured_file:
             raise PreparationError(
                 "The expanded Gemini File requires native JSON Schema Batch"
             )
@@ -562,7 +575,7 @@ def prepare_run(
             gemini_batch = (
                 execution_context(spec) if _gemini_execution else batch_context(spec)
             )
-            if _gemini_expanded_result_file and (
+            if configured_file and (
                 not isinstance(spec, RunSpecV3)
                 or spec.prompt.structured_output != "native"
             ):
@@ -738,6 +751,7 @@ def prepare_run(
                 gemini_batch=gemini_batch,
                 gemini_direct_envelope=_gemini_direct_envelope,
                 gemini_expanded_result_file=_gemini_expanded_result_file,
+                gemini_stream_result_file=_gemini_stream_result_file,
                 staged_batch_partition=_batch_job_targets is not None,
             )
             if _batch_adapter is not None:
@@ -1461,7 +1475,7 @@ def open_original_gemini_batch_run(
             or manifest.batch_shard_count != 1
         ):
             raise PreparationError(
-                "Gemini Batch requires a V16 or V18 preparation with one job"
+                "Gemini Batch requires a V16, V18 or V19 preparation with one job"
             )
         if manifest.configuration_location != str(config):
             raise PreparationError(

@@ -12,6 +12,7 @@ from math import isfinite
 from typing import Literal, cast
 
 from judgmentllm import gemini_types
+from judgmentllm.batch_models import GEMINI_STREAM_RESULT_FILE_BYTES
 from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.providers.google_response import contains_credential
 
@@ -416,9 +417,11 @@ async def read_named_result(
             raise asyncio.CancelledError from None
 
 
-def unambiguous_result_key(raw: bytes) -> str | None:
+def unambiguous_result_key(
+    raw: bytes, *, record_limit: int = MEDIA_LIMIT
+) -> str | None:
     """Read the top-level key for conflict detection, without parsing payloads."""
-    if not 0 < len(raw) <= MEDIA_LIMIT:
+    if not 0 < len(raw) <= record_limit:
         return None
     text = raw.decode("utf-8", errors="surrogateescape")
     tokens = (token[0] for token in _ROW_TOKEN.finditer(text))
@@ -469,12 +472,12 @@ def unambiguous_result_key(raw: bytes) -> str | None:
 
 
 def project_result_row(
-    raw: bytes, *, expected_keys: Set[str]
+    raw: bytes, *, expected_keys: Set[str], record_limit: int = MEDIA_LIMIT
 ) -> tuple[str, dict[str, object]]:
     """Project one delimiter-free fixture row without assigning an outcome."""
     if (
         type(raw) is not bytes
-        or not 0 < len(raw) <= MEDIA_LIMIT
+        or not 0 < len(raw) <= record_limit
         or b"\r" in raw
         or b"\n" in raw
     ):
@@ -800,6 +803,7 @@ async def read_body(
     expected_size: int | None = None,
     deadline_owned_by_caller: bool = False,
     control: ControlledRead | None = None,
+    consume: Callable[[bytes], None] | None = None,
 ) -> bytes:
     """Read a fixture response before passing bytes to the SDK.
 
@@ -823,7 +827,9 @@ async def read_body(
             response.is_stream_consumed
             or response.is_closed
             or not isfinite(deadline)
-            or not 0 < byte_limit <= CONTROL_LIMIT
+            or not 0
+            < byte_limit
+            <= (CONTROL_LIMIT if consume is None else GEMINI_STREAM_RESULT_FILE_BYTES)
             or (
                 expected_size is not None
                 and (
@@ -853,6 +859,7 @@ async def read_body(
             # HTTPX drops empty chunks in aiter_raw. Count raw advances, including EOF.
             chunks = aiter(stream)
             body = bytearray()
+            received = 0
             for _ in range(MAX_READS if control is None else control.max_reads):
                 if loop.time() >= deadline:
                     raise TimeoutError
@@ -865,7 +872,7 @@ async def read_body(
                         control.settle()
                     if loop.time() >= deadline:
                         raise TimeoutError from None
-                    if length is not None and len(body) != length:
+                    if length is not None and received != length:
                         raise BatchWireError(
                             "Gemini Batch response ended before its length"
                         ) from None
@@ -879,11 +886,15 @@ async def read_body(
                 if control is not None:
                     control.receive(len(chunk))
                     control.settle()
-                if len(chunk) > cap - len(body):
+                if len(chunk) > cap - received:
                     raise BatchWireError(
                         "Gemini Batch response exceeds its admitted length"
                     )
-                body.extend(chunk)
+                received += len(chunk)
+                if consume is None:
+                    body.extend(chunk)
+                else:
+                    consume(chunk)
             raise BatchWireError("Gemini Batch response exceeds the read limit")
     except BatchWireError:
         raise
