@@ -78,6 +78,7 @@ from judgmentllm.persistence.repository import (
     run_directory_path,
     verification_scratch_directory,
 )
+from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
@@ -1926,23 +1927,6 @@ def inspect_openai_batch_retry(
             preserve_files=True,
             scratch_directory=scratch,
         )
-    with (
-        _errors(identifier, root),
-        ReadOnlyRepository(
-            root, preserve_files=True, scratch_directory=scratch
-        ) as repository,
-    ):
-        manifest = _load_manifest(
-            repository, identifier, unsealed=False, registered_manifest=True
-        )
-        if (
-            isinstance(manifest, ExecutableRunManifestV13)
-            and manifest.ordinary_partition is not None
-        ):
-            raise LifecycleError(
-                "unsupported_capability",
-                "Retry requires an ordinary single-job OpenAI Responses Batch run",
-            )
     with _errors(identifier, root):
         return select_openai_batch_retry_candidates(
             root,
@@ -1975,6 +1959,7 @@ async def aretry_openai_batch(
         retry_command,
         retry_counts,
     )
+    from judgmentllm.execution._openai_original_waves import prepare_wave_retry
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.openai_batch_transport import require_sdk
     from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
@@ -1990,14 +1975,17 @@ async def aretry_openai_batch(
         if not (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.batch_context.endpoint == "responses"
-            and manifest.batch_shard_count == 1
+            and (
+                manifest.batch_shard_count == 1
+                or manifest.ordinary_partition is not None
+            )
             and not manifest.staged_partition
             and manifest.cache_policy_version != 3
             and not has_study_approval(repository, identifier)
         ):
             raise LifecycleError(
                 "unsupported_capability",
-                "Retry requires an ordinary single-job OpenAI Responses Batch run",
+                "Retry requires an ordinary OpenAI Responses Batch run",
             )
         direct = ordinary_direct_scope(repository, manifest, spec, polling=False)
         if not direct and not manifest.native_comparative:
@@ -2017,23 +2005,32 @@ async def aretry_openai_batch(
             raise IntegrityError("OpenAI Batch retry source manifest changed")
         create = None
         try:
-            original = await control_ordinary_responses(
-                session,
-                submitting=False,
-                spec=spec,
-                use_frozen_snapshot=False,
-                limits=None,
-                direct=direct,
-                retrying=True,
-            )
-            if original is None:
-                raise LifecycleError(
-                    "validation",
-                    "OpenAI Batch retry requires the original accepted create receipt",
+            require_capacity = None
+            if manifest.ordinary_partition is not None:
+                require_capacity = prepare_wave_retry(
+                    session,
+                    stable_id("native-batch-retry-shard", identifier, command.retry_id),
                 )
+            else:
+                original = await control_ordinary_responses(
+                    session,
+                    submitting=False,
+                    spec=spec,
+                    use_frozen_snapshot=False,
+                    limits=None,
+                    direct=direct,
+                    retrying=True,
+                )
+                if original is None:
+                    raise LifecycleError(
+                        "validation",
+                        "OpenAI Batch retry requires the original accepted create receipt",
+                    )
             if session.prepared is None:
                 session.open_sources(spec, False)
-            plan, create = await dispatch_retry(session, command, scratch)
+            plan, create = await dispatch_retry(
+                session, command, scratch, require_capacity=require_capacity
+            )
         except (BudgetExhausted, TimeoutError, OSError, BatchEvidenceWithheld):
             if budget.external_cancelled():
                 raise asyncio.CancelledError from None

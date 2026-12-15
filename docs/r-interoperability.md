@@ -1137,7 +1137,13 @@ bundle. Use `batch retry --inspect --json` to read eligibility. Keep
 character values. Record one retry ID before invoking the same command with
 `--retry-id` and either repeated `--request-uid` or no selection. On exit
 3, retain the same retry ID, original bundle and selection for reconciliation.
-Exit 2 with `retry_account_unverified` requires the original credential.
+Check `judgmentllm --capabilities` for `openai-responses-wave-retry-v1` before
+dispatching retry for an original wave run. Save the named audit after all
+original jobs settle.
+One retry ID can select eligible requests across original jobs up to the
+run's sealed limits for a single job. Preserve that ID and selection until
+collection settles. Exit 2 with `retry_account_unverified` requires the
+original credential.
 Save the new accepted create receipt separately from the original receipt
 and use ordinary collection on the same run.
 [Installed retry command](cli-spec.md#retry-eligible-openai-responses-batch-failures)

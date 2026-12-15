@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -16,6 +16,7 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
     BatchShardV1,
     OpenAIBatchShardV1,
+    padded_input_tokens,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution.openai_batch_retry import (
@@ -247,6 +248,13 @@ def verify_retry_members(
     return plan
 
 
+def _selection_exceeds_wave() -> LifecycleError:
+    return LifecycleError(
+        "unsupported_capability",
+        "Select fewer request UIDs to fit the retry within one sealed OpenAI Batch job",
+    )
+
+
 def _prepare(
     session: OpenAIBatchSession,
     command: OpenAIBatchRetryCommand,
@@ -263,14 +271,18 @@ def _prepare(
     ).fetchone()
     shard_id = stable_id("native-batch-retry-shard", run_id, command.retry_id)
     originals = {
-        member.request_uid: member
-        for member in members_for(prepared, candidates[0].shard_id)
+        (member.shard_id, member.request_uid): member
+        for shard_id in dict.fromkeys(candidate.shard_id for candidate in candidates)
+        for member in members_for(prepared, shard_id)
     }
+    partition = session.manifest.ordinary_partition
+    if partition is not None and len(candidates) > partition.max_requests:
+        raise _selection_exceeds_wave()
     rows: list[bytes] = []
     members: list[tuple[AttemptRecord, BatchMemberV1, tuple[str, ...]]] = []
     for candidate in candidates:
         session.budget.remaining()
-        original = originals[candidate.request_uid]
+        original = originals[candidate.shard_id, candidate.request_uid]
         parent = read_reference(
             repository,
             run_id,
@@ -322,6 +334,15 @@ def _prepare(
         or len(members) > context.limits.max_members
     ):
         raise IntegrityError("OpenAI Batch retry exceeds the saved job limits")
+    if partition is not None and (
+        len(body) > partition.max_input_bytes
+        or (
+            partition.queue_budget is not None
+            and sum(padded_input_tokens(len(row)) for row in rows)
+            > partition.queue_budget
+        )
+    ):
+        raise _selection_exceeds_wave()
     source = (
         prepared.store.put(body, media)
         if session.manifest.capture == "full"
@@ -454,14 +475,17 @@ def _eligibility(
     return selection, candidates
 
 
-def _journal(
-    session: OpenAIBatchSession, plan: RetryPlan
+def retry_journal(
+    repository: Repository, plan: RetryPlan, *, through_event: int | None = None
 ) -> list[BatchOperationIntentV1]:
     """Load only the two sequence-one identities permitted for the retry shard."""
-    rows = session.repository.connection.execute(
-        "SELECT record_json,intent_sha256 FROM batch_operations "
-        "WHERE run_id=? AND shard_id=? ORDER BY rowid LIMIT 3",
-        (session.run_id, plan.shard.shard_id),
+    rows = repository.connection.execute(
+        "SELECT record_json,intent_sha256 FROM batch_operations o "
+        "WHERE run_id=? AND shard_id=? AND (? IS NULL OR EXISTS ("
+        "SELECT 1 FROM events e WHERE e.run_id=o.run_id AND e.kind='artifact_registered' "
+        "AND e.entity_kind='artifact' AND e.entity_id=o.intent_sha256 AND e.event_seq<=?)) "
+        "ORDER BY rowid LIMIT 3",
+        (plan.run_id, plan.shard.shard_id, through_event, through_event),
     ).fetchall()
     if len(rows) > 2:
         raise IntegrityError("OpenAI Batch retry has conflicting operation intents")
@@ -469,7 +493,7 @@ def _journal(
     for offset, intent in enumerate(intents):
         logical = semantic_digest(
             "batch-logical-operation-v1",
-            [session.run_id, plan.shard.shard_id, intent.kind, intent.remote_id],
+            [plan.run_id, plan.shard.shard_id, intent.kind, intent.remote_id],
         )
         if (
             intent.kind != ("upload", "create")[offset]
@@ -481,9 +505,9 @@ def _journal(
                 intent.sequence,
             )
             != (
-                session.run_id,
+                plan.run_id,
                 plan.shard.shard_id,
-                session.manifest_sha256,
+                plan.source_manifest_sha256,
                 plan.shard.context.service_id,
                 1,
             )
@@ -491,9 +515,7 @@ def _journal(
             or (intent.logical_id, intent.instance_id)
             != (logical, semantic_digest("batch-operation-instance-v1", [logical, 1]))
             or bytes_digest(canonical_bytes(intent)) != rows[offset][1]
-            or read_registered_metadata(
-                session.repository, session.run_id, rows[offset][1]
-            )
+            or read_registered_metadata(repository, plan.run_id, rows[offset][1])
             != canonical_bytes(intent)
         ):
             raise IntegrityError("OpenAI Batch retry intent differs from its journal")
@@ -541,7 +563,7 @@ def retry_receipt(
 def verify_retry_create(
     session: OpenAIBatchSession, plan: RetryPlan, intent: BatchOperationIntentV1
 ) -> None:
-    intents = _journal(session, plan)
+    intents = retry_journal(session.repository, plan)
     if len(intents) != 2 or intents[1] != intent:
         raise IntegrityError("OpenAI Batch retry lacks its create intent")
     upload = retry_receipt(session, intents[0], projected_required=True)
@@ -606,25 +628,40 @@ async def _recover(
 
 
 async def dispatch_retry(
-    session: OpenAIBatchSession, command: OpenAIBatchRetryCommand, scratch: Path
+    session: OpenAIBatchSession,
+    command: OpenAIBatchRetryCommand,
+    scratch: Path,
+    *,
+    require_capacity: Callable[[], None] | None = None,
 ) -> tuple[RetryPlan, BatchOperationReceiptV1 | None]:
     repository, run_id = session.repository, session.run_id
     plan = read_plan(repository, run_id, command.retry_id)
     if plan is None:
         selection, candidates = _eligibility(session, command, scratch)
+        if require_capacity is not None:
+            require_capacity()
         plan = _prepare(session, command, selection, candidates)
     elif plan.command != command:
         raise LifecycleError(
             "validation", "OpenAI Batch retry ID is bound to a different selection"
         )
-    authorized = plan
+    from judgmentllm.execution.native_batch import members_for_manifest
+
+    authorized = verify_retry_members(
+        repository,
+        session.manifest,
+        plan.shard,
+        tuple(members_for_manifest(repository, run_id, plan.shard.shard_id)),
+    )
 
     def guard() -> None:
         if read_plan(repository, run_id, command.retry_id) != authorized:
             raise IntegrityError("OpenAI Batch retry authorization changed")
         _eligibility(session, command, scratch, authorized)
+        if require_capacity is not None:
+            require_capacity()
 
-    intents = _journal(session, plan)
+    intents = retry_journal(session.repository, plan)
     if len(intents) == 2:
         verify_retry_create(session, plan, intents[1])
         return plan, await _recover(session, intents[1])

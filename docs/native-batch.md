@@ -221,9 +221,9 @@ upload receipt can support the create against the original input file when
 the journal proves that create is unsent. Unknown acceptance holds its slot
 across invocations.
 
-Multi-job scientific retries and the single-job settled-cut publication are
-outside this scope. Use a named V2 provenance audit for the selected partial
-or final cut. The [installed CLI fixtures](../tests/test_openai_original_waves_cli.py)
+Use a named V2 provenance audit for a partial or final wave cut. Once all
+original waves are settled, use the explicit Responses retry workflow to
+submit eligible failures in the same run. The [installed CLI fixtures](../tests/test_openai_original_waves_cli.py)
 use reduced limits and an independent synthetic forwarding ledger.
 
 ### Multi-job development witness and follow-ups
@@ -1499,18 +1499,19 @@ unchanged-request retry basis. Chat Completions and other providers are outside
 this selector's scope.
 
 The selector also backs the credential-free `batch retry --inspect` command.
-Inspection reports what the saved and current evidence establish. Dispatch has
-the additional ordinary sender and single-job requirements below.
+Inspection reports what the saved and current evidence establish. For ordinary
+waves, the named cut must also contain collector-owned EOF for each present
+file of an eligible job.
 
 #### Explicit eligible-failure retry for ordinary Responses Batch
 
 `batch retry` opens one existing ordinary direct rubric or comparative
-Responses V13 run, verifies the original accepted job and the named V2 audit,
+Responses V13 run, verifies the original accepted jobs and the named V2 audit,
 and uses the same configured `OPENAI_API_KEY` through the transport. A
 different or unavailable original credential produces
 `retry_account_unverified`. Key rotation cannot prove continuity for this
 route. Staged, study-approved, explicit-cache, Chat Completions, legacy
-unbound and multi-shard original preparations are outside this scope.
+unbound preparations are outside this scope.
 
 Each distinct retry ID freezes the requested selection in original order. With
 no selection the command takes every currently eligible original physical
@@ -1522,6 +1523,18 @@ transaction registers the retry identity, every attempt and parent receipt
 link, and a single retry input shard. The exact sealed provider request bodies
 are reused with new Batch member keys. Each original request can acquire at
 most one retry attempt through this route.
+
+For an ordinary wave run, all original jobs must be accepted and settled
+before a retry can send. A retry can include failures from several original
+jobs if the selection fits one job within the sealed request, byte and queue
+limits. Select fewer request UIDs if the full selection exceeds those limits.
+An interrupted or uncertain retry holds that slot until the same retry is
+reconciled and collected. A subsequent retry can select other eligible
+original requests after the previous retry has verified terminal results.
+Plain collection reads accepted retry jobs using their own receipts alongside
+the original jobs. The `original_jobs` field continues to report the sealed
+original jobs, and the combined audit includes each registered retry job
+visible at its cut.
 
 An interruption leaves the original retry identity recoverable. Reissue the
 same selection, audit bundle and retry ID. The executor projects an exact
@@ -1866,8 +1879,9 @@ supply the original RunSpec for receipt-backed refresh.
 An accepted receipt saved before projection can be recovered
 locally by repeating submit, even with credentials absent. Lost acceptance
 without a retained create receipt remains partial across processes. An
-upload alone cannot authorize create after interruption. Cancel and
-scientific retry are disabled for the ordinary route. Study approvals and
+upload alone cannot authorize create after interruption. Scientific retry
+uses the [explicit eligible-failure command](#explicit-eligible-failure-retry-for-ordinary-responses-batch).
+Study approvals and
 their original sealed controls continue to apply to approved study jobs.
 
 Publish a V2 provenance audit for a selected state and reopen it by explicit
@@ -1926,8 +1940,8 @@ prove account equivalence for an earlier or replacement credential. OpenAI
 documents an organization response header for the current request. That header
 carries no project identity and the Batch adapter retains no original account
 binding from it. Project key metadata is a separate Admin API operation. The
-public backend leaves scientific retry uploads disabled, including for
-previously prepared retry shards. Existing receipts retain their recovery semantics.
+explicit retry command requires a verified ordinary sender and the original
+credential. Study approvals authorize only the original study job.
 [Retrieve batch](https://developers.openai.com/api/reference/python/resources/batches/methods/retrieve) ·
 [Response headers](https://developers.openai.com/api/reference/overview/#debugging-requests) ·
 [Project key metadata](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/projects/subresources/api_keys/methods/retrieve/)

@@ -1550,8 +1550,8 @@ before it could be projected. `collect --wait` works with an already projected
 job. An earlier upload alone cannot authorize a new create. Each new sealed
 remote request requires current approval, including reads during collection.
 
-The public backend rejects OpenAI Batch scientific retry, including for
-historical generic runs. The approval allows only the original study job.
+The approval allows only the original study job. The explicit OpenAI Batch
+retry command requires a verified ordinary sender.
 Existing accepted receipts can still be recovered through the ordinary controls
 or the original sealed controls where applicable. [Admission and account evidence](native-batch.md#openai-responses-study-approval)
 
@@ -1867,9 +1867,10 @@ result cuts with `results provenance --bundle-id`.
 
 ## Retry eligible OpenAI Responses Batch failures
 
-Collect the original ordinary single-job Responses run to a settled cut and
-save the bundle ID from `results provenance`. Inspect or explicitly retry
-using the same store and run ID.
+Collect the original ordinary Responses run and save the bundle ID from
+`results provenance` once all original jobs have settled. Inspect or
+explicitly retry using the same store and run ID. The CLI advertises wave
+retry support as `openai-responses-wave-retry-v1` in `--capabilities`.
 
 ```console
 judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --inspect --json
@@ -1881,7 +1882,11 @@ Inspection returns `data.requests` with stable original request, attempt,
 member and task identities and per-request reasons. `verified_expiration`
 identifies an eligible physical request. Dispatch rechecks eligibility against
 the audit and current local evidence. Repeat `--request-uid` for a subset,
-or omit it to select every eligible request. Use the original credential.
+or omit it to select every eligible request. For original wave runs, the
+selection can span jobs and must fit within one job under the run's sealed
+limits. Select fewer request UIDs if the command reports that the selection
+is too large. Reconcile and collect an existing retry before submitting a
+different selection in that wave run. Use the original credential.
 Supply `--config` with the original settings when needed to reopen a
 minimal-capture run. Optional `--progress-jsonl` emits up to two redacted
 progress records on stderr. The version-1 envelope remains one line on stdout.
