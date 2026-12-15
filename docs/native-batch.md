@@ -1542,10 +1542,12 @@ retained receipt or reconciles the same journaled operation using OpenAI's
 screened upload and create lookups. A matching upload requires the authorized
 file bytes. A matching create requires the exact job metadata, input and
 retrieval. An inconclusive lookup leaves the operation unresolved. The
-executor will never repeat an existing POST intent. A later create can proceed
-after accepted upload recovery if the selection is still eligible and the
-run remains open to sending. A different retry ID cannot claim an already
-registered request.
+executor will never repeat an existing POST intent. Retained evidence of an
+attempted upload or create blocks another send even when its journal row is
+missing. The retry keeps its slot in an ordinary wave run. A later create
+can proceed after accepted upload recovery if the selection is still eligible
+and the run remains open to sending. A different retry ID cannot claim an
+already registered request.
 
 Use ordinary `batch collect` or `batch resume` once the retry create is
 accepted. These controls use the original credential and the receipts for

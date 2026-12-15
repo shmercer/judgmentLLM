@@ -1042,6 +1042,122 @@ def test_installed_original_waves_retry_rubric(tmp_path: Path, overflow: bool) -
     exercise_wave_retry(tmp_path, comparative=False, overflow=overflow)
 
 
+@pytest.mark.parametrize("kind", ["upload", "create"])
+def test_incomplete_retry_journal_holds_original_wave_run(
+    tmp_path: Path, kind: str
+) -> None:
+    saved, service, invoke, original, failed = prepare_expired_waves(
+        tmp_path, comparative=False
+    )
+    parents = {
+        row["preparation"]["member_key"]: row["preparation"]["request_uid"]
+        for row in records(companion(original, "members.jsonl"))
+    }
+    selected, other = (parents[key] for key in failed)
+    retry_id = "interrupted"
+    retry_shard = stable_id("native-batch-retry-shard", "001", retry_id)
+    args = ("retry", *saved, "--bundle-id", original["manifest"]["bundle_id"])
+    retry = (*args, "--retry-id", retry_id, "--request-uid", selected)
+    if kind == "upload":
+        # The service accepted the upload. The receipt survived before projection.
+        invoke(*retry, cut="after_batch_operation_receipt", exit_code=77)
+    else:
+        key = semantic_digest(
+            "batch-member-key-v1",
+            ["001", selected, stable_id("attempt", "001", selected, 2)],
+        )
+        with service.connect() as db:
+            db.execute(
+                "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+                (key, failed[0]),
+            )
+        service.set("initial_status", "completed")
+        service.set("lose_create_ack", True)
+        assert invoke(*retry, exit_code=3)["retry_shard_id"] == retry_shard
+        service.set("lose_create_ack", False)
+    before = posts(service)
+    assert before == POSTS * 2 + (POSTS[:1] if kind == "upload" else POSTS)
+
+    store = Path(saved[-1])
+    run = run_directory_path(store, "001")
+    db_path = store / "registry.sqlite3"
+    with corrupt_synthetic_registry(
+        db_path,
+        "batch_operations_immutable_delete",
+        "submissions_no_delete",
+        "events_no_delete",
+        "artifacts_no_delete",
+    ) as db:
+        instance, digest = db.execute(
+            "SELECT instance_id,intent_sha256 FROM batch_operations WHERE shard_id=? AND kind=?",
+            (retry_shard, kind),
+        ).fetchone()
+        db.execute("DELETE FROM batch_operations WHERE instance_id=?", (instance,))
+        db.execute("DELETE FROM submissions WHERE submission_id=?", (instance,))
+        db.execute(
+            "DELETE FROM events WHERE entity_kind='submission' AND entity_id=?",
+            (instance,),
+        )
+        db.execute(
+            "DELETE FROM events WHERE entity_kind='artifact' AND entity_id=?", (digest,)
+        )
+        db.execute("DELETE FROM artifacts WHERE sha256=?", (digest,))
+        intent_path = run / "objects" / digest[:2] / digest
+        receipt_path = run / "batch" / "operations" / f"{instance}.json"
+        if kind == "upload":
+            intent_path.unlink()
+            assert receipt_path.is_file()
+        else:
+            assert intent_path.is_file() and not receipt_path.exists()
+
+    try:
+        invoke(*retry, exit_code=1, error_category="execution")
+        invoke("collect", *saved, "--wait", exit_code=3)
+        invoke(
+            *args,
+            "--retry-id",
+            "replacement",
+            "--request-uid",
+            other,
+            exit_code=2,
+            error_category="validation",
+            error_message="Reconcile and collect the existing OpenAI Batch retry before starting another",
+        )
+    finally:
+        assert posts(service) == before
+    with ReadOnlyRepository(store) as repository:
+        assert repository.summary("001").attempts == 5
+        assert [
+            row[0]
+            for row in repository.connection.execute(
+                "SELECT operation_id FROM retry_operations WHERE run_id='001'"
+            )
+        ] == [retry_id]
+        assert (
+            repository.connection.execute(
+                "SELECT remote_id FROM batches WHERE batch_uid=?", (retry_shard,)
+            ).fetchone()[0]
+            is None
+        )
+        assert [
+            row[0]
+            for row in repository.connection.execute(
+                "SELECT kind FROM batch_operations WHERE shard_id=?", (retry_shard,)
+            )
+        ] == ([] if kind == "upload" else ["upload"])
+    assert (
+        cli(
+            tmp_path,
+            "results",
+            "provenance",
+            *saved,
+            "--bundle-id",
+            original["manifest"]["bundle_id"],
+        )
+        == original
+    )
+
+
 @pytest.mark.parametrize("boundary", ["cancel_all", "dispute"])
 def test_original_wave_retry_rechecks_evidence_under_ownership(
     tmp_path: Path, boundary: str

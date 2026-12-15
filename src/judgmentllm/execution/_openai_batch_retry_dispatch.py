@@ -19,6 +19,7 @@ from judgmentllm.batch_models import (
     padded_input_tokens,
 )
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._openai_batch_wave import _untouched
 from judgmentllm.execution.openai_batch_retry import (
     OpenAIBatchRetryRequest,
     OpenAIBatchRetrySelection,
@@ -671,10 +672,14 @@ async def dispatch_retry(
         uploaded = await _recover(session, intents[0])
     else:
         payload = session.shard_payload(plan.shard)
+        if not _untouched(session, plan.shard):
+            raise IntegrityError("OpenAI Batch cannot prove the retry upload is unsent")
         uploaded = await session.mutate(plan.shard, "upload", payload)
     if uploaded is None:
         return plan, None
     guard()
+    if not _untouched(session, plan.shard, uploaded=uploaded):
+        raise IntegrityError("OpenAI Batch cannot prove the retry create is unsent")
     created = await session.mutate(
         plan.shard,
         "create",

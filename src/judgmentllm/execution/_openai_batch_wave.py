@@ -139,7 +139,7 @@ def _untouched(
     *,
     uploaded: BatchOperationReceiptV1 | None = None,
 ) -> bool:
-    """Check the next original operation, including evidence outside its SQL row."""
+    """Check the next operation, including evidence outside its SQL row."""
     repository, run_id = session.repository, session.run_id
     kind = "upload" if uploaded is None else "create"
     remote_id = None if uploaded is None else uploaded.remote_id
@@ -186,7 +186,7 @@ def _untouched(
             session.adapter.create_payload(session.manifest_sha256, shard, uploaded)
         )
     )
-    # The original intent is deterministic for each recorded owner. Check
+    # The intent is deterministic for each recorded owner. Check
     # retained forms even if the operation table has lost its row.
     for (owner_token,) in repository.connection.execute(
         "SELECT owner_token FROM events WHERE run_id=? AND entity_kind='run' "
@@ -225,7 +225,7 @@ def _untouched(
     ).fetchone():
         return False
     if session.store.reference_path(session.receipt_reference(instance)).exists():
-        raise IntegrityError("OpenAI Batch follow-up has a receipt without its intent")
+        raise IntegrityError("OpenAI Batch has a receipt without its operation intent")
     return True
 
 
