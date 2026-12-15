@@ -750,7 +750,8 @@ async def test_original_wave_wait_reports_progress_and_preserves_accepted_work(
 
     monkeypatch.setattr(_openai_original_waves, "_resolve_credentials", credentials)
     events: list[BatchProgressEventV1] = []
-    with batch_clock(monkeypatch) as clock:
+    # Keep the split virtual sleeps exact across the 24-hour wait.
+    with batch_clock(monkeypatch, origin=2400.0) as clock:
 
         async def idle(seconds: float) -> None:
             with ReadOnlyRepository(store) as repo:
