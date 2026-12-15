@@ -1,0 +1,674 @@
+"""Explicit retries of verified expirations in an ordinary Messages Batch."""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Literal, TypeVar
+
+from pydantic import Field
+
+from judgmentllm.anthropic_batch_transport import (
+    ORDINARY_MAX_INPUT_BYTES,
+    batch_source_id,
+)
+from judgmentllm.batch_models import (
+    ANTHROPIC_BATCH_ADMISSION_PREFIX,
+    AnthropicBatchAdmissionV1,
+    AnthropicBatchCreateIdentityV1,
+    AnthropicBatchReadyV1,
+    AnthropicBatchShardV1,
+    BatchCursorV1,
+    BatchMemberV1,
+    BatchRunStatusV1,
+)
+from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._anthropic_batch_retry_evidence import _original_receipt  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.execution.anthropic_batch import (
+    AnthropicBatchSession,
+    ordinary_batch_scope,
+    read_ordinary_create_proof,
+)
+from judgmentllm.execution.batch_exports import (
+    AnthropicBatchJobProvenanceV1,
+    AnthropicBatchMemberProvenanceV1,
+    BatchAuditReportV3,
+    audit_lines,
+    export_batch_audit,
+)
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.models import ID
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import (
+    SHA256,
+    AttemptRecord,
+    IntegrityError,
+    RetryAuthorization,
+    utc_now,
+)
+from judgmentllm.persistence.native_batch import (
+    latest,
+    put,
+    read_registered_metadata,
+    register,
+    stopped,
+)
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.planning import stable_id
+from judgmentllm.preparation.batch import (
+    encode_row,
+    frame_shard,
+    members_for,
+    reconstruct,
+)
+from judgmentllm.preparation.manifest import ExecutableRunManifestV14
+
+RETRY_SENDER_REFERENCE = "batch/ordinary-anthropic-retry-sender.json"
+RETRY_CREATE_REFERENCE = "batch/ordinary-anthropic-retry-create.json"
+
+
+class AnthropicBatchRetryRequestV1(EvidenceModel):
+    request_uid: ID
+    task_ids: tuple[ID, ...]
+    original_attempt_id: ID
+    member_key: SHA256
+    reason: Literal[
+        "verified_expiration",
+        "successful",
+        "other_provider_outcome",
+        "missing_member_evidence",
+        "original_source_unverified",
+        "retry_slot_used",
+    ]
+
+
+class AnthropicBatchRetrySelectionV1(EvidenceModel):
+    run_id: ID
+    bundle_id: SHA256
+    audit_manifest_sha256: SHA256
+    source_manifest_sha256: SHA256
+    create_proof_sha256: SHA256
+    requests: tuple[AnthropicBatchRetryRequestV1, ...]
+
+
+class AnthropicBatchRetryStatusV1(BatchRunStatusV1):
+    retry_id: ID
+    bundle_id: SHA256
+    audit_manifest_sha256: SHA256
+    retry_shard_id: ID
+    eligible_requests: int
+    selected_requests: int
+    retried_requests: int
+    successful_requests: int
+    remaining_failed_requests: int
+
+
+class RetryCommand(EvidenceModel):
+    retry_id: ID
+    bundle_id: SHA256
+    request_uids: tuple[ID, ...] | None
+    create_proof_sha256: SHA256 | None
+
+
+class RetryPlan(EvidenceModel):
+    record_type: Literal["anthropic_batch_retry_v1"] = "anthropic_batch_retry_v1"
+    command: RetryCommand
+    original: AnthropicBatchCreateIdentityV1
+    audit_manifest_sha256: SHA256
+    eligible_requests: int = Field(gt=0)
+    request_uids: tuple[ID, ...] = Field(min_length=1)
+    shard: AnthropicBatchShardV1
+
+
+def _requested_uids(request_uids: Sequence[str] | None) -> tuple[str, ...] | None:
+    if request_uids is None:
+        return None
+    if (
+        isinstance(request_uids, str)
+        or not request_uids
+        or len(set(request_uids)) != len(request_uids)
+    ):
+        raise ValueError("Select distinct original Batch request UIDs")
+    return tuple(sorted(request_uids))
+
+
+def read_plan(
+    repository: Repository, run_id: str, *, through_event: int | None = None
+) -> RetryPlan | None:
+    rows = repository.connection.execute(
+        "SELECT r.operation_id,r.selector_sha256,r.allow_completed FROM retry_operations r WHERE r.run_id=? AND EXISTS (SELECT 1 FROM artifacts a WHERE a.run_id=r.run_id AND a.sha256=r.selector_sha256) LIMIT 2",
+        (run_id,),
+    ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise IntegrityError("Anthropic Batch has conflicting retry registrations")
+    retry_id, digest, allow_completed = rows[0]
+    plan = RetryPlan.model_validate_json(
+        read_registered_metadata(repository, run_id, digest)
+    )
+    if (
+        allow_completed
+        or bytes_digest(canonical_bytes(plan)) != digest
+        or plan.command.retry_id != retry_id
+        or plan.original.run_id != run_id
+        or plan.shard.run_id != run_id
+        or plan.shard.shard_id
+        != stable_id("native-batch-retry-shard", run_id, retry_id)
+        or plan.shard.ordinal != 1
+    ):
+        raise IntegrityError("Anthropic Batch retry differs from its registration")
+    if (
+        through_event is not None
+        and repository.connection.execute(
+            "WITH expected(digest) AS (SELECT ? UNION ALL SELECT ? UNION ALL "
+            "SELECT receipt_sha256 FROM batch_prepared_members WHERE run_id=? AND shard_id=?) "
+            "SELECT 1 FROM expected WHERE NOT EXISTS ("
+            "SELECT 1 FROM events WHERE run_id=? AND entity_kind='artifact' "
+            "AND kind='artifact_registered' AND entity_id=expected.digest AND event_seq<=?) LIMIT 1",
+            (
+                digest,
+                bytes_digest(canonical_bytes(plan.shard)),
+                run_id,
+                plan.shard.shard_id,
+                run_id,
+                through_event,
+            ),
+        ).fetchone()
+    ):
+        raise IntegrityError(
+            "Anthropic Batch retry membership was unavailable at the cut"
+        )
+    return plan
+
+
+_Record = TypeVar("_Record", bound=EvidenceModel)
+
+
+def _audit_rows(
+    artifacts: ArtifactStore,
+    report: BatchAuditReportV3,
+    name: str,
+    model: type[_Record],
+) -> Iterator[_Record]:
+    file = next(file for file in report.manifest.files if file.name == name + ".jsonl")
+    if file.artifact.relative_path is None:
+        raise IntegrityError("Anthropic Batch retry requires a retained audit")
+    for row in audit_lines(artifacts.reference_path(file.artifact.relative_path), file):
+        yield model.model_validate_json(row)
+
+
+def _settled_source(
+    repository: Repository,
+    proof: AnthropicBatchCreateIdentityV1,
+    report: BatchAuditReportV3,
+    members: tuple[AnthropicBatchMemberProvenanceV1, ...],
+) -> str | None:
+    run_id, submission_id = proof.run_id, proof.submission_id
+    source = batch_source_id(
+        proof.source_manifest_sha256, proof.shard_id, submission_id
+    )
+    ready_entity = "anthropic-ready:" + submission_id
+    ready = latest(
+        repository,
+        run_id,
+        "cursor",
+        ready_entity,
+        AnthropicBatchReadyV1,
+        require_retained=True,
+        bounded_reads=True,
+    )
+    cursor = latest(
+        repository,
+        run_id,
+        "cursor",
+        source,
+        BatchCursorV1,
+        require_retained=True,
+        bounded_reads=True,
+    )
+    admission = latest(
+        repository,
+        run_id,
+        "cursor",
+        ANTHROPIC_BATCH_ADMISSION_PREFIX + source,
+        AnthropicBatchAdmissionV1,
+        require_retained=True,
+        bounded_reads=True,
+    )
+    receipts = tuple(
+        member.evidence for member in members if member.evidence is not None
+    )
+    if (
+        ready is None
+        or ready.status.provider_state != "ended"
+        or ready.status.state != "completed"
+        or ready.status.cancel_initiated_at is not None
+        or ready.status.counts.processing != 0
+        or ready.status.counts.canceled != 0
+        or cursor is None
+        or not cursor.exhausted
+        or (cursor.run_id, cursor.submission_id, cursor.source_id)
+        != (run_id, submission_id, source)
+        or stopped(repository, run_id)
+        or (admission is not None and admission.code != "admitted")
+        or len(receipts) != len(members)
+        or sorted(row.source_position for row in receipts)
+        != list(range(cursor.position))
+        or any(
+            row.source_id != source or row.identity.submission_id != submission_id
+            for row in receipts
+        )
+    ):
+        return None
+    counts = Counter(row.provider_result for row in receipts)
+    if any(
+        counts[status] != getattr(ready.status.counts, status)
+        for status in ("succeeded", "errored", "expired")
+    ):
+        return None
+    # Both the pinned terminal association and independent EOF confirmation
+    # must already be in the selected immutable cut.
+    for entity, record in ((ready_entity, ready), (source, cursor)):
+        if not repository.connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? "
+            "AND fact_seq<=? AND receipt_sha256=? AND record_json=?",
+            (
+                run_id,
+                entity,
+                report.manifest.cut.fact_high_water_mark,
+                bytes_digest(canonical_bytes(record)),
+                canonical_bytes(record).decode(),
+            ),
+        ).fetchone():
+            return None
+    if repository.connection.execute(
+        "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='conflict' AND "
+        "(entity_id=? OR entity_id IN (SELECT member_key FROM batch_prepared_members WHERE run_id=? AND shard_id=?)) LIMIT 1",
+        (run_id, submission_id, run_id, proof.shard_id),
+    ).fetchone():
+        return None
+    return source
+
+
+def inspect(
+    repository: ReadOnlyRepository,
+    manifest: ExecutableRunManifestV14,
+    *,
+    root: Path,
+    scratch: Path,
+    bundle_id: str,
+    request_uids: Sequence[str] | None = None,
+    expected_create_proof_sha256: str | None = None,
+    retry_id: str | None = None,
+) -> tuple[AnthropicBatchRetrySelectionV1, AnthropicBatchCreateIdentityV1]:
+    run_id = manifest.run_id
+    if ordinary_batch_scope(manifest) is None:
+        raise LifecycleError(
+            "unsupported_capability",
+            "Retry requires an ordinary single-job Anthropic Messages Batch",
+        )
+    wanted = _requested_uids(request_uids)
+    seal = repository.get_run(run_id).manifest_sha256
+    if seal is None:
+        raise IntegrityError("Anthropic Batch retry lacks its original seal")
+    proof = read_ordinary_create_proof(
+        repository, run_id, seal, expected_create_proof_sha256
+    )
+    if proof.acceptance is None:
+        raise LifecycleError(
+            "validation",
+            "Anthropic Batch retry requires the original committed create proof",
+        )
+    original = proof.acceptance
+    report = export_batch_audit(
+        run_id,
+        root,
+        bundle_id=bundle_id,
+        scratch_directory=scratch,
+        _inspection=repository,
+    )
+    if not isinstance(report, BatchAuditReportV3):
+        raise IntegrityError("Anthropic Batch retry requires a named original audit")
+    artifacts = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
+    jobs = tuple(_audit_rows(artifacts, report, "jobs", AnthropicBatchJobProvenanceV1))
+    if len(jobs) != 1 or (
+        jobs[0].preparation.shard_id,
+        jobs[0].submission_id,
+        jobs[0].remote_id,
+        report.manifest.cut.source_manifest_sha256,
+    ) != (
+        original.shard_id,
+        original.submission_id,
+        original.create_receipt.remote_id,
+        seal,
+    ):
+        raise LifecycleError(
+            "validation", "Anthropic Batch retry requires the original-only audit"
+        )
+    members = tuple(
+        _audit_rows(artifacts, report, "members", AnthropicBatchMemberProvenanceV1)
+    )
+    if len(members) != manifest.batch_member_count:
+        raise IntegrityError(
+            "Anthropic Batch retry audit differs from original membership"
+        )
+    plan = read_plan(repository, run_id)
+    slot_used = plan is not None and plan.command.retry_id != retry_id
+    source = _settled_source(repository, original, report, members)
+    requests: list[AnthropicBatchRetryRequestV1] = []
+    for member in members:
+        prepared, receipt = member.preparation, member.evidence
+        if wanted is not None and prepared.request_uid not in wanted:
+            continue
+        tasks = repository.request_task_ids(run_id, prepared.request_uid)
+        if receipt is None:
+            reason = "missing_member_evidence"
+        elif receipt.provider_result == "succeeded":
+            reason = "successful"
+        elif receipt.provider_result != "expired":
+            reason = "other_provider_outcome"
+        elif slot_used:
+            reason = "retry_slot_used"
+        elif (
+            source is not None
+            and receipt.source_id == source
+            and _verified_expiration(repository, manifest, member, tasks)
+        ):
+            reason = "verified_expiration"
+        else:
+            reason = "original_source_unverified"
+        requests.append(
+            AnthropicBatchRetryRequestV1(
+                request_uid=prepared.request_uid,
+                task_ids=tasks,
+                original_attempt_id=prepared.attempt_id,
+                member_key=prepared.member_key,
+                reason=reason,
+            )
+        )
+    if wanted is not None and len(requests) != len(wanted):
+        raise ValueError(
+            "Retry selection contains a request UID outside the original audit"
+        )
+    return AnthropicBatchRetrySelectionV1(
+        run_id=run_id,
+        bundle_id=bundle_id,
+        source_manifest_sha256=seal,
+        audit_manifest_sha256=bytes_digest(canonical_bytes(report.manifest)),
+        create_proof_sha256=original.sha256,
+        requests=tuple(requests),
+    ), original
+
+
+def _verified_expiration(
+    repository: ReadOnlyRepository,
+    manifest: ExecutableRunManifestV14,
+    member: AnthropicBatchMemberProvenanceV1,
+    tasks: tuple[str, ...],
+) -> bool:
+    run_id = manifest.run_id
+    attempt_id = member.preparation.attempt_id
+    receipt = _original_receipt(
+        repository,
+        manifest,
+        attempt_id=attempt_id,
+        member_key=member.preparation.member_key,
+    )
+    results = repository.get_results_for_attempt(run_id, attempt_id)
+    return (
+        receipt is not None
+        and receipt == member.evidence
+        and receipt.kind == "provider_error"
+        and receipt.original is None
+        and repository.get_attempt(run_id, attempt_id).state == "normalized"
+        and bool(tasks)
+        and len(member.result_ids) == len(tasks)
+        and tuple(row.task_id for row in results) == tasks
+        and all(row.status == "errored" for row in results)
+    )
+
+
+def command(
+    retry_id: str,
+    bundle_id: str,
+    request_uids: Sequence[str] | None,
+    expected: str | None,
+) -> RetryCommand:
+    return RetryCommand(
+        retry_id=retry_id,
+        bundle_id=bundle_id,
+        request_uids=_requested_uids(request_uids),
+        create_proof_sha256=expected,
+    )
+
+
+def prepare(
+    session: AnthropicBatchSession,
+    command: RetryCommand,
+    selection: AnthropicBatchRetrySelectionV1,
+    original: AnthropicBatchCreateIdentityV1,
+) -> RetryPlan:
+    prepared = session.prepared
+    assert prepared is not None
+    repository, run_id, context = (
+        session.repository,
+        session.run_id,
+        session.adapter.context(),
+    )
+    candidates = tuple(
+        row for row in selection.requests if row.reason == "verified_expiration"
+    )
+    selected = tuple(
+        row
+        for row in candidates
+        if command.request_uids is None or row.request_uid in command.request_uids
+    )
+    if not selected or (
+        command.request_uids is not None and len(selected) != len(command.request_uids)
+    ):
+        raise LifecycleError(
+            "validation",
+            "Anthropic Batch retry requires verified expiration for every selected request",
+        )
+    originals = {m.request_uid: m for m in members_for(prepared, original.shard_id)}
+    shard_id = stable_id("native-batch-retry-shard", run_id, command.retry_id)
+    rows: list[bytes] = []
+    members: list[tuple[AttemptRecord, BatchMemberV1, tuple[str, ...]]] = []
+    for position, candidate in enumerate(selected, start=len(originals)):
+        session.budget.remaining()
+        parent = originals[candidate.request_uid]
+        _, wire = reconstruct(prepared, session.adapter, parent)
+        attempt_id = stable_id("attempt", run_id, parent.request_uid, 2)
+        key = semantic_digest(
+            "batch-member-key-v1", [run_id, parent.request_uid, attempt_id]
+        )
+        row = encode_row(key, wire)
+        receipt = repository.connection.execute(
+            "SELECT receipt_sha256 FROM batch_member_receipts WHERE run_id=? AND attempt_id=? AND member_key=?",
+            (run_id, parent.attempt_id, parent.member_key),
+        ).fetchone()
+        if receipt is None:
+            raise IntegrityError(
+                "Anthropic Batch retry lost its original member receipt"
+            )
+        attempt = AttemptRecord(
+            run_id=run_id,
+            attempt_id=attempt_id,
+            request_uid=parent.request_uid,
+            attempt_number=2,
+            authorization_id=command.retry_id,
+            prompt_sha256=parent.prompt.sha256,
+            payload_sha256=parent.payload.sha256,
+            membership_sha256=parent.membership_sha256,
+        )
+        member = parent.model_copy(
+            update=dict(
+                shard_id=shard_id,
+                member_key=key,
+                attempt_id=attempt_id,
+                position=position,
+                row_sha256=bytes_digest(row),
+                row_bytes=len(row),
+                parent_receipt_sha256=receipt[0],
+            )
+        )
+        rows.append(row)
+        members.append((attempt, member, candidate.task_ids))
+    body, media = frame_shard(context, rows)
+    if (
+        len(body) > min(context.limits.max_input_bytes, ORDINARY_MAX_INPUT_BYTES)
+        or len(rows) > context.limits.max_members
+    ):
+        raise IntegrityError("Anthropic Batch retry exceeds the sealed job bounds")
+    source = (
+        prepared.store.put(body, media)
+        if prepared.spec.capture == "full"
+        else prepared.store.hash_only(bytes_digest(body), len(body), media)
+    )
+    shard = AnthropicBatchShardV1(
+        run_id=run_id,
+        shard_id=shard_id,
+        ordinal=1,
+        context=context,
+        input=source,
+        member_count=len(rows),
+        membership_sha256=semantic_digest(
+            "batch-shard-members-v1", [m.member_key for _, m, _ in members]
+        ),
+    )
+    plan = RetryPlan(
+        command=command,
+        original=original,
+        audit_manifest_sha256=selection.audit_manifest_sha256,
+        eligible_requests=len(candidates),
+        request_uids=tuple(m.request_uid for _, m, _ in members),
+        shard=shard,
+    )
+    plan_artifact = put(repository, run_id, plan)
+    shard_artifact = put(repository, run_id, shard)
+    with repository.execution_transaction(run_id, session.token):
+        if stopped(repository, run_id) or read_plan(repository, run_id) is not None:
+            raise IntegrityError("Anthropic Batch retry slot is unavailable")
+        for artifact in (plan_artifact, source, shard_artifact):
+            register(repository, run_id, artifact)
+        repository.authorize_retry(
+            RetryAuthorization(
+                run_id=run_id,
+                operation_id=command.retry_id,
+                allow_completed=False,
+                selector_sha256=plan_artifact.sha256,
+            )
+        )
+        repository.connection.execute(
+            "INSERT INTO batches(run_id,batch_uid,state,provider,mode,membership_sha256,created_at) "
+            "VALUES (?,?,'prepared','anthropic','batch_native',?,?)",
+            (run_id, shard_id, shard.membership_sha256, utc_now()),
+        )
+        repository.connection.execute(
+            "INSERT INTO batch_preparations VALUES (?,?,?,?,?)",
+            (
+                run_id,
+                shard_id,
+                1,
+                shard_artifact.sha256,
+                canonical_bytes(shard).decode(),
+            ),
+        )
+        for offset, (attempt, member, tasks) in enumerate(members):
+            artifact = put(repository, run_id, member)
+            register(repository, run_id, artifact)
+            repository.create_attempt(attempt, tasks)
+            repository.connection.execute(
+                "INSERT INTO batch_members VALUES (?,?,?,?)",
+                (run_id, shard_id, attempt.attempt_id, offset),
+            )
+            repository.connection.execute(
+                "INSERT INTO batch_prepared_members VALUES (?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    shard_id,
+                    member.member_key,
+                    attempt.attempt_id,
+                    member.position,
+                    artifact.sha256,
+                    canonical_bytes(member).decode(),
+                ),
+            )
+    session.checkpoint("after_anthropic_retry_attempts", command.retry_id)
+    return plan
+
+
+def verify_retry_members(
+    repository: Repository,
+    manifest: ExecutableRunManifestV14,
+    shard: AnthropicBatchShardV1,
+    members: tuple[BatchMemberV1, ...],
+) -> None:
+    run_id = manifest.run_id
+    plan = read_plan(repository, run_id)
+    if (
+        plan is None
+        or plan.shard != shard
+        or shard.context != manifest.batch_context
+        or plan.original.source_manifest_sha256
+        != repository.get_run(run_id).manifest_sha256
+        or plan.request_uids != tuple(member.request_uid for member in members)
+        or len(set(plan.request_uids)) != shard.member_count
+        or shard.membership_sha256
+        != semantic_digest("batch-shard-members-v1", [m.member_key for m in members])
+    ):
+        raise IntegrityError(
+            "Anthropic Batch retry shard differs from its registration"
+        )
+    for position, member in enumerate(members, start=manifest.batch_member_count):
+        attempt = repository.get_attempt(run_id, member.attempt_id)
+        parent = repository.get_attempt_for_request(
+            run_id, member.request_uid, attempt_number=1
+        )
+        request = repository.get_request(run_id, member.request_uid)
+        if (
+            parent is None
+            or (attempt.attempt_number, attempt.authorization_id, attempt.request_uid)
+            != (2, plan.command.retry_id, member.request_uid)
+            or attempt.attempt_id != stable_id("attempt", run_id, member.request_uid, 2)
+            or repository.attempt_task_ids(run_id, attempt.attempt_id)
+            != repository.request_task_ids(run_id, member.request_uid)
+            or (member.prompt.sha256, member.payload.sha256, member.membership_sha256)
+            != (parent.prompt_sha256, parent.payload_sha256, parent.membership_sha256)
+            or (member.prompt.sha256, member.payload.sha256, member.membership_sha256)
+            != (
+                attempt.prompt_sha256,
+                attempt.payload_sha256,
+                attempt.membership_sha256,
+            )
+            or member.dependency_sha256 != request.dependency_sha256
+            or (member.run_id, member.shard_id, member.position)
+            != (run_id, shard.shard_id, position)
+            or member.member_key
+            != semantic_digest(
+                "batch-member-key-v1", [run_id, member.request_uid, member.attempt_id]
+            )
+            or not repository.connection.execute(
+                "SELECT 1 FROM batch_member_receipts WHERE run_id=? AND attempt_id=? AND shard_id=? AND receipt_sha256=? "
+                "AND submission_id=?",
+                (
+                    run_id,
+                    parent.attempt_id,
+                    plan.original.shard_id,
+                    member.parent_receipt_sha256,
+                    plan.original.submission_id,
+                ),
+            ).fetchone()
+        ):
+            raise IntegrityError(
+                "Anthropic Batch retry member differs from its original"
+            )

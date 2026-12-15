@@ -32,6 +32,7 @@ from judgmentllm.native_batch import (
     _approve_anthropic_study_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_gemini_keyring_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_openai_study_submit,  # pyright: ignore[reportPrivateUsage]
+    _is_anthropic_retry,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
     export_batch_crosswalk,
@@ -40,10 +41,12 @@ from judgmentllm.native_batch import (
     get_batch_crosswalk,
     get_batch_result_cut,
     get_batch_status,
+    inspect_anthropic_batch_retry,
     inspect_openai_batch_retry,
     poll_batch,
     prepare_batch,
     resume_batch,
+    retry_anthropic_batch,
     retry_openai_batch,
     submit_batch,
 )
@@ -100,12 +103,16 @@ def register_commands(app: typer.Typer) -> None:
         )
 
     @group.command("retry")
-    def retry_openai(
+    def retry_batch(
         run: Annotated[str, typer.Option("--run")],
         store: Annotated[Path, typer.Option("--store")],
         bundle_id: Annotated[
-            str, typer.Option(help="ID of the verified original OpenAI Batch audit.")
+            str, typer.Option(help="ID of the verified original Batch audit.")
         ],
+        expected_create_proof_sha256: Annotated[
+            str | None,
+            typer.Option(help="Verify this saved original Anthropic create proof."),
+        ] = None,
         retry_id: Annotated[
             str | None,
             typer.Option(help="Stable identity to reuse after interruption."),
@@ -118,22 +125,36 @@ def register_commands(app: typer.Typer) -> None:
         progress_jsonl: Annotated[bool, typer.Option("--progress-jsonl")] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Inspect or retry verified expired requests in an ordinary OpenAI Responses Batch run."""
+        """Inspect or retry verified expirations in an ordinary Responses or Messages Batch."""
         if inspect:
             if retry_id is not None or config is not None or progress_jsonl:
                 fail(
                     "validation",
                     "Batch retry inspection takes only the saved run, audit and request UIDs",
                 )
-            perform(
-                lambda: inspect_openai_batch_retry(
+
+            def inspect_retry():
+                if _is_anthropic_retry(run, store, bundle_id):
+                    return inspect_anthropic_batch_retry(
+                        run,
+                        store=store,
+                        bundle_id=bundle_id,
+                        request_uids=request_uid or None,
+                        expected_create_proof_sha256=expected_create_proof_sha256,
+                    )
+                if expected_create_proof_sha256 is not None:
+                    raise LifecycleError(
+                        "validation",
+                        "This retry create proof option requires Anthropic Messages Batch",
+                    )
+                return inspect_openai_batch_retry(
                     run,
                     store=store,
                     bundle_id=bundle_id,
                     request_uids=request_uid or None,
-                ),
-                inspect_on_error=False,
-            )
+                )
+
+            perform(inspect_retry, inspect_on_error=False)
             return
         if retry_id is None:
             fail("validation", "Batch retry dispatch requires --retry-id")
@@ -145,14 +166,31 @@ def register_commands(app: typer.Typer) -> None:
         def dispatch():
             if progress_jsonl:
                 diagnostic("checking", "Checking the saved Batch retry.", progress=True)
-            result = retry_openai_batch(
-                run,
-                store=store,
-                bundle_id=bundle_id,
-                retry_id=retry_id,
-                request_uids=request_uid or None,
-                spec=load_run_spec(config) if config else None,
-            )
+            spec = load_run_spec(config) if config else None
+            if _is_anthropic_retry(run, store, bundle_id):
+                result = retry_anthropic_batch(
+                    run,
+                    store=store,
+                    bundle_id=bundle_id,
+                    retry_id=retry_id,
+                    request_uids=request_uid or None,
+                    spec=spec,
+                    expected_create_proof_sha256=expected_create_proof_sha256,
+                )
+            else:
+                if expected_create_proof_sha256 is not None:
+                    raise LifecycleError(
+                        "validation",
+                        "This retry create proof option requires Anthropic Messages Batch",
+                    )
+                result = retry_openai_batch(
+                    run,
+                    store=store,
+                    bundle_id=bundle_id,
+                    retry_id=retry_id,
+                    request_uids=request_uid or None,
+                    spec=spec,
+                )
             if progress_jsonl:
                 diagnostic(
                     "accepted" if result.create_receipt is not None else "pending",

@@ -32,6 +32,10 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryStatusV1
+from judgmentllm.execution.anthropic_batch_retry import (
+    AnthropicBatchRetrySelectionV1,
+    AnthropicBatchRetryStatusV1,
+)
 from judgmentllm.execution.batch_crosswalk import (
     BatchCrosswalkFileV1,
     BatchResultCutV1,
@@ -1926,6 +1930,189 @@ async def acancel_batch(
     run_id: str | Path, **kwargs: Unpack[BatchContinuationV1]
 ) -> BatchRunStatusV1:
     return await _control("cancel", run_id, **kwargs)
+
+
+def _retry_scope(
+    run_id: str | Path, store: str | Path, bundle_id: str
+) -> tuple[str, Path, Path]:
+    with _errors():
+        _require_sha256(bundle_id, "Batch audit bundle ID")
+        scratch = _batch_verification_scratch(Path(store).resolve())
+        identifier, root = resolve_run_for_inspection(
+            run_id, store, preserve_files=True, scratch_directory=scratch
+        )
+    return identifier, root, scratch
+
+
+def _is_anthropic_retry(  # pyright: ignore[reportUnusedFunction]
+    run_id: str, store: Path, bundle_id: str
+) -> bool:
+    identifier, root, scratch = _retry_scope(run_id, store, bundle_id)
+    with (
+        _errors(identifier, root),
+        ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch
+        ) as repository,
+    ):
+        return isinstance(
+            _load_manifest(repository, identifier, unsealed=False),
+            ExecutableRunManifestV14,
+        )
+
+
+def inspect_anthropic_batch_retry(
+    run_id: str | Path,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    request_uids: Sequence[str] | None = None,
+    expected_create_proof_sha256: str | None = None,
+) -> AnthropicBatchRetrySelectionV1:
+    """Inspect verified original Messages Batch expirations without credentials."""
+    from judgmentllm.execution.anthropic_batch_retry import inspect
+
+    identifier, root, scratch = _retry_scope(run_id, store, bundle_id)
+    repository = ReadOnlyRepository(
+        root, preserve_files=True, scratch_directory=scratch
+    )
+    with _errors(identifier, root), repository:
+        if expected_create_proof_sha256 is not None:
+            _require_sha256(expected_create_proof_sha256, "Original create proof")
+        manifest = _load_manifest(repository, identifier, unsealed=False)
+        if not isinstance(manifest, ExecutableRunManifestV14):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry requires an ordinary Anthropic Messages Batch",
+            )
+        return inspect(
+            repository,
+            manifest,
+            root=root,
+            scratch=scratch,
+            bundle_id=bundle_id,
+            request_uids=request_uids,
+            expected_create_proof_sha256=expected_create_proof_sha256,
+        )[0]
+
+
+async def aretry_anthropic_batch(
+    run_id: str | Path,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    retry_id: str,
+    request_uids: Sequence[str] | None = None,
+    expected_create_proof_sha256: str | None = None,
+    spec: RunSpecification | None = None,
+    options: BatchControlOptionsV1 | None = None,
+    _fault: Fault | None = None,
+) -> AnthropicBatchRetryStatusV1:
+    """Submit or reopen the one explicit follow-up Messages Batch on this run."""
+    from judgmentllm.execution.anthropic_batch import (
+        control_ordinary_batch,
+        ordinary_batch_scope,
+    )
+    from judgmentllm.execution.anthropic_batch_retry import command, read_plan
+
+    identifier, root, scratch = _retry_scope(run_id, store, bundle_id)
+    with (
+        _errors(identifier, root),
+        ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch
+        ) as repository,
+    ):
+        retry = command(retry_id, bundle_id, request_uids, expected_create_proof_sha256)
+        preflight_run_write(repository, identifier, gemini_execution=True)
+        manifest = _load_manifest(repository, identifier, unsealed=False)
+        scope = (
+            ordinary_batch_scope(manifest)
+            if isinstance(manifest, ExecutableRunManifestV14)
+            else None
+        )
+        if scope is None:
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry requires an ordinary single-job Anthropic Messages Batch",
+            )
+    with _errors(identifier, root):
+        budget = InvocationBudget(options or BatchControlOptionsV1())
+        result = await control_ordinary_batch(
+            "retry",
+            identifier,
+            root,
+            budget,
+            scope=scope,
+            spec=_checked_spec(spec) if spec is not None else None,
+            unsupported_controls=False,
+            fault=_fault,
+            expected_create_proof_sha256=expected_create_proof_sha256,
+            retry=retry,
+            retry_scratch=scratch,
+        )
+        if result is None:
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry requires the ordinary configured Anthropic sender",
+            )
+        with ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch
+        ) as repository:
+            plan = read_plan(repository, identifier)
+            if plan is None or plan.command != retry:
+                raise LifecycleError(
+                    "partial_completion",
+                    "Anthropic Batch retry ended before attempt registration",
+                )
+            successes = repository.connection.execute(
+                "SELECT count(DISTINCT a.attempt_id) FROM attempts a WHERE a.run_id=? AND a.authorization_id=? "
+                "AND a.state='normalized' AND NOT EXISTS (SELECT 1 FROM results r "
+                "WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id AND r.status<>'complete')",
+                (identifier, retry_id),
+            ).fetchone()[0]
+        status = _anthropic_control_status(identifier, root, budget, result)
+        return AnthropicBatchRetryStatusV1.model_validate(
+            {
+                **status.model_dump(),
+                "retry_id": retry_id,
+                "bundle_id": bundle_id,
+                "audit_manifest_sha256": plan.audit_manifest_sha256,
+                "retry_shard_id": plan.shard.shard_id,
+                "create_proof_sha256": plan.original.sha256,
+                "eligible_requests": plan.eligible_requests,
+                "selected_requests": plan.shard.member_count,
+                "successful_requests": successes,
+                "remaining_failed_requests": plan.shard.member_count - successes,
+                "retried_requests": plan.shard.member_count
+                if result.create_receipt is not None
+                else 0,
+            }
+        )
+
+
+def retry_anthropic_batch(
+    run_id: str | Path,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    retry_id: str,
+    request_uids: Sequence[str] | None = None,
+    expected_create_proof_sha256: str | None = None,
+    spec: RunSpecification | None = None,
+    options: BatchControlOptionsV1 | None = None,
+) -> AnthropicBatchRetryStatusV1:
+    _no_event_loop("retry_anthropic_batch")
+    return asyncio.run(
+        aretry_anthropic_batch(
+            run_id,
+            store=store,
+            bundle_id=bundle_id,
+            retry_id=retry_id,
+            request_uids=request_uids,
+            expected_create_proof_sha256=expected_create_proof_sha256,
+            spec=spec,
+            options=options,
+        )
+    )
 
 
 def inspect_openai_batch_retry(

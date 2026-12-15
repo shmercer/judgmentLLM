@@ -152,6 +152,8 @@ from judgmentllm.providers.protocol import ProviderResponse
 if TYPE_CHECKING:
     from httpx2 import Request, Response
 
+    from judgmentllm.execution.anthropic_batch_retry import RetryCommand, RetryPlan
+
 _READY = "anthropic-ready:"
 _FIXTURE_BINDING = "batch/carrier-binding.json"
 _STUDY_CREATE_BINDING = "batch/anthropic-study-create.json"
@@ -328,6 +330,7 @@ class AnthropicBatchSession(BatchSession):
             self._ordinary_scope = _ordinary_scope
             self._expected_create = _expected_create
             self.ordinary_sender: BatchCredentialSenderV1 | None = None
+            self.retry_sender: BatchCredentialSenderV1 | None = None
             self.selection_pending = False
             self.collection_budget_unfit = False
         except BaseException:
@@ -499,29 +502,68 @@ class AnthropicBatchSession(BatchSession):
         super().accept_receipt(intent, receipt)
 
     def bind_intent(self, intent: BatchOperationIntentV1) -> None:
-        sender = self.ordinary_sender
-        if sender is not None:
+        if self.retry_sender is not None:
+            from judgmentllm.execution.anthropic_batch_retry import (
+                RETRY_SENDER_REFERENCE,
+            )
+
+            if (
+                intent.kind != "create"
+                or intent.owner_token != self.retry_sender.owner_token
+            ):
+                raise IntegrityError(
+                    "Anthropic Batch retry intent differs from its sender"
+                )
+            artifact = put(
+                self.repository,
+                self.run_id,
+                self.retry_sender,
+                reference=RETRY_SENDER_REFERENCE,
+            )
+            register(self.repository, self.run_id, artifact)
+            self.checkpoint("before_anthropic_retry_create_commit", intent.instance_id)
+        elif self.ordinary_sender is not None:
             scope = self._ordinary_scope
             assert scope is not None
-            if intent.kind != "create" or intent.owner_token != sender.owner_token:
+            if (
+                intent.kind != "create"
+                or intent.owner_token != self.ordinary_sender.owner_token
+            ):
                 raise IntegrityError(
                     f"{scope.name} Batch create differs from its sender"
                 )
-            self.write_fact("cursor", scope.sender_entity, sender)
+            self.write_fact("cursor", scope.sender_entity, self.ordinary_sender)
             self.checkpoint("before_ordinary_create_commit", intent.instance_id)
 
     def publish_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
     ) -> ArtifactIdentity:
-        sender = self.ordinary_sender
+        sender = self.retry_sender or self.ordinary_sender
         if sender is not None:
             scope = self._ordinary_scope
             assert scope is not None
+            if self.retry_sender is not None:
+                from judgmentllm.execution.anthropic_batch_retry import (
+                    RETRY_CREATE_REFERENCE,
+                    RETRY_SENDER_REFERENCE,
+                )
+
+                reference = RETRY_CREATE_REFERENCE
+                saved_sender = read_reference(
+                    self.repository,
+                    self.run_id,
+                    RETRY_SENDER_REFERENCE,
+                    BatchCredentialSenderV1,
+                    registered=True,
+                )
+            else:
+                reference = scope.create_binding
+                saved_sender = _ordinary_sender(self.repository, self.run_id, scope)
             if (
                 not isinstance(receipt, AnthropicBatchCreateReceiptV1)
                 or intent.kind != "create"
                 or intent.owner_token != sender.owner_token
-                or sender != _ordinary_sender(self.repository, self.run_id, scope)
+                or sender != saved_sender
             ):
                 raise IntegrityError(
                     f"{scope.name} Batch acknowledgment differs from its sender"
@@ -532,7 +574,7 @@ class AnthropicBatchSession(BatchSession):
             with self.repository.execution_transaction(self.run_id, self.token):
                 receipt_artifact = put(self.repository, self.run_id, receipt)
                 binding_artifact = put(
-                    self.repository, self.run_id, proof, reference=scope.create_binding
+                    self.repository, self.run_id, proof, reference=reference
                 )
                 register(self.repository, self.run_id, receipt_artifact)
                 register(self.repository, self.run_id, binding_artifact)
@@ -640,13 +682,18 @@ class AnthropicBatchSession(BatchSession):
             or self._job_is_shared(shard.shard_id, receipt.remote_id)
         ):
             raise IntegrityError("Anthropic Batch job differs from the accepted create")
-        if self._expected_create is not None and self._expected_create != (
-            AnthropicBatchCreateIdentityV1(
-                run_id=self.run_id,
-                source_manifest_sha256=self.manifest_sha256,
-                shard_id=shard.shard_id,
-                submission_id=submission.submission_id,
-                create_receipt=receipt,
+        if (
+            self._expected_create is not None
+            and shard.ordinal == 0
+            and self._expected_create
+            != (
+                AnthropicBatchCreateIdentityV1(
+                    run_id=self.run_id,
+                    source_manifest_sha256=self.manifest_sha256,
+                    shard_id=shard.shard_id,
+                    submission_id=submission.submission_id,
+                    create_receipt=receipt,
+                )
             )
         ):
             raise _create_proof_mismatch()
@@ -1853,9 +1900,15 @@ def _bound_ordinary_receipt(
     create: _FixtureCreate | None,
     adapter: AnthropicBatchAdapter,
     scope: OrdinaryBatchScope,
+    *,
+    binding_reference: str | None = None,
 ) -> AnthropicBatchCreateReceiptV1 | None:
     proof = read_reference(
-        repository, run_id, scope.create_binding, _CreateBinding, bounded_reads=True
+        repository,
+        run_id,
+        binding_reference or scope.create_binding,
+        _CreateBinding,
+        bounded_reads=True,
     )
     if create is None:
         if sender is not None or proof is not None:
@@ -1922,7 +1975,10 @@ def _study_stopped(repository: ReadOnlyRepository, run_id: str) -> bool:
 
 
 def _fixture_shard(
-    repository: Repository, manifest: ExecutableRunManifestV14
+    repository: Repository,
+    manifest: ExecutableRunManifestV14,
+    *,
+    has_retry: bool = False,
 ) -> tuple[AnthropicBatchShardV1, str | None]:
     run_id = manifest.run_id
     prepared = tuple(
@@ -1940,9 +1996,12 @@ def _fixture_shard(
     batches = repository.connection.execute(
         "SELECT b.batch_uid,b.provider,b.membership_sha256,b.remote_id,"
         "p.shard_id,p.ordinal FROM batches b LEFT JOIN batch_preparations p "
-        "ON p.run_id=b.run_id AND p.shard_id=b.batch_uid WHERE b.run_id=? LIMIT 2",
+        "ON p.run_id=b.run_id AND p.shard_id=b.batch_uid WHERE b.run_id=? ORDER BY p.ordinal LIMIT 2",
         (run_id,),
     ).fetchall()
+    if has_retry:
+        prepared = tuple(shard for shard in prepared if shard.ordinal == 0)
+        batches = [batch for batch in batches if batch["ordinal"] == 0]
     if manifest.batch_shard_count != 1 or len(prepared) != 1 or len(batches) != 1:
         raise IntegrityError("Anthropic fixture requires exactly one sealed shard")
     (shard,) = prepared
@@ -1978,25 +2037,28 @@ def _fixture_create(
     *,
     waiting: bool,
     bound: bool,
+    scoped: bool = False,
 ) -> _FixtureCreate | None:
     run_id = shard.run_id
-    operations = repository.connection.execute(
-        "SELECT shard_id,kind,sequence,logical_id,instance_id,intent_sha256,record_json "
-        "FROM batch_operations WHERE run_id=? LIMIT 2",
-        (run_id,),
-    ).fetchall()
-    submissions = repository.connection.execute(
-        "SELECT submission_id FROM submissions WHERE run_id=? LIMIT 2", (run_id,)
-    ).fetchall()
-    facts = repository.connection.execute(
-        "SELECT entity_id,receipt_sha256,record_json FROM batch_facts "
-        "WHERE run_id=? AND kind='operation' LIMIT 2",
-        (run_id,),
-    ).fetchall()
     logical = semantic_digest(
         "batch-logical-operation-v1", [run_id, shard.shard_id, "create", None]
     )
     instance = semantic_digest("batch-operation-instance-v1", [logical, 1])
+    scope_id = shard.shard_id if scoped else None
+    operations = repository.connection.execute(
+        "SELECT shard_id,kind,sequence,logical_id,instance_id,intent_sha256,record_json "
+        "FROM batch_operations WHERE run_id=? AND (? IS NULL OR shard_id=?) LIMIT 2",
+        (run_id, scope_id, scope_id),
+    ).fetchall()
+    submissions = repository.connection.execute(
+        "SELECT submission_id FROM submissions WHERE run_id=? AND (? IS NULL OR batch_uid=?) LIMIT 2",
+        (run_id, scope_id, scope_id),
+    ).fetchall()
+    facts = repository.connection.execute(
+        "SELECT entity_id,receipt_sha256,record_json FROM batch_facts "
+        "WHERE run_id=? AND kind='operation' AND (? IS NULL OR entity_id=?) LIMIT 2",
+        (run_id, scope_id, instance),
+    ).fetchall()
     reference = AnthropicBatchSession.receipt_reference(instance)
     if not waiting:
         if operations or submissions or facts or batch_remote_id is not None:
@@ -2203,6 +2265,221 @@ def _has_other_carrier(store: ArtifactStore) -> bool:
     )
 
 
+def _ordinary_retry_plan(
+    repository: Repository, manifest: ExecutableRunManifestV14
+) -> RetryPlan | None:
+    from judgmentllm.execution.anthropic_batch_retry import (
+        RETRY_CREATE_REFERENCE,
+        RETRY_SENDER_REFERENCE,
+        read_plan,
+    )
+
+    run_id = manifest.run_id
+    plan = read_plan(repository, run_id)
+    store = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
+    if plan is None:
+        if any(
+            store.reference_path(reference).exists()
+            for reference in (RETRY_SENDER_REFERENCE, RETRY_CREATE_REFERENCE)
+        ):
+            raise IntegrityError(
+                "Anthropic Batch retry has evidence without a registered slot"
+            )
+        return None
+    shards = tuple(
+        islice(
+            rows(
+                repository,
+                "batch_preparations",
+                run_id,
+                AnthropicBatchShardV1,
+                bounded_reads=True,
+            ),
+            3,
+        )
+    )
+    if (
+        len(shards) != 2
+        or shards[1] != plan.shard
+        or shards[0].shard_id != plan.original.shard_id
+    ):
+        raise IntegrityError("Anthropic Batch retry differs from the registered shards")
+    extra = repository.connection.execute(
+        "SELECT 1 FROM batches WHERE run_id=? AND batch_uid NOT IN (?,?) "
+        "UNION ALL SELECT 1 FROM batch_operations WHERE run_id=? AND shard_id NOT IN (?,?) "
+        "UNION ALL SELECT 1 FROM submissions WHERE run_id=? AND (batch_uid IS NULL OR batch_uid NOT IN (?,?)) LIMIT 1",
+        (run_id, shards[0].shard_id, shards[1].shard_id) * 3,
+    ).fetchone()
+    if extra is not None:
+        raise IntegrityError("Anthropic Batch contains an unregistered retry job")
+    return plan
+
+
+def _retry_create(
+    session: AnthropicBatchSession,
+    plan: RetryPlan,
+    original_sender: BatchCredentialSenderV1,
+    scope: OrdinaryBatchScope,
+) -> _FixtureCreate | None:
+    from judgmentllm.execution.anthropic_batch_retry import (
+        RETRY_CREATE_REFERENCE,
+        RETRY_SENDER_REFERENCE,
+    )
+
+    repository, run_id, shard = session.repository, session.run_id, plan.shard
+    reference = session.store.reference_path(RETRY_SENDER_REFERENCE)
+    sender = read_reference(
+        repository,
+        run_id,
+        RETRY_SENDER_REFERENCE,
+        BatchCredentialSenderV1,
+        bounded_reads=True,
+    )
+    row = repository.connection.execute(
+        "SELECT remote_id,provider,membership_sha256 FROM batches WHERE run_id=? AND batch_uid=?",
+        (run_id, shard.shard_id),
+    ).fetchone()
+    if row is None or tuple(row[1:]) != ("anthropic", shard.membership_sha256):
+        raise IntegrityError("Anthropic Batch retry lacks its prepared job")
+    has_intent = (
+        repository.connection.execute(
+            "SELECT 1 FROM batch_operations WHERE run_id=? AND shard_id=? LIMIT 1",
+            (run_id, shard.shard_id),
+        ).fetchone()
+        is not None
+    )
+    if not has_intent:
+        logical = semantic_digest(
+            "batch-logical-operation-v1", [run_id, shard.shard_id, "create", None]
+        )
+        instance = semantic_digest("batch-operation-instance-v1", [logical, 1])
+        if (
+            sender is not None
+            or reference.is_symlink()
+            or repository.connection.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND entity_kind='submission' AND entity_id=? "
+                "UNION ALL SELECT 1 FROM batch_facts WHERE run_id=? AND kind='status' "
+                "AND entity_id LIKE 'anthropic-http:%' AND json_extract(record_json,'$.intent_id')=? LIMIT 1",
+                (run_id, instance, run_id, instance),
+            ).fetchone()
+            is not None
+        ):
+            # An interrupted or missing journal cannot prove nonacceptance.
+            raise BatchEvidenceWithheld(
+                "Anthropic Batch retry acceptance is unresolved"
+            )
+    if has_intent and (
+        sender is None
+        or not _registered_evidence(repository, run_id, sender)
+        or (sender.nonce, sender.key_mac)
+        != (original_sender.nonce, original_sender.key_mac)
+    ):
+        raise IntegrityError(
+            "Anthropic Batch retry requires its original credential binding"
+        )
+    create = _fixture_create(
+        repository,
+        session.manifest_sha256,
+        shard,
+        row[0],
+        session.adapter,
+        waiting=has_intent,
+        bound=sender is not None,
+        scoped=True,
+    )
+    receipt = _bound_ordinary_receipt(
+        repository,
+        run_id,
+        sender,
+        create,
+        session.adapter,
+        scope,
+        binding_reference=RETRY_CREATE_REFERENCE,
+    )
+    if create is not None and receipt is not None:
+        if session._job_is_shared(shard.shard_id, receipt.remote_id):  # pyright: ignore[reportPrivateUsage]
+            raise IntegrityError("Anthropic Batch retry receipt belongs to another job")
+        if not create.projected:
+            session.budget.reconcile_step()
+            session.accept_receipt(create.intent, receipt)
+        return _FixtureCreate(create.intent, receipt, projected=True)
+    return create
+
+
+async def _dispatch_ordinary_retry(
+    session: AnthropicBatchSession,
+    manifest: ExecutableRunManifestV14,
+    scope: OrdinaryBatchScope,
+    command: RetryCommand,
+    sender: BatchCredentialSenderV1,
+    scratch: Path,
+    spec: RunSpecification | None,
+) -> BoundBatchOutcome:
+    from judgmentllm.execution.anthropic_batch_retry import inspect, prepare
+
+    plan = _ordinary_retry_plan(session.repository, manifest)
+    if plan is not None and plan.command != command:
+        raise LifecycleError(
+            "validation",
+            "Anthropic Batch retry slot already belongs to a different retry command",
+        )
+    if plan is not None:
+        create = _retry_create(session, plan, sender, scope)
+        if create is not None:
+            return BoundBatchOutcome(
+                "ok" if create.receipt is not None else "partial",
+                create_receipt=create.receipt,
+            )
+    inspection = ReadOnlyRepository(
+        session.root,
+        preserve_files=True,
+        allow_wal_appends=True,
+        scratch_directory=scratch,
+    )
+    with inspection:
+        selection, original = inspect(
+            inspection,
+            manifest,
+            root=session.root,
+            scratch=scratch,
+            bundle_id=command.bundle_id,
+            expected_create_proof_sha256=command.create_proof_sha256,
+            retry_id=command.retry_id,
+        )
+    if plan is not None and (
+        original != plan.original
+        or selection.audit_manifest_sha256 != plan.audit_manifest_sha256
+        or any(
+            row.reason != "verified_expiration"
+            for row in selection.requests
+            if row.request_uid in plan.request_uids
+        )
+    ):
+        raise LifecycleError(
+            "validation",
+            "Anthropic Batch retry authorization no longer matches the saved evidence",
+        )
+    if session.prepared is None:
+        session.open_sources(spec, False)
+    if plan is None:
+        plan = prepare(session, command, selection, original)
+    payload = session.shard_payload(plan.shard)
+    minimum_steps = session.budget.payload_steps(len(payload)) + 5
+    if session.budget.options.max_io_steps - session.budget.steps < minimum_steps:
+        return BoundBatchOutcome("partial")
+    session.adapter._screen_control_evidence(payload)  # pyright: ignore[reportPrivateUsage]
+    await session.adapter._execution_client()  # pyright: ignore[reportPrivateUsage]
+    session.retry_sender = sender.model_copy(update={"owner_token": session.token})
+    receipt = await session.submit_shard(plan.shard, payload)
+    return (
+        BoundBatchOutcome("ok", create_receipt=receipt)
+        if isinstance(receipt, AnthropicBatchCreateReceiptV1)
+        else BoundBatchOutcome("partial")
+    )
+
+
 def _read_ordinary_create(
     repository: Repository,
     manifest: ExecutableRunManifestV14,
@@ -2216,7 +2493,8 @@ def _read_ordinary_create(
     AnthropicBatchCreateReceiptV1 | None,
 ]:
     run_id = manifest.run_id
-    shard, remote_id = _fixture_shard(repository, manifest)
+    plan = _ordinary_retry_plan(repository, manifest)
+    shard, remote_id = _fixture_shard(repository, manifest, has_retry=plan is not None)
     if shard.input.byte_length > ORDINARY_MAX_INPUT_BYTES:
         raise ValueError(f"ordinary {scope.name} Batch exceeds its request byte bound")
     store = ArtifactStore(repository.run_directory(run_id), create=False)
@@ -2239,10 +2517,25 @@ def _read_ordinary_create(
         adapter,
         waiting=has_intent,
         bound=sender is not None,
+        scoped=plan is not None,
     )
     receipt = _bound_ordinary_receipt(
         repository, run_id, sender, create, adapter, scope
     )
+    if plan is not None and (
+        create is None
+        or receipt is None
+        or not create.projected
+        or plan.original
+        != AnthropicBatchCreateIdentityV1(
+            run_id=run_id,
+            source_manifest_sha256=seal,
+            shard_id=shard.shard_id,
+            submission_id=create.intent.instance_id,
+            create_receipt=receipt,
+        )
+    ):
+        raise IntegrityError("Anthropic Batch retry differs from its original create")
     return shard, sender, create, receipt
 
 
@@ -2416,7 +2709,9 @@ def _authenticate_ordinary_batch(
 
 
 async def control_ordinary_batch(
-    action: Literal["submit", "poll", "collect", "wait", "resume", "cancel", "stop"],
+    action: Literal[
+        "submit", "poll", "collect", "wait", "resume", "cancel", "stop", "retry"
+    ],
     run_id: str,
     root: Path,
     budget: InvocationBudget,
@@ -2426,8 +2721,10 @@ async def control_ordinary_batch(
     unsupported_controls: bool,
     fault: Fault | None,
     expected_create_proof_sha256: str | None = None,
+    retry: RetryCommand | None = None,
+    retry_scratch: Path | None = None,
 ) -> BoundBatchOutcome | None:
-    """Send one explicit original create or read that same job and no others."""
+    """Control original and explicitly registered ordinary Messages Batch jobs."""
     ownership = None
     verified_create_proof_sha256 = None
     submitting = action == "submit"
@@ -2496,20 +2793,16 @@ async def control_ordinary_batch(
                 )
                 if expected_create.sha256 != expected_create_proof_sha256:
                     raise _create_proof_mismatch()
-            scheduled = budget.scheduled
-            if (
-                scheduled is not None
-                and scheduled.scope is not None
-                and (
-                    receipt is None
-                    or scheduled.scope
-                    != CollectWaitScope(
-                        seal,
-                        {receipt.instance_id: bytes_digest(canonical_bytes(receipt))},
-                    )
-                )
+            if action == "retry" and (
+                sender is None
+                or create is None
+                or receipt is None
+                or not create.projected
             ):
-                raise IntegrityError("extended wait acceptance scope changed")
+                raise LifecycleError(
+                    "validation",
+                    "Anthropic Batch retry requires its projected original create",
+                )
             if sender is None:
                 _verify_metadata(inspection, manifest)
                 if _source_discrepancies(manifest):
@@ -2617,6 +2910,31 @@ async def control_ordinary_batch(
                         session.verify_projected_create(shard)
                 if submitting:
                     return BoundBatchOutcome("ok", create_receipt=receipt)
+                assert sender is not None
+                if action == "retry":
+                    assert retry is not None and retry_scratch is not None
+                    return await _dispatch_ordinary_retry(
+                        session, manifest, scope, retry, sender, retry_scratch, spec
+                    )
+                plan = _ordinary_retry_plan(session.repository, manifest)
+                child = None
+                if plan is not None:
+                    child = _retry_create(session, plan, sender, scope)
+                    if child is None or child.receipt is None:
+                        return BoundBatchOutcome(
+                            "partial", create_proof_sha256=expected_create_proof_sha256
+                        )
+                if budget.scheduled is not None and budget.scheduled.scope is not None:
+                    receipts = {
+                        receipt.instance_id: bytes_digest(canonical_bytes(receipt))
+                    }
+                    if plan is not None:
+                        assert child is not None and child.receipt is not None
+                        receipts[child.receipt.instance_id] = bytes_digest(
+                            canonical_bytes(child.receipt)
+                        )
+                    if budget.scheduled.scope != CollectWaitScope(seal, receipts):
+                        raise IntegrityError("extended wait acceptance scope changed")
                 verified_create_proof_sha256 = expected_create_proof_sha256
                 outcome: Literal["ok", "partial", "error"] = "ok"
                 if action == "poll":

@@ -1221,6 +1221,19 @@ that derived table. Installed public R adoption and live qualification
 have separate acceptance gates.
 [Ordinary comparative fixture](../tests/test_anthropic_ordinary_comparative_batch.py)
 
+### Read Anthropic Messages Batch retry evidence
+
+Check for `anthropic-messages-expiration-retry-v1` in the installed CLI
+capabilities. The CLI retry workflow uses the original run and original
+V3 audit bundle, a stable retry ID, and an optional physical request UID
+selection. Ordinary collection reads the accepted follow-up job on that
+run. Use a newly named V3 bundle for both attempts. Preserve string IDs,
+join results by run and attempt IDs, and count usage from `members.jsonl`
+once per physical observation ID. Comparative crosswalks preserve both
+attempts and the original presentation. The named original audit can
+still be opened using its original bundle ID.
+[Installed retry command](cli-spec.md#retry-eligible-anthropic-messages-batch-expirations)
+
 ## Reopen a settled direct rubric Batch audit from R
 
 For ordinary OpenAI Responses or Anthropic Messages rubric Batch, pass

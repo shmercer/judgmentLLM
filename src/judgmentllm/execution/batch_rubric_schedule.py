@@ -8,9 +8,11 @@ from typing import Literal, TypeVar
 
 from pydantic import ConfigDict, Field
 
+from judgmentllm.anthropic_batch_transport import HAIKU_SENDER, SONNET_SENDER
 from judgmentllm.batch_models import AnthropicBatchCreateIdentityV1, BatchMemberV1
 from judgmentllm.execution.batch_crosswalk import BatchCrosswalkAuditV1
 from judgmentllm.execution.batch_exports import (
+    AnthropicBatchControlProvenanceV1,
     AnthropicBatchJobProvenanceV1,
     AnthropicBatchMemberProvenanceV1,
     AnthropicBatchOperationProvenanceV1,
@@ -171,37 +173,71 @@ def _verify_anthropic_cut(
     for digest in (cut.source_manifest_sha256, receipt.intent_sha256, receipt_digest):
         _require_artifact_at_cut(repository, run_id, digest, event_cut)
 
-    # Ordinary facts register their typed evidence in the fact transaction.
-    # Create is the exception: receipt bytes can be committed before job projection.
-    # Use the acknowledged submission event from the transaction that inserted that fact.
+    # Create receipts can register before projection. Use each operation's
+    # own submission event for visibility. Check the first excluded fact to
+    # detect mismatched watermarks. Later facts can reuse an artifact whose
+    # registration predates this cut, without themselves being visible then.
     last_event = last_fact_at_cut = 0
-    for sequence, kind, entity, digest, registered in connection.execute(
-        "SELECT f.fact_seq,f.kind,f.entity_id,f.receipt_sha256,e.event_seq "
+    facts = connection.execute(
+        "SELECT f.fact_seq,f.kind,f.entity_id,f.receipt_sha256,f.record_json,e.event_seq,"
+        "CASE WHEN f.kind='operation' THEN ("
+        "SELECT min(a.event_seq) FROM events a WHERE a.run_id=f.run_id AND a.entity_id=f.entity_id "
+        "AND a.entity_kind='submission' AND a.kind='transition' AND a.new_state='acknowledged') "
+        "ELSE e.event_seq END "
         "FROM batch_facts f LEFT JOIN events e ON e.run_id=f.run_id "
         "AND e.entity_kind='artifact' AND e.kind='artifact_registered' "
-        "AND e.entity_id=f.receipt_sha256 WHERE f.run_id=? ORDER BY f.fact_seq",
-        (run_id,),
-    ):
-        visible = registered
-        if kind == "operation":
-            if (entity, digest) != (acceptance.submission_id, receipt_digest) or (
-                registered is None or registered > acknowledged
+        "AND e.entity_id=f.receipt_sha256 WHERE f.run_id=? AND f.fact_seq<=coalesce(("
+        "SELECT min(n.fact_seq) FROM batch_facts n WHERE n.run_id=f.run_id AND n.fact_seq>?),?) "
+        "ORDER BY f.fact_seq",
+        (run_id, fact_cut, fact_cut),
+    )
+    controls_file = next(
+        file for file in audit.manifest.files if file.name == "controls.jsonl"
+    )
+    with closing(
+        _audit_records(
+            repository.run_directory(run_id),
+            controls_file,
+            AnthropicBatchControlProvenanceV1,
+        )
+    ) as controls:
+        for sequence, kind, entity, digest, raw, registered, visible in facts:
+            if sequence > fact_cut:
+                if visible is None or visible <= event_cut:
+                    raise IntegrityError(
+                        "Anthropic rubric audit fact and event cuts differ"
+                    )
+                break
+            if kind == "operation" and (
+                (entity, digest) != (acceptance.submission_id, receipt_digest)
+                or registered is None
+                or registered > acknowledged
             ):
                 raise IntegrityError(
                     "Anthropic rubric audit operation lacks a projection event"
                 )
-            visible = acknowledged
-        if (
-            visible is None
-            or visible <= last_event
-            or (sequence <= fact_cut) != (visible <= event_cut)
-        ):
-            raise IntegrityError("Anthropic rubric audit fact and event cuts differ")
-        if visible <= event_cut:
+            if visible is None or not last_event < visible <= event_cut:
+                raise IntegrityError(
+                    "Anthropic rubric audit fact and event cuts differ"
+                )
+            if kind != "cursor" or entity not in (HAIKU_SENDER, SONNET_SENDER):
+                control = next(controls, None)
+                if control is None or (
+                    control.fact_seq,
+                    control.kind,
+                    control.entity_id,
+                    control.receipt_sha256,
+                    canonical_bytes(control.record).decode(),
+                ) != (sequence, kind, entity, digest, raw):
+                    raise IntegrityError(
+                        "Anthropic rubric audit controls differ from the cut"
+                    )
             last_fact_at_cut = sequence
-        last_event = visible
-    if last_fact_at_cut != fact_cut:
-        raise IntegrityError("Anthropic rubric audit fact watermark lacks its event")
+            last_event = visible
+        if last_fact_at_cut != fact_cut or next(controls, None) is not None:
+            raise IntegrityError(
+                "Anthropic rubric audit fact watermark lacks its event"
+            )
 
 
 def _anthropic_members(
