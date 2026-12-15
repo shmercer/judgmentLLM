@@ -27,6 +27,7 @@ from judgmentllm.execution._openai_batch_failure import (
     failure_inspection_paths,
     read_member_failure_category,
 )
+from judgmentllm.execution._openai_batch_wave import require_collector_eof
 from judgmentllm.execution.batch_exports import (
     BatchAuditCutV1,
     BatchAuditReportV2,
@@ -58,6 +59,7 @@ from judgmentllm.persistence.native_batch import (
     stopped,
 )
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from judgmentllm.providers.openai_batch_response import OpenAIBatchFailureCategory
 
@@ -179,6 +181,8 @@ def _settled_expiration_source(
     cut: BatchAuditCutV1,
     job: OpenAIBatchJobProvenanceV1,
     operations: list[BatchOperationProvenanceV1],
+    *,
+    original_waves: bool,
 ) -> str | None:
     """Verify the original accepted job and both result roles once for the job."""
     shard, submission_id = job.preparation, job.submission_id
@@ -187,26 +191,33 @@ def _settled_expiration_source(
         return None
     upload, create = operations
     if (
-        upload.receipt is None
+        (upload.intent.kind, create.intent.kind) != ("upload", "create")
+        or upload.receipt is None
         or create.receipt is None
         or (create.intent.instance_id, create.receipt.remote_id)
         != (submission_id, job.remote_id)
     ):
         return None
     try:
-        intents = _sender_intents(
-            repository,
-            seal,
-            shard,
-            upload.intent.owner_token,
-            [
-                (
-                    canonical_bytes(row.intent).decode(),
-                    bytes_digest(canonical_bytes(row.intent)),
-                )
-                for row in operations
-            ],
-            bounded_reads=True,
+        # Named wave audits already check each intent against its owned claim.
+        # Upload and create can belong to different owners.
+        intents = (
+            [upload.intent, create.intent]
+            if original_waves
+            else _sender_intents(
+                repository,
+                seal,
+                shard,
+                upload.intent.owner_token,
+                [
+                    (
+                        canonical_bytes(row.intent).decode(),
+                        bytes_digest(canonical_bytes(row.intent)),
+                    )
+                    for row in operations
+                ],
+                bounded_reads=True,
+            )
         )
         for intent in intents:
             logical = semantic_digest(
@@ -225,8 +236,9 @@ def _settled_expiration_source(
             shard,
             intents,
             allow_missing=True,
-            direct=False,
+            direct=original_waves,
             bounded_reads=True,
+            per_shard=original_waves,
         )
         if (
             receipt != create.receipt
@@ -341,6 +353,13 @@ def _settled_expiration_source(
             or not _covers_source(repository, cut, cursor)
         ):
             return None
+        if original_waves:
+            require_collector_eof(
+                repository,
+                cursor,
+                fact_high_water_mark=cut.fact_high_water_mark,
+                event_high_water_mark=cut.event_high_water_mark,
+            )
         covered_positions += cursor.position
     (receipt_count,) = repository.connection.execute(
         "SELECT count(*) FROM batch_member_receipts b JOIN events e ON e.run_id=b.run_id "
@@ -492,6 +511,9 @@ def _select(
             if row.intent.kind in ("upload", "create"):
                 operations[row.intent.shard_id].append(row)
         cut = report.manifest.cut
+        manifest = ExecutableRunManifestV13.model_validate_json(
+            read_registered_metadata(repository, run_id, cut.source_manifest_sha256)
+        )
         is_stopped = _has_stop_command(repository, run_id)
         verified_sources: dict[str, str | None] = {}
         requests: list[OpenAIBatchRetryRequest] = []
@@ -511,7 +533,11 @@ def _select(
             if reason is None:
                 if original.shard_id not in verified_sources:
                     verified_sources[original.shard_id] = _settled_expiration_source(
-                        repository, cut, job, operations[original.shard_id]
+                        repository,
+                        cut,
+                        job,
+                        operations[original.shard_id],
+                        original_waves=manifest.ordinary_partition is not None,
                     )
                 reason = (
                     "verified_expiration"

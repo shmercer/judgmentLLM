@@ -101,7 +101,12 @@ def main(
             if os.name == "posix"
             else []
         )
-        protocols.append("openai-responses-original-wave-wait-v1")
+        protocols.extend(
+            (
+                "openai-responses-original-wave-wait-v1",
+                "openai-responses-wave-retry-v1",
+            )
+        )
         typer.echo(json.dumps(protocols))
         raise typer.Exit()
     if ctx.invoked_subcommand is None:

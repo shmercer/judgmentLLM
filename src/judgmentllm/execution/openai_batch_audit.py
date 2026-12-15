@@ -13,6 +13,7 @@ from judgmentllm.batch_models import (
     BatchDiagnosticV1,
     BatchMemberReceiptV1,
     BatchMemberV1,
+    BatchOperationReceiptV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_admission import (
@@ -20,6 +21,11 @@ from judgmentllm.execution._openai_batch_admission import (
     COMPARATIVE_SENDER,
     DIRECT_SENDER,
     SENDER,
+)
+from judgmentllm.execution._openai_batch_retry_dispatch import (
+    RetryPlan,
+    retry_journal,
+    verify_retry_members,
 )
 from judgmentllm.execution.batch_exports import (
     BatchAuditCutV1,
@@ -42,6 +48,7 @@ from judgmentllm.persistence.repository import Repository
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
+from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
 _AuditRow = TypeVar("_AuditRow", bound=EvidenceModel)
 
@@ -404,6 +411,7 @@ def _verify_openai_audit_operations(
     paths: dict[str, Path],
     *,
     original_waves: bool,
+    retries: dict[str, tuple[RetryPlan, OpenAIBatchJobProvenanceV1]],
 ) -> None:
     run_id, cut = bundle.run_id, bundle.cut
     original = repository.connection.execute(
@@ -418,6 +426,7 @@ def _verify_openai_audit_operations(
     operations = _openai_audit_rows(
         bundle, paths, "operations", BatchOperationProvenanceV1
     )
+    uploads: dict[str, BatchOperationReceiptV1] = {}
     count = 0
     for operation, row in zip_longest(operations, original):
         if operation is None or row is None:
@@ -461,7 +470,14 @@ def _verify_openai_audit_operations(
                 verify_wave_operation,
             )
 
-            verify_wave_operation(repository, intent, cut.event_high_water_mark)
+            retry = retries.get(intent.shard_id)
+            if retry is None:
+                verify_wave_operation(repository, intent, cut.event_high_water_mark)
+            else:
+                plan, job = retry
+                _verify_retry_operation(
+                    repository, store, cut, plan, job, operation, uploads
+                )
         _verify_openai_audit_metadata(
             repository,
             store,
@@ -473,6 +489,73 @@ def _verify_openai_audit_operations(
         count += 1
     if count != cut.operation_count:
         raise IntegrityError("OpenAI Batch audit operation count differs from the cut")
+
+
+def _verify_retry_operation(
+    repository: Repository,
+    store: ArtifactStore,
+    cut: BatchAuditCutV1,
+    plan: RetryPlan,
+    job: OpenAIBatchJobProvenanceV1,
+    operation: BatchOperationProvenanceV1,
+    uploads: dict[str, BatchOperationReceiptV1],
+) -> None:
+    intent, receipt = operation.intent, operation.receipt
+    if (
+        intent
+        not in retry_journal(repository, plan, through_event=cut.event_high_water_mark)
+        or not repository.connection.execute(
+            "SELECT 1 FROM events i JOIN events p ON p.run_id=i.run_id "
+            "AND p.kind='artifact_registered' AND p.entity_kind='artifact' "
+            "AND p.entity_id=? AND p.owner_token IS NOT NULL AND p.event_seq<i.event_seq "
+            "WHERE i.run_id=? AND i.kind='artifact_registered' AND i.entity_kind='artifact' "
+            "AND i.entity_id=? AND i.owner_token=? AND i.event_seq<=?",
+            (
+                bytes_digest(canonical_bytes(plan)),
+                plan.run_id,
+                bytes_digest(canonical_bytes(intent)),
+                intent.owner_token,
+                cut.event_high_water_mark,
+            ),
+        ).fetchone()
+    ):
+        raise IntegrityError("OpenAI Batch audit operation lacks its owned retry plan")
+    adapter = OpenAIBatchAdapter(plan.shard.context)
+    if intent.kind == "create":
+        upload = uploads.get(intent.shard_id)
+        if (
+            upload is None
+            or upload.remote_id != intent.remote_id
+            or bytes_digest(
+                adapter.create_payload(plan.source_manifest_sha256, plan.shard, upload)
+            )
+            != intent.payload_sha256
+        ):
+            raise IntegrityError(
+                "OpenAI Batch audit retry differs from its accepted upload"
+            )
+        accepted = (
+            (None, None) if receipt is None else (intent.instance_id, receipt.remote_id)
+        )
+        if (job.submission_id, job.remote_id) != accepted:
+            raise IntegrityError(
+                "OpenAI Batch audit retry job differs from its create receipt"
+            )
+    if receipt is not None:
+        raw = canonical_bytes(receipt)
+        adapter.decode_receipt(raw, intent)
+        _verify_openai_audit_metadata(
+            repository,
+            store,
+            plan.run_id,
+            bytes_digest(raw),
+            len(raw),
+            "retry operation receipt",
+        )
+        if receipt.outcome != "accepted":
+            raise IntegrityError("OpenAI Batch audit retry lacks an accepted receipt")
+        if intent.kind == "upload":
+            uploads[intent.shard_id] = receipt
 
 
 def verify_named_openai(
@@ -510,6 +593,7 @@ def verify_named_openai(
     jobs = _openai_audit_rows(bundle, paths, "jobs", OpenAIBatchJobProvenanceV1)
     members = _openai_audit_rows(bundle, paths, "members", BatchMemberProvenanceV1)
     receipts = results = 0
+    retries: dict[str, tuple[RetryPlan, OpenAIBatchJobProvenanceV1]] = {}
     shards = iter_verified_batch_shards(
         repository, manifest, through=last_shard, bounded_reads=store.bounded_reads
     )
@@ -529,6 +613,12 @@ def verify_named_openai(
             raise IntegrityError(
                 "OpenAI Batch audit job differs from its submission at the cut"
             )
+        if (
+            manifest.ordinary_partition is not None
+            and job.preparation.ordinal >= manifest.batch_shard_count
+        ):
+            plan = verify_retry_members(repository, manifest, prepared[0], prepared[1])
+            retries[job.preparation.shard_id] = (plan, job)
         for member in prepared[1]:
             link = next(members, None)
             if link is None:
@@ -565,7 +655,7 @@ def verify_named_openai(
         repository, store, bundle, paths, original_waves=original_waves
     )
     _verify_openai_audit_operations(
-        repository, store, bundle, paths, original_waves=original_waves
+        repository, store, bundle, paths, original_waves=original_waves, retries=retries
     )
     verify_audit_results(
         repository, bundle, manifest.task_kind, scratch_directory=scratch_directory

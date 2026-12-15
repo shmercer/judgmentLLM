@@ -251,7 +251,7 @@ class OpenAIBatchSession(BatchSession):
             self.original_wave_guard: (
                 Callable[[BatchOperationIntentV1], None] | None
             ) = None
-            self.original_creates: dict[
+            self.wave_creates: dict[
                 str, tuple[BatchOperationIntentV1, BatchOperationReceiptV1]
             ] = {}
             self.study_expires_at: datetime | None = None
@@ -313,7 +313,7 @@ class OpenAIBatchSession(BatchSession):
             if self.original_account_guard is None:
                 raise IntegrityError("OpenAI Batch forward lacks its original account")
             self.original_account_guard()
-            for original in self.original_creates.values():
+            for original in self.wave_creates.values():
                 self._require_create_reference(*original)
 
     def _require_create_reference(
@@ -345,7 +345,7 @@ class OpenAIBatchSession(BatchSession):
         elif submission.certainty != "accepted":
             raise IntegrityError("OpenAI direct Batch create is not recoverable")
         if self.manifest.ordinary_partition is not None:
-            self.original_creates[intent.shard_id] = (intent, receipt)
+            self.wave_creates[intent.shard_id] = (intent, receipt)
         else:
             self.verified_direct_create = (intent, receipt)
         self.check_forward()
@@ -364,14 +364,14 @@ class OpenAIBatchSession(BatchSession):
 
     def forward_guard(self, intent: BatchOperationIntentV1) -> None:
         super().forward_guard(intent)
-        if self.manifest.ordinary_partition is not None:
+        if self.retry_forward is not None and self.retry_forward[0] == intent.shard_id:
+            self.retry_forward[1]()
+        elif self.manifest.ordinary_partition is not None:
             if self.original_wave_guard is None:
                 raise IntegrityError(
                     "OpenAI Batch forward lacks its wave authorization"
                 )
             self.original_wave_guard(intent)
-        if self.retry_forward is not None and self.retry_forward[0] == intent.shard_id:
-            self.retry_forward[1]()
 
     async def mutate(
         self,
@@ -589,7 +589,7 @@ class OpenAIBatchSession(BatchSession):
         ):
             raise IntegrityError("OpenAI direct Batch accepted create changed")
         if self.manifest.ordinary_partition is not None and (
-            self.original_creates.get(intent.shard_id) != (intent, receipt)
+            self.wave_creates.get(intent.shard_id) != (intent, receipt)
         ):
             raise IntegrityError("OpenAI Batch read differs from its original create")
         self.verify_create_binding(intent)
