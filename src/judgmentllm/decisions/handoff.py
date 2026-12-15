@@ -47,13 +47,18 @@ from judgmentllm.persistence.hashing import (
     canonical_bytes,
     semantic_digest,
 )
-from judgmentllm.persistence.models import SHA256, ArtifactIdentity, IntegrityError
+from judgmentllm.persistence.models import (
+    SHA256,
+    ArtifactIdentity,
+    IntegrityError,
+    RunRecord,
+)
 from judgmentllm.persistence.ownership import _lock  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.persistence.receipts import (
     CompleteResponseEvidenceV2,
     DecisionsRejectionEvidence,
 )
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.persistence.sources import PairStructure
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
@@ -387,40 +392,55 @@ def _settled_jev_choice_links(
 ) -> dict[str, tuple[PairStructure, bool]]:
     questions, _, physical, _, occurrences = bundle.files
     count = manifest.logical_task_count
+    physical_count = manifest.initial_transport_count
     if (
         bundle.physical_row_version != 3
         or bundle.totals.invocation_unknown
         or count == 0
-        or (questions.rows, physical.rows, receipt.result_rows) != (count, count, count)
-        or manifest.initial_transport_count != count
+        or (questions.rows, receipt.result_rows) != (count, count)
+        or physical.rows != physical_count
+        or manifest.execution.request_grouping.mode == "single"
+        and physical_count != count
     ):
         raise IntegrityError("Jev comparative handoff requires a settled original cut")
     links: dict[str, tuple[PairStructure, bool]] = {}
     attempts: set[str] = set()
-    for q, p, o in zip_longest(
+    physical_rows = BytesIO(_read_object(directory, physical.artifact, _ROWS_LIMIT))
+    row: PhysicalProvenanceV3 | None = None
+    rejected = False
+    for q, o in zip_longest(
         BytesIO(_read_object(directory, questions.artifact, _ROWS_LIMIT)),
-        BytesIO(_read_object(directory, physical.artifact, _ROWS_LIMIT)),
         BytesIO(_read_object(directory, occurrences.artifact, _ROWS_LIMIT)),
     ):
-        if q is None or p is None or o is None:
+        if q is None or o is None:
             raise IntegrityError("Jev comparative handoff companion rows differ")
         question = QuestionProvenanceV1.model_validate_json(q)
-        row = PhysicalProvenanceV3.model_validate_json(p)
         occurrence = DecisionsOccurrenceV1.model_validate_json(o)
+        if row is None or row.identity != occurrence.identity:
+            if (line := next(physical_rows, None)) is None:
+                raise IntegrityError("Jev comparative handoff lacks a physical row")
+            row = PhysicalProvenanceV3.model_validate_json(line)
+            identity = row.identity
+            if (
+                identity != occurrence.identity
+                or identity.run_id != receipt.run_id
+                or identity.request_uid in attempts
+                or identity.attempt_id
+                != stable_id("attempt", receipt.run_id, identity.request_uid, 1)
+                or identity
+                != physical_identity(
+                    receipt.run_id, identity.request_uid, identity.attempt_id
+                )
+            ):
+                raise IntegrityError(
+                    "Jev comparative handoff physical identity differs"
+                )
+            attempts.add(identity.request_uid)
+            rejected = _verify_settled_invocation(row)
         identity, usage = row.identity, row.selected_usage
-        rejected = _verify_settled_invocation(row)
         answer = question.answer
         if (
-            identity.run_id != receipt.run_id
-            or identity.request_uid in attempts
-            or identity.attempt_id
-            != stable_id("attempt", receipt.run_id, identity.request_uid, 1)
-            or identity
-            != physical_identity(
-                receipt.run_id, identity.request_uid, identity.attempt_id
-            )
-            or question.identity != identity
-            or occurrence.identity != identity
+            question.identity != identity
             or question.parent_commitment_sha256 is not None
             or occurrence.task_id in links
             or (
@@ -482,9 +502,12 @@ def _settled_jev_choice_links(
             raise IntegrityError(
                 "Jev comparative handoff evidence differs from its occurrence"
             )
-        attempts.add(identity.request_uid)
         links[occurrence.task_id] = (occurrence.pair, rejected)
-    if len(links) != count:
+    if (
+        len(links) != count
+        or len(attempts) != physical_count
+        or next(physical_rows, None) is not None
+    ):
         raise IntegrityError("Jev comparative handoff occurrence count differs")
     return links
 
@@ -503,7 +526,7 @@ def _verify_jev_choice_result(
             manifest.generation.provider,
             manifest.generation.endpoint,
             manifest.generation.model,
-            "live",
+            manifest.execution.mode,
         )
         or any(
             getattr(result, name) != value for name, value in pair.model_dump().items()
@@ -918,6 +941,16 @@ def _report(
     )
 
 
+def _require_settled_jev_choice(repository: Repository, run: RunRecord) -> None:
+    if (
+        run.state not in {"completed", "partial", "failed"}
+        or repository.summary(run.run_id).unresolved_submissions
+    ):
+        raise LifecycleError(
+            "validation", "handoff requires a settled Jev comparative run"
+        )
+
+
 def publish_decisions_handoff(
     run_id: str,
     *,
@@ -982,17 +1015,8 @@ def publish_decisions_handoff(
             registered_manifest=True,
             max_manifest_bytes=_METADATA_LIMIT,
         )
-        if (
-            isinstance(manifest, ExecutableRunManifestV10)
-            and manifest.bound_jev_choice
-            and (
-                run.state not in {"completed", "partial", "failed"}
-                or repository.summary(run_id).unresolved_submissions
-            )
-        ):
-            raise LifecycleError(
-                "validation", "handoff requires a settled Jev comparative run"
-            )
+        if isinstance(manifest, ExecutableRunManifestV10) and manifest.bound_jev_choice:
+            _require_settled_jev_choice(repository, run)
     if comparative:
         if (
             not isinstance(manifest, ExecutableRunManifestV8)
@@ -1468,6 +1492,9 @@ def _publish_separate_cut(
                         "unsupported_capability",
                         "separate handoff requires a grouped V4 comparative Decisions run",
                     )
+                if manifest.bound_jev_choice:
+                    _require_settled_jev_choice(repository, run)
+                    manifest.verify_bound_start_identity(root, run.created_at)
                 cut = comparative_publication_cut(repository, run_id)
                 temporary = staged.enter_context(
                     tempfile.TemporaryDirectory(

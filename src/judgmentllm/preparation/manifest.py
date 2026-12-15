@@ -841,15 +841,18 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
                     )
             else:
                 gemini = type(self) is ExecutableRunManifestV11
+                jev = self.bound_jev_choice
                 if (
-                    (single and not (gemini or self.bound_jev_choice))
+                    (single and not (gemini or jev))
                     or (
                         not single
-                        and type(self)
-                        not in (ExecutableRunManifestV9, ExecutableRunManifestV11)
+                        and not (gemini or jev or type(self) is ExecutableRunManifestV9)
                     )
                     or self.pair_presentations is None
-                    or (self.execution.mode != "live" and not (gemini and single))
+                    or (
+                        self.execution.mode != "live"
+                        and not (single and (gemini or jev))
+                    )
                 ):
                     raise ValueError(
                         "bound comparative start requires explicit pair presentations and "

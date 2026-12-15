@@ -748,9 +748,10 @@ def prepare_decisions_run(
         if bound_start:
             single = spec.execution.request_grouping.mode == "single"
             gemini = route == GEMINI_DECISIONS_ROUTE
+            jev = route == TYPESAFE_ROUTE
             explicit_single = (
                 gemini
-                or route == TYPESAFE_ROUTE
+                or jev
                 or spec.task_kind == "rubric"
                 and route == ("openai", "decisions")
             ) and "request_grouping" in spec.execution.model_fields_set
@@ -765,15 +766,25 @@ def prepare_decisions_run(
                         "bound rubric preparation requires a saved identity"
                     )
             else:
+                if jev and not single and spec.execution.mode == "bulk_live":
+                    from judgmentllm.lifecycle_models import LifecycleError
+
+                    raise LifecycleError(
+                        "unsupported_capability",
+                        "bound Jev comparative start supports grouped live or "
+                        "independent live and managed bulk-live",
+                    )
                 if (
-                    (single and not (gemini or route == TYPESAFE_ROUTE))
+                    (single and not (gemini or jev))
                     or (
                         not single
-                        and route
-                        not in {("openai", "decisions"), GEMINI_DECISIONS_ROUTE}
+                        and not (gemini or jev or route == ("openai", "decisions"))
                     )
                     or spec.pair_presentations is None
-                    or (spec.execution.mode != "live" and not (gemini and single))
+                    or (
+                        spec.execution.mode != "live"
+                        and not (single and (gemini or jev))
+                    )
                 ):
                     raise PreparationError(
                         "bound comparative start requires explicit pair presentations and "
