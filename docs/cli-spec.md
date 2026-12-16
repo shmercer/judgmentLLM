@@ -1859,10 +1859,11 @@ identifies the first job or an owned unsent claim, and
 Use each `accepted` job's `shard_id` and `create_proof_sha256` to reopen the
 proof offline with `batch create-proof --shard-id` and optionally
 `--expected-create-proof-sha256`. Multi-job collection verifies all relevant
-creates internally. The existing single-job collection pin, rubric schedule,
-settled-cut publication and explicit retry remain single-job operations.
-Reopen wave cuts by the ID from `results provenance` and use the normal
-comparative crosswalk when applicable.
+creates internally. The collection pin, rubric schedule and proof-pinned
+settled-cut publication apply to single-job runs. After all original waves
+settle, use the [explicit retry workflow](#retry-eligible-anthropic-messages-batch-expirations)
+for eligible expirations. Reopen wave cuts by the ID from `results provenance`
+and use the comparative crosswalk for comparative runs.
 [Wave and collection bounds](native-batch.md#ordinary-anthropic-messages-original-waves)
 
 ## Original Anthropic Batch create proof
@@ -1963,11 +1964,23 @@ are `native_batch.inspect_openai_batch_retry`,
 
 ## Retry eligible Anthropic Messages Batch expirations
 
-After collecting every original job, save the named original-only V3
-bundle ID from `results provenance`. On that same store and run ID, run
-`batch retry --bundle-id BUNDLE --inspect --json` to read the eligibility
-of each original request without resolving credentials. The CLI advertises
-`anthropic-messages-expiration-retry-v1` in `--capabilities`.
+Use the same saved run and store throughout. Collect every original job and
+save `data.manifest.bundle_id` from the original-only V3 provenance audit.
+Inspect that audit offline before choosing original request UIDs. The CLI
+advertises `anthropic-messages-expiration-retry-v1` in `--capabilities`.
+
+```console
+judgmentllm batch collect --run ID --store STORE --wait --advance-waves --json
+judgmentllm results provenance --run ID --store STORE --json
+judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --inspect --json
+judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --retry-id RETRY_ID --expected-create-proof-sha256 PROOF --request-uid REQUEST_UID --json
+judgmentllm batch collect --run ID --store STORE --wait --json
+judgmentllm results provenance --run ID --store STORE --json
+```
+
+For a single-job run, omit `--advance-waves`. For a wave run, use it only
+when you want collection to advance original jobs. Once the retry is
+registered, use collection without that flag to collect accepted work.
 
 Use `batch retry --bundle-id BUNDLE --retry-id RETRY_ID --json` with the
 original configured credential. Omit `--request-uid` to select all eligible
@@ -1993,8 +2006,11 @@ second POST. Anthropic does not supply an exact lost-create lookup for
 this route. Once accepted, ordinary `batch collect` or `batch resume`
 collects the follow-up receipt on the same run. Open `results provenance
 --bundle-id BUNDLE` to read the historical original cut, or publish a new
-bundle for both attempts. The retry counts have the meanings described
-for Responses Batch above. The public Python entry points are
+bundle for both attempts. Reissue the exact retry command after collection
+to read its saved receipt and refreshed counts. The retry counts have the
+meanings described for Responses Batch above. Automatic partitioning of
+retry selections across several jobs and public R client integration for
+multi-job retry are follow-ups. The public Python entry points are
 `inspect_anthropic_batch_retry`, `retry_anthropic_batch` and
 `aretry_anthropic_batch`.
 [Messages Batch retry contract](native-batch.md#explicit-retry-of-ordinary-messages-batch-expirations)

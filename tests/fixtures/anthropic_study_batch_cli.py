@@ -302,6 +302,9 @@ with ExitStack() as stack:
             result = partition(spec)
             assert result is not None and 0 < target < result.max_requests
             changes: dict[str, int | None] = {"max_requests": target}
+            if input_limit := service.get("original_wave_input_bytes"):
+                assert 0 < input_limit < result.max_input_bytes
+                changes["max_input_bytes"] = input_limit
             if service.get("original_wave_legacy"):
                 changes.update(
                     max_input_bytes=anthropic_batch_transport.ORDINARY_MAX_INPUT_BYTES,
