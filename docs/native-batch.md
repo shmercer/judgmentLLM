@@ -1350,12 +1350,12 @@ original create proof remains limited to the single-job pilot route.
 
 ### Explicit retry of ordinary Messages Batch expirations
 
-Ordinary configured native Messages Batch supports one follow-up create
-per saved direct rubric or comparative run. A wave run can retry requests
-from multiple original jobs once all have settled. The selected physical
-requests must fit in one job under the saved partition's request and
-encoded byte limits. Oversized selections are refused before registering
-attempts.
+Ordinary configured native Messages Batch supports an explicit retry on a
+saved direct rubric or comparative run. Once all original jobs settle, a
+wave run can retry requests from multiple jobs. The executor partitions the
+entire eligible selection in sealed order using the saved request count
+and encoded byte limits for each job. An ordinary single-job pilot keeps
+its one-job retry.
 
 Anthropic's [Batch processing guide](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 specifies that an `expired` request never reached the model and is unbilled.
@@ -1371,15 +1371,19 @@ account binding and rechecks the cumulative releases under run ownership
 before sending. A pending, missing, errored, canceled or successfully
 returned request remains outside the eligible class.
 
-The owned registration appends a physical attempt for each selected
-request and seals one follow-up job. Provider parameters, logical
+One owned registration seals every follow-up job under the same retry ID
+and appends one physical attempt for each selected request. Provider parameters, logical
 membership and comparative presentations are preserved. The only wire
 request change is a new deterministic `custom_id`. The original
 credential binding covers the new sender, and the accepted receipt is
 committed before projection. Messages Batch sends the request body in
 the create POST itself. Collection can project a saved acknowledgment
 after restart. A pending or missing acknowledgment cannot authorize
-a repeat create. A different retry ID cannot take that slot.
+a repeat create. A different retry ID cannot take that slot. Repeat the
+same explicit retry command to advance by one job after its predecessor
+has a verified terminal result stream and EOF. Ordinary collection can
+recover and collect the accepted jobs. Only the explicit retry command
+can dispatch another retry job.
 
 After collection, a new V3 audit retains both attempts, and a named
 original audit retains its earlier results and usage. The comparative

@@ -1994,9 +1994,8 @@ original configured credential. Omit `--request-uid` to select all eligible
 requests, or repeat it for a subset of the original request UIDs. Include
 the original `--config` when required to reconstruct the sealed inputs.
 Only `verified_expiration` qualifies. Choose the entire selection before
-dispatch. The run has one follow-up job. A selection across original waves
-must fit the sealed per-job request and encoded byte limits. If it exceeds
-either limit, select fewer request UIDs and try again.
+dispatch. For a wave run the executor partitions it in sealed order under
+the saved per-job request count and encoded byte limits.
 
 For original waves, `retry --inspect` returns `data.create_proof_sha256`
 as the commitment to the ordered set of original job receipts. Pass this
@@ -2005,19 +2004,22 @@ Use ordinary `batch collect --wait` for receipt recovery and collection.
 For a single-job pilot run, the proof remains the original job's own
 digest, which can also be supplied on collection.
 
-Exit 0 includes the follow-up receipt in `data.create_receipt`. Keep
-that receipt, the original bundle, the retry ID and the exact selection.
-On exit 3, reissue the same command. A saved acknowledgment can be
-recovered, while an unresolved create intent stays pending without a
-second POST. Anthropic does not supply an exact lost-create lookup for
-this route. Once accepted, ordinary `batch collect` or `batch resume`
-collects the follow-up receipt on the same run. Open `results provenance
---bundle-id BUNDLE` to read the historical original cut, or publish a new
-bundle for both attempts. Reissue the exact retry command after collection
-to read its saved receipt and refreshed counts. The retry counts have the
-meanings described for Responses Batch above. Automatic partitioning of
-retry selections across several jobs and public R client integration for
-multi-job retry are follow-ups. The public Python entry points are
+Exit 0 means all selected requests have an accepted retry job. Exit 3
+means dispatch is partial. For a partitioned retry, `data.retry_shard_ids`
+lists all planned jobs in order. `data.retry_shard_id` always identifies
+the first retry job. `data.create_receipt` can include the current or most
+recent verified receipt. A named provenance bundle provides each job's
+receipt. The retry counts have the meanings described for Responses
+Batch above.
+
+Use `batch collect` or `batch resume` to collect accepted work. Collection
+can return exit 3 while later jobs await dispatch. Repeat the exact retry
+command with the same original bundle, retry ID and selection to recover
+a retained acknowledgment or to submit the next job after its predecessor
+settles. An unresolved acknowledgment holds the slot without another POST.
+Open `results provenance --bundle-id BUNDLE` to read the original cut, or
+publish a new bundle for the cumulative attempts. After collection, repeat
+the retry command to read refreshed counts. The Python entry points are
 `inspect_anthropic_batch_retry`, `retry_anthropic_batch` and
 `aretry_anthropic_batch`.
 [Messages Batch retry contract](native-batch.md#explicit-retry-of-ordinary-messages-batch-expirations)

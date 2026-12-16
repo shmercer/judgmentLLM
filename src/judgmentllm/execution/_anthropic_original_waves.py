@@ -52,8 +52,8 @@ from judgmentllm.execution.anthropic_batch import (
     _has_other_carrier,
     _ordinary_retry_plan,
     _ordinary_sender,
-    _read_retry_create,
-    _retry_create,
+    _project_retry_create,
+    _read_retry_creates,
     _study_stopped,
     collector_eof_event,
     ordinary_batch_scope,
@@ -64,6 +64,7 @@ from judgmentllm.execution.native_batch import (
     CollectWaitScope,
     Fault,
     InvocationBudget,
+    members_for_manifest,
 )
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
@@ -215,32 +216,6 @@ def _read_jobs(
     ):
         raise IntegrityError("Anthropic Batch lacks ordinary original wave authority")
     plan = _ordinary_retry_plan(repository, manifest)
-    retry_shard = plan.shard.shard_id if plan is not None else None
-    if repository.connection.execute(
-        "SELECT 1 FROM batches b LEFT JOIN batch_preparations p "
-        "ON p.run_id=b.run_id AND p.shard_id=b.batch_uid "
-        "WHERE b.run_id=? AND (p.ordinal IS NULL OR (p.ordinal>=? AND p.shard_id IS NOT ?)) "
-        "UNION ALL SELECT 1 FROM batch_preparations WHERE run_id=? AND ordinal>=? AND shard_id IS NOT ? "
-        "UNION ALL SELECT 1 FROM batch_operations o LEFT JOIN batch_preparations p "
-        "ON p.run_id=o.run_id AND p.shard_id=o.shard_id "
-        "WHERE o.run_id=? AND p.ordinal IS NULL "
-        "UNION ALL SELECT 1 FROM submissions s LEFT JOIN batch_preparations p "
-        "ON p.run_id=s.run_id AND p.shard_id=s.batch_uid "
-        "WHERE s.run_id=? AND p.ordinal IS NULL LIMIT 1",
-        (
-            run_id,
-            manifest.batch_shard_count,
-            retry_shard,
-            run_id,
-            manifest.batch_shard_count,
-            retry_shard,
-            run_id,
-            run_id,
-        ),
-    ).fetchone():
-        raise IntegrityError(
-            "Anthropic original Batch contains an unsealed job or operation"
-        )
     jobs: list[OriginalJob] = []
     remote_ids: set[str] = set()
     for shard, members in iter_verified_batch_shards(
@@ -385,17 +360,17 @@ def _read_jobs(
     return tuple(jobs)
 
 
-def retry_create_receipt(
+def retry_create_receipts(
     repository: Repository, manifest: ExecutableRunManifestV14, seal: str
-) -> AnthropicBatchCreateReceiptV1 | None:
+) -> tuple[AnthropicBatchCreateReceiptV1, ...]:
     plan = _ordinary_retry_plan(repository, manifest)
     if plan is None:
-        return None
+        return ()
     account = _account(repository, manifest.run_id)
     scope = ordinary_batch_scope(manifest)
     if account is None or scope is None:
         raise IntegrityError("Anthropic Batch retry lacks its original wave account")
-    create = _read_retry_create(
+    creates = _read_retry_creates(
         repository,
         plan,
         account,
@@ -403,7 +378,11 @@ def retry_create_receipt(
         AnthropicBatchAdapter(manifest.batch_context),
         seal,
     )
-    return create.receipt if create is not None else None
+    return tuple(
+        create.receipt
+        for create in creates
+        if create is not None and create.receipt is not None
+    )
 
 
 def original_jobs(
@@ -475,9 +454,20 @@ def read_wave_create_proof(
 def _release(session: AnthropicBatchSession, job: OriginalJob) -> ReleasedJob | None:
     receipt = job.receipt
     assert receipt is not None
+    return _release_job(session, job.shard, job.members, receipt)
+
+
+def _release_job(
+    session: AnthropicBatchSession,
+    shard: AnthropicBatchShardV1,
+    members: tuple[BatchMemberV1, ...],
+    receipt: AnthropicBatchCreateReceiptV1,
+    *,
+    attempt_number: Literal[1, 2] = 1,
+) -> ReleasedJob | None:
     repository, run_id = session.repository, session.run_id
     source = batch_source_id(
-        session.manifest_sha256, job.shard.shard_id, receipt.instance_id
+        session.manifest_sha256, shard.shard_id, receipt.instance_id
     )
     session.budget.read_ready()
 
@@ -534,8 +524,8 @@ def _release(session: AnthropicBatchSession, job: OriginalJob) -> ReleasedJob | 
     _, submission, _ = session._verify_ready(ready, terminal_status=status)
     if (
         status.provider_state != "ended"
-        or session.wait_sources(job.shard, submission, status) != "settled"
-        or cursor.position != job.shard.member_count
+        or session.wait_sources(shard, submission, status) != "settled"
+        or cursor.position != shard.member_count
         or repository.connection.execute(
             "SELECT 1 FROM batch_facts WHERE run_id=? AND "
             "(kind='conflict' OR (kind='withheld' AND entity_id LIKE ?)) LIMIT 1",
@@ -564,13 +554,14 @@ def _release(session: AnthropicBatchSession, job: OriginalJob) -> ReleasedJob | 
     counts: Counter[str] = Counter()
     positions: dict[int, str] = {}
     messages: set[str] = set()
-    for member in job.members:
+    for member in members:
         session.budget.read_ready()
         linked = committed_member_receipt(
             repository,
             run_id,
             attempt_id=member.attempt_id,
             member_key=member.member_key,
+            attempt_number=attempt_number,
         )
         if linked is None:
             return None
@@ -856,6 +847,17 @@ async def _retry(
             if (job := original.acceptance(seal)) is not None
         )
 
+    def require_previous(
+        shard: AnthropicBatchShardV1, receipt: AnthropicBatchCreateReceiptV1
+    ) -> bool:
+        from judgmentllm.execution.anthropic_batch_retry import verify_retry_members
+
+        members = tuple(members_for_manifest(repository, run_id, shard.shard_id))
+        verify_retry_members(repository, manifest, shard, members)
+        return (
+            _release_job(session, shard, members, receipt, attempt_number=2) is not None
+        )
+
     return await _dispatch_ordinary_retry(
         session,
         manifest,
@@ -865,6 +867,7 @@ async def _retry(
         scratch,
         spec,
         require_originals=require_originals,
+        require_previous=require_previous,
     )
 
 
@@ -958,9 +961,15 @@ async def _drive(
 
     plan = _ordinary_retry_plan(repository, manifest)
     if plan is not None and action != "submit":
-        create = _retry_create(session, plan, account, jobs[0].scope)
-        if create is None or create.receipt is None:
+        creates = _read_retry_creates(
+            repository, plan, account, jobs[0].scope, adapter, seal
+        )
+        first = creates[0]
+        if first is None or first.receipt is None:
             return "partial"
+        for create in creates:
+            if create is not None:
+                _project_retry_create(session, create)
 
     outcome: _Outcome = "ok"
     if action == "poll":

@@ -259,12 +259,12 @@ def _batch_crosswalk(
                         through_event=bundle.cut.event_high_water_mark,
                     )
                     if plan is not None:
-                        if shard_count != manifest.batch_shard_count + 1:
+                        if shard_count != manifest.batch_shard_count + len(plan.shards):
                             raise IntegrityError(
                                 "Anthropic Batch crosswalk has unexpected retry jobs"
                             )
-                        minimum_members = (
-                            manifest.batch_member_count + plan.shard.member_count
+                        minimum_members = manifest.batch_member_count + len(
+                            plan.request_uids
                         )
                 if (
                     shard_count < manifest.batch_shard_count

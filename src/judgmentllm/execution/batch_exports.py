@@ -932,7 +932,7 @@ def export_batch_audit(
             ):
                 from judgmentllm.execution._anthropic_original_waves import (
                     original_jobs,
-                    retry_create_receipt,
+                    retry_create_receipts,
                 )
 
                 wave_receipts = {
@@ -942,11 +942,12 @@ def export_batch_audit(
                     )
                     if job.acceptance is not None
                 }
-                child_receipt = retry_create_receipt(
-                    repository, manifest, cut.source_manifest_sha256
+                wave_receipts.update(
+                    (receipt.instance_id, receipt)
+                    for receipt in retry_create_receipts(
+                        repository, manifest, cut.source_manifest_sha256
+                    )
                 )
-                if child_receipt is not None:
-                    wave_receipts[child_receipt.instance_id] = child_receipt
             files: list[BatchAuditFileV1] = []
             with tempfile.TemporaryDirectory(
                 prefix=".batch-export-", dir=store.root

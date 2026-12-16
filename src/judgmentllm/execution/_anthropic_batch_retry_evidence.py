@@ -85,16 +85,19 @@ def _original_receipt(
 
 
 def committed_member_receipt(
-    repository: Repository, run_id: str, *, attempt_id: str, member_key: str
+    repository: Repository,
+    run_id: str,
+    *,
+    attempt_id: str,
+    member_key: str,
+    attempt_number: Literal[1, 2] = 1,
 ) -> AnthropicBatchMemberReceiptV1 | None:
     """Verify the immutable member receipt and its committed observation."""
     attempt = repository.get_attempt(run_id, attempt_id)
-    if attempt.attempt_number != 1 or member_key != semantic_digest(
+    if attempt.attempt_number != attempt_number or member_key != semantic_digest(
         "batch-member-key-v1", [run_id, attempt.request_uid, attempt_id]
     ):
-        raise IntegrityError(
-            "Anthropic Batch selector differs from its original attempt"
-        )
+        raise IntegrityError("Anthropic Batch member key or attempt number differs")
     member = repository.connection.execute(
         "SELECT shard_id FROM batch_prepared_members WHERE run_id=? AND attempt_id=? AND member_key=?",
         (run_id, attempt_id, member_key),

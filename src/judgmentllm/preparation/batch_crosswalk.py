@@ -16,6 +16,7 @@ from judgmentllm.preparation import _verify_metadata  # pyright: ignore[reportPr
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
+    ExecutableRunManifestV14,
     ExecutableRunManifestV15,
     NativeBatchManifest,
 )
@@ -113,7 +114,10 @@ def iter_batch_crosswalk(
                 or authorization is None
                 or (
                     not (
-                        isinstance(manifest, ExecutableRunManifestV13)
+                        isinstance(
+                            manifest,
+                            ExecutableRunManifestV13 | ExecutableRunManifestV14,
+                        )
                         and manifest.ordinary_partition is not None
                     )
                     and member.shard_id
