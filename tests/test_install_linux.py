@@ -1,20 +1,28 @@
-"""Offline, subprocess tests of the user-run Linux installer."""
+"""Offline subprocess tests of the user-run backend installers."""
 
 import csv
 import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 
 import pytest
+from r_dependencies import require_rscript
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "install_linux.py"
+from scripts import install_linux
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+WINDOWS = sys.platform == "win32"
+SCRIPT = SCRIPTS / ("install_windows.py" if WINDOWS else "install_linux.py")
 PAYLOAD = "a" * 64
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux installer")
+pytestmark = pytest.mark.skipif(
+    sys.platform not in {"linux", "win32"}, reason="Offline installers"
+)
 
 
 def fixture(
@@ -26,6 +34,7 @@ def fixture(
     requires_python: str | None = None,
     extra_wheels: dict[str, str] | None = None,
     payload: str = PAYLOAD,
+    launcher: bool = True,
 ) -> tuple[Path, Path]:
     wheel = directory / f"judgmentllm-1.0-{tag}.whl"
     dist = "judgmentllm-1.0.dist-info"
@@ -43,6 +52,8 @@ def fixture(
         f"{dist}/WHEEL": f"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: {tag}\n",
         f"{dist}/entry_points.txt": "[console_scripts]\njudgmentllm = judgmentllm.cli:main\n",
     }
+    if not launcher:
+        del files[f"{dist}/entry_points.txt"]
     if console_source is not None:
         files["judgmentllm/cli.py"] = console_source
     rows = io.StringIO(newline="")
@@ -69,14 +80,20 @@ def fixture(
 
 
 def run(manifest: Path, destination: Path) -> subprocess.CompletedProcess[str]:
+    env = {"PATH": os.environ["PATH"], "HOME": str(manifest.parent)}
+    if WINDOWS:
+        env.update(SystemRoot=os.environ["SystemRoot"], TEMP=str(manifest.parent))
     return subprocess.run(
-        [sys.executable, str(SCRIPT), str(manifest), str(destination)],
+        [sys.executable, "-I", str(SCRIPT), str(manifest), str(destination)],
         text=True,
         capture_output=True,
-        env={"PATH": os.environ["PATH"], "HOME": str(manifest.parent)},
+        env=env,
     )
 
 
+@pytest.mark.skipif(
+    WINDOWS, reason="Exercises the original standalone Linux entry point"
+)
 def test_python_39_receives_minimum_version_diagnostic(tmp_path: Path) -> None:
     # Simulate the older typing module before executing the standalone entry point.
     entry = (
@@ -107,13 +124,22 @@ def test_python_39_receives_minimum_version_diagnostic(tmp_path: Path) -> None:
 
 
 def test_success_and_existing_destination(tmp_path: Path) -> None:
-    manifest, _ = fixture(tmp_path)
-    dest = tmp_path / "backend"
+    bundle = tmp_path / "study bundle"
+    bundle.mkdir()
+    manifest, _ = fixture(bundle)
+    dest = tmp_path / "study backend"
     result = run(manifest, dest)
     assert result.returncode == 0, result.stderr
-    assert (dest / "bin/judgmentllm").is_file()
+    console = dest / ("Scripts/judgmentllm.exe" if WINDOWS else "bin/judgmentllm")
+    assert console.is_file()
+    if WINDOWS:
+        # Paths may include a non-ASCII user directory on native runners.
+        r_path = json.dumps(str(console), ensure_ascii=False)
+        r_path = "".join(c if c.isascii() else f"\\U{ord(c):08x}" for c in r_path)
+    else:
+        r_path = json.dumps(str(console))
     assert (
-        "RUBRICLLM_BACKEND" in result.stdout and "PAIRWISELLM_BACKEND" in result.stdout
+        f"RUBRICLLM_BACKEND = {r_path}, PAIRWISELLM_BACKEND = {r_path}" in result.stdout
     )
     marker = dest / "keep"
     marker.write_text("existing")
@@ -250,12 +276,11 @@ def test_console_failures_are_safe(
     assert dest.is_dir()
 
 
+@pytest.mark.skipif(WINDOWS, reason="Exercises the original Linux entry point")
 @pytest.mark.parametrize("fails_in_preflight", [True, False])
 def test_bootstrap_failure_reports_prerequisites(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails_in_preflight: bool
 ) -> None:
-    from scripts import install_linux
-
     manifest, _ = fixture(tmp_path)
     dest = tmp_path / "backend"
 
@@ -275,3 +300,134 @@ def test_bootstrap_failure_reports_prerequisites(
     assert "private diagnostic" not in str(error.value)
     assert ("incomplete" in str(error.value)) is not fails_in_preflight
     assert dest.is_dir() is not fails_in_preflight
+
+
+def test_missing_console_leaves_incomplete_install(tmp_path: Path) -> None:
+    manifest, _ = fixture(tmp_path, launcher=False)
+    dest = tmp_path / "study backend"
+    result = run(manifest, dest)
+    assert result.returncode == 1
+    assert "installed console could not be run" in result.stderr
+    assert "incomplete" in result.stderr
+    assert "Sys.setenv" not in result.stdout
+    assert dest.is_dir()
+
+
+@pytest.mark.skipif(WINDOWS, reason="Checks the Windows entry point on Linux")
+def test_windows_entry_refuses_linux(tmp_path: Path) -> None:
+    dest = tmp_path / "study backend"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(SCRIPTS / "install_windows.py"),
+            "absent.json",
+            str(dest),
+        ],
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 1
+    assert result.stderr == "Installation failed: Windows is required\n"
+    assert not result.stdout
+    assert not dest.exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows wheel filename rules")
+def test_windows_refuses_alternate_stream_wheel(tmp_path: Path) -> None:
+    manifest, _ = fixture(tmp_path, extra_wheels={"dep.whl:stream.whl": "b" * 64})
+    dest = tmp_path / "backend"
+    result = run(manifest, dest)
+    assert result.returncode == 1
+    assert "invalid wheel name" in result.stderr
+    assert not dest.exists()
+
+
+def test_windows_entry_reports_missing_companion(tmp_path: Path) -> None:
+    entry = tmp_path / "install_windows.py"
+    shutil.copyfile(SCRIPTS / entry.name, entry)
+    dest = tmp_path / "study backend"
+    result = subprocess.run(
+        [sys.executable, "-I", str(entry), "absent.json", str(dest)],
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 1
+    assert "keep install_linux.py beside install_windows.py" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert not result.stdout
+    assert not dest.exists()
+
+
+UNICODE_WINDOWS_CONSOLE = r"C:\Study Files\Café 研究 😀\Scripts\judgmentllm.exe"
+
+
+@pytest.fixture
+def legacy_windows_output(monkeypatch: pytest.MonkeyPatch) -> str:
+    with (
+        io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict") as output,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(sys, "stdout", output)
+        install_linux.report_installation(UNICODE_WINDOWS_CONSOLE, windows=True)
+        output.seek(0)
+        return output.read()
+
+
+def test_windows_success_report_survives_legacy_output(
+    legacy_windows_output: str,
+) -> None:
+    status, _, selection, next_step = legacy_windows_output.splitlines()
+    assert status.startswith("Installed and verified: C:\\Study Files\\Café ")
+    assert r"\u7814\u7a76 \U0001f600" in status
+    assert selection.isascii()
+    assert r"Caf\U000000e9 \U00007814\U00007a76 \U0001f600" in selection
+    assert "rubricLLM::check_setup()" in next_step
+
+
+@pytest.mark.r_interop
+def test_windows_r_selection_round_trips_after_legacy_output(
+    legacy_windows_output: str,
+) -> None:
+    selection = legacy_windows_output.splitlines()[2]
+    expected = UNICODE_WINDOWS_CONSOLE.encode("utf-8").hex()
+    script = (
+        selection
+        + f"""
+for (name in c("RUBRICLLM_BACKEND", "PAIRWISELLM_BACKEND")) {{
+  actual <- paste(format(charToRaw(enc2utf8(Sys.getenv(name)))), collapse = "")
+  stopifnot(identical(actual, "{expected}"))
+}}
+"""
+    )
+    result = subprocess.run(
+        [require_rscript(), "--vanilla", "-"],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_windows_failure_report_survives_legacy_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_install(manifest: Path, destination: Path, *, platform: str) -> None:
+        raise ValueError(f"Installation is incomplete; inspect {destination}")
+
+    monkeypatch.setattr(
+        sys, "argv", ["install_windows.py", "manifest.json", UNICODE_WINDOWS_CONSOLE]
+    )
+    monkeypatch.setattr(install_linux, "install", fail_install)
+    with (
+        io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict") as output,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(sys, "stderr", output)
+        assert install_linux.main("win32") == 1
+        output.seek(0)
+        diagnostic = output.read()
+    assert "Installation failed: Installation is incomplete" in diagnostic
+    assert r"Café \u7814\u7a76 \U0001f600" in diagnostic
