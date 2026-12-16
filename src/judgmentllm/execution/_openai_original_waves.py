@@ -821,7 +821,7 @@ def _bind_account(
 def _recover_retries(
     session: OpenAIBatchSession,
     *,
-    retry_shard_id: str | None = None,
+    retry_id: str | None = None,
 ) -> tuple[OpenAIBatchShardV1, tuple[BatchMemberV1, ...]] | None:
     from judgmentllm.execution._openai_batch_retry_dispatch import (
         retry_journal,
@@ -850,14 +850,14 @@ def _recover_retries(
             create = retry_receipt(session, intent)
             if create is not None:
                 session.recover_verified_create(intent, create)
-        if shard.shard_id != retry_shard_id:
+        if plan.retry_id != retry_id:
             previous = (shard, members)
     return previous
 
 
 def prepare_wave_retry(
-    session: OpenAIBatchSession, retry_shard_id: str
-) -> Callable[[], None]:
+    session: OpenAIBatchSession, retry_id: str
+) -> Callable[[OpenAIBatchShardV1 | None], bool]:
     """Bind the saved wave account and protect the one-job queue slot."""
     _require_control_bounds(session.budget)
     repository, run_id, manifest = session.repository, session.run_id, session.manifest
@@ -871,9 +871,9 @@ def prepare_wave_retry(
     for job in jobs:
         if job.create is not None:
             session.recover_verified_create(job.intents[-1], job.create)
-    previous_retry = _recover_retries(session, retry_shard_id=retry_shard_id)
+    previous_retry = _recover_retries(session, retry_id=retry_id)
 
-    def require_capacity() -> None:
+    def require_capacity(prior: OpenAIBatchShardV1 | None) -> bool:
         session.check_forward()
         last = jobs[-1]
         # Earlier original waves were released before the last one could be sent.
@@ -894,6 +894,19 @@ def prepare_wave_retry(
                     "validation",
                     "Reconcile and collect the existing OpenAI Batch retry before starting another",
                 )
+        if prior is None:
+            return True
+        accepted = session.wave_creates.get(prior.shard_id)
+        return (
+            accepted is not None
+            and _release(
+                session,
+                prior,
+                tuple(members_for_manifest(repository, run_id, prior.shard_id)),
+                accepted,
+            )
+            is not None
+        )
 
     return require_capacity
 

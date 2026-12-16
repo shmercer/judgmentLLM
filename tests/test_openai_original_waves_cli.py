@@ -25,7 +25,6 @@ from judgmentllm import acollect_batch, native_batch, plan_batch_jobs
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchStopV1,
-    padded_input_tokens,
 )
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution import _openai_original_waves
@@ -1005,69 +1004,174 @@ def prepare_expired_waves(
     return saved, service, invoke, original, failed
 
 
-@pytest.mark.parametrize("bound", ["bytes", "queue"])
-def test_wave_retry_rejects_unfit_selection_before_reconstruction(
-    tmp_path: Path, bound: str
-) -> None:
-    input_padding, options = (
-        (360_000, ("--max-job-input-bytes", "2100000"))
-        if bound == "bytes"
-        else (0, ("--queue-input-tokens", "22000"))
-    )
+def exercise_partitioned_wave_retry(
+    tmp_path: Path,
+    *,
+    comparative: bool = False,
+    job_options: tuple[str, ...] = (),
+) -> tuple[dict[str, Any], dict[str, Any]]:
     saved, service, invoke, original, failed = prepare_expired_waves(
         tmp_path,
-        comparative=False,
+        comparative=comparative,
         overflow=True,
-        input_padding=input_padding,
-        job_options=("--max-job-requests", "4", *options),
+        job_options=job_options,
     )
-    members = [
-        member["preparation"]
-        for member in records(companion(original, "members.jsonl"))
-        if member["preparation"]["member_key"] in failed
+    all_members = records(companion(original, "members.jsonl"))
+    parents = [
+        row["preparation"]
+        for row in all_members
+        if row["preparation"]["member_key"] in failed
     ]
-    assert len(members) == 3 and len({member["shard_id"] for member in members}) == 2
-    assert (sum(member["row_bytes"] for member in members) > 2 * 1024**2) == (
-        bound == "bytes"
-    )
-    estimated_tokens = sum(
-        padded_input_tokens(member["row_bytes"]) for member in members
-    )
-    queue_allowance = 17_600 if bound == "queue" else 16_000_000
-    assert (estimated_tokens > queue_allowance) == (bound == "queue")
-
-    def retry_state() -> tuple[int, ...]:
-        with ReadOnlyRepository(tmp_path / "store") as repo:
-            return tuple(
-                repo.connection.execute(statement).fetchone()[0]
-                for statement in (
-                    "SELECT count(*) FROM retry_operations",
-                    "SELECT count(*) FROM attempts",
-                    "SELECT count(*) FROM batch_preparations",
-                    "SELECT count(*) FROM batch_operations",
-                    "SELECT count(*) FROM artifacts",
-                )
+    with service.connect() as db:
+        for parent in parents:
+            request_uid = parent["request_uid"]
+            child_key = semantic_digest(
+                "batch-member-key-v1",
+                ["001", request_uid, stable_id("attempt", "001", request_uid, 2)],
+            )
+            db.execute(
+                "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+                (child_key, parent["member_key"]),
             )
 
-    before = retry_state()
-    traffic = service.events()
-    invoke(
+    retry = (
         "retry",
         *saved,
         "--bundle-id",
         original["manifest"]["bundle_id"],
         "--retry-id",
-        "unfit",
-        cut="retry_before_reconstruction",
-        exit_code=2,
-        error_category="unsupported_capability",
-        error_message="Select fewer request UIDs to fit the retry within one sealed OpenAI Batch job",
+        "partitioned",
     )
-    assert retry_state() == before
-    assert [
-        event for event in service.events()[len(traffic) :] if event[0] != "LOOKUP"
-    ] == []
+    if comparative:
+        retry += tuple(
+            argument
+            for parent in reversed(parents)
+            for argument in ("--request-uid", parent["request_uid"])
+        )
+    service.set("initial_status", "expired")
+    invoke(*retry, cut="after_openai_retry_attempts", exit_code=77)
     assert posts(service) == POSTS * 2
+    registered = named_audit(tmp_path, saved)
+    jobs = records(companion(registered, "jobs.jsonl"))
+    retry_ids = [job["preparation"]["shard_id"] for job in jobs[2:]]
+    assert [job["preparation"]["member_count"] for job in jobs] == [2, 2, 2, 1]
+    assert [job["remote_id"] for job in jobs] == ["batch_1", "batch_2", None, None]
+
+    first = invoke(*retry, exit_code=3)
+    assert first["retry_shard_id"] == retry_ids[0]
+    assert first["retry_shard_ids"] == retry_ids
+    assert first["eligible_requests"] == first["selected_requests"] == 3
+    assert first["retried_requests"] == 2
+    assert first["create_receipt"]["remote_id"] == "batch_3"
+    assert invoke(*retry, exit_code=3) == first
+    assert posts(service) == POSTS * 3
+
+    expire_wave(service, 3, count=1)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("resume", *saved, exit_code=3)
+    assert posts(service) == POSTS * 3
+    service.set("initial_status", "completed")
+    service.set("lose_create_ack", True)
+    uncertain = invoke(*retry, exit_code=3)
+    assert uncertain["retry_shard_ids"] == retry_ids
+    assert uncertain["retried_requests"] == 2
+    assert uncertain["successful_requests"] == 1
+    assert uncertain["batch"]["unresolved_operations"] == 1
+    service.set("lose_create_ack", False)
+    invoke(
+        *retry,
+        key="synthetic-replacement-key",
+        exit_code=2,
+        error_category="retry_account_unverified",
+    )
+    service.set("incomplete_batch_listing", True)
+    invoke(*retry, exit_code=3)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    assert posts(service) == POSTS * 4
+    service.set("incomplete_batch_listing", False)
+    accepted = invoke(*retry)
+    assert accepted["retry_shard_ids"] == retry_ids
+    assert accepted["retried_requests"] == 3
+    assert accepted["create_receipt"]["remote_id"] == "batch_4"
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("resume", *saved)
+    invoke("collect", *saved, "--wait")
+    final = invoke(*retry)
+    assert final["successful_requests"] == 2
+    assert final["remaining_failed_requests"] == 1
+    assert final["original_jobs"] == first["original_jobs"]
+    assert final["create_receipt"] == accepted["create_receipt"]
+    assert posts(service) == POSTS * 4
+
+    original_wire = {
+        row["custom_id"]: row
+        for i in (1, 2)
+        for row in map(json.loads, service.file(f"file-input_{i}")[0].splitlines())
+    }
+    retry_wire = [
+        row
+        for i in (3, 4)
+        for row in map(json.loads, service.file(f"file-input_{i}")[0].splitlines())
+    ]
+    combined = named_audit(tmp_path, saved)
+    members = records(companion(combined, "members.jsonl"))
+    assert members[:4] == all_members
+    assert [job["remote_id"] for job in records(companion(combined, "jobs.jsonl"))] == [
+        "batch_1",
+        "batch_2",
+        "batch_3",
+        "batch_4",
+    ]
+    for child, wire, parent in zip(members[4:], retry_wire, parents, strict=True):
+        prepared = child["preparation"]
+        assert prepared["parent_receipt_sha256"]
+        assert prepared["attempt_id"] == stable_id(
+            "attempt", "001", parent["request_uid"], 2
+        )
+        assert prepared["member_key"] == wire["custom_id"] != parent["member_key"]
+        assert wire == {
+            **original_wire[parent["member_key"]],
+            "custom_id": wire["custom_id"],
+        }
+    for audit in (original, registered):
+        assert (
+            cli(
+                tmp_path,
+                "results",
+                "provenance",
+                *saved,
+                "--bundle-id",
+                audit["manifest"]["bundle_id"],
+            )
+            == audit
+        )
+
+    observations = [row["evidence"] for row in members]
+    assert len({row["identity"]["observation_id"] for row in observations}) == 7
+    assert sum(row["usage"]["input_tokens"] or 0 for row in observations) == 60
+    assert sum(row["usage"]["output_tokens"] or 0 for row in observations) == 30
+    assert sum(row["usage"]["input_tokens"] is None for row in observations) == 4
+    assert all(row["usage"]["reported_cost"] is None for row in observations)
+    with ReadOnlyRepository(Path(saved[-1])) as repository:
+        summary = repository.summary("001")
+        assert summary.logical_completed_tasks == (3 if comparative else 6)
+        assert summary.attempts == 7
+    return original, combined
+
+
+@pytest.mark.parametrize(
+    "job_options",
+    [
+        (),
+        ("--max-job-requests", "4", "--max-job-input-bytes", "4000"),
+        ("--max-job-requests", "4", "--queue-input-tokens", "22000"),
+    ],
+    ids=["requests", "bytes", "queue"],
+)
+def test_installed_partitioned_wave_retry(
+    tmp_path: Path, job_options: tuple[str, ...]
+) -> None:
+    exercise_partitioned_wave_retry(tmp_path, job_options=job_options)
 
 
 def exercise_wave_retry(
@@ -1101,15 +1205,6 @@ def exercise_wave_retry(
         exit_code=2,
         error_category="validation",
     )
-    if overflow:
-        invoke(
-            *args,
-            "--retry-id",
-            "too-large",
-            exit_code=2,
-            error_category="unsupported_capability",
-            error_message="Select fewer request UIDs to fit the retry within one sealed OpenAI Batch job",
-        )
     assert posts(service) == POSTS * 2
     original_status = invoke("status", *saved, key="")
     with service.connect() as db:
@@ -1184,6 +1279,7 @@ def exercise_wave_retry(
             == pending_audit
         )
 
+    assert "retry_shard_ids" not in accepted_from_command
     assert accepted_from_command["eligible_requests"] == len(parents)
     assert accepted_from_command["retried_requests"] == len(selected)
     assert accepted_from_command["create_receipt"]["remote_id"] == "batch_3"
@@ -1443,11 +1539,18 @@ def test_original_wave_retry_rechecks_evidence_under_ownership(
 
 
 @pytest.mark.r_interop
-def test_r_reads_installed_comparative_wave_retry(tmp_path: Path) -> None:
-    original, combined = exercise_wave_retry(tmp_path, comparative=True)
+@pytest.mark.parametrize("partitioned", [False, True], ids=["single", "partitioned"])
+def test_r_reads_installed_comparative_wave_retry(
+    tmp_path: Path, partitioned: bool
+) -> None:
+    original, combined = (
+        exercise_partitioned_wave_retry(tmp_path, comparative=True)
+        if partitioned
+        else exercise_wave_retry(tmp_path, comparative=True)
+    )
     saved = ("--run", "001", "--store", str(tmp_path / "store"))
     reader = cli(tmp_path, "installed-identity")["package_payload_sha256"]
-    for report, count in ((original, 4), (combined, 5)):
+    for report, count in ((original, 4), (combined, 7 if partitioned else 5)):
         cut = (*saved, "--bundle-id", report["manifest"]["bundle_id"])
         published = cli(tmp_path, "batch", "crosswalk", *cut, "--file")
         envelope = cli(
@@ -1479,21 +1582,32 @@ def test_r_reads_installed_comparative_wave_retry(tmp_path: Path) -> None:
             members <- rows(args[[4L]])
             csv <- read.csv(args[[5L]], colClasses = "character", na.strings = "NA")
             attempt <- function(row) row$attempt_id
-            child <- x[[5L]]
-            parent <- Filter(function(row) row$request_uid == child$request_uid &&
-                             row$attempt_number == 1L, x)
+            crosswalk_ids <- vapply(x, attempt, "")
+            csv_order <- match(crosswalk_ids, csv$attempt_id)
+            stopifnot(!anyNA(csv_order), !anyDuplicated(csv_order),
+                      length(csv_order) == nrow(csv))
+            for (i in seq.int(5L, length(x))) {
+              child <- x[[i]]
+              parent <- Filter(function(row) row$request_uid == child$request_uid &&
+                               row$attempt_number == 1L, x)
+              stopifnot(
+                length(parent) == 1L, child$attempt_number == 2L,
+                identical(child$pair_uid, csv$pair_uid[[csv_order[[i]]]]),
+                identical(child$pair_uid, parent[[1L]]$pair_uid),
+                identical(child$presented_order, parent[[1L]]$presented_order),
+                identical(child$original_order, c("001", "002"))
+              )
+            }
             physical <- lapply(members, function(row) row$evidence)
+            partitioned <- length(x) == 7L
             stopifnot(
               identical(original, final[seq_along(original)]),
               identical(vapply(final, attempt, ""), csv$attempt_id),
-              identical(vapply(x, attempt, ""), csv$attempt_id),
-              length(parent) == 1L, child$attempt_number == 2L,
-              identical(child$pair_uid, csv$pair_uid[[5L]]),
-              identical(child$pair_uid, parent[[1L]]$pair_uid),
-              identical(child$presented_order, parent[[1L]]$presented_order),
-              identical(child$original_order, c("001", "002")),
-              csv$status[[5L]] == "complete", all(is.na(csv$p_left)),
-              sum(vapply(physical, function(x) is.null(x$usage$input_tokens), FALSE)) == 2L,
+              identical(sort(csv$status[csv_order][-seq_along(original)]),
+                        if (partitioned) c("complete", "complete", "errored") else "complete"),
+              all(is.na(csv$p_left)),
+              sum(vapply(physical, function(x) is.null(x$usage$input_tokens), FALSE)) ==
+                if (partitioned) 4L else 2L,
               sum(vapply(physical, function(x) sum(x$usage$input_tokens), 0)) == 60
             )
             """,

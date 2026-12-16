@@ -83,7 +83,6 @@ from judgmentllm.persistence.repository import (
     run_directory_path,
     verification_scratch_directory,
 )
-from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
     _preflight_v12_write,  # pyright: ignore[reportPrivateUsage]
@@ -2300,7 +2299,7 @@ async def aretry_openai_batch(
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
 ) -> OpenAIBatchRetryStatusV1:
-    """Submit one explicitly authorized follow-up job, or recover that identity."""
+    """Submit or recover the next explicitly authorized follow-up job."""
     from judgmentllm.execution._openai_batch_admission import (
         control_ordinary_responses,
         has_study_approval,
@@ -2311,6 +2310,7 @@ async def aretry_openai_batch(
         read_plan,
         retry_command,
         retry_counts,
+        retry_jobs,
     )
     from judgmentllm.execution._openai_original_waves import prepare_wave_retry
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
@@ -2360,10 +2360,7 @@ async def aretry_openai_batch(
         try:
             require_capacity = None
             if manifest.ordinary_partition is not None:
-                require_capacity = prepare_wave_retry(
-                    session,
-                    stable_id("native-batch-retry-shard", identifier, command.retry_id),
-                )
+                require_capacity = prepare_wave_retry(session, command.retry_id)
             else:
                 original = await control_ordinary_responses(
                     session,
@@ -2395,17 +2392,24 @@ async def aretry_openai_batch(
                 ) from None
         finally:
             await budget.close_reader(adapter)
-        counts = retry_counts(session.repository, plan, accepted=create is not None)
+        counts = retry_counts(session.repository, plan)
+        jobs = retry_jobs(plan)
         status = _batch_status(identifier, root)
         return OpenAIBatchRetryStatusV1.model_validate(
             {
                 **status.model_dump(),
-                "outcome": "partial" if create is None else "ok",
+                "outcome": "ok"
+                if create is not None
+                and counts["retried_requests"] == counts["selected_requests"]
+                else "partial",
                 "create_receipt": create,
                 "retry_id": plan.retry_id,
                 "bundle_id": plan.command.bundle_id,
                 "audit_manifest_sha256": plan.audit_manifest_sha256,
-                "retry_shard_id": plan.shard.shard_id,
+                "retry_shard_id": jobs[0].shard.shard_id,
+                "retry_shard_ids": tuple(job.shard.shard_id for job in jobs)
+                if len(jobs) > 1
+                else (),
                 **counts,
             }
         )

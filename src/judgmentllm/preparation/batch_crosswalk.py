@@ -15,6 +15,7 @@ from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _verify_metadata  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV13,
     ExecutableRunManifestV15,
     NativeBatchManifest,
 )
@@ -110,8 +111,14 @@ def iter_batch_crosswalk(
                 or request.scheduling_ordinal >= manifest.batch_member_count
                 or attempt.attempt_number <= 1
                 or authorization is None
-                or member.shard_id
-                != stable_id("native-batch-retry-shard", run_id, authorization)
+                or (
+                    not (
+                        isinstance(manifest, ExecutableRunManifestV13)
+                        and manifest.ordinary_partition is not None
+                    )
+                    and member.shard_id
+                    != stable_id("native-batch-retry-shard", run_id, authorization)
+                )
             ):
                 raise IntegrityError(
                     "Batch crosswalk retry differs from its original member"

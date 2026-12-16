@@ -1642,19 +1642,25 @@ original request UIDs, including every task of each grouped request. The run
 owner verifies the saved evidence again immediately before each POST,
 including current disputes and stop or cancel-all references. One owned
 transaction registers the retry identity, every attempt and parent receipt
-link, and a single retry input shard. The exact sealed provider request bodies
-are reused with new Batch member keys. Each original request can acquire at
-most one retry attempt through this route.
+link, and the retry input shards. Each selected physical request stays whole.
+The exact sealed provider request bodies are reused with new Batch member
+keys. Each original request can acquire at most one retry attempt through
+this route.
 
 For an ordinary wave run, all original jobs must be accepted and settled
-before a retry can send. A retry can include failures from several original
-jobs if the selection fits one job within the sealed request, byte and queue
-limits. The executor checks those limits against the registered original row
-lengths before rebuilding request bodies. It then checks the rebuilt bytes
-before registering the retry. Select fewer request UIDs if the full selection
-exceeds those limits. An interrupted or uncertain retry holds that slot until
-the same retry is reconciled and collected. A subsequent retry can select
-other eligible original requests after the previous retry has verified terminal results.
+before a retry can send. An oversized selection is packed in original order
+into consecutive jobs under the sealed request, encoded-byte and estimated
+queue limits and the existing per-retry job ceilings. The executor checks
+the registered original row lengths before rebuilding bodies, then verifies
+the rebuilt job sizes before authorization. A request that cannot fit by
+itself prevents authorization of the selection.
+
+One retry ID owns the full partition and its durable attempts. Each explicit
+retry invocation can send one job. The next job is eligible for dispatch
+after the prior job has a verified create receipt, terminal status, settled
+results and collector-owned EOF for all of its result files. A verified
+member error can settle a job and release the slot. An interrupted or
+uncertain job holds the slot, including against a different retry ID.
 Plain collection reads accepted retry jobs using their own receipts alongside
 the original jobs. The `original_jobs` field continues to report the sealed
 original jobs, and the combined audit includes each registered retry job
@@ -1676,10 +1682,10 @@ already registered request.
 Use ordinary `batch collect` or `batch resume` once the retry create is
 accepted. These controls use the original credential and the receipts for
 each accepted job. They can project a saved create acknowledgment locally.
-Further mutations require an explicit retry command. The original create
-proof and named audit cuts stay available. Publish an original-only settled
-cut or export its original rubric schedule before starting an operational
-retry. Use a new ordinary provenance bundle for the combined attempts.
+Repeat the explicit retry command to advance to the next job after collection.
+The original create proof and named audit cuts stay available. Publish an
+original-only settled cut or export its original rubric schedule before
+starting an operational retry. Use a new ordinary provenance bundle for the combined attempts.
 
 Scientific results retain both attempts. One physical observation accounts
 for each returned Batch member regardless of logical task count, repeated

@@ -1932,32 +1932,39 @@ Inspection returns `data.requests` with stable original request, attempt,
 member and task identities and per-request reasons. `verified_expiration`
 identifies an eligible physical request. Dispatch rechecks eligibility against
 the audit and current local evidence. Repeat `--request-uid` for a subset,
-or omit it to select every eligible request. For original wave runs, the
-selection can span jobs and must fit within one job under the run's sealed
-limits. Select fewer request UIDs if the command reports that the selection
-is too large. Reconcile and collect an existing retry before submitting a
-different selection in that wave run. Use the original credential.
+or omit it to select every eligible request. For original wave runs, larger
+selections automatically split into jobs using the saved limits. Use the
+original credential. Reconcile and collect an existing retry before
+submitting a different selection in that wave run.
 Supply `--config` with the original settings when needed to reopen a
 minimal-capture run. Optional `--progress-jsonl` emits up to two redacted
 progress records on stderr. The version-1 envelope remains one line on stdout.
 
-Exit 0 means the retry job has a verified accepted create receipt in
-`data.create_receipt`. Save that receipt, `data.retry_id`,
+Exit 0 means all jobs for this retry ID have verified accepted create
+receipts. Save `data.create_receipt`, `data.retry_id`,
 `data.retry_shard_id`, `data.bundle_id`, `data.audit_manifest_sha256` and
-`data.source_manifest_sha256`. `eligible_requests` counts all eligible
-original requests at authorization. `selected_requests` counts its frozen
-subset. `retried_requests` counts selected requests in the accepted job.
-`successful_requests` counts selected requests whose new attempts are
+`data.source_manifest_sha256`. For a partitioned retry,
+`data.retry_shard_id` identifies the first job,
+`data.retry_shard_ids` lists all retry jobs in dispatch order, and
+`data.create_receipt` reports the latest verified acceptance available to
+the invocation. Use the named provenance bundle for each individual job's
+receipt. `eligible_requests` counts all eligible original physical requests
+at authorization. `selected_requests` counts the frozen selection.
+`retried_requests` counts the selected requests in accepted jobs.
+`successful_requests` counts selected requests whose retry attempts are
 complete for every logical task. `remaining_failed_requests` counts the
-rest of that subset, including requests still awaiting results.
+rest of that selection, including requests still awaiting results.
 
-Exit 3 indicates partial completion. Repeat the exact command with the same
-retry ID and selection to recover the existing intent, upload or create.
-An unresolved acknowledgment does not authorize a new POST. Exit 2 with
+Exit 3 indicates partial completion. Use ordinary `batch collect` or
+`batch resume` to collect verified accepted jobs. Collection can also return
+exit 3 while later jobs await dispatch. Repeat the exact retry command with
+the original bundle, retry ID and selection to reconcile an
+interrupted job or submit the next job once the previous job has settled.
+An unresolved acknowledgment keeps the slot held. Exit 2 with
 `retry_account_unverified` requires the original configured credential.
-After acceptance, use ordinary collection or resume, then publish a new
-provenance bundle for the combined attempts. Replay the same retry command
-to read the saved receipt and refreshed subset counts. The Python functions
+After the final collection, publish a new provenance bundle for the combined
+attempts. Replay the same retry command to read refreshed counts.
+The Python functions
 are `native_batch.inspect_openai_batch_retry`,
 `native_batch.retry_openai_batch` and `native_batch.aretry_openai_batch`.
 [Eligibility and transport contract](native-batch.md#explicit-eligible-failure-retry-for-ordinary-responses-batch)
