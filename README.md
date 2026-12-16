@@ -22,7 +22,7 @@ JudgmentLLM provides typed, provider-independent contracts for ordinal rubric sc
 
 Python 3.11+, Linux, Windows, and macOS are supported. The core uses Pydantic 2, PyYAML, Jinja2, and Typer; pandas and PyArrow are not required.
 
-The R architecture is CLI-first: call the standalone installed executable, normally with `processx`, and exchange canonical JSONL or R-compatible CSV files. `pairwiseLLM` consumes these files for statistical analysis in R. A functional thin `rubricLLM` wrapper for the run lifecycle belongs to Milestone 6; `reticulate` is optional and secondary. Ordinary R use requires no HTTP server. See [R interoperability](https://github.com/shmercer/judgmentllm/blob/main/docs/r-interoperability.md) for the approved architecture and current offline examples.
+For R and RStudio, start with the [shared setup guide](docs/r-interoperability.md#shared-setup-for-r-and-rstudio). The coordinated study builds and installer are not yet frozen. `rubricLLM` provides direct-scoring workflows and `pairwiseLLM` supports comparative analysis; their development integrations use the standalone JudgmentLLM backend. Ordinary R use requires no HTTP server. See [R interoperability](docs/r-interoperability.md) for contracts and offline examples.
 
 ## Providers, endpoints and execution modes
 
@@ -278,7 +278,7 @@ the core package only.
 
 ## Optional dependencies and later milestones
 
-Extras remain `openai`, `anthropic`, `google`, `together`, `ollama`, `typesafe`, `parquet`, `api`, and `all`. Use the route table above for implementation and qualification. [M5 native Batch](docs/native-batch.md) covers the offline OpenAI lifecycle, Anthropic V14 preparation and audit, and Gemini Developer V15 preparation and inspection. Live Batch activation, other native Batch adapters, Together/Ollama live runners, the M6 CLI-first `rubricLLM` wrapper and M7 optional local FastAPI remain later work under the [implementation plan](docs/implementation-plan.md). R calls operate on runs/files or sized task groups, not one Python process per judgment.
+Extras remain `openai`, `anthropic`, `google`, `together`, `ollama`, `typesafe`, `parquet`, `api`, and `all`. Use the route table above for implementation and qualification. [M5 native Batch](docs/native-batch.md) covers the offline OpenAI lifecycle, Anthropic V14 preparation and audit, and Gemini Developer V15 preparation and inspection. Other native Batch adapters, Together/Ollama live runners and M7 optional local FastAPI remain later work under the [implementation plan](docs/implementation-plan.md). The development R wrappers have route-specific offline evidence; the coordinated study release remains pending. R calls operate on runs/files or sized task groups, not one Python process per judgment.
 
 The repository is [shmercer/judgmentllm](https://github.com/shmercer/judgmentllm), licensed under [MIT](https://github.com/shmercer/judgmentllm/blob/main/LICENSE), and not yet published to PyPI. The core does not implement Bradley–Terry fitting, adaptive pairing, or rubric calibration; these remain in `pairwiseLLM`.
 
