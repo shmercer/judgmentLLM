@@ -1244,8 +1244,8 @@ Keep the store, run, original manifest seal and the original settled audit
 bundle. Use `batch retry --inspect --json` to read eligibility. Keep
 `request_uid`, `task_ids`, `original_attempt_id` and `member_key` as
 character values. Record one retry ID before invoking the same command with
-`--retry-id` and either repeated `--request-uid` or no selection. On exit
-3, retain the same retry ID, original bundle and selection for reconciliation.
+`--retry-id` and your explicit UID selection, if any. On exit 3, retain the
+same retry ID, original bundle and selection for reconciliation.
 Check `judgmentllm --capabilities` for `openai-responses-wave-retry-v1` before
 dispatching retry for an original wave run. Save the named audit after all
 original jobs settle.
@@ -1266,6 +1266,25 @@ and presentation order. Count provider-reported usage once per
 usage and cost as missing values. Derive the analysis dataset using an
 explicit outcome and attempt policy. The original named audit remains
 available to reconstruct the pre-retry results.
+
+### Pass explicit Batch retry selections from R
+
+Both `pairwiseLLM` and `rubricLLM` can use one selector argument pair for
+ordinary Responses or Messages Batch. Check the chosen executable for
+`batch-retry-request-uid-file-v1` in `--capabilities` in addition to the
+applicable provider capability. Write the eligible original `request_uid`
+character vector to a private temporary file with `writeLines(uids, path,
+useBytes = TRUE)`. Pass `c("--request-uid-file", path)` as two elements of
+the launcher argument vector. Apply the same [file grammar and bounds](cli-spec.md#select-batch-retry-requests-from-a-file)
+on every platform. This also works with offline `batch retry --inspect`.
+
+Keep the original bundle, retry ID, and selected character vector for explicit
+replay. The launcher can remove its temporary file when the process exits
+and recreate it from the same UIDs for another invocation. Omit both selectors
+only when all eligible original requests are intended. For a backend without
+the file capability, use repeated `--request-uid` only for a selection that
+fits the platform's launch limit, or require an updated backend for that
+explicit selection.
 
 ## M5 PR4 Anthropic Batch acceptance
 
@@ -1349,7 +1368,8 @@ the actual partial, reconciled and missing-member cuts. Pass the scoring kind
 Check for `anthropic-messages-expiration-retry-v1` in the installed CLI
 capabilities. The CLI retry workflow uses the original run and original
 V3 audit bundle, a stable retry ID, and an optional physical request UID
-selection. Ordinary collection reads the accepted follow-up job on that
+[selection](#pass-explicit-batch-retry-selections-from-r). Ordinary collection
+reads the accepted follow-up job on that
 run. Use a newly named V3 bundle for both attempts. Preserve string IDs,
 join results by run and attempt IDs, and count usage from `members.jsonl`
 once per physical observation ID. Comparative crosswalks preserve both
