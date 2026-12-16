@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Install a verified local wheel set into a new Linux virtual environment."""
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -8,15 +10,27 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn, cast
+
+if TYPE_CHECKING:
+    from typing import TypeGuard
 
 
-def fail(message):
+def fail(message: str) -> NoReturn:
     raise ValueError(message)
 
 
-def unique_fields(pairs):
-    fields = {}
+def is_json_object(value: object) -> TypeGuard[dict[str, object]]:
+    if not isinstance(value, dict):
+        return False
+    # Treat the keys and values as unvalidated until checked by the caller.
+    return all(isinstance(key, str) for key in cast("Mapping[object, object]", value))
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields: dict[str, object] = {}
     for key, value in pairs:
         if key in fields:
             fail(f"duplicate manifest key: {key!r}")
@@ -24,7 +38,7 @@ def unique_fields(pairs):
     return fields
 
 
-def bootstrap_venv(path, env):
+def bootstrap_venv(path: Path, env: Mapping[str, str]) -> None:
     result = subprocess.run(
         [sys.executable, "-I", "-m", "venv", str(path)],
         check=False,
@@ -37,17 +51,17 @@ def bootstrap_venv(path, env):
         )
 
 
-def install(manifest_path, destination):
+def install(manifest_path: str | Path, destination: str | Path) -> None:
     if sys.platform != "linux":
         fail("Linux is required")
     if sys.version_info < (3, 11):  # noqa: UP036 - entry point must explain unsupported Python
         fail("Python 3.11 or newer is required")
     manifest_path = Path(manifest_path).resolve(strict=True)
-    manifest = json.loads(
+    manifest: object = json.loads(
         manifest_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields
     )
     if (
-        not isinstance(manifest, dict)
+        not is_json_object(manifest)
         or set(manifest)
         != {"schema_version", "wheels", "package_version", "package_payload_sha256"}
         or type(manifest["schema_version"]) is not int
@@ -64,16 +78,9 @@ def install(manifest_path, destination):
         or not re.fullmatch(r"[0-9a-f]{64}", payload)
     ):
         fail("invalid expected package identity")
-    if not isinstance(wheels, dict) or not wheels:
+    if not is_json_object(wheels) or not wheels:
         fail("manifest must list wheels and their SHA-256 values")
-    if (
-        sum(
-            name.lower().startswith("judgmentllm-")
-            for name in wheels
-            if isinstance(name, str)
-        )
-        != 1
-    ):
+    if sum(name.lower().startswith("judgmentllm-") for name in wheels) != 1:
         fail("manifest must include exactly one judgmentllm wheel")
     dest = Path(destination).absolute()
     if dest.exists() or dest.is_symlink():
@@ -82,12 +89,11 @@ def install(manifest_path, destination):
         fail(f"destination parent does not exist: {dest.parent}")
     # Copy and hash before creating the destination. Pip sees only these copies.
     with tempfile.TemporaryDirectory(prefix="judgmentllm-wheels-") as temporary:
-        copies = []
-        missing = []
+        copies: list[str] = []
+        missing: list[str] = []
         for name, expected in wheels.items():
             if (
-                not isinstance(name, str)
-                or Path(name).name != name
+                Path(name).name != name
                 or not name.endswith(".whl")
                 or not isinstance(expected, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", expected)
@@ -178,14 +184,14 @@ def install(manifest_path, destination):
                     f"installed console identity check failed (exit {result.returncode}); check the artifact set"
                 )
             try:
-                identity = json.loads(result.stdout)
+                identity: object = json.loads(result.stdout)
             except (ValueError, TypeError):
                 fail("installed console returned invalid identity JSON")
-            if not isinstance(identity, dict) or not isinstance(
-                identity.get("data"), dict
-            ):
+            if not is_json_object(identity):
                 fail("installed console returned invalid identity JSON shape")
-            data = identity["data"]
+            data = identity.get("data")
+            if not is_json_object(data):
+                fail("installed console returned invalid identity JSON shape")
             if (
                 identity.get("command") != "installed-identity"
                 or identity.get("status") != "ok"
@@ -206,13 +212,20 @@ def install(manifest_path, destination):
     print("Then run rubricLLM::check_setup() and pairwiseLLM::check_setup().")
 
 
-def main():
+class _Arguments(argparse.Namespace):
+    manifest: Path
+    destination: Path
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "manifest", help="path to the trusted local verification manifest"
+        "manifest", type=Path, help="path to the trusted local verification manifest"
     )
-    parser.add_argument("destination", help="new directory for the isolated backend")
-    args = parser.parse_args()
+    parser.add_argument(
+        "destination", type=Path, help="new directory for the isolated backend"
+    )
+    args = parser.parse_args(namespace=_Arguments())
     try:
         install(args.manifest, args.destination)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:

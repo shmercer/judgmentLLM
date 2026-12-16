@@ -2,7 +2,6 @@
 
 import csv
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -19,13 +18,15 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux installer
 
 
 def fixture(
-    directory,
+    directory: Path,
     *,
-    requires=None,
-    console_source=None,
-    tag="py3-none-any",
-    requires_python=None,
-):
+    requires: str | None = None,
+    console_source: str | None = None,
+    tag: str = "py3-none-any",
+    requires_python: str | None = None,
+    extra_wheels: dict[str, str] | None = None,
+    payload: str = PAYLOAD,
+) -> tuple[Path, Path]:
     wheel = directory / f"judgmentllm-1.0-{tag}.whl"
     dist = "judgmentllm-1.0.dist-info"
     metadata = "Metadata-Version: 2.1\nName: judgmentllm\nVersion: 1.0\n"
@@ -53,18 +54,21 @@ def fixture(
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, contents in files.items():
             archive.writestr(name, contents)
+    wheels = {wheel.name: hashlib.sha256(wheel.read_bytes()).hexdigest()}
+    if extra_wheels is not None:
+        wheels.update(extra_wheels)
     manifest = {
         "schema_version": 1,
-        "wheels": {wheel.name: hashlib.sha256(wheel.read_bytes()).hexdigest()},
+        "wheels": wheels,
         "package_version": "1.0",
-        "package_payload_sha256": PAYLOAD,
+        "package_payload_sha256": payload,
     }
     path = directory / "manifest.json"
     path.write_text(json.dumps(manifest))
     return path, wheel
 
 
-def run(manifest, destination):
+def run(manifest: Path, destination: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(SCRIPT), str(manifest), str(destination)],
         text=True,
@@ -73,7 +77,36 @@ def run(manifest, destination):
     )
 
 
-def test_success_and_existing_destination(tmp_path):
+def test_python_39_receives_minimum_version_diagnostic(tmp_path: Path) -> None:
+    # Simulate the older typing module before executing the standalone entry point.
+    entry = (
+        "import runpy, sys, typing\n"
+        "sys.version_info = (3, 9, 0, 'final', 0)\n"
+        "del typing.TypeGuard\n"
+        "runpy.run_path(sys.argv.pop(1), run_name='__main__')\n"
+    )
+    dest = tmp_path / "backend"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            entry,
+            str(SCRIPT),
+            str(tmp_path / "manifest.json"),
+            str(dest),
+        ],
+        text=True,
+        capture_output=True,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+    )
+    assert result.returncode == 1
+    assert result.stderr == "Installation failed: Python 3.11 or newer is required\n"
+    assert not result.stdout
+    assert not dest.exists()
+
+
+def test_success_and_existing_destination(tmp_path: Path) -> None:
     manifest, _ = fixture(tmp_path)
     dest = tmp_path / "backend"
     result = run(manifest, dest)
@@ -89,7 +122,7 @@ def test_success_and_existing_destination(tmp_path):
     assert marker.read_text() == "existing"
 
 
-def test_corrupt_wheel_does_not_touch_existing_installation(tmp_path):
+def test_corrupt_wheel_does_not_touch_existing_installation(tmp_path: Path) -> None:
     manifest, wheel = fixture(tmp_path)
     wheel.write_bytes(b"corrupt")
     existing = tmp_path / "existing"
@@ -101,7 +134,7 @@ def test_corrupt_wheel_does_not_touch_existing_installation(tmp_path):
     assert (existing / "marker").read_text() == "keep"
 
 
-def test_missing_dependency_leaves_incomplete_install(tmp_path):
+def test_missing_dependency_leaves_incomplete_install(tmp_path: Path) -> None:
     manifest, _ = fixture(tmp_path, requires="missing-test-dependency>=1")
     dest = tmp_path / "backend"
     result = run(manifest, dest)
@@ -111,13 +144,10 @@ def test_missing_dependency_leaves_incomplete_install(tmp_path):
     assert dest.is_dir()
 
 
-def test_missing_manifest_wheels_are_reported_before_install(tmp_path):
-    manifest, _ = fixture(tmp_path)
-    data = json.loads(manifest.read_text())
+def test_missing_manifest_wheels_are_reported_before_install(tmp_path: Path) -> None:
     first = "first_dependency-1.0-py3-none-any.whl"
     second = "second_dependency-1.0-py3-none-any.whl"
-    data["wheels"].update({second: "b" * 64, first: "c" * 64})
-    manifest.write_text(json.dumps(data))
+    manifest, _ = fixture(tmp_path, extra_wheels={second: "b" * 64, first: "c" * 64})
     dest = tmp_path / "backend"
     result = run(manifest, dest)
     assert result.returncode == 1
@@ -134,7 +164,9 @@ def test_missing_manifest_wheels_are_reported_before_install(tmp_path):
         ('999, "schema_version": 1', "duplicate manifest key: 'schema_version'"),
     ],
 )
-def test_invalid_schema_versions_stop_before_install(tmp_path, version, diagnostic):
+def test_invalid_schema_versions_stop_before_install(
+    tmp_path: Path, version: str, diagnostic: str
+) -> None:
     manifest, _ = fixture(tmp_path)
     manifest.write_text(
         manifest.read_text().replace(
@@ -149,7 +181,7 @@ def test_invalid_schema_versions_stop_before_install(tmp_path, version, diagnost
     assert not dest.exists()
 
 
-def test_duplicate_wheel_hash_stops_before_install(tmp_path):
+def test_duplicate_wheel_hash_stops_before_install(tmp_path: Path) -> None:
     manifest, wheel = fixture(tmp_path)
     key = json.dumps(wheel.name)
     wrong_hash = "b" * 64
@@ -165,7 +197,9 @@ def test_duplicate_wheel_hash_stops_before_install(tmp_path):
 
 
 @pytest.mark.parametrize("incompatible_field", ["wheel_tag", "requires_python"])
-def test_incompatible_wheel_stops_before_install(tmp_path, incompatible_field):
+def test_incompatible_wheel_stops_before_install(
+    tmp_path: Path, incompatible_field: str
+) -> None:
     if incompatible_field == "wheel_tag":
         other_python = "cp312" if sys.version_info.minor == 11 else "cp311"
         manifest, _ = fixture(
@@ -185,11 +219,8 @@ def test_incompatible_wheel_stops_before_install(tmp_path, incompatible_field):
     assert not dest.exists()
 
 
-def test_wrong_identity_leaves_incomplete_install(tmp_path):
-    manifest, _ = fixture(tmp_path)
-    data = json.loads(manifest.read_text())
-    data["package_payload_sha256"] = "b" * 64
-    manifest.write_text(json.dumps(data))
+def test_wrong_identity_leaves_incomplete_install(tmp_path: Path) -> None:
+    manifest, _ = fixture(tmp_path, payload="b" * 64)
     dest = tmp_path / "backend"
     result = run(manifest, dest)
     assert result.returncode != 0 and "identity" in result.stderr
@@ -207,7 +238,9 @@ def test_wrong_identity_leaves_incomplete_install(tmp_path):
         ),
     ],
 )
-def test_console_failures_are_safe(tmp_path, source, diagnostic):
+def test_console_failures_are_safe(
+    tmp_path: Path, source: str, diagnostic: str
+) -> None:
     manifest, _ = fixture(tmp_path, console_source=source)
     dest = tmp_path / "backend"
     result = run(manifest, dest)
@@ -219,26 +252,26 @@ def test_console_failures_are_safe(tmp_path, source, diagnostic):
 
 @pytest.mark.parametrize("fails_in_preflight", [True, False])
 def test_bootstrap_failure_reports_prerequisites(
-    tmp_path, monkeypatch, fails_in_preflight
-):
-    manifest, _ = fixture(tmp_path)
-    spec = importlib.util.spec_from_file_location("installer", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails_in_preflight: bool
+) -> None:
+    from scripts import install_linux
 
+    manifest, _ = fixture(tmp_path)
     dest = tmp_path / "backend"
 
-    def run_command(command, **kwargs):
-        assert "PYTHONPATH" not in kwargs["env"]
+    def run_command(
+        command: list[str], *, env: dict[str, str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        assert "PYTHONPATH" not in env
         if command[1:4] == ["-I", "-m", "venv"] and (
             fails_in_preflight or command[-1] == str(dest)
         ):
             return subprocess.CompletedProcess(command, 1, b"", b"private diagnostic")
         return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(module.subprocess, "run", run_command)
+    monkeypatch.setattr(install_linux.subprocess, "run", run_command)
     with pytest.raises(ValueError, match="venv.*ensurepip") as error:
-        module.install(manifest, dest)
+        install_linux.install(manifest, dest)
     assert "private diagnostic" not in str(error.value)
     assert ("incomplete" in str(error.value)) is not fails_in_preflight
     assert dest.is_dir() is not fails_in_preflight
