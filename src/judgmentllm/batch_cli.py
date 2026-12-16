@@ -1,5 +1,6 @@
 """Thin native-batch commands; all orchestration lives in public Python services."""
 
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -50,6 +51,44 @@ from judgmentllm.native_batch import (
     retry_openai_batch,
     submit_batch,
 )
+from judgmentllm.persistence.artifacts import open_regular_file
+from judgmentllm.persistence.models import ArtifactIntegrityError
+
+# The largest sealed original run is Anthropic's 32 jobs of 512 requests.
+_RETRY_SELECTION_MAX_UIDS = 16_384
+_RETRY_SELECTION_MAX_BYTES = _RETRY_SELECTION_MAX_UIDS * (len(b"request-") + 64 + 2)
+_REQUEST_UID = re.compile(rb"request-[0-9a-f]{64}")
+
+
+def _read_retry_request_uids(path: Path) -> list[str]:
+    try:
+        with open_regular_file(path) as stream:
+            raw = stream.read(_RETRY_SELECTION_MAX_BYTES + 1)
+    except (OSError, ArtifactIntegrityError):
+        raise LifecycleError(
+            "validation", "--request-uid-file requires a readable regular file"
+        ) from None
+    if len(raw) > _RETRY_SELECTION_MAX_BYTES:
+        raise LifecycleError(
+            "validation",
+            f"--request-uid-file exceeds {_RETRY_SELECTION_MAX_BYTES} bytes",
+        )
+    lines = raw.replace(b"\r\n", b"\n").removesuffix(b"\n").split(b"\n")
+    if len(lines) > _RETRY_SELECTION_MAX_UIDS:
+        raise LifecycleError(
+            "validation",
+            f"--request-uid-file accepts at most {_RETRY_SELECTION_MAX_UIDS} request UIDs",
+        )
+    if any(_REQUEST_UID.fullmatch(line) is None for line in lines):
+        raise LifecycleError(
+            "validation",
+            "--request-uid-file requires one original request UID per line",
+        )
+    if len(set(lines)) != len(lines):
+        raise LifecycleError(
+            "validation", "--request-uid-file contains duplicate request UIDs"
+        )
+    return [line.decode("ascii") for line in lines]
 
 
 class _SubmitApproval(StrictModel):
@@ -124,6 +163,12 @@ def register_commands(app: typer.Typer) -> None:
             typer.Option(help="Stable identity to reuse after interruption."),
         ] = None,
         request_uid: Annotated[list[str] | None, typer.Option("--request-uid")] = None,
+        request_uid_file: Annotated[
+            list[Path] | None,
+            typer.Option(
+                "--request-uid-file", help="Read one original request UID per line."
+            ),
+        ] = None,
         config: Annotated[Path | None, typer.Option("--config")] = None,
         inspect: Annotated[
             bool, typer.Option("--inspect", help="Read eligibility offline.")
@@ -132,6 +177,17 @@ def register_commands(app: typer.Typer) -> None:
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
         """Inspect or retry verified expirations in an ordinary Responses or Messages Batch."""
+
+        def selected_request_uids() -> list[str] | None:
+            if not request_uid_file:
+                return request_uid or None
+            if request_uid or len(request_uid_file) != 1:
+                raise LifecycleError(
+                    "validation",
+                    "Provide --request-uid-file once and without --request-uid",
+                )
+            return _read_retry_request_uids(request_uid_file[0])
+
         if inspect:
             if retry_id is not None or config is not None or progress_jsonl:
                 fail(
@@ -140,12 +196,13 @@ def register_commands(app: typer.Typer) -> None:
                 )
 
             def inspect_retry():
+                request_uids = selected_request_uids()
                 if _is_anthropic_retry(run, store, bundle_id):
                     return inspect_anthropic_batch_retry(
                         run,
                         store=store,
                         bundle_id=bundle_id,
-                        request_uids=request_uid or None,
+                        request_uids=request_uids,
                         expected_create_proof_sha256=expected_create_proof_sha256,
                     )
                 if expected_create_proof_sha256 is not None:
@@ -157,7 +214,7 @@ def register_commands(app: typer.Typer) -> None:
                     run,
                     store=store,
                     bundle_id=bundle_id,
-                    request_uids=request_uid or None,
+                    request_uids=request_uids,
                 )
 
             perform(inspect_retry, inspect_on_error=False)
@@ -170,6 +227,7 @@ def register_commands(app: typer.Typer) -> None:
             return
 
         def dispatch():
+            request_uids = selected_request_uids()
             if progress_jsonl:
                 diagnostic("checking", "Checking the saved Batch retry.", progress=True)
             spec = load_run_spec(config) if config else None
@@ -179,7 +237,7 @@ def register_commands(app: typer.Typer) -> None:
                     store=store,
                     bundle_id=bundle_id,
                     retry_id=retry_id,
-                    request_uids=request_uid or None,
+                    request_uids=request_uids,
                     spec=spec,
                     expected_create_proof_sha256=expected_create_proof_sha256,
                 )
@@ -194,7 +252,7 @@ def register_commands(app: typer.Typer) -> None:
                     store=store,
                     bundle_id=bundle_id,
                     retry_id=retry_id,
-                    request_uids=request_uid or None,
+                    request_uids=request_uids,
                     spec=spec,
                 )
             if progress_jsonl:

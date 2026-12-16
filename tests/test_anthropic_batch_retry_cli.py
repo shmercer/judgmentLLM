@@ -155,10 +155,21 @@ def test_installed_retry_collects_same_run_and_keeps_named_audit(
     )
     assert service.events() == old_events
     selected = eligible[:2] if select_subset else eligible
+    submission = retry
+    selector = tmp_path / "explicit request selection.txt"
     if select_subset:
+        selector.write_bytes(
+            b"".join(
+                f"{member['request_uid']}\r\n".encode("ascii")
+                for member in reversed(selected)
+            )
+        )
+        submission += ("--request-uid-file", str(selector))
         for member in selected:
             retry += ("--request-uid", member["request_uid"])
-    ordinary(tmp_path, *retry, fault="after_anthropic_retry_attempts", code=77)
+    ordinary(tmp_path, *submission, fault="after_anthropic_retry_attempts", code=77)
+    if select_subset:
+        selector.unlink()
     assert service.events() == old_events
     ordinary(tmp_path, "batch", "resume", *scope, code=3)
     assert service.events() == old_events

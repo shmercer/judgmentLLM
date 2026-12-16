@@ -81,6 +81,101 @@ def assert_followup_upload(service: Service, parents: list[dict[str, Any]]) -> N
         assert sent == {**source, "custom_id": sent["custom_id"]}
 
 
+@pytest.mark.parametrize(
+    "contents, extra, message",
+    [
+        pytest.param(None, (), "requires a readable regular file", id="missing"),
+        pytest.param(
+            "directory", (), "requires a readable regular file", id="directory"
+        ),
+        pytest.param(b"", (), "requires one original request UID per line", id="empty"),
+        pytest.param(
+            b"\xef\xbb\xbfrequest-" + b"0" * 64,
+            (),
+            "requires one original request UID per line",
+            id="bom",
+        ),
+        pytest.param(
+            b"request-" + b"a" * 64 + b"\n\n",
+            (),
+            "requires one original request UID per line",
+            id="blank-line",
+        ),
+        pytest.param(
+            b"request-" + b"a" * 64 + b"\r",
+            (),
+            "requires one original request UID per line",
+            id="bare-cr",
+        ),
+        pytest.param(
+            b"synthetic-malformed-record\x00\xff",
+            (),
+            "requires one original request UID per line",
+            id="malformed",
+        ),
+        pytest.param(
+            (b"request-" + b"b" * 64 + b"\n") * 2,
+            (),
+            "contains duplicate request UIDs",
+            id="duplicate-uid",
+        ),
+        pytest.param(
+            None, ("--request-uid", "request-" + "b" * 64), "mixed", id="mixed-options"
+        ),
+        pytest.param(
+            None, ("--request-uid-file", "other.txt"), "mixed", id="repeated-file"
+        ),
+        pytest.param("oversize", (), "exceeds 1212416 bytes", id="byte-limit"),
+        pytest.param(
+            "too-many", (), "accepts at most 16384 request UIDs", id="count-limit"
+        ),
+    ],
+)
+def test_installed_retry_rejects_invalid_selector_file(
+    tmp_path: Path,
+    contents: bytes | str | None,
+    extra: tuple[str, ...],
+    message: str,
+) -> None:
+    selector = tmp_path / "private selection.txt"
+    store = tmp_path / "absent-store"
+    if isinstance(contents, bytes):
+        selector.write_bytes(contents)
+    elif contents == "directory":
+        selector.mkdir()
+    elif contents == "oversize":
+        with selector.open("wb") as stream:
+            stream.truncate(1_212_417)
+    elif contents == "too-many":
+        selector.write_bytes(
+            b"".join(f"request-{i:064x}\n".encode() for i in range(16_385))
+        )
+    cli(
+        tmp_path,
+        "batch",
+        "retry",
+        "--run",
+        "001",
+        "--store",
+        str(store),
+        "--bundle-id",
+        "0" * 64,
+        "--retry-id",
+        "retry-001",
+        "--request-uid-file",
+        str(selector),
+        *extra,
+        exit_code=2,
+        error_category="validation",
+        error_message=(
+            "Provide --request-uid-file once and without --request-uid"
+            if message == "mixed"
+            else f"--request-uid-file {message}"
+        ),
+    )
+    assert not store.exists()
+
+
 @pytest.mark.parametrize("selected", [False, True], ids=["all", "selected"])
 def test_installed_retry_exact_members_usage_and_named_audits(
     tmp_path: Path, selected: bool
@@ -114,9 +209,33 @@ def test_installed_retry_exact_members_usage_and_named_audits(
     assert [
         event for event in service.events()[len(baseline) :] if event[0] == "POST"
     ] == []
+    selector = tmp_path / "réessai selection.txt"
+    file_args = ("--request-uid-file", str(selector))
     if selected:
-        retry_args += ("--request-uid", selection[0]["preparation"]["request_uid"])
-    submitted = invoke(*retry_args, "--progress-jsonl", cut="rotate_retry_credential")
+        selected_uid = selection[0]["preparation"]["request_uid"]
+        selector.write_bytes(
+            b"".join(f"request-{index:064x}\r\n".encode() for index in range(16_384))
+        )
+        # The full sealed ceiling crosses the installed launcher with short argv.
+        # Its synthetic UIDs reach the existing dispatch eligibility check.
+        invoke(
+            *retry_args,
+            *file_args,
+            exit_code=2,
+            error_category="validation",
+            error_message="OpenAI Batch retry requires verified expiration for every selected request",
+        )
+        assert [event for event in service.events() if event[0] == "POST"] == POSTS
+        selector.write_bytes(selected_uid.encode("ascii"))
+        inspected = invoke(
+            "retry", *saved, "--bundle-id", bundle, "--inspect", *file_args, key=""
+        )
+        assert [row["request_uid"] for row in inspected["requests"]] == [selected_uid]
+        retry_args += ("--request-uid", selected_uid)
+        submission = (*retry_args[:-2], *file_args)
+    else:
+        submission = retry_args
+    submitted = invoke(*submission, "--progress-jsonl", cut="rotate_retry_credential")
     assert submitted["eligible_requests"] == 2
     assert submitted["retry_id"] == "retry-001"
     assert (
@@ -129,6 +248,15 @@ def test_installed_retry_exact_members_usage_and_named_audits(
     assert submitted["source_manifest_sha256"] == seal
     assert submitted["create_receipt"]["remote_id"] == "batch_2"
     assert_followup_upload(service, selection)
+    if selected:
+        selector.write_bytes(expired[1]["preparation"]["request_uid"].encode("ascii"))
+        invoke(
+            *submission,
+            exit_code=2,
+            error_category="validation",
+            error_message="OpenAI Batch retry ID is bound to a different selection",
+        )
+        selector.unlink()
 
     invoke("resume", *saved, exit_code=3, error_category="partial_completion")
     invoke("resume", *saved)

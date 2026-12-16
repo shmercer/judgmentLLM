@@ -1931,8 +1931,9 @@ judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --retry-id RET
 Inspection returns `data.requests` with stable original request, attempt,
 member and task identities and per-request reasons. `verified_expiration`
 identifies an eligible physical request. Dispatch rechecks eligibility against
-the audit and current local evidence. Repeat `--request-uid` for a subset,
-or omit it to select every eligible request. For original wave runs, larger
+the audit and current local evidence. Repeat `--request-uid` or pass
+[`--request-uid-file`](#select-batch-retry-requests-from-a-file) for a subset.
+Omit both options to select every eligible request. For original wave runs, larger
 selections automatically split into jobs using the saved limits. Use the
 original credential. Reconcile and collect an existing retry before
 submitting a different selection in that wave run.
@@ -1969,6 +1970,32 @@ are `native_batch.inspect_openai_batch_retry`,
 `native_batch.retry_openai_batch` and `native_batch.aretry_openai_batch`.
 [Eligibility and transport contract](native-batch.md#explicit-eligible-failure-retry-for-ordinary-responses-batch)
 
+### Select Batch retry requests from a file
+
+Use `--request-uid-file PATH` with `batch retry` or `batch retry --inspect`
+for ordinary OpenAI Responses and Anthropic Messages Batch. The installed CLI
+advertises `batch-retry-request-uid-file-v1` in `--capabilities`.
+
+```console
+judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --retry-id RETRY_ID --request-uid-file "selected requests.txt" --json
+```
+
+The file must be a readable regular file with 1 to 16,384 distinct original
+physical `request_uid` values from the named audit, one per line, and at most
+1,212,416 bytes. Each line contains `request-` followed by 64 lowercase
+hexadecimal digits. Use ASCII or UTF-8 with LF or CRLF line endings and an
+optional final newline. A BOM, blank lines, surrounding whitespace, and
+duplicate IDs are invalid. Pass the option once and omit `--request-uid`.
+The parser reports invalid file input as a validation error with exit 2.
+
+The file supplies the same explicit selection as repeated `--request-uid`.
+Dispatch still requires every selected request to be eligible and uses sealed
+request order and job limits. The retry journal retains the selection through
+the existing authorization record. Keep the same original bundle, retry ID
+and UID set for an explicit replay. A caller can regenerate the file at a
+different path or use repeated flags with the same IDs. Ordinary collection
+and journal recovery use the saved run without the selector file.
+
 ## Retry eligible Anthropic Messages Batch expirations
 
 Use the same saved run and store throughout. Collect every original job and
@@ -1990,8 +2017,9 @@ when you want collection to advance original jobs. Once the retry is
 registered, use collection without that flag to collect accepted work.
 
 Use `batch retry --bundle-id BUNDLE --retry-id RETRY_ID --json` with the
-original configured credential. Omit `--request-uid` to select all eligible
-requests, or repeat it for a subset of the original request UIDs. Include
+original configured credential. Omit both selector options to select all
+eligible requests. For a subset, repeat `--request-uid` or pass
+[`--request-uid-file`](#select-batch-retry-requests-from-a-file). Include
 the original `--config` when required to reconstruct the sealed inputs.
 Only `verified_expiration` qualifies. Choose the entire selection before
 dispatch. For a wave run the executor partitions it in sealed order under
