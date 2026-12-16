@@ -304,6 +304,65 @@ def test_installed_rubric_wave_schedule_exhausted_withheld_position(
     assert snapshot(store) == before and service.events() == traffic
 
 
+@pytest.mark.parametrize("missing_marker", [False, True], ids=["partial", "gap"])
+def test_installed_rubric_wave_schedule_checks_error_eof_with_incomplete_output(
+    tmp_path: Path, missing_marker: bool
+) -> None:
+    selection, service, _ = prepare(tmp_path)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    # An error with an unknown member key advances the error cursor without a receipt.
+    body = error_row("0" * 64, "batch_expired")
+    service.file("file-error_1", body=body, declared=len(body))
+    for _ in range(2):
+        invoke("collect", *selection, "--wait", "--max-result-rows", "1", exit_code=3)
+
+    store = Path(selection[-1])
+    if missing_marker:
+        with corrupt_synthetic_registry(
+            store / "registry.sqlite3", "batch_facts_immutable_delete"
+        ) as db:
+            assert (
+                db.execute("DELETE FROM batch_facts WHERE kind='withheld'").rowcount
+                == 1
+            )
+    audit = named_audit(tmp_path, selection)
+    controls = records(companion(audit, "controls.jsonl"))
+    sources = {
+        row["record"]["role"]: row["record"]["source_id"]
+        for row in controls
+        if row["record"].get("record_type") == "openai_batch_ready_v1"
+    }
+    cursors = {
+        row["entity_id"]: row["record"]
+        for row in controls
+        if row["kind"] == "cursor" and row["entity_id"] in sources.values()
+    }
+    assert cursors[sources["output"]]["position"] == 1
+    assert not cursors[sources["output"]].get("exhausted")
+    assert cursors[sources["error"]]["position"] == 1
+    assert cursors[sources["error"]]["exhausted"]
+    assert [row["entity_id"] for row in controls if row["kind"] == "withheld"] == (
+        [] if missing_marker else [sources["error"] + ":0"]
+    )
+    assert len(records(companion(audit, "results.jsonl"))) == 2
+    before, traffic = snapshot(store), service.events()
+    if missing_marker:
+        rejected = wave_schedule(tmp_path, selection, audit, exit_code=1)
+        assert rejected["error"]["category"] == "execution"
+        assert not list((tmp_path / "rubric-schedule").iterdir())
+    else:
+        reply = wave_schedule(tmp_path, selection, audit)
+        assert reply["data"]["disposition"] == "partial"
+        assert reply["data"]["audit_manifest"] == audit["manifest"]
+        assert len(records(Path(reply["artifacts"]["rubric_schedule"]))) == 6
+        denied = wave_schedule(
+            tmp_path, selection, audit, "--require-settled", exit_code=1
+        )
+        assert denied["error"]["category"] == "execution"
+    assert snapshot(store) == before and service.events() == traffic
+
+
 @pytest.mark.parametrize("change", ["metadata", "prefix"])
 def test_installed_rubric_wave_schedule_classifies_named_source_conflicts(
     tmp_path: Path, change: str

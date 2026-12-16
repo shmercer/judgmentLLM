@@ -300,7 +300,8 @@ Settlement is based on the named audit's watermarks and evidence. The
 original schedule bytes are shared across original and combined cuts.
 An exhausted source can account for a withheld position through its
 withholding marker and committed cursor step. That position supplies no
-score and prevents settlement. Source conflicts recorded by the collector
+score and prevents settlement. The reader verifies each exhausted source
+even when another source is incomplete. Source conflicts recorded by the collector
 make the affected named cut's disposition `unknown`.
 
 The UTF-8 JSONL contains one row per original logical assessment in sealed

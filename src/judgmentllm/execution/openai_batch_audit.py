@@ -818,14 +818,15 @@ def _wave_job_settled(
     ) != (submission, job.remote_id, input_file_id, "/v1/responses"):
         raise IntegrityError("OpenAI rubric Batch status differs from its accepted job")
     covered = 0
-    fully_attributed = True
+    settled = True
     for role in OPENAI_BATCH_ROLES:
         source = source_id(cut.source_manifest_sha256, shard.shard_id, submission, role)
         ready = _cut_fact(
             repository, bundle, "cursor", "openai-ready:" + source, OpenAIBatchReadyV1
         )
         if not status.knows_role(role) or ready is None:
-            return False
+            settled = False
+            continue
         if (
             ready.run_id,
             ready.manifest_sha256,
@@ -852,7 +853,8 @@ def _wave_job_settled(
             or not pinned.knows_role(role)
             or pinned.file_for(role) != status.file_for(role)
         ):
-            return False
+            settled = False
+            continue
         if pinned.file_for(role) is None:
             absent = _cut_fact(
                 repository,
@@ -862,7 +864,7 @@ def _wave_job_settled(
                 OpenAIBatchAbsentV1,
             )
             if absent is None or absent.ready != ready:
-                return False
+                settled = False
             continue
         binding = _cut_fact(
             repository,
@@ -873,7 +875,8 @@ def _wave_job_settled(
         )
         cursor = _cut_fact(repository, bundle, "cursor", source, BatchCursorV1)
         if binding is None or cursor is None or not cursor.exhausted:
-            return False
+            settled = False
+            continue
         if (binding.ready, binding.job, binding.create_receipt_sha256) != (
             ready,
             pinned,
@@ -896,9 +899,9 @@ def _wave_job_settled(
         retained = _wave_source_receipt_count(repository, cut, cursor)
         if retained != cursor.position:
             # Withholding proves cursor progress without attributing a result.
-            fully_attributed = False
+            settled = False
         covered += retained
-    return fully_attributed and covered == shard.member_count
+    return settled and covered == shard.member_count
 
 
 def inspect_openai_wave_cut(
