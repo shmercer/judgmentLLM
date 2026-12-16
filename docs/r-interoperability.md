@@ -2,6 +2,8 @@
 
 ## Shared setup for R and RStudio
 
+For the researcher walkthrough, see [Install JudgmentLLM for R](install-judgmentllm-for-r.md).
+
 This guide is for researchers using `rubricLLM` for direct scores and
 `pairwiseLLM` for comparisons. The coordinated study builds and a single
 researcher installer are **not yet frozen**. Do not assume that installing the

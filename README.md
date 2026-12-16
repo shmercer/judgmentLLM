@@ -22,7 +22,7 @@ JudgmentLLM provides typed, provider-independent contracts for ordinal rubric sc
 
 Python 3.11+, Linux, Windows, and macOS are supported. The core uses Pydantic 2, PyYAML, Jinja2, and Typer; pandas and PyArrow are not required.
 
-For R and RStudio, start with the [shared setup guide](docs/r-interoperability.md#shared-setup-for-r-and-rstudio). The coordinated study builds and installer are not yet frozen. `rubricLLM` provides direct-scoring workflows and `pairwiseLLM` supports comparative analysis; their development integrations use the standalone JudgmentLLM backend. Ordinary R use requires no HTTP server. See [R interoperability](docs/r-interoperability.md) for contracts and offline examples.
+For R and RStudio, start with [Install JudgmentLLM for R](docs/install-judgmentllm-for-r.md). The coordinated study builds and installer are still in preview. `rubricLLM` provides direct-scoring workflows and `pairwiseLLM` supports comparative analysis. Both use the standalone JudgmentLLM backend. See [R interoperability](docs/r-interoperability.md) for contracts and offline examples.
 
 ## Providers, endpoints and execution modes
 
