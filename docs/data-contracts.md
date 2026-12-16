@@ -1707,10 +1707,11 @@ inconsistent durable evidence. Both states return null for `acceptance` and
 
 ### Ordinary Anthropic original partition and cuts
 
-A multi-job ordinary full-capture V14 seal has an `ordinary_partition` with
+An ordinary full-capture V14 wave seal has an `ordinary_partition` with
 the encoded input byte and physical request limits per job. The existing
 shard index commits each original shard, the ordered member identities and
-its exact framed input. Earlier and one-job V14 encodings omit this field.
+its exact framed input. Single jobs within the pilot envelope omit the
+partition and keep the single-job proof.
 
 Each wave status under `original_jobs` reports its original ordinal and
 shard ID. An accepted wave carries the same version-1 Anthropic create
@@ -1725,8 +1726,14 @@ wave cut commits the event, fact and result watermarks and covers the whole
 sealed job list. Before acceptance or collection, a prepared job or member
 can have a null submission or null evidence. A later cut can add exact
 observations and outcomes without changing a previously published cut.
-Proof-pinned settled publication and explicit retry retain their single-job
-scope.
+Proof-pinned settled publication retains its single-job scope. The explicit
+retry can register one child job after every original wave has settled.
+The retry selection and status use `create_proof_sha256` for the semantic
+digest of the original create proofs in seal order, under domain
+`anthropic-original-retry-creates-v1`. Each entry is the individual
+original job's create proof digest. A later audit can include the child
+job and its parent-linked physical attempts while an earlier named
+audit retains its original scope.
 
 ### Original OpenAI Batch create proof v1
 

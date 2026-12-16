@@ -1963,8 +1963,8 @@ are `native_batch.inspect_openai_batch_retry`,
 
 ## Retry eligible Anthropic Messages Batch expirations
 
-After collecting the original job, save its named V3 bundle ID from
-`results provenance`. On that same store and run ID, run
+After collecting every original job, save the named original-only V3
+bundle ID from `results provenance`. On that same store and run ID, run
 `batch retry --bundle-id BUNDLE --inspect --json` to read the eligibility
 of each original request without resolving credentials. The CLI advertises
 `anthropic-messages-expiration-retry-v1` in `--capabilities`.
@@ -1973,10 +1973,17 @@ Use `batch retry --bundle-id BUNDLE --retry-id RETRY_ID --json` with the
 original configured credential. Omit `--request-uid` to select all eligible
 requests, or repeat it for a subset of the original request UIDs. Include
 the original `--config` when required to reconstruct the sealed inputs.
-Supply `--expected-create-proof-sha256` to check a saved original create
-proof on inspection, retry and collection. Only `verified_expiration`
-qualifies. There is one follow-up job per run in this scope. Choose its
-entire selection before dispatch.
+Only `verified_expiration` qualifies. Choose the entire selection before
+dispatch. The run has one follow-up job. A selection across original waves
+must fit the sealed per-job request and encoded byte limits. If it exceeds
+either limit, select fewer request UIDs and try again.
+
+For original waves, `retry --inspect` returns `data.create_proof_sha256`
+as the commitment to the ordered set of original job receipts. Pass this
+value as `--expected-create-proof-sha256` to pin inspection or retry.
+Use ordinary `batch collect --wait` for receipt recovery and collection.
+For a single-job pilot run, the proof remains the original job's own
+digest, which can also be supplied on collection.
 
 Exit 0 includes the follow-up receipt in `data.create_receipt`. Keep
 that receipt, the original bundle, the retry ID and the exact selection.
