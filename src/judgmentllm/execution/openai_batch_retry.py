@@ -152,13 +152,11 @@ def _fact_at_cut(
     return None
 
 
-def _covers_source(
-    repository: ReadOnlyRepository, cut: BatchAuditCutV1, cursor: BatchCursorV1
-) -> bool:
-    """Rebuild the exhausted prefix from exactly one audited receipt per position."""
-    source = cursor.source_id
-    prefix, count = result_prefix(source), 0
-    rows = repository.connection.execute(
+def openai_source_receipts(
+    repository: Repository, cut: BatchAuditCutV1, cursor: BatchCursorV1
+) -> Iterator[tuple[int, str]]:
+    """Stream the retained receipt digests at a named source cut."""
+    for row in repository.connection.execute(
         "SELECT json_extract(b.record_json,'$.source_position'), "
         "json_extract(b.record_json,'$.retained.sha256') "
         "FROM batch_member_receipts b JOIN events e ON e.run_id=b.run_id "
@@ -166,9 +164,22 @@ def _covers_source(
         "AND e.entity_id=b.observation_id AND e.event_seq<=? "
         "WHERE b.run_id=? AND b.submission_id=? "
         "AND json_extract(b.record_json,'$.source_id')=? ORDER BY 1",
-        (cut.event_high_water_mark, cursor.run_id, cursor.submission_id, source),
-    )
-    for position, digest in rows:
+        (
+            cut.event_high_water_mark,
+            cursor.run_id,
+            cursor.submission_id,
+            cursor.source_id,
+        ),
+    ):
+        yield row[0], row[1]
+
+
+def covers_openai_source(
+    repository: Repository, cut: BatchAuditCutV1, cursor: BatchCursorV1
+) -> bool:
+    """Rebuild the exhausted prefix from exactly one audited receipt per position."""
+    prefix, count = result_prefix(cursor.source_id), 0
+    for position, digest in openai_source_receipts(repository, cut, cursor):
         if position != count:
             return False
         prefix = extend_result_prefix(prefix, count, digest)
@@ -350,7 +361,7 @@ def _settled_expiration_source(
                 admission.code,
             )
             != (run_id, source, cursor.position, "source_exhausted")
-            or not _covers_source(repository, cut, cursor)
+            or not covers_openai_source(repository, cut, cursor)
         ):
             return None
         if original_waves:

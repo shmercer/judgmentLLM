@@ -16,12 +16,19 @@ from typing import Any
 
 import pytest
 from batch_clock import batch_clock
+from fixture_artifacts import snapshot
 from openai_batch_fixture import Service, install, specification
 from test_openai_batch_retry_selection import error_row
 from test_openai_comparative_batch_cli import MODELS, study_config
 from test_openai_responses_batch_study import MECHANISM, cli, companion, records
 
-from judgmentllm import acollect_batch, native_batch, plan_batch_jobs
+from judgmentllm import (
+    BatchRubricScheduleV2,
+    acollect_batch,
+    export_batch_rubric_schedule,
+    native_batch,
+    plan_batch_jobs,
+)
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchStopV1,
@@ -134,6 +141,281 @@ def named_audit(root: Path, selection: tuple[str, ...]):
         root, "results", "provenance", *selection, "--bundle-id", bundle
     )
     return audit
+
+
+def wave_schedule(
+    root: Path,
+    selection: tuple[str, ...],
+    audit: dict[str, Any],
+    *flags: str,
+    exit_code: int = 0,
+    digest: str | None = None,
+) -> dict[str, Any]:
+    destination = root / "rubric-schedule"
+    destination.mkdir(exist_ok=True)
+    manifest = audit["manifest"]
+    return cli(
+        root,
+        "batch",
+        "rubric-schedule",
+        *selection,
+        "--source-manifest-sha256",
+        manifest["cut"]["source_manifest_sha256"],
+        "--bundle-id",
+        manifest["bundle_id"],
+        "--audit-manifest-sha256",
+        digest or bytes_digest(Path(audit["manifest_path"]).read_bytes()),
+        "--destination",
+        str(destination),
+        *flags,
+        key="",
+        full_envelope=True,
+        exit_code=exit_code,
+    )
+
+
+def test_installed_rubric_wave_schedule_at_acceptance(tmp_path: Path) -> None:
+    selection, service, prepared = prepare(tmp_path, explanations=1)
+    before_acceptance = named_audit(tmp_path, selection)
+    assert (
+        wave_schedule(tmp_path, selection, before_acceptance, exit_code=1)["error"][
+            "category"
+        ]
+        == "execution"
+    )
+    cli(tmp_path, "batch", "submit", *selection, study=True, exit_code=3)
+    empty = named_audit(tmp_path, selection)
+
+    # Screen an explicit zero and a blank requested explanation in real fixture responses.
+    file_id = "file-output_1"
+    wire_rows = [json.loads(line) for line in service.file(file_id)[0].splitlines()]
+    zero, blank = (row["response"]["body"] for row in wire_rows)
+    zero["usage"].update(
+        input_tokens=0,
+        output_tokens=0,
+        total_tokens=0,
+        input_tokens_details={"cached_tokens": 0},
+        output_tokens_details={"reasoning_tokens": 0},
+    )
+    text = blank["output"][0]["content"][0]
+    output = json.loads(text["text"])
+    output["scores"][0]["explanation"] = " "
+    text["text"] = json.dumps(output)
+    output_bytes = b"".join(json.dumps(row).encode() + b"\n" for row in wire_rows)
+    service.file(file_id, body=output_bytes, declared=len(output_bytes))
+    cli(tmp_path, "batch", "collect", *selection, "--wait", study=True, exit_code=3)
+    partial = named_audit(tmp_path, selection)
+
+    historical = wave_schedule(tmp_path, selection, empty)
+    descriptor = historical["data"]
+    assert descriptor["disposition"] == "partial"
+    assert empty["manifest"]["cut"]["result_high_water_mark"] == 0
+    assert descriptor["audit_manifest"] == empty["manifest"]
+    plan = records(Path(historical["artifacts"]["rubric_schedule"]))
+    assert len(plan) == 6 and all(row["explanation_requested"] for row in plan)
+    assert {row["item_id"] for row in plan} == {"000", "001", "002"}
+    assert (
+        wave_schedule(tmp_path, selection, partial)["data"]["file"]
+        == descriptor["file"]
+    )
+    results = records(companion(partial, "results.jsonl"))
+    assert {row["item_id"] for row in plan} - {row["item_id"] for row in results} == {
+        "002"
+    }
+    assert any(
+        row["status"] == "invalid" and row["explanation"] is None for row in results
+    )
+    members = records(companion(partial, "members.jsonl"))
+    assert sorted(
+        row["evidence"]["usage"]["input_tokens"] for row in members if row["evidence"]
+    ) == [0, 20]
+    python_schedule = export_batch_rubric_schedule(
+        "001",
+        store=selection[-1],
+        destination=tmp_path / "rubric-schedule",
+        source_manifest_sha256=prepared["source_manifest_sha256"],
+        bundle_id=empty["manifest"]["bundle_id"],
+        audit_manifest_sha256=descriptor["audit"]["manifest_sha256"],
+    )
+    assert isinstance(python_schedule, BatchRubricScheduleV2)
+    assert (
+        python_schedule.model_dump(
+            mode="json", exclude={"artifacts", "run_id", "schema_version"}
+        )
+        == descriptor
+    )
+
+
+@pytest.mark.parametrize("missing_marker", [False, True], ids=["withheld", "gap"])
+def test_installed_rubric_wave_schedule_exhausted_withheld_position(
+    tmp_path: Path, missing_marker: bool
+) -> None:
+    selection, service, _ = prepare(tmp_path)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    file_id = "file-output_1"
+    withheld, accepted = map(json.loads, service.file(file_id)[0].splitlines())
+    withheld["response"]["request_id"] = "01234567-89ab-7cde-8fab-0123456789ab"
+    body = b"".join(json.dumps(row).encode() + b"\n" for row in (withheld, accepted))
+    service.file(file_id, body=body, declared=len(body))
+    collected = invoke("collect", *selection, "--wait", exit_code=3)
+    assert collected["batch"]["missing_members"] == 2
+    invoke("collect", *selection, "--wait", exit_code=3)
+    store = Path(selection[-1])
+    if missing_marker:
+        # Break only the position witness in this disposable store before audit publication.
+        with corrupt_synthetic_registry(
+            store / "registry.sqlite3", "batch_facts_immutable_delete"
+        ) as db:
+            assert (
+                db.execute("DELETE FROM batch_facts WHERE kind='withheld'").rowcount
+                == 1
+            )
+    audit = named_audit(tmp_path, selection)
+    controls = records(companion(audit, "controls.jsonl"))
+    exhausted = [row for row in controls if row["record"].get("exhausted")]
+    assert sorted(row["record"]["position"] for row in exhausted) == [0, 2]
+    assert sum(row["kind"] == "withheld" for row in controls) == (
+        0 if missing_marker else 1
+    )
+    assert len(records(companion(audit, "results.jsonl"))) == 2
+    before, traffic = snapshot(store), service.events()
+    if missing_marker:
+        reply = wave_schedule(tmp_path, selection, audit, exit_code=1)
+        assert reply["error"]["category"] == "execution"
+        assert not list((tmp_path / "rubric-schedule").iterdir())
+    else:
+        reply = wave_schedule(tmp_path, selection, audit)
+        assert reply["data"]["disposition"] == "partial"
+        assert reply["data"]["audit_manifest"] == audit["manifest"]
+        plan = records(Path(reply["artifacts"]["rubric_schedule"]))
+        assert len(plan) == 6 and len({row["task_id"] for row in plan}) == 6
+        assert sum(row["member_key"] == withheld["custom_id"] for row in plan) == 2
+        result_ids = {
+            row["task_id"] for row in records(companion(audit, "results.jsonl"))
+        }
+        assert result_ids == {
+            row["task_id"] for row in plan if row["member_key"] == accepted["custom_id"]
+        }
+        denied = wave_schedule(
+            tmp_path, selection, audit, "--require-settled", exit_code=1
+        )
+        assert denied["error"]["category"] == "execution"
+    assert snapshot(store) == before and service.events() == traffic
+
+
+@pytest.mark.parametrize("missing_marker", [False, True], ids=["partial", "gap"])
+def test_installed_rubric_wave_schedule_checks_error_eof_with_incomplete_output(
+    tmp_path: Path, missing_marker: bool
+) -> None:
+    selection, service, _ = prepare(tmp_path)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    # An error with an unknown member key advances the error cursor without a receipt.
+    body = error_row("0" * 64, "batch_expired")
+    service.file("file-error_1", body=body, declared=len(body))
+    for _ in range(2):
+        invoke("collect", *selection, "--wait", "--max-result-rows", "1", exit_code=3)
+
+    store = Path(selection[-1])
+    if missing_marker:
+        with corrupt_synthetic_registry(
+            store / "registry.sqlite3", "batch_facts_immutable_delete"
+        ) as db:
+            assert (
+                db.execute("DELETE FROM batch_facts WHERE kind='withheld'").rowcount
+                == 1
+            )
+    audit = named_audit(tmp_path, selection)
+    controls = records(companion(audit, "controls.jsonl"))
+    sources = {
+        row["record"]["role"]: row["record"]["source_id"]
+        for row in controls
+        if row["record"].get("record_type") == "openai_batch_ready_v1"
+    }
+    cursors = {
+        row["entity_id"]: row["record"]
+        for row in controls
+        if row["kind"] == "cursor" and row["entity_id"] in sources.values()
+    }
+    assert cursors[sources["output"]]["position"] == 1
+    assert not cursors[sources["output"]].get("exhausted")
+    assert cursors[sources["error"]]["position"] == 1
+    assert cursors[sources["error"]]["exhausted"]
+    assert [row["entity_id"] for row in controls if row["kind"] == "withheld"] == (
+        [] if missing_marker else [sources["error"] + ":0"]
+    )
+    assert len(records(companion(audit, "results.jsonl"))) == 2
+    before, traffic = snapshot(store), service.events()
+    if missing_marker:
+        rejected = wave_schedule(tmp_path, selection, audit, exit_code=1)
+        assert rejected["error"]["category"] == "execution"
+        assert not list((tmp_path / "rubric-schedule").iterdir())
+    else:
+        reply = wave_schedule(tmp_path, selection, audit)
+        assert reply["data"]["disposition"] == "partial"
+        assert reply["data"]["audit_manifest"] == audit["manifest"]
+        assert len(records(Path(reply["artifacts"]["rubric_schedule"]))) == 6
+        denied = wave_schedule(
+            tmp_path, selection, audit, "--require-settled", exit_code=1
+        )
+        assert denied["error"]["category"] == "execution"
+    assert snapshot(store) == before and service.events() == traffic
+
+
+@pytest.mark.parametrize("change", ["metadata", "prefix"])
+def test_installed_rubric_wave_schedule_classifies_named_source_conflicts(
+    tmp_path: Path, change: str
+) -> None:
+    selection, service, _ = prepare(tmp_path)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    with service.connect() as db:
+        db.execute(
+            "UPDATE jobs SET body=json_set(body, '$.error_file_id', NULL) WHERE id='batch_1'"
+        )
+    file_id = "file-output_1"
+    body = service.file(file_id)[0]
+    invoke("collect", *selection, "--wait", "--max-result-rows", "1", exit_code=3)
+    earlier = named_audit(tmp_path, selection)
+    assert len(records(companion(earlier, "results.jsonl"))) == 2
+    if change == "metadata":
+        service.file(file_id, declared=len(body) + 1)
+    else:
+        changed = body.replace(
+            b"synthetic-reported-model", b"synthetic-observed-model", 1
+        )
+        assert changed != body and len(changed) == len(body)
+        service.file(file_id, body=changed)
+    failed = invoke("collect", *selection, "--wait", exit_code=1)
+    assert "source_conflict" in failed["collection"]["codes"]
+    later = named_audit(tmp_path, selection)
+    assert (
+        later["manifest"]["cut"]["fact_high_water_mark"]
+        > earlier["manifest"]["cut"]["fact_high_water_mark"]
+    )
+    controls = records(companion(later, "controls.jsonl"))
+    assert not any(row["kind"] == "conflict" for row in controls)
+    assert any(
+        row["kind"] == "cursor" and row["record"].get("code") == "source_conflict"
+        for row in controls
+    )
+    for name in ("results.jsonl", "results.csv", "results_r.csv"):
+        assert (
+            companion(later, name).read_bytes() == companion(earlier, name).read_bytes()
+        )
+    store = Path(selection[-1])
+    before, traffic = snapshot(store), service.events()
+    original = wave_schedule(tmp_path, selection, earlier)
+    assert original["data"]["disposition"] == "partial"
+    conflicted = wave_schedule(tmp_path, selection, later)
+    assert conflicted["data"]["disposition"] == "unknown"
+    assert original["data"]["file"] == conflicted["data"]["file"]
+    assert conflicted["data"]["audit_manifest"] == later["manifest"]
+    denied = wave_schedule(tmp_path, selection, later, "--require-settled", exit_code=1)
+    assert denied["error"]["category"] == "execution"
+    assert wave_schedule(tmp_path, selection, earlier) == original
+    assert snapshot(store) == before and service.events() == traffic
 
 
 def exercise_original_waves(
@@ -1001,7 +1283,7 @@ def prepare_expired_waves(
     invoke("resume", *saved, exit_code=3)
     invoke("resume", *saved)
     original = named_audit(tmp_path, saved)
-    return saved, service, invoke, original, failed
+    return saved, service, invoke, original, failed, partial_audit
 
 
 def exercise_partitioned_wave_retry(
@@ -1010,7 +1292,7 @@ def exercise_partitioned_wave_retry(
     comparative: bool = False,
     job_options: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    saved, service, invoke, original, failed = prepare_expired_waves(
+    saved, service, invoke, original, failed, partial_audit = prepare_expired_waves(
         tmp_path,
         comparative=comparative,
         overflow=True,
@@ -1156,6 +1438,85 @@ def exercise_partitioned_wave_retry(
         summary = repository.summary("001")
         assert summary.logical_completed_tasks == (3 if comparative else 6)
         assert summary.attempts == 7
+    if not comparative and not job_options:
+        store = Path(saved[-1])
+        before, traffic = snapshot(store), service.events()
+        pinned: list[dict[str, Any]] = []
+        for audit, kind, disposition in (
+            (partial_audit, "original", "partial"),
+            (original, "original", "settled"),
+            (registered, "combined", "partial"),
+            (combined, "combined", "settled"),
+        ):
+            flags = ("--include-retries",) if kind == "combined" else ()
+            if disposition == "settled":
+                flags += ("--require-settled",)
+            reply = wave_schedule(tmp_path, saved, audit, *flags)
+            data = reply["data"]
+            assert data["rubric_schedule_version"] == 2
+            assert (data["cut_kind"], data["disposition"]) == (kind, disposition)
+            assert data["audit_manifest"] == audit["manifest"]
+            assert data["audit"]["manifest_sha256"] == bytes_digest(
+                Path(audit["manifest_path"]).read_bytes()
+            )
+            assert data["audit"]["cut"] == audit["manifest"]["cut"]
+            assert data["row_count"] == 8
+            path = Path(reply["artifacts"]["rubric_schedule"])
+            assert bytes_digest(path.read_bytes()) == data["file"]["sha256"]
+            pinned.append(data["file"])
+            assert [(row["item_id"], row["trait_id"]) for row in records(path)] == [
+                (f"{item:03d}", f"{trait:03d}")
+                for item in range(4)
+                for trait in range(2)
+            ]
+        assert pinned == [pinned[0]] * len(pinned)
+        destination = tmp_path / "rubric-schedule"
+        output_before = snapshot(destination)
+        assert (
+            wave_schedule(tmp_path, saved, combined, exit_code=2)["error"]["category"]
+            == "validation"
+        )
+        assert (
+            wave_schedule(tmp_path, saved, original, "--include-retries", exit_code=2)[
+                "error"
+            ]["category"]
+            == "validation"
+        )
+        assert (
+            wave_schedule(
+                tmp_path, saved, partial_audit, "--require-settled", exit_code=1
+            )["error"]["category"]
+            == "execution"
+        )
+        assert (
+            wave_schedule(
+                tmp_path,
+                saved,
+                original,
+                exit_code=1,
+                digest=bytes_digest(Path(combined["manifest_path"]).read_bytes()),
+            )["error"]["category"]
+            == "execution"
+        )
+        assert snapshot(destination) == output_before
+        assert snapshot(store) == before and service.events() == traffic
+
+        # Alter the combined companion only in this freshly generated fixture.
+        member_path = companion(combined, "members.jsonl")
+        raw = member_path.read_bytes()
+        parent = members[-1]["preparation"]["parent_receipt_sha256"]
+        assert parent
+        try:
+            member_path.write_bytes(raw.replace(parent.encode(), b"0" * 64))
+            assert (
+                wave_schedule(
+                    tmp_path, saved, combined, "--include-retries", exit_code=1
+                )["error"]["category"]
+                == "execution"
+            )
+        finally:
+            member_path.write_bytes(raw)
+        assert snapshot(destination) == output_before
     return original, combined
 
 
@@ -1177,7 +1538,7 @@ def test_installed_partitioned_wave_retry(
 def exercise_wave_retry(
     tmp_path: Path, *, comparative: bool, overflow: bool = False
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    saved, service, invoke, original, failed = prepare_expired_waves(
+    saved, service, invoke, original, failed, _ = prepare_expired_waves(
         tmp_path, comparative=comparative, overflow=overflow
     )
     all_members = records(companion(original, "members.jsonl"))
@@ -1380,7 +1741,7 @@ def test_installed_original_waves_retry_rubric(tmp_path: Path, overflow: bool) -
 def test_incomplete_retry_journal_holds_original_wave_run(
     tmp_path: Path, kind: str
 ) -> None:
-    saved, service, invoke, original, failed = prepare_expired_waves(
+    saved, service, invoke, original, failed, _ = prepare_expired_waves(
         tmp_path, comparative=False
     )
     parents = {
@@ -1496,7 +1857,7 @@ def test_incomplete_retry_journal_holds_original_wave_run(
 def test_original_wave_retry_rechecks_evidence_under_ownership(
     tmp_path: Path, boundary: str
 ) -> None:
-    saved, service, invoke, original, failed = prepare_expired_waves(
+    saved, service, invoke, original, failed, _ = prepare_expired_waves(
         tmp_path, comparative=False
     )
     retry = (

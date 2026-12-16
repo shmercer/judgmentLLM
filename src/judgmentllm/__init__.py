@@ -210,6 +210,7 @@ from judgmentllm.execution.batch_crosswalk import (  # noqa: E402
 )
 from judgmentllm.execution.batch_rubric_schedule import (  # noqa: E402
     BatchRubricScheduleV1,
+    BatchRubricScheduleV2,
     BatchRubricTaskV1,
 )
 from judgmentllm.native_batch import (  # noqa: E402
@@ -266,6 +267,7 @@ __all__ += [
     "export_batch_crosswalk",
     "export_batch_rubric_schedule",
     "BatchRubricScheduleV1",
+    "BatchRubricScheduleV2",
     "BatchRubricTaskV1",
     "poll_batch",
     "apoll_batch",

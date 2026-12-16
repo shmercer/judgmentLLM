@@ -17,6 +17,7 @@ from judgmentllm.execution.batch_exports import (
     AnthropicBatchMemberProvenanceV1,
     AnthropicBatchOperationProvenanceV1,
     BatchAuditFileV1,
+    BatchAuditManifestV2,
     BatchAuditManifestV4,
     BatchAuditReportV2,
     BatchAuditReportV3,
@@ -80,10 +81,7 @@ class BatchRubricTaskV1(StrictModel):
     explanation_requested: bool
 
 
-class BatchRubricScheduleV1(ExecutionModel):
-    """Small descriptor for the original tasks and their verified audit cut."""
-
-    rubric_schedule_version: Literal[1] = 1
+class _BatchRubricSchedule(ExecutionModel):
     row_schema: Literal["batch-rubric-task-v1"] = "batch-rubric-task-v1"
     run_id: ID
     requested_model: ID
@@ -91,12 +89,27 @@ class BatchRubricScheduleV1(ExecutionModel):
     file: ArtifactIdentity
     audit: BatchCrosswalkAuditV1
     artifacts: dict[Literal["rubric_schedule", "audit_manifest"], str]
+
+
+class BatchRubricScheduleV1(_BatchRubricSchedule):
+    """Descriptor for the original tasks and their verified audit cut."""
+
+    rubric_schedule_version: Literal[1] = 1
     audit_manifest: BatchAuditManifestV4 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     create_receipt_sha256: SHA256 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+
+class BatchRubricScheduleV2(_BatchRubricSchedule):
+    """Descriptor for the original OpenAI wave tasks and a verified named cut."""
+
+    rubric_schedule_version: Literal[2] = 2
+    audit_manifest: BatchAuditManifestV2
+    cut_kind: Literal["original", "combined"]
+    disposition: Literal["partial", "settled", "unknown"]
 
 
 def require_canonical_rubric_run_directory(root: Path, directory: Path) -> None:
@@ -730,11 +743,14 @@ def write_batch_rubric_schedule(
     require_settled: bool,
     scratch_directory: Path,
     create_receipt_sha256: str | None = None,
-) -> BatchRubricScheduleV1:
+    include_retries: bool = False,
+) -> BatchRubricScheduleV1 | BatchRubricScheduleV2:
     from judgmentllm.execution._openai_batch_admission import (
+        _direct_manifest_scope,  # pyright: ignore[reportPrivateUsage]
         _has_direct_sender,  # pyright: ignore[reportPrivateUsage]
         read_ordinary_direct_create_proof,
     )
+    from judgmentllm.execution.openai_batch_audit import inspect_openai_wave_cut
 
     output = ArtifactStore(destination, create=False, bounded_reads=True)
     if output.root != destination:
@@ -759,7 +775,11 @@ def write_batch_rubric_schedule(
                 )
                 or manifest.task_kind != "rubric"
                 or isinstance(manifest, ExecutableRunManifestV13)
-                and not _has_direct_sender(repository, run_id)
+                and (
+                    not _direct_manifest_scope(manifest)
+                    or manifest.ordinary_partition is None
+                    and not _has_direct_sender(repository, run_id)
+                )
                 or isinstance(manifest, ExecutableRunManifestV16)
                 and (
                     isinstance(manifest, ExecutableRunManifestV17)
@@ -773,8 +793,25 @@ def write_batch_rubric_schedule(
                 )
             if repository.get_run(run_id).manifest_sha256 != source_manifest_sha256:
                 raise IntegrityError("rubric Batch preparation differs from its pin")
+            openai_waves = (
+                isinstance(manifest, ExecutableRunManifestV13)
+                and manifest.ordinary_partition is not None
+            )
+            if include_retries and not openai_waves:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "including retries requires ordinary OpenAI rubric Batch waves",
+                )
+            wave_cut = None
             receipt_sha256 = None
             acceptance = None
+            if create_receipt_sha256 is not None and not isinstance(
+                manifest, ExecutableRunManifestV16
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "the create receipt pin is for configured Gemini Batch",
+                )
             if isinstance(manifest, ExecutableRunManifestV16):
                 audit = export_batch_audit(
                     run_id,
@@ -795,12 +832,29 @@ def write_batch_rubric_schedule(
                     require_settled=require_settled,
                     scratch_directory=scratch_directory,
                 )
-            else:
-                if create_receipt_sha256 is not None:
+            elif isinstance(manifest, ExecutableRunManifestV13) and openai_waves:
+                audit = export_batch_audit(
+                    run_id,
+                    root,
+                    bundle_id=bundle_id,
+                    scratch_directory=scratch_directory,
+                    _expected_manifest_sha256=audit_manifest_sha256,
+                    _inspection=repository,
+                )
+                if not isinstance(audit, BatchAuditReportV2):
+                    raise IntegrityError("rubric Batch audit differs from its provider")
+                wave_cut = inspect_openai_wave_cut(
+                    repository, directory, manifest, audit
+                )
+                kind, disposition = wave_cut
+                if (kind == "combined") != include_retries:
                     raise LifecycleError(
                         "validation",
-                        "the create receipt pin is for configured Gemini Batch",
+                        "rubric Batch audit differs from the requested retry scope",
                     )
+                if require_settled and disposition != "settled":
+                    raise IntegrityError("rubric Batch audit cut is not settled")
+            else:
                 if isinstance(manifest, ExecutableRunManifestV14):
                     from judgmentllm.execution.anthropic_batch import (
                         read_ordinary_create_proof,
@@ -851,7 +905,7 @@ def write_batch_rubric_schedule(
             cut = audit.manifest.cut
             files = {file.name: file for file in audit.manifest.files}
             member_file = files["members.jsonl"]
-            if (
+            if not openai_waves and (
                 files["jobs.jsonl"].rows != manifest.batch_shard_count
                 or member_file.rows != manifest.batch_member_count
             ):
@@ -864,6 +918,17 @@ def write_batch_rubric_schedule(
             with ExitStack() as reading:
                 if isinstance(manifest, ExecutableRunManifestV16):
                     members = _gemini_planned_members(repository, directory, manifest)
+                elif openai_waves:
+                    members = (
+                        member
+                        for _, group in iter_verified_batch_shards(
+                            repository,
+                            manifest,
+                            through=manifest.batch_shard_count - 1,
+                            bounded_reads=True,
+                        )
+                        for member in group
+                    )
                 elif isinstance(manifest, ExecutableRunManifestV14):
                     if not isinstance(audit, BatchAuditReportV3) or not isinstance(
                         acceptance, AnthropicBatchCreateIdentityV1
@@ -905,7 +970,7 @@ def write_batch_rubric_schedule(
                     )
         identity = staged.identity
         assert identity.relative_path is not None
-        report = BatchRubricScheduleV1(
+        report_fields = dict(
             run_id=run_id,
             requested_model=manifest.batch_context.model,
             row_count=len(manifest.traits)
@@ -918,14 +983,30 @@ def write_batch_rubric_schedule(
             audit=BatchCrosswalkAuditV1(
                 bundle_id=bundle_id, manifest_sha256=audit_manifest_sha256, cut=cut
             ),
-            audit_manifest=audit.manifest
-            if isinstance(audit, BatchAuditReportV4)
-            else None,
-            create_receipt_sha256=receipt_sha256,
             artifacts={
                 "rubric_schedule": str(output.root / identity.relative_path),
                 "audit_manifest": audit.manifest_path,
             },
+        )
+        report = (
+            BatchRubricScheduleV2.model_validate(
+                dict(
+                    report_fields,
+                    audit_manifest=audit.manifest,
+                    cut_kind=wave_cut[0],
+                    disposition=wave_cut[1],
+                )
+            )
+            if wave_cut is not None and isinstance(audit, BatchAuditReportV2)
+            else BatchRubricScheduleV1.model_validate(
+                dict(
+                    report_fields,
+                    audit_manifest=audit.manifest
+                    if isinstance(audit, BatchAuditReportV4)
+                    else None,
+                    create_receipt_sha256=receipt_sha256,
+                )
+            )
         )
         require_canonical_rubric_run_directory(root, directory)
         staged.publish()

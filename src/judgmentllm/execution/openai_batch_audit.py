@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import csv
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing
 from itertools import zip_longest
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from judgmentllm.batch_models import (
+    OPENAI_BATCH_ROLES,
+    BatchCursorV1,
     BatchDiagnosticV1,
     BatchMemberReceiptV1,
     BatchMemberV1,
+    BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    OpenAIBatchAbsentV1,
+    OpenAIBatchAdmissionV1,
+    OpenAIBatchReadyV1,
+    OpenAIBatchSourceBindingV1,
+    OpenAIBatchStatusV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._openai_batch_admission import (
@@ -21,15 +29,19 @@ from judgmentllm.execution._openai_batch_admission import (
     COMPARATIVE_SENDER,
     DIRECT_SENDER,
     SENDER,
+    _read_original_create_receipt,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.execution._openai_batch_retry_dispatch import (
     RetryPlan,
+    read_plan,
+    retry_jobs,
     retry_journal,
     verify_retry_members,
 )
 from judgmentllm.execution.batch_exports import (
     BatchAuditCutV1,
     BatchAuditManifestV2,
+    BatchAuditReportV2,
     BatchMemberProvenanceV1,
     BatchOperationProvenanceV1,
     OpenAIBatchControlProvenanceV1,
@@ -44,6 +56,7 @@ from judgmentllm.persistence.hashing import (
     semantic_digest,
 )
 from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.native_batch import read_registered_metadata
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation.batch import iter_verified_batch_shards
@@ -51,6 +64,8 @@ from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
 _AuditRow = TypeVar("_AuditRow", bound=EvidenceModel)
+OpenAIWaveCutKind = Literal["original", "combined"]
+OpenAIWaveDisposition = Literal["partial", "settled", "unknown"]
 
 
 def _openai_audit_rows(
@@ -58,7 +73,7 @@ def _openai_audit_rows(
     paths: dict[str, Path],
     name: str,
     model: type[_AuditRow],
-) -> Iterator[_AuditRow]:
+) -> Generator[_AuditRow]:
     jsonl, cells = name + ".jsonl", name + ".csv"
     files = {file.name: file for file in bundle.files}
     fields = tuple(model.model_fields)
@@ -666,3 +681,385 @@ def verify_named_openai(
     verify_audit_results(
         repository, bundle, manifest.task_kind, scratch_directory=scratch_directory
     )
+
+
+def _cut_fact(
+    repository: Repository,
+    bundle: BatchAuditManifestV2,
+    kind: str,
+    entity: str,
+    model: type[_AuditRow],
+) -> _AuditRow | None:
+    row = repository.connection.execute(
+        "SELECT receipt_sha256 FROM batch_facts WHERE run_id=? AND kind=? AND entity_id=? "
+        "AND fact_seq<=? ORDER BY fact_seq DESC LIMIT 1",
+        (bundle.run_id, kind, entity, bundle.cut.fact_high_water_mark),
+    ).fetchone()
+    if row is None:
+        return None
+    return model.model_validate_json(
+        read_registered_metadata(repository, bundle.run_id, row[0])
+    )
+
+
+def _wave_source_receipt_count(
+    repository: Repository,
+    cut: BatchAuditCutV1,
+    cursor: BatchCursorV1,
+) -> int:
+    """Verify the exhausted prefix and count only attributable member receipts."""
+    from judgmentllm.execution.openai_batch import (
+        extend_result_prefix,
+        responses_withheld_digest,
+        result_prefix,
+    )
+    from judgmentllm.execution.openai_batch_retry import openai_source_receipts
+
+    source, run = cursor.source_id, cursor.run_id
+    prefix = result_prefix(source)
+    retained = 0
+    withheld = bytes_digest(canonical_bytes(BatchDiagnosticV1(code="unsafe_evidence")))
+    receipts = openai_source_receipts(repository, cut, cursor)
+    receipt = next(receipts, None)
+    for position in range(cursor.position):
+        if receipt is not None and receipt[0] == position:
+            prefix = extend_result_prefix(prefix, position, receipt[1])
+            retained += 1
+            receipt = next(receipts, None)
+            continue
+        prefix = extend_result_prefix(
+            prefix, position, responses_withheld_digest(source, position)
+        )
+        step = BatchCursorV1(
+            run_id=run,
+            submission_id=cursor.submission_id,
+            source_id=source,
+            position=position + 1,
+            prefix_sha256=prefix,
+        )
+        # The marker can survive interruption before the cursor advances.
+        if not repository.connection.execute(
+            "SELECT 1 FROM batch_facts w JOIN batch_facts c ON c.run_id=w.run_id "
+            "AND c.fact_seq>w.fact_seq AND c.kind='cursor' AND c.entity_id=? "
+            "AND c.receipt_sha256=? AND c.fact_seq<=? "
+            "JOIN events e ON e.run_id=c.run_id AND e.entity_kind='artifact' "
+            "AND e.entity_id=c.receipt_sha256 AND e.kind='artifact_registered' "
+            "AND e.owner_token IS NOT NULL AND e.event_seq<=? "
+            "WHERE w.run_id=? AND w.kind='withheld' AND w.entity_id=? AND w.receipt_sha256=?",
+            (
+                source,
+                bytes_digest(canonical_bytes(step)),
+                cut.fact_high_water_mark,
+                cut.event_high_water_mark,
+                run,
+                f"{source}:{position}",
+                withheld,
+            ),
+        ).fetchone():
+            raise IntegrityError(
+                "OpenAI rubric Batch EOF has an unverified source position"
+            )
+    if receipt is not None or prefix != cursor.prefix_sha256:
+        raise IntegrityError("OpenAI rubric Batch EOF differs from its verified prefix")
+    return retained
+
+
+def _wave_job_has_source_conflict(
+    repository: Repository,
+    bundle: BatchAuditManifestV2,
+    job: OpenAIBatchJobProvenanceV1,
+    submission: str,
+) -> bool:
+    from judgmentllm.execution.openai_batch import source_id
+
+    conflict = False
+    for role in OPENAI_BATCH_ROLES:
+        source = source_id(
+            bundle.cut.source_manifest_sha256,
+            job.preparation.shard_id,
+            submission,
+            role,
+        )
+        admission = _cut_fact(
+            repository,
+            bundle,
+            "cursor",
+            "openai-admission:" + source,
+            OpenAIBatchAdmissionV1,
+        )
+        if admission is not None:
+            if (admission.run_id, admission.source_id) != (bundle.run_id, source):
+                raise IntegrityError(
+                    "OpenAI rubric Batch admission differs from its source"
+                )
+            conflict |= admission.code == "source_conflict"
+    return conflict
+
+
+def _wave_job_settled(
+    repository: Repository,
+    bundle: BatchAuditManifestV2,
+    job: OpenAIBatchJobProvenanceV1,
+    create: BatchOperationReceiptV1,
+    input_file_id: str,
+) -> bool:
+    from judgmentllm.execution._openai_batch_wave import require_collector_eof
+    from judgmentllm.execution.openai_batch import job_scope, source_id
+
+    shard, cut, submission = job.preparation, bundle.cut, create.instance_id
+    status = _cut_fact(repository, bundle, "status", submission, OpenAIBatchStatusV1)
+    if status is None or status.state == "running":
+        return False
+    if (
+        status.submission_id,
+        status.remote_id,
+        status.input_file_id,
+        status.endpoint,
+    ) != (submission, job.remote_id, input_file_id, "/v1/responses"):
+        raise IntegrityError("OpenAI rubric Batch status differs from its accepted job")
+    covered = 0
+    settled = True
+    for role in OPENAI_BATCH_ROLES:
+        source = source_id(cut.source_manifest_sha256, shard.shard_id, submission, role)
+        ready = _cut_fact(
+            repository, bundle, "cursor", "openai-ready:" + source, OpenAIBatchReadyV1
+        )
+        if not status.knows_role(role) or ready is None:
+            settled = False
+            continue
+        if (
+            ready.run_id,
+            ready.manifest_sha256,
+            ready.shard_id,
+            ready.submission_id,
+            ready.source_id,
+            ready.role,
+        ) != (
+            bundle.run_id,
+            cut.source_manifest_sha256,
+            shard.shard_id,
+            submission,
+            source,
+            role,
+        ):
+            raise IntegrityError(
+                "OpenAI rubric Batch ready evidence differs from its accepted job"
+            )
+        pinned = OpenAIBatchStatusV1.model_validate_json(
+            read_registered_metadata(repository, bundle.run_id, ready.status_sha256)
+        )
+        if (
+            job_scope(pinned) != job_scope(status)
+            or not pinned.knows_role(role)
+            or pinned.file_for(role) != status.file_for(role)
+        ):
+            settled = False
+            continue
+        if pinned.file_for(role) is None:
+            absent = _cut_fact(
+                repository,
+                bundle,
+                "cursor",
+                "openai-absent:" + source,
+                OpenAIBatchAbsentV1,
+            )
+            if absent is None or absent.ready != ready:
+                settled = False
+            continue
+        binding = _cut_fact(
+            repository,
+            bundle,
+            "cursor",
+            "openai-binding:" + source,
+            OpenAIBatchSourceBindingV1,
+        )
+        cursor = _cut_fact(repository, bundle, "cursor", source, BatchCursorV1)
+        if binding is None or cursor is None or not cursor.exhausted:
+            settled = False
+            continue
+        if (binding.ready, binding.job, binding.create_receipt_sha256) != (
+            ready,
+            pinned,
+            bytes_digest(canonical_bytes(create)),
+        ) or (cursor.run_id, cursor.submission_id, cursor.source_id) != (
+            bundle.run_id,
+            submission,
+            source,
+        ):
+            raise IntegrityError(
+                "OpenAI rubric Batch EOF differs from its accepted job"
+            )
+        require_collector_eof(
+            repository,
+            cursor,
+            fact_high_water_mark=cut.fact_high_water_mark,
+            event_high_water_mark=cut.event_high_water_mark,
+            binding=binding,
+        )
+        retained = _wave_source_receipt_count(repository, cut, cursor)
+        if retained != cursor.position:
+            # Withholding proves cursor progress without attributing a result.
+            settled = False
+        covered += retained
+    return settled and covered == shard.member_count
+
+
+def inspect_openai_wave_cut(
+    repository: Repository,
+    directory: Path,
+    manifest: ExecutableRunManifestV13,
+    audit: BatchAuditReportV2,
+) -> tuple[OpenAIWaveCutKind, OpenAIWaveDisposition]:
+    """Classify a verified named cut without consulting current run status."""
+    bundle, cut = audit.manifest, audit.manifest.cut
+    job_files = {
+        file.name: directory / file.artifact.relative_path
+        for file in bundle.files
+        if file.name in ("jobs.jsonl", "jobs.csv")
+        and file.artifact.relative_path is not None
+    }
+    original_accepted = False
+    settled = True
+    source_conflict = False
+    job_count = 0
+    with closing(
+        _openai_audit_rows(bundle, job_files, "jobs", OpenAIBatchJobProvenanceV1)
+    ) as jobs:
+        for job in jobs:
+            job_count += 1
+            shard, submission = job.preparation, job.submission_id
+            if submission is None:
+                settled = False
+                continue
+            create = _cut_fact(
+                repository, bundle, "operation", submission, BatchOperationReceiptV1
+            )
+            intents = [
+                BatchOperationIntentV1.model_validate_json(row[0])
+                for row in repository.connection.execute(
+                    "SELECT o.record_json FROM batch_operations o JOIN events e ON "
+                    "e.run_id=o.run_id AND e.entity_kind='artifact' AND e.entity_id=o.intent_sha256 "
+                    "AND e.kind='artifact_registered' AND e.event_seq<=? "
+                    "WHERE o.run_id=? AND o.shard_id=? ORDER BY o.rowid LIMIT 3",
+                    (cut.event_high_water_mark, bundle.run_id, shard.shard_id),
+                )
+            ]
+            if (
+                create is None
+                or len(intents) != 2
+                or (intents[0].kind, intents[1].kind) != ("upload", "create")
+                or (create.instance_id, create.remote_id, create.outcome)
+                != (submission, job.remote_id, "accepted")
+                or intents[1].remote_id is None
+            ):
+                raise IntegrityError(
+                    "OpenAI rubric Batch lacks an accepted create receipt at the cut"
+                )
+            upload = _cut_fact(
+                repository,
+                bundle,
+                "operation",
+                intents[0].instance_id,
+                BatchOperationReceiptV1,
+            )
+            if upload is None or (upload.outcome, upload.remote_id) != (
+                "accepted",
+                intents[1].remote_id,
+            ):
+                raise IntegrityError(
+                    "OpenAI rubric Batch lacks its accepted upload at the cut"
+                )
+            if shard.ordinal < manifest.batch_shard_count:
+                verified_create = _read_original_create_receipt(
+                    repository,
+                    cut.source_manifest_sha256,
+                    OpenAIBatchAdapter(shard.context),
+                    shard,
+                    intents,
+                    allow_missing=False,
+                    direct=True,
+                    bounded_reads=True,
+                    per_shard=True,
+                )
+                if verified_create != create:
+                    raise IntegrityError(
+                        "OpenAI rubric Batch create receipt differs from the cut"
+                    )
+                original_accepted = True
+            source_conflict |= _wave_job_has_source_conflict(
+                repository, bundle, job, submission
+            )
+            if not _wave_job_settled(
+                repository, bundle, job, create, intents[1].remote_id
+            ):
+                settled = False
+    if not original_accepted or job_count < manifest.batch_shard_count:
+        raise IntegrityError(
+            "OpenAI rubric Batch lacks original acceptance or membership at the cut"
+        )
+    connection = repository.connection
+    if connection.execute(
+        "SELECT 1 FROM results r JOIN batch_member_receipts b ON r.run_id=b.run_id "
+        "AND r.attempt_id=b.attempt_id WHERE r.run_id=? AND r.result_seq<=? AND "
+        "(r.status IS NOT json_extract(r.record_json,'$.status') OR "
+        "json_extract(r.record_json,'$.raw_response_path') IS NOT "
+        "json_extract(b.record_json,'$.retained.relative_path')) LIMIT 1",
+        (bundle.run_id, cut.result_high_water_mark),
+    ).fetchone():
+        raise IntegrityError(
+            "OpenAI rubric Batch result differs from its member receipt"
+        )
+    if connection.execute(
+        "SELECT 1 FROM results WHERE run_id=? AND result_seq<=? "
+        "AND status='complete' GROUP BY task_id HAVING count(*)>1 LIMIT 1",
+        (bundle.run_id, cut.result_high_water_mark),
+    ).fetchone():
+        raise IntegrityError(
+            "OpenAI rubric Batch cut has multiple admitted scores for one task"
+        )
+    kind: OpenAIWaveCutKind = (
+        "combined" if job_count > manifest.batch_shard_count else "original"
+    )
+    if (
+        settled
+        and connection.execute(
+            "SELECT 1 FROM batch_prepared_members m JOIN attempt_tasks t "
+            "ON t.run_id=m.run_id AND t.attempt_id=m.attempt_id "
+            "WHERE m.run_id=? AND m.position<? AND NOT EXISTS "
+            "(SELECT 1 FROM results r WHERE r.run_id=m.run_id AND r.attempt_id=m.attempt_id "
+            "AND r.task_id=t.task_id AND r.result_seq<=?) LIMIT 1",
+            (bundle.run_id, cut.member_receipt_count, cut.result_high_water_mark),
+        ).fetchone()
+    ):
+        settled = False
+    if settled and kind == "combined":
+        for (retry_id,) in connection.execute(
+            "SELECT r.operation_id FROM retry_operations r JOIN events e ON "
+            "e.run_id=r.run_id AND e.entity_kind='artifact' AND e.entity_id=r.selector_sha256 "
+            "AND e.kind='artifact_registered' AND e.event_seq<=? WHERE r.run_id=?",
+            (cut.event_high_water_mark, bundle.run_id),
+        ):
+            plan = read_plan(repository, bundle.run_id, retry_id)
+            if plan is None:
+                raise IntegrityError(
+                    "OpenAI rubric Batch retry lacks its sealed selection"
+                )
+            if any(
+                not connection.execute(
+                    "SELECT 1 FROM batch_preparations WHERE run_id=? AND shard_id=? AND ordinal=?",
+                    (bundle.run_id, job.shard.shard_id, job.shard.ordinal),
+                ).fetchone()
+                or job.shard.ordinal >= job_count
+                for job in retry_jobs(plan)
+            ):
+                settled = False
+                break
+    if (
+        source_conflict
+        or connection.execute(
+            "SELECT 1 FROM batch_facts WHERE run_id=? AND fact_seq<=? AND kind='conflict' LIMIT 1",
+            (bundle.run_id, cut.fact_high_water_mark),
+        ).fetchone()
+    ):
+        return kind, "unknown"
+    return kind, "settled" if settled else "partial"

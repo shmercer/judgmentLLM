@@ -301,16 +301,18 @@ def require_collector_eof(
     *,
     fact_high_water_mark: int,
     event_high_water_mark: int,
+    binding: OpenAIBatchSourceBindingV1 | None = None,
 ) -> None:
-    binding = latest(
-        repository,
-        cursor.run_id,
-        "cursor",
-        "openai-binding:" + cursor.source_id,
-        OpenAIBatchSourceBindingV1,
-        require_retained=True,
-        bounded_reads=True,
-    )
+    if binding is None:
+        binding = latest(
+            repository,
+            cursor.run_id,
+            "cursor",
+            "openai-binding:" + cursor.source_id,
+            OpenAIBatchSourceBindingV1,
+            require_retained=True,
+            bounded_reads=True,
+        )
     digest = bytes_digest(canonical_bytes(cursor))
     if (
         binding is None

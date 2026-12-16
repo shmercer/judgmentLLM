@@ -51,6 +51,7 @@ from judgmentllm.execution.batch_exports import (
 )
 from judgmentllm.execution.batch_rubric_schedule import (
     BatchRubricScheduleV1,
+    BatchRubricScheduleV2,
     require_canonical_rubric_run_directory,
     write_batch_rubric_schedule,
 )
@@ -580,7 +581,8 @@ def export_batch_rubric_schedule(
     audit_manifest_sha256: str,
     require_settled: bool = False,
     create_receipt_sha256: str | None = None,
-) -> BatchRubricScheduleV1:
+    include_retries: bool = False,
+) -> BatchRubricScheduleV1 | BatchRubricScheduleV2:
     """Verify a named ordinary rubric cut and write its original tasks outside the store."""
     with _errors(run_id):
         for label, value in (
@@ -614,6 +616,7 @@ def export_batch_rubric_schedule(
             audit_manifest_sha256=audit_manifest_sha256,
             require_settled=require_settled,
             create_receipt_sha256=create_receipt_sha256,
+            include_retries=include_retries,
             scratch_directory=scratch,
         )
 
