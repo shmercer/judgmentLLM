@@ -8,6 +8,7 @@ from time import monotonic
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from test_anthropic_comparative_batch_cli import MECHANISM
 from test_anthropic_direct_collection_envelope import explanation, prepare_grouped
 from test_anthropic_ordinary_comparative_batch import comparative_case, verify_cut
@@ -19,7 +20,10 @@ from test_openai_original_waves_cli import corrupt_synthetic_registry
 from test_openai_responses_batch_study import companion, records
 
 from judgmentllm import plan_batch_jobs
-from judgmentllm.batch_models import AnthropicBatchHTTPDiagnosticV1
+from judgmentllm.batch_models import (
+    AnthropicBatchHTTPDiagnosticV1,
+    OpenAIBatchCollectionV1,
+)
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from scripts.anthropic_batch_fixture import Service, write_case
 
@@ -464,14 +468,24 @@ def _submit_grouped_replay(
                 for code in (diagnostic.error_type, diagnostic.interruption)
                 if code is not None
             )
-    collection_codes = (submit["data"].get("collection") or {}).get("codes", [])[:8]
+    collection_data = submit["data"].get("collection")
+    collection_code_count: int | str = "unavailable"
+    if collection_data is not None:
+        try:
+            collection = OpenAIBatchCollectionV1.model_validate_json(
+                json.dumps(collection_data)
+            )
+        except ValidationError:
+            pass
+        else:
+            collection_code_count = len(collection.codes)
     pytest.fail(
         "Expected one accepted original create before reading the synthetic body. "
         f"submit_status={submit['status']}, elapsed_seconds={elapsed:.3f}, "
         f"synthetic_posts={len(posts)}, accepted_jobs={batch['accepted_jobs']}, "
         f"unresolved_operations={batch['unresolved_operations']}, "
         f"create_proof_state={proof['state']}, receipt_matches={receipt_matches}, "
-        f"create_codes={sorted(create_codes)}, collection_codes={collection_codes}",
+        f"create_codes={sorted(create_codes)}, collection_code_count={collection_code_count}",
         pytrace=False,
     )
 
