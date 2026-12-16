@@ -1727,13 +1727,17 @@ sealed job list. Before acceptance or collection, a prepared job or member
 can have a null submission or null evidence. A later cut can add exact
 observations and outcomes without changing a previously published cut.
 Proof-pinned settled publication retains its single-job scope. The explicit
-retry can register one child job after every original wave has settled.
-The retry selection and status use `create_proof_sha256` for the semantic
+retry can register one or more bounded child jobs in one transaction
+after every original wave has settled. The one-job authorization keeps
+its existing shape. An authorization with multiple children commits
+their ordered shard identities and the full request selection. The retry
+selection and status use `create_proof_sha256` for the semantic
 digest of the original create proofs in seal order, under domain
 `anthropic-original-retry-creates-v1`. Each entry is the individual
-original job's create proof digest. A later audit can include the child
-job and its parent-linked physical attempts while an earlier named
-audit retains its original scope.
+original job's create proof digest. A later audit includes the registered
+child jobs and their parent-linked physical attempts. Jobs awaiting
+dispatch have null acceptance and their members have null result evidence.
+An earlier named audit retains its original scope.
 
 ### Original OpenAI Batch create proof v1
 

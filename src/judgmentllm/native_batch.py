@@ -2133,7 +2133,7 @@ async def aretry_anthropic_batch(
     options: BatchControlOptionsV1 | None = None,
     _fault: Fault | None = None,
 ) -> AnthropicBatchRetryStatusV1:
-    """Submit or reopen the one explicit follow-up Messages Batch on this run."""
+    """Advance or reopen the explicit follow-up Messages Batch jobs on this run."""
     from judgmentllm.execution._anthropic_original_waves import control_original_waves
     from judgmentllm.execution.anthropic_batch import (
         control_ordinary_batch,
@@ -2216,6 +2216,14 @@ async def aretry_anthropic_batch(
                 "WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id AND r.status<>'complete')",
                 (identifier, retry_id),
             ).fetchone()[0]
+            retried = repository.connection.execute(
+                "SELECT coalesce(sum(json_extract(p.record_json,'$.member_count')),0) "
+                "FROM batch_preparations p WHERE p.run_id=? AND p.ordinal>=? "
+                "AND EXISTS (SELECT 1 FROM submissions s WHERE s.run_id=p.run_id "
+                "AND s.batch_uid=p.shard_id AND s.certainty='accepted')",
+                (identifier, manifest.batch_shard_count),
+            ).fetchone()[0]
+        selected = len(plan.request_uids)
         status = _anthropic_control_status(identifier, root, budget, result)
         return AnthropicBatchRetryStatusV1.model_validate(
             {
@@ -2223,15 +2231,16 @@ async def aretry_anthropic_batch(
                 "retry_id": retry_id,
                 "bundle_id": bundle_id,
                 "audit_manifest_sha256": plan.audit_manifest_sha256,
-                "retry_shard_id": plan.shard.shard_id,
+                "retry_shard_id": plan.shards[0].shard_id,
+                "retry_shard_ids": tuple(shard.shard_id for shard in plan.shards)
+                if len(plan.shards) > 1
+                else (),
                 "create_proof_sha256": create_commitment(plan.original),
                 "eligible_requests": plan.eligible_requests,
-                "selected_requests": plan.shard.member_count,
+                "selected_requests": selected,
                 "successful_requests": successes,
-                "remaining_failed_requests": plan.shard.member_count - successes,
-                "retried_requests": plan.shard.member_count
-                if result.create_receipt is not None
-                else 0,
+                "remaining_failed_requests": selected - successes,
+                "retried_requests": retried,
             }
         )
 

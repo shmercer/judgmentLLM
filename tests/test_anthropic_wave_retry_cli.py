@@ -1,4 +1,4 @@
-"""Exercise verified original Messages waves and one retry in the installed CLI."""
+"""Exercise verified original Messages waves and explicit partitioned retries."""
 
 import json
 import os
@@ -118,19 +118,16 @@ def test_installed_wave_retry_preserves_original_cut_and_physical_usage(
     assert len(eligible) + len(successful) == 4
 
     retry = ("batch", "retry", *scope, *source, "--retry-id", "retry-001")
-    selected = (eligible[0], eligible[-1])
+    selected = eligible
     exact = (
         *retry,
-        "--request-uid",
-        selected[0]["request_uid"],
-        "--request-uid",
-        selected[1]["request_uid"],
+        *(
+            flag
+            for row in reversed(selected)
+            for flag in ("--request-uid", row["request_uid"])
+        ),
     )
     proof_option = "--expected-create-proof-sha256"
-    if comparative:
-        ordinary(
-            tmp_path, *retry, code=2
-        )  # Three expirations exceed the two-member seal.
     ordinary(tmp_path, *retry, "--request-uid", successful[0]["request_uid"], code=2)
     ordinary(
         tmp_path, *exact, proof_option, original_jobs[0]["create_proof_sha256"], code=2
@@ -158,7 +155,7 @@ def test_installed_wave_retry_preserves_original_cut_and_physical_usage(
     }
     child_wire = json.loads(service.body(3))["requests"]
     assert [row["params"] for row in child_wire] == [
-        parent_wire[row["member_key"]] for row in selected
+        parent_wire[row["member_key"]] for row in selected[:2]
     ]
     assert all(row["custom_id"] not in parent_wire for row in child_wire)
 
@@ -176,15 +173,58 @@ def test_installed_wave_retry_preserves_original_cut_and_physical_usage(
         )
         assert service.events() == traffic
 
+    intermediate = None
+    if comparative:
+        # Recover the first acknowledgment in collection. The prepared later
+        # job stays idle until the original explicit command is repeated.
+        partial = ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)[
+            "data"
+        ]
+        assert partial["batch"]["accepted_jobs"] == 3
+        intermediate = _audit(tmp_path, scope)
+        prepared_jobs = records(companion(intermediate, "jobs.jsonl"))
+        assert len(prepared_jobs) == 4
+        assert prepared_jobs[2]["remote_id"] == "msgbatch_3"
+        assert prepared_jobs[3]["remote_id"] is None
+        assert _posts(service) == [("POST", BATCH)] * 3
+        before_next = service.events()
+        ordinary(tmp_path, "batch", "resume", *scope, code=3)
+        ordinary(tmp_path, *exact[:-2], code=2)
+        assert service.events() == before_next
+
+        ordinary(tmp_path, *exact, fault="after_ordinary_create_binding", code=77)
+        assert _posts(service) == [("POST", BATCH)] * 4
+        child_wire += json.loads(service.body(4))["requests"]
+        assert [row["params"] for row in child_wire] == [
+            parent_wire[row["member_key"]] for row in selected
+        ]
+        assert len({row["custom_id"] for row in child_wire}) == 3
+        assert all(row["custom_id"] not in parent_wire for row in child_wire)
+        after_forward = service.events()
+        recovered = ordinary(tmp_path, *exact)["data"]
+        assert recovered["retried_requests"] == 3
+        assert recovered["successful_requests"] == 2
+        assert recovered["create_receipt"]["remote_id"] == "msgbatch_4"
+        assert recovered["retry_shard_ids"] == [
+            job["preparation"]["shard_id"] for job in prepared_jobs[2:]
+        ]
+        assert service.events() == after_forward
+
     collected = ordinary(tmp_path, "batch", "collect", *scope, "--wait")["data"]
-    assert collected["batch"]["accepted_jobs"] == 3
+    assert collected["batch"]["accepted_jobs"] == (4 if comparative else 3)
     assert collected["original_jobs"] == original_jobs
     settled_events = service.events()
     ordinary(tmp_path, "batch", "collect", *scope, "--wait")
     repeated = ordinary(tmp_path, *exact)["data"]
-    assert repeated["selected_requests"] == repeated["successful_requests"] == 2
+    assert (
+        repeated["selected_requests"]
+        == repeated["successful_requests"]
+        == len(selected)
+    )
     assert repeated["eligible_requests"] == len(eligible)
-    assert repeated["create_receipt"]["remote_id"] == "msgbatch_3"
+    assert repeated["create_receipt"]["remote_id"] == (
+        "msgbatch_4" if comparative else "msgbatch_3"
+    )
     if not comparative:
         assert (
             cli(tmp_path, "batch", "status", *scope, mode="closed")["run_status"]
@@ -211,14 +251,13 @@ def test_installed_wave_retry_preserves_original_cut_and_physical_usage(
         )
         assert child["evidence"]["provider_result"] == "succeeded"
     usage = [row["evidence"]["usage"] for row in members]
-    assert len({row["observation_id"] for row in usage}) == 6
+    assert len({row["observation_id"] for row in usage}) == len(members)
     assert [row["input_tokens"] for row in usage] == [
         None,
         None if comparative else 7,
         None,
         7,
-        7,
-        7,
+        *([7] * len(selected)),
     ]
     assert all(
         row["reported_cost"] is None and row["estimated_cost"] is None for row in usage
@@ -226,7 +265,7 @@ def test_installed_wave_retry_preserves_original_cut_and_physical_usage(
     old_results = records(companion(original, "results.jsonl"))
     results = records(companion(combined, "results.jsonl"))
     assert results[: len(old_results)] == old_results
-    assert len(results[len(old_results) :]) == (2 if comparative else 4)
+    assert len(results[len(old_results) :]) == (3 if comparative else 4)
     assert all(row["status"] == "complete" for row in results[len(old_results) :])
     if comparative:
         reader = (
@@ -235,6 +274,27 @@ def test_installed_wave_retry_preserves_original_cut_and_physical_usage(
             else None
         )
         crosswalk = records(verify_cut(tmp_path, scope, combined, reader, seal))
+        original_crosswalk = records(
+            verify_cut(tmp_path, scope, original, reader, seal)
+        )
+        assert crosswalk[:4] == original_crosswalk
+        assert intermediate is not None
+        combined_cut = ("--bundle-id", intermediate["manifest"]["bundle_id"])
+        assert (
+            _audit(tmp_path, scope, *combined_cut)["manifest"]
+            == intermediate["manifest"]
+        )
+        assert (
+            records(verify_cut(tmp_path, scope, intermediate, reader, seal))
+            == crosswalk
+        )
+        assert all(
+            row["winner_id"] == row["presented_order"][0]
+            and row["p_left"] is None
+            and row["p_right"] is None
+            and row["p_tie"] is None
+            for row in results[len(old_results) :]
+        )
         by_attempt = {row["attempt_id"]: row for row in crosswalk}
         for child, candidate in zip(crosswalk[4:], selected, strict=True):
             parent = by_attempt[candidate["original_attempt_id"]]
@@ -384,29 +444,124 @@ def test_installed_wave_retry_sealed_limit_across_three_jobs(
             )
         assert _audit(tmp_path, scope, *source)["manifest"] == original["manifest"]
         assert not service.events()[len(before) :]
-    rejected = ordinary(tmp_path, *retry, *selection(overflow), code=2)
-    assert "Select fewer request UIDs" in rejected["error"]["message"]
-    with closing(sqlite3.connect(tmp_path / "store/registry.sqlite3")) as db:
-        assert db.execute("SELECT count(*) FROM retry_operations").fetchone() == (0,)
-        assert db.execute("SELECT count(*) FROM attempts").fetchone() == (8,)
-    assert service.events() == before
-
-    accepted = ordinary(tmp_path, *retry, *selection(exact))["data"]
-    assert accepted["selected_requests"] == accepted["retried_requests"] == 3
-    assert _posts(service) == [("POST", BATCH)] * 4
-    child = service.body(4)
-    assert len(child) == len(_encode_requests(exact))
-    assert [row["params"] for row in json.loads(child)["requests"]] == [
-        row["params"] for row in exact
-    ]
-    assert {row["custom_id"] for row in json.loads(child)["requests"]}.isdisjoint(
-        candidates
+    sealed_rows = [row for job in wire for row in job]
+    # Leave a third job prepared while the second create is uncertain.
+    chosen = (
+        sealed_rows[:-1]
+        if boundary == "requests"
+        else [row for row in sealed_rows if row in overflow]
     )
-    ordinary(tmp_path, "batch", "collect", *scope, "--wait")
-    settled = service.events()
-    repeated = ordinary(tmp_path, *retry, *selection(exact))["data"]
-    assert repeated["successful_requests"] == 3
-    assert service.events() == settled
+    # Selector argument order is independent of the sealed physical order.
+    dispatch = (*retry, *selection(chosen[::-1]))
+    first_count = 3 if boundary == "requests" else 2
+    total = len(chosen)
+    first = ordinary(tmp_path, *dispatch, code=3)["data"]
+    assert (
+        first["selected_requests"] == total and first["retried_requests"] == first_count
+    )
+    assert first["successful_requests"] == 0
+    assert first["retry_shard_id"] == first["retry_shard_ids"][0]
+    assert len(first["retry_shard_ids"]) == (3 if boundary == "requests" else 2)
+    assert _posts(service) == [("POST", BATCH)] * 4
+    with closing(sqlite3.connect(tmp_path / "store/registry.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM retry_operations").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM attempts").fetchone() == (8 + total,)
+    pending = service.events()
+    repeated = ordinary(tmp_path, *dispatch, code=3)["data"]
+    assert repeated["retried_requests"] == first_count
+    assert repeated["retry_shard_ids"] == first["retry_shard_ids"]
+    assert service.events() == pending
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    assert _posts(service) == [("POST", BATCH)] * 4
+
+    if boundary == "requests":
+        ordinary(tmp_path, *dispatch, fault="after_batch_forward", code=77)
+        traffic = service.events()
+        pending = ordinary(tmp_path, *dispatch, code=3)["data"]
+        assert pending["retried_requests"] == 3 and pending["successful_requests"] == 3
+        ordinary(tmp_path, "batch", "resume", *scope, code=3)
+        ordinary(tmp_path, *retry, *selection(exact), code=2)
+        assert service.events() == traffic
+        assert _posts(service) == [("POST", BATCH)] * 5
+        jobs = records(companion(_audit(tmp_path, scope), "jobs.jsonl"))
+        assert jobs[-2]["submission_id"] is None and jobs[-2]["remote_id"] is None
+        assert jobs[-1]["submission_id"] is None
+        with closing(sqlite3.connect(tmp_path / "store/registry.sqlite3")) as db:
+            assert db.execute(
+                "SELECT certainty,remote_id FROM submissions WHERE batch_uid=?",
+                (first["retry_shard_ids"][1],),
+            ).fetchone() == ("unknown", None)
+            assert db.execute(
+                "SELECT count(*) FROM submissions WHERE batch_uid=?",
+                (first["retry_shard_ids"][2],),
+            ).fetchone() == (0,)
+    else:
+        accepted = ordinary(tmp_path, *dispatch)["data"]
+        assert accepted["selected_requests"] == accepted["retried_requests"] == total
+        assert accepted["successful_requests"] == first_count
+        ordinary(tmp_path, "batch", "collect", *scope, "--wait")
+        traffic = service.events()
+        repeated = ordinary(tmp_path, *dispatch)["data"]
+        assert repeated["successful_requests"] == total
+        combined = _audit(tmp_path, scope)
+        old = records(companion(original, "results.jsonl"))
+        results = records(companion(combined, "results.jsonl"))
+        assert results[: len(old)] == old
+        recovered = results[len(old) :]
+        assert len(recovered) == total * 2
+        plan = {
+            row["task_id"]: (row["item_id"], row["trait_id"], row["request_uid"])
+            for row in old
+        }
+        chosen_uids = {candidates[str(row["custom_id"])] for row in chosen}
+        expected_tasks = {
+            task
+            for row in choices["requests"]
+            if row["request_uid"] in chosen_uids
+            for task in row["task_ids"]
+        }
+        assert {row["task_id"] for row in recovered} == expected_tasks
+        assert len(plan) == 16
+        for result in recovered:
+            assert plan[result["task_id"]] == (
+                result["item_id"],
+                result["trait_id"],
+                result["request_uid"],
+            )
+            coding = {
+                level["label"]: level["numeric_value"]
+                for level in result["resolved_levels"]
+            }
+            assert result["category_label"] == "middle"
+            assert result["primary_score"] == coding["middle"]
+            assert result["primary_score_kind"] == "category_code"
+            assert result["probabilities"] is None
+        assert service.events() == traffic
+        assert _posts(service) == [("POST", BATCH)] * 5
+    children = [json.loads(service.body(job))["requests"] for job in (4, 5)]
+    assert [len(job) for job in children] == [
+        first_count,
+        3 if boundary == "requests" else 1,
+    ]
+    forwarded = sum(map(len, children))
+    assert [row["params"] for job in children for row in job] == [
+        row["params"] for row in chosen[:forwarded]
+    ]
+    assert all(
+        len(_encode_requests(job)) <= partition["max_input_bytes"]
+        and len(job) <= partition["max_requests"]
+        for job in children
+    )
+    if boundary == "encoded-bytes":
+        assert (
+            len(_encode_requests(children[0] + children[1]))
+            == partition["max_input_bytes"] + 1
+        )
+    else:
+        assert len(children[0]) == partition["max_requests"]
+    child_keys = [row["custom_id"] for job in children for row in job]
+    assert len(set(child_keys)) == forwarded
+    assert set(child_keys).isdisjoint(candidates)
 
 
 @pytest.mark.parametrize(

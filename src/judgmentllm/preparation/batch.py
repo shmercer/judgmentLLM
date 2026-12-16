@@ -650,13 +650,14 @@ def iter_verified_batch_shards(
 
         plan = read_plan(repository, run_id)
         if plan is not None:
-            # The ordinary retry seals one child with its own physical count.
-            # Earlier cuts still use only the original member prefix.
-            if plan.shard.member_count > min(
-                manifest.batch_member_count, manifest.batch_context.limits.max_members
-            ):
+            if len(plan.request_uids) > manifest.batch_member_count:
                 raise IntegrityError("Anthropic Batch retry exceeds its member bound")
-            member_end = manifest.batch_member_count + plan.shard.member_count - 1
+            child_count = through + 1 - manifest.batch_shard_count
+            member_end = (
+                manifest.batch_member_count
+                + sum(shard.member_count for shard in plan.shards[:child_count])
+                - 1
+            )
     members = rows(
         repository,
         "batch_prepared_members",
@@ -743,7 +744,7 @@ def iter_verified_batch_shards(
                         "Anthropic Batch retry has another provider shard"
                     )
                 verify_retry_members(repository, manifest, shard, group)
-            elif len(group) != 1:
+            elif manifest.ordinary_partition is not None or len(group) != 1:
                 raise IntegrityError(
                     "Anthropic Batch contains an unexpected child shard"
                 )
@@ -1001,6 +1002,8 @@ def verify_child_shard(
                 prepared.store.verify(member.payload)
             prepared.store.verify(shard.input)
             return
+        if manifest.ordinary_partition is not None:
+            raise IntegrityError("Anthropic Batch wave retry lacks its authorization")
     if shard.member_count != 1 or len(members) != 1:
         raise IntegrityError("retry shard must bind its one authorized attempt")
     member = members[0]
