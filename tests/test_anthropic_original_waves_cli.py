@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 from test_anthropic_comparative_batch_cli import MECHANISM
 from test_anthropic_direct_collection_envelope import explanation, prepare_grouped
 from test_anthropic_ordinary_comparative_batch import comparative_case, verify_cut
@@ -18,6 +20,11 @@ from test_openai_original_waves_cli import corrupt_synthetic_registry
 from test_openai_responses_batch_study import companion, records
 
 from judgmentllm import plan_batch_jobs
+from judgmentllm.batch_models import (
+    AnthropicBatchHTTPDiagnosticV1,
+    OpenAIBatchCollectionV1,
+)
+from judgmentllm.persistence.repository import ReadOnlyRepository
 from scripts.anthropic_batch_fixture import Service, write_case
 
 
@@ -423,6 +430,66 @@ def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
         ]
 
 
+def _submit_grouped_replay(
+    root: Path, service: Service, scope: tuple[str, ...], seal: str, job: dict[str, Any]
+) -> dict[str, Any]:
+    started = monotonic()
+    submit = ordinary(root, "batch", "submit", *scope, code=3)
+    elapsed = monotonic() - started
+    proof = _proof(root, scope, seal, job)
+    posts = _posts(service)
+    batch = submit["data"]["batch"]
+    acceptance = proof.get("acceptance")
+    receipt_matches = bool(
+        acceptance and acceptance["create_receipt"]["remote_id"] == "msgbatch_1"
+    )
+    if (
+        batch["accepted_jobs"] == 1
+        and posts == [("POST", BATCH)]
+        and proof["state"] == "accepted"
+        and receipt_matches
+    ):
+        return proof
+
+    # Report only typed diagnostic codes, independently of any retained body.
+    with ReadOnlyRepository(root / "store", preserve_files=True) as repository:
+        rows = repository.connection.execute(
+            "SELECT record_json FROM batch_facts "
+            "WHERE kind='status' AND entity_id LIKE 'anthropic-http:%' "
+            "AND json_extract(record_json, '$.stage') = 'create' "
+            "AND json_extract(record_json, '$.phase') = 'completion' "
+            "ORDER BY fact_seq DESC LIMIT 4"
+        )
+        create_codes: set[str] = set()
+        for (record,) in rows:
+            diagnostic = AnthropicBatchHTTPDiagnosticV1.model_validate_json(record)
+            create_codes.update(
+                code
+                for code in (diagnostic.error_type, diagnostic.interruption)
+                if code is not None
+            )
+    collection_data = submit["data"].get("collection")
+    collection_code_count: int | str = "unavailable"
+    if collection_data is not None:
+        try:
+            collection = OpenAIBatchCollectionV1.model_validate_json(
+                json.dumps(collection_data)
+            )
+        except ValidationError:
+            pass
+        else:
+            collection_code_count = len(collection.codes)
+    pytest.fail(
+        "Expected one accepted original create before reading the synthetic body. "
+        f"submit_status={submit['status']}, elapsed_seconds={elapsed:.3f}, "
+        f"synthetic_posts={len(posts)}, accepted_jobs={batch['accepted_jobs']}, "
+        f"unresolved_operations={batch['unresolved_operations']}, "
+        f"create_proof_state={proof['state']}, receipt_matches={receipt_matches}, "
+        f"create_codes={sorted(create_codes)}, collection_code_count={collection_code_count}",
+        pytrace=False,
+    )
+
+
 def test_practical_grouped_results_replay_above_legacy_source_bound(
     tmp_path: Path,
 ) -> None:
@@ -431,8 +498,7 @@ def test_practical_grouped_results_replay_above_legacy_source_bound(
     seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
     planned = _status(tmp_path, scope)["original_jobs"]
     assert len(planned) == 1
-    ordinary(tmp_path, "batch", "submit", *scope, code=3)
-    proof = _proof(tmp_path, scope, seal, planned[0])
+    proof = _submit_grouped_replay(tmp_path, service, scope, seal, planned[0])
     explanations = {trait: explanation("001", trait) for trait in ("01", "02")}
     service.set(
         "message_override",
