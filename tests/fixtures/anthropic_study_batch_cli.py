@@ -302,6 +302,9 @@ with ExitStack() as stack:
             result = partition(spec)
             assert result is not None and 0 < target < result.max_requests
             changes: dict[str, int | None] = {"max_requests": target}
+            if input_limit := service.get("original_wave_input_bytes"):
+                assert 0 < input_limit < result.max_input_bytes
+                changes["max_input_bytes"] = input_limit
             if service.get("original_wave_legacy"):
                 changes.update(
                     max_input_bytes=anthropic_batch_transport.ORDINARY_MAX_INPUT_BYTES,
@@ -351,12 +354,14 @@ with ExitStack() as stack:
         stack.enter_context(
             patch.object(native_batch, "resolve_run", resolve_after_elapsed)
         )
-    if fault in ("advance_wait_clock", "drift_wait_receipt"):
-        # Only the simulated sleep between passes advances the deadline clock.
-        def wait_clock(_: asyncio.BaseEventLoop) -> float:
+    if fault in ("fixed_submit_clock", "advance_wait_clock", "drift_wait_receipt"):
+
+        def fixed_clock(_: asyncio.BaseEventLoop) -> float:
             return 0.0
 
-        stack.enter_context(patch.object(asyncio.BaseEventLoop, "time", wait_clock))
+        stack.enter_context(patch.object(asyncio.BaseEventLoop, "time", fixed_clock))
+    if fault in ("advance_wait_clock", "drift_wait_receipt"):
+        # Only the simulated sleep between passes advances the deadline clock.
         stack.enter_context(patch.object(native_batch, "sleep", advance_wait_clock))
     if fault == "drift_wait_receipt":
         stack.enter_context(

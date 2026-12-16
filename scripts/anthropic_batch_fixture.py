@@ -173,8 +173,10 @@ class Service:
             if ordinal == 1 and position == 0
             else "succeeded"
         )
-        if kind == "expired" or (
-            ordinal == 1 and position in self.get("expire_original_positions", [])
+        if (
+            kind == "expired"
+            or (ordinal == 1 and position in self.get("expire_original_positions", []))
+            or position in self.get("expire_positions_by_job", {}).get(str(ordinal), [])
         ):
             return {"type": "expired"}
         if kind == "errored":
