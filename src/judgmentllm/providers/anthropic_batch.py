@@ -577,6 +577,9 @@ class AnthropicBatchAdapter:
             self.budget.reconcile_step()
             if self._check_fixture_approval is not None:
                 self._check_fixture_approval()
+            if call.stage == "create" and self.budget.advances_original_waves:
+                # Synchronous verification can consume the remaining wait.
+                self.budget.read_ready()
             forwarded = True
             response = await delegate.handle_async_request(request)
             call.http_status = response.status_code

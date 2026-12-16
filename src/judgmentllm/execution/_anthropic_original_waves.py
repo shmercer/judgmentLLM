@@ -6,6 +6,7 @@ import asyncio
 import secrets
 from collections import Counter
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeVar
 
@@ -95,7 +96,7 @@ _ACCOUNT = "anthropic-original-wave-account"
 _CLAIM = "anthropic-original-wave:"
 _SENDER = "anthropic-wave-sender:"
 _T = TypeVar("_T", bound=EvidenceModel)
-_Outcome = Literal["ok", "partial", "error"]
+_Outcome = Literal["ok", "partial", "error", "release_unverified"]
 
 
 class WaveAccount(BatchCredentialSenderV1):
@@ -203,6 +204,8 @@ def _read_jobs(
     seal: str,
     account: WaveAccount | None,
     adapter: AnthropicBatchAdapter,
+    *,
+    before_ordinal: int | None = None,
 ) -> tuple[OriginalJob, ...]:
     run_id = manifest.run_id
     partition = manifest.ordinary_partition
@@ -216,11 +219,16 @@ def _read_jobs(
     ):
         raise IntegrityError("Anthropic Batch lacks ordinary original wave authority")
     plan = _ordinary_retry_plan(repository, manifest)
+    if plan is not None and before_ordinal is not None:
+        raise IntegrityError("Anthropic original wave has a registered retry")
     jobs: list[OriginalJob] = []
     remote_ids: set[str] = set()
-    for shard, members in iter_verified_batch_shards(
+    shards = iter_verified_batch_shards(
         repository, manifest, through=manifest.batch_shard_count - 1, bounded_reads=True
-    ):
+    )
+    # At forward, the caller compares this prefix with the full sealed read.
+    # The current create intent is outside the predecessor proof.
+    for shard, members in islice(shards, before_ordinal):
         if (
             not isinstance(shard, AnthropicBatchShardV1)
             or shard.member_count > partition.max_requests
@@ -656,18 +664,20 @@ def _verify_released_prefix(
 
 async def _dispatch(
     session: AnthropicBatchSession,
+    jobs: tuple[OriginalJob, ...],
     candidate: OriginalJob,
-    previous: OriginalJob | None,
     account: WaveAccount,
     spec: RunSpecification | None,
     *,
-    verified_previous_release: ReleasedJob | None,
+    previous_release: ReleasedJob | None,
 ) -> AnthropicBatchCreateReceiptV1 | None:
     repository, run_id, seal = (
         session.repository,
         session.run_id,
         session.manifest_sha256,
     )
+    manifest = session.manifest
+    assert isinstance(manifest, ExecutableRunManifestV14)
     if candidate.intent is not None:
         return None
     if not operation_is_unsent(
@@ -683,7 +693,9 @@ async def _dispatch(
         raise IntegrityError(
             "Anthropic original wave cannot prove the create is unsent"
         )
-    release = verified_previous_release
+    previous_index = candidate.shard.ordinal - 1
+    previous = jobs[previous_index] if previous_index >= 0 else None
+    release = previous_release
     if previous is not None and release is None:
         release = _release(session, previous)
         if release is None:
@@ -696,7 +708,7 @@ async def _dispatch(
         session.prepared.spec,
         for_dispatch=(
             candidate.shard.context.model == "claude-haiku-5-5"
-            and session.manifest.task_kind == "rubric"
+            and manifest.task_kind == "rubric"
         ),
     )
     if (
@@ -749,11 +761,35 @@ async def _dispatch(
             intent.shard_id != candidate.shard.shard_id
             or _account(repository, run_id) != account
             or _owned_fact(repository, run_id, entity, OriginalWaveClaim) != claim
-            or (previous is not None and _release(session, previous) != release)
         ):
             raise IntegrityError(
                 "Anthropic wave release or authority changed before create"
             )
+        if previous is not None:
+            if session.budget.advances_original_waves:
+                session.budget.read_ready()
+                predecessors = _read_jobs(
+                    repository,
+                    manifest,
+                    seal,
+                    account,
+                    session.adapter,
+                    before_ordinal=candidate.shard.ordinal,
+                )
+                if (
+                    predecessors != jobs[: candidate.shard.ordinal]
+                    or _verify_released_prefix(
+                        session, (*predecessors, replace(candidate, claim=claim))
+                    )
+                    is None
+                ):
+                    raise IntegrityError(
+                        "Anthropic wave predecessor evidence changed before create"
+                    )
+            elif _release(session, previous) != release:
+                raise IntegrityError(
+                    "Anthropic wave release or authority changed before create"
+                )
         session.budget.read_ready()
 
     session.wave_forward_guard = guard
@@ -936,7 +972,7 @@ async def _drive(
     if settling:
         releases = _verify_released_prefix(session, jobs)
         if releases is None:
-            return "partial"
+            return "release_unverified"
         verified_releases = releases
 
     adapter, nonce, key_mac = _authenticate_wave(session, manifest, jobs[0], account)
@@ -986,18 +1022,23 @@ async def _drive(
             return "partial"
         previous_index = candidate.shard.ordinal - 1
         if previous_index > len(verified_releases):
-            return "partial"
+            return "release_unverified"
+        previous_release = (
+            verified_releases[previous_index]
+            if 0 <= previous_index < len(verified_releases)
+            else None
+        )
+        if advances and previous_index >= 0 and previous_release is None:
+            previous_release = _release(session, jobs[previous_index])
+            if previous_release is None:
+                return "release_unverified"
         receipt = await _dispatch(
             session,
+            jobs,
             candidate,
-            jobs[previous_index] if previous_index >= 0 else None,
             account,
             spec,
-            verified_previous_release=(
-                verified_releases[previous_index]
-                if 0 <= previous_index < len(verified_releases)
-                else None
-            ),
+            previous_release=previous_release,
         )
         if receipt is not None and scheduled is not None:
             scope = scheduled.scope
@@ -1015,7 +1056,7 @@ async def _drive(
     if settling and (
         len(verified_releases) != len(jobs) - 1 or _release(session, jobs[-1]) is None
     ):
-        return "partial"
+        return "release_unverified"
     return "ok"
 
 
@@ -1106,6 +1147,14 @@ async def control_original_waves(
             outcome = "partial"
         finally:
             await _close_fixture_adapter(session)
+        collection_codes: tuple[str, ...] = ()
+        if outcome == "release_unverified":
+            outcome = "partial"
+            if budget.advances_original_waves:
+                collection_codes = ("original_wave_release_unverified",)
         return BoundBatchOutcome(
-            outcome, session.selection_pending, session.collection_budget_unfit
+            outcome,
+            session.selection_pending,
+            session.collection_budget_unfit,
+            collection_codes=collection_codes,
         )

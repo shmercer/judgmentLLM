@@ -196,12 +196,15 @@ def _anthropic_control_status(
     if status.outcome == "error" or (budget.waiting and status.batch.conflicts):
         outcome = "error"
     collection = status.collection
-    if collection is not None and result.selection_pending:
-        codes = set(collection.codes)
+    if collection is not None and (result.selection_pending or result.collection_codes):
+        codes = {*collection.codes, *result.collection_codes}
         if result.collection_budget_unfit:
             codes.add("collection_budget_unfit")
         collection = collection.model_copy(
-            update={"selection_pending": True, "codes": tuple(sorted(codes))}
+            update={
+                "selection_pending": result.selection_pending,
+                "codes": tuple(sorted(codes)),
+            }
         )
     return status.model_copy(
         update={

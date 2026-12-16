@@ -19,7 +19,7 @@ from test_anthropic_study_batch_cli import pytestmark as pytestmark
 from test_openai_original_waves_cli import corrupt_synthetic_registry
 from test_openai_responses_batch_study import companion, records
 
-from judgmentllm import plan_batch_jobs
+from judgmentllm import BatchProgressEventV1, plan_batch_jobs
 from judgmentllm.batch_models import (
     AnthropicBatchHTTPDiagnosticV1,
     OpenAIBatchCollectionV1,
@@ -94,8 +94,10 @@ def test_installed_original_waves(tmp_path: Path, comparative: bool) -> None:
     ordinary(
         tmp_path,
         "batch",
-        "submit",
+        "collect",
         *scope,
+        "--wait",
+        "--advance-waves",
         fault="after_ordinary_create_binding",
         code=77,
     )
@@ -123,7 +125,10 @@ def test_installed_original_waves(tmp_path: Path, comparative: bool) -> None:
         )
         == 1
     )
-    collect = ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)["data"]
+    ordinary(tmp_path, "batch", "collect", *scope, code=3)
+    collect = ordinary(
+        tmp_path, "batch", "collect", *scope, "--wait", "--wait-seconds", "10", code=3
+    )["data"]
     assert collect["batch"]["accepted_jobs"] == 1
     assert collect["batch"]["missing_members"] == 2
     assert _posts(service) == [("POST", BATCH)]
@@ -145,13 +150,8 @@ def test_installed_original_waves(tmp_path: Path, comparative: bool) -> None:
     ordinary(tmp_path, "batch", "submit", *scope, code=3)
     assert _posts(service) == [("POST", BATCH)]
 
-    # Both explicit ways of advancing use the same saved run.
-    if comparative:
-        ordinary(tmp_path, "batch", "resume", *scope, code=3)
-        assert _posts(service) == [("POST", BATCH)] * 2
-        ordinary(tmp_path, "batch", "collect", *scope, "--wait")
-    else:
-        ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+    # A fresh opt-in wait picks up the checkpoint and settles the remaining job.
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
     assert _posts(service) == [("POST", BATCH)] * 2
     final_status = _status(tmp_path, scope)
     assert final_status["batch"]["accepted_jobs"] == 2
@@ -247,7 +247,10 @@ def test_missing_member_holds_the_next_original_job(
     service.set("missing", True)
     if not comparative:
         ordinary(tmp_path, "batch", "submit", *scope, code=3)
-    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves", code=3)
+    wait = ordinary(
+        tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves", code=3
+    )["data"]
+    assert "original_wave_release_unverified" in wait["collection"]["codes"]
     ordinary(tmp_path, "batch", "resume", *scope, code=3)
     assert _posts(service) == [("POST", BATCH)]
     report = _audit(tmp_path, scope)
@@ -275,11 +278,14 @@ def test_uncertain_second_create_is_never_reissued(tmp_path: Path) -> None:
     service, scope, _ = prepare(tmp_path, False)
     ordinary(tmp_path, "batch", "submit", *scope, code=3)
     ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
-    ordinary(tmp_path, "batch", "resume", *scope, fault="after_batch_forward", code=77)
+    advance = ("batch", "collect", *scope, "--wait", "--advance-waves")
+    ordinary(tmp_path, *advance, fault="after_batch_forward", code=77)
     assert _posts(service) == [("POST", BATCH)] * 2
     for action in ("submit", "resume"):
         ordinary(tmp_path, "batch", action, *scope, code=3)
-    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves", code=3)
+    before = service.events()
+    ordinary(tmp_path, *advance, code=3)
+    assert service.events() == before
     assert _posts(service) == [("POST", BATCH)] * 2
     status = _status(tmp_path, scope)
     assert [j["state"] for j in status["original_jobs"]] == [
@@ -287,6 +293,127 @@ def test_uncertain_second_create_is_never_reissued(tmp_path: Path) -> None:
         "acceptance_uncertain",
     ]
     assert status["batch"]["unresolved_operations"] == 1
+
+
+def test_original_wave_create_is_held_at_the_deadline(tmp_path: Path) -> None:
+    service, scope, _ = prepare(tmp_path, False)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    advance = (
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "10",
+    )
+    before = service.events()
+    status = ordinary(tmp_path, *advance, fault="expire_at_create_boundary", code=3)[
+        "data"
+    ]
+    assert service.events() == [*before, ("DEADLINE", "create")]
+    assert [job["state"] for job in status["original_jobs"]] == [
+        "accepted",
+        "acceptance_uncertain",
+    ]
+    ordinary(tmp_path, *advance, code=3)
+    assert _posts(service) == [("POST", BATCH)]
+
+
+def test_fresh_wait_advances_originals_after_running_job_deadline(
+    tmp_path: Path,
+) -> None:
+    service, scope, _ = prepare(tmp_path, False, jobs=3)
+    service.set("status", "in_progress")
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    advance = ("batch", "collect", *scope, "--wait", "--advance-waves")
+    events: list[BatchProgressEventV1] = []
+    partial = ordinary(
+        tmp_path,
+        *advance,
+        "--wait-seconds",
+        "2",
+        "--progress-jsonl",
+        fault="advance_wait_clock",
+        code=3,
+        progress=events,
+    )["data"]
+    assert _posts(service) == [("POST", BATCH)]
+    assert service.events()[-2:] == [("GET", BATCH + "/msgbatch_1"), ("WAIT", "2")]
+    assert events[0].stage == "started"
+    assert events[-1].stage == "deadline_expired"
+    assert partial["batch"]["accepted_jobs"] == 1
+    service.set("status", "ended")
+    final = ordinary(tmp_path, *advance, "--wait-seconds", "20")["data"]
+    assert final["batch"]["accepted_jobs"] == 3
+    assert final["batch"]["missing_members"] == 0
+    assert final["original_jobs"][0] == partial["original_jobs"][0]
+    assert _posts(service) == [("POST", BATCH)] * 3
+
+
+def test_original_wave_wait_stops_on_unfit_source_budget(tmp_path: Path) -> None:
+    service, scope, _ = prepare(tmp_path, False)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    first = ordinary(
+        tmp_path, "batch", "collect", *scope, "--wait", "--max-result-rows", "1", code=3
+    )["data"]
+    assert first["batch"]["missing_members"] == 3
+    before = len(service.events())
+    status = ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--advance-waves",
+        "--max-io-steps",
+        "40",
+        code=3,
+    )["data"]
+    assert "collection_budget_unfit" in status["collection"]["codes"]
+    assert status["collection"]["selection_pending"]
+    assert status["batch"]["accepted_jobs"] == 1
+    assert status["batch"]["missing_members"] == 3
+    assert _posts(service) == [("POST", BATCH)]
+    assert service.events()[before:] == [("GET", BATCH + "/msgbatch_1")]
+
+
+@pytest.mark.parametrize("evidence", ["member", "create-binding", "operation-receipt"])
+def test_original_wave_rechecks_earliest_release_at_forward(
+    tmp_path: Path, evidence: str
+) -> None:
+    service, scope, _ = prepare(tmp_path, False, jobs=3)
+    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    ordinary(tmp_path, "batch", "resume", *scope, code=3)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    status = cli(tmp_path, "batch", "status", *scope, mode="closed")
+    original = status["data"]
+    job = original["original_jobs"][0]
+    if evidence == "member":
+        first, *_ = records(companion(_audit(tmp_path, scope), "members.jsonl"))
+        reference = f"batch/members/{first['preparation']['member_key']}.json"
+    elif evidence == "create-binding":
+        reference = f"batch/anthropic-original-create/{job['shard_id']}.json"
+    else:
+        reference = f"batch/operations/{job['acceptance']['submission_id']}.json"
+    path = Path(status["artifacts"]["run_directory"]) / reference
+    saved = path.read_bytes()
+    service.set("remove_wave_reference", reference)
+    advance = ("batch", "collect", *scope, "--wait", "--advance-waves")
+    before = service.events()
+    ordinary(tmp_path, *advance, fault="lose_earlier_wave_evidence", code=1)
+    assert not path.exists()
+    assert service.events() == before
+
+    # Restoring the exact earlier evidence leaves the third intent unresolved.
+    path.write_bytes(saved)
+    reopened = ordinary(tmp_path, *advance, code=3)["data"]
+    assert reopened["original_jobs"][:2] == original["original_jobs"][:2]
+    assert reopened["original_jobs"][2]["state"] == "acceptance_uncertain"
+    assert reopened["batch"]["unresolved_operations"] == 1
+    assert service.events() == before
 
 
 def test_exhausted_cursor_cannot_replace_a_missing_committed_receipt(

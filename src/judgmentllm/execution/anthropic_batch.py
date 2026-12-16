@@ -2238,6 +2238,7 @@ class BoundBatchOutcome:
     collection_budget_unfit: bool = False
     create_receipt: AnthropicBatchCreateReceiptV1 | None = None
     create_proof_sha256: str | None = None
+    collection_codes: tuple[str, ...] = ()
 
 
 def ordinary_batch_scope(

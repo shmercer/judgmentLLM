@@ -32,6 +32,7 @@ from judgmentllm.execution._anthropic_batch_admission import (
     StudyBatchFixturePolicyV1,
 )
 from judgmentllm.execution.anthropic_batch import AnthropicBatchSession
+from judgmentllm.execution.native_batch import InvocationBudget
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.models import ArtifactIdentity
@@ -113,6 +114,8 @@ def admit(
 checkpoint = AnthropicBatchSession.checkpoint
 freeze_wait_jobs = AnthropicBatchSession.freeze_wait_jobs
 resolve = native_batch.resolve_run
+reconcile_step = InvocationBudget.reconcile_step
+create_forward = False
 
 
 class StudyClock(datetime):
@@ -124,6 +127,12 @@ class StudyClock(datetime):
 
 
 def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None:
+    global create_forward
+    if stage == "before_batch_forward":
+        if fault == "expire_at_create_boundary":
+            create_forward = True
+        elif fault == "lose_earlier_wave_evidence":
+            session.store.reference_path(service.get("remove_wave_reference")).unlink()
     if fault == "trace_result_budget" and stage in (
         "after_anthropic_batch_admission",
         "after_batch_cursor",
@@ -149,6 +158,14 @@ def interrupt(session: AnthropicBatchSession, stage: str, identity: str) -> None
     if fault == "expire_before_forward" and stage == "before_batch_forward":
         StudyClock.current = datetime.fromisoformat(service.get("study_expires_at"))
     checkpoint(session, stage, identity)
+
+
+def elapse_after_forward_debit(budget: InvocationBudget) -> None:
+    reconcile_step(budget)
+    if create_forward:
+        loop = asyncio.get_running_loop()
+        service.record("DEADLINE", "create")
+        stack.enter_context(patch.object(loop, "time", lambda: budget.deadline))
 
 
 def register_historical_binding(
@@ -186,7 +203,8 @@ async def advance_wait_clock(seconds: float) -> None:
     assert 0 < seconds <= 30
     service.record("WAIT", str(int(seconds)))
     stack.enter_context(patch.object(loop, "time", lambda: previous() + seconds))
-    StudyClock.current += timedelta(seconds=seconds)
+    if not ordinary:
+        StudyClock.current += timedelta(seconds=seconds)
 
 
 async def ordinary_forward(request: httpx2.Request) -> httpx2.Response:
@@ -353,6 +371,10 @@ with ExitStack() as stack:
     if fault == "elapsed_preflight":
         stack.enter_context(
             patch.object(native_batch, "resolve_run", resolve_after_elapsed)
+        )
+    if fault == "expire_at_create_boundary":
+        stack.enter_context(
+            patch.object(InvocationBudget, "reconcile_step", elapse_after_forward_debit)
         )
     if fault in ("fixed_submit_clock", "advance_wait_clock", "drift_wait_receipt"):
 
