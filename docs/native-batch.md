@@ -1344,25 +1344,32 @@ prefix again. Full capture needs disk space for the retained inputs, screened
 responses, normalized results and provenance. Synthetic evidence covers a
 512-request wave, an input split near 4 MiB and a fragmented grouped result
 over 8 MiB. The 5,000-request / 32 MiB target and 25,000-request / 128 MiB
-override remain unverified. Multi-job retries and multi-job single-proof
-settled publication remain separately scoped.
+override remain unverified. Publishing a settled cut with a single
+original create proof remains limited to the single-job pilot route.
 [CLI workflow](cli-spec.md#run-and-collect-original-anthropic-messages-waves)
 
 ### Explicit retry of ordinary Messages Batch expirations
 
 Ordinary configured native Messages Batch supports one follow-up create
-for one original single-job direct rubric or comparative run. Anthropic's
-[Batch processing guide](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
+per saved direct rubric or comparative run. A wave run can retry requests
+from multiple original jobs once all have settled. The selected physical
+requests must fit in one job under the saved partition's request and
+encoded byte limits. Oversized selections are refused before registering
+attempts.
+
+Anthropic's [Batch processing guide](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 specifies that an `expired` request never reached the model and is unbilled.
 The [results endpoint](https://platform.claude.com/docs/en/api/http/messages/batches/results)
 keys its outcome to the submitted request by `custom_id`. The retry
 requires a screened, attributable `expired` row and its original
 observation receipt from the exact accepted job's ended result stream.
 The original named cut must include the pinned source and verified EOF.
-Every original member must account for the terminal counts without gaps,
-duplicates, disputed rows, cancellation, or ambiguous evidence. A
-pending, missing, errored, canceled or successfully returned request
-remains outside the eligible class.
+Every original member must account for its job's terminal counts without
+gaps, duplicates, disputed rows, cancellation, or ambiguous evidence.
+For waves, the executor verifies every create receipt against the original
+account binding and rechecks the cumulative releases under run ownership
+before sending. A pending, missing, errored, canceled or successfully
+returned request remains outside the eligible class.
 
 The owned registration appends a physical attempt for each selected
 request and seals one follow-up job. Provider parameters, logical

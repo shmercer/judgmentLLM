@@ -397,7 +397,8 @@ def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
     assert plan.queue is not None and plan.queue.available is None
     assert plan.queue.demand == len(schedule)
 
-    ordinary(tmp_path, "batch", "submit", *scope, code=3)
+    first_job = _status(tmp_path, scope)["original_jobs"][0]
+    first = _submit_practical_original(tmp_path, service, scope, seal, first_job)
     ordinary(
         tmp_path,
         "batch",
@@ -410,7 +411,7 @@ def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
     )
     partial = _status(tmp_path, scope)
     assert partial["batch"]["missing_members"] == 384
-    first = _proof(tmp_path, scope, seal, partial["original_jobs"][0])
+    assert _proof(tmp_path, scope, seal, partial["original_jobs"][0]) == first
     ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
     assert _posts(service) == [("POST", BATCH)]
     ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
@@ -430,11 +431,14 @@ def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
         ]
 
 
-def _submit_grouped_replay(
+def _submit_practical_original(
     root: Path, service: Service, scope: tuple[str, ...], seal: str, job: dict[str, Any]
 ) -> dict[str, Any]:
+    # Keep local create preflight time out of the practical Batch checks.
     started = monotonic()
-    submit = ordinary(root, "batch", "submit", *scope, code=3)
+    submit = ordinary(
+        root, "batch", "submit", *scope, fault="fixed_submit_clock", code=3
+    )
     elapsed = monotonic() - started
     proof = _proof(root, scope, seal, job)
     posts = _posts(service)
@@ -480,7 +484,7 @@ def _submit_grouped_replay(
         else:
             collection_code_count = len(collection.codes)
     pytest.fail(
-        "Expected one accepted original create before reading the synthetic body. "
+        "Expected one accepted original create from the synthetic submit. "
         f"submit_status={submit['status']}, elapsed_seconds={elapsed:.3f}, "
         f"synthetic_posts={len(posts)}, accepted_jobs={batch['accepted_jobs']}, "
         f"unresolved_operations={batch['unresolved_operations']}, "
@@ -498,7 +502,7 @@ def test_practical_grouped_results_replay_above_legacy_source_bound(
     seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
     planned = _status(tmp_path, scope)["original_jobs"]
     assert len(planned) == 1
-    proof = _submit_grouped_replay(tmp_path, service, scope, seal, planned[0])
+    proof = _submit_practical_original(tmp_path, service, scope, seal, planned[0])
     explanations = {trait: explanation("001", trait) for trait in ("01", "02")}
     service.set(
         "message_override",

@@ -7,7 +7,7 @@ import secrets
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from pydantic import Field, ValidationError
 
@@ -47,9 +47,13 @@ from judgmentllm.execution.anthropic_batch import (
     _authenticate_ordinary_batch,
     _bound_ordinary_receipt,
     _close_fixture_adapter,
+    _dispatch_ordinary_retry,
     _fixture_create,
     _has_other_carrier,
+    _ordinary_retry_plan,
     _ordinary_sender,
+    _read_retry_create,
+    _retry_create,
     _study_stopped,
     collector_eof_event,
     ordinary_batch_scope,
@@ -80,6 +84,9 @@ from judgmentllm.preparation.batch import (
 from judgmentllm.preparation.manifest import ExecutableRunManifestV14
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
+
+if TYPE_CHECKING:
+    from judgmentllm.execution.anthropic_batch_retry import RetryCommand
 
 # pyright: reportPrivateUsage=false
 
@@ -207,11 +214,13 @@ def _read_jobs(
         )
     ):
         raise IntegrityError("Anthropic Batch lacks ordinary original wave authority")
+    plan = _ordinary_retry_plan(repository, manifest)
+    retry_shard = plan.shard.shard_id if plan is not None else None
     if repository.connection.execute(
         "SELECT 1 FROM batches b LEFT JOIN batch_preparations p "
         "ON p.run_id=b.run_id AND p.shard_id=b.batch_uid "
-        "WHERE b.run_id=? AND (p.ordinal IS NULL OR p.ordinal>=?) "
-        "UNION ALL SELECT 1 FROM batch_preparations WHERE run_id=? AND ordinal>=? "
+        "WHERE b.run_id=? AND (p.ordinal IS NULL OR (p.ordinal>=? AND p.shard_id IS NOT ?)) "
+        "UNION ALL SELECT 1 FROM batch_preparations WHERE run_id=? AND ordinal>=? AND shard_id IS NOT ? "
         "UNION ALL SELECT 1 FROM batch_operations o LEFT JOIN batch_preparations p "
         "ON p.run_id=o.run_id AND p.shard_id=o.shard_id "
         "WHERE o.run_id=? AND p.ordinal IS NULL "
@@ -221,8 +230,10 @@ def _read_jobs(
         (
             run_id,
             manifest.batch_shard_count,
+            retry_shard,
             run_id,
             manifest.batch_shard_count,
+            retry_shard,
             run_id,
             run_id,
         ),
@@ -364,7 +375,35 @@ def _read_jobs(
                 create.projected if create else False,
             )
         )
+    if plan is not None and (
+        plan.original != tuple(job.acceptance(seal) for job in jobs)
+        or not all(job.projected for job in jobs)
+    ):
+        raise IntegrityError(
+            "Anthropic Batch retry differs from the original wave creates"
+        )
     return tuple(jobs)
+
+
+def retry_create_receipt(
+    repository: Repository, manifest: ExecutableRunManifestV14, seal: str
+) -> AnthropicBatchCreateReceiptV1 | None:
+    plan = _ordinary_retry_plan(repository, manifest)
+    if plan is None:
+        return None
+    account = _account(repository, manifest.run_id)
+    scope = ordinary_batch_scope(manifest)
+    if account is None or scope is None:
+        raise IntegrityError("Anthropic Batch retry lacks its original wave account")
+    create = _read_retry_create(
+        repository,
+        plan,
+        account,
+        scope,
+        AnthropicBatchAdapter(manifest.batch_context),
+        seal,
+    )
+    return create.receipt if create is not None else None
 
 
 def original_jobs(
@@ -731,6 +770,104 @@ async def _dispatch(
     return received if isinstance(received, AnthropicBatchCreateReceiptV1) else None
 
 
+def _authenticate_wave(
+    session: AnthropicBatchSession,
+    manifest: ExecutableRunManifestV14,
+    anchor: OriginalJob,
+    account: WaveAccount | None,
+) -> tuple[AnthropicBatchAdapter, str, str]:
+    repository, budget, seal = (
+        session.repository,
+        session.budget,
+        session.manifest_sha256,
+    )
+    # Use the same configured-key admission as one-job execution. The binding
+    # uses the first sealed shard and the stable store for the whole run.
+    account_scope = replace(
+        anchor.scope, sender_entity=_ACCOUNT + ":" + _direct_store_identity(repository)
+    )
+    nonce = account.nonce if account is not None else secrets.token_hex(32)
+    adapter, key_mac = _authenticate_ordinary_batch(
+        account_scope,
+        budget,
+        seal,
+        anchor.shard,
+        nonce,
+        account,
+        None,
+        None,
+        native_comparative=manifest.native_comparative,
+        result_limits=ordinary_result_limits(
+            native_comparative=manifest.native_comparative,
+            partition=manifest.ordinary_partition,
+        ),
+    )
+    return adapter, nonce, key_mac
+
+
+async def _retry(
+    session: AnthropicBatchSession,
+    manifest: ExecutableRunManifestV14,
+    command: RetryCommand,
+    scratch: Path,
+    spec: RunSpecification | None,
+    scope: OrdinaryBatchScope,
+) -> BoundBatchOutcome:
+    repository, run_id, seal = (
+        session.repository,
+        session.run_id,
+        session.manifest_sha256,
+    )
+    account = _account(repository, run_id)
+    if account is None:
+        raise LifecycleError(
+            "validation", "Anthropic Batch retry requires the original wave account"
+        )
+    jobs = _read_jobs(repository, manifest, seal, account, session.adapter)
+    if any(not job.projected for job in jobs):
+        raise LifecycleError(
+            "validation",
+            "Collect and verify all original Anthropic Batch jobs before retrying",
+        )
+    adapter, _, _ = _authenticate_wave(session, manifest, jobs[0], account)
+    session.use_adapter(adapter)
+
+    def require_originals() -> tuple[AnthropicBatchCreateIdentityV1, ...]:
+        require_wave_run_open(repository, run_id, seal)
+        if _account(repository, run_id) != account:
+            raise IntegrityError(
+                "Anthropic Batch retry account changed under ownership"
+            )
+        current = _read_jobs(repository, manifest, seal, account, session.adapter)
+        releases = _verify_released_prefix(session, current)
+        if (
+            any(not job.projected for job in current)
+            or releases is None
+            or len(releases) != len(current) - 1
+            or _release(session, current[-1]) is None
+        ):
+            raise LifecycleError(
+                "validation",
+                "Collect and verify all original Anthropic Batch jobs before retrying",
+            )
+        return tuple(
+            job
+            for original in current
+            if (job := original.acceptance(seal)) is not None
+        )
+
+    return await _dispatch_ordinary_retry(
+        session,
+        manifest,
+        scope,
+        command,
+        account,
+        scratch,
+        spec,
+        require_originals=require_originals,
+    )
+
+
 async def _drive(
     session: AnthropicBatchSession,
     manifest: ExecutableRunManifestV14,
@@ -799,28 +936,7 @@ async def _drive(
             return "partial"
         verified_releases = releases
 
-    # Use the same configured-key admission as one-job execution. The binding
-    # uses the first sealed shard and the stable store for the whole run.
-    anchor = jobs[0]
-    account_scope = replace(
-        anchor.scope, sender_entity=_ACCOUNT + ":" + _direct_store_identity(repository)
-    )
-    nonce = account.nonce if account is not None else secrets.token_hex(32)
-    adapter, key_mac = _authenticate_ordinary_batch(
-        account_scope,
-        budget,
-        seal,
-        anchor.shard,
-        nonce,
-        account,
-        None,
-        None,
-        native_comparative=manifest.native_comparative,
-        result_limits=ordinary_result_limits(
-            native_comparative=manifest.native_comparative,
-            partition=manifest.ordinary_partition,
-        ),
-    )
+    adapter, nonce, key_mac = _authenticate_wave(session, manifest, jobs[0], account)
     session.use_adapter(adapter)
     if account is None:
         require_wave_run_open(repository, run_id, seal)
@@ -839,6 +955,12 @@ async def _drive(
         if not job.projected:
             budget.reconcile_step()
             session.accept_receipt(job.intent, job.receipt)
+
+    plan = _ordinary_retry_plan(repository, manifest)
+    if plan is not None and action != "submit":
+        create = _retry_create(session, plan, account, jobs[0].scope)
+        if create is None or create.receipt is None:
+            return "partial"
 
     outcome: _Outcome = "ok"
     if action == "poll":
@@ -899,6 +1021,8 @@ async def control_original_waves(
     limits: BatchSubmitLimitsV1 | None,
     fault: Fault | None,
     unsupported: bool,
+    retry: RetryCommand | None = None,
+    retry_scratch: Path | None = None,
 ) -> BoundBatchOutcome:
     if unsupported or action == "cancel" or limits is not None and action != "submit":
         raise LifecycleError(
@@ -952,6 +1076,11 @@ async def control_original_waves(
             if action == "stop":
                 session.stop(remote=False)
                 return BoundBatchOutcome("ok")
+            if action == "retry":
+                assert retry is not None and retry_scratch is not None
+                return await _retry(
+                    session, manifest, retry, retry_scratch, spec, scope
+                )
             outcome = await _drive(
                 session, manifest, action=action, spec=spec, limits=limits
             )

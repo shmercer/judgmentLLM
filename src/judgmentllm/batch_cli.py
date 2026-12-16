@@ -115,7 +115,9 @@ def register_commands(app: typer.Typer) -> None:
         ],
         expected_create_proof_sha256: Annotated[
             str | None,
-            typer.Option(help="Verify this saved original Anthropic create proof."),
+            typer.Option(
+                help="Verify the original Anthropic create proof or wave commitment from retry inspection."
+            ),
         ] = None,
         retry_id: Annotated[
             str | None,

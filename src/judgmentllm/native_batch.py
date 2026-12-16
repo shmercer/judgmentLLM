@@ -2106,13 +2106,10 @@ def inspect_anthropic_batch_retry(
         if expected_create_proof_sha256 is not None:
             _require_sha256(expected_create_proof_sha256, "Original create proof")
         manifest = _load_manifest(repository, identifier, unsealed=False)
-        if (
-            not isinstance(manifest, ExecutableRunManifestV14)
-            or manifest.ordinary_partition is not None
-        ):
+        if not isinstance(manifest, ExecutableRunManifestV14):
             raise LifecycleError(
                 "unsupported_capability",
-                "Retry requires an ordinary single-job Anthropic Messages Batch",
+                "Retry requires an ordinary Anthropic Messages Batch",
             )
         return inspect(
             repository,
@@ -2138,11 +2135,16 @@ async def aretry_anthropic_batch(
     _fault: Fault | None = None,
 ) -> AnthropicBatchRetryStatusV1:
     """Submit or reopen the one explicit follow-up Messages Batch on this run."""
+    from judgmentllm.execution._anthropic_original_waves import control_original_waves
     from judgmentllm.execution.anthropic_batch import (
         control_ordinary_batch,
         ordinary_batch_scope,
     )
-    from judgmentllm.execution.anthropic_batch_retry import command, read_plan
+    from judgmentllm.execution.anthropic_batch_retry import (
+        command,
+        create_commitment,
+        read_plan,
+    )
 
     identifier, root, scratch = _retry_scope(run_id, store, bundle_id)
     with (
@@ -2157,29 +2159,44 @@ async def aretry_anthropic_batch(
         scope = (
             ordinary_batch_scope(manifest)
             if isinstance(manifest, ExecutableRunManifestV14)
-            and manifest.ordinary_partition is None
             else None
         )
-        if scope is None:
+        if scope is None or not isinstance(manifest, ExecutableRunManifestV14):
             raise LifecycleError(
                 "unsupported_capability",
-                "Retry requires an ordinary single-job Anthropic Messages Batch",
+                "Retry requires an ordinary Anthropic Messages Batch",
             )
     with _errors(identifier, root):
         budget = InvocationBudget(options or BatchControlOptionsV1())
-        result = await control_ordinary_batch(
-            "retry",
-            identifier,
-            root,
-            budget,
-            scope=scope,
-            spec=_checked_spec(spec) if spec is not None else None,
-            unsupported_controls=False,
-            fault=_fault,
-            expected_create_proof_sha256=expected_create_proof_sha256,
-            retry=retry,
-            retry_scratch=scratch,
-        )
+        spec = _checked_spec(spec) if spec is not None else None
+        if manifest.ordinary_partition is not None:
+            result = await control_original_waves(
+                "retry",
+                identifier,
+                root,
+                manifest,
+                budget,
+                spec=spec,
+                limits=None,
+                fault=_fault,
+                unsupported=False,
+                retry=retry,
+                retry_scratch=scratch,
+            )
+        else:
+            result = await control_ordinary_batch(
+                "retry",
+                identifier,
+                root,
+                budget,
+                scope=scope,
+                spec=spec,
+                unsupported_controls=False,
+                fault=_fault,
+                expected_create_proof_sha256=expected_create_proof_sha256,
+                retry=retry,
+                retry_scratch=scratch,
+            )
         if result is None:
             raise LifecycleError(
                 "unsupported_capability",
@@ -2208,7 +2225,7 @@ async def aretry_anthropic_batch(
                 "bundle_id": bundle_id,
                 "audit_manifest_sha256": plan.audit_manifest_sha256,
                 "retry_shard_id": plan.shard.shard_id,
-                "create_proof_sha256": plan.original.sha256,
+                "create_proof_sha256": create_commitment(plan.original),
                 "eligible_requests": plan.eligible_requests,
                 "selected_requests": plan.shard.member_count,
                 "successful_requests": successes,
