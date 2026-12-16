@@ -298,6 +298,10 @@ same row schema and a verified V2 `audit_manifest`. The descriptor adds
 settlement). A combined cut includes retry jobs admitted to the audit.
 Settlement is based on the named audit's watermarks and evidence. The
 original schedule bytes are shared across original and combined cuts.
+An exhausted source can account for a withheld position through its
+withholding marker and committed cursor step. That position supplies no
+score and prevents settlement. Source conflicts recorded by the collector
+make the affected named cut's disposition `unknown`.
 
 The UTF-8 JSONL contains one row per original logical assessment in sealed
 essay, group and trait order. Each row has these fields.

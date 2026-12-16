@@ -246,6 +246,119 @@ def test_installed_rubric_wave_schedule_at_acceptance(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("missing_marker", [False, True], ids=["withheld", "gap"])
+def test_installed_rubric_wave_schedule_exhausted_withheld_position(
+    tmp_path: Path, missing_marker: bool
+) -> None:
+    selection, service, _ = prepare(tmp_path)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    file_id = "file-output_1"
+    withheld, accepted = map(json.loads, service.file(file_id)[0].splitlines())
+    withheld["response"]["request_id"] = "01234567-89ab-7cde-8fab-0123456789ab"
+    body = b"".join(json.dumps(row).encode() + b"\n" for row in (withheld, accepted))
+    service.file(file_id, body=body, declared=len(body))
+    collected = invoke("collect", *selection, "--wait", exit_code=3)
+    assert collected["batch"]["missing_members"] == 2
+    invoke("collect", *selection, "--wait", exit_code=3)
+    store = Path(selection[-1])
+    if missing_marker:
+        # Break only the position witness in this disposable store before audit publication.
+        with corrupt_synthetic_registry(
+            store / "registry.sqlite3", "batch_facts_immutable_delete"
+        ) as db:
+            assert (
+                db.execute("DELETE FROM batch_facts WHERE kind='withheld'").rowcount
+                == 1
+            )
+    audit = named_audit(tmp_path, selection)
+    controls = records(companion(audit, "controls.jsonl"))
+    exhausted = [row for row in controls if row["record"].get("exhausted")]
+    assert sorted(row["record"]["position"] for row in exhausted) == [0, 2]
+    assert sum(row["kind"] == "withheld" for row in controls) == (
+        0 if missing_marker else 1
+    )
+    assert len(records(companion(audit, "results.jsonl"))) == 2
+    before, traffic = snapshot(store), service.events()
+    if missing_marker:
+        reply = wave_schedule(tmp_path, selection, audit, exit_code=1)
+        assert reply["error"]["category"] == "execution"
+        assert not list((tmp_path / "rubric-schedule").iterdir())
+    else:
+        reply = wave_schedule(tmp_path, selection, audit)
+        assert reply["data"]["disposition"] == "partial"
+        assert reply["data"]["audit_manifest"] == audit["manifest"]
+        plan = records(Path(reply["artifacts"]["rubric_schedule"]))
+        assert len(plan) == 6 and len({row["task_id"] for row in plan}) == 6
+        assert sum(row["member_key"] == withheld["custom_id"] for row in plan) == 2
+        result_ids = {
+            row["task_id"] for row in records(companion(audit, "results.jsonl"))
+        }
+        assert result_ids == {
+            row["task_id"] for row in plan if row["member_key"] == accepted["custom_id"]
+        }
+        denied = wave_schedule(
+            tmp_path, selection, audit, "--require-settled", exit_code=1
+        )
+        assert denied["error"]["category"] == "execution"
+    assert snapshot(store) == before and service.events() == traffic
+
+
+@pytest.mark.parametrize("change", ["metadata", "prefix"])
+def test_installed_rubric_wave_schedule_classifies_named_source_conflicts(
+    tmp_path: Path, change: str
+) -> None:
+    selection, service, _ = prepare(tmp_path)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    with service.connect() as db:
+        db.execute(
+            "UPDATE jobs SET body=json_set(body, '$.error_file_id', NULL) WHERE id='batch_1'"
+        )
+    file_id = "file-output_1"
+    body = service.file(file_id)[0]
+    invoke("collect", *selection, "--wait", "--max-result-rows", "1", exit_code=3)
+    earlier = named_audit(tmp_path, selection)
+    assert len(records(companion(earlier, "results.jsonl"))) == 2
+    if change == "metadata":
+        service.file(file_id, declared=len(body) + 1)
+    else:
+        changed = body.replace(
+            b"synthetic-reported-model", b"synthetic-observed-model", 1
+        )
+        assert changed != body and len(changed) == len(body)
+        service.file(file_id, body=changed)
+    failed = invoke("collect", *selection, "--wait", exit_code=1)
+    assert "source_conflict" in failed["collection"]["codes"]
+    later = named_audit(tmp_path, selection)
+    assert (
+        later["manifest"]["cut"]["fact_high_water_mark"]
+        > earlier["manifest"]["cut"]["fact_high_water_mark"]
+    )
+    controls = records(companion(later, "controls.jsonl"))
+    assert not any(row["kind"] == "conflict" for row in controls)
+    assert any(
+        row["kind"] == "cursor" and row["record"].get("code") == "source_conflict"
+        for row in controls
+    )
+    for name in ("results.jsonl", "results.csv", "results_r.csv"):
+        assert (
+            companion(later, name).read_bytes() == companion(earlier, name).read_bytes()
+        )
+    store = Path(selection[-1])
+    before, traffic = snapshot(store), service.events()
+    original = wave_schedule(tmp_path, selection, earlier)
+    assert original["data"]["disposition"] == "partial"
+    conflicted = wave_schedule(tmp_path, selection, later)
+    assert conflicted["data"]["disposition"] == "unknown"
+    assert original["data"]["file"] == conflicted["data"]["file"]
+    assert conflicted["data"]["audit_manifest"] == later["manifest"]
+    denied = wave_schedule(tmp_path, selection, later, "--require-settled", exit_code=1)
+    assert denied["error"]["category"] == "execution"
+    assert wave_schedule(tmp_path, selection, earlier) == original
+    assert snapshot(store) == before and service.events() == traffic
+
+
 def exercise_original_waves(
     tmp_path: Path, comparative: bool, *, automatic: bool = False
 ):

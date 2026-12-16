@@ -121,6 +121,10 @@ def result_prefix(source: str) -> str:
     return semantic_digest("openai-batch-prefix-v1", [source])
 
 
+def responses_withheld_digest(source: str, position: int) -> str:
+    return semantic_digest("openai-batch-withheld-v2", [source, position])
+
+
 def extend_result_prefix(prefix: str, position: int, digest: str) -> str:
     return semantic_digest("batch-result-prefix-step-v1", [prefix, position, digest])
 
@@ -1017,7 +1021,7 @@ class OpenAIBatchSession(BatchSession):
 
     def _withheld_result_digest(self, source_id: str, position: int) -> str:
         if self.adapter.endpoint == "responses":
-            return semantic_digest("openai-batch-withheld-v2", [source_id, position])
+            return responses_withheld_digest(source_id, position)
         return super()._withheld_result_digest(source_id, position)
 
     def _committed_withheld_digest(
