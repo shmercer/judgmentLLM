@@ -353,11 +353,17 @@ def register_commands(app: typer.Typer) -> None:
         audit_manifest_sha256: Annotated[
             str, typer.Option(help="Exact audit manifest SHA-256.")
         ],
+        include_retries: Annotated[
+            bool,
+            typer.Option(
+                "--include-retries", help="Select a cumulative OpenAI wave audit."
+            ),
+        ] = False,
         require_settled: Annotated[
             bool,
             typer.Option(
                 "--require-settled",
-                help="Verify the settled registration or final Gemini cut.",
+                help="Require settlement evidence for the selected audit.",
             ),
         ] = False,
         create_receipt_sha256: Annotated[
@@ -377,6 +383,7 @@ def register_commands(app: typer.Typer) -> None:
                 source_manifest_sha256=source_manifest_sha256,
                 bundle_id=bundle_id,
                 audit_manifest_sha256=audit_manifest_sha256,
+                include_retries=include_retries,
                 require_settled=require_settled,
                 create_receipt_sha256=create_receipt_sha256,
             ),

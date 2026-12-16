@@ -152,8 +152,8 @@ def _fact_at_cut(
     return None
 
 
-def _covers_source(
-    repository: ReadOnlyRepository, cut: BatchAuditCutV1, cursor: BatchCursorV1
+def covers_openai_source(
+    repository: Repository, cut: BatchAuditCutV1, cursor: BatchCursorV1
 ) -> bool:
     """Rebuild the exhausted prefix from exactly one audited receipt per position."""
     source = cursor.source_id
@@ -350,7 +350,7 @@ def _settled_expiration_source(
                 admission.code,
             )
             != (run_id, source, cursor.position, "source_exhausted")
-            or not _covers_source(repository, cut, cursor)
+            or not covers_openai_source(repository, cut, cursor)
         ):
             return None
         if original_waves:

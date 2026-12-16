@@ -291,6 +291,14 @@ Messages audit V3 and configured Gemini Developer audit V4. Gemini adds
 and `create_receipt_sha256`, the digest of the bound original named create
 receipt. The Gemini additions also appear in the Python descriptor.
 
+Ordinary OpenAI original waves return `rubric_schedule_version: 2` with the
+same row schema and a verified V2 `audit_manifest`. The descriptor adds
+`cut_kind` (`original` or `combined`) and `disposition` (`partial`,
+`settled`, or `unknown` when conflicting source evidence prevents
+settlement). A combined cut includes retry jobs admitted to the audit.
+Settlement is based on the named audit's watermarks and evidence. The
+original schedule bytes are shared across original and combined cuts.
+
 The UTF-8 JSONL contains one row per original logical assessment in sealed
 essay, group and trait order. Each row has these fields.
 
@@ -303,9 +311,10 @@ essay, group and trait order. Each row has these fields.
 
 Save the descriptor with the JSONL and verify the byte length, SHA-256 and
 row count when reading the file. Use its named audit and original run to
-join results on `task_id` and `request_uid`, and audit members on
-`member_key`. Read observed attempts, result IDs and outcomes from the
-verified audit. A task without a result row remains in the planned
+join results on `task_id` and `request_uid`. The schedule's `member_key`
+identifies the original member. Attribute each result to its own physical
+attempt through the verified audit members and their result IDs. A task
+without a result row remains in the planned
 denominator. The schedule has no condition field on this route. Different
 cuts of one run can share schedule bytes while carrying different audit
 identities.
