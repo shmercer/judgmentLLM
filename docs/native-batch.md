@@ -1327,9 +1327,18 @@ reopens. The original create is issued at most once.
 
 Advancement and final completion require a cumulative verified release.
 Each owned collection or advancement pass rechecks earlier releases against
-their stored claims before provider interaction. Release requires the
-original create, terminal status, collector-owned EOF with matching final
-metadata, and exact member receipts through that frontier. Each member's
+their stored claims before provider interaction. At the create boundary, opt-in
+wait rereads every predecessor's named create binding and operation receipt
+and rechecks the cumulative release before checking the remaining deadline.
+
+The partial collection code
+`original_wave_release_unverified` means the run lacks the evidence needed
+to release an original job. Inspect the per-job proofs and collection status.
+`collection_budget_unfit` means the current collection options cannot admit
+the result source. Use collection options that can admit the sealed source.
+
+Release requires the original create, terminal status, collector-owned EOF with
+matching final metadata, and exact member receipts through that frontier. Each member's
 committed observation, retained response and normalized result links must
 agree with the original partition. Missing, withheld, duplicated or disputed
 evidence holds the slot. A complete set of attributable provider failures
