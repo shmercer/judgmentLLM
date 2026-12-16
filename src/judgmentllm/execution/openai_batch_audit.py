@@ -137,8 +137,13 @@ def _verify_openai_audit_member(
         if (
             attempt.attempt_number <= 1
             or attempt.authorization_id is None
-            or member.shard_id
-            != stable_id("native-batch-retry-shard", run_id, attempt.authorization_id)
+            or (
+                manifest.ordinary_partition is None
+                and member.shard_id
+                != stable_id(
+                    "native-batch-retry-shard", run_id, attempt.authorization_id
+                )
+            )
             or not tasks
             or any(task not in request_tasks for task in tasks)
             or not connection.execute(
@@ -505,13 +510,14 @@ def _verify_retry_operation(
         intent
         not in retry_journal(repository, plan, through_event=cut.event_high_water_mark)
         or not repository.connection.execute(
-            "SELECT 1 FROM events i JOIN events p ON p.run_id=i.run_id "
+            "SELECT 1 FROM retry_operations r JOIN events p ON p.run_id=r.run_id "
             "AND p.kind='artifact_registered' AND p.entity_kind='artifact' "
-            "AND p.entity_id=? AND p.owner_token IS NOT NULL AND p.event_seq<i.event_seq "
-            "WHERE i.run_id=? AND i.kind='artifact_registered' AND i.entity_kind='artifact' "
-            "AND i.entity_id=? AND i.owner_token=? AND i.event_seq<=?",
+            "AND p.entity_id=r.selector_sha256 AND p.owner_token IS NOT NULL "
+            "JOIN events i ON i.run_id=p.run_id AND p.event_seq<i.event_seq "
+            "WHERE r.operation_id=? AND r.run_id=? AND i.kind='artifact_registered' "
+            "AND i.entity_kind='artifact' AND i.entity_id=? AND i.owner_token=? AND i.event_seq<=?",
             (
-                bytes_digest(canonical_bytes(plan)),
+                plan.retry_id,
                 plan.run_id,
                 bytes_digest(canonical_bytes(intent)),
                 intent.owner_token,
