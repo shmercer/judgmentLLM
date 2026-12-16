@@ -6,7 +6,7 @@ Every pull request to `main` runs **Standard verification** in GitHub Actions
 on Ubuntu/Python 3.11. Two ordinary shards run alongside the serial job.
 A stable hash of each ordinary pytest node ID assigns it to one shard. Each
 shard uses four pytest-xdist workers and has a 120-minute limit. The serial job
-uses one pytest process and has a 60-minute limit.
+uses one pytest process and has a 90-minute limit.
 
 The required job checks that the ordinary matrix and serial job succeeded, runs
 Ruff, Pyright and documentation checks once, and combines all three coverage
