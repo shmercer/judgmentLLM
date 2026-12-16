@@ -1249,12 +1249,12 @@ character values. Record one retry ID before invoking the same command with
 Check `judgmentllm --capabilities` for `openai-responses-wave-retry-v1` before
 dispatching retry for an original wave run. Save the named audit after all
 original jobs settle.
-One retry ID can select eligible requests across original jobs up to the
-run's sealed limits for a single job. Preserve that ID and selection until
-collection settles. Exit 2 with `retry_account_unverified` requires the
-original credential.
-Save the new accepted create receipt separately from the original receipt
-and use ordinary collection on the same run.
+One retry ID can select eligible requests across original jobs. A selection
+that exceeds a single job's saved limits is split into ordered jobs. On each
+wave, collect accepted jobs on the same run, then repeat the original retry
+command to advance. Preserve the retry ID and selection until collection
+settles. Exit 2 with `retry_account_unverified` requires the original
+credential. The provenance bundle retains the individual accepted job receipts.
 [Installed retry command](cli-spec.md#retry-eligible-openai-responses-batch-failures)
 
 Read a newly published named V2 bundle to get both scientific attempts.
