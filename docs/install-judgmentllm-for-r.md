@@ -1,6 +1,6 @@
 # Install JudgmentLLM for R
 
-**Preview.** The Linux and Windows installers require a reviewed offline bundle. Native Windows installation and R setup are still awaiting verification. Clean installation for the coordinated study builds is still awaiting verification. If you use macOS, ask your study maintainer what setup is available.
+**Preview.** The Linux, macOS and Windows installers require a reviewed offline bundle. Native macOS and Windows installation and R setup are still awaiting verification. Clean installation for the coordinated study builds is still awaiting verification.
 
 ## Get the builds for your study
 
@@ -15,6 +15,16 @@ Install the two reviewed R packages in your project using the maintainer's instr
 ```
 
 If the installer lists missing wheels, send the filenames to the maintainer and wait for the complete bundle. If it reports an incompatible wheel, check the supplied Python version and architecture before retrying. If installation leaves an incomplete directory, choose a fresh destination when you retry.
+
+## Install on macOS
+
+Install the two reviewed R packages using your maintainer's instructions. Open Terminal and use the full path to the Python executable your maintainer specifies for your Mac and bundle. Replace the example paths below. Choose a new backend folder inside an existing folder you can write to.
+
+```sh
+"/path/to/python3.12" -I "/path/to/Study Bundle/install_macos.py" "/path/to/Study Bundle/manifest.json" "$HOME/Library/Application Support/JudgmentLLM Study Backend"
+```
+
+If Python fails to start, check the path with your maintainer. If a file is missing or incompatible, ask for the complete bundle matched to your Mac and Python. If installation leaves an incomplete folder, choose a fresh destination when you retry.
 
 ## Install on Windows
 
@@ -37,4 +47,4 @@ pairwiseLLM::check_setup(quiet = FALSE)
 
 Confirm that both checks find the executable printed by the installer and recognize the build. If either check reports a problem, share the setup message with your study maintainer. Repeat the selection and checks in each fresh R or RStudio session where you plan to work. The setup checks are local. Confirm with your maintainer that the build is approved for your specific study workflow before using it with study data.
 
-For credential checks and setup diagnostics, see [R interoperability](r-interoperability.md#shared-setup-for-r-and-rstudio). For bundle preparation, see [Linux offline backend installation](linux-offline-installer.md). For Windows bundle preparation, see [Windows offline backend installation](windows-offline-installer.md).
+For credential checks and setup diagnostics, see [R interoperability](r-interoperability.md#shared-setup-for-r-and-rstudio). For bundle preparation, see the [Linux](linux-offline-installer.md), [macOS](macos-offline-installer.md) and [Windows](windows-offline-installer.md) technical guides.
