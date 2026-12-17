@@ -759,14 +759,31 @@ async def test_submission_identity_and_handoff_capacity_do_not_lose_responses(
         await adapter.aclose()
 
 
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "route",
+        "authorization",
+        "openai-organization",
+        "openai-project",
+        "after-binding",
+    ],
+)
 @pytest.mark.asyncio
-async def test_sdk_wrong_route_is_rejected_before_forwarding(tmp_path: Path) -> None:
+async def test_sdk_mismatch_is_rejected_before_recording_or_forwarding(
+    tmp_path: Path, mismatch: str
+) -> None:
+    from judgmentllm.persistence.decisions_account import (
+        OPENAI_DECISIONS_URL,
+        OpenAIDecisionsAccountProofV1,
+        recording_decisions_account,
+    )
     from judgmentllm.providers.protocol import ProviderIntegrityError
 
     spec, wire = production_wire(tmp_path)
 
     def forbidden(_request: httpx2.Request) -> httpx2.Response:
-        raise AssertionError("Wrong route reached HTTP receiver")
+        raise AssertionError("Mismatched request reached HTTP receiver")
 
     adapter = OpenAIDecisionsAdapter(
         spec.model, http_transport=httpx2.MockTransport(forbidden)
@@ -774,20 +791,43 @@ async def test_sdk_wrong_route_is_rejected_before_forwarding(tmp_path: Path) -> 
     identity = wire.transport_commitment.identity
     try:
         client = await adapter._execution_client()  # pyright: ignore[reportPrivateUsage]
+        url = (
+            "https://api.openai.com/v1/responses"
+            if mismatch == "route"
+            else OPENAI_DECISIONS_URL
+        )
+        headers = {"authorization": "Bearer synthetic-decisions-key"}
+        if mismatch not in {"route", "after-binding"}:
+            headers[mismatch] = "synthetic-mismatched-value"
+        request = client._client.build_request(
+            "POST", url, headers=headers, content=wire.payload
+        )
+        recorded = False
 
-        async def wrong_route(**_kwargs: Any) -> Any:
-            return await client._client.post(
-                "https://api.openai.com/v1/responses", content=wire.payload
-            )
+        async def change_after_account_record(
+            proof: OpenAIDecisionsAccountProofV1,
+        ) -> OpenAIDecisionsAccountProofV1:
+            nonlocal recorded
+            assert mismatch == "after-binding"
+            recorded = True
+            request.headers["authorization"] = "Bearer synthetic-substitution"
+            return proof
 
-        client.decisions.with_raw_response.create = wrong_route
-        with pytest.raises(ProviderIntegrityError, match="forwarding"):
+        async def mismatched_request(**_kwargs: Any) -> Any:
+            return await client._client.send(request)
+
+        client.decisions.with_raw_response.create = mismatched_request
+        with (
+            recording_decisions_account("0" * 64, change_after_account_record),
+            pytest.raises(ProviderIntegrityError, match="forwarding"),
+        ):
             await adapter.submit(
                 wire,
                 submission_id=identity.submission_id,
                 correlation_id=identity.correlation_id,
             )
         assert adapter.actual_call_count == 0
+        assert recorded == (mismatch == "after-binding")
     finally:
         await adapter.aclose()
 

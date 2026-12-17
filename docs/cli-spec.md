@@ -774,10 +774,11 @@ outcome for explicit subset retry.
 
 For OpenAI Decisions in live and managed bulk-live, both `resume` and `runs resume` reject an
 explicit retry with exit 2, `error.category: retry_account_unverified`, and
-`error.retryable: false`. The original account cannot be verified from the
-durable record. A declared `account_scope`, a provider or project ID, and
-credential presence describe routing or intent. Account verification requires
-independent evidence linking the original account to the retry. The rejection
+`error.retryable: false`. This route has no enabled explicit retry workflow.
+New originals record a private commitment to the credential used at the
+forwarding boundary. Older sends may lack that proof, and declared
+`account_scope` does not establish it. The commitment alone grants no retry
+eligibility. The rejection
 occurs before credential lookup and retry authorization. Plain resume can
 recover saved observations. When an older prepared or claimed explicit retry
 is the only pending work, plain resume returns the same disposition before

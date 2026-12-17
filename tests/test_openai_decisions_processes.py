@@ -17,9 +17,16 @@ from test_openai_decisions_sdk import spec_for
 import judgmentllm
 from judgmentllm.config import RunSpecV4
 from judgmentllm.execution.retry import prepare_subset_retry
-from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.decisions_account import (
+    OpenAIDecisionsAccountProofV1,
+    account_proof_reference,
+    read_account_proof,
+)
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.models import IntegrityError, NotFoundError
 from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
-from judgmentllm.persistence.repository import Repository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.preparation import open_prepared_run
 from judgmentllm.preparation.decisions import DecisionsPreparedRun
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
@@ -42,6 +49,8 @@ def cli(
     python: Path | None = None,
     entrypoint: Path | None = None,
     stop_before_ordinal: int | None = None,
+    rotate_credential_to: str | None = None,
+    account_publication_fault: str = "",
 ) -> subprocess.CompletedProcess[str]:
     root.mkdir(parents=True, exist_ok=True)
     env = {
@@ -66,7 +75,10 @@ def cli(
         DECISIONS_FIXTURE_CRASH_ON_OCCURRENCE=str(crash_on_occurrence),
         DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP="1" if deny_credential_lookup else "0",
         DECISIONS_FIXTURE_OFFLINE_AUTH="1" if offline_auth else "0",
+        DECISIONS_FIXTURE_ACCOUNT_PUBLICATION_FAULT=account_publication_fault,
     )
+    if rotate_credential_to is not None:
+        env["DECISIONS_FIXTURE_ROTATE_CREDENTIAL_TO"] = rotate_credential_to
     if choice_confidence:
         env["DECISIONS_FIXTURE_CHOICE_CONFIDENCE"] = "1"
     elif key is not None and not offline_auth:
@@ -97,6 +109,9 @@ def cli(
         timeout=30,
     )
     assert "UNSAFE_WIRE_CANARY" not in result.stdout + result.stderr
+    for credential in (key, rotate_credential_to):
+        if credential is not None:
+            assert credential not in result.stdout + result.stderr
     return result
 
 
@@ -279,8 +294,18 @@ def test_installed_retry_reports_unverified_original_account(tmp_path: Path) -> 
     store = ("--store", str(tmp_path / "store"))
     original_key = "synthetic-original-decisions-key"
     changed_key = "synthetic-changed-decisions-key"
+    historical = os.environ.get("JUDGMENTLLM_TEST_DECISIONS_LEGACY_PYTHON")
+    legacy_python = Path(historical).absolute() if historical else None
     started = control(
-        cli(tmp_path, "run", "--config", str(config), *store, key=original_key)
+        cli(
+            tmp_path,
+            "run",
+            "--config",
+            str(config),
+            *store,
+            key=original_key,
+            python=legacy_python,
+        )
     )
     assert started["status"] == "partial"
     run_id = started["run_id"]
@@ -332,6 +357,208 @@ def test_installed_retry_reports_unverified_original_account(tmp_path: Path) -> 
     assert control(cli(tmp_path, "results", "export", *run)) == exported
     assert original_path.read_bytes() == original
     assert forwarding_log.read_bytes() == original_forwards
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+    if historical:
+        with ReadOnlyRepository(store[1]) as repo:
+            (submission,) = repo.iter_submissions(run_id)
+            artifacts = ArtifactStore(repo.run_directory(run_id), create=False)
+            assert (
+                read_account_proof(repo, artifacts, run_id, submission.submission_id)
+                is None
+            )
+
+
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+def test_installed_account_proof_tracks_each_actual_sender(
+    tmp_path: Path, mode: str
+) -> None:
+    spec = spec_for(tmp_path / "inputs", sources=3, maximum=3)
+    document = spec.model_dump(mode="json", exclude_unset=True)
+    document["account_scope"] = "same-declared-scope"
+    document["execution"].update(mode=mode, concurrency=1)
+    config = tmp_path / "run.json"
+    config.write_text(json.dumps(document), encoding="utf-8")
+    store = tmp_path / "store"
+    keys = ("synthetic-sender-A", "synthetic-sender-B")
+    prepared = control(
+        cli(
+            tmp_path,
+            "runs",
+            "prepare",
+            "--config",
+            str(config),
+            "--run",
+            "001",
+            "--store",
+            str(store),
+            key=None,
+            deny_credential_lookup=True,
+        )
+    )
+    seal = prepared["data"]["preparation"]["source_manifest_sha256"]
+    identity = ("--run", "001", "--store", str(store))
+    start = ("runs", "start", *identity, "--preparation-seal", seal)
+    first = control(cli(tmp_path, *start, key=keys[0], stop_before_ordinal=1))
+    assert first["data"]["decisions"]["known_invocations"] == 1
+    forwards = tmp_path / "forwarding.jsonl"
+    first_forward = forwards.read_bytes()
+    assert len(first_forward.splitlines()) == 1
+
+    stopped = cli(
+        tmp_path,
+        *start,
+        key=keys[0],
+        stop_before_ordinal=2,
+        crash="after_decisions_account_commit",
+    )
+    assert stopped.returncode == 79, (stopped.stdout, stopped.stderr)
+    assert forwards.read_bytes() == first_forward
+    recovered = control(cli(tmp_path, *start, key=keys[1]))
+    assert recovered["data"]["decisions"]["known_invocations"] == 2
+    assert recovered["data"]["retry_operations"] == 0
+    with ReadOnlyRepository(store) as repo:
+        submissions = list(repo.iter_submissions("001"))
+        assert [s.certainty for s in submissions] == ["accepted", "unknown", "accepted"]
+        first_attempt = submissions[0].attempt_id
+        assert first_attempt is not None
+        assert len(repo.get_results_for_attempt("001", first_attempt)) == 3
+        artifacts = ArtifactStore(repo.run_directory("001"), create=False)
+        proofs: list[OpenAIDecisionsAccountProofV1] = []
+        for submission, key in zip(
+            submissions, (keys[0], keys[0], keys[1]), strict=True
+        ):
+            proof = read_account_proof(repo, artifacts, "001", submission.submission_id)
+            assert proof is not None and proof.matches_credential(key)
+            assert proof.manifest_sha256 == seal
+            assert not proof.matches_credential(keys[1 - keys.index(key)])
+            proofs.append(proof)
+        assert len({proof.nonce for proof in proofs}) == 3
+        first_id = submissions[0].submission_id
+        reference = artifacts.reference_path(account_proof_reference(first_id))
+        reference.unlink()
+        reference.write_bytes(canonical_bytes(proofs[2]))
+        with pytest.raises(IntegrityError, match="credential proof is invalid"):
+            read_account_proof(repo, artifacts, "001", first_id)
+        reference.write_bytes(
+            canonical_bytes(proofs[0].model_copy(update={"key_mac": "0" * 64}))
+        )
+        with pytest.raises(IntegrityError, match="credential proof is invalid"):
+            read_account_proof(repo, artifacts, "001", first_id)
+        reference.write_bytes(canonical_bytes(proofs[0]))
+
+    all_forwards = forwards.read_bytes()
+    assert len(set(all_forwards.splitlines())) == 2
+    replay = control(cli(tmp_path, *start, key=None, deny_credential_lookup=True))
+    assert replay["data"]["decisions"] == recovered["data"]["decisions"]
+    assert forwards.read_bytes() == all_forwards
+    exported = control(cli(tmp_path, "results", "export", *identity, key=None))
+    provenance = control(cli(tmp_path, "results", "provenance", *identity, key=None))
+    output = Path(exported["artifacts"]["export"]).read_bytes()
+    for file in provenance["data"]["manifest"]["files"]:
+        output += (artifacts.root / file["artifact"]["relative_path"]).read_bytes()
+    assert all(proof.key_mac.encode() not in output for proof in proofs)
+    assert all(proof.nonce.encode() not in output for proof in proofs)
+    for path in store.rglob("*"):
+        if path.is_file():
+            assert all(key.encode() not in path.read_bytes() for key in keys)
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+
+
+def prepare_account_boundary_run(root: Path, mode: str) -> tuple[Path, tuple[str, ...]]:
+    spec = spec_for(root / "inputs", sources=2, maximum=3)
+    document = spec.model_dump(mode="json", exclude_unset=True)
+    document["execution"].update(mode=mode, concurrency=1)
+    config = root / "run.json"
+    config.write_text(json.dumps(document), encoding="utf-8")
+    store = root / "store"
+    run = ("--run", "001", "--store", str(store))
+    prepared = control(
+        cli(root, "runs", "prepare", "--config", str(config), *run, key=None)
+    )
+    seal = prepared["data"]["preparation"]["source_manifest_sha256"]
+    return store, ("runs", "start", *run, "--preparation-seal", seal)
+
+
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+def test_installed_same_executor_refuses_changed_credential(
+    tmp_path: Path, mode: str
+) -> None:
+    store, start = prepare_account_boundary_run(tmp_path, mode)
+    original = "synthetic-initial-executor-key"
+    replacement = "synthetic-replacement-executor-key"
+    refused = cli(tmp_path, *start, key=original, rotate_credential_to=replacement)
+    forwards = tmp_path / "forwarding.jsonl"
+    first_forward = forwards.read_bytes()
+    assert len(first_forward.splitlines()) == 1
+    assert refused.returncode == 1, (refused.stdout, refused.stderr)
+    assert json.loads(refused.stdout)["error"]["category"] == "execution"
+    with ReadOnlyRepository(store) as repo:
+        first, second = repo.iter_submissions("001")
+        artifacts = ArtifactStore(repo.run_directory("001"), create=False)
+        proof = read_account_proof(repo, artifacts, "001", first.submission_id)
+        assert proof is not None and proof.matches_credential(original)
+        assert not proof.matches_credential(replacement)
+        assert first.certainty == "accepted"
+        assert read_account_proof(repo, artifacts, "001", second.submission_id) is None
+    # The synthetic rotation happened after the second send intent committed.
+    # A fresh process reconciles that intent without forwarding it.
+    replay = control(cli(tmp_path, *start, key=None, deny_credential_lookup=True))
+    assert replay["data"]["decisions"]["known_invocations"] == 1
+    assert replay["data"]["submission_certainty"]["unknown"] == 1
+    assert replay["data"]["retry_operations"] == 0
+    assert forwards.read_bytes() == first_forward
+    assert not (tmp_path / "unexpected-credential-lookup").exists()
+
+
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+@pytest.mark.parametrize("fault", ["interrupt", "lose-owner"])
+def test_installed_unregistered_account_reference_cannot_authorize_forwarding(
+    tmp_path: Path, mode: str, fault: str
+) -> None:
+    store, start = prepare_account_boundary_run(tmp_path, mode)
+    stopped = cli(tmp_path, *start, account_publication_fault=fault)
+    if fault == "interrupt":
+        assert stopped.returncode == 79, (stopped.stdout, stopped.stderr)
+    else:
+        assert stopped.returncode == 1, (stopped.stdout, stopped.stderr)
+        error = json.loads(stopped.stdout)["error"]
+        assert error["category"] == "execution" and "ownership" in error["message"]
+    forwards = tmp_path / "forwarding.jsonl"
+    assert not forwards.exists()
+    with ReadOnlyRepository(store) as repo:
+        first = next(repo.iter_submissions("001"))
+        assert first.state == "submitting"
+        assert executor_is_active(repo, "001") is False
+        assert (repo.get_owner("001") is not None) == (fault == "interrupt")
+        artifacts = ArtifactStore(repo.run_directory("001"), create=False)
+        reference = artifacts.reference_path(
+            account_proof_reference(first.submission_id)
+        )
+        orphan = reference.read_bytes()
+        with pytest.raises(NotFoundError):
+            repo.get_registered_artifact("001", bytes_digest(orphan))
+        with pytest.raises(IntegrityError, match="credential proof is invalid"):
+            read_account_proof(repo, artifacts, "001", first.submission_id)
+
+    key = "synthetic-unrelated-original-key"
+    recovered = control(cli(tmp_path, *start, key=key))
+    assert recovered["data"]["decisions"]["known_invocations"] == 1
+    assert recovered["data"]["submission_certainty"]["unknown"] == 1
+    assert recovered["data"]["retry_operations"] == 0
+    original_forward = forwards.read_bytes()
+    assert len(original_forward.splitlines()) == 1
+    with ReadOnlyRepository(store) as repo:
+        uncertain, accepted = repo.iter_submissions("001")
+        assert uncertain.submission_id == first.submission_id
+        assert uncertain.certainty == "unknown" and accepted.certainty == "accepted"
+        proof = read_account_proof(repo, artifacts, "001", accepted.submission_id)
+        assert proof is not None and proof.matches_credential(key)
+        with pytest.raises(IntegrityError, match="credential proof is invalid"):
+            read_account_proof(repo, artifacts, "001", first.submission_id)
+    assert reference.read_bytes() == orphan
+    replay = control(cli(tmp_path, *start, key=None, deny_credential_lookup=True))
+    assert replay["data"]["decisions"] == recovered["data"]["decisions"]
+    assert forwards.read_bytes() == original_forward
     assert not (tmp_path / "unexpected-credential-lookup").exists()
 
 

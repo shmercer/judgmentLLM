@@ -14,6 +14,9 @@ import httpx2
 import judgmentllm
 import judgmentllm.preparation as preparation
 from judgmentllm.execution.session import ExecutionSession
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.models import ArtifactIdentity
+from judgmentllm.persistence.repository import Repository
 from judgmentllm.providers import openai_decisions
 
 ROOT = Path(os.environ["DECISIONS_FIXTURE_ROOT"])
@@ -22,6 +25,10 @@ FORWARDING = ROOT / "forwarding.jsonl"
 CANARY = "UNSAFE_WIRE_CANARY"
 CHOICE_CONFIDENCE = os.environ.get("DECISIONS_FIXTURE_CHOICE_CONFIDENCE") == "1"
 GATE_CONCURRENT = os.environ.get("DECISIONS_FIXTURE_GATE_CONCURRENT") == "1"
+ROTATE_CREDENTIAL_TO = os.environ.get("DECISIONS_FIXTURE_ROTATE_CREDENTIAL_TO")
+ACCOUNT_PUBLICATION_FAULT = os.environ.get(
+    "DECISIONS_FIXTURE_ACCOUNT_PUBLICATION_FAULT"
+)
 
 
 def offline_credentials(_provider: str) -> SimpleNamespace:
@@ -181,6 +188,12 @@ def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
         ):
             os._exit(79)
     _original_checkpoint(self, stage, *args)
+    if (
+        ROTATE_CREDENTIAL_TO
+        and stage == "after_submitting"
+        and self.repository.get_request(self.run_id, args[0]).scheduling_ordinal == 1
+    ):
+        os.environ["OPENAI_API_KEY"] = ROTATE_CREDENTIAL_TO
     if GATE_CONCURRENT and stage == "after_result":
         self.repository.connection.set_trace_callback(detect_task_scan)
     elif GATE_CONCURRENT and stage == "before_final_status":
@@ -190,6 +203,28 @@ def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
 
 ExecutionSession.checkpoint = checkpoint  # pyright: ignore[reportAttributeAccessIssue]
 _original_preparation_checkpoint = preparation._checkpoint  # pyright: ignore[reportPrivateUsage]
+
+if ACCOUNT_PUBLICATION_FAULT:
+    _original_publish = ArtifactStore.publish_reference
+
+    def publish_reference(
+        self: ArtifactStore, identity: ArtifactIdentity, relative_path: str
+    ) -> Path:
+        path = _original_publish(self, identity, relative_path)
+        if relative_path.startswith("decisions-account/"):
+            if ACCOUNT_PUBLICATION_FAULT == "interrupt":
+                os._exit(79)
+            assert ACCOUNT_PUBLICATION_FAULT == "lose-owner"
+            run_id = json.loads(path.read_bytes())["identity"]["run_id"]
+            with Repository(self.root.parent.parent) as repository:
+                # Invalidate the registry token while this process still holds
+                # its OS lock. The production transaction must reject the writer.
+                owner = repository.get_owner(run_id)
+                assert owner is not None
+                repository.clear_owner(run_id, owner.token)
+        return path
+
+    ArtifactStore.publish_reference = publish_reference  # pyright: ignore[reportAttributeAccessIssue]
 
 if TYPE_CHECKING:
     from judgmentllm._bulk_dispatch import BulkDispatch, BulkPermit

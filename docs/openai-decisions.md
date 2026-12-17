@@ -108,10 +108,26 @@ and are not labeled original raw responses.
 Minimal capture retains hashes and safe findings/attribution, without raw or
 replay answer payloads. Lost uncommitted answers remain unresolved. Neither a
 hash, process restart nor a timeout authorizes another assessment request.
-Explicit retries in both live modes fail closed with `retry_account_unverified`.
-The sealed account scope records declared intent, and the adapter has no
-authoritative original-account proof. Previously committed attempts remain
-available for inspection and export. An old unsent explicit retry remains
+The installed executor records a private credential commitment immediately
+before each new original forward in both live modes. It uses the key on the
+guarded Decisions request, a random challenge, and the sealed run, submission
+and payload identities. Credential bytes and authorization headers are held
+only in memory. The commitment is scoped to credential continuity on the
+fixed endpoint and adds no account or project setting. It cannot attest to
+the provider's internal account assignment or identify a replacement key.
+Each executor checks the configured key against its cached client credential
+before sending. A change during execution stops the send before any
+credential commitment for that submission is written.
+Older sends without a commitment remain unverified. The commitment alone
+does not establish that a send reached the provider or that a response is
+eligible for retry.
+
+Explicit retries in both live modes still fail closed with
+`retry_account_unverified`. The existing rate-limit diagnostic records
+nonacceptance without granting retry eligibility. The exact rules for
+retryable Decisions failures and dispatch of a linked attempt remain open.
+Previously committed attempts remain available for inspection and export.
+An old unsent explicit retry remains
 held while resume recovers receipts and dispatches eligible first requests
 elsewhere in the same run. See the [public CLI retry disposition](cli-spec.md#explicit-subset-retries).
 

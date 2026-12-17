@@ -23,10 +23,15 @@ from judgmentllm._bulk_dispatch import (
     presenting,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.decisions.transport import PreparedDecisionsRequestV2
 from judgmentllm.execution.retry import DEFAULT_RETRY_POLICY, RetryPolicy
 from judgmentllm.execution.session import ExecutionSession as _Session
 from judgmentllm.execution.session import ExecutionWork as _Work
 from judgmentllm.execution.session import Fault
+from judgmentllm.persistence.decisions_account import (
+    OpenAIDecisionsAccountProofV1,
+    recording_decisions_account,
+)
 from judgmentllm.persistence.models import (
     ExecutionModel,
     ExecutionSummary,
@@ -269,19 +274,35 @@ async def execute_run(
             await drain_pending(asyncio.create_task(bulk.drain()))
             bulk_drained = True
 
+    async def submit(session: _Session, work: _Work) -> ProviderAcknowledgment:
+        send = partial(
+            adapter.submit,
+            work.prepared,
+            submission_id=work.submission_id,
+            correlation_id=work.correlation_id,
+        )
+        if not isinstance(work.prepared, PreparedDecisionsRequestV2):
+            return await send()
+        assert session.prepared is not None
+
+        async def record(
+            proof: OpenAIDecisionsAccountProofV1,
+        ) -> OpenAIDecisionsAccountProofV1:
+            return await call(session.bind_openai_decisions_account, work, proof)
+
+        with recording_decisions_account(
+            session.prepared.manifest_sha256,
+            record,
+        ):
+            return await send()
+
     async def submit_bulk(
-        permit: BulkPermit, retained: _CancellationWork
+        session: _Session, permit: BulkPermit, retained: _CancellationWork
     ) -> ProviderAcknowledgment:
         work = retained.work
         with presenting(permit):
             permit.owner.require_open()
-            flight = asyncio.create_task(
-                adapter.submit(
-                    work.prepared,
-                    submission_id=work.submission_id,
-                    correlation_id=work.correlation_id,
-                )
-            )
+            flight = asyncio.create_task(submit(session, work))
             try:
                 return await asyncio.shield(flight)
             except asyncio.CancelledError:
@@ -393,13 +414,11 @@ async def execute_run(
                         if isinstance(admitted, BulkPermit):
                             assert retained is not None
                             permit = admitted
-                            acknowledgment = await submit_bulk(permit, retained)
-                        else:
-                            acknowledgment = await adapter.submit(
-                                work.prepared,
-                                submission_id=work.submission_id,
-                                correlation_id=work.correlation_id,
+                            acknowledgment = await submit_bulk(
+                                session, permit, retained
                             )
+                        else:
+                            acknowledgment = await submit(session, work)
                         if retained is not None:
                             retained.acknowledgment = acknowledgment
                             retained.invoked = True
