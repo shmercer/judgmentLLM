@@ -176,7 +176,7 @@ def register_commands(app: typer.Typer) -> None:
         wait_seconds: Annotated[
             float | None,
             typer.Option(
-                help="Wait and advance a saved multi-job OpenAI retry for up to this many seconds (maximum 86400)."
+                help="Wait and advance a saved multi-job Responses or Messages retry for up to this many seconds (maximum 86400)."
             ),
         ] = None,
         progress_jsonl: Annotated[bool, typer.Option("--progress-jsonl")] = False,
@@ -243,11 +243,6 @@ def register_commands(app: typer.Typer) -> None:
                 diagnostic("checking", "Checking the saved Batch retry.", progress=True)
             spec = load_run_spec(config) if config else None
             if _is_anthropic_retry(run, store, bundle_id):
-                if wait_seconds is not None:
-                    raise LifecycleError(
-                        "unsupported_capability",
-                        "Retry wait requires OpenAI Responses Batch waves",
-                    )
                 result = retry_anthropic_batch(
                     run,
                     store=store,
@@ -256,6 +251,7 @@ def register_commands(app: typer.Typer) -> None:
                     request_uids=request_uids,
                     spec=spec,
                     expected_create_proof_sha256=expected_create_proof_sha256,
+                    wait_seconds=wait_seconds,
                 )
             else:
                 if expected_create_proof_sha256 is not None:

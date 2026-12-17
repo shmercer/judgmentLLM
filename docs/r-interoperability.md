@@ -1386,7 +1386,11 @@ capabilities. The CLI retry workflow uses the original run and original
 V3 audit bundle, a stable retry ID, and an optional physical request UID
 [selection](#pass-explicit-batch-retry-selections-from-r). Ordinary collection
 reads the accepted follow-up job on that
-run. Use a newly named V3 bundle for both attempts. Preserve string IDs,
+run. When capabilities include `anthropic-messages-wave-retry-wait-v1`,
+repeat the exact registered multi-job retry with `--wait-seconds` to
+collect and advance it. A partial exit can include the last accepted
+receipt while results remain pending. Use a newly named V3 bundle for
+both attempts. Preserve string IDs,
 join results by run and attempt IDs, and count usage from `members.jsonl`
 once per physical observation ID. Comparative crosswalks preserve both
 attempts and the original presentation. The named original audit can
