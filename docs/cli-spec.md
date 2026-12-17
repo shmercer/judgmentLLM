@@ -507,21 +507,27 @@ Gemini Developer native JSON Schema rubric run sealed as V16, V18 or V19
 for Gemini 3.5 Flash-Lite or Gemini 3.8 Flash (audit V4).
 
 The cut must contain verified original acceptance and may have zero results.
-For ordinary OpenAI original waves, pass the saved ID and digest of the
+For ordinary OpenAI and Anthropic waves, pass the saved ID and digest of the
 named original audit. Add `--include-retries` for a named cumulative audit
 with appended retry jobs. The command rejects a mismatch between the flag
 and the selected audit. Both cuts export the complete sealed original
-schedule, including assessments with no admitted results.
-Anthropic verification requires the original create receipt and committed
-create binding. Gemini verification binds the original named create receipt,
+schedule, including assessments with no admitted results. Anthropic waves
+use the verified V3 publication cut, including an expanded wave seal that
+fits in one job. For each accepted wave job, verification reopens the
+committed create binding that preceded acknowledgment at the cut. The
+historical Anthropic single-job route uses its original create receipt and
+committed binding. Gemini verification binds the original named create receipt,
 configured route, input File and physical members to the chosen audit.
 Use `--create-receipt-sha256` if you also saved the Gemini create receipt digest.
 Add `--require-settled` to require settlement at the named cut. Single-job
 OpenAI and Anthropic use their saved settled registrations. OpenAI waves
 use terminal statuses, collector-owned EOF or authoritative source absence,
-and complete member accounting for the jobs at that cut. Gemini requires an
-exhausted source and a receipt for every original physical member. Settled
-cuts can contain unsuccessful assessments.
+and complete member accounting for the jobs at that cut. Anthropic waves
+require a collector-owned EOF and complete physical member receipts for each
+job in the selected scope. The reader verifies owned EOF and the available
+prefix evidence even when a missing or withheld member leaves the cut partial.
+Gemini requires an exhausted source and a receipt for every original physical
+member. Settled cuts can contain unsuccessful assessments.
 
 Use an existing destination directory separate from the execution store.
 The command verifies the original store read-only, then writes the

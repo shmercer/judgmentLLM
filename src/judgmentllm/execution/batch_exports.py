@@ -9,7 +9,7 @@ from contextlib import closing, nullcontext
 from hashlib import file_digest, sha256
 from itertools import islice, zip_longest
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, TypeVar, cast
 
 from pydantic import Field, field_validator
 
@@ -165,6 +165,21 @@ def audit_lines(path: Path, file: BatchAuditFileV1) -> Generator[bytes]:
             yield line
         if source.read(1) or digest.hexdigest() != file.artifact.sha256:
             raise IntegrityError("Batch audit bytes differ from the registered file")
+
+
+_AuditRow = TypeVar("_AuditRow", bound=EvidenceModel)
+
+
+def audit_records(
+    directory: Path, file: BatchAuditFileV1, model: type[_AuditRow]
+) -> Generator[_AuditRow]:
+    """Parse retained typed audit records without materializing the companion."""
+    relative = file.artifact.relative_path
+    if relative is None:
+        raise IntegrityError("Batch audit companion was not retained")
+    with closing(audit_lines(directory / relative, file)) as lines:
+        for line in lines:
+            yield model.model_validate_json(line)
 
 
 def _read_audit_metadata(
@@ -776,8 +791,13 @@ def export_batch_audit(
                     anthropic_waves
                     and not inspection.connection.execute(
                         "SELECT 1 FROM events WHERE run_id=? AND kind='artifact_registered' "
-                        "AND entity_kind='artifact' AND entity_id=? AND new_state=?",
-                        (run_id, digest, _anthropic_wave_audit_cut_state(bundle.cut)),
+                        "AND entity_kind='artifact' AND entity_id=? AND new_state=? AND event_seq>?",
+                        (
+                            run_id,
+                            digest,
+                            _anthropic_wave_audit_cut_state(bundle.cut),
+                            bundle.cut.event_high_water_mark,
+                        ),
                     ).fetchone()
                 ):
                     raise IntegrityError(

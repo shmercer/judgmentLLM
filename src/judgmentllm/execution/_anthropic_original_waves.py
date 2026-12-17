@@ -54,6 +54,7 @@ from judgmentllm.execution.anthropic_batch import (
     _ordinary_retry_plan,
     _ordinary_sender,
     _project_retry_create,
+    _read_retry_create,
     _read_retry_creates,
     _study_stopped,
     collector_eof_event,
@@ -88,7 +89,10 @@ from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 
 if TYPE_CHECKING:
-    from judgmentllm.execution.anthropic_batch_retry import RetryCommand
+    from judgmentllm.execution.anthropic_batch_retry import (
+        RetryAuthorizationPlan,
+        RetryCommand,
+    )
 
 # pyright: reportPrivateUsage=false
 
@@ -206,6 +210,7 @@ def _read_jobs(
     adapter: AnthropicBatchAdapter,
     *,
     before_ordinal: int | None = None,
+    acknowledged_events: tuple[int, ...] | None = None,
 ) -> tuple[OriginalJob, ...]:
     run_id = manifest.run_id
     partition = manifest.ordinary_partition
@@ -218,7 +223,13 @@ def _read_jobs(
         )
     ):
         raise IntegrityError("Anthropic Batch lacks ordinary original wave authority")
-    plan = _ordinary_retry_plan(repository, manifest)
+    # A historical read verifies only the original accepted prefix. The
+    # caller separately pins the retry authorization visible at that boundary.
+    plan = (
+        _ordinary_retry_plan(repository, manifest)
+        if acknowledged_events is None
+        else None
+    )
     if plan is not None and before_ordinal is not None:
         raise IntegrityError("Anthropic original wave has a registered retry")
     jobs: list[OriginalJob] = []
@@ -228,7 +239,10 @@ def _read_jobs(
     )
     # At forward, the caller compares this prefix with the full sealed read.
     # The current create intent is outside the predecessor proof.
-    for shard, members in islice(shards, before_ordinal):
+    limit = (
+        len(acknowledged_events) if acknowledged_events is not None else before_ordinal
+    )
+    for shard, members in islice(shards, limit):
         if (
             not isinstance(shard, AnthropicBatchShardV1)
             or shard.member_count > partition.max_requests
@@ -339,7 +353,15 @@ def _read_jobs(
                             "Anthropic wave claim lacks its prior release evidence"
                         )
         receipt = _bound_ordinary_receipt(
-            repository, run_id, sender, create, adapter, job_scope
+            repository,
+            run_id,
+            sender,
+            create,
+            adapter,
+            job_scope,
+            acknowledged_event=acknowledged_events[shard.ordinal]
+            if acknowledged_events is not None
+            else None,
         )
         if receipt is not None:
             if receipt.remote_id in remote_ids:
@@ -391,6 +413,96 @@ def retry_create_receipts(
         for create in creates
         if create is not None and create.receipt is not None
     )
+
+
+def wave_create_receipts_at_cut(
+    repository: Repository,
+    manifest: ExecutableRunManifestV14,
+    seal: str,
+    *,
+    event_cut: int,
+    plan: RetryAuthorizationPlan | None,
+) -> dict[str, AnthropicBatchCreateReceiptV1]:
+    """Reopen the committed original and retry bindings acknowledged at the cut."""
+    run_id = manifest.run_id
+    acknowledgments = repository.connection.execute(
+        "SELECT p.ordinal,p.shard_id,s.submission_id,min(e.event_seq) FROM submissions s "
+        "JOIN batch_preparations p ON p.run_id=s.run_id AND p.shard_id=s.batch_uid "
+        "JOIN events e ON e.run_id=s.run_id AND e.entity_id=s.submission_id "
+        "AND e.entity_kind='submission' AND e.kind='transition' AND e.new_state='acknowledged' "
+        "WHERE s.run_id=? AND s.certainty='accepted' AND e.event_seq<=? "
+        "GROUP BY p.ordinal,p.shard_id,s.submission_id ORDER BY p.ordinal",
+        (run_id, event_cut),
+    ).fetchall()
+    originals = manifest.batch_shard_count
+    retry_count = len(plan.shards) if plan is not None else 0
+    if len(acknowledgments) > originals + retry_count or [
+        row[0] for row in acknowledgments
+    ] != list(range(len(acknowledgments))):
+        raise IntegrityError(
+            "Anthropic Batch accepted jobs differ from the sealed wave order"
+        )
+    if not acknowledgments:
+        return {}
+    scope = ordinary_batch_scope(manifest)
+    account = _account(repository, run_id)
+    if scope is None or account is None:
+        raise IntegrityError(
+            "Anthropic Batch accepted waves lack their original authority"
+        )
+    adapter = AnthropicBatchAdapter(manifest.batch_context)
+    jobs = _read_jobs(
+        repository,
+        manifest,
+        seal,
+        account,
+        adapter,
+        acknowledged_events=tuple(row[3] for row in acknowledgments[:originals]),
+    )
+    if (
+        plan is not None
+        and tuple(job.acceptance(seal) for job in jobs) != plan.originals
+    ):
+        raise IntegrityError(
+            "Anthropic Batch retry authorization differs from the original creates"
+        )
+    receipts: dict[str, AnthropicBatchCreateReceiptV1] = {}
+    for job, row in zip(jobs, acknowledgments[:originals], strict=True):
+        if (
+            not job.projected
+            or job.receipt is None
+            or (job.shard.shard_id, job.receipt.instance_id) != (row[1], row[2])
+        ):
+            raise IntegrityError(
+                "Anthropic Batch original acceptance differs from its binding"
+            )
+        receipts[job.shard.shard_id] = job.receipt
+    for index, row in enumerate(acknowledgments[originals:]):
+        assert plan is not None
+        shard = plan.shards[index]
+        create = _read_retry_create(
+            repository,
+            plan,
+            shard,
+            account,
+            scope,
+            adapter,
+            seal,
+            acknowledged_event=row[3],
+        )
+        if (
+            create is None
+            or not create.projected
+            or create.receipt is None
+            or (shard.shard_id, create.receipt.instance_id) != (row[1], row[2])
+        ):
+            raise IntegrityError(
+                "Anthropic Batch retry acceptance differs from its binding"
+            )
+        receipts[shard.shard_id] = create.receipt
+    if len({receipt.remote_id for receipt in receipts.values()}) != len(receipts):
+        raise IntegrityError("Anthropic Batch accepted waves share a provider job ID")
+    return receipts
 
 
 def original_jobs(
@@ -620,14 +732,30 @@ def _release_job(
         counts[linked.provider_result] += 1
         positions[linked.source_position] = linked.retained.sha256
 
+    if not verify_wave_result_prefix(ready, cursor, counts, positions):
+        return None
+    return ReleasedJob(
+        create_sha256=_digest(receipt),
+        ready_sha256=_digest(ready),
+        cursor_sha256=eof_digest,
+    )
+
+
+def verify_wave_result_prefix(
+    ready: AnthropicBatchReadyV1,
+    cursor: BatchCursorV1,
+    counts: Counter[str],
+    positions: dict[int, str],
+) -> bool:
+    """Verify complete physical member accounting and the exhausted prefix."""
     if any(
         counts[kind] != getattr(ready.status.counts, kind)
         for kind in ("succeeded", "errored", "expired", "canceled")
     ):
-        return None
+        return False
     if positions.keys() != set(range(cursor.position)):
-        return None
-    prefix = semantic_digest("anthropic-batch-prefix-v1", [source])
+        return False
+    prefix = semantic_digest("anthropic-batch-prefix-v1", [ready.source_id])
     for position in range(cursor.position):
         prefix = semantic_digest(
             "batch-result-prefix-step-v1", [prefix, position, positions[position]]
@@ -636,11 +764,7 @@ def _release_job(
         raise IntegrityError(
             "Anthropic wave release differs from the exhausted result prefix"
         )
-    return ReleasedJob(
-        create_sha256=_digest(receipt),
-        ready_sha256=_digest(ready),
-        cursor_sha256=eof_digest,
-    )
+    return True
 
 
 def _verify_released_prefix(

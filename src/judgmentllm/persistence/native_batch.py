@@ -177,10 +177,15 @@ def latest(
     *,
     require_retained: bool = False,
     bounded_reads: bool = False,
+    through_fact: int | None = None,
 ) -> T | None:
+    bound = " AND fact_seq<=?" if through_fact is not None else ""
+    parameters = (run_id, kind, entity)
     row = repository.connection.execute(
-        "SELECT record_json,receipt_sha256 FROM batch_facts WHERE run_id=? AND kind=? AND entity_id=? ORDER BY fact_seq DESC LIMIT 1",
-        (run_id, kind, entity),
+        "SELECT record_json,receipt_sha256 FROM batch_facts WHERE run_id=? AND kind=? AND entity_id=?"
+        + bound
+        + " ORDER BY fact_seq DESC LIMIT 1",
+        (*parameters, through_fact) if through_fact is not None else parameters,
     ).fetchone()
     if row is None:
         return None

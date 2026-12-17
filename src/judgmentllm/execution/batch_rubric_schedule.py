@@ -4,7 +4,7 @@ from collections.abc import Generator, Iterator
 from contextlib import ExitStack, closing
 from itertools import zip_longest
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import Literal
 
 from pydantic import ConfigDict, Field
 
@@ -16,14 +16,15 @@ from judgmentllm.execution.batch_exports import (
     AnthropicBatchJobProvenanceV1,
     AnthropicBatchMemberProvenanceV1,
     AnthropicBatchOperationProvenanceV1,
-    BatchAuditFileV1,
     BatchAuditManifestV2,
+    BatchAuditManifestV3,
     BatchAuditManifestV4,
     BatchAuditReportV2,
     BatchAuditReportV3,
     BatchAuditReportV4,
     BatchMemberProvenanceV1,
     audit_lines,
+    audit_records,
     export_batch_audit,
     verify_audit_results,
 )
@@ -104,10 +105,10 @@ class BatchRubricScheduleV1(_BatchRubricSchedule):
 
 
 class BatchRubricScheduleV2(_BatchRubricSchedule):
-    """Descriptor for the original OpenAI wave tasks and a verified named cut."""
+    """Descriptor for the original wave tasks and a verified named cut."""
 
     rubric_schedule_version: Literal[2] = 2
-    audit_manifest: BatchAuditManifestV2
+    audit_manifest: BatchAuditManifestV2 | BatchAuditManifestV3
     cut_kind: Literal["original", "combined"]
     disposition: Literal["partial", "settled", "unknown"]
 
@@ -130,19 +131,6 @@ def require_canonical_rubric_run_directory(root: Path, directory: Path) -> None:
             "execution",
             "rubric Batch run directory must be canonical and inside its store",
         )
-
-
-_AuditRow = TypeVar("_AuditRow", bound=StrictModel)
-
-
-def _audit_records(
-    directory: Path, file: BatchAuditFileV1, model: type[_AuditRow]
-) -> Generator[_AuditRow]:
-    relative = file.artifact.relative_path
-    assert relative is not None
-    with closing(audit_lines(directory / relative, file)) as lines:
-        for line in lines:
-            yield model.model_validate_json(line)
 
 
 def _require_artifact_at_cut(
@@ -221,7 +209,7 @@ def _verify_anthropic_cut(
         file for file in audit.manifest.files if file.name == "controls.jsonl"
     )
     with closing(
-        _audit_records(
+        audit_records(
             repository.run_directory(run_id),
             controls_file,
             AnthropicBatchControlProvenanceV1,
@@ -286,7 +274,7 @@ def _anthropic_members(
         cut.event_high_water_mark,
     )
     with closing(
-        _audit_records(directory, files["jobs.jsonl"], AnthropicBatchJobProvenanceV1)
+        audit_records(directory, files["jobs.jsonl"], AnthropicBatchJobProvenanceV1)
     ) as jobs:
         job = next(jobs, None)
         if (
@@ -302,7 +290,7 @@ def _anthropic_members(
             raise IntegrityError("Anthropic rubric audit job differs from the original")
     operation_file = files["operations.jsonl"]
     with closing(
-        _audit_records(directory, operation_file, AnthropicBatchOperationProvenanceV1)
+        audit_records(directory, operation_file, AnthropicBatchOperationProvenanceV1)
     ) as operations:
         operation = next(operations, None)
         if (
@@ -319,7 +307,7 @@ def _anthropic_members(
 
     receipts = results = 0
     with closing(
-        _audit_records(
+        audit_records(
             directory, files["members.jsonl"], AnthropicBatchMemberProvenanceV1
         )
     ) as links:
@@ -797,10 +785,14 @@ def write_batch_rubric_schedule(
                 isinstance(manifest, ExecutableRunManifestV13)
                 and manifest.ordinary_partition is not None
             )
-            if include_retries and not openai_waves:
+            anthropic_waves = (
+                isinstance(manifest, ExecutableRunManifestV14)
+                and manifest.ordinary_partition is not None
+            )
+            if include_retries and not (openai_waves or anthropic_waves):
                 raise LifecycleError(
                     "unsupported_capability",
-                    "including retries requires ordinary OpenAI rubric Batch waves",
+                    "including retries requires ordinary OpenAI or Anthropic rubric Batch waves",
                 )
             wave_cut = None
             receipt_sha256 = None
@@ -832,7 +824,7 @@ def write_batch_rubric_schedule(
                     require_settled=require_settled,
                     scratch_directory=scratch_directory,
                 )
-            elif isinstance(manifest, ExecutableRunManifestV13) and openai_waves:
+            elif openai_waves or anthropic_waves:
                 audit = export_batch_audit(
                     run_id,
                     root,
@@ -841,11 +833,28 @@ def write_batch_rubric_schedule(
                     _expected_manifest_sha256=audit_manifest_sha256,
                     _inspection=repository,
                 )
-                if not isinstance(audit, BatchAuditReportV2):
+                if isinstance(manifest, ExecutableRunManifestV13) and isinstance(
+                    audit, BatchAuditReportV2
+                ):
+                    wave_cut = inspect_openai_wave_cut(
+                        repository, directory, manifest, audit
+                    )
+                elif isinstance(manifest, ExecutableRunManifestV14) and isinstance(
+                    audit, BatchAuditReportV3
+                ):
+                    from judgmentllm.execution.anthropic_wave_audit import (
+                        inspect_anthropic_wave_cut,
+                    )
+
+                    wave_cut = inspect_anthropic_wave_cut(
+                        repository,
+                        directory,
+                        manifest,
+                        audit,
+                        scratch_directory=scratch_directory,
+                    )
+                else:
                     raise IntegrityError("rubric Batch audit differs from its provider")
-                wave_cut = inspect_openai_wave_cut(
-                    repository, directory, manifest, audit
-                )
                 kind, disposition = wave_cut
                 if (kind == "combined") != include_retries:
                     raise LifecycleError(
@@ -905,7 +914,7 @@ def write_batch_rubric_schedule(
             cut = audit.manifest.cut
             files = {file.name: file for file in audit.manifest.files}
             member_file = files["members.jsonl"]
-            if not openai_waves and (
+            if wave_cut is None and (
                 files["jobs.jsonl"].rows != manifest.batch_shard_count
                 or member_file.rows != manifest.batch_member_count
             ):
@@ -918,7 +927,7 @@ def write_batch_rubric_schedule(
             with ExitStack() as reading:
                 if isinstance(manifest, ExecutableRunManifestV16):
                     members = _gemini_planned_members(repository, directory, manifest)
-                elif openai_waves:
+                elif wave_cut is not None:
                     members = (
                         member
                         for _, group in iter_verified_batch_shards(
@@ -955,7 +964,7 @@ def write_batch_rubric_schedule(
                 else:
                     records = reading.enter_context(
                         closing(
-                            _audit_records(
+                            audit_records(
                                 directory, member_file, BatchMemberProvenanceV1
                             )
                         )
@@ -997,7 +1006,8 @@ def write_batch_rubric_schedule(
                     disposition=wave_cut[1],
                 )
             )
-            if wave_cut is not None and isinstance(audit, BatchAuditReportV2)
+            if wave_cut is not None
+            and isinstance(audit, BatchAuditReportV2 | BatchAuditReportV3)
             else BatchRubricScheduleV1.model_validate(
                 dict(
                     report_fields,
