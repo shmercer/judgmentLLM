@@ -51,6 +51,7 @@ from judgmentllm.execution.anthropic_batch import (
     _dispatch_ordinary_retry,
     _fixture_create,
     _has_other_carrier,
+    _inspect_retry_authorization,
     _ordinary_retry_plan,
     _ordinary_sender,
     _project_retry_create,
@@ -391,7 +392,11 @@ def _read_jobs(
 
 
 def retry_create_receipts(
-    repository: Repository, manifest: ExecutableRunManifestV14, seal: str
+    repository: Repository,
+    manifest: ExecutableRunManifestV14,
+    seal: str,
+    *,
+    projected_only: bool = False,
 ) -> tuple[AnthropicBatchCreateReceiptV1, ...]:
     plan = _ordinary_retry_plan(repository, manifest)
     if plan is None:
@@ -411,7 +416,9 @@ def retry_create_receipts(
     return tuple(
         create.receipt
         for create in creates
-        if create is not None and create.receipt is not None
+        if create is not None
+        and create.receipt is not None
+        and (not projected_only or create.projected)
     )
 
 
@@ -969,6 +976,20 @@ async def _retry(
         session.run_id,
         session.manifest_sha256,
     )
+    scheduled = session.budget.scheduled
+    plan = None
+    if session.budget.advances_retry_jobs:
+        plan = _ordinary_retry_plan(repository, manifest)
+        if plan is None or len(plan.shards) < 2:
+            raise LifecycleError(
+                "validation",
+                "Retry wait requires a registered multi-job retry selection",
+            )
+        if plan.command != command:
+            raise LifecycleError(
+                "validation",
+                "Anthropic Batch retry slot already belongs to a different retry command",
+            )
     account = _account(repository, run_id)
     if account is None:
         raise LifecycleError(
@@ -983,8 +1004,14 @@ async def _retry(
     adapter, _, _ = _authenticate_wave(session, manifest, jobs[0], account)
     session.use_adapter(adapter)
 
-    def require_originals() -> tuple[AnthropicBatchCreateIdentityV1, ...]:
-        require_wave_run_open(repository, run_id, seal)
+    def require_originals(
+        *, settled_retry: bool = False
+    ) -> tuple[AnthropicBatchCreateIdentityV1, ...]:
+        run = repository.get_run(run_id)
+        if not (settled_retry and run.state == "completed"):
+            require_wave_run_open(repository, run_id, seal)
+        elif run.manifest_sha256 != seal or _study_stopped(repository, run_id):
+            raise IntegrityError("Anthropic Batch retry scope changed after completion")
         if _account(repository, run_id) != account:
             raise IntegrityError(
                 "Anthropic Batch retry account changed under ownership"
@@ -1018,7 +1045,58 @@ async def _retry(
             _release_job(session, shard, members, receipt, attempt_number=2) is not None
         )
 
-    return await _dispatch_ordinary_retry(
+    if plan is not None:
+        assert scheduled is not None
+        creates = _read_retry_creates(repository, plan, account, scope, adapter, seal)
+        all_projected = all(
+            create is not None and create.projected for create in creates
+        )
+        if require_originals(settled_retry=all_projected) != plan.originals:
+            raise IntegrityError("Anthropic Batch originals changed under ownership")
+        receipts = {
+            job.receipt.instance_id: _digest(job.receipt)
+            for job in jobs
+            if job.receipt is not None
+        }
+        accepted: list[AnthropicBatchCreateReceiptV1] = []
+        for create in creates:
+            if create is None:
+                break
+            if create.receipt is None:
+                return BoundBatchOutcome("partial")
+            _project_retry_create(session, create)
+            receipt = create.receipt
+            accepted.append(receipt)
+            receipts[receipt.instance_id] = _digest(receipt)
+        wait_scope = CollectWaitScope(seal, receipts)
+        if scheduled.scope is not None and scheduled.scope != wait_scope:
+            raise IntegrityError(
+                "Anthropic Batch accepted retry scope changed during wait"
+            )
+        scheduled.scope = wait_scope
+        outcome = await session.wait_collect(spec, False)
+        if outcome != "ok" or scheduled.interrupted:
+            return BoundBatchOutcome(
+                "partial" if outcome == "ok" else outcome,
+                session.selection_pending,
+                session.collection_budget_unfit,
+            )
+        if not all(
+            require_previous(shard, receipt)
+            for shard, receipt in zip(
+                plan.shards[: len(accepted)], accepted, strict=True
+            )
+        ):
+            return BoundBatchOutcome("partial")
+        if len(accepted) == len(plan.shards):
+            _inspect_retry_authorization(session, manifest, command, scratch, plan)
+            session.budget.read_ready()
+            return BoundBatchOutcome("ok")
+        if scheduled.local_progress:
+            scheduled.pending = True
+            return BoundBatchOutcome("partial")
+
+    result = await _dispatch_ordinary_retry(
         session,
         manifest,
         scope,
@@ -1028,7 +1106,19 @@ async def _retry(
         spec,
         require_originals=require_originals,
         require_previous=require_previous,
+        saved_plan=plan,
     )
+    if plan is not None:
+        assert scheduled is not None and scheduled.scope is not None
+        receipt = result.create_receipt
+        if receipt is not None and receipt.instance_id not in scheduled.scope.receipts:
+            scheduled.scope = CollectWaitScope(
+                seal,
+                {**scheduled.scope.receipts, receipt.instance_id: _digest(receipt)},
+            )
+            scheduled.pending = scheduled.local_progress = True
+        return BoundBatchOutcome("partial")
+    return result
 
 
 async def _drive(
@@ -1246,20 +1336,27 @@ async def control_original_waves(
             raise IntegrityError(
                 "Anthropic original Batch seal changed under ownership"
             )
+        retry_result = None
         try:
             if action == "stop":
                 session.stop(remote=False)
                 return BoundBatchOutcome("ok")
             if action == "retry":
                 assert retry is not None and retry_scratch is not None
-                return await _retry(
+                retry_result = await _retry(
                     session, manifest, retry, retry_scratch, spec, scope
                 )
-            outcome = await _drive(
-                session, manifest, action=action, spec=spec, limits=limits
-            )
-            if outcome == "ok" and action in ("wait", "resume", "collect"):
-                session.finish()
+                if not budget.advances_retry_jobs:
+                    return retry_result
+                outcome = retry_result.outcome
+                if outcome == "ok":
+                    session.finish()
+            else:
+                outcome = await _drive(
+                    session, manifest, action=action, spec=spec, limits=limits
+                )
+                if outcome == "ok" and action in ("wait", "resume", "collect"):
+                    session.finish()
         except asyncio.CancelledError as error:
             budget.latch_wait_cancellation(error)
             raise
@@ -1271,6 +1368,21 @@ async def control_original_waves(
             outcome = "partial"
         finally:
             await _close_fixture_adapter(session)
+        if budget.advances_retry_jobs:
+            assert outcome != "release_unverified"
+            result = BoundBatchOutcome(
+                outcome, session.selection_pending, session.collection_budget_unfit
+            )
+            try:
+                receipts = retry_create_receipts(
+                    session.repository,
+                    manifest,
+                    session.manifest_sha256,
+                    projected_only=True,
+                )
+            except BatchEvidenceWithheld:
+                return replace(result, outcome="partial")
+            return replace(result, create_receipt=receipts[-1] if receipts else None)
         collection_codes: tuple[str, ...] = ()
         if outcome == "release_unverified":
             outcome = "partial"

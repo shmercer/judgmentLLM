@@ -2183,9 +2183,47 @@ async def aretry_anthropic_batch(
     expected_create_proof_sha256: str | None = None,
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
+    wait_seconds: float | None = None,
     _fault: Fault | None = None,
 ) -> AnthropicBatchRetryStatusV1:
-    """Advance or reopen the explicit follow-up Messages Batch jobs on this run."""
+    """Submit a retry job or wait and advance a registered multi-job selection."""
+    entered = asyncio.get_running_loop().time()
+
+    async def retry_pass(
+        scheduled: CollectWaitPass | None, pass_options: BatchControlOptionsV1
+    ) -> AnthropicBatchRetryStatusV1:
+        return await _retry_anthropic_batch_pass(
+            run_id,
+            store,
+            bundle_id,
+            retry_id,
+            request_uids,
+            expected_create_proof_sha256,
+            spec,
+            pass_options,
+            _fault,
+            scheduled,
+        )
+
+    if wait_seconds is None:
+        return await retry_pass(None, options or BatchControlOptionsV1())
+    return await _schedule_batch_wait(
+        retry_pass, wait_seconds, entered=entered, options=options, advance_retry=True
+    )
+
+
+async def _retry_anthropic_batch_pass(
+    run_id: str | Path,
+    store: str | Path,
+    bundle_id: str,
+    retry_id: str,
+    request_uids: Sequence[str] | None,
+    expected_create_proof_sha256: str | None,
+    spec: RunSpecification | None,
+    options: BatchControlOptionsV1,
+    fault: Fault | None,
+    scheduled: CollectWaitPass | None,
+) -> AnthropicBatchRetryStatusV1:
     from judgmentllm.execution._anthropic_original_waves import control_original_waves
     from judgmentllm.execution.anthropic_batch import (
         control_ordinary_batch,
@@ -2217,8 +2255,15 @@ async def aretry_anthropic_batch(
                 "unsupported_capability",
                 "Retry requires an ordinary Anthropic Messages Batch",
             )
+        if scheduled is not None and manifest.ordinary_partition is None:
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry wait requires ordinary Anthropic Messages Batch waves",
+            )
     with _errors(identifier, root):
-        budget = InvocationBudget(options or BatchControlOptionsV1())
+        budget = InvocationBudget(options, waiting=scheduled is not None)
+        if scheduled is not None:
+            budget.schedule_pass(scheduled)
         spec = _checked_spec(spec) if spec is not None else None
         if manifest.ordinary_partition is not None:
             result = await control_original_waves(
@@ -2229,7 +2274,7 @@ async def aretry_anthropic_batch(
                 budget,
                 spec=spec,
                 limits=None,
-                fault=_fault,
+                fault=fault,
                 unsupported=False,
                 retry=retry,
                 retry_scratch=scratch,
@@ -2243,7 +2288,7 @@ async def aretry_anthropic_batch(
                 scope=scope,
                 spec=spec,
                 unsupported_controls=False,
-                fault=_fault,
+                fault=fault,
                 expected_create_proof_sha256=expected_create_proof_sha256,
                 retry=retry,
                 retry_scratch=scratch,
@@ -2307,6 +2352,7 @@ def retry_anthropic_batch(
     expected_create_proof_sha256: str | None = None,
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
+    wait_seconds: float | None = None,
 ) -> AnthropicBatchRetryStatusV1:
     _no_event_loop("retry_anthropic_batch")
     return asyncio.run(
@@ -2319,6 +2365,7 @@ def retry_anthropic_batch(
             expected_create_proof_sha256=expected_create_proof_sha256,
             spec=spec,
             options=options,
+            wait_seconds=wait_seconds,
         )
     )
 

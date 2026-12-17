@@ -2065,8 +2065,8 @@ Use ordinary `batch collect --wait` for receipt recovery and collection.
 For a single-job pilot run, the proof remains the original job's own
 digest, which can also be supplied on collection.
 
-Exit 0 means all selected requests have an accepted retry job. Exit 3
-means dispatch is partial. For a partitioned retry, `data.retry_shard_ids`
+Without `--wait-seconds`, exit 0 means all selected requests have an
+accepted retry job. Exit 3 means dispatch is partial. For a partitioned retry, `data.retry_shard_ids`
 lists all planned jobs in order. `data.retry_shard_id` always identifies
 the first retry job. `data.create_receipt` can include the current or most
 recent verified receipt. A named provenance bundle provides each job's
@@ -2078,11 +2078,22 @@ can return exit 3 while later jobs await dispatch. Repeat the exact retry
 command with the same original bundle, retry ID and selection to recover
 a retained acknowledgment or to submit the next job after its predecessor
 settles. An unresolved acknowledgment holds the slot without another POST.
+
+For a registered multi-job retry, add `--wait-seconds` to the exact
+command used to register it. Reuse the bundle, retry ID, UID selection
+and original create proof option if supplied. The overall wait accepts
+positive values up to 86,400 seconds. Exit 0 means all selected jobs have
+verified terminal collection. Exit 3 can include a receipt for the last
+accepted job while its results remain pending. A fresh process can repeat
+the same wait. Single-job retries and new selections use the ordinary
+retry command. Check `--capabilities` for
+`anthropic-messages-wave-retry-wait-v1`.
+
 Open `results provenance --bundle-id BUNDLE` to read the original cut, or
 publish a new bundle for the cumulative attempts. After collection, repeat
 the retry command to read refreshed counts. The Python entry points are
 `inspect_anthropic_batch_retry`, `retry_anthropic_batch` and
-`aretry_anthropic_batch`.
+`aretry_anthropic_batch`. Both retry functions accept `wait_seconds`.
 [Messages Batch retry contract](native-batch.md#explicit-retry-of-ordinary-messages-batch-expirations)
 
 ## Settled direct rubric Batch audit

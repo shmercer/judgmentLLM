@@ -1394,6 +1394,18 @@ has a verified terminal result stream and EOF. Ordinary collection can
 recover and collect the accepted jobs. Only the explicit retry command
 can dispatch another retry job.
 
+For an already registered multi-job selection, repeat the exact
+`batch retry` command with `--wait-seconds`. Each bounded pass reopens the
+selection with the original account and releases run ownership between
+passes. Before sending, the executor checks the original named audit and
+reverifies terminal counts, committed member evidence and collector-owned
+EOF for every predecessor. It checks the remaining deadline at the create
+forward boundary. A retained acceptance can be projected after
+interruption. If acceptance cannot be established, the wait leaves the
+operation unresolved and retains its capacity slot. Acceptance of all
+jobs can still return partial while results are pending. Successful wait
+completion requires verified terminal collection of the entire selection.
+
 After collection, a new V3 audit retains both attempts, and a named
 original audit retains its earlier results and usage. The comparative
 crosswalk links both attempts to the original occurrence and order.

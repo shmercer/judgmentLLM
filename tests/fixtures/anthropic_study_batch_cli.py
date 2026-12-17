@@ -198,6 +198,9 @@ def resolve_after_elapsed(
 
 
 async def advance_wait_clock(seconds: float) -> None:
+    if seconds == 0:
+        await asyncio.sleep(0)
+        return
     loop = asyncio.get_running_loop()
     previous = loop.time
     assert 0 < seconds <= 30
