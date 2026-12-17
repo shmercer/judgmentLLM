@@ -6,13 +6,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, NoReturn, TextIO, cast
 
 if TYPE_CHECKING:
     from typing import TypeGuard
@@ -51,9 +52,15 @@ def bootstrap_venv(path: Path, env: Mapping[str, str]) -> None:
         )
 
 
-def install(manifest_path: str | Path, destination: str | Path) -> None:
-    if sys.platform != "linux":
-        fail("Linux is required")
+def install(
+    manifest_path: str | Path, destination: str | Path, *, platform: str = "linux"
+) -> None:
+    windows = platform == "win32"
+    if sys.platform != platform:
+        fail("Windows is required" if windows else "Linux is required")
+    scripts = "Scripts" if windows else "bin"
+    python_name = "python.exe" if windows else "python"
+    console_name = "judgmentllm.exe" if windows else "judgmentllm"
     if sys.version_info < (3, 11):  # noqa: UP036 - entry point must explain unsupported Python
         fail("Python 3.11 or newer is required")
     manifest_path = Path(manifest_path).resolve(strict=True)
@@ -95,6 +102,11 @@ def install(manifest_path: str | Path, destination: str | Path) -> None:
             if (
                 Path(name).name != name
                 or not name.endswith(".whl")
+                # Keep Windows device names, drive paths and NTFS streams out of the copy.
+                or (
+                    windows
+                    and not re.fullmatch(r"[A-Za-z0-9_]+-[A-Za-z0-9_.+-]+\.whl", name)
+                )
                 or not isinstance(expected, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", expected)
             ):
@@ -118,13 +130,26 @@ def install(manifest_path: str | Path, destination: str | Path) -> None:
             fail(f"missing wheels beside the manifest: {', '.join(sorted(missing))}")
         # Bootstrap and all child processes receive a minimal environment.
         env = {
-            "PATH": "/usr/bin:/bin",
             "HOME": temporary,
-            "PIP_CONFIG_FILE": "/dev/null",
+            "PIP_CONFIG_FILE": os.devnull,
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
             "PIP_NO_INDEX": "1",
             "PYTHONNOUSERSITE": "1",
         }
+        if windows:
+            system_root = os.environ.get("SystemRoot")
+            if not system_root:
+                fail(
+                    "Windows SystemRoot is required to start the isolated Python processes"
+                )
+            env.update(
+                SystemRoot=system_root,
+                TEMP=temporary,
+                TMP=temporary,
+                USERPROFILE=temporary,
+            )
+        else:
+            env["PATH"] = "/usr/bin:/bin"
         install_args = [
             "-I",
             "-m",
@@ -139,7 +164,7 @@ def install(manifest_path: str | Path, destination: str | Path) -> None:
         bootstrap_venv(preflight, env)
         check = subprocess.run(
             [
-                str(preflight / "bin" / "python"),
+                str(preflight / scripts / python_name),
                 *install_args,
                 "--dry-run",
                 "--ignore-installed",
@@ -159,8 +184,8 @@ def install(manifest_path: str | Path, destination: str | Path) -> None:
         dest.mkdir(mode=0o700)
         try:
             bootstrap_venv(dest, env)
-            python = dest / "bin" / "python"
-            console = dest / "bin" / "judgmentllm"
+            python = dest / scripts / python_name
+            console = dest / scripts / console_name
             subprocess.run(
                 [str(python), *install_args, *copies],
                 check=True,
@@ -204,11 +229,26 @@ def install(manifest_path: str | Path, destination: str | Path) -> None:
             raise ValueError(
                 f"{exc}. Installation is incomplete; inspect {dest} and remove it only if safe, or choose a new destination"
             ) from exc
-    print(f"Installed and verified: {console}")
+    report_installation(str(console), windows=windows)
+
+
+def display_text(message: str, stream: TextIO) -> str:
+    encoding = stream.encoding or "ascii"
+    return message.encode(encoding, errors="backslashreplace").decode(encoding)
+
+
+def report_installation(console: str, *, windows: bool) -> None:
+    display_path = display_text(console, sys.stdout) if windows else console
+    r_path = json.dumps(console, ensure_ascii=not windows)
+    if windows:
+        # R string literals need one Unicode escape per code point, including
+        # supplementary characters. JSON's ASCII mode uses UTF-16 surrogate pairs.
+        r_path = re.sub(
+            r"[^\x00-\x7f]", lambda match: f"\\U{ord(match[0]):08x}", r_path
+        )
+    print(f"Installed and verified: {display_path}")
     print("In the R session, select this executable for both packages:")
-    print(
-        f"Sys.setenv(RUBRICLLM_BACKEND = {json.dumps(str(console))}, PAIRWISELLM_BACKEND = {json.dumps(str(console))})"
-    )
+    print(f"Sys.setenv(RUBRICLLM_BACKEND = {r_path}, PAIRWISELLM_BACKEND = {r_path})")
     print("Then run rubricLLM::check_setup() and pairwiseLLM::check_setup().")
 
 
@@ -217,8 +257,8 @@ class _Arguments(argparse.Namespace):
     destination: Path
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(platform: str = "linux", description: str | None = __doc__) -> int:
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
         "manifest", type=Path, help="path to the trusted local verification manifest"
     )
@@ -227,9 +267,12 @@ def main() -> int:
     )
     args = parser.parse_args(namespace=_Arguments())
     try:
-        install(args.manifest, args.destination)
+        install(args.manifest, args.destination, platform=platform)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
-        print(f"Installation failed: {exc}", file=sys.stderr)
+        message = f"Installation failed: {exc}"
+        if platform == "win32":
+            message = display_text(message, sys.stderr)
+        print(message, file=sys.stderr)
         return 1
     return 0
 
