@@ -88,6 +88,7 @@ from judgmentllm.providers.openai_batch_response import (
 from judgmentllm.providers.protocol import ProviderResponse
 
 _ORIGINAL_OUTPUT_REPLAY_EXTRA_SECONDS = 30
+_ORIGINAL_OUTPUT_COLLECT_ONLY_REPLAY_EXTRA_SECONDS = 60
 
 _TERMINAL_ERRORS = frozenset(
     {
@@ -1624,11 +1625,16 @@ class OpenAIBatchSession(BatchSession):
         )
         if extend_replay_deadline:
             assert scheduled is not None
-            # Full prefix replay starts at byte zero. Give this already admitted
-            # file another bounded interval within the caller's overall wait.
+            # Only collect-only scheduled waits opt into the larger allowance.
+            # They are scheduled by an explicit overall wait and cannot dispatch.
+            extra_seconds = (
+                _ORIGINAL_OUTPUT_REPLAY_EXTRA_SECONDS
+                if scheduled.advance_waves
+                else _ORIGINAL_OUTPUT_COLLECT_ONLY_REPLAY_EXTRA_SECONDS
+            )
             self.budget.deadline = min(
                 scheduled.deadline,
-                pass_deadline + _ORIGINAL_OUTPUT_REPLAY_EXTRA_SECONDS,
+                pass_deadline + extra_seconds,
             )
         try:
             binding_id = bytes_digest(canonical_bytes(binding))

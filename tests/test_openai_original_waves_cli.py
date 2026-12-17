@@ -1163,7 +1163,86 @@ def test_installed_extended_wait_recovers_slow_result_prefix(
     )
 
 
-def test_installed_slow_replay_keeps_ready_source_rotation(tmp_path: Path) -> None:
+def test_installed_collect_only_finishes_output_replay_after_sixty_seconds(
+    tmp_path: Path,
+) -> None:
+    selection, service, prepared = prepare(
+        tmp_path,
+        requests=5,
+        expected_jobs=2,
+        reduced_jobs=False,
+        job_options=("--max-job-requests", "4"),
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    submitted = invoke("submit", *selection, exit_code=3)
+    with service.connect() as db:
+        db.execute(
+            "UPDATE jobs SET body=json_set(body, '$.error_file_id', NULL) WHERE id='batch_1'"
+        )
+    wait = ("collect", *selection, "--wait")
+    first = invoke(*wait, "--max-result-rows", "3", exit_code=3)
+    assert first["batch"]["missing_members"] == 2
+
+    body, _ = service.file("file-output_1")
+    prefix_size = sum(len(row) for row in body.splitlines(keepends=True)[:3])
+    seconds_per_byte = 63 / prefix_size
+    assert 63 < len(body) * seconds_per_byte < 90
+    service.set("fragment_bytes", 64)
+    service.set("content_seconds_per_byte", seconds_per_byte)
+
+    before = service.events()
+    invoke(*wait, "--wait-seconds", "90", key="synthetic-replacement-key", exit_code=2)
+    assert service.events() == before
+    unfit = invoke(*wait, "--wait-seconds", "90", "--max-io-steps", "40", exit_code=3)
+    assert "collection_budget_unfit" in unfit["collection"]["codes"]
+    assert ("GET", "/v1/files/file-output_1/content") not in service.events()[
+        len(before) :
+    ]
+    short = invoke(*wait, "--wait-seconds", "60", exit_code=3)
+    assert short["batch"]["missing_members"] == 2
+    assert posts(service) == POSTS
+
+    invoke(*wait, "--wait-seconds", "90", cut="after_openai_batch_cursor", exit_code=77)
+    traffic = service.events()
+    saved = invoke("status", *selection, key="")
+    assert service.events() == traffic
+    assert saved["batch"]["missing_members"] == 1
+    assert saved["collection"]["pending_sources"] == 1
+    assert saved["original_jobs"] == submitted["original_jobs"]
+
+    final = invoke(*wait, "--wait-seconds", "90", exit_code=3)
+    assert final["batch"]["missing_members"] == 1
+    assert final["collection"]["pending_sources"] == 0
+    assert final["original_jobs"] == submitted["original_jobs"]
+    assert final["source_manifest_sha256"] == prepared["source_manifest_sha256"]
+    assert posts(service) == POSTS
+    with ReadOnlyRepository(tmp_path / "store") as repository:
+        assert (
+            repository.connection.execute(
+                "SELECT count(*) FROM events WHERE run_id='001' "
+                "AND new_state LIKE 'openai-collector-eof-v1:%'"
+            ).fetchone()[0]
+            == 1
+        )
+    audit = named_audit(tmp_path, selection)
+    assert audit["manifest"]["cut"]["member_receipt_count"] == 4
+    members = records(companion(audit, "members.jsonl"))
+    assert len({member["preparation"]["attempt_id"] for member in members}) == 5
+    assert sum(len(member["result_ids"]) for member in members) == 8
+    assert (
+        sum(
+            member["evidence"]["usage"]["total_tokens"]
+            for member in members
+            if member["evidence"]
+        )
+        == 120
+    )
+
+
+@pytest.mark.parametrize("advance_waves", [False, True], ids=["collect", "advance"])
+def test_installed_slow_replay_keeps_ready_source_rotation(
+    tmp_path: Path, advance_waves: bool
+) -> None:
     selection, service, _ = prepare(
         tmp_path,
         expected_jobs=1,
@@ -1180,19 +1259,23 @@ def test_installed_slow_replay_keeps_ready_source_rotation(tmp_path: Path) -> No
 
     body, _ = service.file("file-output_1")
     prefix_size = sum(len(row) for row in body.splitlines(keepends=True)[:2])
-    seconds_per_byte = 90 / prefix_size
+    seconds_per_byte = 110 / prefix_size
     service.set("fragment_bytes", 64)
     service.set("content_seconds_per_byte", seconds_per_byte)
     with service.connect() as db:
         db.execute("DELETE FROM reads")
     before = len(service.events())
-    slow = invoke("collect", *selection, "--wait", "--wait-seconds", "120", exit_code=3)
+    advance = ("--advance-waves",) if advance_waves else ()
+    slow = invoke(
+        "collect", *selection, "--wait", "--wait-seconds", "120", *advance, exit_code=3
+    )
     assert slow["batch"]["missing_members"] == 1
     with service.connect() as db:
         transferred = db.execute(
             "SELECT sum(byte_count) FROM reads WHERE file='file-output_1'"
         ).fetchone()[0]
-    assert 60 <= transferred * seconds_per_byte < 60 + 64 * seconds_per_byte
+    cap = 60 if advance_waves else 90
+    assert cap <= transferred * seconds_per_byte < cap + 64 * seconds_per_byte
     assert (
         service.events()[before:].count(("GET", "/v1/files/file-output_1/content")) == 1
     )
