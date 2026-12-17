@@ -47,6 +47,11 @@ from judgmentllm.persistence.bulk import (
     event_high_water,
     publish_reservation,
 )
+from judgmentllm.persistence.decisions_account import (
+    OpenAIDecisionsAccountProofV1,
+    read_account_proof,
+    register_account_proof,
+)
 from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV3,
     DecisionsEvidenceReceiptV4,
@@ -875,6 +880,32 @@ class ExecutionSession:
         )
         self.checkpoint("after_submitting", work.prepared.request_uid)
         return permit if permit is not None else True
+
+    def bind_openai_decisions_account(
+        self, work: ExecutionWork, proof: OpenAIDecisionsAccountProofV1
+    ) -> OpenAIDecisionsAccountProofV1:
+        assert self.prepared is not None
+        wire = work.prepared
+        if (
+            not isinstance(wire, PreparedDecisionsRequestV2)
+            or self.prepared.manifest.schema_version != 9
+            or proof.manifest_sha256 != self.prepared.manifest_sha256
+            or proof.identity != wire.transport_commitment.identity
+            or proof.payload_sha256 != wire.payload_sha256
+        ):
+            raise IntegrityError(
+                "OpenAI Decisions credential proof differs from prepared work"
+            )
+        register_account_proof(
+            self.repository, self.prepared.store, proof, owner_token=self.token
+        )
+        committed = read_account_proof(
+            self.repository, self.prepared.store, self.run_id, work.submission_id
+        )
+        if committed is None or committed != proof:
+            raise IntegrityError("OpenAI Decisions credential proof did not commit")
+        self.checkpoint("after_decisions_account_commit", wire.request_uid)
+        return committed
 
     def acknowledge(
         self, work: ExecutionWork, acknowledgment: ProviderAcknowledgment

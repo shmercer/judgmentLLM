@@ -22,6 +22,11 @@ from judgmentllm.evidence.usage import (
 )
 from judgmentllm.output_commitments import ordered_json_bytes
 from judgmentllm.output_contracts import decode_assessment_output
+from judgmentllm.persistence.decisions_account import (
+    OPENAI_DECISIONS_URL,
+    OpenAIDecisionsAccountProofV1,
+    decisions_account_recorder,
+)
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -222,24 +227,49 @@ class OpenAIDecisionsAdapter:
         )
         adapter = self
 
+        def verify_request(request: Any, wire: PreparedDecisionsRequestV2) -> None:
+            if (
+                request.method != "POST"
+                or str(request.url) != OPENAI_DECISIONS_URL
+                or request.content != wire.payload
+                or request.headers.get("authorization") != f"Bearer {key}"
+                or "openai-organization" in request.headers
+                or "openai-project" in request.headers
+            ):
+                raise ProviderIntegrityError(
+                    "Decisions SDK forwarding differs from sealed request"
+                )
+
         class Guarded(http.AsyncBaseTransport):
             async def handle_async_request(self, request: Any) -> Any:
                 state = _ACTIVE.get()
-                if (
-                    state is None
-                    or state["invoked"]
-                    or request.method != "POST"
-                    or str(request.url) != "https://api.openai.com/v1/decisions"
-                    or request.content != state["wire"].payload
-                    or request.headers.get("authorization") != f"Bearer {key}"
-                ):
+                if state is None or state["forwarding"]:
                     raise ProviderIntegrityError(
                         "Decisions SDK forwarding differs from sealed request"
                     )
-                with scoring_forward(
-                    state["wire"],
-                    state["wire"].transport_commitment.identity.submission_id,
-                ):
+                wire = state["wire"]
+                verify_request(request, wire)
+                # Reserve the one SDK forward before waiting for the owned write.
+                state["forwarding"] = True
+                identity = wire.transport_commitment.identity
+                recorder = decisions_account_recorder.get()
+                if recorder is not None:
+                    seal, register = recorder
+                    proof = OpenAIDecisionsAccountProofV1.for_credential(
+                        key, seal, identity, wire.payload_sha256
+                    )
+                    try:
+                        committed = await register(proof)
+                        if not committed.matches_credential(key):
+                            raise ProviderIntegrityError(
+                                "OpenAI Decisions committed credential differs"
+                            )
+                        verify_request(request, wire)
+                    except Exception as error:
+                        # The SDK wraps exceptions from HTTP transports.
+                        state["account_error"] = error
+                        raise
+                with scoring_forward(wire, identity.submission_id):
                     state["invoked"] = True
                     adapter.actual_call_count += 1
                     response = await underlying.handle_async_request(request)
@@ -307,7 +337,12 @@ class OpenAIDecisionsAdapter:
         self.validate_credentials()
         self._invoked.append(submission_id)
         client = await self._execution_client()
-        state: dict[str, Any] = {"wire": wire, "invoked": False, "received": None}
+        state: dict[str, Any] = {
+            "wire": wire,
+            "forwarding": False,
+            "invoked": False,
+            "received": None,
+        }
         active = _ACTIVE.set(state)
         logging = _SDK_LOGGING.set(True)
         cancelled = False
@@ -319,6 +354,8 @@ class OpenAIDecisionsAdapter:
                 timeout=90,
             )
         except BaseException as error:
+            if state.get("account_error") is not None:
+                raise state["account_error"] from None
             if state["received"] is None or not 200 <= state["received"][0] < 300:
                 if isinstance(error, asyncio.CancelledError):
                     raise ProviderInvocationCancelled(
