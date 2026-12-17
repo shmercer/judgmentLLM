@@ -714,7 +714,7 @@ def prepare(
     originals = original if isinstance(original, tuple) else (original,)
     if partition is not None:
         max_members = min(max_members, partition.max_requests)
-        max_bytes = min(context.limits.max_input_bytes, partition.max_input_bytes)
+        max_bytes = partition.max_input_bytes
     wanted = {candidate.request_uid for candidate in selected}
     parents = {
         m.request_uid: m

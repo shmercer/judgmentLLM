@@ -291,7 +291,16 @@ def preseal_batches(
     shard_members: list[BatchMemberV1] = []
     limits = manifest.batch_context.limits
     target = ordinary_partition or targets
-    if (
+    if isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1):
+        # The wave seal supplies the create byte limit. Keep the original
+        # compiler context on every shard for reconstruction and recovery.
+        limits = limits.model_copy(
+            update={
+                "max_members": min(limits.max_members, ordinary_partition.max_requests),
+                "max_input_bytes": ordinary_partition.max_input_bytes,
+            }
+        )
+    elif (
         isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
         and ordinary_partition.envelope_version == 2
     ):
