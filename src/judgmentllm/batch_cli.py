@@ -874,9 +874,11 @@ def register_commands(app: typer.Typer) -> None:
         def run_control() -> BatchRunStatusV1:
             retry = retry_selection()
             controls: dict[str, int | float] = {
-                "deadline_seconds": deadline_seconds,
                 "poll_interval_seconds": poll_interval_seconds,
             }
+            deadline_source = ctx.get_parameter_source("deadline_seconds")
+            if deadline_source is not None and deadline_source.name != "DEFAULT":
+                controls["deadline_seconds"] = deadline_seconds
             row_source = ctx.get_parameter_source("max_result_rows")
             if row_source is not None and row_source.name != "DEFAULT":
                 controls["max_result_rows"] = max_result_rows

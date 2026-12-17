@@ -84,6 +84,7 @@ class Service:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self.advance_content_clock: Callable[[int], None] | None = None
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY,purpose TEXT,filename TEXT,body BLOB,declared INTEGER);
@@ -361,6 +362,8 @@ class Service:
                                     "INSERT INTO reads VALUES (?,?)",
                                     (file_id, len(chunk)),
                                 )
+                            if service.advance_content_clock is not None:
+                                service.advance_content_clock(len(chunk))
                             yield chunk
                         if service.get("eof_delay_file") == file_id:
                             await asyncio.sleep(service.get("eof_delay", 0))
@@ -638,8 +641,10 @@ def main() -> None:
                         )
                     )
                 comparative_read_only = service.get("comparative_read_only")
+                seconds_per_byte = service.get("content_seconds_per_byte")
                 if "--wait-seconds" in options and (
-                    comparative_read_only
+                    seconds_per_byte is not None
+                    or comparative_read_only
                     or os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT")
                     == "retry_wait_clock"
                 ):
@@ -655,6 +660,14 @@ def main() -> None:
                         nonlocal wait_time
                         service.record("SLEEP", str(seconds))
                         wait_time += seconds
+
+                    if seconds_per_byte is not None:
+
+                        def advance_content(byte_count: int) -> None:
+                            nonlocal wait_time
+                            wait_time += seconds_per_byte * byte_count
+
+                        service.advance_content_clock = advance_content
 
                     stack.enter_context(
                         patch.object(asyncio.BaseEventLoop, "time", wait_clock)

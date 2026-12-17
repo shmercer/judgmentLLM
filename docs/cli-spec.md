@@ -1341,9 +1341,12 @@ judgmentllm batch collect --run ID --store STORE --wait --wait-seconds 86400 --j
 `--wait-seconds` sets the overall wait, including preflight, collection and
 time between passes. It requires `batch collect --wait` and accepts positive
 values up to 86,400 seconds. Omitting it keeps the existing short wait.
-`--deadline-seconds` caps each pass and defaults to 30 seconds. Extended
-wait accepts pass deadlines up to 30 seconds. The native wait ceiling of 30
-polling rounds per pass stays in effect. Extended wait uses at most one round
+`--deadline-seconds` sets an explicit pass limit. Extended wait accepts
+explicit pass limits up to 30 seconds. The default is 30 seconds. With the
+default, a current ordinary OpenAI Responses original output file with a
+saved prefix can use up to 60 seconds in one pass within the overall wait.
+[OpenAI source replay](native-batch.md#ordinary-openai-responses-original-waves)
+The native wait ceiling of 30 polling rounds per pass stays in effect. Extended wait uses at most one round
 and collects at most one present source per pass. A round can poll multiple
 jobs in the initial verified scope. When that scope still has actionable
 work, the waiter releases ownership and idles for 30 seconds or the longer
