@@ -366,13 +366,19 @@ def test_installed_rubric_wave_schedule_checks_error_eof_with_incomplete_output(
     assert snapshot(store) == before and service.events() == traffic
 
 
-@pytest.mark.parametrize("change", ["metadata", "prefix"])
+@pytest.mark.parametrize("change", ["metadata", "prefix", "slow_prefix"])
 def test_installed_rubric_wave_schedule_classifies_named_source_conflicts(
     tmp_path: Path, change: str
 ) -> None:
-    selection, service, _ = prepare(tmp_path)
+    expanded = change == "slow_prefix"
+    selection, service, _ = prepare(
+        tmp_path,
+        expected_jobs=1 if expanded else 2,
+        reduced_jobs=not expanded,
+        job_options=("--max-job-requests", "3") if expanded else (),
+    )
     invoke = partial(cli, tmp_path, "batch", study=True)
-    invoke("submit", *selection, exit_code=3)
+    invoke("submit", *selection, exit_code=0 if expanded else 3)
     with service.connect() as db:
         db.execute(
             "UPDATE jobs SET body=json_set(body, '$.error_file_id', NULL) WHERE id='batch_1'"
@@ -390,8 +396,17 @@ def test_installed_rubric_wave_schedule_classifies_named_source_conflicts(
         )
         assert changed != body and len(changed) == len(body)
         service.file(file_id, body=changed)
-    failed = invoke("collect", *selection, "--wait", exit_code=1)
+    bounds = ()
+    if expanded:
+        service.set("fragment_bytes", 64)
+        service.set(
+            "content_seconds_per_byte", 36 / len(body.splitlines(keepends=True)[0])
+        )
+        bounds = ("--wait-seconds", "90")
+    failed = invoke("collect", *selection, "--wait", *bounds, exit_code=1)
     assert "source_conflict" in failed["collection"]["codes"]
+    if expanded:
+        assert posts(service) == POSTS
     later = named_audit(tmp_path, selection)
     assert (
         later["manifest"]["cut"]["fact_high_water_mark"]
@@ -1055,6 +1070,138 @@ def test_installed_original_job_above_pilot(tmp_path: Path, comparative: bool) -
     if not comparative:
         schedule = wave_schedule(tmp_path, selection, audit, "--require-settled")
         assert schedule["data"]["disposition"] == "settled"
+
+
+@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+def test_installed_extended_wait_recovers_slow_result_prefix(
+    tmp_path: Path, comparative: bool
+) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        comparative=comparative,
+        expected_jobs=1,
+        reduced_jobs=False,
+        job_options=("--max-job-requests", "3"),
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    submitted = invoke("submit", *selection)
+    with service.connect() as db:
+        db.execute(
+            "UPDATE jobs SET body=json_set(body, '$.error_file_id', NULL) WHERE id='batch_1'"
+        )
+    before = service.events()
+    invoke(
+        "collect",
+        *selection,
+        "--wait",
+        "--wait-seconds",
+        "90",
+        key="synthetic-replacement-key",
+        exit_code=2,
+    )
+    assert service.events() == before
+    partial_status = invoke(
+        "collect", *selection, "--wait", "--max-result-rows", "2", exit_code=3
+    )
+    assert partial_status["batch"]["missing_members"] == 1
+    earlier = named_audit(tmp_path, selection)
+    assert earlier["manifest"]["cut"]["member_receipt_count"] == 2
+
+    body, _ = service.file("file-output_1")
+    prefix_size = sum(len(row) for row in body.splitlines(keepends=True)[:2])
+    seconds_per_byte = 36 / prefix_size
+    assert 36 < len(body) * seconds_per_byte < 60
+    service.set("fragment_bytes", 64)
+    service.set("content_seconds_per_byte", seconds_per_byte)
+
+    def downloaded() -> int:
+        with service.connect() as db:
+            return db.execute(
+                "SELECT coalesce(sum(byte_count), 0) FROM reads WHERE file='file-output_1'"
+            ).fetchone()[0]
+
+    # Both an explicit pass limit and a shorter overall wait still stop replay.
+    for bounds in (
+        ("--wait-seconds", "34"),
+        ("--wait-seconds", "90", "--deadline-seconds", "30"),
+    ):
+        before = downloaded()
+        stopped = invoke("collect", *selection, "--wait", *bounds, exit_code=3)
+        assert stopped["batch"]["missing_members"] == 1
+        assert 0 < downloaded() - before < prefix_size
+        assert posts(service) == POSTS
+
+    before = downloaded()
+    advance = ("--advance-waves",) if comparative else ()
+    final = invoke("collect", *selection, "--wait", "--wait-seconds", "90", *advance)
+    assert downloaded() - before == len(body)
+    assert final["batch"]["missing_members"] == 0
+    assert (
+        final["original_jobs"][0]["acceptance"]
+        == submitted["original_jobs"][0]["acceptance"]
+    )
+    assert posts(service) == POSTS
+
+    audit = named_audit(tmp_path, selection)
+    members = records(companion(audit, "members.jsonl"))
+    assert len({member["preparation"]["attempt_id"] for member in members}) == 3
+    assert sum(len(member["result_ids"]) for member in members) == (
+        3 if comparative else 6
+    )
+    assert [member["evidence"]["usage"]["total_tokens"] for member in members] == [
+        30,
+        30,
+        30,
+    ]
+    assert earlier == cli(
+        tmp_path,
+        "results",
+        "provenance",
+        *selection,
+        "--bundle-id",
+        earlier["manifest"]["bundle_id"],
+    )
+
+
+def test_installed_slow_replay_keeps_ready_source_rotation(tmp_path: Path) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        expected_jobs=1,
+        reduced_jobs=False,
+        job_options=("--max-job-requests", "3"),
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection)
+    invoke("collect", *selection, "--wait", "--max-result-rows", "2", exit_code=3)
+    # Leave the independent error source ready, then rotate back to output.
+    service.set("stall_content", "file-error_1")
+    invoke("collect", *selection, "--wait", exit_code=3)
+    service.set("stall_content", None)
+
+    body, _ = service.file("file-output_1")
+    prefix_size = sum(len(row) for row in body.splitlines(keepends=True)[:2])
+    seconds_per_byte = 90 / prefix_size
+    service.set("fragment_bytes", 64)
+    service.set("content_seconds_per_byte", seconds_per_byte)
+    with service.connect() as db:
+        db.execute("DELETE FROM reads")
+    before = len(service.events())
+    slow = invoke("collect", *selection, "--wait", "--wait-seconds", "120", exit_code=3)
+    assert slow["batch"]["missing_members"] == 1
+    with service.connect() as db:
+        transferred = db.execute(
+            "SELECT sum(byte_count) FROM reads WHERE file='file-output_1'"
+        ).fetchone()[0]
+    assert 60 <= transferred * seconds_per_byte < 60 + 64 * seconds_per_byte
+    assert (
+        service.events()[before:].count(("GET", "/v1/files/file-output_1/content")) == 1
+    )
+
+    before = len(service.events())
+    invoke("collect", *selection, "--wait", "--wait-seconds", "1", exit_code=3)
+    assert ("GET", "/v1/files/file-error_1/content") in service.events()[before:]
+    assert ("GET", "/v1/files/file-output_1/content") not in service.events()[before:]
+    assert posts(service) == POSTS
 
 
 def test_installed_upload_above_old_input_limit(tmp_path: Path) -> None:
