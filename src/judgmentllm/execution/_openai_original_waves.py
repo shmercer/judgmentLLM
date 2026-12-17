@@ -24,6 +24,7 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     OpenAIBatchShardV1,
+    OpenAIOrdinaryPartitionV1,
     OpenAIOriginalJobV1,
     padded_input_tokens,
 )
@@ -57,6 +58,7 @@ from judgmentllm.execution.native_batch import (
 from judgmentllm.execution.openai_batch import (
     OpenAIBatchSession,
     extend_result_prefix,
+    original_source_read_steps,
     result_prefix,
     source_id,
 )
@@ -603,7 +605,7 @@ async def control_original_waves(
             )
         if limits is not None and action != "submit":
             raise LifecycleError("validation", "Batch submit limits require submit")
-        _require_control_bounds(budget)
+        _require_control_bounds(budget, manifest.ordinary_partition)
         if action != "stop":
             require_sdk()
         adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
@@ -770,13 +772,21 @@ async def _drive(
     return None
 
 
-def _require_control_bounds(budget: InvocationBudget) -> None:
+def _require_control_bounds(
+    budget: InvocationBudget, partition: OpenAIOrdinaryPartitionV1 | None = None
+) -> None:
     options = budget.options
+    max_steps, max_rows = 1024, 128
+    if partition is not None and partition.envelope_version == 2:
+        max_steps = max(
+            max_steps, original_source_read_steps(partition.source_bytes) + 128
+        )
+        max_rows = max(max_rows, partition.max_requests)
     if (
         options.deadline_seconds > 30
         or options.max_polls > 30
-        or options.max_io_steps > 1024
-        or options.max_result_rows > 128
+        or options.max_io_steps > max_steps
+        or options.max_result_rows > max_rows
     ):
         raise LifecycleError(
             "validation", "OpenAI original Batch control exceeds its bounds"

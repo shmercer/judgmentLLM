@@ -225,6 +225,11 @@ def source_done(repository: Repository, run_id: str, ready: OpenAIBatchReadyV1) 
     return ready.role in status.absent_roles
 
 
+def original_source_read_steps(size: int) -> int:
+    """Replay, unread content and EOF verification with 16 KiB transport fragments."""
+    return 66 + 4 * ceil(size / 16_384)
+
+
 class OpenAIBatchSession(BatchSession):
     adapter: OpenAIBatchAdapter  # pyright: ignore[reportIncompatibleVariableOverride]
     manifest: ExecutableRunManifestV13  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -1458,18 +1463,29 @@ class OpenAIBatchSession(BatchSession):
         assert self.prepared is not None
         members = list(members_for(self.prepared, ready.shard_id))
         by_key = {member.member_key: member for member in members}
-        if source_limit > OPENAI_ORDINARY_RETRY_SOURCE_BYTES and any(
-            member.parent_receipt_sha256 is not None for member in members
-        ):
-            source_limit = OPENAI_ORDINARY_RETRY_SOURCE_BYTES
-        expanded_original = source_limit > OPENAI_ORDINARY_RETRY_SOURCE_BYTES
-        compiled = {
-            member.member_key: reconstruct(self.prepared, self.adapter, member)[1]
-            for member in members
-        }
+        retry = any(member.parent_receipt_sha256 is not None for member in members)
+        if retry:
+            source_limit = min(source_limit, OPENAI_ORDINARY_RETRY_SOURCE_BYTES)
+        versioned_original = (
+            partition is not None and partition.envelope_version == 2 and not retry
+        )
+        if versioned_original:
+            source_limit = min(source_limit, len(members) * record_limit)
+        expanded_original = (
+            versioned_original or source_limit > OPENAI_ORDINARY_RETRY_SOURCE_BYTES
+        )
+        compiled = {}
+        for member in members:
+            if versioned_original:
+                self.budget.read_ready()
+            compiled[member.member_key] = reconstruct(
+                self.prepared, self.adapter, member
+            )[1]
         # Full receipts can finish interrupted normalization without the provider row.
         if self.manifest.capture == "full":
             for member in members:
+                if versioned_original:
+                    self.budget.read_ready()
                 prior = read_reference(
                     self.repository,
                     self.run_id,
@@ -1533,8 +1549,11 @@ class OpenAIBatchSession(BatchSession):
             return
         # Reserve replay, unread tail, real EOF and post-EOF metadata.
         # Expanded jobs budget for physical advances of a more fragmented stream.
-        read_block = 16_384 if expanded_original else 65_536
-        required = 66 + 4 * ceil(size / read_block)
+        required = (
+            original_source_read_steps(size)
+            if expanded_original
+            else 66 + 4 * ceil(size / 65_536)
+        )
         # The initial metadata is already charged; C bounds the final metadata.
         required_bytes = 2 * size + CONTROL_MAX_BYTES
         options = self.budget.options
@@ -1545,6 +1564,10 @@ class OpenAIBatchSession(BatchSession):
             and required + 128 > options.max_io_steps
         ):
             read_options = options.model_copy(update={"max_io_steps": required + 128})
+        if versioned_original and "max_result_rows" not in options.model_fields_set:
+            read_options = read_options.model_copy(
+                update={"max_result_rows": len(members)}
+            )
         # Measure the ceiling enforced by transport under the same read options.
         self.budget.options = read_options
         try:
@@ -1565,6 +1588,8 @@ class OpenAIBatchSession(BatchSession):
         position = received = 0
         prefix = result_prefix(source)
         target = cursor.position if cursor else 0
+        if versioned_original and target > len(members):
+            raise IntegrityError("OpenAI Batch cursor exceeds its original job")
         screening_id = RESULT_SCREEN_PREFIX + source
         screening = latest(
             self.repository,
@@ -1594,6 +1619,12 @@ class OpenAIBatchSession(BatchSession):
                     while True:
                         self.budget.read_ready()
                         while b"\n" in buffer or (eof and buffer):
+                            if versioned_original:
+                                self.budget.read_ready()
+                                if position >= len(members):
+                                    call.reason = "body_decode"
+                                    self.fail_source(source, "source_framing")
+                                    return
                             if (
                                 position >= target
                                 and self.budget.result_rows
@@ -1791,6 +1822,7 @@ class OpenAIBatchSession(BatchSession):
                             and self.budget.result_rows
                             >= self.budget.options.max_result_rows
                             and chunk
+                            and not (versioned_original and position == len(members))
                         ):
                             self.fail_source(source, "collection_partial", stalls=0)
                             return

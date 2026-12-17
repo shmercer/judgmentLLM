@@ -291,7 +291,17 @@ def preseal_batches(
     shard_members: list[BatchMemberV1] = []
     limits = manifest.batch_context.limits
     target = ordinary_partition or targets
-    if target is not None:
+    if (
+        isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
+        and ordinary_partition.envelope_version == 2
+    ):
+        limits = limits.model_copy(
+            update={
+                "max_members": ordinary_partition.max_requests,
+                "max_input_bytes": ordinary_partition.max_input_bytes,
+            }
+        )
+    elif target is not None:
         # The target changes the partition while the shard retains the
         # original compiler and transport context.
         limits = limits.model_copy(
@@ -685,6 +695,17 @@ def iter_verified_batch_shards(
         ) or shard.member_count > manifest.batch_context.limits.max_members:
             raise IntegrityError("Batch shard differs from preparation")
         if initial:
+            if isinstance(manifest, ExecutableRunManifestV13):
+                partition = manifest.ordinary_partition
+                if (
+                    partition is not None
+                    and partition.envelope_version == 2
+                    and (
+                        shard.member_count > partition.max_requests
+                        or shard.input.byte_length > partition.max_input_bytes
+                    )
+                ):
+                    raise IntegrityError("OpenAI Batch job exceeds its sealed envelope")
             if shard.shard_id != stable_id("native-batch-shard", run_id, ordinal) or (
                 shard.context != manifest.batch_context
             ):
