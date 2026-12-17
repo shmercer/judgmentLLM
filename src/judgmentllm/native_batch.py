@@ -7,11 +7,12 @@ import os
 import re
 import uuid
 from asyncio import sleep
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
+from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, Unpack
 
 from judgmentllm._batch_progress import BatchProgressReporter, preparation_progress
 from judgmentllm._lifecycle_store import discover_store
@@ -75,6 +76,7 @@ from judgmentllm.lifecycle import (
     _no_event_loop,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySelection
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
 from judgmentllm.persistence.ownership import ExecutorOwnership
@@ -109,6 +111,9 @@ if TYPE_CHECKING:
         StudyBatchFixtureAdmission,
     )
     from judgmentllm.execution._openai_batch_admission import StudyLimits
+    from judgmentllm.execution._openai_batch_retry_dispatch import (
+        OpenAIBatchRetryCommand,
+    )
     from judgmentllm.execution.anthropic_batch import BoundBatchOutcome
     from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
     from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
@@ -117,6 +122,7 @@ if TYPE_CHECKING:
 
 MAX_COLLECT_WAIT_SECONDS = 24 * 60 * 60
 _MIN_COLLECT_PASS_INTERVAL = 30
+_WaitStatus = TypeVar("_WaitStatus", bound=BatchRunStatusV1)
 
 
 def _admit_anthropic_fixture(context: AnthropicBatchContextV1) -> AnthropicBatchAdapter:
@@ -1980,13 +1986,56 @@ async def _wait_for_batch(
             study_seconds_remaining,
         )
 
+    first_pass_entry = entered if reporter is not None else None
+
+    async def collect_pass(
+        scheduled: CollectWaitPass, options: BatchControlOptionsV1
+    ) -> BatchRunStatusV1:
+        nonlocal run_id, first_pass_entry
+        kwargs["options"] = options
+        status = await _control(
+            "wait",
+            run_id,
+            scheduled=scheduled,
+            collection_entered=first_pass_entry,
+            **kwargs,
+        )
+        first_pass_entry = None
+        run_id = status.run_id
+        kwargs["store"] = status.artifacts["store"]
+        return status
+
+    return await _schedule_batch_wait(
+        collect_pass,
+        wait_seconds,
+        entered=entered,
+        options=kwargs.get("options"),
+        reporter=reporter,
+        advance_waves=advance_waves,
+        study_seconds_remaining=study_seconds_remaining,
+    )
+
+
+async def _schedule_batch_wait(
+    run_pass: Callable[
+        [CollectWaitPass, BatchControlOptionsV1], Awaitable[_WaitStatus]
+    ],
+    wait_seconds: float,
+    *,
+    entered: float,
+    options: BatchControlOptionsV1 | None,
+    reporter: BatchProgressReporter | None = None,
+    advance_waves: bool = False,
+    advance_retry: bool = False,
+    study_seconds_remaining: Callable[[datetime], float] | None = None,
+) -> _WaitStatus:
     loop = asyncio.get_running_loop()
     if not 0 < wait_seconds <= MAX_COLLECT_WAIT_SECONDS:
         raise LifecycleError(
             "validation",
-            "batch collect overall wait must be positive and at most 86400 seconds",
+            "Batch overall wait must be positive and at most 86400 seconds",
         )
-    options = kwargs.get("options") or BatchControlOptionsV1()
+    options = options or BatchControlOptionsV1()
     with _errors():
         options = BatchControlOptionsV1.model_validate_json(
             options.model_dump_json(exclude_unset=True)
@@ -2002,7 +2051,7 @@ async def _wait_for_batch(
             "a positive poll interval and at most 30 polling rounds per pass",
         )
     # Sleeping between passes keeps the run lock free between polling rounds.
-    kwargs["options"] = BatchControlOptionsV1.model_validate(
+    pass_options = BatchControlOptionsV1.model_validate(
         {**options.model_dump(exclude_unset=True), "max_polls": 1}
     )
     deadline = entered + wait_seconds
@@ -2010,17 +2059,14 @@ async def _wait_for_batch(
         reporter.deadline = deadline
     interval = max(_MIN_COLLECT_PASS_INTERVAL, options.poll_interval_seconds)
     scope: CollectWaitScope | None = None
-    first_pass_entry = entered if reporter is not None else None
     while True:
-        scheduled = CollectWaitPass(deadline, scope=scope, advance_waves=advance_waves)
-        status = await _control(
-            "wait",
-            run_id,
-            scheduled=scheduled,
-            collection_entered=first_pass_entry,
-            **kwargs,
+        scheduled = CollectWaitPass(
+            deadline,
+            scope=scope,
+            advance_waves=advance_waves,
+            advance_retry=advance_retry,
         )
-        first_pass_entry = None
+        status = await run_pass(scheduled, pass_options)
         if (
             status.outcome != "partial"
             or not scheduled.pending
@@ -2041,14 +2087,14 @@ async def _wait_for_batch(
         with _errors(status.run_id, Path(store)):
             expiry = scheduled.approval_expires_at
             if expiry is not None:
+                assert study_seconds_remaining is not None
                 remaining = min(remaining, study_seconds_remaining(expiry))
             await sleep(0 if scheduled.local_progress else min(interval, remaining))
             if loop.time() >= deadline:
                 return status
             if expiry is not None:
+                assert study_seconds_remaining is not None
                 study_seconds_remaining(expiry)
-        run_id = status.run_id
-        kwargs["store"] = store
         scope = scheduled.scope
 
 
@@ -2313,8 +2359,41 @@ async def aretry_openai_batch(
     request_uids: Sequence[str] | None = None,
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
+    wait_seconds: float | None = None,
 ) -> OpenAIBatchRetryStatusV1:
-    """Submit or recover the next explicitly authorized follow-up job."""
+    """Submit one job or explicitly wait and advance a saved retry selection."""
+    from judgmentllm.execution._openai_batch_retry_dispatch import retry_command
+
+    entered = asyncio.get_running_loop().time()
+    with _errors():
+        command = retry_command(retry_id, bundle_id, request_uids)
+        spec = _checked_spec(spec) if spec is not None else None
+        identifier, root, _ = resolve_run(run_id, store, spec)
+        scratch = _batch_verification_scratch(root)
+
+    async def retry_pass(
+        scheduled: CollectWaitPass | None, pass_options: BatchControlOptionsV1
+    ) -> OpenAIBatchRetryStatusV1:
+        return await _retry_openai_batch_pass(
+            identifier, root, command, scratch, spec, pass_options, scheduled
+        )
+
+    if wait_seconds is None:
+        return await retry_pass(None, options or BatchControlOptionsV1())
+    return await _schedule_batch_wait(
+        retry_pass, wait_seconds, entered=entered, options=options, advance_retry=True
+    )
+
+
+async def _retry_openai_batch_pass(
+    identifier: str,
+    root: Path,
+    command: OpenAIBatchRetryCommand,
+    scratch: Path,
+    spec: RunSpecification | None,
+    options: BatchControlOptionsV1,
+    scheduled: CollectWaitPass | None,
+) -> OpenAIBatchRetryStatusV1:
     from judgmentllm.execution._openai_batch_admission import (
         control_ordinary_responses,
         has_study_approval,
@@ -2323,22 +2402,19 @@ async def aretry_openai_batch(
     from judgmentllm.execution._openai_batch_retry_dispatch import (
         dispatch_retry,
         read_plan,
-        retry_command,
-        retry_counts,
         retry_jobs,
+        retry_status_snapshot,
+        wait_retry_pass,
     )
     from judgmentllm.execution._openai_original_waves import prepare_wave_retry
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.openai_batch_transport import require_sdk
     from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
-    with _errors():
-        command = retry_command(retry_id, bundle_id, request_uids)
-        spec = _checked_spec(spec) if spec is not None else None
-        identifier, root, _ = resolve_run(run_id, store, spec)
-        budget = InvocationBudget(options or BatchControlOptionsV1())
-        scratch = _batch_verification_scratch(root)
     with _errors(identifier, root), ReadOnlyRepository(root) as repository:
+        budget = InvocationBudget(options, waiting=scheduled is not None)
+        if scheduled is not None:
+            budget.schedule_pass(scheduled)
         manifest = _load_manifest(repository, identifier, unsealed=False)
         if not (
             isinstance(manifest, ExecutableRunManifestV13)
@@ -2354,6 +2430,11 @@ async def aretry_openai_batch(
             raise LifecycleError(
                 "unsupported_capability",
                 "Retry requires an ordinary OpenAI Responses Batch run",
+            )
+        if scheduled is not None and manifest.ordinary_partition is None:
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry wait requires ordinary OpenAI Responses Batch waves",
             )
         direct = ordinary_direct_scope(repository, manifest, spec, polling=False)
         if not direct and not manifest.native_comparative:
@@ -2371,11 +2452,28 @@ async def aretry_openai_batch(
         assert isinstance(session, OpenAIBatchSession)
         if session.manifest != manifest:
             raise IntegrityError("OpenAI Batch retry source manifest changed")
-        create = None
+        outcome: Literal["ok", "partial", "error"] = "partial"
+        waiting_jobs = ()
         try:
             require_capacity = None
+            plan = None
+            if scheduled is not None:
+                plan = read_plan(session.repository, identifier, command.retry_id)
+                if plan is None or len(retry_jobs(plan)) < 2:
+                    raise LifecycleError(
+                        "validation",
+                        "Retry wait requires a registered multi-job retry selection",
+                    )
+                if plan.command != command:
+                    raise LifecycleError(
+                        "validation",
+                        "OpenAI Batch retry ID is bound to a different selection",
+                    )
+                waiting_jobs = retry_jobs(plan)
             if manifest.ordinary_partition is not None:
-                require_capacity = prepare_wave_retry(session, command.retry_id)
+                require_capacity = prepare_wave_retry(
+                    session, command.retry_id, waiting_jobs=waiting_jobs
+                )
             else:
                 original = await control_ordinary_responses(
                     session,
@@ -2393,13 +2491,30 @@ async def aretry_openai_batch(
                     )
             if session.prepared is None:
                 session.open_sources(spec, False)
-            plan, create = await dispatch_retry(
-                session, command, scratch, require_capacity=require_capacity
-            )
+            if scheduled is None:
+                plan = await dispatch_retry(
+                    session, command, scratch, require_capacity=require_capacity
+                )
+                outcome = "ok"
+            else:
+                assert plan is not None and require_capacity is not None
+                outcome = await wait_retry_pass(
+                    session, plan, spec, scratch, require_capacity
+                )
+                if outcome == "ok":
+                    session.finish()
+                if budget.external_cancelled():
+                    raise asyncio.CancelledError
+        except asyncio.CancelledError as error:
+            budget.latch_wait_cancellation(error)
+            raise
         except (BudgetExhausted, TimeoutError, OSError, BatchEvidenceWithheld):
             if budget.external_cancelled():
                 raise asyncio.CancelledError from None
-            plan = read_plan(session.repository, identifier, retry_id)
+            if scheduled is not None:
+                scheduled.interrupted = True
+                outcome = "partial"
+            plan = read_plan(session.repository, identifier, command.retry_id)
             if plan is None:
                 raise LifecycleError(
                     "partial_completion",
@@ -2407,16 +2522,39 @@ async def aretry_openai_batch(
                 ) from None
         finally:
             await budget.close_reader(adapter)
-        counts = retry_counts(session.repository, plan)
+        # An admitted operation can commit its receipt before the deadline
+        # prevents its await from returning. Report from the owned journal.
+        counts, receipts = retry_status_snapshot(session, plan)
+        create = receipts[-1] if receipts else None
         jobs = retry_jobs(plan)
         status = _batch_status(identifier, root)
+        if scheduled is not None:
+            if status.outcome == "error" or status.batch.conflicts:
+                outcome = "error"
+            elif outcome == "partial" and not scheduled.interrupted:
+                assert scheduled.scope is not None
+                accepted = {
+                    receipt.instance_id: bytes_digest(canonical_bytes(receipt))
+                    for receipt in receipts
+                }
+                if any(
+                    accepted.get(instance) != digest
+                    for instance, digest in scheduled.scope.receipts.items()
+                ):
+                    raise IntegrityError(
+                        "OpenAI Batch accepted retry scope changed during wait"
+                    )
+                if accepted != scheduled.scope.receipts:
+                    scheduled.scope = CollectWaitScope(
+                        session.manifest_sha256, accepted
+                    )
+                    scheduled.pending = scheduled.local_progress = True
+        elif counts["retried_requests"] != counts["selected_requests"]:
+            outcome = "partial"
         return OpenAIBatchRetryStatusV1.model_validate(
             {
                 **status.model_dump(),
-                "outcome": "ok"
-                if create is not None
-                and counts["retried_requests"] == counts["selected_requests"]
-                else "partial",
+                "outcome": outcome,
                 "create_receipt": create,
                 "retry_id": plan.retry_id,
                 "bundle_id": plan.command.bundle_id,
@@ -2439,6 +2577,7 @@ def retry_openai_batch(
     request_uids: Sequence[str] | None = None,
     spec: RunSpecification | None = None,
     options: BatchControlOptionsV1 | None = None,
+    wait_seconds: float | None = None,
 ) -> OpenAIBatchRetryStatusV1:
     _no_event_loop("retry_openai_batch")
     return asyncio.run(
@@ -2450,6 +2589,7 @@ def retry_openai_batch(
             request_uids=request_uids,
             spec=spec,
             options=options,
+            wait_seconds=wait_seconds,
         )
     )
 

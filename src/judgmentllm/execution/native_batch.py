@@ -111,7 +111,12 @@ class CollectWaitPass:
     pending: bool = False
     interrupted: bool = False
     advance_waves: bool = False
+    advance_retry: bool = False
     local_progress: bool = False
+
+    @property
+    def advances_jobs(self) -> bool:
+        return self.advance_waves or self.advance_retry
 
 
 class InvocationBudget:
@@ -153,6 +158,10 @@ class InvocationBudget:
     @property
     def advances_original_waves(self) -> bool:
         return self.scheduled is not None and self.scheduled.advance_waves
+
+    @property
+    def advances_retry_jobs(self) -> bool:
+        return self.scheduled is not None and self.scheduled.advance_retry
 
     def latch_wait_cancellation(self, error: asyncio.CancelledError) -> None:
         if (
@@ -1187,7 +1196,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 else:
                     if (
                         scheduled is not None
-                        and not scheduled.advance_waves
+                        and not scheduled.advances_jobs
                         and status.state in ("failed", "cancelled")
                     ):
                         scheduled.interrupted = True
@@ -1227,7 +1236,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                     if self.budget.closed or self.budget.scheduled is not None:
                         raise
                 if terminal_progress:
-                    if scheduled is not None and scheduled.advance_waves:
+                    if scheduled is not None and scheduled.advances_jobs:
                         scheduled.local_progress = True
                     break
 

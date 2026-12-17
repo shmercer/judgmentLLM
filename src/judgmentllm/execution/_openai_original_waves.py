@@ -86,6 +86,7 @@ from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
 if TYPE_CHECKING:
+    from judgmentllm.execution._openai_batch_retry_dispatch import RetryPlan
     from judgmentllm.persistence.repository import Repository
     from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 
@@ -442,18 +443,25 @@ def _release(
     shard: OpenAIBatchShardV1,
     members: tuple[BatchMemberV1, ...],
     accepted: tuple[BatchOperationIntentV1, BatchOperationReceiptV1],
+    *,
+    for_retry_wait: bool = False,
 ) -> ReleasedJob | None:
     """Release only an accepted terminal job with collector-owned EOF and exact results."""
     intent, receipt = accepted
     repository, run_id = session.repository, session.run_id
     session.budget.read_ready()
     submission = repository.get_submission(run_id, receipt.instance_id)
+    if (
+        for_retry_wait or shard.ordinal >= session.manifest.batch_shard_count
+    ) and session.intent_for(submission) != accepted:
+        raise IntegrityError("OpenAI Batch release acceptance changed")
     status = session.status_fact(
         receipt.instance_id, require_retained=True, bounded_reads=True
     )
     if (
         status is None
         or status.state == "running"
+        or (for_retry_wait and status.provider_state not in ("completed", "expired"))
         or session.source_settlement(
             shard,
             submission,
@@ -856,7 +864,10 @@ def _recover_retries(
 
 
 def prepare_wave_retry(
-    session: OpenAIBatchSession, retry_id: str
+    session: OpenAIBatchSession,
+    retry_id: str,
+    *,
+    waiting_jobs: tuple[RetryPlan, ...] = (),
 ) -> Callable[[OpenAIBatchShardV1 | None], bool]:
     """Bind the saved wave account and protect the one-job queue slot."""
     _require_control_bounds(session.budget)
@@ -873,39 +884,43 @@ def prepare_wave_retry(
             session.recover_verified_create(job.intents[-1], job.create)
     previous_retry = _recover_retries(session, retry_id=retry_id)
 
+    def released(shard: OpenAIBatchShardV1, members: tuple[BatchMemberV1, ...]) -> bool:
+        accepted = session.wave_creates.get(shard.shard_id)
+        return (
+            accepted is not None
+            and _release(
+                session, shard, members, accepted, for_retry_wait=bool(waiting_jobs)
+            )
+            is not None
+        )
+
     def require_capacity(prior: OpenAIBatchShardV1 | None) -> bool:
         session.check_forward()
-        last = jobs[-1]
-        # Earlier original waves were released before the last one could be sent.
-        accepted = session.wave_creates.get(last.shard.shard_id)
-        if (
-            accepted is None
-            or _release(session, last.shard, last.members, accepted) is None
-        ):
+        original = jobs if waiting_jobs else jobs[-1:]
+        if not all(released(job.shard, job.members) for job in original):
             raise LifecycleError(
                 "validation",
                 "Collect and verify all original OpenAI Batch waves before retrying",
             )
         if previous_retry is not None:
             shard, members = previous_retry
-            accepted = session.wave_creates.get(shard.shard_id)
-            if accepted is None or _release(session, shard, members, accepted) is None:
+            if not released(shard, members):
                 raise LifecycleError(
                     "validation",
                     "Reconcile and collect the existing OpenAI Batch retry before starting another",
                 )
         if prior is None:
             return True
-        accepted = session.wave_creates.get(prior.shard_id)
-        return (
-            accepted is not None
-            and _release(
-                session,
-                prior,
-                tuple(members_for_manifest(repository, run_id, prior.shard_id)),
-                accepted,
+        predecessors = (
+            (job.shard for job in waiting_jobs if job.shard.ordinal <= prior.ordinal)
+            if waiting_jobs
+            else (prior,)
+        )
+        return all(
+            released(
+                shard, tuple(members_for_manifest(repository, run_id, shard.shard_id))
             )
-            is not None
+            for shard in predecessors
         )
 
     return require_capacity

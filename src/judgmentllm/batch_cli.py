@@ -173,6 +173,12 @@ def register_commands(app: typer.Typer) -> None:
         inspect: Annotated[
             bool, typer.Option("--inspect", help="Read eligibility offline.")
         ] = False,
+        wait_seconds: Annotated[
+            float | None,
+            typer.Option(
+                help="Wait and advance a saved multi-job OpenAI retry for up to this many seconds (maximum 86400)."
+            ),
+        ] = None,
         progress_jsonl: Annotated[bool, typer.Option("--progress-jsonl")] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
@@ -189,7 +195,12 @@ def register_commands(app: typer.Typer) -> None:
             return _read_retry_request_uids(request_uid_file[0])
 
         if inspect:
-            if retry_id is not None or config is not None or progress_jsonl:
+            if (
+                retry_id is not None
+                or config is not None
+                or progress_jsonl
+                or wait_seconds is not None
+            ):
                 fail(
                     "validation",
                     "Batch retry inspection takes only the saved run, audit and request UIDs",
@@ -232,6 +243,11 @@ def register_commands(app: typer.Typer) -> None:
                 diagnostic("checking", "Checking the saved Batch retry.", progress=True)
             spec = load_run_spec(config) if config else None
             if _is_anthropic_retry(run, store, bundle_id):
+                if wait_seconds is not None:
+                    raise LifecycleError(
+                        "unsupported_capability",
+                        "Retry wait requires OpenAI Responses Batch waves",
+                    )
                 result = retry_anthropic_batch(
                     run,
                     store=store,
@@ -254,6 +270,7 @@ def register_commands(app: typer.Typer) -> None:
                     retry_id=retry_id,
                     request_uids=request_uids,
                     spec=spec,
+                    wait_seconds=wait_seconds,
                 )
             if progress_jsonl:
                 diagnostic(

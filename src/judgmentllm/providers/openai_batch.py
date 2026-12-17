@@ -443,14 +443,33 @@ class OpenAIBatchAdapter:
                         "file_metadata_final",
                     )
                     advance_waves = adapter.budget.advances_original_waves
-                    wave_send = advance_waves and (method, path, operation) in (
+                    advance_retry = adapter.budget.advances_retry_jobs
+                    wave_send = (advance_waves or advance_retry) and (
+                        method,
+                        path,
+                        operation,
+                    ) in (
                         ("POST", "/v1/files", "upload_post"),
                         ("POST", "/v1/batches", "create_post"),
                     )
-                    if not (wait_read or wave_send):
+                    retry_lookup = (
+                        advance_retry
+                        and method == "GET"
+                        and operation
+                        in (
+                            "upload_list",
+                            "upload_metadata",
+                            "upload_content",
+                            "create_list",
+                            "create_get",
+                        )
+                    )
+                    if not (wait_read or wave_send or retry_lookup):
                         message = "OpenAI Batch wait requires a job/result read"
                         if advance_waves:
                             message += " or an authorized original wave"
+                        if advance_retry:
+                            message += " or an authorized retry operation"
                         raise ProviderIntegrityError(message)
                 adapter.budget.read_ready()
                 guard()

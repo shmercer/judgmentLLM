@@ -1954,7 +1954,7 @@ Supply `--config` with the original settings when needed to reopen a
 minimal-capture run. Optional `--progress-jsonl` emits up to two redacted
 progress records on stderr. The version-1 envelope remains one line on stdout.
 
-Exit 0 means all jobs for this retry ID have verified accepted create
+Without a timed wait, exit 0 means all jobs for this retry ID have verified accepted create
 receipts. Save `data.create_receipt`, `data.retry_id`,
 `data.retry_shard_id`, `data.bundle_id`, `data.audit_manifest_sha256` and
 `data.source_manifest_sha256`. For a partitioned retry,
@@ -1978,9 +1978,29 @@ An unresolved acknowledgment keeps the slot held. Exit 2 with
 `retry_account_unverified` requires the original configured credential.
 After the final collection, publish a new provenance bundle for the combined
 attempts. Replay the same retry command to read refreshed counts.
+
+For an already registered multi-job OpenAI retry, repeat the exact command
+with `--wait-seconds` to collect and advance the saved selection. Include the
+same UID selection if you supplied one when registering the retry.
+
+```console
+judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --retry-id RETRY_ID --wait-seconds 600 --json
+```
+
+This option accepts a positive overall wait of up to 86,400 seconds.
+When a poll makes no progress, the next poll is at least 30 seconds later.
+Each pass can collect accepted jobs and advance the same retry ID after
+verifying all predecessor releases. Exit 0 means all jobs in the selection
+have verified terminal collection. Exit 3 means work remains, for example
+when the wait expires or a journaled operation's acceptance is unresolved.
+Repeat the same command in a fresh process to continue. Ordinary
+`batch collect` and `batch status` do not advance retry jobs. Check
+`--capabilities` for `openai-responses-wave-retry-wait-v1`.
+
 The Python functions
 are `native_batch.inspect_openai_batch_retry`,
 `native_batch.retry_openai_batch` and `native_batch.aretry_openai_batch`.
+Both retry functions accept `wait_seconds`.
 [Eligibility and transport contract](native-batch.md#explicit-eligible-failure-retry-for-ordinary-responses-batch)
 
 ### Select Batch retry requests from a file

@@ -22,6 +22,7 @@ from judgmentllm.batch_models import (
     padded_input_tokens,
 )
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._openai_batch_admission import _require_single_fact
 from judgmentllm.execution._openai_batch_wave import _untouched
 from judgmentllm.execution.openai_batch_retry import (
     OpenAIBatchRetryRequest,
@@ -62,6 +63,7 @@ from judgmentllm.preparation.batch import (
 )
 
 if TYPE_CHECKING:
+    from judgmentllm.config import RunSpecification
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.persistence.repository import Repository
     from judgmentllm.preparation.manifest import ExecutableRunManifestV13
@@ -755,6 +757,9 @@ def retry_receipt(
     *,
     projected_required: bool = False,
 ) -> BatchOperationReceiptV1 | None:
+    _require_single_fact(
+        session.repository, session.run_id, intent.instance_id, kind="operation"
+    )
     receipt = read_reference(
         session.repository,
         session.run_id,
@@ -784,7 +789,7 @@ def retry_receipt(
 
 def verify_retry_create(
     session: OpenAIBatchSession, plan: RetryPlan, intent: BatchOperationIntentV1
-) -> None:
+) -> BatchOperationReceiptV1 | None:
     intents = retry_journal(session.repository, plan)
     if len(intents) != 2 or intents[1] != intent:
         raise IntegrityError("OpenAI Batch retry lacks its create intent")
@@ -810,12 +815,12 @@ def verify_retry_create(
         raise IntegrityError(
             "OpenAI Batch retry submission differs from its create intent"
         )
-    if submission.certainty == "accepted":
-        receipt = retry_receipt(session, intent, projected_required=True)
-        if receipt is None or receipt.remote_id != submission.remote_id:
-            raise IntegrityError(
-                "OpenAI Batch retry accepted job differs from its receipt"
-            )
+    if submission.certainty != "accepted":
+        return None
+    receipt = retry_receipt(session, intent, projected_required=True)
+    if receipt is None or receipt.remote_id != submission.remote_id:
+        raise IntegrityError("OpenAI Batch retry accepted job differs from its receipt")
+    return receipt
 
 
 async def _recover(
@@ -831,6 +836,8 @@ async def _recover(
         receipt = session.adapter.decode_receipt(raw, intent)
         if receipt.outcome != "accepted":
             return None
+        if retry_receipt(session, intent) is not None:
+            raise IntegrityError("OpenAI Batch retry receipt appeared during recovery")
         if intent.kind == "create":
             session.assert_create_projection_consistent(intent, receipt)
         session.accept_receipt(intent, receipt)
@@ -855,9 +862,12 @@ async def dispatch_retry(
     scratch: Path,
     *,
     require_capacity: Callable[[OpenAIBatchShardV1 | None], bool] | None = None,
-) -> tuple[RetryAuthorizationPlan, BatchOperationReceiptV1 | None]:
+    saved_plan: RetryAuthorizationPlan | None = None,
+) -> RetryAuthorizationPlan:
     repository, run_id = session.repository, session.run_id
     authorization = read_plan(repository, run_id, command.retry_id)
+    if saved_plan is not None and authorization != saved_plan:
+        raise IntegrityError("OpenAI Batch retry authorization changed")
     if authorization is None:
         selection, candidates = _eligibility(session, command, scratch)
         if require_capacity is not None:
@@ -869,14 +879,12 @@ async def dispatch_retry(
             "validation", "OpenAI Batch retry ID is bound to a different selection"
         )
     previous = None
-    last_create = None
     for job in jobs:
-        accepted = session.wave_creates.get(job.shard.shard_id)
-        if accepted is None:
+        if job.shard.shard_id not in session.wave_creates:
             break
-        previous, last_create = job.shard, accepted[1]
+        previous = job.shard
     else:
-        return authorization, last_create
+        return authorization
     if any(
         later.shard.ordinal > job.shard.ordinal
         and later.shard.shard_id in session.wave_creates
@@ -888,11 +896,61 @@ async def dispatch_retry(
         and require_capacity is not None
         and not require_capacity(previous)
     ):
-        return authorization, last_create
-    receipt = await _dispatch_job(
+        return authorization
+    await _dispatch_job(
         session, authorization, job, scratch, require_capacity, previous
     )
-    return authorization, receipt if receipt is not None else last_create
+    return authorization
+
+
+async def wait_retry_pass(
+    session: OpenAIBatchSession,
+    plan: RetryAuthorizationPlan,
+    spec: RunSpecification | None,
+    scratch: Path,
+    require_capacity: Callable[[OpenAIBatchShardV1 | None], bool],
+) -> Literal["ok", "partial", "error"]:
+    from judgmentllm.execution.native_batch import CollectWaitScope
+
+    scheduled = session.budget.scheduled
+    assert scheduled is not None and scheduled.advance_retry
+    if _has_stop_command(session.repository, session.run_id):
+        raise LifecycleError("validation", "OpenAI Batch retry is stopped")
+    jobs = retry_jobs(plan)
+    receipts: dict[str, str] = {}
+    pending_job = False
+    for job in jobs:
+        accepted = session.wave_creates.get(job.shard.shard_id)
+        if accepted is None:
+            pending_job = True
+            continue
+        if pending_job:
+            raise IntegrityError("OpenAI Batch retry jobs were accepted out of order")
+        receipt = accepted[1]
+        receipts[receipt.instance_id] = bytes_digest(canonical_bytes(receipt))
+    scope = CollectWaitScope(session.manifest_sha256, receipts)
+    if scheduled.scope is not None and scheduled.scope != scope:
+        raise IntegrityError("OpenAI Batch accepted retry scope changed during wait")
+    scheduled.scope = scope
+    outcome = await session.wait_collect(spec, False)
+    if session.collection_budget_unfit:
+        scheduled.interrupted = True
+    if outcome != "ok" or scheduled.interrupted:
+        return "partial" if outcome == "ok" else outcome
+    if len(receipts) == len(jobs):
+        return "ok" if require_capacity(jobs[-1].shard) else "partial"
+    if scheduled.local_progress:
+        # Release the owner before using a fresh pass to send another job.
+        scheduled.pending = True
+        return "partial"
+    await dispatch_retry(
+        session,
+        plan.command,
+        scratch,
+        require_capacity=require_capacity,
+        saved_plan=plan,
+    )
+    return "partial"
 
 
 async def _dispatch_job(
@@ -902,7 +960,7 @@ async def _dispatch_job(
     scratch: Path,
     require_capacity: Callable[[OpenAIBatchShardV1 | None], bool] | None,
     previous: OpenAIBatchShardV1 | None,
-) -> BatchOperationReceiptV1 | None:
+) -> None:
     from judgmentllm.execution.native_batch import members_for_manifest
 
     repository, run_id = session.repository, session.run_id
@@ -921,11 +979,26 @@ async def _dispatch_job(
         if require_capacity is not None and not require_capacity(previous):
             raise IntegrityError("OpenAI Batch retry lost its verified wave capacity")
 
+    def forward(intent: BatchOperationIntentV1) -> None:
+        guard()
+        journal = retry_journal(repository, plan)
+        if (
+            not journal
+            or journal[-1] != intent
+            or retry_receipt(session, intent) is not None
+        ):
+            raise IntegrityError(
+                "OpenAI Batch retry forward differs from its pending intent"
+            )
+        if intent.kind == "create":
+            verify_retry_create(session, plan, intent)
+
     intents = retry_journal(session.repository, plan)
     if len(intents) == 2:
         verify_retry_create(session, plan, intents[1])
-        return await _recover(session, intents[1])
-    session.retry_forward = (plan.shard.shard_id, guard)
+        await _recover(session, intents[1])
+        return
+    session.retry_forward = (plan.shard.shard_id, forward)
     guard()
     if intents:
         uploaded = await _recover(session, intents[0])
@@ -935,43 +1008,66 @@ async def _dispatch_job(
             raise IntegrityError("OpenAI Batch cannot prove the retry upload is unsent")
         uploaded = await session.mutate(plan.shard, "upload", payload)
     if uploaded is None:
-        return None
+        return
     guard()
     if not _untouched(session, plan.shard, uploaded=uploaded):
         raise IntegrityError("OpenAI Batch cannot prove the retry create is unsent")
-    created = await session.mutate(
+    await session.mutate(
         plan.shard,
         "create",
         session.adapter.create_payload(session.manifest_sha256, plan.shard, uploaded),
         uploaded.remote_id,
     )
-    return created if created is not None and created.outcome == "accepted" else None
 
 
-def retry_counts(
-    repository: Repository, plan: RetryAuthorizationPlan
-) -> dict[str, int]:
+def retry_status_snapshot(
+    session: OpenAIBatchSession, plan: RetryAuthorizationPlan
+) -> tuple[dict[str, int], tuple[BatchOperationReceiptV1, ...]]:
+    """Read committed acceptance and results together under the current owner."""
+    repository = session.repository
+    repository.require_owner(session.run_id, session.token)
     jobs = retry_jobs(plan)
     selected = accepted = successful = 0
+    receipts: list[BatchOperationReceiptV1] = []
+    pending = False
     for job in jobs:
         selected += len(job.request_uids)
         counts = repository.connection.execute(
-            "SELECT (SELECT count(*) FROM submissions WHERE run_id=m.run_id "
-            "AND batch_uid=m.shard_id AND certainty='accepted') AS accepted, "
-            "count(*) AS members, sum(NOT EXISTS ("
+            "SELECT count(*) AS members, sum(NOT EXISTS ("
             "SELECT 1 FROM attempt_tasks t WHERE t.run_id=m.run_id AND t.attempt_id=m.attempt_id "
             "AND NOT EXISTS (SELECT 1 FROM results r WHERE r.run_id=t.run_id AND r.attempt_id=t.attempt_id "
             "AND r.task_id=t.task_id AND r.status='complete'))) AS successful "
             "FROM batch_prepared_members m WHERE m.run_id=? AND m.shard_id=? GROUP BY m.shard_id",
             (job.run_id, job.shard.shard_id),
         ).fetchone()
-        if (
-            counts is None
-            or counts["members"] != len(job.request_uids)
-            or counts["accepted"] > 1
-        ):
+        if counts is None or counts["members"] != len(job.request_uids):
             raise IntegrityError("OpenAI Batch retry counts differ from preparation")
-        accepted += counts["accepted"] * counts["members"]
+        submissions = repository.connection.execute(
+            "SELECT s.submission_id,b.remote_id FROM submissions s LEFT JOIN batches b "
+            "ON b.run_id=s.run_id AND b.batch_uid=s.batch_uid "
+            "WHERE s.run_id=? AND s.batch_uid=? AND s.certainty='accepted' LIMIT 2",
+            (job.run_id, job.shard.shard_id),
+        ).fetchall()
+        if not submissions:
+            if counts["successful"]:
+                raise IntegrityError("OpenAI Batch retry results lack accepted work")
+            pending = True
+            continue
+        if pending or len(submissions) != 1:
+            raise IntegrityError(
+                "OpenAI Batch retry acceptance differs from its partition"
+            )
+        submission_id, remote_id = submissions[0]
+        submission = repository.get_submission(job.run_id, submission_id)
+        intent = session.create_intent(submission)
+        receipt = verify_retry_create(session, job, intent)
+        if receipt is None or receipt.remote_id != remote_id:
+            raise IntegrityError(
+                "OpenAI Batch retry acceptance differs from its projection"
+            )
+        session.assert_create_projection_consistent(intent, receipt)
+        receipts.append(receipt)
+        accepted += counts["members"]
         successful += counts["successful"]
     return {
         "eligible_requests": jobs[0].eligible_requests,
@@ -979,7 +1075,7 @@ def retry_counts(
         "retried_requests": accepted,
         "successful_requests": successful,
         "remaining_failed_requests": selected - successful,
-    }
+    }, tuple(receipts)
 
 
 def retry_command(

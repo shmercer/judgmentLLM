@@ -244,7 +244,9 @@ class OpenAIBatchSession(BatchSession):
                 self.adapter.upload_resolver = self.upload_bytes
             self.adapter.publish_diagnostic = self.publish_diagnostic
             self.adapter.before_forward = self.check_forward
-            self.retry_forward: tuple[str, Callable[[], None]] | None = None
+            self.retry_forward: (
+                tuple[str, Callable[[BatchOperationIntentV1], None]] | None
+            ) = None
             self.adapter.capture_ack = self.manifest.capture == "full"
             self.diagnostic_storage_failed = False
             self.selection_pending = False
@@ -370,7 +372,7 @@ class OpenAIBatchSession(BatchSession):
     def forward_guard(self, intent: BatchOperationIntentV1) -> None:
         super().forward_guard(intent)
         if self.retry_forward is not None and self.retry_forward[0] == intent.shard_id:
-            self.retry_forward[1]()
+            self.retry_forward[1](intent)
         elif self.manifest.ordinary_partition is not None:
             if self.original_wave_guard is None:
                 raise IntegrityError(
@@ -1375,7 +1377,7 @@ class OpenAIBatchSession(BatchSession):
         scheduled = self.budget.scheduled
         if (
             scheduled is not None
-            and scheduled.advance_waves
+            and scheduled.advances_jobs
             and self.budget.result_rows > prior_rows
         ):
             scheduled.local_progress = True
@@ -1859,7 +1861,7 @@ class OpenAIBatchSession(BatchSession):
                     self.write_fact("cursor", source, exhausted)
             self.fail_source(source, "source_exhausted", stalls=0)
             scheduled = self.budget.scheduled
-            if scheduled is not None and scheduled.advance_waves:
+            if scheduled is not None and scheduled.advances_jobs:
                 scheduled.local_progress = True
             if artifact_event_state is not None:
                 self.checkpoint("after_openai_batch_eof", source)

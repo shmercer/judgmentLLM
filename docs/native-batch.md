@@ -1696,6 +1696,22 @@ Use ordinary `batch collect` or `batch resume` once the retry create is
 accepted. These controls use the original credential and the receipts for
 each accepted job. They can project a saved create acknowledgment locally.
 Repeat the explicit retry command to advance to the next job after collection.
+For a registered multi-job selection, `batch retry --wait-seconds SECONDS`
+can do both within one overall deadline. Each bounded pass reopens the saved
+selection under run ownership and uses the original credential. Before a new
+upload or create, it verifies the original jobs and the cumulative release
+of the preceding retry jobs, including each accepted job's terminal
+evidence, exact member results and collector-owned EOF. A cancelled or
+provider-failed job cannot release the next slot in this mode. A verified
+expiration can release it. An inconclusive lookup ends the wait with
+partial status and leaves the journaled operation for later reconciliation.
+Contradictory receipt projections hold the slot even if the latest projection
+matches the retained receipt. At the end of each pass, status reports the latest
+verified, projected create receipt and counts from the same owned journal read.
+This includes acceptance projected as a wait expires. An intent or retained
+receipt without a committed acceptance projection remains pending for recovery.
+The waiter releases run ownership between passes.
+
 The original create proof and named audit cuts stay available. Publish an
 original-only settled cut or export its original rubric schedule before
 starting an operational retry. Use a new ordinary provenance bundle for the combined attempts.

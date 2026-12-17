@@ -638,7 +638,11 @@ def main() -> None:
                         )
                     )
                 comparative_read_only = service.get("comparative_read_only")
-                if comparative_read_only and "--wait-seconds" in options:
+                if "--wait-seconds" in options and (
+                    comparative_read_only
+                    or os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT")
+                    == "retry_wait_clock"
+                ):
                     from judgmentllm import native_batch
 
                     # Exclude preflight wall time from the synthetic wait.
@@ -788,6 +792,23 @@ def main() -> None:
                             selected,
                             BatchDiagnosticV1(code="conflicting_member"),
                         )
+                    if (
+                        cut == "expire_retry_forward"
+                        and stage == "before_batch_forward"
+                    ):
+                        service.record("DEADLINE", "retry_forward")
+                        session.budget.deadline = asyncio.get_running_loop().time()
+                    if (
+                        cut == "expire_retry_create_receipt"
+                        and stage == "after_batch_operation_receipt"
+                        and session.repository.connection.execute(
+                            "SELECT 1 FROM batch_operations "
+                            "WHERE run_id=? AND instance_id=? AND kind='create'",
+                            (session.run_id, identity),
+                        ).fetchone()
+                    ):
+                        service.record("DEADLINE", "retry_create_receipt")
+                        session.budget.deadline = asyncio.get_running_loop().time()
                     if (
                         stage == cut
                         or (
