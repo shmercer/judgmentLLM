@@ -680,10 +680,12 @@ wait recovers the same accepted source with adequate bounds.
 wait=True, wait_seconds=86400)` or `acollect_batch`) repeats the existing
 accepted-job wait in bounded passes. The optional overall duration is positive
 and at most 24 hours, measured by a monotonic clock from service entry.
-`--deadline-seconds` remains the timeout for one pass (default and extended
-maximum 30 seconds). The overall deadline can shorten the final pass. Extended
-wait uses a single polling round and at most one present source in each pass
-and keeps the native 30-round validation ceiling. A round may poll multiple
+The ordinary pass deadline and maximum explicit `--deadline-seconds` for
+extended wait are 30 seconds. The default permits a longer bounded pass for
+[ordinary OpenAI original output replay](#ordinary-openai-responses-original-waves).
+The overall deadline can shorten any pass. Extended wait uses a single polling
+round and at most one present source in each pass and keeps the native
+30-round validation ceiling. A round may poll multiple
 eligible jobs. Each pass closes its readers and releases ownership before the
 next idle interval of at least 30 seconds.
 Use a larger `--poll-interval-seconds` for a slower cadence.
@@ -1872,7 +1874,13 @@ pass. It requires exact EOF and matching final metadata. For a new original
 file, the default row quota fits the job, and the read budget uses its pinned
 byte size. At 128 MiB it reserves 32,834 I/O steps and 257 MiB of remaining byte
 budget, including headroom for 16 KiB fragments. The extra automatic steps
-apply only while collecting the file. The pass still has a 30-second deadline.
+apply only while collecting the file. A pass normally has a 30-second
+deadline. During an extended wait with the default pass deadline, an already
+admitted original output file with a saved prefix can use up to 30 additional
+seconds for full replay, tail collection and final metadata verification. The
+overall wait deadline still applies. The collector releases the selected source
+after that pass and uses the durable selection order on continuation. Original
+wave release checks and any later submission use the regular pass deadline.
 An explicit lower `--max-result-rows` can checkpoint sooner. An explicit I/O
 limit that cannot fit the source returns `collection_budget_unfit`. Omit
 `--max-io-steps` to use automatic sizing. A file above its size bound returns
@@ -1883,8 +1891,10 @@ output-token cap alone cannot bound the provider's encoded row size.
 The 5,000-request / 32 MiB target and 25,000-request / 128 MiB override in
 [#221](https://github.com/shmercer/judgmentllm/issues/221) exceed this envelope.
 At the supported 256 KiB record size, 5,000 rows require up to 1,250 MiB in one
-file. Each fresh partial pass can fetch the committed prefix again, and
-original-wave advancement rechecks every member's retained scientific
+file. Each fresh partial pass can fetch the committed prefix again, so an
+output can still stall if the prefix and tail cannot fit the bounded time or
+the transport cannot reach the saved checkpoint. Original-wave advancement
+rechecks every member's retained scientific
 evidence before releasing the queue slot. Those larger targets need a
 verified source index or equivalent resumable read, larger-scale evidence
 verification, and an account queue that can admit the measured demand. The

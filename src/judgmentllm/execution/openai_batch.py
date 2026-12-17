@@ -87,6 +87,8 @@ from judgmentllm.providers.openai_batch_response import (
 )
 from judgmentllm.providers.protocol import ProviderResponse
 
+_ORIGINAL_OUTPUT_REPLAY_EXTRA_SECONDS = 30
+
 _TERMINAL_ERRORS = frozenset(
     {
         "collection_no_progress",
@@ -1609,6 +1611,25 @@ class OpenAIBatchSession(BatchSession):
         # Scope the additional I/O to this original file. A later mutation
         # still uses the original invocation limit and the same spent counters.
         self.budget.options = read_options
+        pass_deadline = self.budget.deadline
+        scheduled = self.budget.scheduled
+        extend_replay_deadline = (
+            versioned_original
+            and ready.role == "output"
+            and target > 0
+            and scheduled is not None
+            and not scheduled.advance_retry
+            and self.study_expires_at is None
+            and "deadline_seconds" not in options.model_fields_set
+        )
+        if extend_replay_deadline:
+            assert scheduled is not None
+            # Full prefix replay starts at byte zero. Give this already admitted
+            # file another bounded interval within the caller's overall wait.
+            self.budget.deadline = min(
+                scheduled.deadline,
+                pass_deadline + _ORIGINAL_OUTPUT_REPLAY_EXTRA_SECONDS,
+            )
         try:
             binding_id = bytes_digest(canonical_bytes(binding))
             with (
@@ -1920,3 +1941,5 @@ class OpenAIBatchSession(BatchSession):
             )
         finally:
             self.budget.options = options
+            if extend_replay_deadline:
+                self.budget.deadline = pass_deadline
