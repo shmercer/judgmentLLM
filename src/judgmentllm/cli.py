@@ -107,6 +107,7 @@ def main(
                 "openai-responses-wave-retry-v1",
                 "openai-responses-wave-retry-wait-v1",
                 "anthropic-messages-expiration-retry-v1",
+                "anthropic-messages-wave-retry-wait-v1",
                 "anthropic-messages-original-wave-wait-v1",
                 "batch-retry-request-uid-file-v1",
             )

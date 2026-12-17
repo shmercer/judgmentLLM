@@ -577,7 +577,11 @@ class AnthropicBatchAdapter:
             self.budget.reconcile_step()
             if self._check_fixture_approval is not None:
                 self._check_fixture_approval()
-            if call.stage == "create" and self.budget.advances_original_waves:
+            if (
+                call.stage == "create"
+                and self.budget.scheduled is not None
+                and self.budget.scheduled.advances_jobs
+            ):
                 # Synchronous verification can consume the remaining wait.
                 self.budget.read_ready()
             forwarded = True

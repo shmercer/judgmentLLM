@@ -361,7 +361,13 @@ class Service:
             return httpx2.Response(
                 200, stream=Parts(self, [b" " * 65_536] * 17, False), headers=headers
             )
-        status = "canceling" if suffix == "cancel" else self.get("status", "ended")
+        status = (
+            "canceling"
+            if suffix == "cancel"
+            else self.get("status_by_job", {}).get(
+                str(ordinal), self.get("status", "ended")
+            )
+        )
         metadata = self.metadata(ordinal, requests, status, canceled)
         drift = self.get("time_drift")
         if drift in ("created_at", "expires_at"):

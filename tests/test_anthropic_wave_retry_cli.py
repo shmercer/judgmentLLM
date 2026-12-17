@@ -27,6 +27,7 @@ from judgmentllm.persistence.hashing import (
     canonical_bytes,
     semantic_digest,
 )
+from judgmentllm.persistence.repository import run_directory_path
 from scripts.anthropic_batch_fixture import Service, write_case
 
 
@@ -319,6 +320,8 @@ def test_installed_wave_retry_lost_ack_retains_slot(tmp_path: Path):
     ordinary(tmp_path, *retry, "retry-001", fault="after_batch_forward", code=77)
     assert _posts(service) == [("POST", BATCH)] * 3
     traffic = service.events()
+    one_job = ordinary(tmp_path, *retry, "retry-001", "--wait-seconds", "10", code=2)
+    assert "registered multi-job" in one_job["error"]["message"]
     cli(tmp_path, *retry, "retry-001", mode="ordinary-replaced", code=2)
     pending = ordinary(tmp_path, *retry, "retry-001", code=3)["data"]
     assert pending.get("create_receipt") is None and pending["retried_requests"] == 0
@@ -327,6 +330,169 @@ def test_installed_wave_retry_lost_ack_retains_slot(tmp_path: Path):
     ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
     ordinary(tmp_path, *retry, "retry-002", code=2)
     assert service.events() == traffic
+
+
+@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+def test_installed_wait_advances_registered_retry(tmp_path: Path, comparative: bool):
+    if comparative:
+        service, scope, seal, original, source = _settled(tmp_path, True)
+        original_count, selected = 2, 3
+    else:
+        original_count, selected = 3, 6
+        service, scope, seal = prepare(tmp_path, False, jobs=original_count)
+        service.set("expire_positions_by_job", {str(i): [0, 1] for i in (1, 2, 3)})
+        ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+        original = _audit(tmp_path, scope)
+        source = ("--bundle-id", original["manifest"]["bundle_id"])
+    choice = cli(
+        tmp_path, "batch", "retry", *scope, *source, "--inspect", mode="closed"
+    )["data"]
+    eligible = [
+        row for row in choice["requests"] if row["reason"] == "verified_expiration"
+    ]
+    assert len(eligible) == selected
+    retry = ("batch", "retry", *scope, *source, "--retry-id", "wait")
+    exact = (
+        *retry,
+        "--expected-create-proof-sha256",
+        choice["create_proof_sha256"],
+        *(flag for row in eligible for flag in ("--request-uid", row["request_uid"])),
+    )
+    wait = ("--wait-seconds", "20")
+    before = service.events()
+    missing = ordinary(tmp_path, *exact, *wait, code=2)
+    assert "registered multi-job" in missing["error"]["message"]
+    assert service.events() == before
+    if comparative:
+        ordinary(tmp_path, *exact, fault="after_ordinary_create_binding", code=77)
+    else:
+        ordinary(tmp_path, *exact, fault="after_anthropic_retry_attempts", code=77)
+        assert service.events() == before
+        ordinary(
+            tmp_path, *exact, *wait, fault="after_ordinary_create_binding", code=77
+        )
+    first_retry = original_count + 1
+    final_job = original_count + (selected + 1) // 2
+    assert _posts(service) == [("POST", BATCH)] * first_retry
+    before = service.events()
+    wrong_selection = ordinary(tmp_path, *exact[:-2], *wait, code=2)
+    assert "different retry command" in wrong_selection["error"]["message"]
+    wrong_account = cli(tmp_path, *exact, *wait, mode="ordinary-replaced", code=2)
+    assert (
+        "requires its original ANTHROPIC_API_KEY" in wrong_account["error"]["message"]
+    )
+    assert service.events() == before
+
+    ordinary(tmp_path, *exact, *wait, fault="after_batch_cursor", code=77)
+    assert _status(tmp_path, scope)["batch"]["accepted_jobs"] == first_retry
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    assert _posts(service) == [("POST", BATCH)] * first_retry
+
+    service.set("status_by_job", {str(final_job): "in_progress"})
+    accepted = ordinary(tmp_path, *exact, *wait, fault="advance_wait_clock", code=3)[
+        "data"
+    ]
+    assert accepted["create_receipt"]["remote_id"] == f"msgbatch_{final_job}"
+    assert accepted["retried_requests"] == accepted["selected_requests"] == selected
+    assert accepted["successful_requests"] == 2 * (final_job - first_retry)
+    assert accepted["batch"]["accepted_jobs"] == final_job
+    assert _posts(service) == [("POST", BATCH)] * final_job
+
+    service.set("status_by_job", {})
+    settled = ordinary(tmp_path, *exact, *wait)["data"]
+    assert settled["create_receipt"] == accepted["create_receipt"]
+    assert settled["successful_requests"] == selected
+    assert settled["remaining_failed_requests"] == 0
+    assert settled["original_jobs"] == accepted["original_jobs"]
+    before = service.events()
+    assert ordinary(tmp_path, *exact, *wait)["data"] == settled
+    assert service.events() == before
+    assert _posts(service) == [("POST", BATCH)] * final_job
+    parents = {
+        row["custom_id"]: row["params"]
+        for job in range(1, first_retry)
+        for row in json.loads(service.body(job))["requests"]
+    }
+    sent = [
+        row
+        for job in range(first_retry, final_job + 1)
+        for row in json.loads(service.body(job))["requests"]
+    ]
+    assert [row["params"] for row in sent] == [
+        parents[row["member_key"]] for row in eligible
+    ]
+    assert len({row["custom_id"] for row in sent}) == selected
+    assert all(row["custom_id"] not in parents for row in sent)
+    assert _audit(tmp_path, scope, *source)["manifest"] == original["manifest"]
+    combined = _audit(tmp_path, scope)
+    old = records(companion(original, "members.jsonl"))
+    members = records(companion(combined, "members.jsonl"))
+    assert members[: len(old)] == old
+    usage = [member["evidence"]["usage"] for member in members]
+    assert len({row["observation_id"] for row in usage}) == len(old) + selected
+    assert [row["input_tokens"] for row in usage[len(old) :]] == [7] * selected
+    if comparative:
+        reader = (
+            cli(tmp_path, "installed-identity", mode="closed")["data"]
+            if os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
+            else None
+        )
+        crosswalk = records(verify_cut(tmp_path, scope, combined, reader, seal))
+        by_attempt = {row["attempt_id"]: row for row in crosswalk}
+        for child, parent in zip(crosswalk[len(old) :], eligible, strict=True):
+            assert child["attempt_number"] == 2
+            prior = by_attempt[parent["original_attempt_id"]]
+            for key in ("request_uid", "task_id", "original_order", "presented_order"):
+                assert child[key] == prior[key]
+
+
+@pytest.mark.parametrize("boundary", ["deadline", "first-retry-member"])
+def test_installed_retry_wait_rechecks_at_create_forward(tmp_path: Path, boundary: str):
+    service, scope, _ = prepare(tmp_path, False, jobs=3)
+    service.set("expire_positions_by_job", {str(i): [0, 1] for i in (1, 2, 3)})
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+    original = _audit(tmp_path, scope)
+    retry = (
+        "batch",
+        "retry",
+        *scope,
+        "--bundle-id",
+        original["manifest"]["bundle_id"],
+        "--retry-id",
+        "boundary",
+    )
+    for _ in range(2):
+        ordinary(tmp_path, *retry, code=3)
+        ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+
+    wait = (*retry, "--wait-seconds", "20")
+    before = service.events()
+    if boundary == "deadline":
+        partial = ordinary(tmp_path, *wait, fault="expire_at_create_boundary", code=3)[
+            "data"
+        ]
+        assert partial["create_receipt"]["remote_id"] == "msgbatch_5"
+        assert service.events() == [*before, ("DEADLINE", "create")]
+    else:
+        combined = _audit(tmp_path, scope)
+        first_child = records(companion(combined, "members.jsonl"))[6]
+        reference = f"batch/members/{first_child['preparation']['member_key']}.json"
+        path = run_directory_path(tmp_path / "store", "001") / reference
+        saved = path.read_bytes()
+        service.set("remove_wave_reference", reference)
+        ordinary(tmp_path, *wait, fault="lose_earlier_wave_evidence", code=1)
+        assert not path.exists()
+        assert service.events() == before
+        path.write_bytes(saved)
+
+    before = service.events()
+    held = ordinary(tmp_path, *wait, code=3)["data"]
+    assert held["batch"]["unresolved_operations"] == 1
+    assert held["retried_requests"] == held["successful_requests"] == 4
+    assert held["selected_requests"] == 6
+    assert held["create_receipt"]["remote_id"] == "msgbatch_5"
+    assert service.events() == before
+    assert _posts(service) == [("POST", BATCH)] * 5
 
 
 def _encode_requests(requests: Sequence[dict[str, object]]) -> bytes:
@@ -479,6 +645,9 @@ def test_installed_wave_retry_sealed_limit_across_three_jobs(
         traffic = service.events()
         pending = ordinary(tmp_path, *dispatch, code=3)["data"]
         assert pending["retried_requests"] == 3 and pending["successful_requests"] == 3
+        waited = ordinary(tmp_path, *dispatch, "--wait-seconds", "10", code=3)["data"]
+        assert waited["create_receipt"]["remote_id"] == "msgbatch_4"
+        assert waited["retried_requests"] == 3 and waited["successful_requests"] == 3
         ordinary(tmp_path, "batch", "resume", *scope, code=3)
         ordinary(tmp_path, *retry, *selection(exact), code=2)
         assert service.events() == traffic

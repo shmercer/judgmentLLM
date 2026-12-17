@@ -153,6 +153,8 @@ if TYPE_CHECKING:
     from httpx2 import Request, Response
 
     from judgmentllm.execution.anthropic_batch_retry import (
+        AnthropicBatchRetrySelectionV1,
+        OriginalCreates,
         RetryAuthorizationPlan,
         RetryCommand,
     )
@@ -2517,63 +2519,15 @@ def _project_retry_create(
         session.accept_receipt(create.intent, create.receipt)
 
 
-async def _dispatch_ordinary_retry(
+def _inspect_retry_authorization(
     session: AnthropicBatchSession,
     manifest: ExecutableRunManifestV14,
-    scope: OrdinaryBatchScope,
     command: RetryCommand,
-    sender: BatchCredentialSenderV1,
     scratch: Path,
-    spec: RunSpecification | None,
-    *,
-    require_originals: Callable[[], tuple[AnthropicBatchCreateIdentityV1, ...]]
-    | None = None,
-    require_previous: Callable[
-        [AnthropicBatchShardV1, AnthropicBatchCreateReceiptV1], bool
-    ]
-    | None = None,
-) -> BoundBatchOutcome:
-    from judgmentllm.execution.anthropic_batch_retry import (
-        inspect,
-        prepare,
-        retry_references,
-    )
+    plan: RetryAuthorizationPlan | None,
+) -> tuple[AnthropicBatchRetrySelectionV1, OriginalCreates]:
+    from judgmentllm.execution.anthropic_batch_retry import inspect
 
-    plan = _ordinary_retry_plan(session.repository, manifest)
-    if plan is not None and plan.command != command:
-        raise LifecycleError(
-            "validation",
-            "Anthropic Batch retry slot already belongs to a different retry command",
-        )
-    index = 0
-    previous = None
-    if plan is not None:
-        creates = _read_retry_creates(
-            session.repository,
-            plan,
-            sender,
-            scope,
-            session.adapter,
-            session.manifest_sha256,
-        )
-        for index, create in enumerate(creates):
-            if create is None:
-                break
-            if not create.projected:
-                _project_retry_create(session, create)
-                return BoundBatchOutcome(
-                    "ok"
-                    if create.receipt is not None and index == len(creates) - 1
-                    else "partial",
-                    create_receipt=create.receipt,
-                )
-            previous = create.receipt
-        else:
-            return BoundBatchOutcome("ok", create_receipt=previous)
-        if index:
-            assert previous is not None and require_previous is not None
-            if not require_previous(plan.shards[index - 1], previous):
-                return BoundBatchOutcome("partial", create_receipt=previous)
     inspection = ReadOnlyRepository(
         session.root,
         preserve_files=True,
@@ -2607,6 +2561,72 @@ async def _dispatch_ordinary_retry(
                 "validation",
                 "Anthropic Batch retry authorization no longer matches the saved evidence",
             )
+    return selection, original
+
+
+async def _dispatch_ordinary_retry(
+    session: AnthropicBatchSession,
+    manifest: ExecutableRunManifestV14,
+    scope: OrdinaryBatchScope,
+    command: RetryCommand,
+    sender: BatchCredentialSenderV1,
+    scratch: Path,
+    spec: RunSpecification | None,
+    *,
+    require_originals: Callable[[], tuple[AnthropicBatchCreateIdentityV1, ...]]
+    | None = None,
+    require_previous: Callable[
+        [AnthropicBatchShardV1, AnthropicBatchCreateReceiptV1], bool
+    ]
+    | None = None,
+    saved_plan: RetryAuthorizationPlan | None = None,
+) -> BoundBatchOutcome:
+    from judgmentllm.execution.anthropic_batch_retry import (
+        prepare,
+        retry_references,
+    )
+
+    plan = _ordinary_retry_plan(session.repository, manifest)
+    if saved_plan is not None and plan != saved_plan:
+        raise IntegrityError("Anthropic Batch retry authorization changed")
+    if plan is not None and plan.command != command:
+        raise LifecycleError(
+            "validation",
+            "Anthropic Batch retry slot already belongs to a different retry command",
+        )
+    index = 0
+    previous = None
+    creates: tuple[_FixtureCreate | None, ...] = ()
+    if plan is not None:
+        creates = _read_retry_creates(
+            session.repository,
+            plan,
+            sender,
+            scope,
+            session.adapter,
+            session.manifest_sha256,
+        )
+        for index, create in enumerate(creates):
+            if create is None:
+                break
+            if not create.projected:
+                _project_retry_create(session, create)
+                return BoundBatchOutcome(
+                    "ok"
+                    if create.receipt is not None and index == len(creates) - 1
+                    else "partial",
+                    create_receipt=create.receipt,
+                )
+            previous = create.receipt
+        else:
+            return BoundBatchOutcome("ok", create_receipt=previous)
+        if index:
+            assert previous is not None and require_previous is not None
+            if not require_previous(plan.shards[index - 1], previous):
+                return BoundBatchOutcome("partial", create_receipt=previous)
+    selection, original = _inspect_retry_authorization(
+        session, manifest, command, scratch, plan
+    )
     if require_originals is not None and require_originals() != original:
         raise IntegrityError("Anthropic Batch originals changed under ownership")
     if session.prepared is None:
@@ -2635,7 +2655,8 @@ async def _dispatch_ordinary_retry(
                 or _ordinary_retry_plan(session.repository, manifest) != registered
                 or require_originals() != registered.originals
                 or (
-                    index > 0
+                    saved_plan is None
+                    and index > 0
                     and (
                         previous is None
                         or require_previous is None
@@ -2646,6 +2667,39 @@ async def _dispatch_ordinary_retry(
                 raise IntegrityError(
                     "Anthropic Batch retry authority changed before create"
                 )
+            if saved_plan is not None:
+                _inspect_retry_authorization(
+                    session, manifest, command, scratch, registered
+                )
+                current = _read_retry_creates(
+                    session.repository,
+                    registered,
+                    sender,
+                    scope,
+                    session.adapter,
+                    session.manifest_sha256,
+                )
+                pending = current[index]
+                if (
+                    pending is None
+                    or pending.intent != intent
+                    or pending.receipt is not None
+                    or current[:index] != creates[:index]
+                ):
+                    raise IntegrityError("Anthropic Batch retry create journal changed")
+                assert require_previous is not None
+                for predecessor, create in zip(
+                    registered.shards[:index], current[:index], strict=True
+                ):
+                    if (
+                        create is None
+                        or not create.projected
+                        or create.receipt is None
+                        or not require_previous(predecessor, create.receipt)
+                    ):
+                        raise IntegrityError(
+                            "Anthropic Batch retry predecessor release changed"
+                        )
             session.budget.remaining()
 
         session.wave_forward_guard = guard
