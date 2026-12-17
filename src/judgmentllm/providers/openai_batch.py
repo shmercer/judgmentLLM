@@ -389,13 +389,19 @@ class OpenAIBatchAdapter:
                     )
                 ):
                     raise ProviderIntegrityError("OpenAI Batch headers or path differ")
-                body = await request.aread()
                 if method == "POST" and path == "/v1/files":
                     content_type = request.headers.get("content-type", "")
-                    if len(body) > len(expected[1]) + 16_384:
-                        raise ProviderIntegrityError(
-                            "OpenAI Batch multipart bound differs"
-                        )
+                    multipart_limit = len(expected[1]) + 16_384
+                    buffered = bytearray()
+                    async for chunk in request.stream:
+                        adapter.budget.read_ready()
+                        if len(buffered) + len(chunk) > multipart_limit:
+                            raise ProviderIntegrityError(
+                                "OpenAI Batch multipart bound differs"
+                            )
+                        buffered.extend(chunk)
+                    body = bytes(buffered)
+                    del buffered
                     message = BytesParser(policy=default).parsebytes(
                         b"Content-Type: "
                         + content_type.encode("ascii")
@@ -425,7 +431,15 @@ class OpenAIBatchAdapter:
                         raise ProviderIntegrityError(
                             "OpenAI Batch multipart differs from seal"
                         )
-                elif body != expected:
+                    # Forward the exact bytes checked above, including framing.
+                    request = http.Request(
+                        request.method,
+                        request.url,
+                        headers=request.headers,
+                        content=body,
+                        extensions=request.extensions,
+                    )
+                elif await request.aread() != expected:
                     raise ProviderIntegrityError(
                         "OpenAI Batch body differs from authorized bytes"
                     )

@@ -1381,14 +1381,15 @@ no replacement jobs automatically. For POSIX progress, add `--progress-jsonl`.
 
 Prepare with full capture, native structured outputs, cache off and an explicit
 output-token cap. To set job targets before sealing, use `--max-job-requests`
-and `--max-job-input-bytes`. New original jobs are capped at 128 physical
-requests or 16 MiB of encoded input and may split sooner on the estimated
+and `--max-job-input-bytes`. New original jobs are capped at 512 physical
+requests or 32 MiB of encoded input and may split sooner on the estimated
 input-token allowance. `--queue-input-tokens` accepts a known model queue allowance,
 and `--queue-utilization-percent` defaults to 80. Supplying these job controls
 explicitly selects the wave lifecycle for a one-job run too. If an expanded
 original file reports `collection_budget_unfit`, collect the original run with
-`--max-io-steps` omitted to allow automatic read sizing. Older seals carry their
-original limits.
+`--max-io-steps` omitted to allow automatic read sizing. For a newly sealed
+original job, the default row allowance fits its physical request count. Use
+`--max-result-rows` to checkpoint sooner. Older seals carry their original limits.
 
 Probe the installed executable with `judgmentllm --capabilities`. Look for
 `openai-responses-original-wave-wait-v1` before passing the new flags.

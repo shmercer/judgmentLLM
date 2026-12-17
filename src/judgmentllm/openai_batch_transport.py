@@ -156,6 +156,7 @@ def _ordinary_job_partition(
     baseline = {"gpt-6-luna": 20_000_000, "gpt-6.1-terra": 3_000_000}
     requests = min(options.max_requests, OPENAI_ORDINARY_MAX_REQUESTS)
     return OpenAIOrdinaryPartitionV1(
+        envelope_version=2,
         max_requests=requests,
         max_input_bytes=min(options.max_input_bytes, OPENAI_ORDINARY_MAX_INPUT_BYTES),
         max_result_source_bytes=requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES,

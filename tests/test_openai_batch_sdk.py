@@ -408,8 +408,9 @@ def test_explicit_default_mock_cli_option_is_rejected_for_openai(
     assert not service.events()
 
 
+@pytest.mark.parametrize("tamper", ["purpose", "multipart_size"])
 def test_actual_sdk_upload_serialization_is_validated_before_forward(
-    tmp_path: Any, monkeypatch: Any
+    tmp_path: Any, monkeypatch: Any, tamper: str
 ) -> None:
     from openai.resources.files import AsyncFiles
 
@@ -424,7 +425,11 @@ def test_actual_sdk_upload_serialization_is_validated_before_forward(
     original = AsyncFiles.create
 
     async def tampered(self: Any, **kwargs: Any) -> Any:
-        kwargs["purpose"] = "assistants"
+        if tamper == "purpose":
+            kwargs["purpose"] = "assistants"
+        else:
+            filename, data, media = kwargs["file"]
+            kwargs["file"] = (filename, data + b"x" * 16_385, media)
         return await original(self, **kwargs)
 
     monkeypatch.setattr(AsyncFiles, "create", tampered)

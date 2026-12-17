@@ -59,6 +59,7 @@ def prepare(
     input_padding: int = 0,
     job_options: tuple[str, ...] = (),
     expected_jobs: int | None = None,
+    reduced_jobs: bool = True,
 ):
     if comparative:
         config = study_config(MODELS[0])
@@ -113,7 +114,8 @@ def prepare(
     store = root / "store"
     selection = ("--run", "001", "--store", str(store))
     service = Service(root / "service.sqlite")
-    service.set("original_wave_members", 2)
+    if reduced_jobs:
+        service.set("original_wave_members", 2)
     prepared = cli(
         root,
         "batch",
@@ -988,7 +990,125 @@ def test_installed_expanded_original_upload_and_stream_recovery(tmp_path: Path) 
     )
 
 
-def test_expanded_source_limit_uses_sealed_job_target(tmp_path: Path) -> None:
+@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+def test_installed_original_job_above_pilot(tmp_path: Path, comparative: bool) -> None:
+    count = 130
+    selection, service, prepared = prepare(
+        tmp_path,
+        comparative=comparative,
+        requests=count,
+        expected_jobs=1,
+        reduced_jobs=False,
+    )
+    store = tmp_path / "store"
+    (job,) = plan_batch_jobs("001", store=store, schema_version=2).jobs
+    assert len(job.members) == count
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    submitted = invoke("submit", *selection)
+    receipt = submitted["original_jobs"][0]["acceptance"]
+    assert receipt == invoke("submit", *selection)["original_jobs"][0]["acceptance"]
+    wire, size = service.file("file-input_1")
+    assert size == len(wire) == job.input_bytes
+    assert [
+        (len(row), bytes_digest(row)) for row in wire.splitlines(keepends=True)
+    ] == [(member.row_bytes, member.row_sha256) for member in job.members]
+    with service.connect() as db:
+        db.execute(
+            "UPDATE jobs SET body=json_set(body, '$.error_file_id', NULL) WHERE id='batch_1'"
+        )
+    # One pass can commit more than 128 rows. Its prefix must survive a fresh
+    # process, and its earlier audit must still reopen after the final pass.
+    progress = invoke(
+        "collect", *selection, "--wait", "--max-result-rows", "129", exit_code=3
+    )
+    assert progress["batch"]["missing_members"] == 1
+    earlier = named_audit(tmp_path, selection)
+    assert earlier["manifest"]["cut"]["member_receipt_count"] == 129
+    final = invoke("collect", *selection, "--wait")
+    assert final["batch"]["missing_members"] == 0
+    assert final["original_jobs"][0]["acceptance"] == receipt
+    assert final["source_manifest_sha256"] == prepared["source_manifest_sha256"]
+    assert posts(service) == POSTS
+
+    audit = named_audit(tmp_path, selection)
+    members = records(companion(audit, "members.jsonl"))
+    assert len({entry["preparation"]["attempt_id"] for entry in members}) == count
+    assert sum(len(entry["result_ids"]) for entry in members) == count * (
+        1 if comparative else 2
+    )
+    assert (
+        sum(entry["evidence"]["usage"]["input_tokens"] for entry in members)
+        == 20 * count
+    )
+    assert (
+        sum(entry["evidence"]["usage"]["output_tokens"] for entry in members)
+        == 10 * count
+    )
+    assert earlier == cli(
+        tmp_path,
+        "results",
+        "provenance",
+        *selection,
+        "--bundle-id",
+        earlier["manifest"]["bundle_id"],
+    )
+    if not comparative:
+        schedule = wave_schedule(tmp_path, selection, audit, "--require-settled")
+        assert schedule["data"]["disposition"] == "settled"
+
+
+def test_installed_upload_above_old_input_limit(tmp_path: Path) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        requests=18,
+        input_padding=490_000,
+        job_options=("--queue-input-tokens", "60_000_000"),
+        expected_jobs=1,
+        reduced_jobs=False,
+    )
+    store = tmp_path / "store"
+    (job,) = plan_batch_jobs("001", store=store, schema_version=2).jobs
+    assert 16 * 1024**2 < job.input_bytes <= 32 * 1024**2
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    submitted = invoke("submit", *selection)
+    wire, size = service.file("file-input_1")
+    assert size == len(wire) == job.input_bytes
+    assert [
+        (len(row), bytes_digest(row)) for row in wire.splitlines(keepends=True)
+    ] == [(member.row_bytes, member.row_sha256) for member in job.members]
+    assert posts(service) == POSTS
+    output = invoke("collect", *selection, "--wait", exit_code=3)
+    assert output["batch"]["missing_members"] == 0
+    # A second pass verifies the present empty error file's EOF.
+    final = invoke("collect", *selection, "--wait")
+    assert ("GET", "/v1/files/file-error_1/content") in service.events()
+    assert final["original_jobs"] == submitted["original_jobs"]
+    assert posts(service) == POSTS
+
+
+def test_new_original_result_file_cannot_exceed_its_physical_row_count(
+    tmp_path: Path,
+) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        expected_jobs=1,
+        reduced_jobs=False,
+        job_options=("--max-job-requests", "3"),
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    submitted = invoke("submit", *selection)
+    body, _ = service.file("file-output_1")
+    extra = body + body.splitlines(keepends=True)[0]
+    service.file("file-output_1", body=extra, declared=len(extra))
+    failed = invoke("collect", *selection, "--wait", exit_code=1)
+    assert "source_framing" in failed["collection"]["codes"]
+    assert failed["original_jobs"] == submitted["original_jobs"]
+    audit = named_audit(tmp_path, selection)
+    assert audit["manifest"]["cut"]["member_receipt_count"] == 3
+    assert posts(service) == POSTS
+
+
+def test_expanded_source_limit_uses_sealed_job_members(tmp_path: Path) -> None:
     selection, service, _ = prepare(
         tmp_path,
         comparative=True,
@@ -1001,14 +1121,14 @@ def test_expanded_source_limit_uses_sealed_job_target(tmp_path: Path) -> None:
         expected_jobs=1,
     )
     plan = plan_batch_jobs("001", store=tmp_path / "store")
-    assert plan.effective_limits.max_requests == 128
-    assert plan.effective_limits.max_input_bytes == 16 * 1024**2
+    assert plan.effective_limits.max_requests == 512
+    assert plan.effective_limits.max_input_bytes == 32 * 1024**2
     assert plan.route_limits is not None
-    assert plan.route_limits.max_result_source_bytes == 32 * 1024**2
+    assert plan.route_limits.max_result_source_bytes == 128 * 1024**2
     invoke = partial(cli, tmp_path, "batch", study=True)
     submitted = invoke("submit", *selection)
     service.file(
-        "file-output_1", declared=plan.route_limits.max_result_source_bytes + 1
+        "file-output_1", declared=3 * plan.route_limits.max_result_record_bytes + 1
     )
     result = invoke("collect", *selection, "--wait", exit_code=1)
     assert "source_limit" in result["collection"]["codes"]

@@ -348,10 +348,11 @@ OPENAI_ORDINARY_RETRY_MAX_REQUESTS = (
     OPENAI_ORDINARY_RETRY_SOURCE_BYTES // OPENAI_ORDINARY_RESULT_RECORD_BYTES
 )
 OPENAI_ORDINARY_RETRY_MAX_INPUT_BYTES = 2 * 1024**2
-# Fit one full original job within the existing 128-row collection pass and
-# the unchanged OpenAI shard and multipart upload envelope.
-OPENAI_ORDINARY_MAX_REQUESTS = 128
-OPENAI_ORDINARY_MAX_INPUT_BYTES = 16 * 1024**2
+OPENAI_ORDINARY_V1_MAX_REQUESTS = 128
+OPENAI_ORDINARY_V1_MAX_INPUT_BYTES = 16 * 1024**2
+# Bound worst-case result replay and per-job evidence verification.
+OPENAI_ORDINARY_MAX_REQUESTS = 512
+OPENAI_ORDINARY_MAX_INPUT_BYTES = 32 * 1024**2
 OPENAI_ORDINARY_RESULT_SOURCE_BYTES = (
     OPENAI_ORDINARY_MAX_REQUESTS * OPENAI_ORDINARY_RESULT_RECORD_BYTES
 )
@@ -380,6 +381,9 @@ class OpenAIJobOptionsV1(EvidenceModel):
 class OpenAIOrdinaryPartitionV1(EvidenceModel):
     """Sealed local envelopes for one original Responses job."""
 
+    envelope_version: Literal[1, 2] = Field(
+        default=1, exclude_if=lambda value: value == 1
+    )
     # Defaults retain the immutable encoding of existing ordinary wave runs.
     max_requests: int = Field(default=32, gt=0, le=OPENAI_ORDINARY_MAX_REQUESTS)
     max_input_bytes: int = Field(
@@ -422,6 +426,22 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
     def paired_bounds(self) -> Self:
         if self.max_requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES > self.source_bytes:
             raise ValueError("OpenAI job size exceeds its result source envelope")
+        if self.envelope_version == 2:
+            if (
+                self.max_result_source_bytes
+                != self.max_requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES
+                or self.queue_budget is None
+            ):
+                raise ValueError(
+                    "OpenAI envelope requires exact source and queue bounds"
+                )
+        elif (
+            self.max_requests > OPENAI_ORDINARY_V1_MAX_REQUESTS
+            or self.max_input_bytes > OPENAI_ORDINARY_V1_MAX_INPUT_BYTES
+            or self.source_bytes
+            > OPENAI_ORDINARY_V1_MAX_REQUESTS * OPENAI_ORDINARY_RESULT_RECORD_BYTES
+        ):
+            raise ValueError("Historical OpenAI wave bounds differ")
         if self.max_result_source_bytes is None and self.max_input_bytes > 131_072:
             raise ValueError("Historical OpenAI wave input bound differs")
         if (self.utilization_percent is None) != (self.queue_input_tokens is None) or (

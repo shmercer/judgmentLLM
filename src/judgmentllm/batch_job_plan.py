@@ -448,6 +448,12 @@ def _plan_batch_jobs(
             max_requests=sealed.max_members, max_input_bytes=sealed.max_input_bytes
         )
         route_input = route.input if route else preparation
+        if (
+            isinstance(manifest, ExecutableRunManifestV13)
+            and manifest.ordinary_partition is not None
+            and manifest.ordinary_partition.envelope_version == 2
+        ):
+            preparation = route_input
         provider_requests = provider.max_requests if provider else None
         effective = BatchJobSizeV1(
             max_requests=min(
