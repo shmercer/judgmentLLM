@@ -18,10 +18,15 @@ from scripts import install_linux
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 WINDOWS = sys.platform == "win32"
-SCRIPT = SCRIPTS / ("install_windows.py" if WINDOWS else "install_linux.py")
+MACOS = sys.platform == "darwin"
+SCRIPT = SCRIPTS / {
+    "darwin": "install_macos.py",
+    "linux": "install_linux.py",
+    "win32": "install_windows.py",
+}.get(sys.platform, "install_linux.py")
 PAYLOAD = "a" * 64
 pytestmark = pytest.mark.skipif(
-    sys.platform not in {"linux", "win32"}, reason="Offline installers"
+    sys.platform not in {"darwin", "linux", "win32"}, reason="Offline installers"
 )
 
 
@@ -79,12 +84,23 @@ def fixture(
     return path, wheel
 
 
-def run(manifest: Path, destination: Path) -> subprocess.CompletedProcess[str]:
+def run(
+    manifest: Path, destination: Path, *, macos_entry: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     env = {"PATH": os.environ["PATH"], "HOME": str(manifest.parent)}
     if WINDOWS:
         env.update(SystemRoot=os.environ["SystemRoot"], TEMP=str(manifest.parent))
+    command = [sys.executable, "-I"]
+    if macos_entry is not None and not MACOS:
+        # Route the parent through macOS dispatch. Its real pip/venv children
+        # still check the host interpreter and wheel tags on Linux.
+        command += [
+            "-c",
+            "import runpy, sys; sys.platform = 'darwin'; "
+            "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
+        ]
     return subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), str(manifest), str(destination)],
+        [*command, str(macos_entry or SCRIPT), str(manifest), str(destination)],
         text=True,
         capture_output=True,
         env=env,
@@ -92,7 +108,8 @@ def run(manifest: Path, destination: Path) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.mark.skipif(
-    WINDOWS, reason="Exercises the original standalone Linux entry point"
+    sys.platform != "linux",
+    reason="Exercises the original standalone Linux entry point",
 )
 def test_python_39_receives_minimum_version_diagnostic(tmp_path: Path) -> None:
     # Simulate the older typing module before executing the standalone entry point.
@@ -132,7 +149,7 @@ def test_success_and_existing_destination(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     console = dest / ("Scripts/judgmentllm.exe" if WINDOWS else "bin/judgmentllm")
     assert console.is_file()
-    if WINDOWS:
+    if WINDOWS or MACOS:
         # Paths may include a non-ASCII user directory on native runners.
         r_path = json.dumps(str(console), ensure_ascii=False)
         r_path = "".join(c if c.isascii() else f"\\U{ord(c):08x}" for c in r_path)
@@ -276,7 +293,9 @@ def test_console_failures_are_safe(
     assert dest.is_dir()
 
 
-@pytest.mark.skipif(WINDOWS, reason="Exercises the original Linux entry point")
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Exercises the original Linux entry point"
+)
 @pytest.mark.parametrize("fails_in_preflight", [True, False])
 def test_bootstrap_failure_reports_prerequisites(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails_in_preflight: bool
@@ -313,14 +332,24 @@ def test_missing_console_leaves_incomplete_install(tmp_path: Path) -> None:
     assert dest.is_dir()
 
 
-@pytest.mark.skipif(WINDOWS, reason="Checks the Windows entry point on Linux")
-def test_windows_entry_refuses_linux(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "script, target, name",
+    [
+        ("install_windows.py", "win32", "Windows"),
+        ("install_macos.py", "darwin", "macOS"),
+    ],
+)
+def test_entry_refuses_wrong_os(
+    tmp_path: Path, script: str, target: str, name: str
+) -> None:
+    if sys.platform == target:
+        pytest.skip("Requires a different OS from the entry point")
     dest = tmp_path / "study backend"
     result = subprocess.run(
         [
             sys.executable,
             "-I",
-            str(SCRIPTS / "install_windows.py"),
+            str(SCRIPTS / script),
             "absent.json",
             str(dest),
         ],
@@ -328,7 +357,7 @@ def test_windows_entry_refuses_linux(tmp_path: Path) -> None:
         capture_output=True,
     )
     assert result.returncode == 1
-    assert result.stderr == "Installation failed: Windows is required\n"
+    assert result.stderr == f"Installation failed: {name} is required\n"
     assert not result.stdout
     assert not dest.exists()
 
@@ -343,8 +372,9 @@ def test_windows_refuses_alternate_stream_wheel(tmp_path: Path) -> None:
     assert not dest.exists()
 
 
-def test_windows_entry_reports_missing_companion(tmp_path: Path) -> None:
-    entry = tmp_path / "install_windows.py"
+@pytest.mark.parametrize("script", ["install_macos.py", "install_windows.py"])
+def test_entry_reports_missing_companion(tmp_path: Path, script: str) -> None:
+    entry = tmp_path / script
     shutil.copyfile(SCRIPTS / entry.name, entry)
     dest = tmp_path / "study backend"
     result = subprocess.run(
@@ -353,10 +383,71 @@ def test_windows_entry_reports_missing_companion(tmp_path: Path) -> None:
         capture_output=True,
     )
     assert result.returncode == 1
-    assert "keep install_linux.py beside install_windows.py" in result.stderr
+    assert f"keep install_linux.py beside {script}" in result.stderr
     assert "Traceback" not in result.stderr
     assert not result.stdout
     assert not dest.exists()
+
+
+@pytest.mark.skipif(WINDOWS, reason="Exercises the macOS entry point on POSIX")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "hash mismatch",
+        "wheel tag",
+        "incompatible Python",
+        "dependency",
+        "identity",
+    ],
+)
+def test_macos_preview_entry(tmp_path: Path, case: str) -> None:
+    bundle = tmp_path / "Study Bundle"
+    bundle.mkdir()
+    for script in ("install_macos.py", "install_linux.py"):
+        shutil.copyfile(SCRIPTS / script, bundle / script)
+    manifest, wheel = fixture(
+        bundle,
+        tag="py3-none-win_arm64" if case == "wheel tag" else "py3-none-any",
+        requires="missing-test-dependency>=1" if case == "dependency" else None,
+        requires_python=">=99" if case == "incompatible Python" else None,
+        payload="b" * 64 if case == "identity" else PAYLOAD,
+    )
+    # An unlisted wheel in the handoff directory never reaches pip.
+    (bundle / "unlisted-1.0-py3-none-any.whl").write_bytes(b"not a wheel")
+    if case == "hash mismatch":
+        wheel.write_bytes(b"corrupt")
+    dest = tmp_path / "Application Support" / "JudgmentLLM Study Backend"
+    dest.parent.mkdir()
+    result = run(manifest, dest, macos_entry=bundle / "install_macos.py")
+    if case == "success":
+        assert result.returncode == 0, result.stderr
+        console = dest / "bin" / "judgmentllm"
+        assert console.is_file()
+        assert str(console) in result.stdout
+        assert "RUBRICLLM_BACKEND" in result.stdout
+        assert "PAIRWISELLM_BACKEND" in result.stdout
+        return
+    assert result.returncode == 1
+    assert "Sys.setenv" not in result.stdout
+    if case == "hash mismatch":
+        assert "wheel verification failed" in result.stderr
+    elif case in {"wheel tag", "incompatible Python"}:
+        diagnostic = (
+            "not a supported wheel on this platform"
+            if case == "wheel tag"
+            else "requires a different Python"
+        )
+        assert diagnostic in result.stderr
+        assert (
+            "Python version and architecture specified for this bundle" in result.stderr
+        )
+    elif case == "dependency":
+        assert "missing-test-dependency" in result.stdout.lower()
+        assert "incomplete" in result.stderr
+    else:
+        assert "installed console identity does not match the manifest" in result.stderr
+    assert dest.is_dir() is (case in {"dependency", "identity"})
 
 
 UNICODE_WINDOWS_CONSOLE = r"C:\Study Files\Café 研究 😀\Scripts\judgmentllm.exe"
@@ -369,7 +460,7 @@ def legacy_windows_output(monkeypatch: pytest.MonkeyPatch) -> str:
         monkeypatch.context() as patch,
     ):
         patch.setattr(sys, "stdout", output)
-        install_linux.report_installation(UNICODE_WINDOWS_CONSOLE, windows=True)
+        install_linux.report_installation(UNICODE_WINDOWS_CONSOLE, platform="win32")
         output.seek(0)
         return output.read()
 
@@ -390,7 +481,19 @@ def test_windows_r_selection_round_trips_after_legacy_output(
     legacy_windows_output: str,
 ) -> None:
     selection = legacy_windows_output.splitlines()[2]
-    expected = UNICODE_WINDOWS_CONSOLE.encode("utf-8").hex()
+    assert_r_selection(selection, UNICODE_WINDOWS_CONSOLE)
+
+
+@pytest.mark.r_interop
+def test_macos_r_selection_round_trips(capsys: pytest.CaptureFixture[str]) -> None:
+    console = "/Users/Researcher/Library/Application Support/Café 😀/bin/judgmentllm"
+    install_linux.report_installation(console, platform="darwin")
+    selection = capsys.readouterr().out.splitlines()[2]
+    assert_r_selection(selection, console)
+
+
+def assert_r_selection(selection: str, console: str) -> None:
+    expected = console.encode("utf-8").hex()
     script = (
         selection
         + f"""

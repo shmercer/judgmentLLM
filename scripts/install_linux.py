@@ -56,7 +56,10 @@ def install(
     manifest_path: str | Path, destination: str | Path, *, platform: str = "linux"
 ) -> None:
     windows = platform == "win32"
+    macos = platform == "darwin"
     if sys.platform != platform:
+        if macos:
+            fail("macOS is required")
         fail("Windows is required" if windows else "Linux is required")
     scripts = "Scripts" if windows else "bin"
     python_name = "python.exe" if windows else "python"
@@ -150,6 +153,8 @@ def install(
             )
         else:
             env["PATH"] = "/usr/bin:/bin"
+            if macos:
+                env["TMPDIR"] = temporary
         install_args = [
             "-I",
             "-m",
@@ -177,8 +182,15 @@ def install(
             errors="replace",
         )
         if check.returncode:
+            guidance = (
+                "\nUse the Python version and architecture specified for this bundle, "
+                "or ask your maintainer for a bundle matched to your Mac and Python."
+                if macos
+                else ""
+            )
             fail(
-                f"wheel compatibility check failed for {sys.executable}: {check.stderr.strip()}"
+                f"wheel compatibility check failed for {sys.executable}: "
+                f"{check.stderr.strip()}{guidance}"
             )
 
         dest.mkdir(mode=0o700)
@@ -229,7 +241,7 @@ def install(
             raise ValueError(
                 f"{exc}. Installation is incomplete; inspect {dest} and remove it only if safe, or choose a new destination"
             ) from exc
-    report_installation(str(console), windows=windows)
+    report_installation(str(console), platform=platform)
 
 
 def display_text(message: str, stream: TextIO) -> str:
@@ -237,10 +249,11 @@ def display_text(message: str, stream: TextIO) -> str:
     return message.encode(encoding, errors="backslashreplace").decode(encoding)
 
 
-def report_installation(console: str, *, windows: bool) -> None:
-    display_path = display_text(console, sys.stdout) if windows else console
-    r_path = json.dumps(console, ensure_ascii=not windows)
-    if windows:
+def report_installation(console: str, *, platform: str) -> None:
+    portable_output = platform in {"win32", "darwin"}
+    display_path = display_text(console, sys.stdout) if portable_output else console
+    r_path = json.dumps(console, ensure_ascii=not portable_output)
+    if portable_output:
         # R string literals need one Unicode escape per code point, including
         # supplementary characters. JSON's ASCII mode uses UTF-16 surrogate pairs.
         r_path = re.sub(
@@ -270,7 +283,7 @@ def main(platform: str = "linux", description: str | None = __doc__) -> int:
         install(args.manifest, args.destination, platform=platform)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         message = f"Installation failed: {exc}"
-        if platform == "win32":
+        if platform in {"win32", "darwin"}:
             message = display_text(message, sys.stderr)
         print(message, file=sys.stderr)
         return 1
