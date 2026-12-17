@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from batch_clock import batch_clock
@@ -31,13 +31,14 @@ from judgmentllm import (
 )
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
+    BatchOperationReceiptV1,
     BatchStopV1,
 )
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution import _openai_original_waves
 from judgmentllm.lifecycle_models import BatchProgressEventV1
 from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
-from judgmentllm.persistence.native_batch import put
+from judgmentllm.persistence.native_batch import fact, put
 from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
 from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
@@ -1291,6 +1292,7 @@ def exercise_partitioned_wave_retry(
     *,
     comparative: bool = False,
     job_options: tuple[str, ...] = (),
+    wait: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     saved, service, invoke, original, failed, partial_audit = prepare_expired_waves(
         tmp_path,
@@ -1331,6 +1333,10 @@ def exercise_partitioned_wave_retry(
             for argument in ("--request-uid", parent["request_uid"])
         )
     service.set("initial_status", "expired")
+    wait_args = ("--wait-seconds", "20")
+    if wait:
+        invoke(*retry, *wait_args, exit_code=2, error_category="validation")
+        assert posts(service) == POSTS * 2
     invoke(*retry, cut="after_openai_retry_attempts", exit_code=77)
     assert posts(service) == POSTS * 2
     registered = named_audit(tmp_path, saved)
@@ -1339,7 +1345,22 @@ def exercise_partitioned_wave_retry(
     assert [job["preparation"]["member_count"] for job in jobs] == [2, 2, 2, 1]
     assert [job["remote_id"] for job in jobs] == ["batch_1", "batch_2", None, None]
 
-    first = invoke(*retry, exit_code=3)
+    if wait:
+        service.set("initial_status", "in_progress")
+        first = invoke(
+            *retry, "--wait-seconds", "1", cut="retry_wait_clock", exit_code=3
+        )
+        assert [event for event in service.events() if event[0] == "SLEEP"] == [
+            ("SLEEP", "0"),
+            ("SLEEP", "1.0"),
+        ]
+        assert service.events()[-1] == ("SLEEP", "1.0")
+        with service.connect() as db:
+            db.execute(
+                "UPDATE jobs SET body=json_set(body, '$.status', 'expired') WHERE id='batch_3'"
+            )
+    else:
+        first = invoke(*retry, exit_code=3)
     assert first["retry_shard_id"] == retry_ids[0]
     assert first["retry_shard_ids"] == retry_ids
     assert first["eligible_requests"] == first["selected_requests"] == 3
@@ -1349,12 +1370,16 @@ def exercise_partitioned_wave_retry(
     assert posts(service) == POSTS * 3
 
     expire_wave(service, 3, count=1)
+    traffic = service.events()
+    invoke("status", *saved, key="")
+    assert service.events() == traffic
     invoke("collect", *saved, "--wait", exit_code=3)
-    invoke("resume", *saved, exit_code=3)
+    if not wait:
+        invoke("resume", *saved, exit_code=3)
     assert posts(service) == POSTS * 3
     service.set("initial_status", "completed")
     service.set("lose_create_ack", True)
-    uncertain = invoke(*retry, exit_code=3)
+    uncertain = invoke(*retry, *(wait_args if wait else ()), exit_code=3)
     assert uncertain["retry_shard_ids"] == retry_ids
     assert uncertain["retried_requests"] == 2
     assert uncertain["successful_requests"] == 1
@@ -1362,22 +1387,26 @@ def exercise_partitioned_wave_retry(
     service.set("lose_create_ack", False)
     invoke(
         *retry,
+        *(wait_args if wait else ()),
         key="synthetic-replacement-key",
         exit_code=2,
         error_category="retry_account_unverified",
     )
     service.set("incomplete_batch_listing", True)
-    invoke(*retry, exit_code=3)
+    invoke(*retry, *(wait_args if wait else ()), exit_code=3)
     invoke("collect", *saved, "--wait", exit_code=3)
     assert posts(service) == POSTS * 4
     service.set("incomplete_batch_listing", False)
-    accepted = invoke(*retry)
+    accepted = invoke(*retry, *(wait_args if wait else ()))
     assert accepted["retry_shard_ids"] == retry_ids
     assert accepted["retried_requests"] == 3
     assert accepted["create_receipt"]["remote_id"] == "batch_4"
-    invoke("collect", *saved, "--wait", exit_code=3)
-    invoke("resume", *saved)
-    invoke("collect", *saved, "--wait")
+    if not wait:
+        invoke("collect", *saved, "--wait", exit_code=3)
+        invoke("resume", *saved)
+        invoke("collect", *saved, "--wait")
+    else:
+        assert accepted["successful_requests"] == 2
     final = invoke(*retry)
     assert final["successful_requests"] == 2
     assert final["remaining_failed_requests"] == 1
@@ -1533,6 +1562,268 @@ def test_installed_partitioned_wave_retry(
     tmp_path: Path, job_options: tuple[str, ...]
 ) -> None:
     exercise_partitioned_wave_retry(tmp_path, job_options=job_options)
+
+
+def test_installed_wait_advances_partitioned_rubric_retry(tmp_path: Path) -> None:
+    exercise_partitioned_wave_retry(tmp_path, wait=True)
+
+
+@contextmanager
+def capture_retry_progress(monkeypatch: pytest.MonkeyPatch) -> Generator[list[str]]:
+    progress: list[str] = []
+    run = subprocess.run
+
+    def capture(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = cast("subprocess.CompletedProcess[str]", run(*args, **kwargs))
+        progress.extend(
+            record["category"]
+            for line in result.stderr.splitlines()
+            if (record := json.loads(line))["event"] == "progress"
+        )
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", capture)
+        yield progress
+
+
+@pytest.mark.parametrize("boundary", ["receipt-conflict", "eof-and-deadline"])
+def test_retry_wait_checks_every_predecessor_and_the_forward_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    saved, service, _ = prepare(tmp_path, requests=6)
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    service.set("initial_status", "expired")
+    invoke("submit", *saved, exit_code=3)
+    failed: list[str] = []
+    for ordinal in range(1, 4):
+        failed += expire_wave(service, ordinal, count=2)
+        invoke("collect", *saved, "--wait", exit_code=3)
+        invoke("collect", *saved, "--wait", exit_code=3 if ordinal < 3 else 0)
+        if ordinal < 3:
+            invoke("resume", *saved, exit_code=3)
+    original = named_audit(tmp_path, saved)
+    with service.connect() as db:
+        for row in records(companion(original, "members.jsonl")):
+            parent = row["preparation"]
+            assert parent["member_key"] in failed
+            uid = parent["request_uid"]
+            child = semantic_digest(
+                "batch-member-key-v1", ["001", uid, stable_id("attempt", "001", uid, 2)]
+            )
+            db.execute(
+                "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+                (child, parent["member_key"]),
+            )
+
+    db_path = Path(saved[-1]) / "registry.sqlite3"
+    with closing(sqlite3.connect(db_path)) as db:
+        (original_event,) = db.execute("SELECT max(event_seq) FROM events").fetchone()
+    retry = (
+        "retry",
+        *saved,
+        "--bundle-id",
+        original["manifest"]["bundle_id"],
+        "--retry-id",
+        "three-jobs",
+    )
+    service.set("initial_status", "completed")
+    for accepted in (2, 4):
+        accepted_status = invoke(*retry, exit_code=3)
+        assert accepted_status["retried_requests"] == accepted
+        for _ in range(2):
+            invoke("collect", *saved, "--wait", exit_code=3)
+    assert posts(service) == POSTS * 5
+    wait = (*retry, "--wait-seconds", "20")
+
+    if boundary == "receipt-conflict":
+        first_retry = accepted_status["retry_shard_ids"][0]
+        with (
+            Repository(Path(saved[-1])) as repository,
+            ExecutorOwnership(repository, "001") as owner,
+        ):
+            assert owner.owner is not None
+            seq, raw = repository.connection.execute(
+                "SELECT f.fact_seq,f.record_json FROM batch_facts f JOIN batch_operations o "
+                "ON f.run_id=o.run_id AND f.entity_id=o.instance_id "
+                "WHERE o.shard_id=? AND o.kind='upload' AND f.kind='operation'",
+                (first_retry,),
+            ).fetchone()
+            genuine = BatchOperationReceiptV1.model_validate_json(raw)
+            contrary = genuine.model_copy(update={"remote_id": "file-contradictory"})
+            digest = fact(
+                repository,
+                "001",
+                owner.owner.token,
+                "operation",
+                genuine.instance_id,
+                contrary,
+            )
+        with corrupt_synthetic_registry(db_path, "batch_facts_immutable_update") as db:
+            # Keep both retained receipts with the genuine projection latest.
+            (later,) = db.execute(
+                "SELECT fact_seq FROM batch_facts WHERE receipt_sha256=?", (digest,)
+            ).fetchone()
+            db.execute("UPDATE batch_facts SET fact_seq=-1 WHERE fact_seq=?", (seq,))
+            db.execute(
+                "UPDATE batch_facts SET fact_seq=? WHERE fact_seq=?", (seq, later)
+            )
+            db.execute("UPDATE batch_facts SET fact_seq=? WHERE fact_seq=-1", (later,))
+
+        def journal() -> tuple[list[tuple[object, ...]], ...]:
+            with closing(sqlite3.connect(db_path)) as db:
+                return (
+                    db.execute(
+                        "SELECT * FROM retry_operations ORDER BY rowid"
+                    ).fetchall(),
+                    db.execute(
+                        "SELECT * FROM batch_operations ORDER BY rowid"
+                    ).fetchall(),
+                    db.execute(
+                        "SELECT * FROM batch_prepared_members ORDER BY rowid"
+                    ).fetchall(),
+                    db.execute(
+                        "SELECT record_json FROM batch_facts WHERE kind='operation' AND entity_id=? ORDER BY fact_seq",
+                        (genuine.instance_id,),
+                    ).fetchall(),
+                )
+
+        before = journal()
+        assert [
+            BatchOperationReceiptV1.model_validate_json(str(row[0]))
+            for row in before[-1]
+        ] == [contrary, genuine]
+        try:
+            invoke(*wait, exit_code=1, error_category="execution")
+        finally:
+            assert posts(service) == POSTS * 5
+        assert journal() == before
+        return
+
+    # Hide EOF from the first retry job while leaving the immediate predecessor intact.
+    with corrupt_synthetic_registry(db_path, "events_no_update") as db:
+        seq, state = db.execute(
+            "SELECT event_seq,new_state FROM events WHERE event_seq>? "
+            "AND new_state LIKE 'openai-collector-eof-v1:%' ORDER BY event_seq LIMIT 1",
+            (original_event,),
+        ).fetchone()
+        db.execute("UPDATE events SET new_state=NULL WHERE event_seq=?", (seq,))
+    invoke(*wait, exit_code=1, error_category="execution")
+    assert posts(service) == POSTS * 5
+    with corrupt_synthetic_registry(db_path, "events_no_update") as db:
+        db.execute("UPDATE events SET new_state=? WHERE event_seq=?", (state, seq))
+
+    with capture_retry_progress(monkeypatch) as progress:
+        timed_out = invoke(
+            *wait, "--progress-jsonl", exit_code=3, cut="expire_retry_forward"
+        )
+    assert ("DEADLINE", "retry_forward") in service.events()
+    assert timed_out["retried_requests"] == timed_out["successful_requests"] == 4
+    assert posts(service) == POSTS * 5
+    assert timed_out["create_receipt"] == accepted_status["create_receipt"]
+    assert timed_out["retry_shard_ids"] == accepted_status["retry_shard_ids"]
+    assert progress == ["checking", "accepted"]
+    # The registered upload intent has no acceptance. A fresh waiter can only look it up.
+    invoke(*wait, exit_code=3)
+    assert posts(service) == POSTS * 5
+    with (
+        Repository(Path(saved[-1])) as repository,
+        ExecutorOwnership(repository, "001"),
+    ):
+        put(
+            repository,
+            "001",
+            BatchStopV1(run_id="001", kind="stop"),
+            reference="batch/stop.json",
+        )
+    traffic = len(service.events())
+    invoke(*wait, exit_code=2, error_category="validation")
+    assert not [
+        event for event in service.events()[traffic:] if event[0] in ("GET", "POST")
+    ]
+
+
+@pytest.mark.parametrize("boundary", ["before-create", "after-create-receipt"])
+def test_retry_wait_deadline_reports_the_latest_committed_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    saved, service, invoke, original, failed, _ = prepare_expired_waves(
+        tmp_path, comparative=False, overflow=True
+    )
+    with service.connect() as db:
+        for row in records(companion(original, "members.jsonl")):
+            parent = row["preparation"]
+            if parent["member_key"] in failed:
+                uid = parent["request_uid"]
+                child = semantic_digest(
+                    "batch-member-key-v1",
+                    ["001", uid, stable_id("attempt", "001", uid, 2)],
+                )
+                db.execute(
+                    "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+                    (child, parent["member_key"]),
+                )
+    retry = (
+        "retry",
+        *saved,
+        "--bundle-id",
+        original["manifest"]["bundle_id"],
+        "--retry-id",
+        "receipt-deadline",
+    )
+    service.set("initial_status", "completed")
+    first = invoke(*retry, exit_code=3)
+    assert first["retried_requests"] == 2
+    for _ in range(2):
+        invoke("collect", *saved, "--wait", exit_code=3)
+    assert posts(service) == POSTS * 3
+
+    before_create = boundary == "before-create"
+    if before_create:
+        # Save the upload acknowledgment so the next invocation reaches create.
+        invoke(*retry, cut="after_batch_operation_receipt", exit_code=77)
+        assert posts(service) == POSTS * 3 + POSTS[:1]
+    expected_posts = POSTS * 3 + POSTS[:1] if before_create else POSTS * 4
+    traffic = len(service.events())
+    with capture_retry_progress(monkeypatch) as progress:
+        timed_out = invoke(
+            *retry,
+            "--wait-seconds",
+            "20",
+            "--progress-jsonl",
+            exit_code=3,
+            cut="expire_retry_forward"
+            if before_create
+            else "expire_retry_create_receipt",
+        )
+    events = service.events()[traffic:]
+    assert (
+        "DEADLINE",
+        "retry_forward" if before_create else "retry_create_receipt",
+    ) in events
+    assert posts(service) == expected_posts
+    assert ("GET", "/v1/batches/batch_4") not in events
+    assert timed_out["selected_requests"] == 3
+    assert timed_out["retried_requests"] == (2 if before_create else 3)
+    assert timed_out["successful_requests"] == 2
+    assert timed_out["retry_shard_ids"] == first["retry_shard_ids"]
+    assert progress == ["checking", "accepted"]
+    with ReadOnlyRepository(Path(saved[-1])) as repository:
+        job = first["retry_shard_ids"][int(not before_create)]
+        (raw,) = repository.connection.execute(
+            "SELECT f.record_json FROM batch_facts f JOIN batch_operations o "
+            "ON f.run_id=o.run_id AND f.entity_id=o.instance_id "
+            "JOIN submissions s ON s.run_id=o.run_id AND s.submission_id=o.instance_id "
+            "WHERE o.shard_id=? AND o.kind='create' AND f.kind='operation' AND s.certainty='accepted'",
+            (job,),
+        ).fetchone()
+        receipt = BatchOperationReceiptV1.model_validate_json(raw)
+    assert receipt.remote_id == ("batch_3" if before_create else "batch_4")
+    assert timed_out["create_receipt"] == receipt.model_dump(mode="json")
+    final = invoke(*retry, "--wait-seconds", "20", exit_code=3 if before_create else 0)
+    assert final["create_receipt"] == timed_out["create_receipt"]
+    assert final["retried_requests"] == timed_out["retried_requests"]
+    assert posts(service) == expected_posts
 
 
 def exercise_wave_retry(
@@ -1900,12 +2191,16 @@ def test_original_wave_retry_rechecks_evidence_under_ownership(
 
 
 @pytest.mark.r_interop
-@pytest.mark.parametrize("partitioned", [False, True], ids=["single", "partitioned"])
+@pytest.mark.parametrize(
+    ("partitioned", "wait"),
+    [(False, False), (True, False), (True, True)],
+    ids=["single", "partitioned", "partitioned-wait"],
+)
 def test_r_reads_installed_comparative_wave_retry(
-    tmp_path: Path, partitioned: bool
+    tmp_path: Path, partitioned: bool, wait: bool
 ) -> None:
     original, combined = (
-        exercise_partitioned_wave_retry(tmp_path, comparative=True)
+        exercise_partitioned_wave_retry(tmp_path, comparative=True, wait=wait)
         if partitioned
         else exercise_wave_retry(tmp_path, comparative=True)
     )
