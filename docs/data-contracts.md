@@ -291,8 +291,9 @@ Messages audit V3 and configured Gemini Developer audit V4. Gemini adds
 and `create_receipt_sha256`, the digest of the bound original named create
 receipt. The Gemini additions also appear in the Python descriptor.
 
-Ordinary OpenAI original waves return `rubric_schedule_version: 2` with the
-same row schema and a verified V2 `audit_manifest`. The descriptor adds
+Ordinary OpenAI and Anthropic waves return `rubric_schedule_version: 2` with
+the same row schema and the verified `audit_manifest` from their provider,
+V2 for OpenAI or V3 for Anthropic. The descriptor adds
 `cut_kind` (`original` or `combined`) and `disposition` (`partial`,
 `settled`, or `unknown` when conflicting source evidence prevents
 settlement). A combined cut includes retry jobs admitted to the audit.
@@ -302,7 +303,11 @@ An exhausted source can account for a withheld position through its
 withholding marker and committed cursor step. That position supplies no
 score and prevents settlement. The reader verifies each exhausted source
 even when another source is incomplete. Source conflicts recorded by the collector
-make the affected named cut's disposition `unknown`.
+make the affected named cut's disposition `unknown`. An Anthropic combined
+cut includes all retry shards registered at its cut, even if some are still
+awaiting acceptance. A wholly missing original job still contributes its
+sealed tasks to the schedule. Historical single-job Anthropic cuts keep the
+version 1 schedule descriptor and the original-only scope.
 
 The UTF-8 JSONL contains one row per original logical assessment in sealed
 essay, group and trait order. Each row has these fields.

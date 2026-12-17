@@ -273,6 +273,14 @@ def collector_eof_event(ready: AnthropicBatchReadyV1) -> str:
     return "anthropic-collector-eof-v1:" + bytes_digest(canonical_bytes(ready))
 
 
+def withheld_result_digest(source: str, position: int, *, over_limit: bool) -> str:
+    """Return the collector's prefix contribution for a withheld position."""
+    return semantic_digest(
+        "anthropic-batch-record-limit-v1" if over_limit else "batch-withheld-v1",
+        [source, position],
+    )
+
+
 def _verify_ready_identity(
     ready: AnthropicBatchReadyV1,
     seal: str,
@@ -1410,12 +1418,7 @@ class AnthropicBatchSession(BatchSession):
                     # can be a truncated source and must still fail.
                     if not terminated or error.code != "source_framing":
                         raise
-            digest = semantic_digest(
-                "anthropic-batch-record-limit-v1"
-                if line is None
-                else "batch-withheld-v1",
-                [source, position],
-            )
+            digest = withheld_result_digest(source, position, over_limit=line is None)
             first = False
             disputed = False
             if screened is not None:
@@ -1930,6 +1933,7 @@ def _bound_ordinary_receipt(
     scope: OrdinaryBatchScope,
     *,
     binding_reference: str | None = None,
+    acknowledged_event: int | None = None,
 ) -> AnthropicBatchCreateReceiptV1 | None:
     proof = read_reference(
         repository,
@@ -1968,6 +1972,27 @@ def _bound_ordinary_receipt(
             return None
         raise IntegrityError(
             f"{scope.name} Batch acknowledgment has an unregistered create binding"
+        )
+    if acknowledged_event is not None and (
+        not create.projected
+        or create.receipt is None
+        or repository.connection.execute(
+            "SELECT count(DISTINCT entity_id) FROM events WHERE run_id=? "
+            "AND entity_kind='artifact' AND kind='artifact_registered' AND owner_token IS NOT NULL "
+            "AND event_seq<? AND entity_id IN (?,?,?,?)",
+            (
+                run_id,
+                acknowledged_event,
+                bytes_digest(canonical_bytes(proof)),
+                proof.carrier_sha256,
+                proof.intent_sha256,
+                proof.receipt_sha256,
+            ),
+        ).fetchone()[0]
+        != 4
+    ):
+        raise IntegrityError(
+            "Anthropic Batch create binding was unavailable at acknowledgment"
         )
     if create.receipt is not None:
         return create.receipt
@@ -2368,6 +2393,8 @@ def _read_retry_create(
     scope: OrdinaryBatchScope,
     adapter: AnthropicBatchAdapter,
     seal: str,
+    *,
+    acknowledged_event: int | None = None,
 ) -> _FixtureCreate | None:
     from judgmentllm.execution.anthropic_batch_retry import retry_references
 
@@ -2446,6 +2473,7 @@ def _read_retry_create(
         adapter,
         scope,
         binding_reference=create_ref,
+        acknowledged_event=acknowledged_event,
     )
     if create is not None and receipt is not None:
         return _FixtureCreate(create.intent, receipt, projected=create.projected)

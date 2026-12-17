@@ -1365,6 +1365,20 @@ The [R/jsonlite fixture](../tests/fixtures/anthropic_original_waves.R) reads
 the actual partial, reconciled and missing-member cuts. Pass the scoring kind
 (`rubric` or `pairwise`) followed by the three audit manifest paths.
 
+### Read a verified Messages Batch rubric schedule
+
+Pass the saved original seal, audit bundle ID and audit manifest digest to
+`batch rubric-schedule`. Use `--include-retries` when the saved V3 wave audit
+includes retry jobs. Read the schedule JSONL from `artifacts.rubric_schedule`
+and the named companions from `data.audit_manifest`. The exported schedule
+keeps every original assessment, including assessments whose entire job is
+missing at the cut. Join results on `task_id` and `request_uid`, and join each
+result's `attempt_id` to its physical audit member. Count original planned
+requests by distinct schedule `request_uid`. Sum reported usage once per
+observation from `members.jsonl`, retaining null counts on failures. The
+[installed fixture](../tests/test_anthropic_wave_rubric_schedule.py) checks
+these joins in R/jsonlite for partial and settled original and combined cuts.
+
 ### Read Anthropic Messages Batch retry evidence
 
 Check for `anthropic-messages-expiration-retry-v1` in the installed CLI

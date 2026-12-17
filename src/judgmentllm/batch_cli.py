@@ -356,7 +356,8 @@ def register_commands(app: typer.Typer) -> None:
         include_retries: Annotated[
             bool,
             typer.Option(
-                "--include-retries", help="Select a cumulative OpenAI wave audit."
+                "--include-retries",
+                help="Select a cumulative ordinary OpenAI or Anthropic wave audit.",
             ),
         ] = False,
         require_settled: Annotated[
