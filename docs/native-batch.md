@@ -1875,12 +1875,14 @@ file, the default row quota fits the job, and the read budget uses its pinned
 byte size. At 128 MiB it reserves 32,834 I/O steps and 257 MiB of remaining byte
 budget, including headroom for 16 KiB fragments. The extra automatic steps
 apply only while collecting the file. A pass normally has a 30-second
-deadline. During an extended wait with the default pass deadline, an already
-admitted original output file with a saved prefix can use up to 30 additional
-seconds for full replay, tail collection and final metadata verification. The
-overall wait deadline still applies. The collector releases the selected source
-after that pass and uses the durable selection order on continuation. Original
-wave release checks and any later submission use the regular pass deadline.
+deadline. With an explicit overall wait and the default pass deadline,
+collect-only commands can give an admitted V2 original output file with a saved
+prefix up to 90 seconds in one pass. This covers full replay, tail collection
+and final File metadata verification. The caller's overall deadline and the
+existing I/O and row limits still apply. Wave-advancing waits retain the
+60-second replay ceiling. The collector releases the selected source after
+that pass and uses the durable selection order on continuation. Original wave
+release checks and any later submission use the regular pass deadline.
 An explicit lower `--max-result-rows` can checkpoint sooner. An explicit I/O
 limit that cannot fit the source returns `collection_budget_unfit`. Omit
 `--max-io-steps` to use automatic sizing. A file above its size bound returns

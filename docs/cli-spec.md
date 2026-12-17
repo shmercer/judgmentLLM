@@ -1345,7 +1345,8 @@ values up to 86,400 seconds. Omitting it keeps the existing short wait.
 `--deadline-seconds` sets an explicit pass limit. Extended wait accepts
 explicit pass limits up to 30 seconds. The default is 30 seconds. With the
 default, a current ordinary OpenAI Responses original output file with a
-saved prefix can use up to 60 seconds in one pass within the overall wait.
+saved prefix can use up to 90 seconds in one collect-only pass within the
+overall wait. Waits with `--advance-waves` retain the 60-second replay ceiling.
 [OpenAI source replay](native-batch.md#ordinary-openai-responses-original-waves)
 The native wait ceiling of 30 polling rounds per pass stays in effect. Extended wait uses at most one round
 and collects at most one present source per pass. A round can poll multiple
