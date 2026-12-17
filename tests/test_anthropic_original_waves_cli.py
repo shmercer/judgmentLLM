@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from pydantic import ValidationError
-from test_anthropic_comparative_batch_cli import MECHANISM
+from test_anthropic_comparative_batch_cli import CJ, MECHANISM, study_spec
 from test_anthropic_direct_collection_envelope import explanation, prepare_grouped
 from test_anthropic_ordinary_comparative_batch import comparative_case, verify_cut
 from test_anthropic_ordinary_haiku_batch import ordinary
@@ -709,38 +709,186 @@ def test_practical_grouped_results_replay_above_legacy_source_bound(
     assert service.events() == traffic
 
 
-def test_practical_byte_split_uses_encoded_messages_post(tmp_path: Path) -> None:
+@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+def test_practical_byte_split_uses_encoded_messages_post(
+    tmp_path: Path, comparative: bool
+) -> None:
     count = 30
-    spec = json.loads(write_case(tmp_path, capture="full", count=count).read_bytes())
-    spec.update(
-        model=HAIKU,
-        generation={"max_output_tokens": 2048},
-        prompt={"structured_output": "native", "native_mechanism": MECHANISM},
-    )
-    text = 'Water was measured near the lower bank. 雪 "sample" retained.\n' * 2500
-    (tmp_path / "responses.jsonl").write_text(
+    responses = tmp_path / "responses.jsonl"
+    if comparative:
+        spec = study_spec(HAIKU)
+        spec.update(input=str(responses), capture="full")
+        first = records(CJ / "pairs_demo.jsonl")[0]
+        reverse = records(CJ / "pairs_reversal_demo.jsonl")[0]
+        pairs = tmp_path / "pairs.jsonl"
+        pairs.write_text(
+            "".join(
+                json.dumps(row) + "\n"
+                for row in (
+                    first,
+                    reverse,
+                    *(
+                        first
+                        | {
+                            "pair_uid": f"{index:04}",
+                            "source_pair_uid": first["pair_uid"],
+                            "repetition_index": index,
+                        }
+                        for index in range(1, count - 1)
+                    ),
+                )
+            ),
+            encoding="utf-8",
+        )
+        spec["pairs"]["path"] = str(pairs)
+        item_ids = (first["left_item_id"], first["right_item_id"])
+    else:
+        spec = json.loads(
+            write_case(tmp_path, capture="full", count=count).read_bytes()
+        )
+        spec.update(
+            model=HAIKU,
+            generation={"max_output_tokens": 2048},
+            prompt={"structured_output": "native", "native_mechanism": MECHANISM},
+        )
+        item_ids = tuple(f"{i:03}" for i in range(1, count + 1))
+    text = 'Water was measured near the lower bank. 雪 "sample" retained.\n'
+    text *= 10_000 if comparative else 20_000
+    responses.write_text(
         "".join(
-            json.dumps({"item_id": f"{i:03}", "text": text}) + "\n"
-            for i in range(1, count + 1)
+            json.dumps({"item_id": item_id, "text": text}, ensure_ascii=False) + "\n"
+            for item_id in item_ids
         ),
         encoding="utf-8",
     )
-    service, scope, _ = prepare_case(tmp_path, spec)
+    service, scope, manifest = prepare_case(tmp_path, spec)
+    service.set("pairwise", comparative)
+    seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    planned = _status(tmp_path, scope)["original_jobs"]
     plan = plan_batch_jobs("001", store=tmp_path / "store")
     limit = plan.effective_limits.max_input_bytes
-    assert limit == 4 * 1024**2
+    assert limit == 32 * 1024**2
+    assert plan.effective_limits.max_requests == 512
+    assert plan.route_limits is not None
+    assert plan.route_limits.max_result_record_bytes == 64 * 1024
+    assert plan.route_limits.max_result_source_bytes == 32 * 1024**2
     first, second = plan.jobs
+    assert len(planned) == 2 and not service.events()
     assert len(first.members) + len(second.members) == count
     assert (
         first.input_bytes <= limit < first.input_bytes + 1 + second.members[0].row_bytes
     )
     assert second.input_bytes > 100_000
+
+    if not comparative:
+        service.set("expire_original_positions", list(range(18)))
+    ordinary(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault="after_ordinary_create_binding",
+        code=77,
+    )
+    proof = _proof(tmp_path, scope, seal, planned[0])
+    assert proof["acceptance"]["create_receipt"]["remote_id"] == "msgbatch_1"
+    traffic = service.events()
+    cli(
+        tmp_path, "batch", "collect", *scope, "--wait", mode="ordinary-replaced", code=2
+    )
+    assert service.events() == traffic
+    ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        fault="after_batch_cursor",
+        code=77,
+    )
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
+    assert _posts(service) == [("POST", BATCH)]
     ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
-    for index, job in enumerate(plan.jobs, 1):
+    original = _audit(tmp_path, scope)
+    original_jobs = records(companion(original, "jobs.jsonl"))
+    for index, (job, recorded) in enumerate(
+        zip(plan.jobs, original_jobs, strict=True), 1
+    ):
         body = service.body(index)
         assert len(body) == job.input_bytes
-        assert len(json.loads(body)["requests"]) == len(job.members)
+        assert (
+            hashlib.sha256(body).hexdigest()
+            == recorded["preparation"]["input"]["sha256"]
+        )
+        assert [row["custom_id"] for row in json.loads(body)["requests"]] == [
+            member.member_key for member in job.members
+        ]
     complete = _status(tmp_path, scope)
     assert complete["batch"]["accepted_jobs"] == 2
     assert complete["batch"]["missing_members"] == 0
+    assert _proof(tmp_path, scope, seal, planned[0]) == proof
     assert _posts(service) == [("POST", BATCH)] * 2
+    original_members = records(companion(original, "members.jsonl"))
+    members = original_members
+    if not comparative:
+        _retry_large_selection(
+            tmp_path, service, scope, original["manifest"]["bundle_id"]
+        )
+        current = _audit(tmp_path, scope)
+        members = records(companion(current, "members.jsonl"))
+        assert members[:count] == original_members
+    usage = [row["evidence"]["usage"] for row in members]
+    assert len({row["observation_id"] for row in usage}) == len(usage)
+    assert (
+        sum(row["input_tokens"] or 0 for row in usage)
+        == (count if comparative else count - 1) * 7
+    )
+    traffic = service.events()
+    ordinary(tmp_path, "batch", "resume", *scope)
+    assert service.events() == traffic
+
+
+def _retry_large_selection(
+    root: Path, service: Service, scope: tuple[str, ...], bundle: str
+) -> None:
+    retry = ("batch", "retry", *scope, "--bundle-id", bundle)
+    selection = cli(root, *retry, "--inspect", mode="closed")["data"]
+    eligible = [
+        row for row in selection["requests"] if row["reason"] == "verified_expiration"
+    ]
+    assert len(eligible) == 18
+    selected = eligible[1:]
+    retry += (
+        "--retry-id",
+        "retry-large",
+        "--expected-create-proof-sha256",
+        selection["create_proof_sha256"],
+        *(
+            flag
+            for row in reversed(selected)
+            for flag in ("--request-uid", row["request_uid"])
+        ),
+    )
+    ordinary(root, *retry, fault="after_anthropic_retry_attempts", code=77)
+    traffic = service.events()
+    ordinary(root, "batch", "collect", *scope, "--wait", code=3)
+    assert service.events() == traffic
+    ordinary(root, *retry, fault="after_ordinary_create_binding", code=77)
+    assert _posts(service) == [("POST", BATCH)] * 3
+    original = {
+        row["custom_id"]: row["params"]
+        for row in json.loads(service.body(1))["requests"]
+    }
+    body = service.body(3)
+    assert 16 * 1024**2 < len(body) <= 32 * 1024**2
+    child = json.loads(body)["requests"]
+    assert [row["params"] for row in child] == [
+        original[row["member_key"]] for row in selected
+    ]
+    assert not {row["custom_id"] for row in child} & original.keys()
+    ordinary(root, "batch", "collect", *scope, "--wait")
+    traffic = service.events()
+    settled = ordinary(root, *retry)["data"]
+    assert settled["successful_requests"] == len(selected)
+    assert settled["create_receipt"]["remote_id"] == "msgbatch_3"
+    assert service.events() == traffic
