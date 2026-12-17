@@ -4,12 +4,13 @@ from __future__ import annotations
 
 # pyright: reportPrivateUsage=false
 import asyncio
+import hmac
 from collections import deque
 from collections.abc import Sequence
 from contextvars import ContextVar
 from typing import Any, Literal, cast
 
-from judgmentllm._auth import _resolve_credentials
+from judgmentllm._auth import _resolve_credentials, _ResolvedCredentials
 from judgmentllm._bulk_dispatch import scoring_forward
 from judgmentllm.config import RunSpecification, RunSpecV4, validate_run_spec
 from judgmentllm.decisions.records import DecisionQuestionV1, OpenAIDecisionsContextV1
@@ -172,6 +173,7 @@ class OpenAIDecisionsAdapter:
         self.concurrency = concurrency
         self.http_transport = http_transport
         self._client: Any = None
+        self._client_credentials: _ResolvedCredentials | None = None
         self._responses: dict[
             str, tuple[ProviderAcknowledgmentV3, ProviderResponse]
         ] = {}
@@ -201,23 +203,35 @@ class OpenAIDecisionsAdapter:
         if expected != self.transport_context or spec.model != self.model:
             raise ProviderIntegrityError("Decisions runtime scope differs")
 
-    def validate_credentials(self) -> None:
+    def _execution_credentials(self) -> _ResolvedCredentials:
         if openai_sdk_version() != self.transport_context.sdk_version:
             raise OpenAIReadinessError("sdk_scope_mismatch")
         try:
-            _resolve_credentials("openai")
+            credentials = _resolve_credentials("openai")
+            key = credentials._api_key()
         except ValueError:
             raise OpenAIReadinessError("missing_credentials") from None
+        cached = self._client_credentials
+        if cached is not None and not hmac.compare_digest(
+            cached._api_key().encode("utf-8"), key.encode("utf-8")
+        ):
+            raise ProviderIntegrityError(
+                "OpenAI Decisions credential changed during execution"
+            )
+        return credentials
+
+    def validate_credentials(self) -> None:
+        self._execution_credentials()
 
     def prepare(self, *_args: Any, **_kwargs: Any) -> PreparedRequest:
         raise ProviderError("Decisions requires sealed preparation")
 
     async def _execution_client(self) -> Any:
+        credentials = self._execution_credentials()
         if self._client is not None:
             return self._client
-        self.validate_credentials()
         sdk, http = _sdk()
-        key = _resolve_credentials("openai")._api_key()
+        key = credentials._api_key()
         underlying: Any = self.http_transport or http.AsyncHTTPTransport(
             retries=0,
             limits=http.Limits(
@@ -302,6 +316,7 @@ class OpenAIDecisionsAdapter:
             max_retries=0,
             http_client=client,
         )
+        self._client_credentials = credentials
         return self._client
 
     async def submit(
@@ -334,9 +349,8 @@ class OpenAIDecisionsAdapter:
             raise ProviderIntegrityError(
                 "Decisions invocation identity differs or handoff is full"
             )
-        self.validate_credentials()
-        self._invoked.append(submission_id)
         client = await self._execution_client()
+        self._invoked.append(submission_id)
         state: dict[str, Any] = {
             "wire": wire,
             "forwarding": False,
@@ -472,5 +486,8 @@ class OpenAIDecisionsAdapter:
 
     async def aclose(self) -> None:
         if self._client is not None:
-            await self._client.close()
-            self._client = None
+            try:
+                await self._client.close()
+            finally:
+                self._client = None
+                self._client_credentials = None

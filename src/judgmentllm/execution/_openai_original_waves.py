@@ -741,6 +741,14 @@ async def _drive(
         outcome = await session.wait_collect(spec, False)
         if outcome != "ok" or not send or advance.interrupted:
             return outcome
+        if (
+            advance.local_progress
+            and asyncio.get_running_loop().time() >= session.budget.deadline
+        ):
+            # Collection used the regular pass deadline. Check release
+            # evidence and consider any later send in a fresh pass.
+            advance.pending = True
+            return "partial"
         last = jobs[-1]
         if last.create is not None:
             release = _release(

@@ -115,6 +115,9 @@ and payload identities. Credential bytes and authorization headers are held
 only in memory. The commitment is scoped to credential continuity on the
 fixed endpoint and adds no account or project setting. It cannot attest to
 the provider's internal account assignment or identify a replacement key.
+Each executor checks the configured key against its cached client credential
+before sending. A change during execution stops the send before any
+credential commitment for that submission is written.
 Older sends without a commitment remain unverified. The commitment alone
 does not establish that a send reached the provider or that a response is
 eligible for retry.
