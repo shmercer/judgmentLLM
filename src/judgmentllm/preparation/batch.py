@@ -530,13 +530,17 @@ def _preseal_batches(
                     f"One OpenAI Responses request has an estimated demand of {demand} "
                     f"input tokens, above the {queue_budget}-token Batch planning allowance",
                 )
-            if len(shard_members) >= limits.max_members:
-                flush("request_count")
-            elif (
-                shard_members
-                and spool.tell() + len(separator) + framed_size > limits.max_input_bytes
+            if starts_shard(
+                limits,
+                len(shard_members),
+                spool.tell(),
+                len(separator) + framed_size,
             ):
-                flush("input_bytes")
+                flush(
+                    "request_count"
+                    if len(shard_members) >= limits.max_members
+                    else "input_bytes"
+                )
             elif queue_budget is not None and queued_tokens + demand > queue_budget:
                 flush("queue_tokens")
             queued_tokens += demand
