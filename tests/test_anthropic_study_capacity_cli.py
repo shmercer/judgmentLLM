@@ -413,14 +413,25 @@ def test_installed_default_boundary_large_collection_and_cumulative_cut(
     assert prepared["data"]["anthropic_capacity"]["original_job_count"] == 2
     service.set("study_frame_bytes", 32_768)
     service.set("expire_original_positions", list(range(512)))
-    cli(tmp_path, "batch", "submit", *scope, mode="ordinary", code=3)
+    submitted = cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        "--deadline-seconds",
+        "600",
+        mode="ordinary",
+        code=3,
+    )["data"]
+    assert submitted["batch"]["accepted_jobs"] == 1
+    assert _posts(service) == [("POST", BATCH)]
     cli(
         tmp_path,
         "batch",
         "collect",
         *scope,
         "--wait",
-        "--wait-seconds",
+        "--deadline-seconds",
         "300",
         "--max-result-rows",
         "720",
