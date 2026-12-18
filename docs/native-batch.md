@@ -1741,10 +1741,13 @@ This includes acceptance projected as a wait expires. An intent or retained
 receipt without a committed acceptance projection remains pending for recovery.
 The waiter releases run ownership between passes.
 
-V3 retry passes allow additional time for the saved workload when verifying
-release evidence and staging the next upload. The overall wait still caps each
-pass and an explicit pass deadline still takes precedence. If collection
-finishes after the regular pass deadline, a fresh pass verifies release.
+V3 retry passes size local recovery from the saved member count before
+reopening the retry journal. When recovery uses this automatic allowance, the
+regular collection window starts after recovery. Release verification and
+staging the next upload also have workload-based allowances. The overall wait
+caps every stage. An explicit pass deadline covers recovery and the rest of
+the pass. If collection finishes after the regular pass deadline, a fresh
+pass verifies release.
 Before each retry upload and create, the executor rechecks the retained
 expiration evidence for all members of that retry job, including those from
 earlier original waves. The Python API validates explicit I/O and result-row

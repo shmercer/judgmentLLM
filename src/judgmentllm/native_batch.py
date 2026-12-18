@@ -2576,7 +2576,10 @@ async def _retry_openai_batch_pass(
         retry_status_snapshot,
         wait_retry_pass,
     )
-    from judgmentllm.execution._openai_original_waves import prepare_wave_retry
+    from judgmentllm.execution._openai_original_waves import (
+        allow_study_wave_verification,
+        prepare_wave_retry,
+    )
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.openai_batch_transport import require_sdk
     from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
@@ -2626,10 +2629,22 @@ async def _retry_openai_batch_pass(
         waiting_jobs = ()
         partition = manifest.ordinary_partition
         expanded = partition is not None and partition.envelope_version >= 3
+        size_recovery = (
+            scheduled is not None
+            and expanded
+            and "deadline_seconds" not in options.model_fields_set
+        )
         registering = False
         try:
             require_capacity = None
             plan = None
+            if size_recovery:
+                # Recovery reopens every prepared retry, including other retry IDs.
+                (members,) = session.repository.connection.execute(
+                    "SELECT count(*) FROM batch_prepared_members WHERE run_id=?",
+                    (identifier,),
+                ).fetchone()
+                allow_study_wave_verification(budget, members=members, bytes_to_read=0)
             if scheduled is not None:
                 plan = read_plan(session.repository, identifier, command.retry_id)
                 if not expanded and (plan is None or len(retry_jobs(plan)) < 2):
@@ -2669,6 +2684,14 @@ async def _retry_openai_batch_pass(
                     )
             if session.prepared is None:
                 session.open_sources(spec, False)
+            if size_recovery:
+                budget.read_ready()
+                assert scheduled is not None
+                # Start the regular collection window after bounded local recovery.
+                budget.deadline = min(
+                    scheduled.deadline,
+                    asyncio.get_running_loop().time() + options.deadline_seconds,
+                )
             if scheduled is None:
                 plan = await dispatch_retry(
                     session, command, scratch, require_capacity=require_capacity

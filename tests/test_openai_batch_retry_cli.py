@@ -272,6 +272,79 @@ def test_study_retry_wait_sizes_proof_pass_and_keeps_caller_deadlines(
         assert posts == POSTS * 2
 
 
+@pytest.mark.parametrize("limit", ["automatic", "pass", "overall"])
+def test_study_retry_wait_sizes_saved_recovery_before_the_regular_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    service, audit, _ = settled_study_retry_source(tmp_path)
+    bundle = audit["manifest"]["bundle_id"]
+    store = tmp_path / "store"
+    cli(
+        tmp_path,
+        "batch",
+        "retry",
+        "--run",
+        "001",
+        "--store",
+        str(store),
+        "--bundle-id",
+        bundle,
+        "--retry-id",
+        "slow-recovery",
+        "--wait-seconds",
+        "30",
+        study=True,
+        cut="after_openai_retry_attempts",
+        exit_code=77,
+    )
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 2
+    install_study_retry(monkeypatch, service)
+    verify = _openai_batch_retry_dispatch.verify_retry_members
+    delayed = False
+
+    async def run():
+        with batch_clock(monkeypatch) as clock:
+
+            def slow_recovery(
+                *args: Any, **kwargs: Any
+            ) -> _openai_batch_retry_dispatch.RetryPlan:
+                nonlocal delayed
+                plan = verify(*args, **kwargs)
+                if not delayed:
+                    delayed = True
+                    # Spend more than the regular 30 seconds inside saved
+                    # recovery, before collection or dispatch starts.
+                    clock.advance(30 + 1 / 64)
+                return plan
+
+            monkeypatch.setattr(
+                _openai_batch_retry_dispatch, "verify_retry_members", slow_recovery
+            )
+            return await native_batch.aretry_openai_batch(
+                "001",
+                store=store,
+                bundle_id=bundle,
+                retry_id="slow-recovery",
+                options=BatchControlOptionsV1(deadline_seconds=30)
+                if limit == "pass"
+                else None,
+                wait_seconds=30 if limit == "overall" else 120,
+            )
+
+    result = asyncio.run(run())
+    assert delayed
+    posts = [event for event in service.events() if event[0] == "POST"]
+    if limit == "automatic":
+        assert result.outcome == "ok"
+        assert result.retried_requests == result.successful_requests == 1
+        assert posts == POSTS * 3
+    else:
+        assert result.outcome == "partial"
+        assert result.retried_requests == 0
+        assert result.batch.unresolved_operations == 0
+        assert posts == POSTS * 2
+
+
 @pytest.mark.parametrize("max_requests", [1, 256], ids=["upload-bound", "row-bound"])
 def test_study_retry_accepts_explicit_controls_within_saved_envelope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_requests: int
