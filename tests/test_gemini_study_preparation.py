@@ -194,7 +194,23 @@ def exercise_developer(tmp_path: Path, *, comparative: bool) -> str:
     )
     assert "Gemini Developer" in denied["error"]["message"]
     service.set("study_retry_qualification", True)
-    cli("batch", "retry", "--retry-id", "same-command", "--bundle-id", bundle)
+    selection = tmp_path / "selected-requests.txt"
+    selection.write_text(retry["candidates"][0]["request_uid"] + "\n", encoding="utf-8")
+    retry_args = (
+        "--retry-id",
+        "same-command",
+        "--bundle-id",
+        bundle,
+        "--request-uid-file",
+        str(selection),
+    )
+    service.set("configured_cut", "retry_shard")
+    cli("batch", "retry", *retry_args, expected=73)
+    assert service.calls(2) == []
+    service.set("configured_cut", None)
+    cli("batch", "collect", *remote, expected=3)
+    assert service.calls(2) == []
+    cli("batch", "retry", *retry_args)
     assert service.calls(2).count("create") == 1
     service.set(
         "result",
@@ -206,7 +222,7 @@ def exercise_developer(tmp_path: Path, *, comparative: bool) -> str:
     assert retried["data"]["gemini_capacity"]["accepted_original_jobs"] == 2
     cumulative = cli("results", "provenance", key=None)["data"]["manifest"]
     assert cumulative["cut"]["member_receipt_count"] == 4
-    cli("batch", "retry", "--retry-id", "same-command", "--bundle-id", bundle)
+    cli("batch", "retry", *retry_args)
     assert service.calls(2).count("create") == 1
     return cumulative["bundle_id"]
 

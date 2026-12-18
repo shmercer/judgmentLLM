@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
-from test_gemini_configured_collection_capacity import _row  # pyright: ignore[reportPrivateUsage]
 from test_vertex_batch_study import VertexService, install_vertex_fixture
 
 from judgmentllm.batch_job_plan import BatchJobSizeV1
@@ -152,6 +151,9 @@ def _exercise_result_scale(
             service.set("shards", 3)
             service.set("model", "models/gemini-3.5-flash-lite")
             service.set("configured_media_chunks", True)
+            service.set("study_pure_success", True)
+            service.set("study_explanation_size", 128)
+            service.set("study_failure_count", retry_count, 0)
             monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
             monkeypatch.setenv("GEMINI_API_KEY", CONFIGURED_KEY)
             offline.enter_context(installed(service, configured=True))
@@ -199,14 +201,7 @@ def _exercise_result_scale(
 
         original_job(False)
         if service is not None:
-            service.shard_results[0] = b"\n".join(
-                (
-                    json.dumps({"key": key, "status": {"code": 13}}).encode()
-                    if index < retry_count
-                    else _row(key, index, comparative=False)
-                )
-                for index, key in enumerate(reversed(service.get("keys", 0)))
-            )
+            service.shard_results[0] = service.results(0)
             assert len(service.shard_results[0]) > (count - retry_count - 1) * 4_000
         first = original_job(
             True,
@@ -223,9 +218,7 @@ def _exercise_result_scale(
         assert remainder.batch.missing_members == 1
         original_job(False)
         if service is not None:
-            service.shard_results[1] = _row(
-                service.get("keys", 1)[0], count - 1, comparative=False
-            )
+            service.shard_results[1] = service.results(1)
         settled = original_job(True)
         assert settled.batch.missing_members == 0
         if service is not None:
@@ -260,10 +253,7 @@ def _exercise_result_scale(
             )
         assert sent.batch.accepted_jobs == 3
         if service is not None:
-            service.shard_results[2] = b"\n".join(
-                _row(key, index, comparative=False)
-                for index, key in enumerate(reversed(service.get("keys", 2)))
-            )
+            service.shard_results[2] = service.results(2)
         settled = original_job(True)
         assert settled.run_status == "completed"
         assert settled.batch.missing_members == 0
@@ -283,7 +273,7 @@ def _exercise_result_scale(
         assert tuple(counts) == (
             count + retry_count,
             count + retry_count,
-            count * (160 if developer else 4),
+            count * (7 if developer else 4),
         )
 
 

@@ -139,9 +139,11 @@ class Service:
         if self.get("pairwise"):
             assessed = {"winner_id": "essay_01"}
         else:
+            size = self.get("study_explanation_size") or 0
+            explanation = {"explanation": "Supporting detail. " * size} if size else {}
             assessed = {
                 "scores": [
-                    {"trait_id": trait, "category_label": label}
+                    {"trait_id": trait, "category_label": label, **explanation}
                     for trait, label in (("01", "top"), ("02", "001"))
                 ]
             }
@@ -167,7 +169,13 @@ class Service:
                 for value in values
             )
             return encoded[:-1].ljust(399) + b"\n"
-        rows = [{"key": key, "response": success} for key in reversed(keys)]
+        terminal_failures = self.get("study_failure_count", slot) or 0
+        rows = [
+            {"key": key, "status": {"code": 13}}
+            if index < terminal_failures
+            else {"key": key, "response": success}
+            for index, key in enumerate(reversed(keys))
+        ]
         if (
             self.scenario == "mixed"
             and len(rows) > 1
@@ -454,6 +462,8 @@ def installed(
             and cut == "member_receipt"
             or stage == "after_gemini_study_media"
             and cut == "study_media"
+            or stage == "after_gemini_retry_shard"
+            and cut == "retry_shard"
         ):
             os._exit(73)
         checkpoint(session, stage, identity)
@@ -525,6 +535,7 @@ def installed(
                 "create",
                 "member_receipt",
                 "study_media",
+                "retry_shard",
             ):
                 stack.enter_context(
                     patch.object(BatchSession, "checkpoint", configured_checkpoint)

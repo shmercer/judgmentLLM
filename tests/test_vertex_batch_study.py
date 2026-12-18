@@ -14,6 +14,7 @@ from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import BatchControlOptionsV1
 from judgmentllm.execution import _gemini_batch_retry_evidence
 from judgmentllm.execution.batch_exports import BatchAuditReportV5
+from judgmentllm.execution.native_batch import BatchSession
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
@@ -420,9 +421,34 @@ def exercise_vertex(
     monkeypatch.setattr(
         _gemini_batch_retry_evidence, "require_gemini_retry_qualification", qualify
     )
-    for number in range(2):
+    selections = [(candidate.request_uid,) for candidate in candidates.candidates]
+    checkpoint = BatchSession.checkpoint
+
+    def interrupt_retry(session: BatchSession, stage: str, identity: str = "") -> None:
+        if stage == "after_gemini_retry_shard":
+            raise OSError("synthetic retry interruption")
+        checkpoint(session, stage, identity)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(BatchSession, "checkpoint", interrupt_retry)
+        partial_retry = retry_gemini_batch(
+            "study",
+            store=root,
+            bundle_id=audit.manifest.bundle_id,
+            retry_id="replace-0",
+            request_uids=selections[0],
+        )
+        assert partial_retry.outcome == "partial"
+        assert service.creates == prepared.batch.jobs
+    collect_batch("study", store=root, gemini_vertex_seal=seal)
+    assert service.creates == prepared.batch.jobs
+    for number, selection in enumerate(selections):
         retry_gemini_batch(
-            "study", store=root, bundle_id=audit.manifest.bundle_id, retry_id="replace"
+            "study",
+            store=root,
+            bundle_id=audit.manifest.bundle_id,
+            retry_id=f"replace-{number}",
+            request_uids=selection,
         )
         assert service.creates == prepared.batch.jobs + number + 1
         resume_batch("study", store=root, gemini_vertex_seal=seal)
