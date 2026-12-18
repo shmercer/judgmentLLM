@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Set
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Set
 from dataclasses import dataclass, field
 from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
@@ -34,12 +34,14 @@ from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     GeminiBatchExecutionContextV1,
+    GeminiStudyExecutionContextV1,
+    operation_receipt_model,
+    parse_gemini_execution_context,
 )
 from judgmentllm.execution.native_batch import BudgetExhausted, GeminiInvocationBudget
 from judgmentllm.gemini_batch_models import (
     CONFIGURED_DEVELOPER_ROUTE,
     BatchRoute,
-    GeminiBatchCreateReceiptV1,
     GeminiBatchHTTPV1,
     GeminiFileVersion,
     ScreenedBatchRow,
@@ -49,6 +51,7 @@ from judgmentllm.gemini_transport import model_path
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError, PersistenceError
+from judgmentllm.providers.batch_protocol import BatchUpload
 from judgmentllm.providers.gemini import (
     _SDK_LOGGING,  # pyright: ignore[reportPrivateUsage]
     _sdk,  # pyright: ignore[reportPrivateUsage]
@@ -139,6 +142,9 @@ class _Exchange:
     forwarded: bool = False
     raw: bytes | None = field(default=None, repr=False)
     session: str | None = field(default=None, repr=False)
+    request_stream: object | None = field(default=None, repr=False)
+    upload_bytes: int | None = None
+    upload_sha256: str | None = None
 
 
 class GeminiBatchAdapter:
@@ -176,9 +182,7 @@ class GeminiBatchAdapter:
     def _configure(
         self, context: GeminiBatchExecutionContextV1, route: BatchRoute, transport: Any
     ) -> None:
-        self._context = GeminiBatchExecutionContextV1.model_validate_json(
-            canonical_bytes(context)
-        )
+        self._context = parse_gemini_execution_context(canonical_bytes(context))
         self.max_source_bytes: int = self._context.max_source_bytes
         self.max_record_bytes = MEDIA_LIMIT
         self.identity = self._context.service_id
@@ -243,6 +247,9 @@ class GeminiBatchAdapter:
         self.max_record_bytes = (
             GEMINI_STREAM_RESULT_RECORD_BYTES if file_version == 3 else MEDIA_LIMIT
         )
+        if isinstance(self._context, GeminiStudyExecutionContextV1):
+            self.max_source_bytes = self._context.max_source_bytes
+            self.max_record_bytes = self._context.limits.max_record_bytes
         self._budget = budget
         self._diagnostic = diagnostic
 
@@ -505,7 +512,12 @@ class GeminiBatchAdapter:
             or str(request.url) != exchange.url
             or request.method
             != ("POST" if exchange.stage in ("start", "finalize", "create") else "GET")
-            or request.content != exchange.body
+            or (
+                request.content != exchange.body
+                if exchange.request_stream is None
+                else request.stream is not exchange.request_stream
+                or "transfer-encoding" in request.headers
+            )
             or set(request.headers) - _HEADERS
             or request.headers.get_list("host") != [http.URL(self._origin).host]
             or request.headers.get_list("x-goog-api-key") != [key]
@@ -693,11 +705,14 @@ class GeminiBatchAdapter:
                 if exchange.stage == "finalize":
                     flags = response.headers.get_list("x-goog-upload-status")
                     if not flags:
+                        assert (
+                            exchange.upload_bytes is not None and exchange.upload_sha256
+                        )
                         acknowledged_resource(
                             raw,
                             "files",
-                            size=len(exchange.body),
-                            digest=bytes.fromhex(bytes_digest(exchange.body)),
+                            size=exchange.upload_bytes,
+                            digest=bytes.fromhex(exchange.upload_sha256),
                         )
                         raise BatchWirePending("Gemini Batch finalize proof is pending")
                     if flags != ["final"] or self._echoes_cookie(b"final"):
@@ -715,6 +730,7 @@ class GeminiBatchAdapter:
                 ),
                 expected_size=exchange.size,
                 deadline_owned_by_caller=True,
+                max_stream_bytes=self.max_source_bytes,
                 control=ControlledRead(
                     budget.physical_step,
                     budget.read_ready,
@@ -722,6 +738,8 @@ class GeminiBatchAdapter:
                     at_eof,
                     MAX_RESPONSE_ADVANCES
                     if exchange.consume is None
+                    else budget.options.max_io_steps
+                    if isinstance(self._context, GeminiStudyExecutionContextV1)
                     else MAX_STREAM_RESPONSE_ADVANCES,
                     budget.cancellation_requested,
                 ),
@@ -813,33 +831,36 @@ class GeminiBatchAdapter:
     async def upload(
         self,
         intent: BatchOperationIntentV1,
-        payload: bytes,
+        payload: bytes | BatchUpload,
         *,
         guard: Callable[[], None],
         acknowledge: Callable[[bytes], None],
     ) -> None:
         # The SDK chunks at 8 MiB and retries internally. Admit one exact
         # finalize for the whole sealed input.
+        size, digest = (
+            (payload.identity.byte_length, payload.identity.sha256)
+            if isinstance(payload, BatchUpload)
+            else (len(payload), bytes_digest(payload))
+        )
         if (
             intent.kind != "upload"
-            or not 0 < len(payload) <= self._context.limits.max_input_bytes
-            or intent.payload_sha256 != bytes_digest(payload)
+            or not 0 < size <= self._context.limits.max_input_bytes
+            or intent.payload_sha256 != digest
         ):
             raise IntegrityError("Gemini Batch upload differs from its intent")
         headers = {
             "content-type": "application/json",
             "x-goog-upload-protocol": "resumable",
             "x-goog-upload-command": "start",
-            "x-goog-upload-header-content-length": str(len(payload)),
+            "x-goog-upload-header-content-length": str(size),
             "x-goog-upload-header-content-type": UPLOAD_MIME,
         }
         start = _Exchange(
             "start",
             intent.instance_id,
             self._origin + "/upload/v1beta/files",
-            json.dumps(
-                {"file": {"mimeType": UPLOAD_MIME, "sizeBytes": len(payload)}}
-            ).encode(),
+            json.dumps({"file": {"mimeType": UPLOAD_MIME, "sizeBytes": size}}).encode(),
             headers,
             before=guard,
         )
@@ -857,16 +878,58 @@ class GeminiBatchAdapter:
             "finalize",
             intent.instance_id,
             start.session,
-            payload,
+            payload if isinstance(payload, bytes) else b"",
             {
                 "x-goog-upload-command": "upload, finalize",
                 "x-goog-upload-offset": "0",
-                "content-length": str(len(payload)),
+                "content-length": str(size),
             },
             before=guard,
             eof=acknowledge,
+            upload_bytes=size,
+            upload_sha256=digest,
         )
-        await self._exchange(finalize, lambda: post(finalize))
+        if isinstance(payload, BatchUpload):
+            await self._exchange(
+                finalize, lambda: self._post_upload_stream(finalize, payload)
+            )
+        else:
+            await self._exchange(finalize, lambda: post(finalize))
+
+    async def _post_upload_stream(
+        self, exchange: _Exchange, payload: BatchUpload
+    ) -> object:
+        budget = self._budget
+        assert budget is not None
+        payload.stream.seek(0)
+
+        async def chunks() -> AsyncIterator[bytes]:
+            remaining = payload.identity.byte_length
+            digest = sha256()
+            while remaining:
+                budget.read_ready()
+                chunk = payload.stream.read(min(65_536, remaining))
+                if not chunk:
+                    raise IntegrityError("Gemini Batch staged upload ended early")
+                digest.update(chunk)
+                remaining -= len(chunk)
+                if not remaining and (
+                    payload.stream.read(1)
+                    or digest.hexdigest() != payload.identity.sha256
+                ):
+                    raise IntegrityError(
+                        "Gemini Batch staged upload differs from its seal"
+                    )
+                yield chunk
+
+        request = self._http.build_request(
+            "POST",
+            exchange.url,
+            content=chunks(),
+            headers=exchange.headers | {"x-goog-api-key": self._dispatch_key()},
+        )
+        exchange.request_stream = request.stream
+        return await self._http.send(request)
 
     async def create(
         self,
@@ -919,7 +982,10 @@ class GeminiBatchAdapter:
             raise IntegrityError("Gemini Batch checksum requires Developer media")
         if consume is not None and (
             not developer_media
-            or self.max_source_bytes != GEMINI_STREAM_RESULT_FILE_BYTES
+            or (
+                self.max_source_bytes != GEMINI_STREAM_RESULT_FILE_BYTES
+                and not isinstance(self._context, GeminiStudyExecutionContextV1)
+            )
             or verify is not None
         ):
             raise IntegrityError("Gemini Batch stream differs from its sealed route")
@@ -973,11 +1039,7 @@ class GeminiBatchAdapter:
     def decode_receipt(
         self, raw: bytes, intent: BatchOperationIntentV1
     ) -> BatchOperationReceiptV1:
-        cls = (
-            GeminiBatchCreateReceiptV1
-            if intent.kind == "create"
-            else BatchOperationReceiptV1
-        )
+        cls = operation_receipt_model(self._context, intent.kind)
         receipt = cls.model_validate_json(raw)
         if (
             canonical_bytes(receipt) != raw

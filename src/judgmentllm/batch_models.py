@@ -5,12 +5,13 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import AfterValidator, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, model_validator
 
 from judgmentllm.evidence._base import EvidenceIdentity, EvidenceModel
 from judgmentllm.evidence.usage import ProviderUsage
+from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
 from judgmentllm.google_sdk import GOOGLE_WIRE_RUNTIME, GoogleWireRuntime
 from judgmentllm.models import ID, StrictModel
 from judgmentllm.persistence.hashing import (
@@ -25,6 +26,9 @@ from judgmentllm.persistence.models import (
     RunState,
 )
 from judgmentllm.presentation import PresentationVersion
+
+if TYPE_CHECKING:
+    from judgmentllm.vertex_batch_evidence import VertexBatchScope
 
 
 class BatchLimitsV1(EvidenceModel):
@@ -352,6 +356,35 @@ class BatchOriginalAuditV1(EvidenceModel):
     audit_manifest_sha256: SHA256
 
 
+class GeminiStudyOriginalJobV1(EvidenceModel):
+    ordinal: int = Field(ge=0)
+    shard_id: ID
+    member_count: int = Field(gt=0)
+    input_bytes: int = Field(gt=0)
+    state: Literal[
+        "pending",
+        "admitted",
+        "submitted",
+        "completed",
+        "failed",
+        "unresolved",
+        "withheld",
+    ]
+    submission_id: SHA256 | None = None
+    acceptance: None = Field(default=None, exclude=True)
+
+
+class GeminiStudyCapacityStatusV1(EvidenceModel):
+    backend: Literal["developer", "vertex"]
+    max_requests: int = Field(gt=0)
+    max_input_bytes: int = Field(gt=0)
+    result_record_bytes: int = Field(gt=0)
+    max_result_source_bytes: int = Field(gt=0)
+    original_job_count: int = Field(ge=0)
+    accepted_original_jobs: int = Field(ge=0)
+    next_job_ordinal: int | None = Field(default=None, ge=0)
+
+
 class BatchRunStatusV1(EvidenceModel):
     run_id: ID
     run_status: RunState
@@ -370,9 +403,12 @@ class BatchRunStatusV1(EvidenceModel):
     create_proof_sha256: SHA256 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    original_jobs: tuple[OpenAIOriginalJobV1 | AnthropicOriginalJobV1, ...] | None = (
-        Field(default=None, exclude_if=lambda value: value is None)
-    )
+    original_jobs: (
+        tuple[
+            OpenAIOriginalJobV1 | AnthropicOriginalJobV1 | GeminiStudyOriginalJobV1, ...
+        ]
+        | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
     settled_cut: BatchSettledCutV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -380,6 +416,9 @@ class BatchRunStatusV1(EvidenceModel):
         default=None, exclude_if=lambda value: value is None
     )
     openai_capacity: OpenAIStudyCapacityV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    gemini_capacity: GeminiStudyCapacityStatusV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -556,6 +595,7 @@ class OpenAIBatchShardV1(BatchShardV1):
 
 GEMINI_BATCH_PREPARATION = "gemini-developer-batch-preparation-v1"
 GEMINI_BATCH_EXECUTION = "gemini-developer-batch-execution-v1"
+VERTEX_BATCH_EXECUTION = "vertex-gemini-bigquery-batch-v1"
 GEMINI_DIRECT_RESULT_FILE_BYTES = 131_072
 GEMINI_STREAM_RESULT_FILE_BYTES = 8_388_608
 GEMINI_STREAM_RESULT_RECORD_BYTES = 524_288
@@ -602,6 +642,82 @@ class GeminiBatchExecutionContextV1(GeminiBatchContextV1):
 
 class GeminiBatchExecutionShardV1(GeminiBatchShardV1):
     context: GeminiBatchExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+class GeminiStudyExecutionContextV1(GeminiBatchExecutionContextV1):
+    """Configured Developer study limits, sealed independently of its credential."""
+
+    study_capacity: GeminiBatchStudyCapacityV1
+    limits: BatchLimitsV1 = Field()
+    max_source_bytes: int = Field(gt=0)  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @model_validator(mode="after")
+    def execution_limits(self) -> Self:
+        if (
+            self.study_capacity.backend != "developer"
+            or self.limits != self.study_capacity.limits
+            or self.max_source_bytes
+            != self.limits.max_members * self.limits.max_record_bytes
+        ):
+            raise ValueError(
+                "Gemini study Batch limits differ from the sealed capacity"
+            )
+        return self
+
+
+class GeminiStudyExecutionShardV1(GeminiBatchExecutionShardV1):
+    context: GeminiStudyExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+class VertexStudyExecutionContextV1(GeminiBatchContextV1):
+    """BigQuery resource scope and capacity frozen before acquiring ADC."""
+
+    protocol: Literal["vertex-gemini-bigquery-batch-v1"] = VERTEX_BATCH_EXECUTION  # pyright: ignore[reportIncompatibleVariableOverride]
+    service_id: Literal["vertex-gemini-bigquery-batch-v1"] = VERTEX_BATCH_EXECUTION
+    api_version: Literal["v1"] = "v1"  # pyright: ignore[reportIncompatibleVariableOverride]
+    study_capacity: GeminiBatchStudyCapacityV1
+    project: str = Field(pattern=r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+    project_number: str = Field(pattern=r"^[0-9]{1,30}$")
+    location: str
+    dataset: str
+    limits: BatchLimitsV1 = Field()
+
+    @model_validator(mode="after")
+    def execution_limits(self) -> Self:
+        self.scope()
+        if (
+            self.study_capacity.backend != "vertex"
+            or self.limits != self.study_capacity.limits
+        ):
+            raise ValueError("Vertex Batch limits differ from the sealed capacity")
+        return self
+
+    def scope(self) -> VertexBatchScope:
+        from judgmentllm.vertex_batch_evidence import VertexBatchScope
+        from judgmentllm.vertex_config import VertexRuntimeConfiguration
+
+        return VertexBatchScope(
+            VertexRuntimeConfiguration(self.project, self.location, "adc"),
+            self.project_number,
+            self.dataset,
+        )
+
+    @property
+    def max_source_bytes(self) -> int:
+        return self.limits.max_members * self.limits.max_record_bytes
+
+
+class VertexStudyExecutionShardV1(GeminiBatchShardV1):
+    context: VertexStudyExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+_GEMINI_EXECUTION_CONTEXT = TypeAdapter(
+    GeminiStudyExecutionContextV1 | GeminiBatchExecutionContextV1
+)
+
+
+def parse_gemini_execution_context(raw: str | bytes) -> GeminiBatchExecutionContextV1:
+    return _GEMINI_EXECUTION_CONTEXT.validate_json(raw)
 
 
 OpenAIBatchRole = Literal["output", "error"]
@@ -1050,7 +1166,9 @@ BatchContext = (
     BatchContextV1
     | OpenAIBatchContextV1
     | AnthropicBatchContextV1
+    | GeminiStudyExecutionContextV1
     | GeminiBatchExecutionContextV1
+    | VertexStudyExecutionContextV1
 )
 
 BatchRunStatusV1.model_rebuild()
@@ -1061,8 +1179,12 @@ def shard_model(
 ) -> type[BatchShardV1]:
     if isinstance(context, AnthropicBatchContextV1):
         return AnthropicBatchShardV1
+    if isinstance(context, GeminiStudyExecutionContextV1):
+        return GeminiStudyExecutionShardV1
     if isinstance(context, GeminiBatchExecutionContextV1):
         return GeminiBatchExecutionShardV1
+    if isinstance(context, VertexStudyExecutionContextV1):
+        return VertexStudyExecutionShardV1
     if isinstance(context, GeminiBatchContextV1):
         return GeminiBatchShardV1
     if isinstance(context, OpenAIBatchContextV1):
@@ -1079,11 +1201,26 @@ def member_receipt_model(context: BatchContext) -> type[BatchMemberReceiptV1]:
 def operation_receipt_model(
     context: BatchContext, kind: str
 ) -> type[BatchOperationReceiptV1]:
+    if isinstance(context, VertexStudyExecutionContextV1):
+        from judgmentllm.vertex_batch_models import (
+            VertexBatchCreateReceiptV1,
+            VertexBatchUploadReceiptV1,
+        )
+
+        if kind == "create":
+            return VertexBatchCreateReceiptV1
+        if kind == "upload":
+            return VertexBatchUploadReceiptV1
     if isinstance(context, AnthropicBatchContextV1) and kind == "create":
         return AnthropicBatchCreateReceiptV1
     if isinstance(context, GeminiBatchExecutionContextV1) and kind == "create":
-        from judgmentllm.gemini_batch_models import GeminiBatchCreateReceiptV1
+        from judgmentllm.gemini_batch_models import (
+            GeminiBatchCreateReceiptV1,
+            GeminiStudyBatchCreateReceiptV1,
+        )
 
+        if isinstance(context, GeminiStudyExecutionContextV1):
+            return GeminiStudyBatchCreateReceiptV1
         return GeminiBatchCreateReceiptV1
     return BatchOperationReceiptV1
 

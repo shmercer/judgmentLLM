@@ -2259,7 +2259,70 @@ checks after a separate review of its Messages scope and credential binding.
 Its installed production gate continues to refuse remote controls. Offline
 preparation and inspection remain available. [Anthropic Batch policy](native-batch.md#submission-cancellation-and-recovery)
 
-## Gemini Developer Batch offline preparation (M5 PR5)
+## Study-scale Gemini Batch
+
+New ordinary native JSON Schema Batch runs use a study preparation on both
+Gemini Developer and Vertex AI. A job holds up to 5,000 physical requests or
+32 MiB of encoded input by default. Set `--max-job-requests 25000` and
+`--max-job-input-bytes 134217728` to raise one or both limits. Preparation runs
+offline and splits the exact encoded rows in request order. The resulting
+manifest commits the backend and every original job. Keep the saved store
+and the original sources for recovery.
+
+Gemini Developer uses `provider: gemini`. It sends each sealed partition to
+the Files API and checks the accepted Batch job before collecting its result
+File. Set the original `GEMINI_API_KEY` or `GOOGLE_API_KEY` when submitting or
+collecting. Vertex uses `provider: vertex` and regional BigQuery input and output.
+Set up service-account ADC and the regional dataset once with your Cloud
+administrator. [Vertex setup and resource retention](vertex.md#bigquery-resources-for-vertex-native-batch)
+
+Use `batch prepare --json` and save the `data.source_manifest_sha256`.
+Use `--gemini-developer-seal` for the Developer manifest and `--gemini-vertex-seal`
+for the Vertex manifest. Include the same seal, `--run`, and `--store` in later
+remote commands. `batch submit` sends the next original job if the preceding
+job has reached a terminal state. A second process can read the same named job
+and resume its collection. An uncertain Developer create stays unresolved when
+JudgmentLLM lacks the original named receipt. Vertex can recover a unique
+authoritative match under the original project and location.
+
+`batch collect --wait --wait-seconds 300` waits for already accepted jobs.
+Add `--advance-waves` to authorize submission of the remaining original jobs.
+`--wait-seconds` accepts up to 86,400 seconds. For a large transfer, set
+`--deadline-seconds` to a longer per-pass deadline within that overall wait.
+With `--progress-jsonl --json`, progress appears as JSON lines on stderr and
+the final envelope stays on stdout. Read `batch status --original-job-offset`
+for later pages of original jobs.
+
+`results provenance --json` publishes a named V5 audit. Its
+`results_r.csv` preserves IDs and category labels when read with
+`colClasses = "character"`. Use `jsonlite::stream_in()` on `results.jsonl`
+and the audit's member and job companions to reconcile scientific rows, source
+jobs, and usage. Join by stable IDs such as `request_uid`, `attempt_id`, and
+`task_id`. File or BigQuery row order can differ from input order. Downstream
+rubricLLM and pairwiseLLM integrations can use the same wait and export commands
+with their chosen backend seal.
+
+`batch retry --inspect --bundle-id ID` reads candidates from a verified audit.
+Candidate codes are a keyed terminal `google.rpc.Status` INTERNAL (13) or
+UNAVAILABLE (14) after complete original source reconciliation. Production
+dispatch is gated independently for both backends. Developer's Batch API
+documents structured per-member errors. Vertex documents provider-managed
+resume and internal retries. The available records do not establish an
+eligible selected-subset replay for either surface.
+[Developer member results](https://ai.google.dev/gemini-api/docs/batch-api)
+· [Vertex resume](https://docs.cloud.google.com/gemini/platform/models/consumption-options/batch-inference/resume-job)
+· [Vertex retry strategy](https://docs.cloud.google.cn/gemini/platform/models/retry-strategy?hl=en)
+
+A qualification campaign needs separate paid-execution approval for each
+backend. Start with a small consented synthetic original containing a successful
+control and a naturally observed qualifying terminal member failure. Retain
+the accepted job, complete bound output, and original account identity. When
+that evidence exists, independently approve one explicit new attempt for
+only the failed member. Verify that the new job used the same request bytes
+and scientific IDs, and reconcile usage across the two attempts. Obtain Google
+clarification on Vertex's selected-subset use before enabling that route.
+
+## Historical Gemini Developer Batch preparation (V15–V19)
 
 RunSpec V3 with Gemini Developer `models.generate_content` and `batch_native`
 supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
@@ -2354,8 +2417,9 @@ input per shard, 1 MiB per control response, and 64 KiB per result File.
 
 The fixture sends one upload start and one offset-zero finalize. The pinned
 SDK's upload helper chunks at 8 MiB and internally retries, so the synthetic
-adapter uses explicit guarded HTTP for those two calls. Create and named
-reads still cross the SDK. Exact uploaded bytes, both canonical digest
+adapter uses explicit guarded HTTP for those two calls. Uploads stream an
+owned copy of the original sealed input from a private temporary file.
+Create and named reads still cross the SDK. Exact uploaded bytes, both canonical digest
 encodings and the verified original File bind create. A mutation receipt is
 published at verified raw EOF before conversion or awaited close. For HTTP 200
 create and finalize, receipt publication also precedes diagnostic writes. Missing
@@ -2588,7 +2652,7 @@ scope. Multiple shards, frozen-source overrides, scientific retry and remote
 cancellation stay gated. The V16 cap remains 16 members
 and 16 MiB of keyed input, with a 64 KiB aggregate result File limit.
 
-For a new configured run, add `--gemini-expanded-result-file` to
+Historical preparations used `--gemini-expanded-result-file` with
 `batch prepare --enable-remote` to seal V18. It accepts the same native rubric
 and independent forced-choice comparative settings and requires exactly one
 job. The input limits stay at 16 physical members and 16 MiB. The result limits
@@ -2614,7 +2678,7 @@ after partial import. Already committed physical usage is counted once. The
 installed offline fixtures collect 74,848 bytes for rubric scoring and
 77,856 bytes for comparative scoring with 16 members each. An existing V16 or V18 job stays under its original seal.
 
-For a new configured run, `batch prepare --enable-remote
+Historical preparations used `batch prepare --enable-remote
 --gemini-stream-result-file` seals V19 on the same rubric and comparative
 routes. V19 accepts one job of up to 16 members with at most 16 MiB of
 input. Collection admits one result File up to 8 MiB, up to 32 physical

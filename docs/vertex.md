@@ -218,6 +218,64 @@ remote retrieval. Cancellation after forwarding remains uncertain unless a
 response is already retained. Explicit subset retries use new attempts and retain
 prior outcomes and immutable exports.
 
+## BigQuery resources for Vertex native Batch
+
+Vertex native Batch uses regional BigQuery. Create or choose a dataset once for
+the study, then use the same Cloud resources whenever you reopen it.
+
+1. Choose a Google Cloud project, a region supported by your model, and a BigQuery
+   dataset in that project and region. Set `JUDGMENTLLM_VERTEX_BATCH_DATASET` to
+   the dataset ID and `JUDGMENTLLM_VERTEX_BATCH_PROJECT_NUMBER` to the Cloud
+   project number from the project overview. Set `GOOGLE_CLOUD_PROJECT` to the
+   project ID. JudgmentLLM
+   manages the individual input tables, output tables, load jobs and read-only
+   snapshots for each run. You do not need to write SQL or locate output tables.
+   [Vertex Batch with BigQuery](https://docs.cloud.google.com/gemini/platform/models/consumption-options/batch-inference/new-job-from-bigquery)
+2. Ask your Google Cloud administrator for Application Default Credentials (ADC)
+   that act as a service account. Locally, use service account impersonation if
+   your organization supports it. On a Google Cloud runner, use an attached
+   service account. Set `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` and
+   `JUDGMENTLLM_VERTEX_AUTH_MODE=adc`. Use the original account and project if
+   you return to the run. Credential refresh can replace a short-lived token
+   without changing the account used by the run.
+   [Set up ADC](https://docs.cloud.google.com/docs/authentication/provide-credentials-adc)
+3. Ask the administrator to give the execution account read access to its own IAM
+   service account record and the project record. It needs Vertex Batch job
+   create, get and list rights. It also needs BigQuery job creation and the
+   dataset-level rights to create input tables and snapshots and read table
+   metadata and rows. The Vertex service agent needs access to read input and
+   write results in the configured dataset. Have the administrator check these
+   grants against the project's resource and quota policies.
+   [Project lookup](https://docs.cloud.google.com/resource-manager/reference/rest/v3/projects/get) ·
+   [Service account lookup](https://docs.cloud.google.com/iam/docs/reference/rest/v1/projects.serviceAccounts/get) ·
+   [Vertex job permissions](https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.batchPredictionJobs/create) ·
+   [BigQuery load permissions](https://docs.cloud.google.com/bigquery/docs/batch-loading-data) ·
+   [Snapshot permissions](https://docs.cloud.google.com/bigquery/docs/table-snapshots-create)
+
+Cloud model processing and BigQuery storage or operations can incur separate
+charges. Ask your administrator to verify billing and retention settings before
+starting a study. In particular, dataset expiration must leave enough time to
+finish all jobs, reopen an interrupted run and complete retry or audit checks.
+[Vertex model pricing](https://cloud.google.com/model-garden/pricing) ·
+[BigQuery pricing](https://cloud.google.com/bigquery/pricing)
+
+Use a native JSON Schema RunSpec V3 with `provider: vertex`,
+`endpoint: models.generate_content`, and `execution.mode: batch_native`.
+Use the `vertex.generate_content.response_json_schema` mechanism and explicit
+grouping. After preparation, the `--gemini-vertex-seal` option goes on submit,
+poll, collect, and resume. Recover with the same project, region, dataset, and
+service-account identity. The run can continue when ADC refreshes its access
+token. Budget for the input table, result table and read-only result snapshot
+until the study's recovery and audit retention period ends. JudgmentLLM leaves
+them available for that period. [Study Batch commands and downstream exports](native-batch.md#study-scale-gemini-batch)
+
+Keep the input tables, output tables and result snapshots while a run can still
+be recovered or retried. A named audit should retain the bytes and evidence
+needed to reopen independently before any cloud resource it refers to is
+removed. The storage adapter does not delete research tables or snapshots.
+Have the dataset owner remove resources only after those conditions are met.
+[BigQuery table snapshot behavior](https://docs.cloud.google.com/bigquery/docs/table-snapshots-intro)
+
 ## Offline use and future qualification
 
 With explicit nonsecret project/location configuration, these operations remain

@@ -52,6 +52,14 @@ class _ScreenedRow(EvidenceModel):
     status_code: RPCCode | None = None
 
 
+def terminal_rpc_code(screened: bytes) -> int | None:
+    """Read only a code already screened from a keyed structured status."""
+    row = _ScreenedRow.model_validate_json(screened)
+    if row.kind != "provider_error" or row.assessment is not None:
+        return None
+    return row.status_code
+
+
 def _safe_token(value: object) -> str | None:
     if type(value) is str and _TOKEN.fullmatch(value):
         return value

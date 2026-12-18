@@ -22,7 +22,10 @@ from typing import BinaryIO, Literal, TypeVar, cast
 from judgmentllm import config as config_types
 from judgmentllm.batch_models import (
     GEMINI_BATCH_EXECUTION,
+    VERTEX_BATCH_EXECUTION,
     GeminiBatchExecutionContextV1,
+    VertexStudyExecutionContextV1,
+    parse_gemini_execution_context,
 )
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.io import Result, revalidate_result
@@ -367,14 +370,14 @@ class Repository:
         if gemini_execution:
             incompatible = self.connection.execute(
                 "SELECT 1 FROM runs r LEFT JOIN batch_runs b USING(run_id) "
-                "WHERE json_extract(b.context_json,'$.protocol') IS NOT ? LIMIT 1",
-                (GEMINI_BATCH_EXECUTION,),
+                "WHERE coalesce(json_extract(b.context_json,'$.protocol'),'') NOT IN (?,?) LIMIT 1",
+                (GEMINI_BATCH_EXECUTION, VERTEX_BATCH_EXECUTION),
             ).fetchone()
         else:
             incompatible = self.connection.execute(
                 "SELECT 1 FROM batch_runs "
-                "WHERE json_extract(context_json,'$.protocol')=? LIMIT 1",
-                (GEMINI_BATCH_EXECUTION,),
+                "WHERE json_extract(context_json,'$.protocol') IN (?,?) LIMIT 1",
+                (GEMINI_BATCH_EXECUTION, VERTEX_BATCH_EXECUTION),
             ).fetchone()
         if incompatible is not None:
             raise IntegrityError("Gemini Batch execution requires a dedicated store")
@@ -384,7 +387,9 @@ class Repository:
         record: RunRecord,
         *,
         decisions_version: int | None = None,
-        _gemini_batch_execution: GeminiBatchExecutionContextV1 | None = None,
+        _gemini_batch_execution: GeminiBatchExecutionContextV1
+        | VertexStudyExecutionContextV1
+        | None = None,
     ) -> None:
         record = _checked(record)
         if decisions_version is not None:
@@ -394,15 +399,19 @@ class Repository:
         if record.state != "created" or record.manifest_sha256 is not None:
             raise IntegrityError("new runs must be unsealed and created")
         if _gemini_batch_execution is not None:
-            _gemini_batch_execution = GeminiBatchExecutionContextV1.model_validate_json(
-                canonical_bytes(_gemini_batch_execution)
+            prepared = canonical_bytes(_gemini_batch_execution)
+            vertex = isinstance(_gemini_batch_execution, VertexStudyExecutionContextV1)
+            _gemini_batch_execution = (
+                VertexStudyExecutionContextV1.model_validate_json(prepared)
+                if vertex
+                else parse_gemini_execution_context(prepared)
             )
             if decisions_version is not None or (
                 record.provider,
                 record.endpoint,
                 record.model,
             ) != (
-                "gemini",
+                "vertex" if vertex else "gemini",
                 _gemini_batch_execution.endpoint,
                 _gemini_batch_execution.model,
             ):

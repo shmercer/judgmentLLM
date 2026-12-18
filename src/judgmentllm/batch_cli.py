@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 
 import typer
 
+from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchLimitsV1,
@@ -35,8 +36,9 @@ from judgmentllm.native_batch import (
     _approve_anthropic_study_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_gemini_keyring_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_openai_study_submit,  # pyright: ignore[reportPrivateUsage]
+    _gemini_study_retry_backend,  # pyright: ignore[reportPrivateUsage]
     _is_anthropic_retry,  # pyright: ignore[reportPrivateUsage]
-    _openai_study_retry_selection_limit,  # pyright: ignore[reportPrivateUsage]
+    _study_retry_selection_limit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
     export_batch_crosswalk,
@@ -46,11 +48,13 @@ from judgmentllm.native_batch import (
     get_batch_result_cut,
     get_batch_status,
     inspect_anthropic_batch_retry,
+    inspect_gemini_batch_retry,
     inspect_openai_batch_retry,
     poll_batch,
     prepare_batch,
     resume_batch,
     retry_anthropic_batch,
+    retry_gemini_batch,
     retry_openai_batch,
     submit_batch,
 )
@@ -239,7 +243,7 @@ def register_commands(app: typer.Typer) -> None:
                 )
             return _read_retry_request_uids(
                 request_uid_file[0],
-                lambda: _openai_study_retry_selection_limit(run, store),
+                lambda: _study_retry_selection_limit(run, store),
             )
 
         if inspect:
@@ -256,6 +260,15 @@ def register_commands(app: typer.Typer) -> None:
 
             def inspect_retry():
                 request_uids = selected_request_uids()
+                if _gemini_study_retry_backend(run, store) is not None:
+                    if expected_create_proof_sha256 is not None:
+                        raise LifecycleError(
+                            "validation",
+                            "Gemini retry inspection uses the original named audit",
+                        )
+                    return inspect_gemini_batch_retry(
+                        run, store=store, bundle_id=bundle_id, request_uids=request_uids
+                    )
                 if _is_anthropic_retry(run, store, bundle_id):
                     return inspect_anthropic_batch_retry(
                         run,
@@ -287,6 +300,21 @@ def register_commands(app: typer.Typer) -> None:
 
         def dispatch():
             request_uids = selected_request_uids()
+            gemini_backend = _gemini_study_retry_backend(run, store)
+            if gemini_backend is not None:
+                if expected_create_proof_sha256 is not None:
+                    raise LifecycleError(
+                        "validation", "Gemini retry uses the original named audit"
+                    )
+                return retry_gemini_batch(
+                    run,
+                    store=store,
+                    bundle_id=bundle_id,
+                    retry_id=retry_id,
+                    request_uids=request_uids,
+                    spec=load_run_spec(config) if config else None,
+                    wait_seconds=wait_seconds,
+                )
             if progress_jsonl:
                 diagnostic("checking", "Checking the saved Batch retry.", progress=True)
             spec = load_run_spec(config) if config else None
@@ -463,12 +491,16 @@ def register_commands(app: typer.Typer) -> None:
         mock_max_members: Annotated[int, typer.Option(min=1)] = 1000,
         max_job_requests: Annotated[
             int | None,
-            typer.Option(min=1, max=50_000, help="OpenAI requests per job target."),
+            typer.Option(
+                min=1, max=50_000, help="Native Batch requests per job target."
+            ),
         ] = None,
         max_job_input_bytes: Annotated[
             int | None,
             typer.Option(
-                min=1, max=200_000_000, help="OpenAI encoded bytes per job target."
+                min=1,
+                max=200_000_000,
+                help="Native Batch encoded bytes per job target.",
             ),
         ] = None,
         queue_input_tokens: Annotated[
@@ -526,6 +558,16 @@ def register_commands(app: typer.Typer) -> None:
             )
             if value is not None
         }
+        job_size = (
+            BatchJobSizeV1(
+                max_requests=max_job_requests or 5_000,
+                max_input_bytes=max_job_input_bytes or 32 * 1024**2,
+            )
+            if job_values
+            and queue_input_tokens is None
+            and queue_utilization_percent is None
+            else None
+        )
         perform(
             lambda: prepare_batch(
                 config,
@@ -534,8 +576,9 @@ def register_commands(app: typer.Typer) -> None:
                 enable_remote=enable_remote,
                 gemini_expanded_result_file=gemini_expanded_result_file,
                 gemini_stream_result_file=gemini_stream_result_file,
+                job_size=job_size,
                 openai_job_options=OpenAIJobOptionsV1.model_validate(job_values)
-                if job_values
+                if job_values and job_size is None
                 else None,
                 progress=batch_progress if progress_jsonl else None,
                 mock=BatchMockOptions(
@@ -738,6 +781,12 @@ def register_commands(app: typer.Typer) -> None:
                 help="Use the configured Gemini credential with this exact V16, V18 or V19 manifest SHA-256."
             ),
         ] = None,
+        gemini_vertex_seal: Annotated[
+            str | None,
+            typer.Option(
+                help="Use regional Vertex ADC with this exact Batch manifest SHA-256."
+            ),
+        ] = None,
         gemini_retry_download: Annotated[
             bool,
             typer.Option(
@@ -917,10 +966,10 @@ def register_commands(app: typer.Typer) -> None:
                     raise LifecycleError(
                         "validation", "Gemini keyring Batch status requires --refresh"
                     )
-                if gemini_developer_seal is not None:
+                if gemini_developer_seal is not None or gemini_vertex_seal is not None:
                     raise LifecycleError(
                         "validation",
-                        "Gemini Developer Batch status requires --refresh when given a seal",
+                        "Gemini Batch status requires --refresh when given a seal",
                     )
                 result = get_batch_status(
                     run, store=store, original_job_offset=original_job_offset or 0
@@ -977,6 +1026,7 @@ def register_commands(app: typer.Typer) -> None:
                 retry=retry,
                 gemini_keyring_seal=gemini_keyring_seal,
                 gemini_developer_seal=gemini_developer_seal,
+                gemini_vertex_seal=gemini_vertex_seal,
                 gemini_retry_download=gemini_retry_download,
                 anthropic_study_seal=anthropic_study_seal,
                 openai_study_seal=openai_study_seal,

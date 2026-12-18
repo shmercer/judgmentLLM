@@ -804,6 +804,7 @@ async def read_body(
     deadline_owned_by_caller: bool = False,
     control: ControlledRead | None = None,
     consume: Callable[[bytes], None] | None = None,
+    max_stream_bytes: int = GEMINI_STREAM_RESULT_FILE_BYTES,
 ) -> bytes:
     """Read a fixture response before passing bytes to the SDK.
 
@@ -829,7 +830,7 @@ async def read_body(
             or not isfinite(deadline)
             or not 0
             < byte_limit
-            <= (CONTROL_LIMIT if consume is None else GEMINI_STREAM_RESULT_FILE_BYTES)
+            <= (CONTROL_LIMIT if consume is None else max_stream_bytes)
             or (
                 expected_size is not None
                 and (

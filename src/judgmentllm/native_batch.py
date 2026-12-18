@@ -30,12 +30,13 @@ from judgmentllm.batch_models import (
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
+    GeminiStudyCapacityStatusV1,
     OpenAIBatchCreateProofV1,
     OpenAIJobOptionsV1,
     OpenAIStudyCapacityV1,
     padded_input_tokens,
 )
-from judgmentllm.config import RunSpecification
+from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryStatusV1
 from judgmentllm.execution.anthropic_batch_retry import (
     AnthropicBatchRetrySelectionV1,
@@ -52,6 +53,7 @@ from judgmentllm.execution.batch_exports import (
     BatchAuditReportV2,
     BatchAuditReportV3,
     BatchAuditReportV4,
+    BatchAuditReportV5,
 )
 from judgmentllm.execution.batch_rubric_schedule import (
     BatchRubricScheduleV1,
@@ -104,6 +106,8 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV16,
     ExecutableRunManifestV17,
     ExecutableRunManifestV18,
+    ExecutableRunManifestV20,
+    ExecutableRunManifestV21,
     NativeBatchManifest,
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
@@ -112,6 +116,9 @@ from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 if TYPE_CHECKING:
     from judgmentllm.execution._anthropic_batch_admission import (
         StudyBatchFixtureAdmission,
+    )
+    from judgmentllm.execution._gemini_batch_retry_evidence import (
+        GeminiBatchRetryInspectionV1,
     )
     from judgmentllm.execution._openai_batch_admission import StudyLimits
     from judgmentllm.execution._openai_batch_retry_dispatch import (
@@ -247,6 +254,7 @@ class BatchContinuationV1(TypedDict, total=False):
     retry: RetrySelection | None
     gemini_keyring_seal: str | None
     gemini_developer_seal: str | None
+    gemini_vertex_seal: str | None
     gemini_retry_download: bool
     anthropic_study_seal: str | None
     openai_study_seal: str | None
@@ -266,6 +274,7 @@ def prepare_batch(
     enable_remote: bool = False,
     gemini_expanded_result_file: bool = False,
     gemini_stream_result_file: bool = False,
+    job_size: BatchJobSizeV1 | None = None,
     openai_job_options: OpenAIJobOptionsV1 | None = None,
     progress: BatchProgress | None = None,
 ) -> BatchRunStatusV1:
@@ -278,6 +287,7 @@ def prepare_batch(
         enable_remote=enable_remote,
         gemini_expanded_result_file=gemini_expanded_result_file,
         gemini_stream_result_file=gemini_stream_result_file,
+        job_size=job_size,
         openai_job_options=openai_job_options,
         progress=progress,
     )
@@ -293,21 +303,64 @@ def _prepare_batch(
     gemini_expanded_result_file: bool = False,
     gemini_stream_result_file: bool = False,
     job_targets: BatchJobSizeV1 | None = None,
+    job_size: BatchJobSizeV1 | None = None,
     openai_job_options: OpenAIJobOptionsV1 | None = None,
     progress: BatchProgress | None = None,
+    _legacy_gemini_fixture: bool = False,
 ) -> BatchRunStatusV1:
     """Allow targeted partitions only for developer-staged preparation."""
     with _errors(), preparation_progress(progress) as report:
         spec = _checked_spec(spec_or_path)
+        from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
+
+        gemini_study_capacity = (
+            GeminiBatchStudyCapacityV1(backend="vertex")
+            if spec.provider == "vertex" and spec.execution.mode == "batch_native"
+            else None
+        )
+        if gemini_study_capacity is not None:
+            enable_remote = True
+        if job_size is not None:
+            if openai_job_options is not None or job_targets is not None:
+                raise ValueError("Use one Batch job size option")
+            if spec.provider in ("gemini", "vertex"):
+                gemini_study_capacity = GeminiBatchStudyCapacityV1(
+                    backend="developer" if spec.provider == "gemini" else "vertex",
+                    max_requests=job_size.max_requests,
+                    max_input_bytes=job_size.max_input_bytes,
+                )
+                enable_remote = True
+            elif spec.provider == "openai":
+                openai_job_options = OpenAIJobOptionsV1(
+                    max_requests=job_size.max_requests,
+                    max_input_bytes=job_size.max_input_bytes,
+                )
+            else:
+                raise ValueError("Job size overrides require OpenAI or Gemini Batch")
+        if (
+            spec.provider == "gemini"
+            and isinstance(spec, RunSpecV3)
+            and spec.execution.mode == "batch_native"
+            and spec.prompt.structured_output == "native"
+            and not _legacy_gemini_fixture
+            and gemini_study_capacity is None
+        ):
+            gemini_study_capacity = GeminiBatchStudyCapacityV1(backend="developer")
+            enable_remote = True
         if job_targets is not None:
             job_targets = BatchJobSizeV1.model_validate(job_targets)
         if gemini_expanded_result_file and gemini_stream_result_file:
             raise ValueError("Choose one Gemini result File envelope")
         if (
+            gemini_study_capacity is not None
+            and gemini_study_capacity.backend == "developer"
+        ):
+            gemini_expanded_result_file = gemini_stream_result_file = False
+        if (
             gemini_expanded_result_file or gemini_stream_result_file
         ) and not enable_remote:
             raise ValueError("Gemini result File options require --enable-remote")
-        if enable_remote and spec.provider != "gemini":
+        if enable_remote and spec.provider not in ("gemini", "vertex"):
             raise ValueError("only Gemini Batch accepts execution preparation intent")
         openai = spec.provider == "openai" and spec.schema_version == 3
         partition_override = None
@@ -349,6 +402,16 @@ def _prepare_batch(
                 require_gemini_batch(spec)
             if mock is not None:
                 raise ValueError("mock controls cannot configure a Gemini Batch run")
+        elif spec.provider == "vertex":
+            from judgmentllm.vertex_batch_transport import require_vertex_batch
+
+            if (
+                mock is not None
+                or gemini_expanded_result_file
+                or gemini_stream_result_file
+            ):
+                raise ValueError("Vertex Batch requires the regional BigQuery route")
+            require_vertex_batch(spec)
         else:
             require_mock_batch(spec)
         root = discover_store(store, spec)
@@ -372,7 +435,7 @@ def _prepare_batch(
 
             adapter = AnthropicBatchAdapter(batch_context(spec))
             adapter.validate(spec)
-        elif spec.provider != "gemini":
+        elif spec.provider not in ("gemini", "vertex"):
             options = mock or BatchMockOptions()
             adapter = MockBatchAdapter(
                 options.ledger_path or root / "mock-batch-service.sqlite3",
@@ -393,6 +456,7 @@ def _prepare_batch(
             _ordinary_anthropic_batch=spec.provider == "anthropic",
             _openai_partition_override=partition_override,
             _gemini_execution=enable_remote,
+            _gemini_study_capacity=gemini_study_capacity,
             _gemini_expanded_result_file=gemini_expanded_result_file,
             _gemini_stream_result_file=gemini_stream_result_file,
             _batch_phase=(lambda stage: report(stage, None)) if report else None,
@@ -420,7 +484,7 @@ def get_batch_status(
     )
 
 
-def _openai_study_retry_selection_limit(  # pyright: ignore[reportUnusedFunction]
+def _study_retry_selection_limit(  # pyright: ignore[reportUnusedFunction]
     run_id: str | Path, store: str | Path | None
 ) -> int:
     """Extend the portable selector only for a sealed study capacity run."""
@@ -436,13 +500,170 @@ def _openai_study_retry_selection_limit(  # pyright: ignore[reportUnusedFunction
         if error.category == "not_found":
             return 0
         raise
-    if (
+    if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)) or (
         isinstance(manifest, ExecutableRunManifestV13)
         and manifest.ordinary_partition is not None
         and manifest.ordinary_partition.envelope_version == 3
     ):
         return manifest.batch_member_count
     return 0
+
+
+def _gemini_study_retry_backend(
+    run_id: str, store: Path
+) -> Literal["developer", "vertex"] | None:  # pyright: ignore[reportUnusedFunction]
+    with _errors(run_id, store), ReadOnlyRepository(store) as repository:
+        manifest = _load_manifest(
+            repository, run_id, unsealed=False, allow_v12_posix_read=True
+        )
+        if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
+            return manifest.batch_context.study_capacity.backend
+    return None
+
+
+def inspect_gemini_batch_retry(
+    run_id: str,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    request_uids: Sequence[str] | None = None,
+) -> GeminiBatchRetryInspectionV1:
+    """Inspect structured terminal candidates from a named Gemini Batch cut."""
+    from judgmentllm.execution._gemini_batch_retry_evidence import (
+        inspect_terminal_candidates,
+    )
+
+    root = Path(store).resolve()
+    with _errors(run_id, root):
+        _require_sha256(bundle_id, "Gemini study Batch audit ID")
+        return inspect_terminal_candidates(run_id, root, bundle_id, request_uids)
+
+
+def retry_gemini_batch(
+    run_id: str,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    retry_id: str,
+    request_uids: Sequence[str] | None = None,
+    spec: RunSpecification | None = None,
+    options: BatchControlOptionsV1 | None = None,
+    wait_seconds: float | None = None,
+) -> BatchRunStatusV1:
+    """Authorize the selected original failures and dispatch under original authority."""
+    _no_event_loop("retry_gemini_batch")
+    return asyncio.run(
+        aretry_gemini_batch(
+            run_id,
+            store=store,
+            bundle_id=bundle_id,
+            retry_id=retry_id,
+            request_uids=request_uids,
+            spec=spec,
+            options=options,
+            wait_seconds=wait_seconds,
+        )
+    )
+
+
+async def aretry_gemini_batch(
+    run_id: str,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    retry_id: str,
+    request_uids: Sequence[str] | None = None,
+    spec: RunSpecification | None = None,
+    options: BatchControlOptionsV1 | None = None,
+    wait_seconds: float | None = None,
+) -> BatchRunStatusV1:
+    from judgmentllm.execution._gemini_batch_retry_evidence import (
+        inspect_terminal_candidates,
+        require_gemini_retry_qualification,
+    )
+    from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+
+    root = Path(store).resolve()
+    entered = asyncio.get_running_loop().time()
+    with _errors(run_id, root):
+        backend = _gemini_study_retry_backend(run_id, root)
+        if backend is None:
+            raise LifecycleError(
+                "validation", "Gemini retry requires a sealed study Batch run"
+            )
+        require_gemini_retry_qualification(backend)
+        _require_sha256(bundle_id, "Gemini study Batch audit ID")
+        inspection = inspect_terminal_candidates(
+            run_id, root, bundle_id, request_uids, existing_retry=retry_id
+        )
+        with ReadOnlyRepository(root) as repository:
+            manifest = _load_manifest(repository, run_id, unsealed=False)
+            seal = repository.get_manifest(run_id).artifact.sha256
+        assert isinstance(
+            manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
+        )
+        action: Literal["submit", "wait"] = "submit" if wait_seconds is None else "wait"
+        registration = (retry_id, inspection)
+
+        async def run_pass(
+            scheduled: CollectWaitPass | None, control: BatchControlOptionsV1
+        ) -> BatchRunStatusV1:
+            if isinstance(manifest, ExecutableRunManifestV21):
+                return await _control_vertex_batch(
+                    action,
+                    run_id,
+                    root,
+                    manifest,
+                    spec,
+                    control,
+                    entered if scheduled is None else asyncio.get_running_loop().time(),
+                    scheduled,
+                    None,
+                    study_retry=registration,
+                )
+            adapter = GeminiBatchAdapter._developer_live(  # pyright: ignore[reportPrivateUsage]
+                manifest.batch_context, configured=True
+            )
+            if "max_io_steps" not in control.model_fields_set:
+                context = manifest.batch_context
+                control = control.model_copy(
+                    update={
+                        "max_io_steps": 1024
+                        + context.max_source_bytes // 65_536
+                        + 4 * context.limits.max_members,
+                    }
+                )
+            budget = GeminiInvocationBudget(
+                control,
+                waiting=action == "wait",
+                entered=entered
+                if scheduled is None
+                else asyncio.get_running_loop().time(),
+            )
+            if scheduled is not None:
+                budget.schedule_pass(scheduled)
+            return await _control_gemini(
+                action,
+                run_id,
+                root,
+                spec,
+                adapter,
+                budget,
+                None,
+                gemini_developer_seal=seal,
+                study_retry=registration,
+            )
+
+        if wait_seconds is None:
+            return await run_pass(None, options or BatchControlOptionsV1())
+        return await _schedule_batch_wait(
+            run_pass,
+            wait_seconds,
+            entered=entered,
+            options=options,
+            advance_retry=True,
+            allow_extended_pass=True,
+        )
 
 
 def get_batch_create_proof(
@@ -706,6 +927,7 @@ def _batch_status(
             collection = None
             original = None
             openai_capacity = None
+            gemini_capacity = None
             if isinstance(manifest, ExecutableRunManifestV13):
                 if manifest.ordinary_partition is not None:
                     from judgmentllm.execution._openai_original_waves import (
@@ -778,9 +1000,48 @@ def _batch_status(
                     repository,
                     identifier,
                     file_version=manifest.gemini_file_version,
+                    study=isinstance(manifest, ExecutableRunManifestV20),
+                )
+            elif isinstance(manifest, ExecutableRunManifestV21):
+                from judgmentllm.execution.vertex_batch import (
+                    collection_summary as vertex_collection,
+                )
+
+                collection = vertex_collection(repository, identifier)
+            if isinstance(
+                manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
+            ):
+                from judgmentllm.execution.gemini_batch import (
+                    STUDY_JOB_PAGE_SIZE,
+                    study_original_jobs,
+                )
+
+                context = manifest.batch_context
+                offset = original_job_offset + STUDY_JOB_PAGE_SIZE
+                gemini_capacity = GeminiStudyCapacityStatusV1(
+                    backend=context.study_capacity.backend,
+                    max_requests=context.limits.max_members,
+                    max_input_bytes=context.limits.max_input_bytes,
+                    result_record_bytes=context.limits.max_record_bytes,
+                    max_result_source_bytes=context.max_source_bytes,
+                    original_job_count=manifest.batch_shard_count,
+                    accepted_original_jobs=repository.connection.execute(
+                        "SELECT count(*) FROM submissions s JOIN batch_preparations p "
+                        "ON p.run_id=s.run_id AND p.shard_id=s.batch_uid WHERE s.run_id=? "
+                        "AND s.certainty='accepted' AND p.ordinal<?",
+                        (identifier, manifest.batch_shard_count),
+                    ).fetchone()[0],
+                    next_job_ordinal=offset
+                    if offset < manifest.batch_shard_count
+                    else None,
+                )
+                original = study_original_jobs(
+                    repository, manifest, original_job_offset
                 )
             if original_job_offset < 0 or (
-                original_job_offset and openai_capacity is None
+                original_job_offset
+                and openai_capacity is None
+                and gemini_capacity is None
             ):
                 raise ValueError(
                     "Original job offset requires a nonnegative study Batch offset"
@@ -792,6 +1053,7 @@ def _batch_status(
             collection=collection,
             original_jobs=original,
             openai_capacity=openai_capacity,
+            gemini_capacity=gemini_capacity,
             run_id=identifier,
             run_status=run.state,
             source_manifest_sha256=run.manifest_sha256,
@@ -800,7 +1062,11 @@ def _batch_status(
             and collection is not None
             and (collection.failed_sources or collection.prelude_failed)
             else "partial"
-            if isinstance(manifest, ExecutableRunManifestV16)
+            if (
+                isinstance(manifest, ExecutableRunManifestV16)
+                or gemini_capacity is not None
+            )
+            and (gemini_capacity is None or run.state != "completed")
             and collection is not None
             and any(code.startswith("row_") for code in collection.codes)
             else "ok",
@@ -820,6 +1086,11 @@ def _sealed_gemini_manifest(
     manifest: ExecutableRunManifest,
     seal: str,
 ) -> ExecutableRunManifestV16:
+    if isinstance(manifest, ExecutableRunManifestV20):
+        raise LifecycleError(
+            "unsupported_capability",
+            "Gemini Developer study Batch requires its configured credential seal",
+        )
     if (
         not isinstance(manifest, ExecutableRunManifestV16)
         or isinstance(manifest, (ExecutableRunManifestV17, ExecutableRunManifestV18))
@@ -848,6 +1119,7 @@ async def _control(
     retry: RetrySelection | None = None,
     gemini_keyring_seal: str | None = None,
     gemini_developer_seal: str | None = None,
+    gemini_vertex_seal: str | None = None,
     gemini_retry_download: bool = False,
     anthropic_study_seal: str | None = None,
     openai_study_seal: str | None = None,
@@ -877,6 +1149,34 @@ async def _control(
     )
     waiting = action == "wait"
     with _errors():
+        if gemini_vertex_seal is not None:
+            _require_sha256(gemini_vertex_seal, "Vertex Gemini manifest")
+            if (
+                store is None
+                or use_frozen_snapshot
+                or publish_settled_cut
+                or original_only
+                or gemini_retry_download
+                or any(
+                    item is not None
+                    for item in (
+                        gemini_developer_seal,
+                        gemini_keyring_seal,
+                        anthropic_study_seal,
+                        openai_study_seal,
+                        openai_keyring_seal,
+                        mock,
+                        retry,
+                        expected_create_proof_sha256,
+                        submit_limits,
+                    )
+                )
+                or action in ("cancel", "stop")
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Vertex Batch requires an explicit store and its original sealed settings",
+                )
         if original_only and action not in ("collect", "wait", "resume"):
             raise LifecycleError(
                 "validation", "original_only requires batch collect or resume"
@@ -1033,7 +1333,10 @@ async def _control(
         if gemini_developer_seal is not None and (
             not isinstance(manifest, ExecutableRunManifestV16)
             or isinstance(manifest, ExecutableRunManifestV17)
-            or manifest.batch_shard_count != 1
+            or (
+                not isinstance(manifest, ExecutableRunManifestV20)
+                and manifest.batch_shard_count != 1
+            )
             or gemini_developer_seal
             != repository.get_manifest(identifier).artifact.sha256
         ):
@@ -1044,6 +1347,33 @@ async def _control(
             )
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
+        if (
+            isinstance(manifest, ExecutableRunManifestV21)
+            or gemini_vertex_seal is not None
+        ):
+            if (
+                not isinstance(manifest, ExecutableRunManifestV21)
+                or gemini_vertex_seal is None
+                or gemini_vertex_seal
+                != repository.get_manifest(identifier).artifact.sha256
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Vertex Batch requires the exact regional BigQuery manifest seal",
+                )
+            assert action in ("submit", "poll", "collect", "wait", "resume")
+            inspection.close()
+            return await _control_vertex_batch(
+                action,
+                identifier,
+                root,
+                manifest,
+                spec,
+                options,
+                entered,
+                scheduled,
+                _fault,
+            )
         anthropic_wave = (
             manifest
             if isinstance(manifest, ExecutableRunManifestV14)
@@ -1071,6 +1401,7 @@ async def _control(
         if (
             scheduled is not None
             and scheduled.advance_waves
+            and not isinstance(manifest, ExecutableRunManifestV20)
             and not (
                 isinstance(
                     manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
@@ -1276,57 +1607,21 @@ async def _control(
             )
             return _anthropic_control_status(identifier, root, budget, result)
     if isinstance(manifest, ExecutableRunManifestV16):
-        with _errors(identifier, root):
-            if (
-                isinstance(manifest, ExecutableRunManifestV17)
-                and gemini_keyring_seal is not None
-            ):
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "Gemini direct result envelope is fixture only",
-                )
-            if (
-                isinstance(manifest, ExecutableRunManifestV18)
-                and gemini_developer_seal is None
-            ):
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "The expanded Gemini File requires the configured Developer seal",
-                )
-            if action in ("cancel", "stop"):
-                raise LifecycleError(
-                    "unsupported_capability",
-                    "Gemini Batch remote cancellation is disabled",
-                )
-            if mock is not None or use_frozen_snapshot or retry is not None:
-                raise ValueError(
-                    "Gemini Batch requires original sources and its sealed settings"
-                )
-            if gemini_keyring_seal is None and gemini_developer_seal is None:
-                adapter = _admit_gemini_fixture(manifest.batch_context)
-            else:
-                from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
-
-                adapter = GeminiBatchAdapter._developer_live(  # pyright: ignore[reportPrivateUsage]
-                    manifest.batch_context, configured=gemini_developer_seal is not None
-                )
-            gemini_budget = GeminiInvocationBudget(
-                options or BatchControlOptionsV1(), waiting=waiting, entered=entered
-            )
-            if scheduled is not None:
-                gemini_budget.schedule_pass(scheduled)
-            return await _control_gemini(
-                action,
-                identifier,
-                root,
-                spec,
-                adapter,
-                gemini_budget,
-                _fault,
-                gemini_keyring_seal=gemini_keyring_seal,
-                gemini_developer_seal=gemini_developer_seal,
-                gemini_retry_download=gemini_retry_download,
-            )
+        return await _control_gemini_for_manifest(
+            action,
+            identifier,
+            root,
+            manifest,
+            spec,
+            options,
+            entered,
+            scheduled,
+            _fault,
+            gemini_keyring_seal=gemini_keyring_seal,
+            gemini_developer_seal=gemini_developer_seal,
+            gemini_retry_download=gemini_retry_download,
+            incompatible=mock is not None or use_frozen_snapshot or retry is not None,
+        )
     anthropic_adapter = None
     if isinstance(manifest, ExecutableRunManifestV14):
         with _errors(identifier, root):
@@ -1679,6 +1974,193 @@ async def _control_gemini_developer(  # pyright: ignore[reportUnusedFunction]
     )
 
 
+async def _control_gemini_for_manifest(
+    action: Literal["submit", "poll", "collect", "wait", "resume", "cancel", "stop"],
+    identifier: str,
+    root: Path,
+    manifest: ExecutableRunManifestV16,
+    spec: RunSpecification | None,
+    options: BatchControlOptionsV1 | None,
+    entered: float,
+    scheduled: CollectWaitPass | None,
+    fault: Fault | None,
+    *,
+    gemini_keyring_seal: str | None,
+    gemini_developer_seal: str | None,
+    gemini_retry_download: bool,
+    incompatible: bool,
+) -> BatchRunStatusV1:
+    with _errors(identifier, root):
+        if (
+            isinstance(manifest, ExecutableRunManifestV17)
+            and gemini_keyring_seal is not None
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Gemini direct result envelope is fixture only",
+            )
+        if (
+            isinstance(manifest, ExecutableRunManifestV18)
+            and gemini_developer_seal is None
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "The expanded Gemini File requires the configured Developer seal",
+            )
+        if action in ("cancel", "stop"):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Gemini Batch remote cancellation is disabled",
+            )
+        if incompatible:
+            raise ValueError(
+                "Gemini Batch requires original sources and its sealed settings"
+            )
+        if gemini_keyring_seal is None and gemini_developer_seal is None:
+            adapter = _admit_gemini_fixture(manifest.batch_context)
+        else:
+            from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+
+            adapter = GeminiBatchAdapter._developer_live(  # pyright: ignore[reportPrivateUsage]
+                manifest.batch_context, configured=gemini_developer_seal is not None
+            )
+        gemini_options = options or BatchControlOptionsV1()
+        if isinstance(manifest, ExecutableRunManifestV20):
+            if gemini_developer_seal is None:
+                raise LifecycleError(
+                    "validation",
+                    "Gemini study Batch requires its configured credential seal",
+                )
+            if "max_io_steps" not in gemini_options.model_fields_set:
+                context = manifest.batch_context
+                gemini_options = gemini_options.model_copy(
+                    update={
+                        "max_io_steps": 1024
+                        + context.max_source_bytes // 65_536
+                        + 4 * context.limits.max_members,
+                    }
+                )
+        gemini_budget = GeminiInvocationBudget(
+            gemini_options, waiting=action == "wait", entered=entered
+        )
+        if scheduled is not None:
+            gemini_budget.schedule_pass(scheduled)
+        return await _control_gemini(
+            action,
+            identifier,
+            root,
+            spec,
+            adapter,
+            gemini_budget,
+            fault,
+            gemini_keyring_seal=gemini_keyring_seal,
+            gemini_developer_seal=gemini_developer_seal,
+            gemini_retry_download=gemini_retry_download,
+        )
+
+
+async def _control_vertex_batch(
+    action: Literal["submit", "poll", "collect", "wait", "resume"],
+    identifier: str,
+    root: Path,
+    manifest: ExecutableRunManifestV21,
+    spec: RunSpecification | None,
+    options: BatchControlOptionsV1 | None,
+    entered: float,
+    scheduled: CollectWaitPass | None,
+    fault: Fault | None,
+    *,
+    study_retry: tuple[str, GeminiBatchRetryInspectionV1] | None = None,
+) -> BatchRunStatusV1:
+    import httpx2
+
+    from judgmentllm.execution._gemini_study_retry import register_retry
+    from judgmentllm.execution.vertex_batch import VertexBatchSession
+    from judgmentllm.providers.vertex_batch import VertexBatchHTTPError
+    from judgmentllm.vertex_batch_evidence import VertexBatchEvidenceError
+
+    limits = options or BatchControlOptionsV1()
+    if "max_io_steps" not in limits.model_fields_set:
+        limits = limits.model_copy(
+            update={
+                "max_io_steps": 1024
+                + 4 * manifest.batch_context.limits.max_members
+                + manifest.batch_context.max_source_bytes // 65_536,
+            }
+        )
+    budget = GeminiInvocationBudget(limits, waiting=action == "wait", entered=entered)
+    if scheduled is not None:
+        budget.schedule_pass(scheduled)
+    partial = False
+    async with httpx2.AsyncClient(
+        transport=httpx2.AsyncHTTPTransport(retries=0, trust_env=False),
+        trust_env=False,
+        follow_redirects=False,
+    ) as http:
+        with VertexBatchSession(
+            identifier, root, manifest.batch_context, budget, fault, http
+        ) as session:
+            try:
+                session.open_sources(spec, False)
+                submit = (
+                    action == "submit"
+                    or budget.advances_original_waves
+                    or budget.advances_retry_jobs
+                )
+                await session.authorize(submitting=submit)
+                if study_retry is not None:
+                    register_retry(session, *study_retry)
+                await session.recover_operations()
+                if action == "wait":
+                    result = await session.wait_collect(spec, False)
+                    partial = result != "ok"
+                elif action == "poll":
+                    await session.poll()
+                else:
+                    if action == "resume":
+                        await session.poll()
+                    if action != "submit":
+                        await session.collect()
+                if submit:
+                    await session.submit(
+                        retry_id=study_retry[0] if study_retry is not None else None
+                    )
+                session.finish()
+            except VertexBatchHTTPError as error:
+                if error.status in (401, 403):
+                    raise LifecycleError(
+                        "validation",
+                        "Check the original Vertex service account and its Vertex and BigQuery permissions",
+                    ) from None
+                partial = True
+            except (BudgetExhausted, OSError):
+                partial = True
+                if scheduled is not None:
+                    scheduled.interrupted = True
+            except VertexBatchEvidenceError as error:
+                raise LifecycleError("execution", str(error)) from None
+    status = get_batch_status(identifier, store=root)
+    detail = status.batch
+    if scheduled is not None:
+        scheduled.local_progress |= budget.result_rows > 0
+        if budget.advances_original_waves or budget.advances_retry_jobs:
+            scheduled.scope = None
+            scheduled.pending |= session.pending
+    outcome = (
+        "error"
+        if status.outcome == "error" or detail.conflicts
+        else "partial"
+        if partial
+        or session.pending
+        or detail.unresolved_operations
+        or (action != "poll" and detail.accepted_jobs != detail.jobs)
+        or action in ("wait", "collect", "resume")
+        and detail.recovery_required
+        else "ok"
+    )
+    return status.model_copy(update={"outcome": outcome})
+
+
 async def _control_gemini(
     action: Literal["submit", "poll", "collect", "wait", "resume"],
     identifier: str,
@@ -1691,8 +2173,10 @@ async def _control_gemini(
     gemini_keyring_seal: str | None = None,
     gemini_developer_seal: str | None = None,
     gemini_retry_download: bool = False,
+    study_retry: tuple[str, GeminiBatchRetryInspectionV1] | None = None,
 ) -> BatchRunStatusV1:
     from judgmentllm._gemini_batch_wire import BatchWireError
+    from judgmentllm.execution._gemini_study_retry import register_retry
     from judgmentllm.execution.gemini_batch import GeminiBatchSession
     from judgmentllm.persistence.native_batch import stopped
 
@@ -1714,9 +2198,18 @@ async def _control_gemini(
             session.open_sources(spec, False)
             if gemini_developer_seal is not None:
                 admitted = session.admit_configured(
-                    gemini_developer_seal, submitting=action == "submit"
+                    gemini_developer_seal,
+                    submitting=action == "submit"
+                    or (
+                        session.study
+                        and (
+                            budget.advances_original_waves or budget.advances_retry_jobs
+                        )
+                    ),
                 )
                 if admitted:
+                    if study_retry is not None:
+                        register_retry(session, *study_retry)
                     if not gemini_retry_download and (
                         budget.scheduled is None or budget.scheduled.scope is None
                     ):
@@ -1735,11 +2228,21 @@ async def _control_gemini(
                 )
             if admitted:
                 if action == "submit":
-                    await session.submit()
+                    await session.submit(
+                        retry_id=study_retry[0] if study_retry is not None else None
+                    )
                 elif action == "poll":
                     await session.poll()
                 elif action in ("wait", "resume"):
                     await session.collect_pending()
+                    if session.study and (
+                        budget.advances_original_waves or budget.advances_retry_jobs
+                    ):
+                        await session.submit(
+                            retry_id=study_retry[0] if study_retry is not None else None
+                        )
+                        assert budget.scheduled is not None
+                        budget.scheduled.scope = None
                 else:
                     await session.collect_ready()
             budget.read_ready()
@@ -1764,6 +2267,10 @@ async def _control_gemini(
     status = get_batch_status(identifier, store=root)
     detail = status.batch
     collection = status.collection
+    if session.study and budget.scheduled is not None:
+        if budget.advances_original_waves or budget.advances_retry_jobs:
+            budget.scheduled.pending |= detail.accepted_jobs != detail.jobs
+        budget.scheduled.local_progress |= budget.result_rows > 0
     if session.collection_budget_unfit and collection is not None:
         collection = collection.model_copy(
             update={
@@ -2108,15 +2615,38 @@ async def _wait_for_batch(
         kwargs["store"] = status.artifacts["store"]
         return status
 
+    options = kwargs.get("options")
+    long_gemini_pass = False
+    if (
+        options is not None
+        and options.deadline_seconds > 30
+        and (
+            gemini_seal := kwargs.get("gemini_developer_seal")
+            or kwargs.get("gemini_vertex_seal")
+        )
+        is not None
+    ):
+        status = get_batch_status(run_id, store=kwargs.get("store"))
+        long_gemini_pass = (
+            status.gemini_capacity is not None
+            and status.source_manifest_sha256 == gemini_seal
+            and status.gemini_capacity.backend
+            == (
+                "vertex"
+                if kwargs.get("gemini_vertex_seal") is not None
+                else "developer"
+            )
+        )
     return await _schedule_batch_wait(
         collect_pass,
         wait_seconds,
         entered=entered,
-        options=kwargs.get("options"),
+        options=options,
         reporter=reporter,
         advance_waves=advance_waves,
         original_only=kwargs.get("original_only", False),
         study_seconds_remaining=study_seconds_remaining,
+        allow_extended_pass=long_gemini_pass,
     )
 
 
@@ -2145,6 +2675,7 @@ async def _schedule_batch_wait(
     advance_retry: bool = False,
     original_only: bool = False,
     study_seconds_remaining: Callable[[datetime], float] | None = None,
+    allow_extended_pass: bool = False,
 ) -> _WaitStatus:
     loop = asyncio.get_running_loop()
     if not 0 < wait_seconds <= MAX_COLLECT_WAIT_SECONDS:
@@ -2158,7 +2689,8 @@ async def _schedule_batch_wait(
             options.model_dump_json(exclude_unset=True)
         )
     if (
-        options.deadline_seconds > 30
+        options.deadline_seconds
+        > (MAX_COLLECT_WAIT_SECONDS if allow_extended_pass else 30)
         or options.max_polls > 30
         or options.poll_interval_seconds <= 0
     ):
@@ -2894,7 +3426,13 @@ def export_batch_provenance(
     store: str | Path | None = None,
     bundle_id: str | None = None,
     settled_audit_sha256: str | None = None,
-) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
+) -> (
+    BatchAuditReportV1
+    | BatchAuditReportV2
+    | BatchAuditReportV3
+    | BatchAuditReportV4
+    | BatchAuditReportV5
+):
     """Publish or reopen the normalized/provenance bundle from one audit cut."""
     from judgmentllm.execution.batch_exports import export_batch_audit
 

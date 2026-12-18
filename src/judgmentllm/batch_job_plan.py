@@ -40,6 +40,8 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV17,
     ExecutableRunManifestV18,
     ExecutableRunManifestV19,
+    ExecutableRunManifestV20,
+    ExecutableRunManifestV21,
     NativeBatchManifest,
 )
 
@@ -55,7 +57,7 @@ class BatchJobSizeV1(StrictModel):
 
 class BatchProviderJobLimitsV1(StrictModel):
     max_requests: int | None = Field(gt=0)
-    max_input_bytes: int = Field(gt=0)
+    max_input_bytes: int | None = Field(gt=0)
 
 
 class BatchJobRouteLimitsV1(StrictModel):
@@ -245,6 +247,19 @@ def _job_limits(
             ),
             max_result_record_bytes=record_bytes,
             max_result_source_bytes=source_bytes,
+        )
+    elif isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
+        provider = BatchProviderJobLimitsV1(
+            max_requests=200_000
+            if isinstance(manifest, ExecutableRunManifestV21)
+            else None,
+            max_input_bytes=None
+            if isinstance(manifest, ExecutableRunManifestV21)
+            else 2_000_000_000,
+        )
+        limits, source_bytes = (
+            manifest.batch_context.limits,
+            manifest.batch_context.max_source_bytes,
         )
     elif isinstance(manifest, ExecutableRunManifestV15):
         provider = BatchProviderJobLimitsV1(
@@ -463,6 +478,7 @@ def _plan_batch_jobs(
         ):
             preparation = route_input
         provider_requests = provider.max_requests if provider else None
+        provider_bytes = provider.max_input_bytes if provider else None
         effective = BatchJobSizeV1(
             max_requests=min(
                 targets.max_requests,
@@ -474,7 +490,7 @@ def _plan_batch_jobs(
                 targets.max_input_bytes,
                 preparation.max_input_bytes,
                 route_input.max_input_bytes,
-                provider.max_input_bytes if provider else preparation.max_input_bytes,
+                provider_bytes or preparation.max_input_bytes,
             ),
         )
         generation = manifest.generation

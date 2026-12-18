@@ -58,6 +58,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV4,
     ExecutableRunManifestV5,
     ExecutableRunManifestV15,
+    ExecutableRunManifestV21,
     configuration_digest,
 )
 from judgmentllm.preparation.records import (  # pyright: ignore[reportPrivateUsage]
@@ -509,6 +510,12 @@ class PreparedRun:
             )
 
             return render_batch(spec, template, request, self._get)
+        if isinstance(self.manifest, ExecutableRunManifestV21):
+            from judgmentllm.vertex_batch_transport import render_request
+
+            return render_request(
+                spec, self.manifest.batch_context.scope(), template, request, self._get
+            )
         if isinstance(self.manifest, ExecutableRunManifestV15):
             from judgmentllm.gemini_batch_transport import render_request
 

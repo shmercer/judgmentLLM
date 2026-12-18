@@ -1311,6 +1311,8 @@ class ExecutableRunManifestV15(ExecutableRunManifest):
 from judgmentllm.batch_models import (  # noqa: E402
     GeminiBatchContextV1,
     GeminiBatchExecutionContextV1,
+    GeminiStudyExecutionContextV1,
+    VertexStudyExecutionContextV1,
 )
 
 ExecutableRunManifestV15.model_rebuild()
@@ -1435,6 +1437,68 @@ class ExecutableRunManifestV19(ExecutableRunManifestV18):
         return value
 
 
+class ExecutableRunManifestV20(ExecutableRunManifestV16):
+    """Configured Gemini Developer study partitions."""
+
+    schema_version: Literal[20] = 20  # pyright: ignore[reportIncompatibleVariableOverride]
+    batch_context: GeminiStudyExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @property
+    def expanded_file_route(self) -> Literal["developer_configured_v1"]:
+        from judgmentllm.gemini_batch_models import CONFIGURED_DEVELOPER_ROUTE
+
+        return CONFIGURED_DEVELOPER_ROUTE
+
+    @property
+    def gemini_file_version(self) -> Literal[3]:
+        return 3
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 20:
+            raise ValueError("schema_version must be the supported integer 20")
+        return value
+
+
+class ExecutableRunManifestV21(ExecutableRunManifestV15):
+    """Gemini Batch on Vertex with a regional BigQuery input and output route."""
+
+    schema_version: Literal[21] = 21  # pyright: ignore[reportIncompatibleVariableOverride]
+    output_commitment_version: Literal[7] = 7  # pyright: ignore[reportIncompatibleVariableOverride]
+    batch_context: VertexStudyExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def _version(cls, value: object) -> object:
+        if type(value) is not int or value != 21:
+            raise ValueError("schema_version must be the supported integer 21")
+        return value
+
+    @model_validator(mode="after")
+    def batch_scope(self) -> Self:
+        if (
+            (self.generation.provider, self.generation.endpoint, self.generation.model)
+            != ("vertex", self.batch_context.endpoint, self.batch_context.model)
+            or self.execution.mode != "batch_native"
+            or self.execution.cache_policy != "off"
+            or self.execution.tier is not None
+            or self.capabilities is not None
+            or self.strict_capabilities
+            or self.native_comparative != (self.task_kind == "pairwise")
+            or self.native_comparative
+            and (
+                self.allow_ties
+                or self.execution.explanations
+                or self.execution.grouping != "independent"
+            )
+        ):
+            raise ValueError(
+                "Vertex Gemini Batch seal has incompatible preparation scope"
+            )
+        return self
+
+
 NativeBatchManifest = (
     ExecutableRunManifestV12
     | ExecutableRunManifestV13
@@ -1443,6 +1507,8 @@ NativeBatchManifest = (
     | ExecutableRunManifestV17
     | ExecutableRunManifestV18
     | ExecutableRunManifestV19
+    | ExecutableRunManifestV20
+    | ExecutableRunManifestV21
 )
 
 ExecutableManifest = (
@@ -1465,6 +1531,8 @@ ExecutableManifest = (
     | ExecutableRunManifestV17
     | ExecutableRunManifestV18
     | ExecutableRunManifestV19
+    | ExecutableRunManifestV20
+    | ExecutableRunManifestV21
 )
 
 
@@ -1480,6 +1548,10 @@ def parse_executable_manifest(raw: bytes) -> ExecutableManifest:
         if isinstance(value, dict)
         else None
     )
+    if type(version) is int and version == 21:
+        return ExecutableRunManifestV21.model_validate_json(raw)
+    if type(version) is int and version == 20:
+        return ExecutableRunManifestV20.model_validate_json(raw)
     if type(version) is int and version == 19:
         return ExecutableRunManifestV19.model_validate_json(raw)
     if type(version) is int and version == 18:
