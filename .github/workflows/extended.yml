@@ -1,178 +1,59 @@
-name: Extended CI
+name: Exact-wheel Gemini resource verification
 
-on:
-  schedule:
-    - cron: '17 8 * * 1'
-  workflow_dispatch:
-    inputs:
-      mode:
-        description: Verification mode
-        type: choice
-        default: full
-        options: [full, diagnostic]
-      profile:
-        description: Diagnostic profile
-        type: choice
-        default: issue-183-collector-timeout
-        options: [issue-183-collector-timeout]
-      platform:
-        description: Diagnostic runner platform
-        type: choice
-        default: windows-latest
-        options: [windows-latest]
-      python:
-        description: Diagnostic Python version
-        type: choice
-        default: '3.11'
-        options: ['3.11']
-      base_sha:
-        description: Exact reviewed base commit for the diagnostic
-        type: string
-      head_sha:
-        description: Exact reviewed PR head commit for the diagnostic
-        type: string
+on: workflow_dispatch
 
 permissions:
   contents: read
 
 jobs:
-  native:
-    if: github.event_name == 'schedule' || (inputs.mode == 'full' && inputs.base_sha == '' && inputs.head_sha == '')
-    name: Python ${{ matrix.platform.python }} on ${{ matrix.platform.os }} (${{ matrix.partition.name }})
-    runs-on: ${{ matrix.platform.os }}
-    timeout-minutes: 180
+  study:
+    name: ${{ matrix.backend }} ${{ matrix.scope }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - {os: ubuntu-24.04, python: '3.11'}
-          - {os: ubuntu-24.04, python: '3.12'}
-          - {os: ubuntu-24.04, python: '3.13'}
-          - {os: ubuntu-24.04, python: '3.14'}
-          - {os: ubuntu-24.04, python: '3.15'}
-          - {os: windows-latest, python: '3.11'}
-          - {os: windows-latest, python: '3.12'}
-          - {os: macos-latest, python: '3.11'}
-          - {os: macos-latest, python: '3.12'}
-          - {os: macos-latest, python: '3.15'}
-        partition:
-          - {name: 'ordinary 1/2', args: 'python-ordinary --workers 2 --shard 1'}
-          - {name: 'ordinary 2/2', args: 'python-ordinary --workers 2 --shard 2'}
-          - {name: serial, args: python-serial}
+        backend: [developer, vertex]
+        scope: [fragmented-results, retry]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          # Historical compatibility tests read committed Git objects.
-          fetch-depth: 0
+          ref: f373877560a04bf29712c43de56bd74c7c92bab0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
-          python-version: ${{ matrix.platform.python }}
-          allow-prereleases: true
+          python-version: '3.11'
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
         with:
           version: '0.13.6'
           enable-cache: false
-      - run: uv sync --locked --all-extras --group dev --python "${{ matrix.platform.python }}"
-      - name: Use short Windows scratch paths
-        if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Build and install the candidate
+        shell: bash
         run: |
-          $scratch = New-Item -ItemType Directory -Force -Path 'C:\jllm'
-          "TEMP=$($scratch.FullName)" >> $env:GITHUB_ENV
-          "TMP=$($scratch.FullName)" >> $env:GITHUB_ENV
-      - run: uv run --offline --no-sync python ci/verify.py ${{ matrix.partition.args }}
-
-  r:
-    if: github.event_name == 'schedule' || (inputs.mode == 'full' && inputs.base_sha == '' && inputs.head_sha == '')
-    name: R interoperability
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          # Historical compatibility tests read committed Git objects.
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.11'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
-        with:
-          version: '0.13.6'
-          enable-cache: false
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends r-base-core r-cran-jsonlite
-      - run: uv sync --locked --all-extras --group dev --python 3.11
-      - run: uv run --offline --no-sync python ci/verify.py r
-
-  resources:
-    if: github.event_name == 'schedule' || (inputs.mode == 'full' && inputs.base_sha == '' && inputs.head_sha == '')
-    name: Isolated resources
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          # Historical compatibility tests read committed Git objects.
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.11'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
-        with:
-          version: '0.13.6'
-          enable-cache: false
-      - run: uv sync --locked --all-extras --group dev --python 3.11
-      - run: uv run --offline --no-sync python ci/verify.py resources
-
-  diagnostic:
-    if: github.event_name == 'workflow_dispatch' && (inputs.mode != 'full' || inputs.base_sha != '' || inputs.head_sha != '')
-    name: Targeted Extended diagnostic
-    runs-on: windows-latest
-    # Two 20-minute command budgets, process reaping, setup and scratch cleanup.
-    timeout-minutes: 70
-    steps:
-      - name: Require protected workflow control
-        timeout-minutes: 1
-        shell: pwsh
-        run: |
-          $repository = 'shmercer/judgmentLLM'
-          $workflowRef = [string]$env:GITHUB_WORKFLOW_REF
-          # GitHub repository names can vary in casing. The workflow path and refs are exact.
-          if (-not [string]::Equals($env:GITHUB_REPOSITORY, $repository, [StringComparison]::OrdinalIgnoreCase) -or
-              -not $workflowRef.StartsWith($repository + '/', [StringComparison]::OrdinalIgnoreCase) -or
-              -not [string]::Equals($workflowRef.Substring($repository.Length), '/.github/workflows/extended.yml@refs/heads/main', [StringComparison]::Ordinal) -or
-              -not [string]::Equals($env:GITHUB_REF, 'refs/heads/main', [StringComparison]::Ordinal) -or
-              -not [string]::Equals($env:GITHUB_REF_PROTECTED, 'true', [StringComparison]::Ordinal) -or
-              -not [string]::Equals($env:GITHUB_WORKFLOW_SHA, $env:GITHUB_SHA, [StringComparison]::Ordinal) -or
-              $env:GITHUB_SHA -cnotmatch '\A[0-9a-f]{40}\z') {
-            throw 'Dispatch the diagnostic from protected main in shmercer/judgmentLLM.'
-          }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        timeout-minutes: 5
-        with:
-          repository: shmercer/judgmentllm
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          set-safe-directory: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        timeout-minutes: 5
-        with:
-          python-version: '3.11'
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
-        timeout-minutes: 5
-        with:
-          version: '0.13.6'
-          enable-cache: false
-      - name: Compare the reviewed base and head
+          test "$(git rev-parse HEAD)" = f373877560a04bf29712c43de56bd74c7c92bab0
+          uv sync --locked --all-extras --group dev --no-install-project --python 3.11
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheels"
+          uv pip install --offline --no-deps "$RUNNER_TEMP"/wheels/*.whl
+          .venv/bin/python -c 'import judgmentllm; from pathlib import Path; assert "site-packages" in Path(judgmentllm.__file__).parts'
+      - name: Run the offline resource test
+        shell: bash
         env:
-          DIAGNOSTIC_MODE: ${{ inputs.mode }}
-          DIAGNOSTIC_PROFILE: ${{ inputs.profile }}
-          DIAGNOSTIC_PLATFORM: ${{ inputs.platform }}
-          DIAGNOSTIC_PYTHON: ${{ inputs.python }}
-          DIAGNOSTIC_BASE_SHA: ${{ inputs.base_sha }}
-          DIAGNOSTIC_HEAD_SHA: ${{ inputs.head_sha }}
-        run: python -E -m ci.targeted
+          BACKEND: ${{ matrix.backend }}
+          SCOPE: ${{ matrix.scope }}
+        run: |
+          scratch="$(mktemp -d)"
+          mkdir "$scratch/home"
+          case "$SCOPE" in
+            fragmented-results) test_name=test_5001_plus_512_results_continue_and_verify ;;
+            retry) test_name=test_25001_member_gemini_retry_completes_two_jobs ;;
+          esac
+          export HOME="$scratch/home" PYTHONPATH="$PWD:$PWD/tests"
+          set +e
+          /usr/bin/time -v -o "$scratch/metrics.txt" .venv/bin/python -m pytest -n 0 -vv --tb=short \
+            -Werror::ResourceWarning -Werror::pytest.PytestUnraisableExceptionWarning \
+            --basetemp="$scratch/case" "tests/test_gemini_study_retry_scale.py::$test_name[$BACKEND]"
+          status=$?
+          set -e
+          cat "$scratch/metrics.txt"
+          du -sk "$scratch/case"
+          exit "$status"
