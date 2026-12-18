@@ -743,6 +743,13 @@ def register_commands(app: typer.Typer) -> None:
                 help="Submit eligible original wave jobs during collect --wait.",
             ),
         ] = False,
+        original_only: Annotated[
+            bool,
+            typer.Option(
+                "--original-only",
+                help="Require an ordinary Anthropic wave run without a registered retry.",
+            ),
+        ] = False,
         progress_jsonl: Annotated[
             bool,
             typer.Option(
@@ -765,6 +772,10 @@ def register_commands(app: typer.Typer) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if original_only and name not in ("collect", "resume"):
+                raise LifecycleError(
+                    "validation", "--original-only requires batch collect or resume"
+                )
             if gemini_retry_download and (name != "collect" or wait):
                 raise LifecycleError(
                     "validation",
@@ -908,6 +919,7 @@ def register_commands(app: typer.Typer) -> None:
                 options=options,
                 expected_create_proof_sha256=expected_create_proof_sha256,
                 publish_settled_cut=publish_settled_cut,
+                original_only=original_only,
                 retry=retry,
                 gemini_keyring_seal=gemini_keyring_seal,
                 gemini_developer_seal=gemini_developer_seal,
@@ -947,7 +959,8 @@ def register_commands(app: typer.Typer) -> None:
             run_control,
             processing=True,
             inspect_on_error=expected_create_proof_sha256 is None
-            and not publish_settled_cut,
+            and not publish_settled_cut
+            and not original_only,
         )
 
     for name in ("submit", "status", "collect", "resume", "cancel"):

@@ -1365,6 +1365,16 @@ The [R/jsonlite fixture](../tests/fixtures/anthropic_original_waves.R) reads
 the actual partial, reconciled and missing-member cuts. Pass the scoring kind
 (`rubric` or `pairwise`) followed by the three audit manifest paths.
 
+For original-only wave execution, require
+`anthropic-messages-original-only-v1` in `judgmentllm --capabilities`.
+Include `--original-only` on every `batch collect` and `batch resume`
+argument vector, including advancing waits and fresh invocations after
+interruption. An offline status read is a snapshot. The option checks for
+registered retries under ownership on each pass and reports the last pass's
+status from under that ownership. Treat exit 2 and its
+`validation` envelope as a failed operation and keep the run and store.
+[CLI contract](cli-spec.md#run-and-collect-original-anthropic-messages-waves)
+
 ### Read a verified Messages Batch rubric schedule
 
 Pass the saved original seal, audit bundle ID and audit manifest digest to

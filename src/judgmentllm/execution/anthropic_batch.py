@@ -59,6 +59,7 @@ from judgmentllm.batch_models import (
     BatchMemberReceiptV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchRunStatusV1,
     BatchShardV1,
     BatchStatusEvidenceV1,
     BatchStopV1,
@@ -323,11 +324,12 @@ class AnthropicBatchSession(BatchSession):
         _ordinary_scope: OrdinaryBatchScope | None = None,
         _expected_create: AnthropicBatchCreateIdentityV1 | None = None,
         original_waves: bool = False,
+        admit: Callable[[Repository], None] | None = None,
     ):
         if not isinstance(adapter, AnthropicBatchAdapter):
             raise IntegrityError("Anthropic Batch session requires its route adapter")
         if _reserved_ownership is None:
-            super().__init__(run_id, root, adapter, budget, fault)
+            super().__init__(run_id, root, adapter, budget, fault, admit=admit)
         else:
             self._open_reserved_fixture(
                 run_id, root, adapter, budget, fault, _reserved_ownership
@@ -2266,6 +2268,7 @@ class BoundBatchOutcome:
     create_receipt: AnthropicBatchCreateReceiptV1 | None = None
     create_proof_sha256: str | None = None
     collection_codes: tuple[str, ...] = ()
+    owned_status: BatchRunStatusV1 | None = None
 
 
 def ordinary_batch_scope(
