@@ -1176,8 +1176,9 @@ def test_installed_extended_wait_recovers_slow_result_prefix(
         "90",
         key="synthetic-replacement-key",
         exit_code=2,
+        error_message="OpenAI Batch waves require their original credential",
     )
-    assert service.events() == before
+    assert service.events() == [*before, ("LOOKUP", "openai")]
     partial_status = invoke(
         "collect", *selection, "--wait", "--max-result-rows", "2", exit_code=3
     )
@@ -1269,8 +1270,15 @@ def test_installed_collect_only_finishes_output_replay_after_sixty_seconds(
     service.set("content_seconds_per_byte", seconds_per_byte)
 
     before = service.events()
-    invoke(*wait, "--wait-seconds", "90", key="synthetic-replacement-key", exit_code=2)
-    assert service.events() == before
+    invoke(
+        *wait,
+        "--wait-seconds",
+        "90",
+        key="synthetic-replacement-key",
+        exit_code=2,
+        error_message="OpenAI Batch waves require their original credential",
+    )
+    assert service.events() == [*before, ("LOOKUP", "openai")]
     unfit = invoke(*wait, "--wait-seconds", "90", "--max-io-steps", "40", exit_code=3)
     assert "collection_budget_unfit" in unfit["collection"]["codes"]
     assert ("GET", "/v1/files/file-output_1/content") not in service.events()[

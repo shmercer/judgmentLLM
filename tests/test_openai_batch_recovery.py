@@ -4365,7 +4365,7 @@ async def test_upload_resolver_requires_its_owned_preparation(
                 message = {
                     "other-owned-shard": "upload recovery lacks its original shard",
                     "shard-digest": "upload recovery shard differs from seal",
-                    "payload-seal": "upload recovery payload differs from seal",
+                    "payload-seal": "upload recovery intent differs from input seal",
                 }[case]
                 with pytest.raises(IntegrityError, match=message):
                     session.upload_bytes(intent)
