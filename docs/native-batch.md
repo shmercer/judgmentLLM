@@ -218,7 +218,10 @@ accepted jobs. Local status and named provenance audit reads work offline.
 The next claim records the prior create receipt, terminal status and exact
 collector-owned EOF digests after verifying the member receipts, observations,
 retained response bytes and normalized result links. Missing, conflicting or
-unexhausted evidence holds capacity. Each upload and create uses the owned
+unexhausted evidence holds capacity. A V3 mutation pass verifies the exact
+retained bytes once under its run owner. Each forward rechecks the terminal
+source proof, current conflicts and the generations of the verified files.
+Subsequent invocations verify the evidence again. Each upload and create uses the owned
 operation journal and publishes a receipt before local projection. A retained
 upload receipt can support the create against the original input file when
 the journal proves that create is unsent. Unknown acceptance holds its slot

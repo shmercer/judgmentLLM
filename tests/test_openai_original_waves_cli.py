@@ -37,7 +37,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution import _openai_original_waves
-from judgmentllm.lifecycle_models import BatchProgressEventV1
+from judgmentllm.lifecycle_models import BatchProgressEventV1, LifecycleError
 from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
 from judgmentllm.persistence.native_batch import fact, put
 from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
@@ -809,6 +809,39 @@ def test_unverified_retained_member_holds_followup_wave(
         assert db.execute(
             "SELECT count(*) FROM batch_facts WHERE entity_id LIKE 'openai-original-wave:%'"
         ).fetchone() == (1,)
+
+
+def test_study_wave_detects_retained_artifact_change_before_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        expected_jobs=2,
+        job_options=("--max-job-requests", "2"),
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    for _ in range(2):
+        invoke("collect", *selection, "--wait", exit_code=3)
+    original = named_audit(tmp_path, selection)
+    member = records(companion(original, "members.jsonl"))[0]["evidence"]
+    store = tmp_path / "store"
+    response = run_directory_path(store, "001") / member["retained"]["relative_path"]
+    install(monkeypatch, service)
+
+    def credentials(_provider: str) -> SimpleNamespace:
+        return SimpleNamespace(_api_key=lambda: "synthetic-batch-key")
+
+    def damage(stage: str, _identity: str | None) -> None:
+        if stage == "after_openai_original_wave":
+            response.write_bytes(b"changed retained synthetic result")
+
+    monkeypatch.setattr(_openai_original_waves, "_resolve_credentials", credentials)
+    with pytest.raises(LifecycleError):
+        native_batch.resume_batch("001", store=store, _fault=damage)
+    assert posts(service) == POSTS
 
 
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
