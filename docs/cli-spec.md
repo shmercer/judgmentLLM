@@ -393,6 +393,14 @@ artifacts from a temporary local preparation. Both Batch previews compile the
 initial requests and reproduce their commitments in memory. These previews
 operate offline without credential lookup.
 
+For Decisions, each exact request includes `prompt_text`, the retained display
+for that physical partition. It combines the shared input and ordered question
+instructions. For the exact provider request, use `payload_text`, which
+preserves those values as separate fields along with the native questions,
+choices or scale labels, and applicable provider settings. Decisions uses
+shared input and question fields in place of chat messages and roles. The
+rendered command alone shows the first matching partition's display.
+
 For rubric scoring, select an item. A trait selects its whole physical request.
 Omit the trait to inspect all initial partitions for that item in preparation
 order. For comparison, select the exact presented `pair_uid`. A V4 Decisions

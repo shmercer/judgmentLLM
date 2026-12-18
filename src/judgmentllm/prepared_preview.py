@@ -250,7 +250,7 @@ def _entry(
         decisions=decisions,
         batch_member=batch_member,
         batch_choice=batch_choice,
-        prompt_text=None if batch_member is None else "",
+        prompt_text="",
     )
 
 
@@ -262,7 +262,9 @@ def _read_entry(
     body = parse_json(payload_text)
     if private_preview_content(prompt_text) or private_preview_content(body):
         raise _Withheld
-    return artifacts.entry.model_copy(update={"payload_text": payload_text})
+    return artifacts.entry.model_copy(
+        update={"prompt_text": prompt_text, "payload_text": payload_text}
+    )
 
 
 def _decisions_entries(
@@ -829,8 +831,7 @@ def _bounded_artifacts(
             len(json.dumps(artifacts.entry.model_dump(mode="json")))
             + 1  # Array delimiter.
             # Store reads verify then reopen. JSON can escape one byte as six.
-            + 2 * artifacts.prompt.byte_length
-            + 8 * artifacts.payload.byte_length
+            + 8 * (artifacts.prompt.byte_length + artifacts.payload.byte_length)
         )
         if used > _PREVIEW_BYTE_LIMIT:
             raise _PreviewLimitError(_REPORT_LIMIT)

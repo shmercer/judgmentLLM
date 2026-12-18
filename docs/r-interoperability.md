@@ -1545,7 +1545,11 @@ Read `templates preview --prepared --json` with
 `payload_text` for byte comparison. Parse it separately for display of the
 provider request and native schema or questions. Keep IDs and category labels
 as character strings, preserve ordered arrays, and use Decisions' committed
-scale mappings and presented orientation. For OpenAI Responses native Batch
+scale mappings and presented orientation. Decisions' `prompt_text`, when
+present, is the retained display for each partition. UTF-8 encoding it
+reproduces the bytes committed by `prompt`. Use `payload_text` for the
+provider body, where shared input and question instructions are separate.
+For OpenAI Responses native Batch
 on `gpt-6.1-terra` or `gpt-6-luna`, `prompt_text` is the committed prompt and
 the parsed body contains `text$format$schema`. Keep its property order, the
 ordered traits and exemplar IDs, and the `batch_member` identity when comparing
