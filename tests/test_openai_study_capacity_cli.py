@@ -163,7 +163,8 @@ def test_installed_default_count_boundary_and_expanded_retry(tmp_path: Path) -> 
     )
     retried = cli(tmp_path, *retry, study=True, timeout_seconds=375)
     assert retried["selected_requests"] == retried["successful_requests"] == failures
-    assert len(retried["retry_shard_ids"]) == 1
+    assert retried["retry_shard_id"]
+    assert "retry_shard_ids" not in retried
     assert len(posts(service)) == 6
     cumulative = cli(tmp_path, "results", "provenance", *selection, timeout_seconds=180)
     rows = records(companion(cumulative, "members.jsonl"))
