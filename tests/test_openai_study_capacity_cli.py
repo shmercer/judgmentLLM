@@ -57,6 +57,7 @@ def test_installed_default_count_boundary_and_expanded_retry(tmp_path: Path) -> 
         requests=count + 1,
         reduced_jobs=False,
         legacy_envelope=False,
+        stream_uploads=True,
         expected_jobs=2,
         timeout_seconds=180,
         job_options=("--queue-input-tokens", "100000000"),
@@ -152,6 +153,7 @@ def test_installed_explicit_twenty_five_thousand_request_capacity(
         comparative=True,
         reduced_jobs=False,
         legacy_envelope=False,
+        stream_uploads=True,
         expected_jobs=1,
         timeout_seconds=900,
         job_options=(
