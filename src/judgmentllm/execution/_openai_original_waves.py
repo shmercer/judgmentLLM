@@ -59,6 +59,7 @@ from judgmentllm.execution.openai_batch import (
     OpenAIBatchSession,
     extend_result_prefix,
     original_source_read_steps,
+    original_upload_read_steps,
     result_prefix,
     source_id,
 )
@@ -949,19 +950,25 @@ async def _drive(
 def _allow_study_wave_verification(
     budget: InvocationBudget, prior: OriginalJob | None, candidate: OriginalJob | None
 ) -> None:
-    """Give a fresh authorized pass time to verify large local job evidence."""
+    allow_study_wave_verification(
+        budget,
+        members=sum(
+            job.shard.member_count for job in (prior, candidate) if job is not None
+        ),
+        bytes_to_read=candidate.shard.input.byte_length if candidate is not None else 0,
+    )
+
+
+def allow_study_wave_verification(
+    budget: InvocationBudget, *, members: int, bytes_to_read: int
+) -> None:
+    """Give an authorized pass time to verify large local job evidence."""
     scheduled = budget.scheduled
     if scheduled is None or "deadline_seconds" in budget.options.model_fields_set:
         return
-    budget.remaining()
-    members = sum(
-        job.shard.member_count for job in (prior, candidate) if job is not None
-    )
-    input_bytes = candidate.shard.input.byte_length if candidate is not None else 0
-    # This allowance covers re-reading member evidence and staging input.
-    # It applies only after the collection pass has completed.
+    budget.read_ready()
     allowance = (
-        budget.options.deadline_seconds + members / 128 + input_bytes / (4 * 1024**2)
+        budget.options.deadline_seconds + members / 128 + bytes_to_read / (4 * 1024**2)
     )
     budget.deadline = min(
         scheduled.deadline, asyncio.get_running_loop().time() + allowance
@@ -978,6 +985,12 @@ def _require_control_bounds(
             max_steps, original_source_read_steps(partition.source_bytes) + 128
         )
         max_rows = max(max_rows, partition.max_requests)
+        if partition.envelope_version >= 3:
+            max_steps = max(
+                max_steps,
+                original_upload_read_steps(partition.max_input_bytes, reconciling=True)
+                + 128,
+            )
     if (
         options.deadline_seconds > 30
         or options.max_polls > 30
@@ -1076,8 +1089,10 @@ def prepare_wave_retry(
     waiting_jobs: tuple[RetryPlan, ...] = (),
 ) -> Callable[[OpenAIBatchShardV1 | None], bool]:
     """Bind the saved wave account and protect the one-job queue slot."""
-    _require_control_bounds(session.budget)
     repository, run_id, manifest = session.repository, session.run_id, session.manifest
+    partition = manifest.ordinary_partition
+    study = partition is not None and partition.envelope_version == 3
+    _require_control_bounds(session.budget, partition if study else None)
     if has_study_approval(repository, run_id):
         raise IntegrityError("OpenAI Batch is missing ordinary wave authority")
     account = _account(repository, run_id)
@@ -1091,10 +1106,6 @@ def prepare_wave_retry(
         if job.create is not None:
             session.recover_verified_create(job.intents[-1], job.create)
     previous_retry = _recover_retries(session, retry_id=retry_id)
-    study = (
-        manifest.ordinary_partition is not None
-        and manifest.ordinary_partition.envelope_version == 3
-    )
     checked: dict[str, tuple[ReleasedJob, FileGenerationWitnesses]] = {}
 
     def released(

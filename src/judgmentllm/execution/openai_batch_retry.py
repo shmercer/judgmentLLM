@@ -63,6 +63,7 @@ from judgmentllm.persistence.native_batch import (
     stopped,
 )
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.preparation.freezing import FileGenerationWitnesses
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from judgmentllm.providers.openai_batch_response import OpenAIBatchFailureCategory
@@ -478,11 +479,15 @@ def verify_registered_expirations(
     retry_id: str,
     selection: Iterator[tuple[OpenAIBatchRetryRequest, BatchMemberV1, BatchMemberV1]],
     check_budget: Callable[[], object],
+    files: FileGenerationWitnesses,
 ) -> tuple[str, ...]:
     """Recheck the selected members and their original sources under ownership."""
     run_id, cut = manifest.run_id, manifest.cut
     store = ArtifactStore(
-        repository.run_directory(run_id), create=False, bounded_reads=True
+        repository.run_directory(run_id),
+        create=False,
+        bounded_reads=True,
+        verify_open=files.open,
     )
     jobs = {
         job.preparation.shard_id: job
@@ -512,16 +517,27 @@ def verify_registered_expirations(
                     original_waves=True,
                 )
             )
+        reference = f"batch/members/{original.member_key}.json"
+        parent_digest = retried.parent_receipt_sha256
+        if parent_digest is None:
+            raise IntegrityError(
+                "OpenAI Batch retry lacks its original expiration proof"
+            )
+        registered = repository.get_registered_artifact(run_id, parent_digest)
+        if registered.relative_path is None:
+            raise IntegrityError("OpenAI Batch retry original receipt was not retained")
+        files.record(store.reference_path(reference))
+        files.record(store.reference_path(registered.relative_path))
         receipt = read_reference(
             repository,
             run_id,
-            f"batch/members/{original.member_key}.json",
+            reference,
             BatchMemberReceiptV1,
             registered=True,
         )
         if receipt is None or (
             receipt.source_id != sources[original.shard_id]
-            or bytes_digest(canonical_bytes(receipt)) != retried.parent_receipt_sha256
+            or bytes_digest(canonical_bytes(receipt)) != parent_digest
         ):
             raise IntegrityError("OpenAI Batch retry original expiration proof differs")
         if store.verify(receipt.retained) is None:

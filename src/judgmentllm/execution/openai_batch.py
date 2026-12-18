@@ -45,7 +45,11 @@ from judgmentllm.execution._openai_batch_admission import (
     require_current,
     requires_study_approval,
 )
-from judgmentllm.execution.native_batch import BatchSession, BudgetExhausted
+from judgmentllm.execution.native_batch import (
+    BatchSession,
+    BudgetExhausted,
+    InvocationBudget,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.openai_batch_transport import (
     ROUTES,
@@ -252,6 +256,13 @@ def source_done(repository: Repository, run_id: str, ready: OpenAIBatchReadyV1) 
 def original_source_read_steps(size: int) -> int:
     """Replay, unread content and EOF verification with 16 KiB transport fragments."""
     return 66 + 4 * ceil(size / 16_384)
+
+
+def original_upload_read_steps(size: int, *, reconciling: bool) -> int:
+    """Account for both send reads or a fragmented reconciliation download."""
+    return (
+        ceil(size / 16_384) if reconciling else 2 * InvocationBudget.payload_steps(size)
+    )
 
 
 class _IndexedCollectionMembers(Mapping[str, PreparedOpenAIBatchRequest]):
@@ -949,9 +960,7 @@ class OpenAIBatchSession(BatchSession):
         size = shard.input.byte_length
         # The SDK and verified send each read the staged input sequentially.
         # Reconciliation instead budgets for a fragmented Files response.
-        read_steps = (
-            ceil(size / 16_384) if reconciling else 2 * self.budget.payload_steps(size)
-        )
+        read_steps = original_upload_read_steps(size, reconciling=reconciling)
         needed_steps = self.budget.steps + read_steps + 64
         if (
             "max_io_steps" in options.model_fields_set

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field, TypeAdapter
 
 from judgmentllm.batch_models import (
+    OPENAI_ORDINARY_RESULT_RECORD_BYTES,
     OPENAI_ORDINARY_RETRY_MAX_INPUT_BYTES,
     OPENAI_ORDINARY_RETRY_MAX_REQUESTS,
     BatchLimitsV1,
@@ -68,6 +70,7 @@ from judgmentllm.preparation.batch import (
     reconstruct,
     starts_shard,
 )
+from judgmentllm.preparation.freezing import FileGenerationWitnesses
 
 if TYPE_CHECKING:
     from judgmentllm.config import RunSpecification
@@ -1497,6 +1500,9 @@ async def wait_retry_pass(
     scratch: Path,
     require_capacity: Callable[[OpenAIBatchShardV1 | None], bool],
 ) -> Literal["ok", "partial", "error"]:
+    from judgmentllm.execution._openai_original_waves import (
+        allow_study_wave_verification,
+    )
     from judgmentllm.execution.native_batch import CollectWaitScope
 
     scheduled = session.budget.scheduled
@@ -1524,12 +1530,30 @@ async def wait_retry_pass(
         scheduled.interrupted = True
     if outcome != "ok" or scheduled.interrupted:
         return "partial" if outcome == "ok" else outcome
-    if len(receipts) == len(jobs):
-        return "ok" if require_capacity(jobs[-1].shard) else "partial"
-    if scheduled.local_progress:
-        # Release the owner before using a fresh pass to send another job.
+    settled = len(receipts) == len(jobs)
+    expanded = isinstance(plan, RegisteredRetryPreparation)
+    if scheduled.local_progress and (
+        not settled
+        or (expanded and asyncio.get_running_loop().time() >= session.budget.deadline)
+    ):
+        # Use a fresh owned pass for another send or a proof after long collection.
         scheduled.pending = True
         return "partial"
+    if expanded:
+        candidate = None if settled else jobs[len(receipts)].shard
+        members = session.manifest.batch_member_count + sum(
+            job.shard.member_count for job in jobs[: len(receipts) + 1]
+        )
+        # Release can verify all original and accepted retry members. Allow
+        # for their maximum encoded frames and for staging the next input.
+        allow_study_wave_verification(
+            session.budget,
+            members=members,
+            bytes_to_read=members * OPENAI_ORDINARY_RESULT_RECORD_BYTES
+            + (candidate.input.byte_length if candidate is not None else 0),
+        )
+    if settled:
+        return "ok" if require_capacity(jobs[-1].shard) else "partial"
     await dispatch_retry(
         session,
         plan.command,
@@ -1567,8 +1591,10 @@ async def _dispatch_job(
         return
 
     registered_digest = None
+    expiration_files = None
     dispute_digests_json = "[]"
     if isinstance(authorization, RegisteredRetryPreparation):
+        expiration_files = FileGenerationWitnesses()
         preparation = authorization.preparation
         registered_digest = bytes_digest(canonical_bytes(preparation))
         index = plan.shard.ordinal - preparation.first_ordinal
@@ -1595,6 +1621,7 @@ async def _dispatch_job(
                 for candidate, member in zip(candidates, members, strict=True)
             ),
             session.budget.remaining,
+            expiration_files,
         )
         dispute_digests_json = canonical_bytes(list(disputes)).decode()
 
@@ -1649,6 +1676,9 @@ async def _dispatch_job(
             )
         if intent.kind == "create":
             verify_retry_create(session, plan, intent)
+        if expiration_files is not None:
+            expiration_files.require_unchanged()
+            session.budget.remaining()
 
     session.retry_forward = (plan.shard.shard_id, forward)
     guard()

@@ -1741,6 +1741,15 @@ This includes acceptance projected as a wait expires. An intent or retained
 receipt without a committed acceptance projection remains pending for recovery.
 The waiter releases run ownership between passes.
 
+V3 retry passes allow additional time for the saved workload when verifying
+release evidence and staging the next upload. The overall wait still caps each
+pass and an explicit pass deadline still takes precedence. If collection
+finishes after the regular pass deadline, a fresh pass verifies release.
+Before each retry upload and create, the executor rechecks the retained
+expiration evidence for all members of that retry job, including those from
+earlier original waves. The Python API validates explicit I/O and result-row
+limits against the saved V3 input and result envelopes.
+
 The original create proof and named audit cuts stay available. Publish an
 original-only settled cut or export its original rubric schedule before
 starting an operational retry. Use a new ordinary provenance bundle for the combined attempts.
