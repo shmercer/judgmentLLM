@@ -1388,7 +1388,9 @@ V3 audit bundle, a stable retry ID, and an optional physical request UID
 reads the accepted follow-up job on that
 run. When capabilities include `anthropic-messages-wave-retry-wait-v1`,
 repeat the exact registered multi-job retry with `--wait-seconds` to
-collect and advance it. A partial exit can include the last accepted
+collect and advance it. On expanded wave seals (over 4 MiB encoded input
+per job), an explicitly selected and registered one-job retry can use the
+same wait. A partial exit can include the last accepted
 receipt while results remain pending. Use a newly named V3 bundle for
 both attempts. Preserve string IDs,
 join results by run and attempt IDs, and count usage from `members.jsonl`

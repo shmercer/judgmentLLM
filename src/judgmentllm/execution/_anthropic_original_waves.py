@@ -97,6 +97,7 @@ if TYPE_CHECKING:
 
 # pyright: reportPrivateUsage=false
 
+_LEGACY_WAVE_INPUT_BYTES = 4 * 1024**2
 _ACCOUNT = "anthropic-original-wave-account"
 _CLAIM = "anthropic-original-wave:"
 _SENDER = "anthropic-wave-sender:"
@@ -979,11 +980,20 @@ async def _retry(
     scheduled = session.budget.scheduled
     plan = None
     if session.budget.advances_retry_jobs:
+        partition = manifest.ordinary_partition
+        assert partition is not None
         plan = _ordinary_retry_plan(repository, manifest)
-        if plan is None or len(plan.shards) < 2:
+        if plan is None or (
+            len(plan.shards) == 1
+            and (
+                plan.command.request_uids is None
+                or partition.max_input_bytes <= _LEGACY_WAVE_INPUT_BYTES
+            )
+        ):
             raise LifecycleError(
                 "validation",
-                "Retry wait requires a registered multi-job retry selection",
+                "Retry wait requires a registered multi-job retry selection or an "
+                "explicit registered selection on an expanded Anthropic wave seal",
             )
         if plan.command != command:
             raise LifecycleError(

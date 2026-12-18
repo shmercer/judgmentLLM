@@ -2186,7 +2186,7 @@ async def aretry_anthropic_batch(
     wait_seconds: float | None = None,
     _fault: Fault | None = None,
 ) -> AnthropicBatchRetryStatusV1:
-    """Submit a retry job or wait and advance a registered multi-job selection."""
+    """Submit a retry job or wait and advance a registered Messages wave retry."""
     entered = asyncio.get_running_loop().time()
 
     async def retry_pass(
