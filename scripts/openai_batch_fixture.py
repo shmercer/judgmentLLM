@@ -320,13 +320,31 @@ class Service:
                 )
             values = json.loads(request.content)
             initial_status = self.get("initial_status", "completed")
+            all_expired = self.get("all_members_expire", False)
+            assert not all_expired or initial_status == "expired"
             with self.connect() as db:
                 ordinal = db.execute("SELECT count(*) FROM jobs").fetchone()[0] + 1
                 job_id = "batch_" + str(ordinal)
                 members = list(self.input_members(db, values["input_file_id"]))
 
-                def output_rows() -> Generator[bytes]:
+                def result_rows() -> Generator[bytes]:
                     for member in reversed(members):
+                        if all_expired:
+                            yield (
+                                json.dumps(
+                                    {
+                                        "custom_id": member,
+                                        "response": None,
+                                        "error": {
+                                            "code": "batch_expired",
+                                            "message": "synthetic provider expiration",
+                                        },
+                                    },
+                                    separators=(",", ":"),
+                                ).encode()
+                                + b"\n"
+                            )
+                            continue
                         text = db.execute(
                             "SELECT text FROM outputs WHERE member=?",
                             (member,),
@@ -354,29 +372,28 @@ class Service:
                             + b"\n"
                         )
 
-                output_bytes = sum(len(record) for record in output_rows())
-                output_id, error_id = (
-                    "file-output_" + str(ordinal),
-                    "file-error_" + str(ordinal),
-                )
-                output_row = db.execute(
+                result_bytes = sum(len(record) for record in result_rows())
+                output_id = None if all_expired else f"file-output_{ordinal}"
+                error_id = f"file-error_{ordinal}"
+                result_row = db.execute(
                     "INSERT INTO files VALUES (?,?,?,zeroblob(?),?)",
                     (
-                        output_id,
+                        error_id if all_expired else output_id,
                         "batch_output",
-                        "output.jsonl",
-                        output_bytes,
-                        output_bytes,
+                        "error.jsonl" if all_expired else "output.jsonl",
+                        result_bytes,
+                        result_bytes,
                     ),
                 ).lastrowid
-                assert output_row is not None
-                with db.blobopen("files", "body", output_row) as result:
-                    for record in output_rows():
+                assert result_row is not None
+                with db.blobopen("files", "body", result_row) as result:
+                    for record in result_rows():
                         result.write(record)
-                db.execute(
-                    "INSERT INTO files VALUES (?,?,?,?,?)",
-                    (error_id, "batch_output", "error.jsonl", b"", 0),
-                )
+                if not all_expired:
+                    db.execute(
+                        "INSERT INTO files VALUES (?,?,?,?,?)",
+                        (error_id, "batch_output", "error.jsonl", b"", 0),
+                    )
                 response = dict(
                     id=job_id,
                     object="batch",

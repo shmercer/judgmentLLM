@@ -2,6 +2,7 @@
 
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 from test_openai_original_waves_cli import (
@@ -13,7 +14,12 @@ from test_openai_original_waves_cli import (
 )
 from test_openai_responses_batch_study import cli, companion, records
 
+from judgmentllm.execution._openai_batch_retry_dispatch import (
+    RegisteredRetryPreparation,
+    read_plan,
+)
 from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.planning import stable_id
 
 
@@ -95,6 +101,210 @@ def test_study_waves_settle_more_than_thirty_two_jobs(tmp_path: Path) -> None:
     rows = records(companion(audit, "members.jsonl"))
     assert len({row["preparation"]["attempt_id"] for row in rows}) == count
     assert sum(row["evidence"]["usage"]["input_tokens"] for row in rows) == count * 20
+
+
+def test_installed_study_pages_all_prepared_original_jobs(tmp_path: Path) -> None:
+    count = 257
+    selection, service, prepared = prepare(
+        tmp_path,
+        requests=count,
+        comparative=True,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        expected_jobs=count,
+        job_options=("--max-job-requests", "1"),
+    )
+    assert len(prepared["original_jobs"]) == 128
+    assert prepared["openai_capacity"]["next_job_ordinal"] == 128
+    offset = 0
+    jobs: list[dict[str, Any]] = []
+    for next_offset in (128, 256, None):
+        page = cli(
+            tmp_path,
+            "batch",
+            "status",
+            *selection,
+            "--original-job-offset",
+            str(offset),
+        )
+        assert page["source_manifest_sha256"] == prepared["source_manifest_sha256"]
+        assert page["batch"] == prepared["batch"]
+        assert page["batch"]["jobs"] == page["batch"]["missing_members"] == count
+        assert page["batch"]["accepted_jobs"] == 0
+        assert page["openai_capacity"]["original_job_count"] == count
+        assert page["openai_capacity"]["next_job_ordinal"] == next_offset
+        assert len(page["original_jobs"]) == (next_offset or count) - offset
+        jobs.extend(page["original_jobs"])
+        offset = page["openai_capacity"]["next_job_ordinal"]
+
+    assert jobs[:128] == prepared["original_jobs"]
+    assert [job["ordinal"] for job in jobs] == list(range(count))
+    assert len({job["shard_id"] for job in jobs}) == count
+    assert sum(job["members"] for job in jobs) == count
+    assert sum(job["collected_members"] for job in jobs) == 0
+    assert Counter(job["state"] for job in jobs) == {
+        "ready": 1,
+        "capacity_waiting": 256,
+    }
+    assert service.events() == []
+
+
+def register_expired_study_selection(tmp_path: Path, count: int) -> None:
+    per_job = (count + 1) // 2
+    selection, service, prepared = prepare(
+        tmp_path,
+        requests=count,
+        comparative=True,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        stream_uploads=True,
+        expected_jobs=2,
+        timeout_seconds=1500,
+        job_options=(
+            "--max-job-requests",
+            str(per_job),
+            "--queue-input-tokens",
+            "800000000",
+        ),
+    )
+    first, second = prepared["original_jobs"]
+    assert (first["members"], second["members"]) == (per_job, count - per_job)
+    service.set("initial_status", "expired")
+    service.set("all_members_expire", True)
+    settled = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *selection,
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "2700",
+        study=True,
+        timeout_seconds=2760,
+    )
+    assert settled["batch"]["accepted_jobs"] == 2
+    assert settled["batch"]["missing_members"] == settled["batch"]["conflicts"] == 0
+    assert [job["collected_members"] for job in settled["original_jobs"]] == [
+        per_job,
+        count - per_job,
+    ]
+    original_posts = posts(service)
+    assert len(original_posts) == 4
+    original = cli(tmp_path, "results", "provenance", *selection, timeout_seconds=900)
+    audit = original["manifest"]
+    assert audit["cut"]["member_receipt_count"] == count
+    base = ("batch", "retry", *selection, "--bundle-id", audit["bundle_id"])
+    traffic = service.events()
+    inspected = cli(tmp_path, *base, "--inspect", timeout_seconds=1500)
+    requests = inspected["requests"]
+    assert len(requests) == count
+    assert all(
+        request["reason"] == "verified_expiration"
+        and request["failure_category"] == "batch_expired"
+        for request in requests
+    )
+    assert service.events() == traffic
+    sources = {request["request_uid"]: request["shard_id"] for request in requests}
+    assert len(sources) == count
+    assert Counter(sources.values()) == {
+        first["shard_id"]: per_job,
+        second["shard_id"]: count - per_job,
+    }
+    selector = tmp_path / "retry-uids.txt"
+    selector.write_text("".join(f"{uid}\n" for uid in sources), encoding="utf-8")
+    retry_id = "verified-large-selection"
+    retry = (
+        *base,
+        "--retry-id",
+        retry_id,
+        "--request-uid-file",
+        str(selector),
+        "--wait-seconds",
+        "2700",
+    )
+    store = Path(selection[-1])
+    cli(
+        tmp_path,
+        *retry,
+        study=True,
+        cut="after_openai_retry_prepared_page",
+        exit_code=77,
+        timeout_seconds=2760,
+    )
+    with ReadOnlyRepository(store) as repository:
+        partial = read_plan(repository, "001", retry_id)
+        assert isinstance(partial, RegisteredRetryPreparation)
+        assert not partial.complete and not partial.jobs
+        assert partial.preparation.explicit_selection_sha256 is not None
+        assert partial.preparation.eligible_requests == count
+        assert [job.count for job in partial.preparation.selections] == [
+            per_job,
+            count - per_job,
+        ]
+        assert all(
+            1 <= page.count <= 256
+            for job in partial.preparation.selections
+            for page in job.pages
+        )
+        first_page = partial.preparation.selections[0].pages[0]
+        assert repository.summary("001").attempts == count + first_page.count
+    assert posts(service) == original_posts
+
+    cli(
+        tmp_path,
+        *retry,
+        study=True,
+        cut="after_openai_retry_attempts",
+        exit_code=77,
+        timeout_seconds=2760,
+    )
+    status = cli(tmp_path, "batch", "status", *selection, timeout_seconds=180)
+    assert status["batch"]["jobs"] == 4
+    assert status["batch"]["missing_members"] == count
+    assert status["batch"]["accepted_jobs"] == 2
+    assert status["batch"]["unresolved_operations"] == 0
+    with ReadOnlyRepository(store) as repository:
+        registered = read_plan(repository, "001", retry_id)
+        assert isinstance(registered, RegisteredRetryPreparation)
+        assert registered.complete and registered.preparation == partial.preparation
+        assert [job.shard.ordinal for job in registered.jobs] == [2, 3]
+        assert [job.shard.member_count for job in registered.jobs] == [
+            per_job,
+            count - per_job,
+        ]
+        actual = {
+            uid: original_job["shard_id"]
+            for job, original_job in zip(registered.jobs, (first, second), strict=True)
+            for uid in job.request_uids
+        }
+        assert actual == sources
+        lineage = repository.connection.execute(
+            "SELECT a.request_uid, a.attempt_id, parent.attempt_id FROM attempts a "
+            "JOIN attempts parent ON parent.run_id=a.run_id AND parent.request_uid=a.request_uid "
+            "AND parent.attempt_number=1 WHERE a.run_id=? AND a.authorization_id=? "
+            "AND a.attempt_number=2 AND a.state='prepared'",
+            ("001", retry_id),
+        ).fetchall()
+        expected_parents = {
+            request["request_uid"]: request["original_attempt_id"]
+            for request in requests
+        }
+        assert len(lineage) == count
+        assert {row[0]: row[2] for row in lineage} == expected_parents
+        assert all(
+            child == stable_id("attempt", "001", uid, 2) for uid, child, _ in lineage
+        )
+        assert repository.summary("001").attempts == 2 * count
+    assert posts(service) == original_posts
+
+
+@pytest.mark.resource
+@study_capacity_resource
+def test_installed_registers_more_than_twenty_five_thousand_verified_retries(
+    tmp_path: Path,
+) -> None:
+    register_expired_study_selection(tmp_path, 25_001)
 
 
 @pytest.mark.resource

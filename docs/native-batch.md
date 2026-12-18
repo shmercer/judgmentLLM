@@ -1934,8 +1934,13 @@ independent. [CLI workflow](cli-spec.md#run-and-collect-original-openai-response
 
 The installed V3 capacity campaign exercises the count and encoded-input
 limits independently, an expanded retry, and an interrupted explanatory
-result file above the historical 128 MiB source limit. Run those fixtures
-as a separate isolated resource campaign with the tested wheel installed.
+result file above the historical 128 MiB source limit. A separate installed
+case collects verified expirations from two original jobs and explicitly
+selects 25,001 requests through the CLI. It resumes an interrupted
+registration and verifies all retry attempts are prepared before any retry
+POST. Run those fixtures as a separate isolated resource campaign with the
+tested wheel installed. The routine status regression pages through 257
+prepared jobs and compares the same aggregate totals on every page.
 Set `JUDGMENTLLM_TEST_WHEEL_PYTHON` to the wheel environment's Python and
 `JUDGMENTLLM_TEST_OPENAI_RESOURCE=1` to enable the large fixtures and record
 per-command wall time, peak RSS and sampled temporary bytes. Use the existing
