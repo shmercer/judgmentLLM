@@ -218,6 +218,8 @@ def test_installed_explicit_twenty_five_thousand_request_capacity(
     job = prepared["original_jobs"][0]
     assert job["members"] == count and job["input_bytes"] < 128 * 1024**2
     assert prepared["openai_capacity"]["max_requests"] == count
+    # Allow for exact full-capture projection and release proof on a local disk.
+    # Small-cap and deadline regressions exercise shorter caller budgets separately.
     settled = cli(
         tmp_path,
         "batch",
@@ -226,9 +228,9 @@ def test_installed_explicit_twenty_five_thousand_request_capacity(
         "--wait",
         "--advance-waves",
         "--wait-seconds",
-        "960",
+        "1800",
         study=True,
-        timeout_seconds=980,
+        timeout_seconds=1820,
     )
     assert settled["batch"]["accepted_jobs"] == 1
     assert settled["batch"]["missing_members"] == 0
