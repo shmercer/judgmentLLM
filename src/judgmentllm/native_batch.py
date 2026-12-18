@@ -2201,10 +2201,15 @@ def _allows_anthropic_study_pass(
 ) -> bool:
     if options is None or options.deadline_seconds <= 30:
         return False
-    with _errors():
-        identifier, root = resolve_run_for_inspection(run_id, store)
-        with ReadOnlyRepository(root) as repository:
-            manifest = _load_manifest(repository, identifier, unsealed=False)
+    try:
+        with _errors():
+            identifier, root = resolve_run_for_inspection(run_id, store)
+            with ReadOnlyRepository(root) as repository:
+                manifest = _load_manifest(repository, identifier, unsealed=False)
+    except LifecycleError as error:
+        if error.category == "not_found":
+            return False
+        raise
     return (
         isinstance(manifest, ExecutableRunManifestV14)
         and manifest.ordinary_partition is not None

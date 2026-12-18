@@ -104,6 +104,8 @@ def test_new_small_default_uses_study_contract(tmp_path: Path) -> None:
         "--wait",
         "--wait-seconds",
         "10",
+        "--deadline-seconds",
+        "31",
         mode="ordinary",
     )
     assert status["data"]["batch"]["accepted_jobs"] == 1
