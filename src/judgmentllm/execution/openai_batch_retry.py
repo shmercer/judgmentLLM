@@ -530,10 +530,8 @@ def verify_registered_expirations(
             )
         results = tuple(
             row[0]
-            for row in repository.connection.execute(
-                "SELECT result_seq FROM results WHERE run_id=? AND attempt_id=? AND result_seq<=? "
-                "ORDER BY result_seq",
-                (run_id, original.attempt_id, cut.result_high_water_mark),
+            for row in repository.attempt_result_links(
+                run_id, original.attempt_id, through=cut.result_high_water_mark
             )
         )
         reason, category = _evaluate(

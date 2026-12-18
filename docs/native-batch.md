@@ -1869,6 +1869,9 @@ New seals page original job metadata and report the boundary that started a
 new job. Upload verifies the retained physical row commitments and the exact
 SDK multipart controls and bytes. The staged verified input is private and
 file-backed. Each accepted job retains its original upload and create receipt.
+Status counts missing attempts with a single registry set difference. Audit
+and retry verification read each attempt's result links through the existing
+task membership index. Historical stores need no schema migration.
 
 The V3 collector applies the same bounds to original and retry jobs. A present
 output or error file may have up to the actual job's physical request count in
