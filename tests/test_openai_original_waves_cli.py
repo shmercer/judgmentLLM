@@ -456,11 +456,17 @@ def test_installed_rubric_wave_schedule_classifies_named_source_conflicts(
 
 
 def exercise_original_waves(
-    tmp_path: Path, comparative: bool, *, automatic: bool = False
+    tmp_path: Path,
+    comparative: bool,
+    *,
+    automatic: bool = False,
+    legacy_envelope: bool = True,
 ):
     selection, service, prepared = prepare(
         tmp_path,
         comparative=comparative,
+        legacy_envelope=legacy_envelope,
+        reduced_jobs=legacy_envelope,
         job_options=("--max-job-requests", "25000", "--queue-input-tokens", "22000")
         if automatic
         else (),
@@ -584,11 +590,12 @@ def test_installed_original_waves(tmp_path: Path, comparative: bool) -> None:
 
 @pytest.mark.r_interop
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+@pytest.mark.parametrize("legacy_envelope", [True, False], ids=["legacy", "study"])
 def test_r_reads_installed_original_wave_result_shape(
-    tmp_path: Path, comparative: bool
+    tmp_path: Path, comparative: bool, legacy_envelope: bool
 ) -> None:
     partial_audit, final_audit, final_status = exercise_original_waves(
-        tmp_path, comparative, automatic=True
+        tmp_path, comparative, automatic=True, legacy_envelope=legacy_envelope
     )
     status_path = tmp_path / "final-status.json"
     status_path.write_text(json.dumps(final_status), encoding="utf-8")
@@ -606,6 +613,7 @@ def test_r_reads_installed_original_wave_result_shape(
             str(companion(final_audit, "results_r.csv")),
             str(companion(final_audit, "members.jsonl")),
             "comparative" if comparative else "rubric",
+            "legacy" if legacy_envelope else "study",
         ],
         cwd=tmp_path,
         text=True,
