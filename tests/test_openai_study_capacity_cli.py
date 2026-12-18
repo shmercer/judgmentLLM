@@ -1,5 +1,6 @@
 """Installed original waves at practical study capacity."""
 
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -169,14 +170,14 @@ def test_installed_default_count_boundary_and_expanded_retry(tmp_path: Path) -> 
     cumulative = cli(tmp_path, "results", "provenance", *selection, timeout_seconds=180)
     rows = records(companion(cumulative, "members.jsonl"))
     assert len(rows) == count + 1 + failures
-    assert (
-        sum(
-            row["evidence"]["usage"]["input_tokens"]
-            for row in rows
-            if row["evidence"]["usage"] is not None
+    assert len({row["preparation"]["attempt_id"] for row in rows}) == len(rows)
+    assert Counter(
+        tuple(
+            row["evidence"]["usage"][field]
+            for field in ("input_tokens", "output_tokens", "total_tokens")
         )
-        == (count + 1) * 20
-    )
+        for row in rows
+    ) == Counter({(20, 10, 30): count + 1, (None, None, None): failures})
     assert (
         cli(
             tmp_path,
