@@ -1139,8 +1139,7 @@ def _check_decisions_artifacts(
                     "sha256": bytes_digest(raw),
                     "byte_length": len(raw),
                 }
-                if name == "payload":
-                    assert entry["payload_text"].encode("utf-8") == raw
+                assert entry[f"{name}_text"].encode("utf-8") == raw
 
 
 @pytest.mark.parametrize("provider,endpoint,model", _DECISIONS)
@@ -1213,6 +1212,65 @@ def test_installed_decisions_maps_actual_ordinal_and_choice_partitions(
     )
 
 
+def test_installed_independent_bulk_live_preview_exposes_retained_prompt(
+    tmp_path: Path,
+) -> None:
+    instruction = "  Évaluez ce critère.\r\nKeep {{ text }} literal. 雪  "
+    spec = _provider(native_spec(tmp_path, traits=2, maximum=None), *_DECISIONS[0])
+    spec = RunSpecV4.model_validate(
+        spec.model_dump(exclude_unset=True)
+        | {
+            "execution": {"mode": "bulk_live"},
+            "prompt": {"output_instructions": instruction},
+        }
+    )
+    config = _config(tmp_path, spec)
+    preview = _preview(config, "--item-id", "000")["data"]
+    assert preview["prepared_request_preview_version"] == 1
+    assert preview["availability"] == "exact" and preview["mode"] == "bulk_live"
+    first, second = preview["requests"]
+    assert [entry["tasks"][0]["trait_id"] for entry in (first, second)] == ["00", "01"]
+    assert _preview(config, "--item-id", "000", "--trait", "01")["data"][
+        "requests"
+    ] == [second]
+
+    # The rendered command returns the first partition's display.
+    rendered = _preview(config, "--item-id", "000", rendered=True)["data"]
+    assert rendered["decisions_preview_version"] == 1
+    assert "Assess criterion 0." in rendered["text"]
+    assert "Assess criterion 1." not in rendered["text"]
+
+    for ordinal, entry in enumerate((first, second)):
+        body = json.loads(entry["payload_text"])
+        assert body["model"] == "gpt-6-luna"
+        assert body["prompt_cache_options"] == {"mode": "explicit"}
+        assert body["input"] == "Synthetic source 0."
+        (wire_question,) = body["questions"]
+        (commitment,) = entry["decisions"]["questions"]
+        assert wire_question["type"] == commitment["kind"] == "score"
+        assert wire_question["name"] == commitment["key"]
+        assert [level["label"] for level in wire_question["levels"]] == [
+            "00",
+            "01",
+            "02",
+        ]
+        assert commitment["scale_mapping"] == [
+            {"label": "00", "numeric_value": 1},
+            {"label": "01", "numeric_value": 2},
+            {"label": "02", "numeric_value": 7},
+        ]
+        assert f"Assess criterion {ordinal}." in wire_question["instructions"]
+        assert wire_question["instructions"].endswith(instruction)
+    _check_decisions_artifacts(config, preview, tmp_path / "retained")
+
+    assert first["prompt_text"] == rendered["text"]
+    body = json.loads(second["payload_text"])
+    assert (
+        second["prompt_text"]
+        == body["input"] + "\n\n" + body["questions"][0]["instructions"]
+    )
+
+
 @pytest.mark.parametrize(
     "marker",
     [
@@ -1275,7 +1333,8 @@ def test_installed_preview_withholds_delimited_paths_and_exact_commitments(
     assert report["data"]["availability"] == "withheld"
     assert report["data"]["requests"] == []
     serialized = json.dumps(report, ensure_ascii=False)
-    assert "payload_text" not in serialized and json.dumps(raw) not in serialized
+    assert "prompt_text" not in serialized and "payload_text" not in serialized
+    assert json.dumps(raw) not in serialized
     for commitment in (
         receipt.prompt_sha256,
         receipt.payload_sha256,
@@ -1350,7 +1409,8 @@ def test_installed_openai_preview_rejects_local_incompatibilities(
 def test_installed_prepared_preview_bounds_selection_before_body_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    spec = _provider(native_spec(tmp_path, traits=12, maximum=None), *_DECISIONS[2])
+    # This selection fits the former budget that only displayed the payload.
+    spec = _provider(native_spec(tmp_path, traits=5, maximum=None), *_DECISIONS[2])
     text = "Synthetic wide selection. " + "x" * 210_000 + "雪"
     spec.input.path.write_text(
         json.dumps({"item_id": "000", "text": text}, ensure_ascii=False) + "\n",
@@ -1474,6 +1534,14 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
                 }
             }
             rubric <- reports[[2]]$data$requests
+            for (request in rubric) {
+                body <- jsonlite::fromJSON(request$payload_text, simplifyVector = FALSE)
+                display <- paste(c(body$input, vapply(body$questions, `[[`, "", "instructions")),
+                                 collapse = "\\n\\n")
+                stopifnot(identical(request$prompt_text, display),
+                          nchar(enc2utf8(request$prompt_text), type = "bytes")
+                            == request$prompt$byte_length)
+            }
             scale <- rubric[[1]]$decisions$questions[[1]]$scale_mapping
             stopifnot(identical(length(rubric), 2L),
                       identical(rubric[[2]]$tasks[[1]]$item_id, "000"),
