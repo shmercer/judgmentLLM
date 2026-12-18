@@ -38,7 +38,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution import _openai_original_waves
-from judgmentllm.lifecycle_models import BatchProgressEventV1, LifecycleError
+from judgmentllm.lifecycle_models import BatchProgressEventV1
 from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
 from judgmentllm.persistence.native_batch import fact, put
 from judgmentllm.persistence.ownership import ExecutorOwnership, executor_is_active
@@ -844,8 +844,10 @@ def test_study_wave_detects_retained_artifact_change_before_forward(
             response.write_bytes(b"changed retained synthetic result")
 
     monkeypatch.setattr(_openai_original_waves, "_resolve_credentials", credentials)
-    with pytest.raises(LifecycleError):
-        native_batch.resume_batch("001", store=store, _fault=damage)
+    held = native_batch.resume_batch("001", store=store, _fault=damage)
+    assert held.outcome == "partial"
+    assert held.batch.accepted_jobs == 1 and held.batch.unresolved_operations == 1
+    assert response.read_bytes() == b"changed retained synthetic result"
     assert posts(service) == POSTS
 
 
