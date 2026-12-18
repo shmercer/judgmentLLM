@@ -1886,6 +1886,23 @@ before credential lookup, provider traffic, or receipt projection. The flag
 applies to the invocation. Direct CLI retry authorization and ordinary
 collection without the flag retain their existing behavior.
 
+If the CLI also advertises `anthropic-messages-original-audit-v1`, an
+original-only `ok` or `partial` response includes `data.original_audit`
+(schema version 1) when at least one job has been accepted and every
+verified create receipt has been projected into the submission registry.
+Its `bundle_id` and `audit_manifest_sha256` identify the V3 provenance bundle the CLI
+publishes under ownership for the same pass as the response status.
+This can be an empty-result cut while an accepted job is running.
+A prepared run with zero accepted jobs returns without publishing a cut.
+If a verified create receipt still awaits projection into the submission
+registry, the partial response retains that job's acceptance proof and reports
+`original_wave_create_recovery_required` in `data.collection.codes`.
+Publication resumes after the existing recovery path projects the receipt.
+In an extended wait only the pass selected for return publishes the
+bundle. Local publication can finish after the transport deadline.
+Use `results provenance --bundle-id BUNDLE_ID` and compare the SHA-256
+of the returned audit manifest with the supplied digest.
+
 Use each `accepted` job's `shard_id` and `create_proof_sha256` to reopen the
 proof offline with `batch create-proof --shard-id` and optionally
 `--expected-create-proof-sha256`. Multi-job collection verifies all relevant

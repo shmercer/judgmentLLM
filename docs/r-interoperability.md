@@ -1375,6 +1375,17 @@ status from under that ownership. Treat exit 2 and its
 `validation` envelope as a failed operation and keep the run and store.
 [CLI contract](cli-spec.md#run-and-collect-original-anthropic-messages-waves)
 
+For publication from that response, also require
+`anthropic-messages-original-audit-v1`. Read the version-1
+`data.original_audit`, reopen the V3 bundle by its exact `bundle_id`, and
+verify the manifest file's SHA-256 against `audit_manifest_sha256` and
+its source seal against the response. A prepared run with no accepted
+job supplies no audit reference. Stop publication if the reference is
+absent or verification fails. A partial cut can have zero result rows.
+When `data.collection.codes` includes `original_wave_create_recovery_required`,
+the partial response carries the verified acceptance proof for recovery.
+Wait for a later guarded response with a named audit before publishing results.
+
 ### Read a verified Messages Batch rubric schedule
 
 Pass the saved original seal, audit bundle ID and audit manifest digest to

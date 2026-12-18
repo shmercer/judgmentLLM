@@ -113,6 +113,7 @@ class CollectWaitPass:
     advance_waves: bool = False
     advance_retry: bool = False
     local_progress: bool = False
+    original_next_poll_at: float | None = None
 
     @property
     def advances_jobs(self) -> bool:

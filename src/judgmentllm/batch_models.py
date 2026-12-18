@@ -314,6 +314,14 @@ class OpenAIOriginalJobV1(EvidenceModel):
     acceptance: OpenAIBatchCreateIdentityV1 | None = None
 
 
+class BatchOriginalAuditV1(EvidenceModel):
+    """Named original-only Anthropic V3 audit of the response pass."""
+
+    schema_version: Literal[1] = 1
+    bundle_id: SHA256
+    audit_manifest_sha256: SHA256
+
+
 class BatchRunStatusV1(EvidenceModel):
     run_id: ID
     run_status: RunState
@@ -336,6 +344,9 @@ class BatchRunStatusV1(EvidenceModel):
         Field(default=None, exclude_if=lambda value: value is None)
     )
     settled_cut: BatchSettledCutV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    original_audit: BatchOriginalAuditV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

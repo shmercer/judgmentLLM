@@ -77,6 +77,7 @@ def test_installed_original_only_rejects_retry_after_status(tmp_path: Path) -> N
     )["data"]
     assert prepared["batch"]["jobs"] == 1
     assert prepared["batch"]["accepted_jobs"] == 0
+    assert "original_audit" not in prepared
     assert service.events() == []
     advance = ("collect", "--wait", "--advance-waves", "--wait-seconds", "10")
     ordinary(
@@ -175,22 +176,30 @@ def test_installed_original_only_rejects_retry_after_status(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    ("command", "code"),
+    ("command", "code", "comparative"),
     [
-        (("collect",), 0),
-        (("resume",), 0),
-        (("collect", "--wait", "--advance-waves", "--wait-seconds", "10"), 3),
+        (("collect",), 0, False),
+        (("resume",), 0, False),
+        (("collect", "--wait", "--advance-waves", "--wait-seconds", "10"), 3, False),
+        (("resume",), 0, True),
     ],
-    ids=("collect", "resume", "advancing-wait-deadline"),
+    ids=("collect", "resume", "advancing-wait-deadline", "comparative-resume"),
 )
 def test_installed_original_only_reports_owned_status(
-    tmp_path: Path, command: tuple[str, ...], code: int
+    tmp_path: Path, command: tuple[str, ...], code: int, comparative: bool
 ) -> None:
-    service, scope = _small_640_wave(tmp_path)
-    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
-    bundle = _audit(tmp_path, scope)["manifest"]["bundle_id"]
+    if comparative:
+        service, scope, _, original, _ = _settled(tmp_path, True)
+    else:
+        service, scope = _small_640_wave(tmp_path)
+        ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+        original = _audit(tmp_path, scope)
+    bundle = original["manifest"]["bundle_id"]
+    original_members = records(companion(original, "members.jsonl"))
+    expired_uid = original_members[0]["preparation"]["request_uid"]
     before = _status(tmp_path, scope)
-    assert before["batch"]["jobs"] == before["batch"]["accepted_jobs"] == 1
+    jobs = 2 if comparative else 1
+    assert before["batch"]["jobs"] == before["batch"]["accepted_jobs"] == jobs
 
     # Register and retain a retry after the reader closes its owned session
     # but before it can build or emit its JSON response.
@@ -219,11 +228,13 @@ def test_installed_original_only_reports_owned_status(
                 bundle,
                 "--retry-id",
                 "after-release",
+                "--request-uid",
+                expired_uid,
                 fault="after_ordinary_create_binding",
                 code=77,
             )
-            assert _posts(service) == [("POST", BATCH)] * 2
-            assert _status(tmp_path, scope)["batch"]["jobs"] == 2
+            assert _posts(service) == [("POST", BATCH)] * (jobs + 1)
+            assert _status(tmp_path, scope)["batch"]["jobs"] == jobs + 1
         finally:
             marker.touch()
         observed = response.result()["data"]
@@ -231,6 +242,185 @@ def test_installed_original_only_reports_owned_status(
     assert observed["batch"] == before["batch"]
     assert observed["original_jobs"] == before["original_jobs"]
     assert observed["collection"] == before["collection"]
+    reference = observed["original_audit"]
+    assert reference["schema_version"] == 1
+    named = _audit(tmp_path, scope, "--bundle-id", reference["bundle_id"])
+    assert named["manifest"]["schema_version"] == 3
+    assert named["manifest"]["bundle_id"] == reference["bundle_id"]
+    assert (
+        named["manifest"]["cut"]["source_manifest_sha256"]
+        == observed["source_manifest_sha256"]
+    )
+    assert (
+        bytes_digest(Path(named["manifest_path"]).read_bytes())
+        == reference["audit_manifest_sha256"]
+    )
+    assert len(records(companion(named, "jobs.jsonl"))) == jobs
+    members = records(companion(named, "members.jsonl"))
+    assert members == original_members
+    usage = [row["evidence"]["usage"] for row in members]
+    assert len({row["observation_id"] for row in usage}) == len(members) == 4
+    assert sum(row["input_tokens"] or 0 for row in usage) == (7 if comparative else 21)
+    assert (
+        companion(named, "results.jsonl").read_bytes()
+        == companion(original, "results.jsonl").read_bytes()
+    )
+    seal = observed["source_manifest_sha256"]
+    if comparative:
+        reader = (
+            cli(tmp_path, "installed-identity", mode="closed")["data"]
+            if os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
+            else None
+        )
+        assert len(records(verify_cut(tmp_path, scope, named, reader, seal))) == 4
+    elif command == ("collect",):
+        destination = tmp_path / "rubric-schedule"
+        destination.mkdir()
+        schedule = cli(
+            tmp_path,
+            "batch",
+            "rubric-schedule",
+            *scope,
+            "--source-manifest-sha256",
+            seal,
+            "--bundle-id",
+            reference["bundle_id"],
+            "--audit-manifest-sha256",
+            reference["audit_manifest_sha256"],
+            "--destination",
+            str(destination),
+            "--require-settled",
+            mode="closed",
+            fault="forbid_ordinary_auth",
+        )["data"]
+        assert schedule["audit"]["bundle_id"] == reference["bundle_id"]
+        assert schedule["row_count"] == 8
+    assert (
+        _audit(tmp_path, scope, "--bundle-id", bundle)["manifest"]
+        == original["manifest"]
+    )
+
+
+def test_installed_original_only_wait_publishes_one_partial_audit(
+    tmp_path: Path,
+) -> None:
+    service, scope, _ = prepare(tmp_path, False)
+    service.set("status", "in_progress")
+    response = ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--original-only",
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "65",
+        code=3,
+        fault="advance_wait_clock",
+    )
+    status = response["data"]
+    assert status["batch"]["jobs"] == 2 and status["batch"]["accepted_jobs"] == 1
+    assert _posts(service) == [("POST", BATCH)]
+    assert service.events().count(("GET", BATCH + "/msgbatch_1")) == 3
+    reference = status["original_audit"]
+    audits = Path(response["artifacts"]["run_directory"]) / "batch/audits"
+    assert [path.stem for path in audits.glob("*.json")] == [reference["bundle_id"]]
+    named = _audit(tmp_path, scope, "--bundle-id", reference["bundle_id"])
+    assert (
+        bytes_digest(Path(named["manifest_path"]).read_bytes())
+        == reference["audit_manifest_sha256"]
+    )
+    assert records(companion(named, "results.jsonl")) == []
+    assert all(
+        row["evidence"] is None for row in records(companion(named, "members.jsonl"))
+    )
+
+
+@pytest.mark.parametrize("jobs", [1, 2], ids=["first-create", "second-create"])
+def test_installed_original_only_withholds_audit_until_create_recovery(
+    tmp_path: Path, jobs: int
+) -> None:
+    previous = None
+    if jobs == 1:
+        service, scope = _small_640_wave(tmp_path)
+        interrupted = ("collect", "--wait", "--advance-waves", "--wait-seconds", "10")
+    else:
+        service, scope, _ = prepare(tmp_path, False)
+        ordinary(tmp_path, "batch", "submit", *scope, code=3)
+        previous = _audit(tmp_path, scope)
+        interrupted = ("resume",)
+    ordinary(
+        tmp_path,
+        "batch",
+        *interrupted,
+        *scope,
+        "--original-only",
+        fault="after_ordinary_create_binding",
+        code=77,
+    )
+    posts = [("POST", BATCH)] * jobs
+    assert _posts(service) == posts
+    traffic = service.events()
+
+    overdue = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--original-only",
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "10",
+        mode="closed",
+        fault="elapsed_preflight",
+        code=3,
+    )
+    data = overdue["data"]
+    assert service.events() == traffic
+    assert data["batch"]["accepted_jobs"] == jobs - 1
+    assert data["batch"]["recovery_required"]
+    assert [job["state"] for job in data["original_jobs"]] == ["accepted"] * jobs
+    assert [
+        job["acceptance"]["create_receipt"]["remote_id"]
+        for job in data["original_jobs"]
+    ] == [f"msgbatch_{index}" for index in range(1, jobs + 1)]
+    assert "original_audit" not in data
+    assert "original_wave_create_recovery_required" in data["collection"]["codes"]
+    audits = Path(overdue["artifacts"]["run_directory"]) / "batch/audits"
+    prior_bundles: set[str] = (
+        {str(previous["manifest"]["bundle_id"])} if previous else set()
+    )
+    assert {path.stem for path in audits.glob("*.json")} == prior_bundles
+
+    resumed = ordinary(tmp_path, "batch", "resume", *scope, "--original-only")["data"]
+    assert _posts(service) == posts
+    assert resumed["batch"]["accepted_jobs"] == jobs
+    assert resumed["original_jobs"] == data["original_jobs"]
+    assert (
+        "original_wave_create_recovery_required" not in resumed["collection"]["codes"]
+    )
+    reference = resumed["original_audit"]
+    assert {path.stem for path in audits.glob("*.json")} == prior_bundles | {
+        reference["bundle_id"]
+    }
+    named = _audit(tmp_path, scope, "--bundle-id", reference["bundle_id"])
+    assert (
+        bytes_digest(Path(named["manifest_path"]).read_bytes())
+        == reference["audit_manifest_sha256"]
+    )
+    for audited, job in zip(
+        records(companion(named, "jobs.jsonl")), resumed["original_jobs"], strict=True
+    ):
+        assert audited["preparation"]["shard_id"] == job["shard_id"]
+        assert audited["submission_id"] == job["acceptance"]["submission_id"]
+        assert audited["remote_id"] == job["acceptance"]["create_receipt"]["remote_id"]
+    if previous is not None:
+        reopened = _audit(
+            tmp_path, scope, "--bundle-id", previous["manifest"]["bundle_id"]
+        )
+        assert reopened["manifest"] == previous["manifest"]
 
 
 def _settled(root: Path, comparative: bool, *, check_pending: bool = False):

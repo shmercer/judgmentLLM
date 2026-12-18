@@ -196,11 +196,14 @@ async def _run_anthropic_study(
 
 
 def _anthropic_control_status(
-    identifier: str, root: Path, budget: InvocationBudget, result: BoundBatchOutcome
+    identifier: str,
+    root: Path,
+    budget: InvocationBudget,
+    result: BoundBatchOutcome,
+    *,
+    under_ownership: bool = False,
 ) -> BatchRunStatusV1:
-    status = result.owned_status
-    if status is None:
-        status = _batch_status(identifier, root, preserve_files=True)
+    status = _batch_status(identifier, root, preserve_files=not under_ownership)
     outcome = result.outcome
     if status.outcome == "error" or (budget.waiting and status.batch.conflicts):
         outcome = "error"
@@ -1038,6 +1041,7 @@ async def _control(
             )
             if original_only:
                 assert result.owned_status is not None
+                return result.owned_status
             return _anthropic_control_status(identifier, root, budget, result)
         if (
             isinstance(manifest, ExecutableRunManifestV13)
@@ -2031,7 +2035,20 @@ async def _wait_for_batch(
         options=kwargs.get("options"),
         reporter=reporter,
         advance_waves=advance_waves,
+        original_only=kwargs.get("original_only", False),
         study_seconds_remaining=study_seconds_remaining,
+    )
+
+
+def _batch_wait_pending(status: BatchRunStatusV1, scheduled: CollectWaitPass) -> bool:
+    return (
+        status.outcome == "partial"
+        and scheduled.pending
+        and not scheduled.interrupted
+        and (
+            status.collection is None
+            or "collection_budget_unfit" not in status.collection.codes
+        )
     )
 
 
@@ -2046,6 +2063,7 @@ async def _schedule_batch_wait(
     reporter: BatchProgressReporter | None = None,
     advance_waves: bool = False,
     advance_retry: bool = False,
+    original_only: bool = False,
     study_seconds_remaining: Callable[[datetime], float] | None = None,
 ) -> _WaitStatus:
     loop = asyncio.get_running_loop()
@@ -2086,16 +2104,19 @@ async def _schedule_batch_wait(
             advance_retry=advance_retry,
         )
         status = await run_pass(scheduled, pass_options)
-        if (
-            status.outcome != "partial"
-            or not scheduled.pending
-            or scheduled.interrupted
-            or (
-                status.collection is not None
-                and "collection_budget_unfit" in status.collection.codes
-            )
-        ):
+        if not _batch_wait_pending(status, scheduled):
             return status
+        if original_only:
+            if reporter is not None:
+                reporter.observe(status)
+            next_poll = scheduled.original_next_poll_at
+            await sleep(
+                max(0, (deadline if next_poll is None else next_poll) - loop.time())
+            )
+            if next_poll is None:
+                return status
+            scope = scheduled.scope
+            continue
         remaining = deadline - loop.time()
         if remaining <= 0:
             return status
