@@ -506,6 +506,7 @@ class GeminiBatchSession(BatchSession):
             self._input_model = (
                 GeminiStudyBatchInputV1 if self.study else GeminiBatchInputV1
             )
+            self.created_study_job = False
             self.model = model_path(adapter.context().model)
             self.native_comparative = self.manifest.native_comparative
             reject_unbound_developer_scope(self.store)
@@ -1299,6 +1300,7 @@ class GeminiBatchSession(BatchSession):
             intent = self._initial_intent(shard, "create", body, binding.file)
             await self._send(shard, intent, body, binding)
             if self.study:
+                self.created_study_job = True
                 return
 
     def _accepted(

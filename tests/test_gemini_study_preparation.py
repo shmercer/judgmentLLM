@@ -220,3 +220,34 @@ def test_r_reads_developer_study_audit(tmp_path: Path, comparative: bool) -> Non
     check_r_study_audit(audit)
     if not comparative:
         check_gemini_study_schedule(audit, tmp_path / "rubric-schedule")
+
+
+@pytest.mark.serial
+def test_developer_advance_wait_collects_the_last_accepted_job(tmp_path: Path) -> None:
+    import json
+
+    service, config, cli = _configured_case(tmp_path, count=2)
+    service.set("study_prepare", True)
+    service.set("study_pure_success", True)
+    service.set("shards", 2)
+    settings = json.loads(config.read_bytes())
+    settings["execution"]["explanations"] = False
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    prepared = cli(
+        "batch", "prepare", "--config", str(config), "--max-job-requests", "1", key=None
+    )
+    seal = prepared["data"]["source_manifest_sha256"]
+    completed = cli(
+        "batch",
+        "collect",
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "10",
+        "--gemini-developer-seal",
+        seal,
+    )
+    assert completed["run_status"] == "completed"
+    for slot in (0, 1):
+        assert service.calls(slot).count("create") == 1
+        assert service.calls(slot).count("media") == 1

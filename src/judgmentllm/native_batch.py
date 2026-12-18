@@ -2155,7 +2155,7 @@ async def _control_vertex_batch(
         or detail.unresolved_operations
         or (action != "poll" and detail.accepted_jobs != detail.jobs)
         or action in ("wait", "collect", "resume")
-        and detail.recovery_required
+        and (detail.recovery_required or status.outcome == "partial")
         else "ok"
     )
     return status.model_copy(update={"outcome": outcome})
@@ -2269,8 +2269,22 @@ async def _control_gemini(
     collection = status.collection
     if session.study and budget.scheduled is not None:
         if budget.advances_original_waves or budget.advances_retry_jobs:
-            budget.scheduled.pending |= detail.accepted_jobs != detail.jobs
-        budget.scheduled.local_progress |= budget.result_rows > 0
+            capacity = status.gemini_capacity
+            assert capacity is not None
+            unsent = (
+                capacity.accepted_original_jobs != capacity.original_job_count
+                if budget.advances_original_waves
+                else detail.accepted_jobs != detail.jobs
+            )
+            budget.scheduled.pending |= (
+                unsent
+                or session.created_study_job
+                or collection is not None
+                and collection.pending_sources > 0
+            )
+        budget.scheduled.local_progress |= (
+            budget.result_rows > 0 or session.created_study_job
+        )
     if session.collection_budget_unfit and collection is not None:
         collection = collection.model_copy(
             update={
