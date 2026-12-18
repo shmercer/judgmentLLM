@@ -218,7 +218,7 @@ def test_study_retry_dispatch_after_staged_recovery(tmp_path: Path, count: int) 
         for row in members
         if row["evidence"]["provider_result"] == "expired"
     }
-    successful = []
+    successful: list[dict[str, Any]] = []
     for row in members:
         if row["evidence"]["provider_result"] == "succeeded":
             member = row["preparation"]
