@@ -20,7 +20,7 @@ from uuid import uuid4
 
 import httpx2
 
-from judgmentllm import native_batch
+from judgmentllm import anthropic_batch_transport, native_batch
 from judgmentllm.anthropic_batch_transport import BATCH_ORIGIN, BATCH_PATH
 from judgmentllm.batch_models import AnthropicBatchContextV1
 from judgmentllm.execution.anthropic_batch import FixtureServiceGrant
@@ -640,8 +640,11 @@ def create(root: Path) -> None:
 
 def main() -> None:
     command, directory, console, *arguments = sys.argv[1:]
-    if command not in ("cli", "ordinary-cli"):
+    if command not in ("cli", "ordinary-cli", "historical-prepare-cli"):
         raise SystemExit("unsupported synthetic fixture command")
+    historical = command == "historical-prepare-cli"
+    if historical and arguments[:2] != ["batch", "prepare"]:
+        raise SystemExit("historical fixture only prepares a pilot seal")
     ordinary = command == "ordinary-cli"
     service = Service(Path(directory) / "service.sqlite")
 
@@ -651,6 +654,9 @@ def main() -> None:
 
     with (
         installed(service, admit_legacy=not ordinary),
+        patch.object(anthropic_batch_transport, "ordinary_partition", return_value=None)
+        if historical
+        else nullcontext(),
         patch.object(httpx2, "AsyncHTTPTransport", transport)
         if ordinary
         else nullcontext(),

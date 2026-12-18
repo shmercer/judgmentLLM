@@ -42,7 +42,7 @@ def _cli(
     directory: Path,
     *args: str,
     expected: int = 0,
-    fixture: Literal["cli", "ordinary-cli"] | None = None,
+    fixture: Literal["cli", "ordinary-cli", "historical-prepare-cli"] | None = None,
 ) -> dict[str, Any]:
     python = sys.executable
     if not fixture:
@@ -145,7 +145,14 @@ def _exercise(
     )["data"]
     assert preview["text"] == originals[0]["files"]["00.prompt.txt"]
     assert preview["output_commitment"]["projection"]["scope"]["model"] == model
-    prepared = _cli(directory, "batch", "prepare", *from_config, *select)
+    prepared = _cli(
+        directory,
+        "batch",
+        "prepare",
+        *from_config,
+        *select,
+        fixture="historical-prepare-cli",
+    )
     assert prepared["data"]["batch"]["accepted_jobs"] == 0
     assert not service.events()
 
