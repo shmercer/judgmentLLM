@@ -39,7 +39,9 @@ creates, missing rows, partial job outcomes, malformed rows, cancellations,
 expiration, safety refusals, permanent failures, DEADLINE_EXCEEDED,
 RESOURCE_EXHAUSTED, UNKNOWN, and error prose.
 
-For Vertex, obtain Google confirmation that a separately authorized Batch job
+For Developer, record Google documentation or written guidance that supports a
+new Batch for the selected terminal failure under the same authority. For
+Vertex, obtain Google confirmation that a separately authorized Batch job
 may submit the selected, verified terminal member again on this route. The
 documented Vertex resume operation processes an incomplete job under its own
 contract and does not establish selected-subset replay. Google handles retries

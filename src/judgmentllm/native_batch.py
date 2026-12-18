@@ -490,9 +490,13 @@ def _study_retry_selection_limit(  # pyright: ignore[reportUnusedFunction]
     """Extend the portable selector only for a sealed study capacity run."""
     try:
         identifier, root = resolve_run_for_inspection(
-            run_id, store, allow_v12_posix_read=True
+            run_id, store, allow_v12_posix_read=True, preserve_files=True
         )
-        with ReadOnlyRepository(root) as repository:
+        with ReadOnlyRepository(
+            root,
+            preserve_files=True,
+            scratch_directory=_batch_verification_scratch(root),
+        ) as repository:
             manifest = _load_manifest(repository, identifier, unsealed=False)
     except (NotFoundError, FileNotFoundError):
         return 0
@@ -512,10 +516,21 @@ def _study_retry_selection_limit(  # pyright: ignore[reportUnusedFunction]
 def _gemini_study_retry_backend(
     run_id: str, store: Path
 ) -> Literal["developer", "vertex"] | None:  # pyright: ignore[reportUnusedFunction]
-    with _errors(run_id, store), ReadOnlyRepository(store) as repository:
-        manifest = _load_manifest(
-            repository, run_id, unsealed=False, allow_v12_posix_read=True
+    with _errors(run_id, store):
+        scratch = _batch_verification_scratch(store.resolve())
+        identifier, root = resolve_run_for_inspection(
+            run_id,
+            store,
+            allow_v12_posix_read=True,
+            preserve_files=True,
+            scratch_directory=scratch,
         )
+        with ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch
+        ) as repository:
+            manifest = _load_manifest(
+                repository, identifier, unsealed=False, allow_v12_posix_read=True
+            )
         if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
             return manifest.batch_context.study_capacity.backend
     return None

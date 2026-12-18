@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from fixture_artifacts import snapshot
 from gemini_study_r_gate import check_gemini_study_schedule, check_r_study_audit
 from test_gemini_batch_study import MODELS
 from test_gemini_comparative_batch_cli import CJ, study_spec
@@ -178,7 +179,9 @@ def exercise_developer(tmp_path: Path, *, comparative: bool) -> str:
     )["data"]
     assert audit["manifest"] == loaded["manifest"]
     bundle = audit["manifest"]["bundle_id"]
+    before_inspection = snapshot(tmp_path / "store")
     retry = cli("batch", "retry", "--inspect", "--bundle-id", bundle, key=None)["data"]
+    assert snapshot(tmp_path / "store") == before_inspection
     assert retry["backend"] == "developer"
     assert retry["dispatch_qualified"] is False
     assert [candidate["code"] for candidate in retry["candidates"]] == [13]
