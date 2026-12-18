@@ -53,6 +53,7 @@ def screen_vertex_member(
     *,
     private_values: tuple[bytes, ...],
     record_limit: int,
+    legacy_sdk_metadata: bool = False,
 ) -> ProviderResponse:
     """Keep reported usage and assessment text. Discard raw status and thinking."""
     body = dict(row.response or {})
@@ -80,7 +81,7 @@ def screen_vertex_member(
             usage = ReportedUsageInput()
     context = ProviderObservationContext.model_validate(
         dict(
-            sdk_version="3.5.0",
+            sdk_version="3.5.0" if legacy_sdk_metadata else None,
             invocation_kind="native_batch",
             provider_outcome=outcome,
             reported_model=_resource_id(body.get("modelVersion")),

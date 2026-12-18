@@ -19,6 +19,7 @@ from judgmentllm.batch_models import (
     operation_receipt_model,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.execution._gemini_study_release import verified_release
 from judgmentllm.execution.native_batch import (
     BatchSession,
     GeminiInvocationBudget,
@@ -58,6 +59,7 @@ from judgmentllm.vertex_batch_models import (
     VertexBatchCreateReceiptV1,
     VertexBatchStatusV1,
     VertexBatchUploadReceiptV1,
+    vertex_job_state,
 )
 from judgmentllm.vertex_batch_transport import configured_scope
 
@@ -70,13 +72,19 @@ _PENDING = ("PENDING", "RUNNING")
 
 def collection_summary(repository: Repository, run_id: str) -> OpenAIBatchCollectionV1:
     failed, pending = repository.connection.execute(
-        "SELECT coalesce(sum(failed),0),coalesce(sum(NOT failed AND NOT exhausted),0) FROM ("
-        "SELECT EXISTS(SELECT 1 FROM batch_facts f WHERE f.run_id=s.run_id AND f.kind='status' "
-        "AND f.entity_id=s.submission_id AND json_extract(f.record_json,'$.state') "
-        "IN ('failed','cancelled')) failed, EXISTS(SELECT 1 FROM batch_facts f "
+        "SELECT coalesce(sum(terminal_failure),0),coalesce(sum(NOT exhausted AND "
+        "(NOT terminal_failure OR output_bound)),0) FROM ("
+        "SELECT coalesce(json_extract(f.record_json,'$.job.state') IN "
+        "('JOB_STATE_FAILED','JOB_STATE_PARTIALLY_SUCCEEDED','JOB_STATE_CANCELLED','JOB_STATE_EXPIRED') "
+        "OR (json_extract(f.record_json,'$.job.state')='JOB_STATE_SUCCEEDED' "
+        "AND json_extract(f.record_json,'$.job.output_sha256') IS NULL),0) terminal_failure, "
+        "json_extract(f.record_json,'$.job.output_sha256') IS NOT NULL output_bound, "
+        "EXISTS(SELECT 1 FROM batch_facts f "
         "WHERE f.run_id=s.run_id AND f.kind='cursor' AND f.entity_id='vertex-result:'||s.submission_id "
         "AND json_extract(f.record_json,'$.exhausted')=1) exhausted "
-        "FROM submissions s WHERE s.run_id=? AND s.batch_uid IS NOT NULL "
+        "FROM submissions s LEFT JOIN batch_facts f ON f.fact_seq=(SELECT max(t.fact_seq) "
+        "FROM batch_facts t WHERE t.run_id=s.run_id AND t.kind='status' AND t.entity_id=s.submission_id) "
+        "WHERE s.run_id=? AND s.batch_uid IS NOT NULL "
         "AND s.certainty='accepted')",
         (run_id,),
     ).fetchone()
@@ -512,9 +520,10 @@ class VertexBatchSession(BatchSession):
 
         if stopped(self.repository, self.run_id):
             return
-        for _, accepted in self.accepted_jobs():
-            status = self.wait_status(accepted)
-            if status is None or status.state == "running":
+        for shard, accepted in self.accepted_jobs():
+            if not verified_release(
+                self, shard, accepted, self.wait_status(accepted), vertex=True
+            ):
                 self.pending = True
                 return
         manifest = self.manifest
@@ -566,13 +575,7 @@ class VertexBatchSession(BatchSession):
             raise IntegrityError("Vertex Batch status has an incompatible receipt")
         client = self.client(shard)
         job = await client.read_job(receipt.job if previous is None else previous.job)
-        state: Literal["running", "completed", "failed", "cancelled"]
-        if job.end_time is None:
-            state = "running"
-        elif job.output_sha256 is not None:
-            state = "completed"
-        else:
-            state = "cancelled" if job.state == "JOB_STATE_CANCELLED" else "failed"
+        state = vertex_job_state(job)
         assert receipt.remote_id is not None
         status = VertexBatchStatusV1(
             submission_id=submission.submission_id,
@@ -580,8 +583,17 @@ class VertexBatchSession(BatchSession):
             state=state,
             job=job,
         )
-        if previous is not None and previous.state != "running" and previous != status:
-            raise VertexBatchEvidenceError("Vertex Batch terminal state changed")
+        if (
+            previous is not None
+            and previous.job.end_time is not None
+            and previous.job != job
+        ):
+            if (
+                previous.job.output_sha256 is not None
+                or previous.job.model_copy(update={"output_sha256": job.output_sha256})
+                != job
+            ):
+                raise VertexBatchEvidenceError("Vertex Batch terminal state changed")
         self.guard()
         self.write_fact("status", submission.submission_id, status)
         return state != "running"
@@ -594,7 +606,13 @@ class VertexBatchSession(BatchSession):
     ) -> Literal["ready", "pending", "settled", "failed"]:
         from judgmentllm.execution._vertex_batch_results import SOURCE
 
-        if status.state != "completed":
+        if not isinstance(status, VertexBatchStatusV1):
+            raise IntegrityError("Vertex Batch status has an incompatible receipt")
+        if status.job.end_time is None:
+            return "pending"
+        if status.job.output_sha256 is None:
+            if vertex_job_state(status.job) == "completed":
+                return "failed"
             return "settled"
         cursor = latest(
             self.repository,

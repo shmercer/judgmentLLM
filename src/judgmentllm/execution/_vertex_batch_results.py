@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
 from pydantic import Field
@@ -47,6 +48,25 @@ PAGE = "vertex-page:"
 PAGE_ROWS = 16
 
 
+def _time_travel_expired(terminal_time: str, window: object) -> bool:
+    if window is None:
+        hours = 168
+    elif (
+        isinstance(window, str)
+        and window.isascii()
+        and window.isdecimal()
+        and len(window) <= 3
+    ):
+        hours = int(window)
+    else:
+        hours = 0
+    if not 48 <= hours <= 168:
+        raise VertexBatchEvidenceError("BigQuery dataset time-travel window is invalid")
+    return datetime.now(UTC) - datetime.fromisoformat(terminal_time) >= timedelta(
+        hours=hours
+    )
+
+
 class VertexReadPageV1(EvidenceModel):
     source_id: SHA256
     first: int = Field(ge=0)
@@ -65,6 +85,31 @@ class VertexScanV1(EvidenceModel):
     next_token: str | None = Field(repr=False)
     exhausted: bool
     prefix_sha256: SHA256
+
+
+def vertex_source_id(
+    status: VertexBatchStatusV1, output: VertexBatchOutputV1, prior: str | None = None
+) -> str:
+    source = semantic_digest(
+        "vertex-batch-snapshot-source-v1", [status.submission_id, status, output]
+    )
+    if (
+        prior is not None
+        and prior != source
+        and output.row_screen_version is None
+        and status.state != "completed"
+        and status.job.output_sha256 is not None
+    ):
+        historical = status.model_copy(update={"state": "completed"})
+        if (
+            semantic_digest(
+                "vertex-batch-snapshot-source-v1",
+                [status.submission_id, historical, output],
+            )
+            == prior
+        ):
+            return prior
+    return source
 
 
 async def _snapshot(
@@ -90,8 +135,16 @@ async def _snapshot(
         return output
     if await client.read_job(job) != job:
         raise VertexBatchEvidenceError("Vertex terminal Job changed before snapshot")
-    source = await client.read_table("output")
     copy = await client.read_snapshot_job()
+    assert job.end_time is not None
+    if copy is None:
+        dataset = await client.read_dataset()
+        if _time_travel_expired(job.end_time, dataset.get("maxTimeTravelHours")):
+            raise VertexBatchEvidenceError(
+                "BigQuery time travel expired before the original Vertex result was snapshotted. "
+                "Only an already verified snapshot or retained local evidence can recover it."
+            )
+    source = await client.read_table("output")
     if copy is None:
         copy = await client.create_snapshot(job, source, guard=session.guard)
     copy_status = copy.get("status")
@@ -102,6 +155,13 @@ async def _snapshot(
         "RUNNING",
     ):
         return None
+    if isinstance(copy_status, dict) and cast(dict[str, object], copy_status).get(
+        "errorResult"
+    ):
+        raise VertexBatchEvidenceError(
+            "BigQuery could not snapshot the original Vertex result at its terminal time. "
+            "Check the dataset time-travel window, original table retention, and snapshot permissions."
+        )
     output = verify_output_snapshot(
         client.partition,
         job,
@@ -109,7 +169,7 @@ async def _snapshot(
         source_after=await client.read_table("output"),
         snapshot=await client.read_table("snapshot"),
         copy_job=copy,
-    )
+    ).model_copy(update={"row_screen_version": 2})
     if await client.read_job(job) != job:
         raise VertexBatchEvidenceError("Vertex terminal Job changed during snapshot")
     fact(
@@ -159,7 +219,12 @@ async def _screened_page(
     safe_rows = tuple(
         (
             row.key,
-            screen_vertex_member(row, private_values=(), record_limit=limit).raw,
+            screen_vertex_member(
+                row,
+                private_values=(),
+                record_limit=limit,
+                legacy_sdk_metadata=output.row_screen_version is None,
+            ).raw,
             row.terminal_rpc_code,
         )
         for row in page.rows
@@ -181,8 +246,16 @@ async def collect_vertex_result(
     if output is None:
         return False
     identifier = submission.submission_id
-    source_id = semantic_digest(
-        "vertex-batch-snapshot-source-v1", [identifier, status, output]
+    retained_scan = latest(
+        session.repository,
+        session.run_id,
+        "cursor",
+        SCAN + identifier,
+        VertexScanV1,
+        require_retained=True,
+    )
+    source_id = vertex_source_id(
+        status, output, retained_scan.source_id if retained_scan is not None else None
     )
     source_origin = semantic_digest("vertex-batch-pages-origin-v1", source_id)
     members = {
@@ -192,14 +265,7 @@ async def collect_vertex_result(
         )
     }
     keys = set(members)
-    scan = latest(
-        session.repository,
-        session.run_id,
-        "cursor",
-        SCAN + identifier,
-        VertexScanV1,
-        require_retained=True,
-    ) or VertexScanV1(
+    scan = retained_scan or VertexScanV1(
         source_id=source_id,
         count=0,
         pages=0,

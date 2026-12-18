@@ -105,6 +105,7 @@ from judgmentllm.execution._vertex_batch_results import (
 from judgmentllm.execution._vertex_batch_results import (
     VertexReadPageV1,
     VertexScanV1,
+    vertex_source_id,
 )
 from judgmentllm.execution.batch_settled import (
     SETTLED_CUT_EVENT,
@@ -771,9 +772,7 @@ def _study_member_source(
         scan = VertexScanV1.model_validate_json(
             retained("cursor", VERTEX_SCAN + submission)
         )
-        source_id = semantic_digest(
-            "vertex-batch-snapshot-source-v1", [submission, status, output]
-        )
+        source_id = vertex_source_id(status, output, scan.source_id)
         if (
             scan.source_id != source_id
             or not scan.exhausted

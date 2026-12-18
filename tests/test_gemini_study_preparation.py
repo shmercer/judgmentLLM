@@ -267,3 +267,56 @@ def test_developer_advance_wait_collects_the_last_accepted_job(tmp_path: Path) -
     for slot in (0, 1):
         assert service.calls(slot).count("create") == 1
         assert service.calls(slot).count("media") == 1
+
+
+@pytest.mark.serial
+@pytest.mark.parametrize(
+    "case", ["settled", "missing", "disputed", "failed", "cancelled"]
+)
+def test_developer_advances_only_after_verified_release(
+    tmp_path: Path, case: str
+) -> None:
+    import json
+
+    service, config, cli = _configured_case(tmp_path, count=3)
+    service.set("study_prepare", True)
+    service.set("study_pure_success", True)
+    service.set("shards", 2)
+    settings = json.loads(config.read_bytes())
+    settings["execution"]["explanations"] = False
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    prepared = cli(
+        "batch", "prepare", "--config", str(config), "--max-job-requests", "2", key=None
+    )
+    remote = ("--gemini-developer-seal", prepared["data"]["source_manifest_sha256"])
+    cli("batch", "submit", *remote, expected=3)
+    if case in ("failed", "cancelled"):
+        service.set("study_terminal_state", f"BATCH_STATE_{case.upper()}")
+    elif case in ("missing", "disputed"):
+        first, *rest = service.results().decode().splitlines()
+        if case == "disputed":
+            conflicting = json.loads(first)
+            conflicting["response"]["usageMetadata"]["promptTokenCount"] += 1
+            first = "\n".join([first, json.dumps(conflicting), *rest])
+        service.set("result", first + "\n")
+    cli("batch", "status", "--refresh", *remote)
+    cli("batch", "submit", *remote, expected=3)
+    assert service.calls(1) == []
+    if case == "settled":
+        partial = cli("batch", "collect", *remote, "--max-result-rows", "1", expected=3)
+        assert partial["data"]["batch"]["missing_members"] == 2
+        cli("batch", "submit", *remote, expected=3)
+        assert service.calls(1) == []
+    collected = cli("batch", "resume", *remote, expected=3)
+    assert service.calls(1) == []
+    if case == "settled":
+        assert collected["data"]["original_jobs"][0]["state"] == "completed"
+        cli("batch", "submit", *remote)
+        assert service.calls(1).count("create") == 1
+    else:
+        assert collected["data"]["original_jobs"][0]["state"] == (
+            case if case in ("failed", "cancelled") else "withheld"
+        )
+        cli("batch", "submit", *remote, expected=3)
+        assert service.calls(1) == []
+    assert service.calls(0).count("create") == 1

@@ -182,6 +182,7 @@ def inspect_terminal_candidates(
         ExecutableRunManifestV20,
         ExecutableRunManifestV21,
     )
+    from judgmentllm.vertex_batch_models import VertexBatchStatusV1
 
     report = export_batch_audit(run_id, root, bundle_id=bundle_id)
     if not isinstance(report, BatchAuditReportV5):
@@ -236,6 +237,13 @@ def inspect_terminal_candidates(
                     repository, store, run_id, cut.fact_high_water_mark, kind, entity
                 )
 
+            terminal = fact_at("status", identifier)
+            if (
+                vertex
+                and VertexBatchStatusV1.model_validate_json(terminal).job.state
+                != "JOB_STATE_SUCCEEDED"
+            ):
+                continue
             cursor_model = BatchCursorV1 if vertex else GeminiStudyCursorV1
             cursor = cursor_model.model_validate_json(
                 fact_at("cursor", prefix + identifier)
@@ -307,6 +315,10 @@ def inspect_terminal_candidates(
                         "Gemini retry member evidence differs from its result source"
                     )
                 receipts[key] = (receipt, digest)
+            if any(
+                receipt.disposition == "withheld" for receipt, _ in receipts.values()
+            ):
+                continue
             success = sum(
                 receipt.kind == "response" for receipt, _ in receipts.values()
             )
@@ -325,9 +337,7 @@ def inspect_terminal_candidates(
                 backend=backend,
                 original_manifest_sha256=cut.source_manifest_sha256,
                 original_acceptance_sha256=bytes_digest(raw_create),
-                original_terminal_status_sha256=bytes_digest(
-                    fact_at("status", identifier)
-                ),
+                original_terminal_status_sha256=bytes_digest(terminal),
                 original_source_sha256=source_id,
                 authority_sha256=authority,
                 expected_members=shard.member_count,

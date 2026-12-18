@@ -2279,9 +2279,12 @@ administrator. [Vertex setup and resource retention](vertex.md#bigquery-resource
 Use `batch prepare --json` and save the `data.source_manifest_sha256`.
 Use `--gemini-developer-seal` for the Developer manifest and `--gemini-vertex-seal`
 for the Vertex manifest. Include the same seal, `--run`, and `--store` in later
-remote commands. `batch submit` sends the next original job if the preceding
-job has reached a terminal state. A second process can read the same named job
-and resume its collection. An uncertain Developer create stays unresolved when
+remote commands. `batch submit` sends the next job only after each earlier
+accepted job has a successful provider terminal state, an exhausted verified
+source, and one undisputed scientific member receipt for every sealed request.
+A Job can satisfy these checks with keyed member errors. A failed, cancelled,
+or incomplete job keeps the next wave on hold. A second process can read the
+same named job and resume its collection. An uncertain Developer create stays unresolved when
 JudgmentLLM lacks the original named receipt. Vertex can recover a unique
 authoritative match under the original project and location.
 
@@ -2321,6 +2324,7 @@ that evidence exists, independently approve one explicit new attempt for
 only the failed member. Verify that the new job used the same request bytes
 and scientific IDs, and reconcile usage across the two attempts. Obtain Google
 clarification on Vertex's selected-subset use before enabling that route.
+[Campaign, registry proposal, and evidence template](gemini-batch-retry-qualification.md)
 
 ## Historical Gemini Developer Batch preparation (V15–V19)
 

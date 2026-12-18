@@ -662,7 +662,7 @@ async def aretry_gemini_batch(
             entered=entered,
             options=options,
             advance_retry=True,
-            allow_extended_pass=True,
+            long_pass=True,
         )
 
 
@@ -2640,17 +2640,22 @@ async def _wait_for_batch(
         )
         is not None
     ):
-        status = get_batch_status(run_id, store=kwargs.get("store"))
-        long_gemini_pass = (
-            status.gemini_capacity is not None
-            and status.source_manifest_sha256 == gemini_seal
-            and status.gemini_capacity.backend
-            == (
-                "vertex"
-                if kwargs.get("gemini_vertex_seal") is not None
-                else "developer"
+        try:
+            status = get_batch_status(run_id, store=kwargs.get("store"))
+        except LifecycleError as error:
+            if error.category != "not_found":
+                raise
+        else:
+            long_gemini_pass = (
+                status.gemini_capacity is not None
+                and status.source_manifest_sha256 == gemini_seal
+                and status.gemini_capacity.backend
+                == (
+                    "vertex"
+                    if kwargs.get("gemini_vertex_seal") is not None
+                    else "developer"
+                )
             )
-        )
     return await _schedule_batch_wait(
         collect_pass,
         wait_seconds,
@@ -2660,7 +2665,7 @@ async def _wait_for_batch(
         advance_waves=advance_waves,
         original_only=kwargs.get("original_only", False),
         study_seconds_remaining=study_seconds_remaining,
-        allow_extended_pass=long_gemini_pass,
+        long_pass=long_gemini_pass,
     )
 
 
@@ -2689,7 +2694,7 @@ async def _schedule_batch_wait(
     advance_retry: bool = False,
     original_only: bool = False,
     study_seconds_remaining: Callable[[datetime], float] | None = None,
-    allow_extended_pass: bool = False,
+    long_pass: bool = False,
 ) -> _WaitStatus:
     loop = asyncio.get_running_loop()
     if not 0 < wait_seconds <= MAX_COLLECT_WAIT_SECONDS:
@@ -2702,15 +2707,15 @@ async def _schedule_batch_wait(
         options = BatchControlOptionsV1.model_validate_json(
             options.model_dump_json(exclude_unset=True)
         )
+    pass_limit = MAX_COLLECT_WAIT_SECONDS if long_pass else 30
     if (
-        options.deadline_seconds
-        > (MAX_COLLECT_WAIT_SECONDS if allow_extended_pass else 30)
+        options.deadline_seconds > pass_limit
         or options.max_polls > 30
         or options.poll_interval_seconds <= 0
     ):
         raise LifecycleError(
             "validation",
-            "extended batch wait requires a pass deadline of at most 30 seconds, "
+            f"extended batch wait requires a pass deadline of at most {pass_limit} seconds, "
             "a positive poll interval and at most 30 polling rounds per pass",
         )
     # Sleeping between passes keeps the run lock free between polling rounds.

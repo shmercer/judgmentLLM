@@ -167,7 +167,7 @@ def study_original_jobs(
         GeminiStudyMediaV1,
     )
     from judgmentllm.execution._vertex_batch_results import SOURCE as VERTEX_SOURCE
-    from judgmentllm.vertex_batch_models import VertexBatchStatusV1
+    from judgmentllm.vertex_batch_models import VertexBatchStatusV1, vertex_job_state
 
     run_id = manifest.run_id
     vertex = isinstance(manifest, ExecutableRunManifestV21)
@@ -189,6 +189,7 @@ def study_original_jobs(
             (run_id, shard.shard_id),
         ).fetchone()
         state = "pending"
+        provider_state = None
         submission_id = None
         if operation is not None:
             submission_id = operation["instance_id"]
@@ -214,8 +215,19 @@ def study_original_jobs(
                     source_prefix + submission_id,
                     cursor_model,
                 )
-                if status is not None and status.state in ("failed", "cancelled"):
-                    state = "failed"
+                if isinstance(status, VertexBatchStatusV1):
+                    provider_state = status.job.state
+                    terminal_state = vertex_job_state(status.job)
+                else:
+                    terminal_state = status.state if status is not None else None
+                if terminal_state in ("failed", "cancelled"):
+                    state = terminal_state
+                elif (
+                    terminal_state == "completed"
+                    and isinstance(status, VertexBatchStatusV1)
+                    and status.job.output_sha256 is None
+                ):
+                    state = "withheld"
                 elif cursor is not None and cursor.exhausted:
                     proof = (
                         latest(
@@ -244,6 +256,7 @@ def study_original_jobs(
                     member_count=shard.member_count,
                     input_bytes=shard.input.byte_length,
                     state=state,
+                    provider_state=provider_state,
                     submission_id=submission_id,
                 )
             )
@@ -1241,9 +1254,12 @@ class GeminiBatchSession(BatchSession):
         prepared = self.prepared
         assert prepared is not None
         if self.study:
-            for _, accepted in self.accepted_jobs():
-                status = self.wait_status(accepted)
-                if status is None or status.state == "running":
+            from judgmentllm.execution._gemini_study_release import verified_release
+
+            for shard, accepted in self.accepted_jobs():
+                if not verified_release(
+                    self, shard, accepted, self.wait_status(accepted), vertex=False
+                ):
                     return
         manifest = self.manifest
         if isinstance(manifest, ExecutableRunManifestV20):

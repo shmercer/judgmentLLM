@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,8 @@ from gemini_study_r_gate import check_gemini_study_schedule, check_r_study_audit
 from test_vertex_batch_evidence import _ENDED, _STARTED, _millis, _response
 
 from judgmentllm.batch_job_plan import BatchJobSizeV1
-from judgmentllm.batch_models import BatchControlOptionsV1
-from judgmentllm.execution import _gemini_batch_retry_evidence
+from judgmentllm.batch_models import BatchControlOptionsV1, GeminiStudyOriginalJobV1
+from judgmentllm.execution import _gemini_batch_retry_evidence, _vertex_batch_results
 from judgmentllm.execution.batch_exports import BatchAuditReportV5
 from judgmentllm.execution.native_batch import BatchSession
 from judgmentllm.lifecycle_models import LifecycleError
@@ -21,6 +22,7 @@ from judgmentllm.native_batch import (
     export_batch_provenance,
     get_batch_status,
     inspect_gemini_batch_retry,
+    poll_batch,
     prepare_batch,
     resume_batch,
     retry_gemini_batch,
@@ -71,6 +73,11 @@ class VertexService:
         self.failure_jobs = frozenset(("1", "2"))
         self.failure_limit: int | None = None
         self.explanation_size = 0
+        self.terminal_state = "JOB_STATE_SUCCEEDED"
+        self.publish_output = True
+        self.result_fault: str | None = None
+        self.time_travel_hours: str | None = None
+        self.snapshot_clock = datetime.fromisoformat(_ENDED) + timedelta(minutes=5)
         self.account_id = "12345"
         self.drop_create = False
 
@@ -84,7 +91,12 @@ class VertexService:
             "creationTime": _millis(_ENDED),
             "lastModifiedTime": _millis(_ENDED),
             "etag": "proven-generation",
-            "numRows": str(len(self.uploads[f"jllm_load_{operation}"])),
+            "numRows": str(
+                len(self.uploads[f"jllm_load_{operation}"])
+                - int(
+                    not table.startswith("jllm_in_") and self.result_fault == "missing"
+                )
+            ),
             "schema": {
                 "fields": [
                     {"name": "member_key", "type": "STRING"},
@@ -112,12 +124,18 @@ class VertexService:
             ".", 1
         )[-1]
         return resource | {
-            "state": "JOB_STATE_SUCCEEDED",
+            "state": self.terminal_state,
             "endTime": _ENDED,
-            "outputInfo": {
-                "bigqueryOutputDataset": f"bq://{PROJECT}.{DATASET}",
-                "bigqueryOutputTable": table,
-            },
+            **(
+                {
+                    "outputInfo": {
+                        "bigqueryOutputDataset": f"bq://{PROJECT}.{DATASET}",
+                        "bigqueryOutputTable": table,
+                    }
+                }
+                if self.publish_output
+                else {}
+            ),
         }
 
     def _page(self, table: str, params: Mapping[str, str]) -> dict[str, Any]:
@@ -137,15 +155,16 @@ class VertexService:
             }
         self.downloads += 1
         offset = int(params.get("pageToken", "0"))
+        count = len(rows) - int(self.result_fault == "missing")
         # Control the physical page size and return results out of input order.
         result: list[dict[str, Any]] = []
         stop = min(
-            len(rows),
+            count,
             offset + self.result_page_limit,
             offset + int(params["maxResults"]),
         )
         for index in range(offset, stop):
-            row = rows[len(rows) - index - 1]
+            row = rows[-1 if self.result_fault == "disputed" else len(rows) - index - 1]
             assessment: dict[str, Any] = (
                 {"winner_id": "essay_01"}
                 if self.comparative
@@ -192,9 +211,9 @@ class VertexService:
                 }
             )
         return {
-            "totalRows": str(len(rows)),
+            "totalRows": str(count),
             "rows": result,
-            **({"pageToken": str(stop)} if stop < len(rows) else {}),
+            **({"pageToken": str(stop)} if stop < count else {}),
         }
 
     async def wire(self, request: httpx2.Request) -> httpx2.Response:
@@ -208,6 +227,7 @@ class VertexService:
                     200,
                     {
                         "location": REGION,
+                        "maxTimeTravelHours": self.time_travel_hours,
                         "datasetReference": {
                             "projectId": PROJECT,
                             "datasetId": DATASET,
@@ -307,6 +327,12 @@ class VertexService:
 def install_vertex_fixture(
     monkeypatch: pytest.MonkeyPatch, service: VertexService
 ) -> None:
+    class SnapshotClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return service.snapshot_clock.astimezone(tz or UTC)
+
+    monkeypatch.setattr(_vertex_batch_results, "datetime", SnapshotClock)
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", PROJECT)
     monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", REGION)
     monkeypatch.setenv("JUDGMENTLLM_VERTEX_AUTH_MODE", "adc")
@@ -325,6 +351,151 @@ def install_vertex_fixture(
         return httpx2.MockTransport(service.wire)
 
     monkeypatch.setattr(httpx2, "AsyncHTTPTransport", transport)
+
+
+def _release_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, limit: int = 1
+) -> tuple[VertexService, Path, str]:
+    service = VertexService(comparative=False)
+    service.failure_jobs = frozenset()
+    install_vertex_fixture(monkeypatch, service)
+    config = write_case(tmp_path, count=3)
+    data = json.loads(config.read_bytes())
+    data.update(provider="vertex", model="gemini-3.1-flash-lite")
+    data["prompt"] = {
+        "structured_output": "native",
+        "native_mechanism": "vertex.generate_content.response_json_schema",
+    }
+    config.write_text(json.dumps(data), encoding="utf-8")
+    root = tmp_path / "store"
+    prepared = prepare_batch(
+        config,
+        store=root,
+        run_id="release",
+        job_size=BatchJobSizeV1(max_requests=limit, max_input_bytes=32 * 1024**2),
+    )
+    assert prepared.source_manifest_sha256 is not None
+    return service, root, prepared.source_manifest_sha256
+
+
+@pytest.mark.parametrize(
+    ("provider_state", "state"),
+    [
+        ("JOB_STATE_SUCCEEDED", "completed"),
+        ("JOB_STATE_PARTIALLY_SUCCEEDED", "failed"),
+        ("JOB_STATE_FAILED", "failed"),
+        ("JOB_STATE_CANCELLED", "cancelled"),
+        ("JOB_STATE_EXPIRED", "failed"),
+    ],
+)
+@pytest.mark.parametrize("output", [True, False], ids=["output", "no-output"])
+def test_vertex_terminal_state_and_wave_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_state: str,
+    state: str,
+    output: bool,
+) -> None:
+    service, root, seal = _release_case(tmp_path, monkeypatch, limit=2)
+    service.terminal_state = provider_state
+    service.publish_output = output
+    submit_batch("release", store=root, gemini_vertex_seal=seal)
+    poll_batch("release", store=root, gemini_vertex_seal=seal)
+    blocked = submit_batch("release", store=root, gemini_vertex_seal=seal)
+    assert blocked.batch.accepted_jobs == service.creates == 1
+    collection = collect_batch(
+        "release",
+        store=root,
+        gemini_vertex_seal=seal,
+        options=BatchControlOptionsV1(max_result_rows=1),
+    )
+    assert collection.batch.missing_members == (2 if output else 3)
+    assert service.creates == 1
+    assert (
+        submit_batch("release", store=root, gemini_vertex_seal=seal).batch.accepted_jobs
+        == 1
+    )
+    settled = resume_batch("release", store=root, gemini_vertex_seal=seal)
+    assert settled.original_jobs is not None
+    first = settled.original_jobs[0]
+    assert isinstance(first, GeminiStudyOriginalJobV1)
+    assert first.provider_state == provider_state
+    assert first.state == ("withheld" if state == "completed" and not output else state)
+    assert settled.batch.missing_members == (1 if output else 3)
+    audit = export_batch_provenance("release", store=root)
+    assert audit.manifest.cut.member_receipt_count == (2 if output else 0)
+    assert (
+        export_batch_provenance(
+            "release", store=root, bundle_id=audit.manifest.bundle_id
+        ).manifest
+        == audit.manifest
+    )
+    released = output and state == "completed"
+    advanced = submit_batch("release", store=root, gemini_vertex_seal=seal)
+    assert advanced.batch.accepted_jobs == service.creates == (2 if released else 1)
+    assert (
+        submit_batch("release", store=root, gemini_vertex_seal=seal).batch.accepted_jobs
+        == service.creates
+    )
+
+
+@pytest.mark.parametrize("retained_snapshot", [False, True])
+def test_vertex_time_travel_expiry_recovers_only_the_original_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    retained_snapshot: bool,
+) -> None:
+    service, root, seal = _release_case(tmp_path, monkeypatch)
+    service.time_travel_hours = "48"
+    submit_batch("release", store=root, gemini_vertex_seal=seal)
+    if retained_snapshot:
+
+        def cut(stage: str, identity: str) -> None:
+            if stage == "after_vertex_snapshot":
+                raise OSError("synthetic interruption")
+
+        partial = resume_batch(
+            "release", store=root, gemini_vertex_seal=seal, _fault=cut
+        )
+        assert partial.outcome == "partial"
+        assert len(service.snapshots) == 1 and service.downloads == 0
+    service.snapshot_clock += timedelta(hours=49)
+    if retained_snapshot:
+        recovered = resume_batch("release", store=root, gemini_vertex_seal=seal)
+        assert recovered.batch.missing_members == 2
+        assert len(service.snapshots) == service.downloads == 1
+    else:
+        with pytest.raises(LifecycleError, match="time travel expired"):
+            resume_batch("release", store=root, gemini_vertex_seal=seal)
+        assert len(service.snapshots) == service.downloads == 0
+        assert (
+            submit_batch(
+                "release", store=root, gemini_vertex_seal=seal
+            ).batch.accepted_jobs
+            == 1
+        )
+
+
+@pytest.mark.parametrize("fault", ["missing", "disputed"])
+def test_vertex_waves_reject_unreconciled_members(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    service, root, seal = _release_case(tmp_path, monkeypatch, limit=2)
+    service.result_fault = fault
+    submit_batch("release", store=root, gemini_vertex_seal=seal)
+    if fault == "disputed":
+        with pytest.raises(LifecycleError, match="repeats a key"):
+            resume_batch("release", store=root, gemini_vertex_seal=seal)
+    else:
+        partial = resume_batch("release", store=root, gemini_vertex_seal=seal)
+        assert partial.batch.missing_members == 2
+    assert (
+        submit_batch("release", store=root, gemini_vertex_seal=seal).batch.accepted_jobs
+        == 1
+    )
+    assert service.creates == 1
 
 
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])

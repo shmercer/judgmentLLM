@@ -534,10 +534,6 @@ def verify_job(
             "vertex-gemini-batch-table-v1",
             partition.scope.table_ref(partition.output_table),
         )
-    elif state == "JOB_STATE_SUCCEEDED":
-        raise VertexBatchEvidenceError(
-            "Vertex success is missing its named BigQuery output"
-        )
     if original is not None and (
         original.operation_id != partition.operation_id
         or original.job_id != job_id
@@ -605,6 +601,9 @@ class VertexBatchOutputV1(EvidenceModel):
     snapshot_time: str
     columns: tuple[str, ...]
     structured_status: bool
+    row_screen_version: Literal[2] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def snapshot_request(

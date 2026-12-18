@@ -269,6 +269,23 @@ token. Budget for the input table, result table and read-only result snapshot
 until the study's recovery and audit retention period ends. JudgmentLLM leaves
 them available for that period. [Study Batch commands and downstream exports](native-batch.md#study-scale-gemini-batch)
 
+The first collection must establish the terminal-time snapshot before the
+dataset's BigQuery time-travel window expires. The dataset setting is 48 to 168
+hours and defaults to 168. An already verified snapshot can be reopened after
+that window while the snapshot exists and its identity matches the saved
+evidence. If there is no verified original snapshot and the window has passed,
+collection reports that the historical view is unavailable. The current output
+table alone cannot establish the original terminal result. Use retained local
+evidence for any already verified cut. [BigQuery time travel](https://docs.cloud.google.com/bigquery/docs/time-travel) ·
+[BigQuery snapshots](https://docs.cloud.google.com/bigquery/docs/table-snapshots-intro)
+
+Failed, cancelled, expired, and partially succeeded jobs keep their provider
+state in the audit. A named output that can be bound to such a job may supply
+verified partial observations. It does not release the next wave. New Vertex
+Batch observations have a null `sdk_version` because the batch transport uses
+REST. Existing retained observations keep their original metadata for exact
+replay. Synchronous Vertex observations continue to report the SDK they use.
+
 Keep the input tables, output tables and result snapshots while a run can still
 be recovered or retried. A named audit should retain the bytes and evidence
 needed to reopen independently before any cloud resource it refers to is

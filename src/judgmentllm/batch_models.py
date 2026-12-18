@@ -367,9 +367,13 @@ class GeminiStudyOriginalJobV1(EvidenceModel):
         "submitted",
         "completed",
         "failed",
+        "cancelled",
         "unresolved",
         "withheld",
     ]
+    provider_state: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     submission_id: SHA256 | None = None
     acceptance: None = Field(default=None, exclude=True)
 

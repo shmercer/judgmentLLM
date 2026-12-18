@@ -296,6 +296,9 @@ class Service:
                 )
             if stage == "job":
                 pending = self.get("hold_job", slot) is True
+                terminal = (
+                    self.get("study_terminal_state", slot) or "BATCH_STATE_SUCCEEDED"
+                )
                 body = json.dumps(
                     {
                         "name": job_name,
@@ -304,16 +307,16 @@ class Service:
                             {}
                             if pending
                             else {"response": {"responsesFile": output_name}}
+                            if terminal == "BATCH_STATE_SUCCEEDED"
+                            else {"error": {"code": 1}}
                         ),
                         "metadata": {
                             "model": model,
-                            "state": "BATCH_STATE_RUNNING"
-                            if pending
-                            else "BATCH_STATE_SUCCEEDED",
+                            "state": "BATCH_STATE_RUNNING" if pending else terminal,
                             "inputConfig": {"fileName": input_name},
                             **(
                                 {}
-                                if pending
+                                if pending or terminal != "BATCH_STATE_SUCCEEDED"
                                 else {"output": {"responsesFile": output_name}}
                             ),
                             "batchStats": {
