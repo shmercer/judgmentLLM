@@ -18,10 +18,13 @@ import socket
 import stat
 import sys
 import uuid
+from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
 from judgmentllm.persistence.models import OwnerInfo, OwnershipError, utc_now
+from judgmentllm.persistence.repository import run_directory_path
 
 if TYPE_CHECKING:
     from judgmentllm.persistence.repository import Repository
@@ -47,8 +50,40 @@ class ExecutorOwnership:
         if self._file is not None:
             raise OwnershipError("executor ownership is already acquired")
         self.repository.get_run(self.run_id)
-        path = self._lock_path()
-        stream = self._open_file(path)
+        with ExitStack() as rollback:
+            stream = self._acquire_lock(self.repository.root, self.run_id)
+            rollback.callback(stream.close)
+            rollback.callback(_unlock, stream)
+            owner = self._claim(stream)
+            rollback.pop_all()
+        return owner
+
+    @classmethod
+    def acquire_guarded(
+        cls, root: Path, run_id: str, admit: Callable[[Repository], None]
+    ) -> ExecutorOwnership:
+        """Check admission under the run lock before opening a writable registry."""
+        from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+
+        with ExitStack() as rollback:
+            stream = cls._acquire_lock(root, run_id)
+            rollback.callback(stream.close)
+            rollback.callback(_unlock, stream)
+            with ReadOnlyRepository(
+                root, preserve_files=True, allow_wal_appends=True
+            ) as inspection:
+                inspection.get_run(run_id)
+                admit(inspection)
+            repository = Repository(root)
+            rollback.callback(repository.close)
+            ownership = cls(repository, run_id)
+            ownership._claim(stream)
+            rollback.pop_all()
+        return ownership
+
+    @classmethod
+    def _acquire_lock(cls, root: Path, run_id: str) -> BinaryIO:
+        stream = cls._open_file(cls._lock_path(root, run_id))
         try:
             _lock(stream)
         except OSError as exc:
@@ -59,22 +94,18 @@ class ExecutorOwnership:
         except BaseException:
             stream.close()
             raise
-        try:
-            now = utc_now()
-            owner = OwnerInfo(
-                token=uuid.uuid4().hex,
-                pid=os.getpid(),
-                host=socket.gethostname(),
-                acquired_at=now,
-                heartbeat_at=now,
-            )
-            self.repository.set_owner(self.run_id, owner)
-        except BaseException:
-            try:
-                _unlock(stream)
-            finally:
-                stream.close()
-            raise
+        return stream
+
+    def _claim(self, stream: BinaryIO) -> OwnerInfo:
+        now = utc_now()
+        owner = OwnerInfo(
+            token=uuid.uuid4().hex,
+            pid=os.getpid(),
+            host=socket.gethostname(),
+            acquired_at=now,
+            heartbeat_at=now,
+        )
+        self.repository.set_owner(self.run_id, owner)
         self._file = stream
         self._pid = os.getpid()
         self.owner = owner
@@ -121,9 +152,10 @@ class ExecutorOwnership:
         if self._pid != os.getpid():
             raise OwnershipError("executor ownership belongs to another process")
 
-    def _lock_path(self) -> Path:
-        directory = self.repository.run_directory(self.run_id)
-        root = self.repository.root.resolve()
+    @staticmethod
+    def _lock_path(root: Path, run_id: str) -> Path:
+        root = root.resolve()
+        directory = run_directory_path(root, run_id)
         try:
             relative = directory.relative_to(root)
         except ValueError:

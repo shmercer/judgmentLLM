@@ -198,7 +198,9 @@ async def _run_anthropic_study(
 def _anthropic_control_status(
     identifier: str, root: Path, budget: InvocationBudget, result: BoundBatchOutcome
 ) -> BatchRunStatusV1:
-    status = _batch_status(identifier, root, preserve_files=True)
+    status = result.owned_status
+    if status is None:
+        status = _batch_status(identifier, root, preserve_files=True)
     outcome = result.outcome
     if status.outcome == "error" or (budget.waiting and status.batch.conflicts):
         outcome = "error"
@@ -246,6 +248,7 @@ class BatchContinuationV1(TypedDict, total=False):
     submit_limits: BatchSubmitLimitsV1 | None
     expected_create_proof_sha256: str | None
     publish_settled_cut: bool
+    original_only: bool
 
 
 def prepare_batch(
@@ -769,6 +772,7 @@ async def _control(
     submit_limits: BatchSubmitLimitsV1 | None = None,
     expected_create_proof_sha256: str | None = None,
     publish_settled_cut: bool = False,
+    original_only: bool = False,
     scheduled: CollectWaitPass | None = None,
     collection_entered: float | None = None,
 ) -> BatchRunStatusV1:
@@ -790,6 +794,10 @@ async def _control(
     )
     waiting = action == "wait"
     with _errors():
+        if original_only and action not in ("collect", "wait", "resume"):
+            raise LifecycleError(
+                "validation", "original_only requires batch collect or resume"
+            )
         if gemini_retry_download and (
             action != "collect" or gemini_developer_seal is None
         ):
@@ -953,6 +961,17 @@ async def _control(
             )
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
+        anthropic_wave = (
+            manifest
+            if isinstance(manifest, ExecutableRunManifestV14)
+            and manifest.ordinary_partition is not None
+            else None
+        )
+        if original_only and anthropic_wave is None:
+            raise LifecycleError(
+                "unsupported_capability",
+                "Original-only collection requires an ordinary Anthropic Batch wave run",
+            )
         if (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.staged_partition
@@ -980,10 +999,7 @@ async def _control(
                 "unsupported_capability",
                 "Advancing waves requires an ordinary Batch wave run",
             )
-        if (
-            isinstance(manifest, ExecutableRunManifestV14)
-            and manifest.ordinary_partition is not None
-        ):
+        if anthropic_wave is not None:
             from judgmentllm.execution._anthropic_original_waves import (
                 control_original_waves as control_messages_waves,
             )
@@ -999,11 +1015,12 @@ async def _control(
                 action,
                 identifier,
                 root,
-                manifest,
+                anthropic_wave,
                 budget,
                 spec=spec,
                 limits=submit_limits,
                 fault=_fault,
+                original_only=original_only,
                 unsupported=any(
                     value is not None
                     for value in (
@@ -1019,6 +1036,8 @@ async def _control(
                 or use_frozen_snapshot
                 or publish_settled_cut,
             )
+            if original_only:
+                assert result.owned_status is not None
             return _anthropic_control_status(identifier, root, budget, result)
         if (
             isinstance(manifest, ExecutableRunManifestV13)

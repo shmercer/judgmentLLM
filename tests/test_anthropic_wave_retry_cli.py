@@ -4,10 +4,12 @@ import json
 import os
 import sqlite3
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
 import pytest
+from fixture_artifacts import snapshot
 from test_anthropic_comparative_batch_cli import CJ, MECHANISM, study_spec
 from test_anthropic_ordinary_comparative_batch import verify_cut
 from test_anthropic_ordinary_haiku_batch import ordinary
@@ -20,6 +22,7 @@ from test_anthropic_original_waves_cli import (
 )
 from test_anthropic_study_batch_cli import BATCH, HAIKU, SONNET, cli
 from test_anthropic_study_batch_cli import pytestmark as pytestmark
+from test_cli_process_safety import wait_file
 from test_openai_responses_batch_study import companion, records
 
 from judgmentllm.persistence.hashing import (
@@ -27,8 +30,207 @@ from judgmentllm.persistence.hashing import (
     canonical_bytes,
     semantic_digest,
 )
-from judgmentllm.persistence.repository import run_directory_path
+from judgmentllm.persistence.ownership import ExecutorOwnership
+from judgmentllm.persistence.repository import (
+    ReadOnlyRepository,
+    Repository,
+    run_directory_path,
+)
 from scripts.anthropic_batch_fixture import Service, write_case
+
+
+def _small_640_wave(root: Path) -> tuple[Service, tuple[str, ...]]:
+    spec = json.loads(write_case(root, capture="full", count=4).read_bytes())
+    spec.update(
+        model=HAIKU,
+        generation={"max_output_tokens": 2048},
+        prompt={"structured_output": "native", "native_mechanism": MECHANISM},
+    )
+    # Exceed the single-job pilot's byte ceiling, using the unmodified 640 seal.
+    responses = Path(spec["input"])
+    responses.write_bytes(
+        b"".join(
+            canonical_bytes(row | {"text": row["text"] * 1800}) + b"\n"
+            for row in records(responses)
+        )
+    )
+    service, scope, manifest = prepare_case(root, spec)
+    sealed = json.loads(manifest.read_bytes())
+    assert sealed["ordinary_partition"]["max_requests"] == 640
+    assert sealed["batch_shard_count"] == 1
+    assert sealed["batch_member_count"] == 4
+    service.set("expire_positions_by_job", {"1": [0]})
+    return service, scope
+
+
+def test_installed_original_only_rejects_retry_after_status(tmp_path: Path) -> None:
+    service, scope = _small_640_wave(tmp_path)
+    prepared = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--original-only",
+        mode="closed",
+        fault="forbid_ordinary_auth",
+        code=3,
+    )["data"]
+    assert prepared["batch"]["jobs"] == 1
+    assert prepared["batch"]["accepted_jobs"] == 0
+    assert service.events() == []
+    advance = ("collect", "--wait", "--advance-waves", "--wait-seconds", "10")
+    ordinary(
+        tmp_path,
+        "batch",
+        *advance,
+        *scope,
+        "--original-only",
+        fault="after_ordinary_create_binding",
+        code=77,
+    )
+    original_status = ordinary(tmp_path, "batch", "resume", *scope, "--original-only")[
+        "data"
+    ]
+    assert original_status["batch"]["accepted_jobs"] == 1
+    ordinary(tmp_path, "batch", "collect", *scope, "--original-only")
+    original = _audit(tmp_path, scope)
+    assert len(records(companion(original, "jobs.jsonl"))) == 1
+
+    # An explicit CLI writer acquires the same run after the R-style status
+    # read. Stop it once it has registered the retry, then after acceptance
+    # is durable but before the child job has been projected.
+    observed = _status(tmp_path, scope)
+    assert observed["batch"]["jobs"] == observed["batch"]["accepted_jobs"] == 1
+    bundle = original["manifest"]["bundle_id"]
+    retry = (
+        "batch",
+        "retry",
+        *scope,
+        "--bundle-id",
+        bundle,
+        "--retry-id",
+        "after-status",
+    )
+    store = tmp_path / "store"
+    for fault, posts in (
+        ("after_anthropic_retry_attempts", 1),
+        ("after_ordinary_create_binding", 2),
+    ):
+        ordinary(tmp_path, *retry, fault=fault, code=77)
+        assert _posts(service) == [("POST", BATCH)] * posts
+        with ReadOnlyRepository(
+            store, preserve_files=True, allow_wal_appends=True
+        ) as repository:
+            assert (
+                repository.connection.execute(
+                    "SELECT count(*) FROM retry_operations"
+                ).fetchone()[0]
+                == 1
+            )
+            assert (
+                repository.connection.execute(
+                    "SELECT count(*) FROM submissions WHERE certainty='accepted'"
+                ).fetchone()[0]
+                == 1
+            )
+        before, traffic = snapshot(store), service.events()
+        for command in (("collect",), ("collect", "--wait"), ("resume",), advance):
+            result = cli(
+                tmp_path,
+                "batch",
+                *command,
+                *scope,
+                "--original-only",
+                mode="closed",
+                fault="forbid_ordinary_auth",
+                code=2,
+            )
+            assert result["error"]["category"] == "validation"
+            assert "a retry is registered" in result["error"]["message"]
+            assert result["data"] == {}
+            assert service.events() == traffic
+            assert snapshot(store) == before
+
+    with Repository(store) as repository, ExecutorOwnership(repository, "001"):
+        blocked = cli(
+            tmp_path,
+            "batch",
+            "resume",
+            *scope,
+            "--original-only",
+            mode="closed",
+            fault="forbid_ordinary_auth",
+            code=1,
+        )
+        assert "ownership is unavailable" in blocked["error"]["message"]
+
+    # A normal CLI collector can recover and collect the authorized child.
+    combined = ordinary(tmp_path, "batch", "collect", *scope, "--wait")["data"]
+    assert combined["batch"]["accepted_jobs"] == 2
+    assert _posts(service) == [("POST", BATCH)] * 2
+    assert (
+        _audit(tmp_path, scope, "--bundle-id", bundle)["manifest"]
+        == original["manifest"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "code"),
+    [
+        (("collect",), 0),
+        (("resume",), 0),
+        (("collect", "--wait", "--advance-waves", "--wait-seconds", "10"), 3),
+    ],
+    ids=("collect", "resume", "advancing-wait-deadline"),
+)
+def test_installed_original_only_reports_owned_status(
+    tmp_path: Path, command: tuple[str, ...], code: int
+) -> None:
+    service, scope = _small_640_wave(tmp_path)
+    ordinary(tmp_path, "batch", "collect", *scope, "--wait", "--advance-waves")
+    bundle = _audit(tmp_path, scope)["manifest"]["bundle_id"]
+    before = _status(tmp_path, scope)
+    assert before["batch"]["jobs"] == before["batch"]["accepted_jobs"] == 1
+
+    # Register and retain a retry after the reader closes its owned session
+    # but before it can build or emit its JSON response.
+    marker = tmp_path / "retry-writer-finished"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        response = executor.submit(
+            ordinary,
+            tmp_path,
+            "batch",
+            *command,
+            *scope,
+            "--original-only",
+            fault="retry_after_wave_release_at_deadline"
+            if code
+            else "retry_after_wave_release",
+            code=code,
+        )
+        try:
+            wait_file(tmp_path / "wave-released")
+            ordinary(
+                tmp_path,
+                "batch",
+                "retry",
+                *scope,
+                "--bundle-id",
+                bundle,
+                "--retry-id",
+                "after-release",
+                fault="after_ordinary_create_binding",
+                code=77,
+            )
+            assert _posts(service) == [("POST", BATCH)] * 2
+            assert _status(tmp_path, scope)["batch"]["jobs"] == 2
+        finally:
+            marker.touch()
+        observed = response.result()["data"]
+
+    assert observed["batch"] == before["batch"]
+    assert observed["original_jobs"] == before["original_jobs"]
+    assert observed["collection"] == before["collection"]
 
 
 def _settled(root: Path, comparative: bool, *, check_pending: bool = False):

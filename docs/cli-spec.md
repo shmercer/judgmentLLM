@@ -1875,6 +1875,17 @@ unresolved work. Read the sealed job order in `data.original_jobs`.
 identifies the first job or an owned unsent claim, and
 `acceptance_uncertain` identifies a create that cannot be safely repeated.
 
+If the installed CLI advertises `anthropic-messages-original-only-v1`,
+pass `--original-only` to `batch collect` or `batch resume` to require
+original-only execution on an ordinary Anthropic wave seal. The flag works
+with `--wait` and `--advance-waves`. Supply it again when restarting an
+interrupted command. Each pass checks for a registered retry under the run's
+execution lock. The response reports the status captured under that lock in
+the last pass. A registered retry returns exit 2 with category `validation`
+before credential lookup, provider traffic, or receipt projection. The flag
+applies to the invocation. Direct CLI retry authorization and ordinary
+collection without the flag retain their existing behavior.
+
 Use each `accepted` job's `shard_id` and `create_proof_sha256` to reopen the
 proof offline with `batch create-proof --shard-id` and optionally
 `--expected-create-proof-sha256`. Multi-job collection verifies all relevant

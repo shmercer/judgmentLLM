@@ -402,14 +402,19 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         adapter: BatchAdapter,
         budget: InvocationBudget,
         fault: Fault | None = None,
+        *,
+        admit: Callable[[Repository], None] | None = None,
     ):
-        with ReadOnlyRepository(root) as inspection:
-            if self.gemini_execution:
-                preflight_run_write(inspection, run_id, gemini_execution=True)
-            else:
-                preflight_run_write(inspection, run_id)
-        self.repository = Repository(root)
-        self.ownership = ExecutorOwnership(self.repository, run_id)
+        if admit is None:
+            with ReadOnlyRepository(root) as inspection:
+                preflight_run_write(
+                    inspection, run_id, gemini_execution=self.gemini_execution
+                )
+            self.repository = Repository(root)
+            self.ownership = ExecutorOwnership(self.repository, run_id)
+        else:
+            self.ownership = ExecutorOwnership.acquire_guarded(root, run_id, admit)
+            self.repository = self.ownership.repository
         self.prepared: PreparedRun | None = None
         self.run_id, self.root, self.budget, self.fault = run_id, root, budget, fault
         self.block_mutations = False
@@ -421,7 +426,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 isinstance(manifest, ExecutableRunManifestV16) != self.gemini_execution
             ):
                 raise IntegrityError("run is not a native batch preparation")
-            owner = self.ownership.acquire()
+            owner = self.ownership.owner or self.ownership.acquire()
             self.token = owner.token
             if not self.budget.waiting or self.budget.advances_original_waves:
                 restore_stops(self.repository, run_id, self.token)

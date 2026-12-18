@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from datetime import datetime, timedelta, tzinfo
 from functools import partial
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any
 from unittest.mock import patch
 
@@ -112,6 +113,7 @@ def admit(
 
 
 checkpoint = AnthropicBatchSession.checkpoint
+close_session = AnthropicBatchSession.close
 freeze_wait_jobs = AnthropicBatchSession.freeze_wait_jobs
 resolve = native_batch.resolve_run
 reconcile_step = InvocationBudget.reconcile_step
@@ -195,6 +197,16 @@ def resolve_after_elapsed(
     original_time = loop.time
     stack.enter_context(patch.object(loop, "time", lambda: original_time() + 60))
     return result
+
+
+def pause_after_wave_release(session: AnthropicBatchSession) -> None:
+    close_session(session)
+    assert session.original_waves and not session.ownership.owner
+    Path("wave-released").touch()
+    deadline = monotonic() + 30
+    while not Path("retry-writer-finished").exists():
+        assert monotonic() < deadline, "retry writer did not finish"
+        sleep(0.02)
 
 
 async def advance_wait_clock(seconds: float) -> None:
@@ -371,7 +383,11 @@ with ExitStack() as stack:
                 anthropic_batch, "_bound_ordinary_receipt", drift_unprojected_receipt
             )
         )
-    if fault == "elapsed_preflight":
+    if fault in ("retry_after_wave_release", "retry_after_wave_release_at_deadline"):
+        stack.enter_context(
+            patch.object(AnthropicBatchSession, "close", pause_after_wave_release)
+        )
+    if fault in ("elapsed_preflight", "retry_after_wave_release_at_deadline"):
         stack.enter_context(
             patch.object(native_batch, "resolve_run", resolve_after_elapsed)
         )

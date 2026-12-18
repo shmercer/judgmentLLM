@@ -25,9 +25,11 @@ def rubric_cuts(tmp_path_factory: pytest.TempPathFactory):
     service, scope, seal = prepare(root, False)
     service.set("expire_positions_by_job", {"1": [0, 1], "2": [0]})
     ordinary(root, "batch", "submit", *scope, code=3)
-    ordinary(root, "batch", "collect", *scope, "--wait", code=3)
+    ordinary(root, "batch", "collect", *scope, "--original-only", "--wait", code=3)
     partial = _audit(root, scope)
-    ordinary(root, "batch", "collect", *scope, "--wait", "--advance-waves")
+    ordinary(
+        root, "batch", "collect", *scope, "--original-only", "--wait", "--advance-waves"
+    )
     original = _audit(root, scope)
     retry = (
         "batch",

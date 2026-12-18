@@ -1145,6 +1145,7 @@ async def _drive(
     action: str,
     spec: RunSpecification | None,
     limits: BatchSubmitLimitsV1 | None,
+    original_only: bool,
 ) -> _Outcome:
     repository, run_id, seal = (
         session.repository,
@@ -1226,7 +1227,7 @@ async def _drive(
             budget.reconcile_step()
             session.accept_receipt(job.intent, job.receipt)
 
-    plan = _ordinary_retry_plan(repository, manifest)
+    plan = None if original_only else _ordinary_retry_plan(repository, manifest)
     if plan is not None and action != "submit":
         creates = _read_retry_creates(
             repository, plan, account, jobs[0].scope, adapter, seal
@@ -1304,6 +1305,7 @@ async def control_original_waves(
     unsupported: bool,
     retry: RetryCommand | None = None,
     retry_scratch: Path | None = None,
+    original_only: bool = False,
 ) -> BoundBatchOutcome:
     if unsupported or action == "cancel" or limits is not None and action != "submit":
         raise LifecycleError(
@@ -1344,9 +1346,24 @@ async def control_original_waves(
     scope = ordinary_batch_scope(manifest)
     if scope is None:
         raise IntegrityError("Anthropic original Batch scope differs from its seal")
+
+    def admit_original_only(repository: Repository) -> None:
+        if _ordinary_retry_plan(repository, manifest) is not None:
+            raise LifecycleError(
+                "validation",
+                "Original-only Anthropic Batch operation refused: a retry is registered",
+            )
+
     adapter = AnthropicBatchAdapter(manifest.batch_context)
     session = AnthropicBatchSession(
-        run_id, root, adapter, budget, fault, _ordinary_scope=scope, original_waves=True
+        run_id,
+        root,
+        adapter,
+        budget,
+        fault,
+        _ordinary_scope=scope,
+        original_waves=True,
+        admit=admit_original_only if original_only else None,
     )
     with session:
         if session.manifest != manifest:
@@ -1370,7 +1387,12 @@ async def control_original_waves(
                     session.finish()
             else:
                 outcome = await _drive(
-                    session, manifest, action=action, spec=spec, limits=limits
+                    session,
+                    manifest,
+                    action=action,
+                    spec=spec,
+                    limits=limits,
+                    original_only=original_only,
                 )
                 if outcome == "ok" and action in ("wait", "resume", "collect"):
                     session.finish()
@@ -1405,9 +1427,16 @@ async def control_original_waves(
             outcome = "partial"
             if budget.advances_original_waves:
                 collection_codes = ("original_wave_release_unverified",)
+        owned_status = None
+        if original_only:
+            from judgmentllm.native_batch import _batch_status
+
+            # An explicit retry can acquire the run as soon as this pass exits.
+            owned_status = _batch_status(run_id, root)
         return BoundBatchOutcome(
             outcome,
             session.selection_pending,
             session.collection_budget_unfit,
             collection_codes=collection_codes,
+            owned_status=owned_status,
         )
