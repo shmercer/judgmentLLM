@@ -1853,9 +1853,9 @@ winners, and per-member usage. A partial cut retains its original watermark.
 
 Check `judgmentllm --capabilities` for
 `anthropic-messages-original-wave-wait-v1`. Use the ordinary native Anthropic
-Messages configuration with full capture. Preparation seals original jobs
-automatically when the input exceeds one verified job envelope. Keep the
-same run and store throughout.
+Messages configuration with full capture. Preparation partitions new original
+jobs at 640 physical requests or 32 MiB of encoded input, whichever comes
+first. Keep the same run and store throughout.
 
 ```console
 judgmentllm batch prepare --config CONFIG --run ID --store STORE --json
@@ -1881,7 +1881,8 @@ proof offline with `batch create-proof --shard-id` and optionally
 creates internally. The collection pin, rubric schedule and proof-pinned
 settled-cut publication apply to single-job runs. After all original waves
 settle, use the [explicit retry workflow](#retry-eligible-anthropic-messages-batch-expirations)
-for eligible expirations. Reopen wave cuts by the ID from `results provenance`
+for eligible expirations on runs whose original jobs each had at most 512 requests.
+Reopen wave cuts by the ID from `results provenance`
 and use the comparative crosswalk for comparative runs.
 [Wave and collection bounds](native-batch.md#ordinary-anthropic-messages-original-waves)
 

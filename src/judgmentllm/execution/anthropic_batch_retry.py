@@ -11,6 +11,7 @@ from pydantic import Field, TypeAdapter
 
 from judgmentllm.anthropic_batch_transport import (
     ORDINARY_MAX_INPUT_BYTES,
+    ORDINARY_RETRY_MAX_REQUESTS,
     batch_source_id,
 )
 from judgmentllm.batch_models import (
@@ -713,7 +714,9 @@ def prepare(
     max_bytes = min(context.limits.max_input_bytes, ORDINARY_MAX_INPUT_BYTES)
     originals = original if isinstance(original, tuple) else (original,)
     if partition is not None:
-        max_members = min(max_members, partition.max_requests)
+        max_members = min(
+            max_members, partition.max_requests, ORDINARY_RETRY_MAX_REQUESTS
+        )
         max_bytes = partition.max_input_bytes
     wanted = {candidate.request_uid for candidate in selected}
     parents = {
@@ -863,7 +866,8 @@ def verify_retry_members(
         or (
             partition is not None
             and (
-                shard.member_count > partition.max_requests
+                shard.member_count
+                > min(partition.max_requests, ORDINARY_RETRY_MAX_REQUESTS)
                 or shard.input.byte_length > partition.max_input_bytes
             )
         )

@@ -14,6 +14,7 @@ from pydantic import Field, ValidationError
 
 from judgmentllm._batch_wave_reservation import require_wave_run_open
 from judgmentllm.anthropic_batch_transport import (
+    ORDINARY_RETRY_MAX_REQUESTS,
     batch_source_id,
     ordinary_result_limits,
     require_anthropic_batch,
@@ -1006,6 +1007,12 @@ async def _retry(
             "validation", "Anthropic Batch retry requires the original wave account"
         )
     jobs = _read_jobs(repository, manifest, seal, account, session.adapter)
+    if any(job.shard.member_count > ORDINARY_RETRY_MAX_REQUESTS for job in jobs):
+        raise LifecycleError(
+            "validation",
+            f"Anthropic Batch retry requires at most {ORDINARY_RETRY_MAX_REQUESTS} "
+            "requests in each original job",
+        )
     if any(not job.projected for job in jobs):
         raise LifecycleError(
             "validation",

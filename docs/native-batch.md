@@ -31,7 +31,7 @@ dimension. Public Batch job limits from provider docs use decimal MB/GB.
 | Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
 | --- | --- | --- | --- |
 | OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | New ordinary Responses waves clip to 512 requests and 32 MiB. Other OpenAI routes use frozen preparation limits. | New original Responses waves allow 256 KiB per record and up to 128 MiB per source. See [wave bounds](#ordinary-openai-responses-original-waves) for older seals and retries. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
-| Anthropic Messages | 100,000 requests, 256 MB POST body | New full-capture original partitions clip to 512 requests and 32 MiB. See [original waves](#ordinary-anthropic-messages-original-waves) for historical seals and single-job proofs. | 64 KiB per record and up to 32 MiB per source in the expanded envelope. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| Anthropic Messages | 100,000 requests, 256 MB POST body | New full-capture original partitions clip to 640 requests and 32 MiB. See [original waves](#ordinary-anthropic-messages-original-waves) for historical seals and single-job proofs. | 64 KiB per framed record and up to 40 MiB per source on new original seals. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
 | Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
 | Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
 
@@ -1298,7 +1298,7 @@ upload authority.
 ### Ordinary Anthropic Messages original waves
 
 Full-capture ordinary native rubric and independent forced-choice comparative
-preparation splits Messages requests in seal order at 512 physical requests or
+preparation splits Messages requests in seal order at 640 physical requests or
 32 MiB of encoded POST bytes, whichever comes first. The exact bytes include
 the UTF-8 JSON wrapper, commas, escaped prompt and native schema. Grouped rubric tasks
 sharing one Messages request count once. The release keeps up to 32 original
@@ -1306,8 +1306,8 @@ jobs in one run. Jobs that need the expanded envelope use the original wave
 proof even when the run fits in one job. A single job within the pilot
 envelope (27 comparative requests or 128 rubric requests, and 100,000 input
 bytes) keeps its single-job proof and retry contract. Historical seals,
-including the 4 MiB wave seals, keep their recorded envelope. The wave
-partition supplies the input byte limit for preparation, planning, and
+including the 512-request and 4 MiB wave seals, keep their recorded envelope.
+The wave partition supplies the input byte limit for preparation, planning, and
 selected retries. The original compiler context still identifies the sealed
 request encoding. An individual request above the job byte bound needs a
 smaller encoded input.
@@ -1356,15 +1356,16 @@ can settle. The published V3 provenance cut preserves all
 prepared jobs and the accepted subset at its watermark. Grouped rubric tasks
 share the physical observation and count usage once.
 
-The expanded seal allows 64 KiB per framed record and 32 MiB per result
-source. Collection streams framed data and checkpoints verified members.
+New original seals allow 64 KiB per framed record, including the delimiter,
+and 40 MiB per result source. Collection streams framed data and checkpoints
+verified members.
 Reopening charges the bytes and I/O steps needed to verify the committed
 prefix again. Full capture needs disk space for the retained inputs, screened
 responses, normalized results and provenance. Synthetic evidence covers a
-512-request wave, direct rubric and comparative input splits near 32 MiB,
-an explicit selected retry over 16 MiB, and a fragmented grouped result
-over 8 MiB. The 5,000-request / 32 MiB target and 25,000-request / 128 MiB
-override remain unverified. Publishing a settled cut with a single
+640+1 comparative split, a 640-request grouped rubric job with a fragmented
+result source above 32 MiB, direct and comparative input splits near 32 MiB,
+and an explicit selected retry over 16 MiB. The 5,000-request / 32 MiB target
+and 25,000-request / 128 MiB override remain unverified. Publishing a settled cut with a single
 original create proof remains limited to the single-job pilot route.
 [CLI workflow](cli-spec.md#run-and-collect-original-anthropic-messages-waves)
 
@@ -1372,10 +1373,11 @@ original create proof remains limited to the single-job pilot route.
 
 Ordinary configured native Messages Batch supports an explicit retry on a
 saved direct rubric or comparative run. Once all original jobs settle, a
-wave run can retry requests from multiple jobs. The executor partitions the
-entire eligible selection in sealed order using the saved request count
-and encoded byte limits for each job. An ordinary single-job pilot keeps
-its one-job retry.
+wave run can retry requests from multiple jobs when every original job contains
+at most 512 requests. The executor partitions the entire eligible selection
+in sealed order using the saved encoded byte limit and a request limit of
+512 or the lower saved count limit. An ordinary single-job pilot keeps its
+one-job retry.
 
 Anthropic's [Batch processing guide](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 specifies that an `expired` request never reached the model and is unbilled.
