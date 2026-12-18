@@ -54,7 +54,7 @@ from judgmentllm.native_batch import (
 from judgmentllm.persistence.artifacts import open_regular_file
 from judgmentllm.persistence.models import ArtifactIntegrityError
 
-# The largest sealed original run is Anthropic's 32 jobs of 512 requests.
+# Retry supports up to 32 original jobs of 512 requests each.
 _RETRY_SELECTION_MAX_UIDS = 16_384
 _RETRY_SELECTION_MAX_BYTES = _RETRY_SELECTION_MAX_UIDS * (len(b"request-") + 64 + 2)
 _REQUEST_UID = re.compile(rb"request-[0-9a-f]{64}")

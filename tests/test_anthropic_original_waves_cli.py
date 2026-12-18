@@ -514,12 +514,15 @@ def test_missing_first_wave_receipt_blocks_later_transition(
 
 
 def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
-    service, scope, manifest, schedule = comparative_case(tmp_path, HAIKU, repeats=511)
+    count = 640
+    service, scope, manifest, schedule = comparative_case(
+        tmp_path, HAIKU, repeats=count - 1
+    )
     seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
     plan = plan_batch_jobs("001", store=tmp_path / "store")
     assert plan.targets.max_requests == 5000
-    assert plan.effective_limits.max_requests == 512
-    assert [len(job.members) for job in plan.jobs] == [512, 1]
+    assert plan.effective_limits.max_requests == count
+    assert [len(job.members) for job in plan.jobs] == [count, 1]
     assert all(job.input_bytes < 4 * 1024**2 for job in plan.jobs)
     assert plan.queue is not None and plan.queue.available is None
     assert plan.queue.demand == len(schedule)
@@ -532,12 +535,21 @@ def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
         "collect",
         *scope,
         "--wait",
+        fault="after_batch_cursor",
+        code=77,
+    )
+    ordinary(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
         "--max-result-rows",
         "129",
         code=3,
     )
     partial = _status(tmp_path, scope)
-    assert partial["batch"]["missing_members"] == 384
+    assert partial["batch"]["missing_members"] == count - 129
     assert _proof(tmp_path, scope, seal, partial["original_jobs"][0]) == first
     ordinary(tmp_path, "batch", "collect", *scope, "--wait", code=3)
     assert _posts(service) == [("POST", BATCH)]
@@ -549,13 +561,58 @@ def test_comparative_practical_request_boundary(tmp_path: Path) -> None:
     assert _posts(service) == [("POST", BATCH)] * 2
     report = _audit(tmp_path, scope)
     evidence = records(companion(report, "members.jsonl"))
-    assert len({row["evidence"]["usage"]["observation_id"] for row in evidence}) == 513
+    usage = [row["evidence"]["usage"] for row in evidence]
+    assert len({row["observation_id"] for row in usage}) == len(usage) == count + 1
+    assert sum(row["input_tokens"] for row in usage) == 7 * (count + 1)
+    assert sum(row["output_tokens"] for row in usage) == 3 * (count + 1)
     for index, job in enumerate(plan.jobs, 1):
         body = service.body(index)
         assert len(body) == job.input_bytes
         assert [row["custom_id"] for row in json.loads(body)["requests"]] == [
             member.member_key for member in job.members
         ]
+    reader = (
+        cli(tmp_path, "installed-identity", mode="closed")["data"]
+        if os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
+        else None
+    )
+    links = records(verify_cut(tmp_path, scope, report, reader, seal))
+    rows = records(companion(report, "results.jsonl"))
+    by_attempt = {row["attempt_id"]: row for row in rows}
+    by_member = {row["preparation"]["member_key"]: row["evidence"] for row in evidence}
+    assert len(rows) == len(by_attempt) == len(links) == len(schedule)
+    assert {link["pair_uid"] for link in links} == {
+        pair["pair_uid"] for pair in schedule
+    }
+    assert len({row["winner_id"] for row in rows}) == 2
+    for link in links:
+        row = by_attempt[link["attempt_id"]]
+        assert row["status"] == "complete"
+        for field in ("pair_uid", "request_uid", "original_order", "presented_order"):
+            assert row[field] == link[field]
+        assert row["winner_id"] == link["presented_order"][0]
+        assert row["p_left"] is row["p_right"] is None
+        identity = by_member[link["member_key"]]["identity"]
+        assert (identity["attempt_id"], identity["request_uid"]) == (
+            row["attempt_id"],
+            row["request_uid"],
+        )
+    traffic = service.events()
+    retry = ("batch", "retry", *scope, "--bundle-id", report["manifest"]["bundle_id"])
+    selection = cli(tmp_path, *retry, "--inspect", mode="closed")["data"]
+    rejected = ordinary(
+        tmp_path,
+        *retry,
+        "--retry-id",
+        "retry-outside-envelope",
+        "--expected-create-proof-sha256",
+        selection["create_proof_sha256"],
+        fault="forbid_ordinary_auth",
+        code=2,
+    )
+    assert "at most 512 requests in each original job" in rejected["error"]["message"]
+    ordinary(tmp_path, "batch", "resume", *scope)
+    assert service.events() == traffic
 
 
 def _submit_practical_original(
@@ -624,11 +681,14 @@ def _submit_practical_original(
 def test_practical_grouped_results_replay_above_legacy_source_bound(
     tmp_path: Path,
 ) -> None:
-    count = 400
+    count = 640
     service, scope, manifest = prepare_grouped(tmp_path, count)
     seal = hashlib.sha256(manifest.read_bytes()).hexdigest()
     planned = _status(tmp_path, scope)["original_jobs"]
     assert len(planned) == 1
+    plan = plan_batch_jobs("001", store=tmp_path / "store")
+    assert len(plan.jobs[0].members) == count
+    assert plan.jobs[0].input_bytes < 32 * 1024**2
     proof = _submit_practical_original(tmp_path, service, scope, seal, planned[0])
     explanations = {trait: explanation("001", trait) for trait in ("01", "02")}
     service.set(
@@ -652,10 +712,12 @@ def test_practical_grouped_results_replay_above_legacy_source_bound(
         for row in service.result_rows(1, requests, False)
     ]
     assert len(frames) == count
-    assert max(frames) < 64 * 1024
-    assert 8 * 1024**2 < sum(frames) < 32 * 1024**2
-    service.set("fragment_bytes", 4093)
-    service.set("declared_length", sum(frames))
+    framed_bytes = 54 * 1024
+    assert max(frames) < framed_bytes < 64 * 1024
+    assert 32 * 1024**2 < count * framed_bytes < 40 * 1024**2
+    service.set("frame_size", [framed_bytes] * count)
+    service.set("fragment_bytes", 16_381)
+    service.set("declared_length", count * framed_bytes)
 
     ordinary(
         tmp_path,
@@ -694,15 +756,19 @@ def test_practical_grouped_results_replay_above_legacy_source_bound(
     assert _proof(tmp_path, scope, seal, planned[0]) == proof
     cut = _audit(tmp_path, scope)
     members = records(companion(cut, "members.jsonl"))
-    assert (
-        len(members)
-        == len({row["evidence"]["usage"]["observation_id"] for row in members})
-        == count
-    )
+    usage = [row["evidence"]["usage"] for row in members]
+    assert len(members) == len({row["observation_id"] for row in usage}) == count
+    assert sum(row["input_tokens"] for row in usage) == count * 7
+    assert sum(row["output_tokens"] for row in usage) == count * 3
     rows = records(companion(cut, "results.jsonl"))
     assert len(rows) == count * 2
     assert {row["item_id"] for row in rows} == {f"{i:03}" for i in range(1, count + 1)}
     assert all(row["explanation"] == explanations[row["trait_id"]] for row in rows)
+    by_attempt = {row["evidence"]["identity"]["attempt_id"]: row for row in members}
+    for row in rows:
+        member = by_attempt[row["attempt_id"]]["evidence"]
+        assert row["request_uid"] == member["identity"]["request_uid"]
+        assert row["raw_response_path"] == member["retained"]["relative_path"]
     traffic = service.events()
     assert _posts(service) == [("POST", BATCH)]
     ordinary(tmp_path, "batch", "resume", *scope)
@@ -768,10 +834,10 @@ def test_practical_byte_split_uses_encoded_messages_post(
     plan = plan_batch_jobs("001", store=tmp_path / "store")
     limit = plan.effective_limits.max_input_bytes
     assert limit == 32 * 1024**2
-    assert plan.effective_limits.max_requests == 512
+    assert plan.effective_limits.max_requests == 640
     assert plan.route_limits is not None
     assert plan.route_limits.max_result_record_bytes == 64 * 1024
-    assert plan.route_limits.max_result_source_bytes == 32 * 1024**2
+    assert plan.route_limits.max_result_source_bytes == 40 * 1024**2
     first, second = plan.jobs
     assert len(planned) == 2 and not service.events()
     assert len(first.members) + len(second.members) == count
