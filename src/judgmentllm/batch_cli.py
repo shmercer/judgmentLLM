@@ -176,7 +176,11 @@ def register_commands(app: typer.Typer) -> None:
         wait_seconds: Annotated[
             float | None,
             typer.Option(
-                help="Wait and advance a saved multi-job Responses or Messages retry for up to this many seconds (maximum 86400)."
+                help=(
+                    "Wait and advance a registered multi-job Responses or Messages retry, "
+                    "or a registered one-job Anthropic Messages retry with explicit request "
+                    "UIDs on an original wave seal above 4 MiB per job. Maximum 86400 seconds."
+                )
             ),
         ] = None,
         progress_jsonl: Annotated[bool, typer.Option("--progress-jsonl")] = False,

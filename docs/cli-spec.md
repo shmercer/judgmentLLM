@@ -2085,14 +2085,15 @@ command with the same original bundle, retry ID and selection to recover
 a retained acknowledgment or to submit the next job after its predecessor
 settles. An unresolved acknowledgment holds the slot without another POST.
 
-For a registered multi-job retry, add `--wait-seconds` to the exact
-command used to register it. Reuse the bundle, retry ID, UID selection
-and original create proof option if supplied. The overall wait accepts
-positive values up to 86,400 seconds. Exit 0 means all selected jobs have
-verified terminal collection. Exit 3 can include a receipt for the last
-accepted job while its results remain pending. A fresh process can repeat
-the same wait. Single-job retries and new selections use the ordinary
-retry command. Check `--capabilities` for
+For a registered multi-job retry, or a registered one-job retry with
+explicit UIDs on an original wave seal above 4 MiB per job, add
+`--wait-seconds` to the exact command used to register it. Reuse the bundle,
+retry ID, UID selection and original create proof option if supplied. The
+overall wait accepts positive values up to 86,400 seconds. Exit 0 means all
+selected jobs have verified terminal collection. Exit 3 can include a receipt
+for the last accepted job while results remain pending. A fresh process can
+repeat the same wait. Use the ordinary retry command for new selections and
+for single-job pilot seals. Check `--capabilities` for
 `anthropic-messages-wave-retry-wait-v1`.
 
 Open `results provenance --bundle-id BUNDLE` to read the original cut, or

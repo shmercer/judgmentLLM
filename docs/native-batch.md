@@ -1406,9 +1406,10 @@ recover and collect the accepted jobs. Only the explicit retry command
 can dispatch another retry job.
 
 For an already registered multi-job selection, repeat the exact
-`batch retry` command with `--wait-seconds`. Each bounded pass reopens the
-selection with the original account and releases run ownership between
-passes. Before sending, the executor checks the original named audit and
+`batch retry` command with `--wait-seconds`. This also works for a one-job
+retry with explicit request UIDs when the original wave seal's per-job
+input limit exceeds 4 MiB. Each bounded pass reopens the selection with
+the original account and releases run ownership between passes. Before sending, the executor checks the original named audit and
 reverifies terminal counts, committed member evidence and collector-owned
 EOF for every predecessor. It checks the remaining deadline at the create
 forward boundary. A retained acceptance can be projected after
