@@ -30,7 +30,7 @@ dimension. Public Batch job limits from provider docs use decimal MB/GB.
 
 | Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
 | --- | --- | --- | --- |
-| OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | New ordinary Responses waves clip to 512 requests and 32 MiB. Other OpenAI routes use frozen preparation limits. | New original Responses waves allow 256 KiB per record and up to 128 MiB per source. See [wave bounds](#ordinary-openai-responses-original-waves) for older seals and retries. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
+| OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | Ordinary Responses V3 waves default to 5,000 requests or 32 MiB. Opt-in maxima are 25,000 requests and 128 MiB, subject to effective quota. Other OpenAI routes use frozen preparation limits. | V3 original and retry waves allow 256 KiB per record. Each source is bounded by the actual physical job count times that record limit. See [wave bounds](#ordinary-openai-responses-original-waves) for older seals and retries. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
 | Anthropic Messages | 100,000 requests, 256 MB POST body | New full-capture original partitions clip to 640 requests and 32 MiB. See [original waves](#ordinary-anthropic-messages-original-waves) for historical seals and single-job proofs. | 64 KiB per framed record and up to 40 MiB per source on new original seals. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
 | Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
 | Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
@@ -204,10 +204,10 @@ The wave contract applies to multi-job runs, single jobs above the historical
 32-request or 128 KiB input envelope, and single jobs prepared with explicit
 OpenAI job controls. Other one-job runs use the existing single-job receipt.
 
-New wave seals support up to 512 requests or 32 MiB of encoded input per job
-and at most 32 jobs per run. Output and error files allow up to 128 MiB each,
-with a 256 KiB framed-record ceiling. Older seals keep their committed input
-and result limits. [Queue planning and collection bounds](#ordinary-openai-responses-original-waves)
+New V3 wave seals default to 5,000 requests or 32 MiB of encoded input per
+job. They admit configurable targets up to 25,000 requests and 128 MiB within
+the model queue allowance. Job metadata is paged, with no 32-job ceiling on
+new seals. Older seals keep their committed input and result limits. [Queue planning and collection bounds](#ordinary-openai-responses-original-waves)
 
 `batch submit` starts the first original wave. `batch resume` can advance one
 eligible original job in seal order. `batch collect --wait --advance-waves`
@@ -1837,73 +1837,63 @@ not included in diagnostics.
 
 ### Ordinary OpenAI Responses original waves
 
-The ordinary full-capture, native-structured route uses sealed physical JSONL
-rows for both grouped rubric requests and supported comparisons. Preparation
-clips job targets to 512 physical requests or 32 MiB of UTF-8 JSONL, whichever
-comes first. This counts the newline, exact JSON escaping, prompt and native
-schema. The queue estimate rounds twice the complete row size plus 4,096 up to
-a multiple of 1,024, with a floor of 8,192 tokens per request. Preparation
-splits sooner if the sum would exceed the queue planning allowance. The estimate
-allows for schema repetition and provider framing. Actual usage comes from
-collected member evidence. The existing 32-job run ceiling still applies.
+The V3 envelope applies to ordinary native-structured Responses with the
+existing full-capture, cache-off, explicit output-cap and omitted-sampling
+conditions. It covers grouped rubric requests and supported comparisons.
+Generation controls continue to use the existing route contract.
 
-The documented Build tier allowances checked December 14, 2026 are 20 million
-model input tokens for [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)
-and 3 million for [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
-They are fallback planning values. A caller can supply the account's published
-allowance for that model and set the utilization to 1–100 percent. The default
-is 80 percent. Other work, including discounted Background requests, can share
-the queue. The scheduler uses one slot per run and makes no headroom claim from
-an empty local ledger. It never requires account discovery. [OpenAI Batch rate limits](https://developers.openai.com/api/docs/guides/batch#rate-limits)
+Preparation packs sealed physical requests in order against the smallest
+applicable limit. The default is 5,000 requests or 32 MiB (33,554,432 bytes).
+Use job options for up to 25,000 requests or 128 MiB (134,217,728 bytes).
+OpenAI publishes 50,000 requests and 200 MB (200,000,000 bytes) per batch,
+and 2,000 new batches per hour. Input accounting includes the exact UTF-8
+JSONL bytes, newline, escaping, prompt and native schema.
 
-New original partitions seal `envelope_version: 2`. Before forwarding, the
-runner verifies the retained physical rows, reconstructs the exact payload
-from the sealed inputs, and checks that the SDK multipart file and controls
-match. Multipart buffering stops at the verified input size plus 16 KiB
-of framing.
+The queue estimate rounds twice the complete row size plus 4,096 up to a
+multiple of 1,024, with a floor of 8,192 input tokens per request. Preparation
+splits sooner if the next member would exceed the estimated queue allowance.
+The Build tier fallback is 20 million model input tokens for
+[GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) and
+3 million for [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
+At 80 percent utilization this fits at most 1,953 and 292 physical requests
+respectively, with fewer for larger requests. Set the known model queue
+allowance and 1–100 percent utilization when appropriate. This estimate does
+not measure actual provider tokenization or account headroom. Other Batch
+and applicable Background work can share the pool. Dispatch reserves one
+job per saved run and requires no account discovery. [OpenAI Batch rate limits](https://developers.openai.com/api/docs/guides/batch#rate-limits)
 
-A new original job permits up to 256 KiB per complete result frame including
-its delimiter. Each present file may contain as many physical frames as the job
-has requests. Duplicate and withheld frames also count. Each file's byte limit
-is 256 KiB times the actual job member count, at most 128 MiB.
-Existing wave seals retain their source and invocation bounds, including the
-earlier 8 MiB, 12 MiB and 32 MiB file ceilings. The retry path still uses at
-most 48 requests, 2 MiB of input and 12 MiB per file, or the original
-partition's smaller limits.
+New seals page original job metadata and report the boundary that started a
+new job. Upload verifies the retained physical row commitments and the exact
+SDK multipart controls and bytes. The staged verified input is private and
+file-backed. Each accepted job retains its original upload and create receipt.
 
-The collector streams one present file per pass, commits screened member
-evidence and a cursor per row, and verifies the saved prefix again on a later
-pass. It requires exact EOF and matching final metadata. For a new original
-file, the default row quota fits the job, and the read budget uses its pinned
-byte size. At 128 MiB it reserves 32,834 I/O steps and 257 MiB of remaining byte
-budget, including headroom for 16 KiB fragments. The extra automatic steps
-apply only while collecting the file. A pass normally has a 30-second
-deadline. With an explicit overall wait and the default pass deadline,
-collect-only commands can give an admitted V2 original output file with a saved
-prefix up to 90 seconds in one pass. This covers full replay, tail collection
-and final File metadata verification. The caller's overall deadline and the
-existing I/O and row limits still apply. Wave-advancing waits retain the
-60-second replay ceiling. The collector releases the selected source after
-that pass and uses the durable selection order on continuation. Original wave
-release checks and any later submission use the regular pass deadline.
-An explicit lower `--max-result-rows` can checkpoint sooner. An explicit I/O
-limit that cannot fit the source returns `collection_budget_unfit`. Omit
-`--max-io-steps` to use automatic sizing. A file above its size bound returns
-`source_limit`. An oversized, malformed or excess frame returns
-`source_framing`. Both preserve verified rows and hold the slot. The requested
-output-token cap alone cannot bound the provider's encoded row size.
+The V3 collector applies the same bounds to original and retry jobs. A present
+output or error file may have up to the actual job's physical request count in
+frames, with a 256 KiB limit per complete frame including its delimiter, and a
+per-file limit equal to that count times 256 KiB. Duplicate and withheld frames
+also count. Limits are applied to actual encoded source data. The generation
+output-token cap does not establish the encoded record size. Oversize,
+malformed, extra or contradictory evidence leaves the source unsettled and
+retains committed results.
 
-The 5,000-request / 32 MiB target and 25,000-request / 128 MiB override in
-[#221](https://github.com/shmercer/judgmentllm/issues/221) exceed this envelope.
-At the supported 256 KiB record size, 5,000 rows require up to 1,250 MiB in one
-file. Each fresh partial pass can fetch the committed prefix again, so an
-output can still stall if the prefix and tail cannot fit the bounded time or
-the transport cannot reach the saved checkpoint. Original-wave advancement
-rechecks every member's retained scientific
-evidence before releasing the queue slot. Those larger targets need a
-verified source index or equivalent resumable read, larger-scale evidence
-verification, and an account queue that can admit the measured demand. The
-128 MiB input override also requires a separately verified upload path.
+An extended wait can keep a progressing File read open until a finite
+source-specific deadline, capped by the overall operation deadline. The default
+source allowance is 30 seconds plus the larger of 90 seconds or the pinned
+bytes divided by 128 KiB/sec plus physical members divided by 16/sec. This is an
+execution budget, with a 30-second maximum idle interval between nonempty
+fragments. Explicit per-pass deadlines, I/O steps and row caps remain binding.
+A new process uses a full File GET and verifies the previously committed prefix
+before accepting its tail. Matching, previously screened exact rows need no
+repeat normalization. Withheld and redacted rows still use the existing screening
+and prefix proof. Every present role needs exact EOF and final File metadata.
+A repeated transport failure before the saved frontier may return partial.
+[Files content API](https://developers.openai.com/api/reference/resources/files/methods/content)
+
+Historical V1/V2 envelopes retain their job count, original and retry input
+limits, record/source limits and replay timing. V2 originally capped originals at
+512 requests and 32 MiB, with 128 MiB per source. Its ordinary retries remain
+bounded at 48 requests, 2 MiB of input and 12 MiB per source or the smaller
+saved limits.
 
 Opt-in wave wait uses the original account, a durable intent and one accepted
 create receipt per original job. It advances after terminal status, verified
@@ -1915,7 +1905,9 @@ interrupt. In this mode, an unfit collection budget returns partial with
 `collection_budget_unfit` and keeps the original checkpoint for a fresh
 invocation. A ready-source pass can run again immediately when a collection
 cursor advances or a source reaches verified EOF. The SDK's automatic retries
-are disabled. Provider refusals of a
+are disabled. V3 may size a fresh advancement pass for local verification of
+the predecessor and next upload. This remains inside the overall operation
+deadline and an explicit pass deadline takes precedence. Provider refusals of a
 forwarded create remain held until authoritative recovery is available.
 The provider's per-job 24-hour window and the local invocation deadline are
 independent. [CLI workflow](cli-spec.md#run-and-collect-original-openai-responses-waves)

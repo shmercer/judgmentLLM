@@ -8,8 +8,10 @@ transport/configuration escape hatch is introduced.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import os
+import re
 import runpy
 import socket
 import sqlite3
@@ -20,6 +22,8 @@ from datetime import datetime, timedelta, tzinfo
 from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path
+from threading import Event, Thread
+from time import perf_counter
 from types import SimpleNamespace
 from typing import Any, Protocol
 from unittest.mock import patch
@@ -122,7 +126,18 @@ class Service:
         with self.connect() as db:
             db.execute("INSERT INTO events(method,path) VALUES (?,?)", (method, path))
 
-    def configure(self, store: Any, spec: Any, *, padding: Any = 0) -> Any:
+    def configure(
+        self,
+        store: Any,
+        spec: Any,
+        *,
+        padding: Any = 0,
+        explanation_sample: str | None = None,
+    ) -> Any:
+        sample = explanation_sample or "x"
+        explanation = (
+            "Synthetic café " + (sample * (padding // len(sample) + 1))[:padding]
+        )
         with ReadOnlyRepository(store) as repo, self.connect() as db:
             for key, attempt in repo.connection.execute(
                 "SELECT member_key,attempt_id FROM batch_prepared_members ORDER BY position"
@@ -145,7 +160,7 @@ class Service:
                 ]
                 if spec.execution.explanations:
                     for score in scores:
-                        score["explanation"] = "Synthetic café " + "x" * padding
+                        score["explanation"] = explanation
                 output = (
                     {"winner_id": "essay_01"}
                     if spec.task_kind == "pairwise"
@@ -171,6 +186,84 @@ class Service:
             return db.execute(
                 "SELECT body,declared FROM files WHERE id=?", (file_id,)
             ).fetchone()
+
+    async def stream_upload(self, request: Any) -> Any:
+        """Record an installed SDK upload without materializing its multipart body."""
+        assert request.headers.get_list("authorization") == [
+            "Bearer synthetic-batch-key"
+        ]
+        assert "openai-project" not in request.headers
+        assert "openai-organization" not in request.headers
+        boundary = request.headers["content-type"].split("boundary=", 1)[1].encode()
+        suffix = b"\r\n--" + boundary + b"--\r\n"
+        marker = re.compile(
+            rb'Content-Disposition: form-data; name="file"; filename="([^"\r\n]+)"'
+            rb"\r\nContent-Type: application/jsonl\r\n\r\n"
+        )
+        chunks = request.stream.__aiter__()
+        head = b""
+        match = None
+        while match is None:
+            head += await anext(chunks)
+            assert len(head) <= 65_536 + 16_384
+            match = marker.search(head)
+        filename = match[1].decode("ascii")
+        declared = int(request.headers["content-length"]) - match.end() - len(suffix)
+        assert declared > 0
+        remaining = declared
+        trailer = bytearray()
+        with self.connect() as db:
+            db.execute("INSERT INTO events(method,path) VALUES ('POST','/v1/files')")
+            number = (
+                db.execute(
+                    "SELECT count(*) FROM files WHERE purpose='batch'"
+                ).fetchone()[0]
+                + 1
+            )
+            file_id = f"file-input_{number}"
+            row = db.execute(
+                "INSERT INTO files VALUES (?,?,?,zeroblob(?),?)",
+                (file_id, "batch", filename, declared, declared),
+            ).lastrowid
+            assert row is not None
+            with db.blobopen("files", "body", row) as output:
+
+                def write(chunk: bytes) -> None:
+                    nonlocal remaining
+                    length = min(remaining, len(chunk))
+                    output.write(chunk[:length])
+                    remaining -= length
+                    trailer.extend(chunk[length:])
+                    assert len(trailer) <= len(suffix)
+
+                write(head[match.end() :])
+                async for chunk in chunks:
+                    write(chunk)
+            assert remaining == 0 and trailer == suffix
+        if self.get("lose_upload_ack"):
+            raise OSError("synthetic lost upload acknowledgment")
+        return httpx2.Response(
+            200,
+            json=dict(
+                id=file_id,
+                object="file",
+                filename=filename,
+                purpose="batch",
+                bytes=declared,
+                created_at=1,
+            ),
+        )
+
+    @staticmethod
+    def input_members(db: sqlite3.Connection, file_id: str) -> Generator[str]:
+        row = db.execute("SELECT rowid FROM files WHERE id=?", (file_id,)).fetchone()
+        with db.blobopen("files", "body", row[0], readonly=True) as source:
+            pending = b""
+            for chunk in iter(lambda: source.read(65_536), b""):
+                *lines, pending = (pending + chunk).split(b"\n")
+                for line in lines:
+                    yield json.loads(line)["custom_id"]
+            assert not pending
 
     def request(self, request: Any) -> Any:
         path = request.url.path
@@ -230,57 +323,56 @@ class Service:
             with self.connect() as db:
                 ordinal = db.execute("SELECT count(*) FROM jobs").fetchone()[0] + 1
                 job_id = "batch_" + str(ordinal)
-                rows = (
-                    db.execute(
-                        "SELECT body FROM files WHERE id=?", (values["input_file_id"],)
-                    )
-                    .fetchone()[0]
-                    .splitlines()
-                )
-                output: list[bytes] = []
-                for line in rows:
-                    member = json.loads(line)
-                    text = db.execute(
-                        "SELECT text FROM outputs WHERE member=?",
-                        (member["custom_id"],),
-                    ).fetchone()[0]
-                    output.append(
-                        json.dumps(
-                            {
-                                "id": "batch_req_" + member["custom_id"],
-                                "custom_id": member["custom_id"],
-                                "response": {
-                                    "status_code": 200,
-                                    "request_id": "req_offline",
-                                    "body": envelope(
-                                        "responses"
-                                        if values["endpoint"] == "/v1/responses"
-                                        else "chat.completions",
-                                        text,
-                                    ),
+                members = list(self.input_members(db, values["input_file_id"]))
+
+                def output_rows() -> Generator[bytes]:
+                    for member in reversed(members):
+                        text = db.execute(
+                            "SELECT text FROM outputs WHERE member=?",
+                            (member,),
+                        ).fetchone()[0]
+                        yield (
+                            json.dumps(
+                                {
+                                    "id": "batch_req_" + member,
+                                    "custom_id": member,
+                                    "response": {
+                                        "status_code": 200,
+                                        "request_id": "req_offline",
+                                        "body": envelope(
+                                            "responses"
+                                            if values["endpoint"] == "/v1/responses"
+                                            else "chat.completions",
+                                            text,
+                                        ),
+                                    },
+                                    "error": None,
                                 },
-                                "error": None,
-                            },
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        ).encode()
-                        + b"\n"
-                    )
-                output_data = b"".join(reversed(output))
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ).encode()
+                            + b"\n"
+                        )
+
+                output_bytes = sum(len(record) for record in output_rows())
                 output_id, error_id = (
                     "file-output_" + str(ordinal),
                     "file-error_" + str(ordinal),
                 )
-                db.execute(
-                    "INSERT INTO files VALUES (?,?,?,?,?)",
+                output_row = db.execute(
+                    "INSERT INTO files VALUES (?,?,?,zeroblob(?),?)",
                     (
                         output_id,
                         "batch_output",
                         "output.jsonl",
-                        output_data,
-                        len(output_data),
+                        output_bytes,
+                        output_bytes,
                     ),
-                )
+                ).lastrowid
+                assert output_row is not None
+                with db.blobopen("files", "body", output_row) as result:
+                    for record in output_rows():
+                        result.write(record)
                 db.execute(
                     "INSERT INTO files VALUES (?,?,?,?,?)",
                     (error_id, "batch_output", "error.jsonl", b"", 0),
@@ -341,7 +433,7 @@ class Service:
             file_id = path.split("/")[3]
             with self.connect() as db:
                 row = db.execute(
-                    "SELECT purpose,filename,body,declared FROM files WHERE id=?",
+                    "SELECT purpose,filename,rowid,declared,length(body) FROM files WHERE id=?",
                     (file_id,),
                 ).fetchone()
             if path.endswith("/content"):
@@ -349,15 +441,20 @@ class Service:
                     return httpx2.Response(503, stream=httpx2.ByteStream(b"{}"))
                 assert "range" not in request.headers
                 service = self
-                raw = row[2]
+                file_row = row[2]
+                actual_bytes = row[4]
 
                 class Content(httpx2.AsyncByteStream):
                     async def __aiter__(self) -> AsyncIterator[bytes]:
                         step = service.get("fragment_bytes", 65_536)
-                        for offset in range(0, len(raw), step):
+                        for offset in range(0, actual_bytes, step):
                             await asyncio.sleep(service.get("content_delay", 0))
-                            chunk = raw[offset : offset + step]
                             with service.connect() as db:
+                                with db.blobopen(
+                                    "files", "body", file_row, readonly=True
+                                ) as file:
+                                    file.seek(offset)
+                                    chunk = file.read(step)
                                 db.execute(
                                     "INSERT INTO reads VALUES (?,?)",
                                     (file_id, len(chunk)),
@@ -396,8 +493,18 @@ def install(monkeypatch: Any, service: Any) -> Any:
 
     original = openai_batch.OpenAIBatchAdapter.__init__
 
+    class StreamingTransport(httpx2.MockTransport):
+        async def handle_async_request(self, request: Any) -> Any:
+            if (
+                request.method == "POST"
+                and request.url.path == "/v1/files"
+                and service.get("stream_uploads")
+            ):
+                return await service.stream_upload(request)
+            return await super().handle_async_request(request)
+
     def initialize(self: Any, *args: Any, **kwargs: Any) -> None:
-        kwargs["http_transport"] = httpx2.MockTransport(service.request)
+        kwargs["http_transport"] = StreamingTransport(service.request)
         original(self, *args, **kwargs)
 
     def forbidden(*args: Any, **kwargs: Any) -> Any:
@@ -590,6 +697,88 @@ def create(root: Path) -> None:
         Service(directory / "service.sqlite")
 
 
+def measure_cli_resources(root: Path, command: list[str]) -> Callable[[], None]:
+    """Opt-in per-process timing and sampled temporary storage for synthetic CLI tests."""
+    import stat
+
+    if os.environ.get("JUDGMENTLLM_TEST_OPENAI_RESOURCE") != "1":
+        return lambda: None
+    started = perf_counter()
+    finished = Event()
+    peak_staging = 0
+    directory = root.resolve()
+
+    def sample() -> None:
+        nonlocal peak_staging
+        sizes: dict[tuple[int, int], int] = {}
+
+        def measure(path: Path) -> None:
+            try:
+                status = path.stat()
+            except OSError:
+                return
+            if stat.S_ISREG(status.st_mode):
+                sizes[status.st_dev, status.st_ino] = status.st_size
+
+        for pattern in ("judgmentllm-*", "store/runs/*/.batch-export-*"):
+            for temporary in directory.glob(pattern):
+                for path in temporary.rglob("*"):
+                    measure(path)
+        # Linux may create anonymous TemporaryFiles for prepared SDK uploads.
+        # Count open deleted files in this disposable run, with no double count
+        # for an inode already found in a named staging directory.
+        descriptors = Path("/proc/self/fd")
+        if descriptors.is_dir():
+            for path in descriptors.iterdir():
+                try:
+                    target = os.readlink(path)
+                except OSError:
+                    continue
+                if target.startswith(str(directory) + os.sep) and (
+                    target.endswith(" (deleted)")
+                    or Path(target).name.startswith(".pending-")
+                ):
+                    measure(path)
+        peak_staging = max(peak_staging, sum(sizes.values()))
+
+    def monitor() -> None:
+        while not finished.wait(0.5):
+            sample()
+
+    thread = Thread(target=monitor, daemon=True)
+    thread.start()
+
+    def record() -> None:
+        if finished.is_set():
+            return
+        finished.set()
+        thread.join()
+        sample()
+        try:
+            import resource
+        except ImportError:
+            rss_bytes = None
+        else:
+            maximum = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            rss_bytes = maximum if sys.platform == "darwin" else maximum * 1024
+        with (directory / "fixture-resources.jsonl").open("a", encoding="utf-8") as log:
+            log.write(
+                json.dumps(
+                    {
+                        "command": command,
+                        "cut": os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT", ""),
+                        "wall_seconds": round(perf_counter() - started, 3),
+                        "peak_rss_bytes": rss_bytes,
+                        "peak_sampled_staging_bytes": peak_staging,
+                    }
+                )
+                + "\n"
+            )
+
+    atexit.register(record)
+    return record
+
+
 def main() -> None:
     command, path, *arguments = sys.argv[1:]
     root = Path(path)
@@ -603,6 +792,7 @@ def main() -> None:
         )
     elif command == "cli":
         console, *options = arguments
+        record_resources = measure_cli_resources(root, options[:2])
         service = Service(root / "service.sqlite")
 
         # This dedicated child never forwards ambient auth to the SDK.
@@ -825,6 +1015,11 @@ def main() -> None:
                     if (
                         stage == cut
                         or (
+                            stage == "after_openai_batch_cursor"
+                            and cut.startswith("expanded_collection_prefix:")
+                            and session.budget.result_rows + 1 == int(cut.split(":")[1])
+                        )
+                        or (
                             cut == "create_receipt"
                             and stage == "after_batch_operation_receipt"
                             and ("POST", "/v1/batches") in service.events()
@@ -839,6 +1034,7 @@ def main() -> None:
                             == (2 if cut == "create-receipt" else 1)
                         )
                     ):
+                        record_resources()
                         os._exit(77)
                     checkpoint(session, stage, identity)
 
@@ -850,11 +1046,50 @@ def main() -> None:
                 stack.enter_context(
                     patch.object(openai_batch, "_resolve_credentials", lookup)
                 )
-                if service.get("original_wave_members") is not None:
-                    from judgmentllm import openai_batch_transport
-                    from judgmentllm.batch_models import OpenAIOrdinaryPartitionV1
-                    from judgmentllm.execution import _openai_original_waves
+                from judgmentllm import openai_batch_transport
+                from judgmentllm.batch_models import (
+                    OPENAI_ORDINARY_MAX_INPUT_BYTES,
+                    OPENAI_ORDINARY_MAX_REQUESTS,
+                    OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+                    OpenAIOrdinaryPartitionV1,
+                )
+                from judgmentllm.execution import _openai_original_waves
 
+                stack.enter_context(
+                    patch.object(_openai_original_waves, "_resolve_credentials", lookup)
+                )
+                if service.get("legacy_original_envelope"):
+                    modern_jobs = openai_batch_transport._ordinary_job_partition  # pyright: ignore[reportPrivateUsage]
+
+                    def legacy_jobs(
+                        model: str, options: Any
+                    ) -> OpenAIOrdinaryPartitionV1:
+                        modern = modern_jobs(model, options)
+                        requests = min(
+                            modern.max_requests, OPENAI_ORDINARY_MAX_REQUESTS
+                        )
+                        return OpenAIOrdinaryPartitionV1(
+                            envelope_version=2,
+                            max_requests=requests,
+                            max_input_bytes=min(
+                                modern.max_input_bytes, OPENAI_ORDINARY_MAX_INPUT_BYTES
+                            ),
+                            max_result_source_bytes=requests
+                            * OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+                            queue_input_tokens=modern.queue_input_tokens,
+                            utilization_percent=modern.utilization_percent,
+                            queue_source=modern.queue_source,
+                        )
+
+                    stack.enter_context(
+                        patch.object(
+                            openai_batch_transport,
+                            "_ordinary_job_partition",
+                            legacy_jobs,
+                        )
+                    )
+
+                if service.get("original_wave_members") is not None:
                     ordinary_partition = openai_batch_transport.ordinary_partition
 
                     def reduced_partition(spec: Any) -> Any:
@@ -871,11 +1106,6 @@ def main() -> None:
                             openai_batch_transport,
                             "ordinary_partition",
                             reduced_partition,
-                        )
-                    )
-                    stack.enter_context(
-                        patch.object(
-                            _openai_original_waves, "_resolve_credentials", lookup
                         )
                     )
                 stack.enter_context(

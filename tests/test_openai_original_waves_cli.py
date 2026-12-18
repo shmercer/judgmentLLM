@@ -10,6 +10,7 @@ import subprocess
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -60,6 +61,11 @@ def prepare(
     job_options: tuple[str, ...] = (),
     expected_jobs: int | None = None,
     reduced_jobs: bool = True,
+    legacy_envelope: bool = True,
+    traits: int = 2,
+    timeout_seconds: float = 35,
+    explanation_sample: str | None = None,
+    stream_uploads: bool = False,
 ):
     if comparative:
         config = study_config(MODELS[0])
@@ -96,24 +102,31 @@ def prepare(
         ]
     else:
         config = specification(
-            root, responses=requests, traits=2, explanations=bool(explanations)
+            root, responses=requests, traits=traits, explanations=bool(explanations)
         ).model_dump(mode="json")
         config["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
         config["generation"] = {"max_output_tokens": 32_768 if explanations else 1024}
         if input_padding:
             source = Path(config["input"]["path"])
-            items = [json.loads(line) for line in source.read_text().splitlines()]
-            for item in items:
-                item["text"] += "é" * input_padding
-            source.write_text(
-                "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items),
-                encoding="utf-8",
-            )
+            padded = source.with_suffix(".padded.jsonl")
+            with (
+                source.open(encoding="utf-8") as incoming,
+                padded.open("w", encoding="utf-8") as outgoing,
+            ):
+                for line in incoming:
+                    item = json.loads(line)
+                    item["text"] += "é" * input_padding
+                    outgoing.write(json.dumps(item, ensure_ascii=False) + "\n")
+            padded.replace(source)
     path = root / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     store = root / "store"
     selection = ("--run", "001", "--store", str(store))
     service = Service(root / "service.sqlite")
+    if stream_uploads:
+        service.set("stream_uploads", True)
+    if legacy_envelope:
+        service.set("legacy_original_envelope", True)
     if reduced_jobs:
         service.set("original_wave_members", 2)
     prepared = cli(
@@ -126,10 +139,16 @@ def prepare(
         *job_options,
         study=True,
         key="",
+        timeout_seconds=timeout_seconds,
     )
     assert service.events() == []
     assert prepared["batch"]["jobs"] == (expected_jobs or (requests + 1) // 2)
-    service.configure(store, load_run_spec(path), padding=explanations)
+    service.configure(
+        store,
+        load_run_spec(path),
+        padding=explanations,
+        explanation_sample=explanation_sample,
+    )
     return selection, service, prepared
 
 
@@ -617,8 +636,16 @@ def test_lost_create_ack_keeps_capacity_held_without_replay(tmp_path: Path) -> N
     assert posts(service) == POSTS * 2
 
 
-def test_restart_after_upload_receipt_uses_same_file(tmp_path: Path) -> None:
-    selection, service, _ = prepare(tmp_path)
+@pytest.mark.parametrize("legacy_envelope", [True, False])
+def test_restart_after_upload_receipt_uses_same_file(
+    tmp_path: Path, legacy_envelope: bool
+) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        reduced_jobs=legacy_envelope,
+        legacy_envelope=legacy_envelope,
+        job_options=() if legacy_envelope else ("--max-job-requests", "2"),
+    )
     invoke = partial(cli, tmp_path, "batch", study=True)
     invoke("submit", *selection, cut="after_batch_operation_receipt", exit_code=77)
     assert posts(service) == POSTS[:1]
@@ -1314,6 +1341,70 @@ def test_installed_upload_above_old_input_limit(tmp_path: Path) -> None:
     assert ("GET", "/v1/files/file-error_1/content") in service.events()
     assert final["original_jobs"] == submitted["original_jobs"]
     assert posts(service) == POSTS
+
+
+@pytest.mark.resource
+@pytest.mark.parametrize(
+    ("limit_mib", "requests", "quota"),
+    [(32, 36, "100_000_000"), (128, 140, "400_000_000")],
+)
+def test_installed_study_batch_encoded_input_boundary(
+    tmp_path: Path, limit_mib: int, requests: int, quota: str
+) -> None:
+    limit = limit_mib * 1024**2
+    override = ("--max-job-input-bytes", str(limit)) if limit_mib == 128 else ()
+    selection, service, prepared = prepare(
+        tmp_path,
+        requests=requests,
+        input_padding=490_000,
+        job_options=("--queue-input-tokens", quota, *override),
+        expected_jobs=2,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        stream_uploads=True,
+        timeout_seconds=240,
+    )
+    first, second = prepared["original_jobs"]
+    assert first["split_reason"] == "input_bytes"
+    assert limit - 1024**2 < first["input_bytes"] <= limit
+    assert first["input_bytes"] + second["input_bytes"] > limit
+    assert first["members"] + second["members"] == requests
+
+    final = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *selection,
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "180",
+        study=True,
+        timeout_seconds=210,
+    )
+    assert final["batch"]["accepted_jobs"] == 2
+    assert final["batch"]["missing_members"] == 0
+    assert posts(service) == POSTS * 2
+    with ReadOnlyRepository(tmp_path / "store") as repository, service.connect() as db:
+        for index, job in enumerate((first, second), 1):
+            source = repository.connection.execute(
+                "SELECT json_extract(record_json,'$.input.sha256') FROM batch_preparations "
+                "WHERE run_id='001' AND shard_id=?",
+                (job["shard_id"],),
+            ).fetchone()[0]
+            rowid, declared = db.execute(
+                "SELECT rowid,declared FROM files WHERE id=?", (f"file-input_{index}",)
+            ).fetchone()
+            with db.blobopen("files", "body", rowid, readonly=True) as wire:
+                assert sha256_stream(wire) == source
+            assert declared == job["input_bytes"]
+
+
+def sha256_stream(stream: sqlite3.Blob) -> str:
+    digest = sha256()
+    for chunk in iter(lambda: stream.read(65_536), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 def test_new_original_result_file_cannot_exceed_its_physical_row_count(

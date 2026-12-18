@@ -20,6 +20,7 @@ from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
 from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
+    OPENAI_ORDINARY_RESULT_RECORD_BYTES,
     AnthropicBatchContextV1,
     AnthropicBatchCreateProofV1,
     BatchControlOptionsV1,
@@ -31,6 +32,8 @@ from judgmentllm.batch_models import (
     GeminiBatchExecutionContextV1,
     OpenAIBatchCreateProofV1,
     OpenAIJobOptionsV1,
+    OpenAIStudyCapacityV1,
+    padded_input_tokens,
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryStatusV1
@@ -77,7 +80,7 @@ from judgmentllm.lifecycle import (
 )
 from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySelection
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
-from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.models import IntegrityError, NotFoundError
 from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import (
@@ -402,14 +405,44 @@ def _prepare_batch(
 
 
 def get_batch_status(
-    run_id: str | Path, *, store: str | Path | None = None
+    run_id: str | Path, *, store: str | Path | None = None, original_job_offset: int = 0
 ) -> BatchRunStatusV1:
     """Read status and its verified manifest seal from one local snapshot."""
     with _errors():
         identifier, root = resolve_run_for_inspection(
             run_id, store, allow_v12_posix_read=True
         )
-    return _batch_status(identifier, root, allow_v12_posix_read=True)
+    return _batch_status(
+        identifier,
+        root,
+        allow_v12_posix_read=True,
+        original_job_offset=original_job_offset,
+    )
+
+
+def _openai_study_retry_selection_limit(  # pyright: ignore[reportUnusedFunction]
+    run_id: str | Path, store: str | Path | None
+) -> int:
+    """Extend the portable selector only for a sealed study capacity run."""
+    try:
+        identifier, root = resolve_run_for_inspection(
+            run_id, store, allow_v12_posix_read=True
+        )
+        with ReadOnlyRepository(root) as repository:
+            manifest = _load_manifest(repository, identifier, unsealed=False)
+    except (NotFoundError, FileNotFoundError):
+        return 0
+    except LifecycleError as error:
+        if error.category == "not_found":
+            return 0
+        raise
+    if (
+        isinstance(manifest, ExecutableRunManifestV13)
+        and manifest.ordinary_partition is not None
+        and manifest.ordinary_partition.envelope_version == 3
+    ):
+        return manifest.batch_member_count
+    return 0
 
 
 def get_batch_create_proof(
@@ -639,6 +672,7 @@ def _batch_status(
     *,
     allow_v12_posix_read: bool = False,
     preserve_files: bool = False,
+    original_job_offset: int = 0,
 ) -> BatchRunStatusV1:
     with (
         _errors(identifier, root),
@@ -671,14 +705,53 @@ def _batch_status(
             )
             collection = None
             original = None
+            openai_capacity = None
             if isinstance(manifest, ExecutableRunManifestV13):
                 if manifest.ordinary_partition is not None:
                     from judgmentllm.execution._openai_original_waves import (
+                        STUDY_STATUS_PAGE_SIZE,
                         original_jobs,
                     )
 
+                    partition = manifest.ordinary_partition
+                    if partition.envelope_version == 3:
+                        assert (
+                            partition.requested is not None
+                            and partition.queue_source is not None
+                        )
+                        assert partition.queue_budget is not None
+                        assert (
+                            partition.queue_input_tokens is not None
+                            and partition.utilization_percent is not None
+                        )
+                        next_offset = original_job_offset + STUDY_STATUS_PAGE_SIZE
+                        openai_capacity = OpenAIStudyCapacityV1(
+                            requested_requests=partition.requested.max_requests,
+                            requested_input_bytes=partition.requested.max_input_bytes,
+                            max_requests=partition.max_requests,
+                            max_input_bytes=partition.max_input_bytes,
+                            queue_source=partition.queue_source,
+                            queue_input_tokens=partition.queue_input_tokens,
+                            queue_utilization_percent=partition.utilization_percent,
+                            queue_budget=partition.queue_budget,
+                            request_ceiling_at_token_floor=min(
+                                partition.max_requests,
+                                partition.queue_budget // padded_input_tokens(0),
+                            ),
+                            result_record_bytes=OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+                            max_result_source_bytes=partition.source_bytes,
+                            original_job_count=manifest.batch_shard_count,
+                            next_job_ordinal=next_offset
+                            if next_offset < manifest.batch_shard_count
+                            else None,
+                        )
                     assert run.manifest_sha256 is not None
-                    original = original_jobs(repository, manifest, run.manifest_sha256)
+                    original = original_jobs(
+                        repository,
+                        manifest,
+                        run.manifest_sha256,
+                        offset=original_job_offset,
+                    )
 
                 from judgmentllm.execution.openai_batch import collection_summary
 
@@ -706,12 +779,19 @@ def _batch_status(
                     identifier,
                     file_version=manifest.gemini_file_version,
                 )
+            if original_job_offset < 0 or (
+                original_job_offset and openai_capacity is None
+            ):
+                raise ValueError(
+                    "Original job offset requires a nonnegative study Batch offset"
+                )
         finally:
             repository.connection.execute("ROLLBACK")
         directory = repository.run_directory(identifier)
         return BatchRunStatusV1(
             collection=collection,
             original_jobs=original,
+            openai_capacity=openai_capacity,
             run_id=identifier,
             run_status=run.state,
             source_manifest_sha256=run.manifest_sha256,
@@ -2487,9 +2567,12 @@ async def _retry_openai_batch_pass(
         ordinary_direct_scope,
     )
     from judgmentllm.execution._openai_batch_retry_dispatch import (
+        RegisteredRetryPreparation,
         dispatch_retry,
+        matches_retry_command,
         read_plan,
         retry_jobs,
+        retry_shard_ids,
         retry_status_snapshot,
         wait_retry_pass,
     )
@@ -2541,22 +2624,30 @@ async def _retry_openai_batch_pass(
             raise IntegrityError("OpenAI Batch retry source manifest changed")
         outcome: Literal["ok", "partial", "error"] = "partial"
         waiting_jobs = ()
+        partition = manifest.ordinary_partition
+        expanded = partition is not None and partition.envelope_version >= 3
+        registering = False
         try:
             require_capacity = None
             plan = None
             if scheduled is not None:
                 plan = read_plan(session.repository, identifier, command.retry_id)
-                if plan is None or len(retry_jobs(plan)) < 2:
+                if not expanded and (plan is None or len(retry_jobs(plan)) < 2):
                     raise LifecycleError(
                         "validation",
                         "Retry wait requires a registered multi-job retry selection",
                     )
-                if plan.command != command:
+                if plan is not None and not matches_retry_command(plan, command):
                     raise LifecycleError(
                         "validation",
                         "OpenAI Batch retry ID is bound to a different selection",
                     )
-                waiting_jobs = retry_jobs(plan)
+                waiting_jobs = retry_jobs(plan) if plan is not None else ()
+            registering = expanded and (
+                plan is None
+                or isinstance(plan, RegisteredRetryPreparation)
+                and not plan.complete
+            )
             if manifest.ordinary_partition is not None:
                 require_capacity = prepare_wave_retry(
                     session, command.retry_id, waiting_jobs=waiting_jobs
@@ -2583,6 +2674,27 @@ async def _retry_openai_batch_pass(
                     session, command, scratch, require_capacity=require_capacity
                 )
                 outcome = "ok"
+            elif registering:
+                assert require_capacity is not None
+                # Retry registration includes named-cut verification and a
+                # final atomic projection for each prepared job. It uses the
+                # authorized overall wait when no shorter pass was specified.
+                # Provider calls always run in a separate, normally bounded pass.
+                previous_deadline = budget.deadline
+                if "deadline_seconds" not in options.model_fields_set:
+                    budget.deadline = scheduled.deadline
+                try:
+                    plan = await dispatch_retry(
+                        session,
+                        command,
+                        scratch,
+                        require_capacity=require_capacity,
+                        preparing_only=True,
+                    )
+                finally:
+                    budget.deadline = previous_deadline
+                scheduled.scope = CollectWaitScope(session.manifest_sha256, {})
+                scheduled.pending = scheduled.local_progress = True
             else:
                 assert plan is not None and require_capacity is not None
                 outcome = await wait_retry_pass(
@@ -2599,7 +2711,9 @@ async def _retry_openai_batch_pass(
             if budget.external_cancelled():
                 raise asyncio.CancelledError from None
             if scheduled is not None:
-                scheduled.interrupted = True
+                scheduled.interrupted = not (
+                    expanded and registering and scheduled.local_progress
+                )
                 outcome = "partial"
             plan = read_plan(session.repository, identifier, command.retry_id)
             if plan is None:
@@ -2607,13 +2721,19 @@ async def _retry_openai_batch_pass(
                     "partial_completion",
                     "OpenAI Batch retry ended before authorization",
                 ) from None
+            if (
+                scheduled is not None
+                and not scheduled.interrupted
+                and scheduled.scope is None
+            ):
+                scheduled.scope = CollectWaitScope(session.manifest_sha256, {})
         finally:
             await budget.close_reader(adapter)
         # An admitted operation can commit its receipt before the deadline
         # prevents its await from returning. Report from the owned journal.
         counts, receipts = retry_status_snapshot(session, plan)
         create = receipts[-1] if receipts else None
-        jobs = retry_jobs(plan)
+        shard_ids = retry_shard_ids(plan)
         status = _batch_status(identifier, root)
         if scheduled is not None:
             if status.outcome == "error" or status.batch.conflicts:
@@ -2646,10 +2766,8 @@ async def _retry_openai_batch_pass(
                 "retry_id": plan.retry_id,
                 "bundle_id": plan.command.bundle_id,
                 "audit_manifest_sha256": plan.audit_manifest_sha256,
-                "retry_shard_id": jobs[0].shard.shard_id,
-                "retry_shard_ids": tuple(job.shard.shard_id for job in jobs)
-                if len(jobs) > 1
-                else (),
+                "retry_shard_id": shard_ids[0],
+                "retry_shard_ids": shard_ids if len(shard_ids) > 1 else (),
                 **counts,
             }
         )

@@ -86,6 +86,7 @@ def cli(
     error_category: str | None = None,
     error_message: str | None = None,
     full_envelope: bool = False,
+    timeout_seconds: float = 35,
 ) -> dict[str, Any]:
     wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
     python = wheel or sys.executable
@@ -105,6 +106,8 @@ def cli(
         PYTHONUTF8="1",
         PYTHONDONTWRITEBYTECODE="1",
     )
+    if os.environ.get("JUDGMENTLLM_TEST_OPENAI_RESOURCE") == "1":
+        environment["JUDGMENTLLM_TEST_OPENAI_RESOURCE"] = "1"
     if study:
         environment.update(
             JUDGMENTLLM_TEST_OPENAI_STUDY="1",
@@ -131,7 +134,7 @@ def cli(
         stdin=subprocess.DEVNULL,
         encoding="utf-8",
         capture_output=True,
-        timeout=35,
+        timeout=timeout_seconds,
     )
     assert not (directory / "forbidden-io").exists()
     assert process.returncode == exit_code, (process.stdout, process.stderr)

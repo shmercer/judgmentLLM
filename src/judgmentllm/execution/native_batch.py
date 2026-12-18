@@ -81,6 +81,8 @@ from judgmentllm.preparation.session import PreparedRun, RequestDependency
 from judgmentllm.providers.batch_protocol import (
     BatchAdapter,
     BatchEvidenceWithheld,
+    BatchUpload,
+    FileUploadBatchAdapter,
     NativeBatchAdapter,
     result_index_scope,
 )
@@ -824,7 +826,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         self,
         shard: BatchShardV1,
         kind: str,
-        payload: bytes,
+        payload: bytes | BatchUpload,
         remote_id: str | None = None,
     ) -> BatchOperationReceiptV1 | None:
         if (self.block_mutations and kind != "cancel") or (
@@ -862,17 +864,29 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 bytes_digest(canonical_bytes(receipt)),
                 prior.sequence + 1,
             )
+        if isinstance(payload, BatchUpload) and (
+            kind != "upload"
+            or self.manifest.capture != "full"
+            or payload.identity != shard.input
+        ):
+            raise IntegrityError("verified Batch payload differs from its upload")
         intent = self.register_intent(
             shard, kind, payload, remote_id, logical, sequence, predecessor
         )
         instance = intent.instance_id
 
         async def invoke_and_record() -> BatchOperationReceiptV1:
-            raw = await self.adapter.invoke(
-                intent,
-                self.budget.payload(payload),
-                lambda: self.forward_guard(intent),
-            )
+            def guard() -> None:
+                self.forward_guard(intent)
+
+            if isinstance(payload, BatchUpload):
+                if not isinstance(self.adapter, FileUploadBatchAdapter):
+                    raise IntegrityError("Batch adapter cannot send a verified upload")
+                raw = await self.adapter.invoke_file_upload(intent, payload, guard)
+            else:
+                raw = await self.adapter.invoke(
+                    intent, self.budget.payload(payload), guard
+                )
             self.checkpoint("after_batch_forward", instance)
             receipt = self.adapter.decode_receipt(raw, intent)
             self.accept_receipt(intent, receipt)
@@ -891,7 +905,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         self,
         shard: BatchShardV1,
         kind: str,
-        payload: bytes,
+        payload: bytes | BatchUpload,
         remote_id: str | None,
         logical: str,
         sequence: int,
@@ -907,20 +921,25 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             kind=kind,  # type: ignore[arg-type]
             service_id=self.adapter.identity,
             manifest_sha256=self.manifest_sha256,
-            payload_sha256=bytes_digest(payload),
+            payload_sha256=(
+                payload.identity.sha256
+                if isinstance(payload, BatchUpload)
+                else bytes_digest(payload)
+            ),
             owner_token=self.token,
             remote_id=remote_id,
             predecessor_sha256=predecessor,
         )
         # Only SQL registration makes this immutable artifact a sender journal.
         artifact = put(self.repository, self.run_id, intent)
-        body = (
-            self.store.put(payload, "application/json")
-            if self.manifest.capture == "full"
-            else self.store.hash_only(
+        if isinstance(payload, BatchUpload):
+            body = payload.identity
+        elif self.manifest.capture == "full":
+            body = self.store.put(payload, "application/json")
+        else:
+            body = self.store.hash_only(
                 intent.payload_sha256, len(payload), "application/json"
             )
-        )
         with self.repository.execution_transaction(self.run_id, self.token):
             register(self.repository, self.run_id, artifact)
             register(self.repository, self.run_id, body)
@@ -997,6 +1016,11 @@ class BatchSession(AbstractContextManager["BatchSession"]):
 
     async def submit_shard(
         self, shard: BatchShardV1, payload: bytes
+    ) -> BatchOperationReceiptV1 | None:
+        return await self.submit_payload(shard, payload)
+
+    async def submit_payload(
+        self, shard: BatchShardV1, payload: bytes | BatchUpload
     ) -> BatchOperationReceiptV1 | None:
         uploaded = await self.mutate(shard, "upload", payload)
         if uploaded is None or uploaded.outcome != "accepted":

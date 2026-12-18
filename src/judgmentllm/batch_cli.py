@@ -1,6 +1,8 @@
 """Thin native-batch commands; all orchestration lives in public Python services."""
 
+import os
 import re
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -34,6 +36,7 @@ from judgmentllm.native_batch import (
     _approve_gemini_keyring_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_openai_study_submit,  # pyright: ignore[reportPrivateUsage]
     _is_anthropic_retry,  # pyright: ignore[reportPrivateUsage]
+    _openai_study_retry_selection_limit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
     export_batch_crosswalk,
@@ -54,41 +57,79 @@ from judgmentllm.native_batch import (
 from judgmentllm.persistence.artifacts import open_regular_file
 from judgmentllm.persistence.models import ArtifactIntegrityError
 
-# Retry supports up to 32 original jobs of 512 requests each.
+# Historical selectors keep the 32-by-512 ceiling.
 _RETRY_SELECTION_MAX_UIDS = 16_384
-_RETRY_SELECTION_MAX_BYTES = _RETRY_SELECTION_MAX_UIDS * (len(b"request-") + 64 + 2)
+_RETRY_UID_LINE_BYTES = len(b"request-") + 64 + 2
 _REQUEST_UID = re.compile(rb"request-[0-9a-f]{64}")
 
 
-def _read_retry_request_uids(path: Path) -> list[str]:
+def _read_retry_request_uids(path: Path, study_limit: Callable[[], int]) -> list[str]:
+    requested: list[str] = []
+    seen: set[str] = set()
+    count_limit = _RETRY_SELECTION_MAX_UIDS
+    checked_study_limit = False
     try:
         with open_regular_file(path) as stream:
-            raw = stream.read(_RETRY_SELECTION_MAX_BYTES + 1)
+            size = os.fstat(stream.fileno()).st_size
+            if size > count_limit * _RETRY_UID_LINE_BYTES:
+                count_limit = max(count_limit, study_limit())
+                checked_study_limit = True
+            byte_limit = count_limit * _RETRY_UID_LINE_BYTES
+            if size > byte_limit:
+                raise LifecycleError(
+                    "validation", f"--request-uid-file exceeds {byte_limit} bytes"
+                )
+            remaining = size
+            while remaining:
+                line = stream.readline(min(remaining, _RETRY_UID_LINE_BYTES + 1))
+                if not line:
+                    raise LifecycleError(
+                        "validation", "--request-uid-file changed while reading"
+                    )
+                remaining -= len(line)
+                if len(requested) == count_limit:
+                    if not checked_study_limit:
+                        count_limit = max(count_limit, study_limit())
+                        checked_study_limit = True
+                    if len(requested) == count_limit:
+                        raise LifecycleError(
+                            "validation",
+                            f"--request-uid-file accepts at most {count_limit} request UIDs",
+                        )
+                uid = (
+                    line.removesuffix(b"\r\n")
+                    if line.endswith(b"\r\n")
+                    else line.removesuffix(b"\n")
+                )
+                if (remaining and not line.endswith(b"\n")) or _REQUEST_UID.fullmatch(
+                    uid
+                ) is None:
+                    raise LifecycleError(
+                        "validation",
+                        "--request-uid-file requires one original request UID per line",
+                    )
+                value = uid.decode("ascii")
+                if value in seen:
+                    raise LifecycleError(
+                        "validation",
+                        "--request-uid-file contains duplicate request UIDs",
+                    )
+                seen.add(value)
+                requested.append(value)
+            if stream.read(1):
+                raise LifecycleError(
+                    "validation", "--request-uid-file changed while reading"
+                )
     except (OSError, ArtifactIntegrityError):
         raise LifecycleError(
             "validation", "--request-uid-file requires a readable regular file"
         ) from None
-    if len(raw) > _RETRY_SELECTION_MAX_BYTES:
-        raise LifecycleError(
-            "validation",
-            f"--request-uid-file exceeds {_RETRY_SELECTION_MAX_BYTES} bytes",
-        )
-    lines = raw.replace(b"\r\n", b"\n").removesuffix(b"\n").split(b"\n")
-    if len(lines) > _RETRY_SELECTION_MAX_UIDS:
-        raise LifecycleError(
-            "validation",
-            f"--request-uid-file accepts at most {_RETRY_SELECTION_MAX_UIDS} request UIDs",
-        )
-    if any(_REQUEST_UID.fullmatch(line) is None for line in lines):
+    if not requested:
         raise LifecycleError(
             "validation",
             "--request-uid-file requires one original request UID per line",
         )
-    if len(set(lines)) != len(lines):
-        raise LifecycleError(
-            "validation", "--request-uid-file contains duplicate request UIDs"
-        )
-    return [line.decode("ascii") for line in lines]
+    return requested
 
 
 class _SubmitApproval(StrictModel):
@@ -196,7 +237,10 @@ def register_commands(app: typer.Typer) -> None:
                     "validation",
                     "Provide --request-uid-file once and without --request-uid",
                 )
-            return _read_retry_request_uids(request_uid_file[0])
+            return _read_retry_request_uids(
+                request_uid_file[0],
+                lambda: _openai_study_retry_selection_limit(run, store),
+            )
 
         if inspect:
             if (
@@ -632,6 +676,10 @@ def register_commands(app: typer.Typer) -> None:
         config: Annotated[Path | None, typer.Option("--config")] = None,
         use_frozen_snapshot: Annotated[bool, typer.Option()] = False,
         refresh: Annotated[bool, typer.Option()] = False,
+        original_job_offset: Annotated[
+            int | None,
+            typer.Option(min=0, help="Page local study Batch original jobs."),
+        ] = None,
         mock_ledger: Annotated[Path | None, typer.Option()] = None,
         mock_fixture: Annotated[Path | None, typer.Option()] = None,
         mock_no_reconciliation: Annotated[bool, typer.Option()] = False,
@@ -772,6 +820,10 @@ def register_commands(app: typer.Typer) -> None:
         name = ctx.command.name
 
         def retry_selection() -> RetrySelection | None:
+            if original_job_offset is not None and (name != "status" or refresh):
+                raise LifecycleError(
+                    "validation", "--original-job-offset requires local batch status"
+                )
             if original_only and name not in ("collect", "resume"):
                 raise LifecycleError(
                     "validation", "--original-only requires batch collect or resume"
@@ -870,7 +922,9 @@ def register_commands(app: typer.Typer) -> None:
                         "validation",
                         "Gemini Developer Batch status requires --refresh when given a seal",
                     )
-                result = get_batch_status(run, store=store)
+                result = get_batch_status(
+                    run, store=store, original_job_offset=original_job_offset or 0
+                )
                 if _mock_supplied(ctx):
                     from judgmentllm.lifecycle import get_run
 

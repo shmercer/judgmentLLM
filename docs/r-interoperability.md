@@ -1156,6 +1156,33 @@ companions use the existing contracts. Treat exit 3 as recoverable/incomplete
 and read current state with local `batch status`. The existing `--wait`
 continues to collect accepted jobs only.
 
+For the expanded ordinary Responses envelope, require
+`openai-responses-study-batch-capacity-v1` from the same installed executable
+used for prepare, submit, collect, retry and offline export. Pin a build that
+has passed the package's installed workflow checks. Pass optional
+`--max-job-requests`, `--max-job-input-bytes`, `--queue-input-tokens` and
+`--queue-utilization-percent` at preparation. When a user requests a long
+collect-only operation, pass `--wait --wait-seconds` and allow the subprocess
+deadline to cover that operation and its cleanup. Use `--advance-waves`
+only with intent to submit eligible original jobs.
+
+Read `data.openai_capacity` for the effective job envelope and quota source.
+The `original_jobs` page reports submitted and locally recorded member evidence.
+For another page use the returned `next_job_ordinal` with
+`batch status --original-job-offset`. Consume the named audit for the full
+scientific cut. Keep the original run, store, named bundle and retry ID in
+the R handle. A V3 retry can register and advance under `--wait-seconds`;
+keep the same request UID set across invocations. Portable selections can
+span more than one original job and exceed the old 16,384-UID file limit on
+these seals. Preserve the historical backend compatibility entries and use
+the existing contracts when the new capability is absent.
+
+Verify installed rubricLLM grouped scores and explanations, per-assessment
+coverage, and the original and cumulative named cuts. Verify installed
+pairwiseLLM fixed judgments, original/presented order and repeated occurrences,
+and the same two cut types. Both packages must reconcile usage by physical
+observation, preserve attempt lineage, and reopen saved cuts without a
+credential. These are downstream adoption checks for the selected backend build.
 
 For a saved V2 audit, invoke `results provenance --bundle-id BUNDLE_ID --json`
 with the original run and store, then use the returned manifest after a

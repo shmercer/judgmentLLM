@@ -3,9 +3,11 @@
 import json
 import shutil
 import subprocess
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from types import SimpleNamespace
+from typing import Any, Literal, cast
 
 import pytest
 from openai_batch_fixture import Service
@@ -79,6 +81,258 @@ def assert_followup_upload(service: Service, parents: list[dict[str, Any]]) -> N
         source = original[parent["preparation"]["member_key"]]
         assert sent["custom_id"] != source["custom_id"]
         assert sent == {**source, "custom_id": sent["custom_id"]}
+
+
+def test_study_retry_resumes_staged_selection_and_advances_partitioned_jobs(
+    tmp_path: Path,
+) -> None:
+    from test_openai_original_waves_cli import expire_wave, named_audit
+    from test_openai_original_waves_cli import prepare as prepare_waves
+
+    saved, service, _ = prepare_waves(
+        tmp_path,
+        requests=4,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        stream_uploads=True,
+        job_options=("--max-job-requests", "2"),
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    service.set("initial_status", "expired")
+    invoke("submit", *saved, exit_code=3)
+    failed = expire_wave(service, 1, count=2)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("resume", *saved, exit_code=3)
+    failed += expire_wave(service, 2, count=2)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("collect", *saved, "--wait")
+    original = named_audit(tmp_path, saved)
+    bundle = original["manifest"]["bundle_id"]
+    parents = [
+        row["preparation"] for row in records(companion(original, "members.jsonl"))
+    ]
+    assert {member["member_key"] for member in parents} == set(failed)
+    with service.connect() as db:
+        for parent in parents:
+            uid = parent["request_uid"]
+            child = semantic_digest(
+                "batch-member-key-v1", ["001", uid, stable_id("attempt", "001", uid, 2)]
+            )
+            db.execute(
+                "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+                (child, parent["member_key"]),
+            )
+    service.set("initial_status", "completed")
+    selector = tmp_path / "selected.txt"
+    selector.write_text("".join(member["request_uid"] + "\n" for member in parents[:3]))
+    command = ("retry", *saved, "--bundle-id", bundle, "--retry-id", "study-retry")
+    selected = (*command, "--request-uid-file", str(selector))
+    wait = ("--wait-seconds", "20")
+    invoke(*selected, *wait, cut="after_openai_retry_prepared_page", exit_code=77)
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 2
+    with ReadOnlyRepository(Path(saved[-1])) as repository:
+        assert repository.summary("001").attempts == 6
+    traffic = service.events()
+    assert (
+        cli(tmp_path, "results", "provenance", *saved, "--bundle-id", bundle)
+        == original
+    )
+    assert service.events() == traffic
+    invoke(*command, *wait, exit_code=2, error_category="validation")
+    result = invoke(*selected, *wait)
+    assert result["selected_requests"] == result["retried_requests"] == 3
+    assert result["successful_requests"] == 3
+    assert len(result["retry_shard_ids"]) == 2
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 4
+    combined = named_audit(tmp_path, saved)
+    jobs = records(companion(combined, "jobs.jsonl"))
+    assert [job["preparation"]["member_count"] for job in jobs] == [2, 2, 2, 1]
+    assert len(records(companion(combined, "members.jsonl"))) == 7
+    traffic = service.events()
+    assert (
+        cli(tmp_path, "results", "provenance", *saved, "--bundle-id", bundle)
+        == original
+    )
+    assert service.events() == traffic
+
+    service.set("disputed_original_member", parents[-1]["member_key"])
+    blocked = invoke(
+        "retry",
+        *saved,
+        "--bundle-id",
+        bundle,
+        "--retry-id",
+        "disputed-retry",
+        "--request-uid",
+        parents[-1]["request_uid"],
+        *wait,
+        cut="dispute_at_retry_forward",
+        exit_code=1,
+        error_category="execution",
+    )
+    assert blocked["batch"]["conflicts"] == 1
+    assert blocked["retried_requests"] == 0
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 4
+
+
+def test_study_retry_registers_25001_selected_uids_in_bounded_pages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_openai_original_waves_cli import prepare as prepare_waves
+
+    from judgmentllm.execution import _openai_batch_retry_dispatch as retry
+    from judgmentllm.execution.openai_batch import OpenAIBatchSession
+    from judgmentllm.execution.openai_batch_retry import (
+        OpenAIBatchRetryRequest,
+        OpenAIBatchRetrySelection,
+    )
+    from judgmentllm.persistence.native_batch import BATCH_METADATA_MAX_BYTES
+
+    saved, service, prepared = prepare_waves(
+        tmp_path,
+        requests=1,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        job_options=("--max-job-requests", "25000"),
+    )
+    root = Path(saved[-1])
+    seal = prepared["source_manifest_sha256"]
+    candidates = tuple(
+        OpenAIBatchRetryRequest(
+            request_uid=f"request-{index:064x}",
+            task_ids=(f"task-{index}",),
+            original_attempt_id=f"attempt-{index}",
+            member_key=f"{index:064x}",
+            shard_id="synthetic-original",
+            submission_id="synthetic-submission",
+            reason="verified_expiration",
+            failure_category="batch_expired",
+        )
+        for index in range(25_001)
+    )
+    selection = OpenAIBatchRetrySelection(
+        run_id="001",
+        bundle_id="b" * 64,
+        audit_manifest_sha256="a" * 64,
+        source_manifest_sha256=seal,
+        requests=candidates,
+    )
+    command = retry.retry_command(
+        "study-retry",
+        selection.bundle_id,
+        [candidate.request_uid for candidate in candidates],
+    )
+
+    # This test isolates durable selection from the separate installed wire
+    # tests. Supply already verified candidates and their logical partition.
+    def verified_partitions(
+        *_: object,
+    ) -> Iterator[list[tuple[OpenAIBatchRetryRequest, None]]]:
+        yield [(candidate, None) for candidate in candidates[:25_000]]
+        yield [(candidates[-1], None)]
+
+    monkeypatch.setattr(retry, "_partition_retry_inputs", verified_partitions)
+
+    def interrupt(stage: str, _identity: str) -> None:
+        assert stage == "after_openai_retry_registration"
+        raise InterruptedError
+
+    with Repository(root) as repository, ExecutorOwnership(repository, "001") as owner:
+        assert owner.owner is not None
+        session = cast(
+            OpenAIBatchSession,
+            SimpleNamespace(
+                repository=repository,
+                run_id="001",
+                token=owner.owner.token,
+                budget=SimpleNamespace(remaining=lambda: None, scheduled=None),
+                checkpoint=interrupt,
+            ),
+        )
+        with pytest.raises(InterruptedError):
+            retry._begin_registration(  # pyright: ignore[reportPrivateUsage]
+                session, command, selection, candidates
+            )
+
+    with ReadOnlyRepository(root) as repository:
+        reopened = retry.read_plan(repository, "001", command.retry_id)
+        assert isinstance(reopened, retry.RegisteredRetryPreparation)
+        assert retry.matches_retry_command(reopened, command)
+        assert not reopened.complete and not retry.retry_jobs(reopened)
+        assert tuple(job.count for job in reopened.preparation.selections) == (
+            25_000,
+            1,
+        )
+        offset = 0
+        for job_index, job in enumerate(reopened.preparation.selections):
+            for page_index, reference in enumerate(job.pages):
+                page = retry._read_selection_page(  # pyright: ignore[reportPrivateUsage]
+                    repository, reopened.preparation, job_index, page_index
+                )
+                assert len(page.candidates) <= 256
+                assert page.candidates == candidates[offset : offset + reference.count]
+                assert (
+                    repository.get_registered_artifact(
+                        "001", reference.sha256
+                    ).byte_length
+                    < BATCH_METADATA_MAX_BYTES
+                )
+                offset += reference.count
+        assert offset == len(candidates)
+        assert repository.summary("001").retry_operations == 1
+        assert repository.summary("001").attempts == 1
+    assert service.events() == []
+
+
+def test_study_retry_uploads_an_individual_input_over_two_mib(tmp_path: Path) -> None:
+    from test_openai_original_waves_cli import expire_wave, named_audit
+    from test_openai_original_waves_cli import prepare as prepare_waves
+
+    saved, service, _ = prepare_waves(
+        tmp_path,
+        requests=1,
+        input_padding=1_048_576,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        stream_uploads=True,
+        job_options=("--max-job-requests", "1"),
+        timeout_seconds=90,
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True, timeout_seconds=90)
+    service.set("initial_status", "expired")
+    invoke("submit", *saved)
+    (old_key,) = expire_wave(service, 1, count=1)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("collect", *saved, "--wait")
+    original = named_audit(tmp_path, saved)
+    (row,) = records(companion(original, "members.jsonl"))
+    parent = row["preparation"]
+    uid = parent["request_uid"]
+    child_key = semantic_digest(
+        "batch-member-key-v1", ["001", uid, stable_id("attempt", "001", uid, 2)]
+    )
+    with service.connect() as db:
+        db.execute(
+            "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+            (child_key, old_key),
+        )
+    service.set("initial_status", "completed")
+    result = invoke(
+        "retry",
+        *saved,
+        "--bundle-id",
+        original["manifest"]["bundle_id"],
+        "--retry-id",
+        "study-retry",
+        "--wait-seconds",
+        "60",
+    )
+    assert result["retried_requests"] == result["successful_requests"] == 1
+    assert len(service.file("file-input_2")[0]) > 2 * 1024**2
+    assert_followup_upload(service, [row])
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 2
 
 
 @pytest.mark.parametrize(

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack
 from hashlib import sha256
+from io import BytesIO
 from itertools import islice
-from typing import TYPE_CHECKING, Any, TypeGuard
+from tempfile import TemporaryFile
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, TypeGuard
 
 from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
 from judgmentllm.batch_models import (
@@ -19,6 +22,7 @@ from judgmentllm.batch_models import (
     BatchMemberV1,
     BatchShardV1,
     GeminiBatchContextV1,
+    OpenAIBatchShardV1,
     OpenAIOrdinaryPartitionV1,
     member_receipt_model,
     padded_input_tokens,
@@ -159,7 +163,9 @@ def _row_fingerprint(
 def verified_shard_rows(
     store: ArtifactStore,
     shard: BatchShardV1,
-    members: Sequence[BatchMemberV1],
+    members: Iterable[BatchMemberV1],
+    *,
+    copy_chunk: Callable[[bytes], None] | None = None,
 ) -> tuple[tuple[int, str], ...]:
     """Read physical row sizes and digests from the retained, sealed input."""
     prefix, separator, suffix, media = shard_framing(shard.context)
@@ -172,15 +178,21 @@ def verified_shard_rows(
     fingerprints: list[tuple[int, str]] = []
     digest = sha256()
     remaining = shard.input.byte_length
+
+    def observe(chunk: bytes) -> None:
+        digest.update(chunk)
+        if copy_chunk is not None:
+            copy_chunk(chunk)
+
     with open_regular_file(path, byte_length=remaining) as stream:
         for position, member in enumerate(members):
             frame = separator if position else prefix
             if stream.read(len(frame)) != frame:
                 raise IntegrityError("Batch input framing differs from its seal")
-            digest.update(frame)
+            observe(frame)
             remaining -= len(frame)
             size, row_sha256 = _row_fingerprint(
-                stream, remaining, digest.update, jsonl=media == "application/x-ndjson"
+                stream, remaining, observe, jsonl=media == "application/x-ndjson"
             )
             if (size, row_sha256) != (member.row_bytes, member.row_sha256):
                 raise IntegrityError(
@@ -190,7 +202,7 @@ def verified_shard_rows(
             remaining -= size
         if remaining != len(suffix) or stream.read(len(suffix) + 1) != suffix:
             raise IntegrityError("Batch input framing differs from its seal")
-        digest.update(suffix)
+        observe(suffix)
     # Bind the same stream used for row measurement to the sealed input.
     if digest.hexdigest() != shard.input.sha256:
         raise IntegrityError("Batch input differs from its seal")
@@ -265,12 +277,50 @@ def preseal_batches(
     | AnthropicOrdinaryPartitionV1
     | None = None,
 ) -> tuple[int, int, str]:
+    expanded = (
+        isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
+        and ordinary_partition.envelope_version == 3
+    )
+    with (
+        TemporaryFile(dir=builder.store.root) if expanded else BytesIO() as spool,
+        ExitStack() as transactions,
+    ):
+        return _preseal_batches(
+            builder,
+            spec,
+            template,
+            manifest,
+            adapter,
+            checkpoint,
+            spool,
+            transactions,
+            expanded=expanded,
+            targets=targets,
+            ordinary_partition=ordinary_partition,
+        )
+
+
+def _preseal_batches(
+    builder: SourceBuilder,
+    spec: RunSpecification,
+    template: str | None,
+    manifest: NativeBatchManifest | ExecutableRunManifestV15,
+    adapter: BatchAdapter | None,
+    checkpoint: Callable[[str, str | None], None],
+    spool: BinaryIO,
+    transactions: ExitStack,
+    *,
+    expanded: bool,
+    targets: BatchJobSizeV1 | None,
+    ordinary_partition: OpenAIOrdinaryPartitionV1 | AnthropicOrdinaryPartitionV1 | None,
+) -> tuple[int, int, str]:
     repository, run_id = builder.repository, builder.run_id
     index = sha256(b"judgmentllm.batch-index.v1\n")
     ordinal = task_ordinal = shard_ordinal = 0
     prefix, separator, suffix, media = shard_framing(manifest.batch_context)
-    shard_data = bytearray(prefix)
+    spool.write(prefix)
     queued_tokens = 0
+    pending_members = 0
     from judgmentllm.anthropic_batch_transport import ORDINARY_MAX_JOBS
 
     queue_budget = (
@@ -282,6 +332,9 @@ def preseal_batches(
         ORDINARY_MAX_JOBS
         if isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
         else OPENAI_ORDINARY_MAX_JOBS
+        if isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
+        and ordinary_partition.envelope_version < 3
+        else None
     )
     route = (
         "Anthropic Messages"
@@ -302,7 +355,7 @@ def preseal_batches(
         )
     elif (
         isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
-        and ordinary_partition.envelope_version == 2
+        and ordinary_partition.envelope_version >= 2
     ):
         limits = limits.model_copy(
             update={
@@ -320,17 +373,37 @@ def preseal_batches(
             }
         )
 
-    def flush() -> None:
-        nonlocal shard_ordinal, shard_data, shard_members, queued_tokens
+    def flush(
+        reason: Literal["request_count", "input_bytes", "queue_tokens", "end_of_run"],
+    ) -> None:
+        nonlocal shard_ordinal, shard_members, queued_tokens, pending_members
         if not shard_members:
             return
-        if ordinary_partition is not None and shard_ordinal >= job_limit:
+        transactions.close()
+        pending_members = 0
+        if job_limit is not None and shard_ordinal >= job_limit:
             raise ValueError(
                 f"{route} Batch exceeds the {job_limit}-job original run limit"
             )
         shard_id = stable_id("native-batch-shard", run_id, shard_ordinal)
         membership = shard_membership_digest(manifest, shard_members)
-        source = content(builder, bytes(shard_data) + suffix, media)
+        spool.write(suffix)
+        size = spool.tell()
+        spool.seek(0)
+        if expanded:
+            source = builder.store.put_stream(
+                iter(lambda: spool.read(65_536), b""),
+                media,
+                expected_length=size,
+            )
+            register(repository, run_id, source)
+        else:
+            source = content(builder, spool.read(), media)
+        size_evidence = (
+            {"estimated_input_tokens": queued_tokens, "split_reason": reason}
+            if expanded
+            else {}
+        )
         shard = shard_model(manifest.batch_context).model_validate(
             dict(
                 run_id=run_id,
@@ -340,6 +413,7 @@ def preseal_batches(
                 membership_sha256=membership,
                 input=source,
                 context=manifest.batch_context,
+                **size_evidence,
             )
         )
         artifact = put(repository, run_id, shard)
@@ -380,7 +454,10 @@ def preseal_batches(
                 )
         index.update(canonical_bytes(shard) + b"\n")
         shard_ordinal += 1
-        shard_data, shard_members, queued_tokens = bytearray(prefix), [], 0
+        shard_members, queued_tokens = [], 0
+        spool.seek(0)
+        spool.truncate()
+        spool.write(prefix)
 
     gemini = isinstance(manifest, ExecutableRunManifestV15)
     if not gemini:
@@ -453,14 +530,20 @@ def preseal_batches(
                     f"One OpenAI Responses request has an estimated demand of {demand} "
                     f"input tokens, above the {queue_budget}-token Batch planning allowance",
                 )
-            if starts_shard(
-                limits,
-                len(shard_members),
-                len(shard_data),
-                len(separator) + framed_size,
-            ) or (queue_budget is not None and queued_tokens + demand > queue_budget):
-                flush()
+            if len(shard_members) >= limits.max_members:
+                flush("request_count")
+            elif (
+                shard_members
+                and spool.tell() + len(separator) + framed_size > limits.max_input_bytes
+            ):
+                flush("input_bytes")
+            elif queue_budget is not None and queued_tokens + demand > queue_budget:
+                flush("queue_tokens")
             queued_tokens += demand
+            if expanded and pending_members == 0:
+                transactions.enter_context(
+                    repository.execution_transaction(run_id, builder.owner_token)
+                )
             prompt = content(builder, prompt_bytes, "text/plain")
             payload = content(builder, payload_bytes, "application/json")
             member = BatchMemberV1(
@@ -513,12 +596,17 @@ def preseal_batches(
                     "request", run_id, planned.request_uid, "prepared"
                 )
             if shard_members:
-                shard_data.extend(separator)
+                spool.write(separator)
             shard_members.append(member)
-            shard_data.extend(row)
+            spool.write(row)
             ordinal += 1
+            if expanded:
+                pending_members += 1
+                if pending_members == 128:
+                    transactions.close()
+                    pending_members = 0
             checkpoint("after_batch_member_preparation", planned.request_uid)
-    flush()
+    flush("end_of_run")
     return shard_ordinal, ordinal, index.hexdigest()
 
 
@@ -634,6 +722,40 @@ def reconstruct_gemini_member(
     return compiled
 
 
+def iter_verified_openai_study_shards(
+    repository: Repository, manifest: ExecutableRunManifestV13
+) -> Iterator[OpenAIBatchShardV1]:
+    """Read a sealed original shard index in pages without opening member bodies."""
+    run_id = manifest.run_id
+    digest = sha256(b"judgmentllm.batch-index.v1\n")
+    siblings = members = 0
+    for shard in rows(
+        repository,
+        "batch_preparations",
+        run_id,
+        OpenAIBatchShardV1,
+        through=manifest.batch_shard_count - 1,
+        bounded_reads=True,
+    ):
+        if (shard.run_id, shard.ordinal, shard.shard_id, shard.context) != (
+            run_id,
+            siblings,
+            stable_id("native-batch-shard", run_id, siblings),
+            manifest.batch_context,
+        ):
+            raise IntegrityError("OpenAI Batch shard differs from the seal")
+        digest.update(canonical_bytes(shard) + b"\n")
+        siblings += 1
+        members += shard.member_count
+        yield shard
+    if (siblings, members, digest.hexdigest()) != (
+        manifest.batch_shard_count,
+        manifest.batch_member_count,
+        manifest.batch_index_sha256,
+    ):
+        raise IntegrityError("OpenAI Batch shard index differs from the seal")
+
+
 def iter_verified_batch_shards(
     repository: Repository,
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
@@ -698,17 +820,28 @@ def iter_verified_batch_shards(
         )
     ):
         initial = ordinal < manifest.batch_shard_count
-        if (shard.run_id, shard.ordinal) != (
-            run_id,
-            ordinal,
-        ) or shard.member_count > manifest.batch_context.limits.max_members:
+        partition = (
+            manifest.ordinary_partition
+            if isinstance(manifest, ExecutableRunManifestV13)
+            else None
+        )
+        max_members = manifest.batch_context.limits.max_members
+        if (
+            partition is not None
+            and partition.envelope_version >= 2
+            and (initial or partition.envelope_version >= 3)
+        ):
+            max_members = partition.max_requests
+        if (shard.run_id, shard.ordinal) != (run_id, ordinal) or (
+            shard.member_count > max_members
+        ):
             raise IntegrityError("Batch shard differs from preparation")
         if initial:
             if isinstance(manifest, ExecutableRunManifestV13):
                 partition = manifest.ordinary_partition
                 if (
                     partition is not None
-                    and partition.envelope_version == 2
+                    and partition.envelope_version >= 2
                     and (
                         shard.member_count > partition.max_requests
                         or shard.input.byte_length > partition.max_input_bytes

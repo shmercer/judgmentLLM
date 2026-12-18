@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
+from hashlib import sha256
 from math import ceil
-from typing import Any, Literal
+from tempfile import TemporaryFile
+from typing import Any, Literal, cast
 
 from judgmentllm.batch_models import (
     OPENAI_BATCH_ROLES,
@@ -33,6 +35,7 @@ from judgmentllm.batch_models import (
     OpenAIBatchReadyV1,
     OpenAIBatchRole,
     OpenAIBatchSelectionV1,
+    OpenAIBatchShardV1,
     OpenAIBatchSourceBindingV1,
     OpenAIBatchStatusV1,
 )
@@ -44,7 +47,12 @@ from judgmentllm.execution._openai_batch_admission import (
 )
 from judgmentllm.execution.native_batch import BatchSession, BudgetExhausted
 from judgmentllm.lifecycle_models import LifecycleError
-from judgmentllm.openai_batch_transport import ROUTES, require_sdk
+from judgmentllm.openai_batch_transport import (
+    ROUTES,
+    PreparedOpenAIBatchRequest,
+    require_sdk,
+)
+from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -67,11 +75,18 @@ from judgmentllm.persistence.native_batch import (
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.planning import CapabilityProfile, stable_id
 from judgmentllm.preparation import open_prepared_run
-from judgmentllm.preparation.batch import encode_row, members_for, reconstruct
+from judgmentllm.preparation.batch import (
+    encode_row,
+    initial_batch_member_ids,
+    members_for,
+    reconstruct,
+)
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
+from judgmentllm.preparation.session import PreparedRun, RequestDependency
 from judgmentllm.providers.batch_protocol import (
     BatchEvidenceWithheld,
     BatchSourceOverrun,
+    BatchUpload,
 )
 from judgmentllm.providers.openai_batch import CONTROL_MAX_BYTES, OpenAIBatchAdapter
 from judgmentllm.providers.openai_batch_diagnostics import (
@@ -89,6 +104,12 @@ from judgmentllm.providers.protocol import ProviderResponse
 
 _ORIGINAL_OUTPUT_REPLAY_EXTRA_SECONDS = 30
 _ORIGINAL_OUTPUT_COLLECT_ONLY_REPLAY_EXTRA_SECONDS = 60
+_SOURCE_IDLE_SECONDS = 30
+# Bound one progressing source even when the caller authorizes a 24-hour wait.
+# The byte allowance covers transport and replay; the member allowance covers
+# bounded local scientific verification and commits.
+_SOURCE_BYTES_PER_SECOND = 128 * 1024
+_SOURCE_MEMBERS_PER_SECOND = 16
 
 _TERMINAL_ERRORS = frozenset(
     {
@@ -233,6 +254,125 @@ def original_source_read_steps(size: int) -> int:
     return 66 + 4 * ceil(size / 16_384)
 
 
+class _IndexedCollectionMembers(Mapping[str, PreparedOpenAIBatchRequest]):
+    """Resolve verified request commitments by member key, one row at a time."""
+
+    def __init__(
+        self,
+        prepared: PreparedRun,
+        adapter: OpenAIBatchAdapter,
+        shard: OpenAIBatchShardV1,
+    ) -> None:
+        self.prepared = prepared
+        self.adapter = adapter
+        self.shard = shard
+        manifest = prepared.manifest
+        if not isinstance(manifest, ExecutableRunManifestV13):
+            raise IntegrityError("OpenAI Batch result lacks its original manifest")
+        self._original = shard.ordinal < manifest.batch_shard_count
+        self._member: BatchMemberV1 | None = None
+        self._compiled: tuple[RequestDependency, PreparedOpenAIBatchRequest] | None = (
+            None
+        )
+
+    def verify_roster(self, check: Callable[[], None]) -> None:
+        # Stream the canonical batch-shard-members-v1 hash committed by prepare.
+        # Check both ordered indexes before any member can reach normalization.
+        digest = sha256(canonical_bytes([1, "batch-shard-members-v1"])[:-1] + b",[")
+        count = 0
+        start = None
+        for offset, position, key in self.prepared.repository.connection.execute(
+            "SELECT b.position,m.position,m.member_key FROM batch_members b "
+            "LEFT JOIN batch_prepared_members m ON m.run_id=b.run_id "
+            "AND m.shard_id=b.batch_uid AND m.attempt_id=b.attempt_id "
+            "WHERE b.run_id=? AND b.batch_uid=? ORDER BY b.position",
+            (self.shard.run_id, self.shard.shard_id),
+        ):
+            check()
+            if position is None or key is None or offset != count:
+                raise IntegrityError(
+                    "OpenAI Batch collection member index is incomplete"
+                )
+            if start is None:
+                start = position
+            if position != start + count:
+                raise IntegrityError("OpenAI Batch collection members changed order")
+            if count:
+                digest.update(b",")
+            digest.update(canonical_bytes(key))
+            count += 1
+        digest.update(b"]]")
+        if (count, digest.hexdigest()) != (
+            self.shard.member_count,
+            self.shard.membership_sha256,
+        ):
+            raise IntegrityError(
+                "OpenAI Batch collection membership differs from its seal"
+            )
+
+    def member(self, key: str) -> BatchMemberV1:
+        if self._member is not None and self._member.member_key == key:
+            return self._member
+        repository = self.prepared.repository
+        row = repository.connection.execute(
+            "SELECT receipt_sha256,record_json,attempt_id,position FROM batch_prepared_members "
+            "WHERE run_id=? AND shard_id=? AND member_key=?",
+            (self.shard.run_id, self.shard.shard_id, key),
+        ).fetchone()
+        if row is None:
+            raise KeyError(key)
+        raw = read_registered_metadata(repository, self.shard.run_id, row[0])
+        member = BatchMemberV1.model_validate_json(raw)
+        if (
+            raw != row[1].encode()
+            or canonical_bytes(member) != raw
+            or (
+                member.run_id,
+                member.shard_id,
+                member.member_key,
+                member.attempt_id,
+                member.position,
+            )
+            != (self.shard.run_id, self.shard.shard_id, key, row[2], row[3])
+        ):
+            raise IntegrityError("OpenAI Batch member differs from its sealed index")
+        if self._original and (
+            member.parent_receipt_sha256 is not None
+            or (member.attempt_id, member.member_key)
+            != initial_batch_member_ids(member.run_id, member.request_uid)
+        ):
+            raise IntegrityError(
+                "OpenAI Batch original member identity differs from its seal"
+            )
+        self._member = member
+        self._compiled = None
+        return member
+
+    def compiled(
+        self, key: str
+    ) -> tuple[RequestDependency, PreparedOpenAIBatchRequest]:
+        member = self.member(key)
+        if self._compiled is None:
+            dependency, wire = reconstruct(self.prepared, self.adapter, member)
+            if not isinstance(wire, PreparedOpenAIBatchRequest):
+                raise IntegrityError("OpenAI Batch compilation differs from its route")
+            self._compiled = dependency, wire
+        return self._compiled
+
+    def __getitem__(self, key: str) -> PreparedOpenAIBatchRequest:
+        return self.compiled(key)[1]
+
+    def __iter__(self) -> Iterator[str]:
+        for row in self.prepared.repository.connection.execute(
+            "SELECT member_key FROM batch_prepared_members WHERE run_id=? AND shard_id=?",
+            (self.shard.run_id, self.shard.shard_id),
+        ):
+            yield row[0]
+
+    def __len__(self) -> int:
+        return self.shard.member_count
+
+
 class OpenAIBatchSession(BatchSession):
     adapter: OpenAIBatchAdapter  # pyright: ignore[reportIncompatibleVariableOverride]
     manifest: ExecutableRunManifestV13  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -248,7 +388,10 @@ class OpenAIBatchSession(BatchSession):
                 )
             self.status_model = OpenAIBatchStatusV1
             self.adapter.budget = self.budget
-            if not self.budget.waiting:
+            partition = self.manifest.ordinary_partition
+            if partition is not None and partition.envelope_version == 3:
+                self.adapter.upload_file_resolver = self.upload_payload_for_intent
+            elif not self.budget.waiting:
                 self.adapter.upload_resolver = self.upload_bytes
             self.adapter.publish_diagnostic = self.publish_diagnostic
             self.adapter.before_forward = self.check_forward
@@ -295,6 +438,10 @@ class OpenAIBatchSession(BatchSession):
             capability_resolver=capabilities,
             owner_token=self.token,
             use_frozen_snapshot=use_frozen_snapshot,
+            _indexed_openai_batch=(
+                self.manifest.ordinary_partition is not None
+                and self.manifest.ordinary_partition.envelope_version == 3
+            ),
         )
 
     def write_fact(self, kind: str, entity: str, model: Any) -> None:
@@ -347,7 +494,11 @@ class OpenAIBatchSession(BatchSession):
             raise IntegrityError("OpenAI direct Batch create receipt changed")
 
     def recover_verified_create(
-        self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
+        self,
+        intent: BatchOperationIntentV1,
+        receipt: BatchOperationReceiptV1,
+        *,
+        recheck_scope: bool = True,
     ) -> None:
         """Project only the exact receipt verified by ordinary direct admission."""
         self.repository.require_owner(self.run_id, self.token)
@@ -363,7 +514,8 @@ class OpenAIBatchSession(BatchSession):
             self.wave_creates[intent.shard_id] = (intent, receipt)
         else:
             self.verified_direct_create = (intent, receipt)
-        self.check_forward()
+        if recheck_scope:
+            self.check_forward()
 
     @contextmanager
     def diagnostic_boundary(self) -> Generator[None]:
@@ -392,7 +544,7 @@ class OpenAIBatchSession(BatchSession):
         self,
         shard: BatchShardV1,
         kind: str,
-        payload: bytes,
+        payload: bytes | BatchUpload,
         remote_id: str | None = None,
     ) -> BatchOperationReceiptV1 | None:
         retry_send = (
@@ -417,7 +569,7 @@ class OpenAIBatchSession(BatchSession):
             return await super().mutate(shard, kind, payload, remote_id)
 
     async def submit_shard(
-        self, shard: BatchShardV1, payload: bytes
+        self, shard: BatchShardV1, payload: bytes | BatchUpload
     ) -> BatchOperationReceiptV1 | None:
         assert self.prepared is not None
         if shard.ordinal >= self.manifest.batch_shard_count:
@@ -434,7 +586,7 @@ class OpenAIBatchSession(BatchSession):
                 "validation",
                 "OpenAI study Batch requires its exact seal and owner approval",
             )
-        return await super().submit_shard(shard, payload)
+        return await super().submit_payload(shard, payload)
 
     async def recover_operations(self) -> None:
         with self.diagnostic_boundary():
@@ -593,6 +745,81 @@ class OpenAIBatchSession(BatchSession):
             return prior, previous
         return None
 
+    def _exact_prefix_digest(
+        self,
+        raw: bytes,
+        submission: SubmissionRecord,
+        source: str,
+        position: int,
+        members: _IndexedCollectionMembers,
+    ) -> str | None:
+        """Recognize an already screened exact frame without rebuilding its prompt."""
+        try:
+            decoded = decode_assessment_output(raw)
+            if not isinstance(decoded, dict):
+                return None
+            row = cast(dict[str, object], decoded)
+            key = row.get("custom_id")
+            if not isinstance(key, str):
+                return None
+            canonical = canonical_bytes(row)
+        except (UnicodeError, ValueError, TypeError):
+            return None
+        indexed = self.repository.connection.execute(
+            "SELECT receipt_sha256,record_json FROM batch_member_receipts "
+            "WHERE run_id=? AND submission_id=? AND member_key=?",
+            (self.run_id, submission.submission_id, key),
+        ).fetchone()
+        if indexed is None:
+            return None
+        receipt = BatchMemberReceiptV1.model_validate_json(indexed[1])
+        if receipt.disposition != "exact" or (
+            receipt.source_id,
+            receipt.source_position,
+        ) != (source, position):
+            return None
+        try:
+            member = members.member(key)
+        except KeyError:
+            raise IntegrityError(
+                "OpenAI Batch prefix member is outside its job"
+            ) from None
+        evidence = read_registered_metadata(self.repository, self.run_id, indexed[0])
+        if (
+            evidence != indexed[1].encode()
+            or canonical_bytes(receipt) != evidence
+            or (
+                receipt.identity.run_id,
+                receipt.identity.submission_id,
+                receipt.identity.request_uid,
+                receipt.identity.attempt_id,
+                receipt.member_key,
+            )
+            != (
+                self.run_id,
+                submission.submission_id,
+                member.request_uid,
+                member.attempt_id,
+                key,
+            )
+        ):
+            raise IntegrityError(
+                "OpenAI Batch prefix receipt differs from registered evidence"
+            )
+        retained = self.repository.get_registered_artifact(
+            self.run_id, receipt.retained.sha256
+        )
+        if retained != receipt.retained:
+            raise IntegrityError(
+                "OpenAI Batch prefix bytes differ from the retained receipt"
+            )
+        # Only hash registered evidence. Compare the untrusted replay bytes in
+        # memory, and fall back to the existing screen for any difference.
+        verified = ArtifactStore(
+            self.store.root, create=False, bounded_reads=True
+        ).read(retained, max_bytes=OPENAI_ORDINARY_RESULT_RECORD_BYTES)
+        return retained.sha256 if canonical == verified else None
+
     def intent_for(
         self, submission: SubmissionRecord
     ) -> tuple[BatchOperationIntentV1, BatchOperationReceiptV1]:
@@ -675,9 +902,7 @@ class OpenAIBatchSession(BatchSession):
         ):
             raise IntegrityError("accepted create differs from its upload receipt")
 
-    def upload_bytes(self, intent: Any) -> bytes | None:
-        if self.prepared is None:
-            return None
+    def upload_shard(self, intent: BatchOperationIntentV1) -> BatchShardV1:
         row = self.repository.connection.execute(
             "SELECT record_json,receipt_sha256 FROM batch_preparations WHERE run_id=? AND shard_id=?",
             (self.run_id, intent.shard_id),
@@ -687,6 +912,82 @@ class OpenAIBatchSession(BatchSession):
         shard = self.shard_model.model_validate_json(row[0])
         if bytes_digest(canonical_bytes(shard)) != row[1]:
             raise IntegrityError("upload recovery shard differs from seal")
+        if shard.input.sha256 != intent.payload_sha256:
+            raise IntegrityError("upload recovery intent differs from input seal")
+        return shard
+
+    @contextmanager
+    def upload_payload_for_intent(
+        self, intent: BatchOperationIntentV1
+    ) -> Generator[bytes | BatchUpload]:
+        with self.upload_payload(
+            self.upload_shard(intent), reconciling=True
+        ) as payload:
+            yield payload
+
+    @contextmanager
+    def upload_payload(
+        self, shard: BatchShardV1, *, reconciling: bool = False
+    ) -> Generator[bytes | BatchUpload]:
+        """Return an owned payload after verifying its sealed physical rows."""
+        from judgmentllm.preparation.batch import verified_shard_rows
+
+        partition = self.manifest.ordinary_partition
+        if partition is None or partition.envelope_version != 3:
+            yield self.shard_payload(shard)
+            return
+        assert self.prepared is not None
+        if (
+            not isinstance(shard, OpenAIBatchShardV1)
+            or shard.context != self.adapter.context()
+            or shard.input.byte_length > partition.max_input_bytes
+            or self.store.root != self.prepared.store.root
+        ):
+            raise IntegrityError("OpenAI Batch upload differs from its sealed context")
+
+        options = self.budget.options
+        size = shard.input.byte_length
+        # The SDK and verified send each read the staged input sequentially.
+        # Reconciliation instead budgets for a fragmented Files response.
+        read_steps = (
+            ceil(size / 16_384) if reconciling else 2 * self.budget.payload_steps(size)
+        )
+        needed_steps = self.budget.steps + read_steps + 64
+        if (
+            "max_io_steps" in options.model_fields_set
+            and options.max_io_steps < needed_steps
+        ):
+            raise LifecycleError(
+                "validation", "OpenAI Batch needs more I/O steps to verify its upload"
+            )
+        if options.max_io_steps < needed_steps:
+            self.budget.options = options.model_copy(
+                update={"max_io_steps": needed_steps}
+            )
+        try:
+            with TemporaryFile(dir=self.store.root) as stage:
+
+                def copy_chunk(chunk: bytes) -> None:
+                    self.budget.remaining()
+                    stage.write(chunk)
+
+                fingerprints = verified_shard_rows(
+                    ArtifactStore(self.store.root, create=False, bounded_reads=True),
+                    shard,
+                    members_for(self.prepared, shard.shard_id),
+                    copy_chunk=copy_chunk,
+                )
+                if len(fingerprints) != shard.member_count or stage.tell() != size:
+                    raise IntegrityError("OpenAI Batch upload lacks its sealed members")
+                stage.seek(0)
+                yield BatchUpload(shard.input, stage)
+        finally:
+            self.budget.options = options
+
+    def upload_bytes(self, intent: BatchOperationIntentV1) -> bytes | None:
+        if self.prepared is None:
+            return None
+        shard = self.upload_shard(intent)
         data = bytearray()
         for member in members_for(self.prepared, shard.shard_id):
             self.budget.remaining()
@@ -1383,9 +1684,13 @@ class OpenAIBatchSession(BatchSession):
         prior_rows = self.budget.result_rows
         await self.collect_ready(spec, use_frozen_snapshot)
         scheduled = self.budget.scheduled
+        partition = self.manifest.ordinary_partition
         if (
             scheduled is not None
-            and scheduled.advances_jobs
+            and (
+                scheduled.advances_jobs
+                or (partition is not None and partition.envelope_version == 3)
+            )
             and self.budget.result_rows > prior_rows
         ):
             scheduled.local_progress = True
@@ -1464,49 +1769,88 @@ class OpenAIBatchSession(BatchSession):
             OpenAIBatchSourceBindingV1,
         )
         assert self.prepared is not None
-        members = list(members_for(self.prepared, ready.shard_id))
-        by_key = {member.member_key: member for member in members}
-        retry = any(member.parent_receipt_sha256 is not None for member in members)
-        if retry:
-            source_limit = min(source_limit, OPENAI_ORDINARY_RETRY_SOURCE_BYTES)
-        versioned_original = (
-            partition is not None and partition.envelope_version == 2 and not retry
-        )
-        if versioned_original:
-            source_limit = min(source_limit, len(members) * record_limit)
-        expanded_original = (
-            versioned_original or source_limit > OPENAI_ORDINARY_RETRY_SOURCE_BYTES
-        )
-        compiled = {}
-        for member in members:
-            if versioned_original:
-                self.budget.read_ready()
-            compiled[member.member_key] = reconstruct(
-                self.prepared, self.adapter, member
-            )[1]
-        # Full receipts can finish interrupted normalization without the provider row.
-        if self.manifest.capture == "full":
+        expanded = partition is not None and partition.envelope_version == 3
+        indexed_members = None
+        compiled: Mapping[str, Any]
+        if expanded:
+            shard_row = self.repository.connection.execute(
+                "SELECT receipt_sha256,record_json FROM batch_preparations "
+                "WHERE run_id=? AND shard_id=?",
+                (self.run_id, ready.shard_id),
+            ).fetchone()
+            if shard_row is None:
+                raise IntegrityError("OpenAI Batch result lacks its sealed shard")
+            sealed = read_registered_metadata(
+                self.repository, self.run_id, shard_row[0]
+            )
+            shard = OpenAIBatchShardV1.model_validate_json(sealed)
+            if (
+                sealed != shard_row[1].encode()
+                or canonical_bytes(shard) != sealed
+                or (shard.run_id, shard.shard_id, shard.context)
+                != (self.run_id, ready.shard_id, self.manifest.batch_context)
+            ):
+                raise IntegrityError("OpenAI Batch result shard differs from its seal")
+            indexed_members = _IndexedCollectionMembers(
+                self.prepared, self.adapter, shard
+            )
+            indexed_members.verify_roster(self.budget.read_ready)
+            lookup_member = indexed_members.member
+            compiled = indexed_members
+            member_count = shard.member_count
+            bounded_rows = True
+        else:
+            members = list(members_for(self.prepared, ready.shard_id))
+            by_key = {member.member_key: member for member in members}
+            lookup_member = by_key.__getitem__
+            retry = any(member.parent_receipt_sha256 is not None for member in members)
+            if retry:
+                source_limit = min(source_limit, OPENAI_ORDINARY_RETRY_SOURCE_BYTES)
+            bounded_rows = (
+                partition is not None and partition.envelope_version == 2 and not retry
+            )
+            member_count = len(members)
+            legacy_compiled: dict[str, Any] = {}
             for member in members:
-                if versioned_original:
+                if bounded_rows:
                     self.budget.read_ready()
-                prior = read_reference(
-                    self.repository,
-                    self.run_id,
-                    "batch/members/" + member.member_key + ".json",
-                    BatchMemberReceiptV1,
-                    bounded_reads=True,
-                )
-                if prior is not None and not self.repository.get_results_for_attempt(
-                    self.run_id, member.attempt_id
-                ):
-                    self.save_member(
-                        member,
-                        submission,
-                        prior.source_id,
-                        prior.source_position,
-                        self.store.read(prior.retained),
-                        replay=True,
+                legacy_compiled[member.member_key] = reconstruct(
+                    self.prepared, self.adapter, member
+                )[1]
+            compiled = legacy_compiled
+            # Historical full receipts can finish interrupted normalization
+            # without the provider row. Expanded cursors only commit a position
+            # after publication and recover an incomplete member at the tail.
+            if self.manifest.capture == "full":
+                for member in members:
+                    if bounded_rows:
+                        self.budget.read_ready()
+                    prior = read_reference(
+                        self.repository,
+                        self.run_id,
+                        "batch/members/" + member.member_key + ".json",
+                        BatchMemberReceiptV1,
+                        bounded_reads=True,
                     )
+                    if (
+                        prior is not None
+                        and not self.repository.get_results_for_attempt(
+                            self.run_id, member.attempt_id
+                        )
+                    ):
+                        self.save_member(
+                            member,
+                            submission,
+                            prior.source_id,
+                            prior.source_position,
+                            self.store.read(prior.retained),
+                            replay=True,
+                        )
+        if bounded_rows:
+            source_limit = min(source_limit, member_count * record_limit)
+        expanded_source = (
+            bounded_rows or source_limit > OPENAI_ORDINARY_RETRY_SOURCE_BYTES
+        )
         self.budget.remaining()
         try:
             with (
@@ -1554,7 +1898,7 @@ class OpenAIBatchSession(BatchSession):
         # Expanded jobs budget for physical advances of a more fragmented stream.
         required = (
             original_source_read_steps(size)
-            if expanded_original
+            if expanded_source
             else 66 + 4 * ceil(size / 65_536)
         )
         # The initial metadata is already charged; C bounds the final metadata.
@@ -1562,14 +1906,14 @@ class OpenAIBatchSession(BatchSession):
         options = self.budget.options
         read_options = options
         if (
-            expanded_original
+            expanded_source
             and "max_io_steps" not in options.model_fields_set
             and required + 128 > options.max_io_steps
         ):
             read_options = options.model_copy(update={"max_io_steps": required + 128})
-        if versioned_original and "max_result_rows" not in options.model_fields_set:
+        if bounded_rows and "max_result_rows" not in options.model_fields_set:
             read_options = read_options.model_copy(
-                update={"max_result_rows": len(members)}
+                update={"max_result_rows": member_count}
             )
         # Measure the ceiling enforced by transport under the same read options.
         self.budget.options = read_options
@@ -1591,8 +1935,8 @@ class OpenAIBatchSession(BatchSession):
         position = received = 0
         prefix = result_prefix(source)
         target = cursor.position if cursor else 0
-        if versioned_original and target > len(members):
-            raise IntegrityError("OpenAI Batch cursor exceeds its original job")
+        if bounded_rows and target > member_count:
+            raise IntegrityError("OpenAI Batch cursor exceeds its job")
         screening_id = RESULT_SCREEN_PREFIX + source
         screening = latest(
             self.repository,
@@ -1614,8 +1958,10 @@ class OpenAIBatchSession(BatchSession):
         self.budget.options = read_options
         pass_deadline = self.budget.deadline
         scheduled = self.budget.scheduled
+        source_deadline: float | None = None
         extend_replay_deadline = (
-            versioned_original
+            not expanded
+            and bounded_rows
             and ready.role == "output"
             and target > 0
             and scheduled is not None
@@ -1623,7 +1969,26 @@ class OpenAIBatchSession(BatchSession):
             and self.study_expires_at is None
             and "deadline_seconds" not in options.model_fields_set
         )
-        if extend_replay_deadline:
+        if (
+            expanded
+            and scheduled is not None
+            and "deadline_seconds" not in options.model_fields_set
+        ):
+            # A long authorized wait can consume a progressing source in one
+            # connection. Scope this budget to reads within this file.
+            now = asyncio.get_running_loop().time()
+            source_deadline = min(
+                scheduled.deadline,
+                now
+                + _SOURCE_IDLE_SECONDS
+                + max(
+                    _ORIGINAL_OUTPUT_COLLECT_ONLY_REPLAY_EXTRA_SECONDS,
+                    size / _SOURCE_BYTES_PER_SECOND
+                    + member_count / _SOURCE_MEMBERS_PER_SECOND,
+                ),
+            )
+            self.budget.deadline = min(source_deadline, now + _SOURCE_IDLE_SECONDS)
+        elif extend_replay_deadline:
             assert scheduled is not None
             # Only collect-only scheduled waits opt into the larger allowance.
             # They are scheduled by an explicit overall wait and cannot dispatch.
@@ -1646,9 +2011,9 @@ class OpenAIBatchSession(BatchSession):
                     while True:
                         self.budget.read_ready()
                         while b"\n" in buffer or (eof and buffer):
-                            if versioned_original:
+                            if bounded_rows:
                                 self.budget.read_ready()
-                                if position >= len(members):
+                                if position >= member_count:
                                     call.reason = "body_decode"
                                     self.fail_source(source, "source_framing")
                                     return
@@ -1668,6 +2033,27 @@ class OpenAIBatchSession(BatchSession):
                                 self.fail_source(source, "source_framing")
                                 return
                             raw = bytes(line)
+                            if (
+                                indexed_members is not None
+                                and legacy_positions <= position < target
+                            ):
+                                exact = self._exact_prefix_digest(
+                                    raw, submission, source, position, indexed_members
+                                )
+                                if exact is not None:
+                                    prefix = extend_result_prefix(
+                                        prefix, position, exact
+                                    )
+                                    position += 1
+                                    if (
+                                        position == target
+                                        and cursor is not None
+                                        and prefix != cursor.prefix_sha256
+                                    ):
+                                        self.fail_source(source, "source_conflict")
+                                        return
+                                    buffer = bytearray(tail)
+                                    continue
                             screened = (
                                 self.adapter.verify_result_prefix(raw, compiled)
                                 if position < legacy_positions
@@ -1681,7 +2067,7 @@ class OpenAIBatchSession(BatchSession):
                                     committed = self._committed_row(
                                         raw,
                                         compiled,
-                                        by_key[screened[0]],
+                                        lookup_member(screened[0]),
                                         submission,
                                     )
                                 if screening is None:
@@ -1749,7 +2135,7 @@ class OpenAIBatchSession(BatchSession):
                                     if committed is not None
                                     else (
                                         self._bound_member_receipt(
-                                            by_key[screened[0]], submission
+                                            lookup_member(screened[0]), submission
                                         )
                                         if position < target
                                         else None
@@ -1776,7 +2162,7 @@ class OpenAIBatchSession(BatchSession):
                                     self.run_id, prior.identity.attempt_id
                                 ):
                                     self.save_member(
-                                        by_key[screened[0]],
+                                        lookup_member(screened[0]),
                                         submission,
                                         source,
                                         position,
@@ -1784,9 +2170,28 @@ class OpenAIBatchSession(BatchSession):
                                         replay=True,
                                     )
                                 digest = bytes_digest(screened[3])
+                            elif indexed_members is not None:
+                                member = lookup_member(screened[0])
+                                dependency, wire = indexed_members.compiled(screened[0])
+                                try:
+                                    digest = self.save_screened_member(
+                                        member,
+                                        submission,
+                                        source,
+                                        position,
+                                        raw,
+                                        screened,
+                                        dependency,
+                                        wire.output_commitment.contract,
+                                        settle=self.budget.read_ready,
+                                    )
+                                except OSError:
+                                    raise PersistenceError(
+                                        "OpenAI Batch member evidence could not be durably published"
+                                    ) from None
                             else:
                                 digest = self.save_member(
-                                    by_key[screened[0]],
+                                    lookup_member(screened[0]),
                                     submission,
                                     source,
                                     position,
@@ -1844,12 +2249,18 @@ class OpenAIBatchSession(BatchSession):
                             eof = True
                             continue
                         received += len(chunk)
+                        if source_deadline is not None and chunk:
+                            self.budget.deadline = min(
+                                source_deadline,
+                                asyncio.get_running_loop().time()
+                                + _SOURCE_IDLE_SECONDS,
+                            )
                         if (
                             position >= target
                             and self.budget.result_rows
                             >= self.budget.options.max_result_rows
                             and chunk
-                            and not (versioned_original and position == len(members))
+                            and not (bounded_rows and position == member_count)
                         ):
                             self.fail_source(source, "collection_partial", stalls=0)
                             return
@@ -1920,7 +2331,7 @@ class OpenAIBatchSession(BatchSession):
                     self.write_fact("cursor", source, exhausted)
             self.fail_source(source, "source_exhausted", stalls=0)
             scheduled = self.budget.scheduled
-            if scheduled is not None and scheduled.advances_jobs:
+            if scheduled is not None and (scheduled.advances_jobs or expanded):
                 scheduled.local_progress = True
             if artifact_event_state is not None:
                 self.checkpoint("after_openai_batch_eof", source)
@@ -1947,5 +2358,5 @@ class OpenAIBatchSession(BatchSession):
             )
         finally:
             self.budget.options = options
-            if extend_replay_deadline:
+            if extend_replay_deadline or source_deadline is not None:
                 self.budget.deadline = pass_deadline

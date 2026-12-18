@@ -312,6 +312,36 @@ class OpenAIOriginalJobV1(EvidenceModel):
         "accepted",
     ]
     acceptance: OpenAIBatchCreateIdentityV1 | None = None
+    members: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    input_bytes: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    estimated_input_tokens: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    collected_members: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    split_reason: (
+        Literal["request_count", "input_bytes", "queue_tokens", "end_of_run"] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class OpenAIStudyCapacityV1(EvidenceModel):
+    envelope_version: Literal[3] = 3
+    requested_requests: int
+    requested_input_bytes: int
+    max_requests: int
+    max_input_bytes: int
+    queue_source: Literal["openai_build_2026_12", "caller"]
+    queue_input_tokens: int
+    queue_utilization_percent: int
+    queue_budget: int
+    request_ceiling_at_token_floor: int
+    result_record_bytes: int
+    max_result_source_bytes: int
+    original_job_count: int
+    next_job_ordinal: int | None
 
 
 class BatchOriginalAuditV1(EvidenceModel):
@@ -349,6 +379,9 @@ class BatchRunStatusV1(EvidenceModel):
     original_audit: BatchOriginalAuditV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    openai_capacity: OpenAIStudyCapacityV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 OPENAI_ORDINARY_MAX_JOBS = 32
@@ -367,8 +400,15 @@ OPENAI_ORDINARY_MAX_INPUT_BYTES = 32 * 1024**2
 OPENAI_ORDINARY_RESULT_SOURCE_BYTES = (
     OPENAI_ORDINARY_MAX_REQUESTS * OPENAI_ORDINARY_RESULT_RECORD_BYTES
 )
+OPENAI_BATCH_PROVIDER_REQUESTS = 50_000
+OPENAI_BATCH_PROVIDER_INPUT_BYTES = 200_000_000
+OPENAI_STUDY_MAX_REQUESTS = 25_000
+OPENAI_STUDY_MAX_INPUT_BYTES = 128 * 1024**2
+OPENAI_STUDY_MAX_SOURCE_BYTES = (
+    OPENAI_STUDY_MAX_REQUESTS * OPENAI_ORDINARY_RESULT_RECORD_BYTES
+)
 OPENAI_ORDINARY_MAX_ESTIMATED_INPUT_TOKENS = (
-    2 * OPENAI_ORDINARY_MAX_INPUT_BYTES + 8192 * OPENAI_ORDINARY_MAX_REQUESTS
+    2 * OPENAI_STUDY_MAX_INPUT_BYTES + 8192 * OPENAI_STUDY_MAX_REQUESTS
 )
 
 
@@ -383,8 +423,10 @@ def padded_input_tokens(row_bytes: int) -> int:
 class OpenAIJobOptionsV1(EvidenceModel):
     """Optional targets and a caller-supplied model queue limit in input tokens."""
 
-    max_requests: int = Field(default=5_000, gt=0, le=50_000)
-    max_input_bytes: int = Field(default=32 * 1024**2, gt=0, le=200_000_000)
+    max_requests: int = Field(default=5_000, gt=0, le=OPENAI_BATCH_PROVIDER_REQUESTS)
+    max_input_bytes: int = Field(
+        default=32 * 1024**2, gt=0, le=OPENAI_BATCH_PROVIDER_INPUT_BYTES
+    )
     queue_input_tokens: int | None = Field(default=None, gt=0, le=2**63 - 1)
     utilization_percent: int = Field(default=80, ge=1, le=100)
 
@@ -392,18 +434,16 @@ class OpenAIJobOptionsV1(EvidenceModel):
 class OpenAIOrdinaryPartitionV1(EvidenceModel):
     """Sealed local envelopes for one original Responses job."""
 
-    envelope_version: Literal[1, 2] = Field(
+    envelope_version: Literal[1, 2, 3] = Field(
         default=1, exclude_if=lambda value: value == 1
     )
     # Defaults retain the immutable encoding of existing ordinary wave runs.
-    max_requests: int = Field(default=32, gt=0, le=OPENAI_ORDINARY_MAX_REQUESTS)
-    max_input_bytes: int = Field(
-        default=131_072, gt=0, le=OPENAI_ORDINARY_MAX_INPUT_BYTES
-    )
+    max_requests: int = Field(default=32, gt=0, le=OPENAI_STUDY_MAX_REQUESTS)
+    max_input_bytes: int = Field(default=131_072, gt=0, le=OPENAI_STUDY_MAX_INPUT_BYTES)
     max_result_source_bytes: int | None = Field(
         default=None,
         gt=0,
-        le=OPENAI_ORDINARY_RESULT_SOURCE_BYTES,
+        le=OPENAI_STUDY_MAX_SOURCE_BYTES,
         exclude_if=lambda value: value is None,
     )
     queue_input_tokens: int | None = Field(
@@ -422,6 +462,9 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
         default=None,
         exclude_if=lambda value: value is None,
     )
+    requested: OpenAIJobOptionsV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @property
     def source_bytes(self) -> int:
@@ -437,7 +480,7 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
     def paired_bounds(self) -> Self:
         if self.max_requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES > self.source_bytes:
             raise ValueError("OpenAI job size exceeds its result source envelope")
-        if self.envelope_version == 2:
+        if self.envelope_version >= 2:
             if (
                 self.max_result_source_bytes
                 != self.max_requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES
@@ -446,6 +489,11 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
                 raise ValueError(
                     "OpenAI envelope requires exact source and queue bounds"
                 )
+            if self.envelope_version == 2 and (
+                self.max_requests > OPENAI_ORDINARY_MAX_REQUESTS
+                or self.max_input_bytes > OPENAI_ORDINARY_MAX_INPUT_BYTES
+            ):
+                raise ValueError("Historical OpenAI V2 job bounds differ")
         elif (
             self.max_requests > OPENAI_ORDINARY_V1_MAX_REQUESTS
             or self.max_input_bytes > OPENAI_ORDINARY_V1_MAX_INPUT_BYTES
@@ -459,6 +507,24 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
             self.queue_source is None
         ) != (self.queue_input_tokens is None):
             raise ValueError("OpenAI queue limit requires its utilization and source")
+        requested = self.requested
+        if self.envelope_version == 3:
+            if requested is None or (
+                self.max_requests
+                != min(requested.max_requests, OPENAI_STUDY_MAX_REQUESTS)
+                or self.max_input_bytes
+                != min(requested.max_input_bytes, OPENAI_STUDY_MAX_INPUT_BYTES)
+                or self.utilization_percent != requested.utilization_percent
+                or (self.queue_source == "caller")
+                != (requested.queue_input_tokens is not None)
+                or (
+                    requested.queue_input_tokens is not None
+                    and self.queue_input_tokens != requested.queue_input_tokens
+                )
+            ):
+                raise ValueError("OpenAI study job limits differ from their request")
+        elif requested is not None:
+            raise ValueError("Historical OpenAI envelope has unexpected job options")
         return self
 
 
@@ -477,6 +543,15 @@ class OpenAIBatchContextV1(EvidenceModel):
 class OpenAIBatchShardV1(BatchShardV1):
     record_type: Literal["openai_batch_shard_v1"] = "openai_batch_shard_v1"
     context: OpenAIBatchContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+    estimated_input_tokens: int | None = Field(
+        default=None,
+        gt=0,
+        le=OPENAI_ORDINARY_MAX_ESTIMATED_INPUT_TOKENS,
+        exclude_if=lambda value: value is None,
+    )
+    split_reason: (
+        Literal["request_count", "input_bytes", "queue_tokens", "end_of_run"] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
 
 
 GEMINI_BATCH_PREPARATION = "gemini-developer-batch-preparation-v1"

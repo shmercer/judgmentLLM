@@ -1,7 +1,8 @@
 """Narrow batch boundary. Encoding and authoritative evidence belong to adapters."""
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
-from typing import TYPE_CHECKING, Any, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, BinaryIO, Protocol, runtime_checkable
 
 from judgmentllm.batch_models import (
     BatchContext,
@@ -14,6 +15,7 @@ from judgmentllm.batch_models import (
 from judgmentllm.config import RunSpecification
 from judgmentllm.evidence.usage import ReportedUsageInput
 from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.persistence.models import ArtifactIdentity
 from judgmentllm.planning import CapabilityProfile
 from judgmentllm.preparation.session import RequestDependency
 from judgmentllm.providers.protocol import (
@@ -32,6 +34,24 @@ if TYPE_CHECKING:
     )
 else:
     BatchPreparedRequest = PreparedRequestV2
+
+
+@dataclass(frozen=True)
+class BatchUpload:
+    """An owned, verified copy of the exact sealed upload bytes."""
+
+    identity: ArtifactIdentity
+    stream: BinaryIO
+
+
+@runtime_checkable
+class FileUploadBatchAdapter(Protocol):
+    async def invoke_file_upload(
+        self,
+        intent: BatchOperationIntentV1,
+        payload: BatchUpload,
+        guard: Callable[[], None],
+    ) -> bytes: ...
 
 
 class BatchEvidenceWithheld(Exception):

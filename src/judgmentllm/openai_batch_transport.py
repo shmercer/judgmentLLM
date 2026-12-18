@@ -9,9 +9,9 @@ from typing import Literal
 from pydantic import field_validator
 
 from judgmentllm.batch_models import (
-    OPENAI_ORDINARY_MAX_INPUT_BYTES,
-    OPENAI_ORDINARY_MAX_REQUESTS,
     OPENAI_ORDINARY_RESULT_RECORD_BYTES,
+    OPENAI_STUDY_MAX_INPUT_BYTES,
+    OPENAI_STUDY_MAX_REQUESTS,
     OpenAIBatchContextV1,
     OpenAIJobOptionsV1,
     OpenAIOrdinaryPartitionV1,
@@ -154,15 +154,16 @@ def _ordinary_job_partition(
     # https://developers.openai.com/api/docs/models/gpt-6-luna
     # https://developers.openai.com/api/docs/models/gpt-6.1-terra
     baseline = {"gpt-6-luna": 20_000_000, "gpt-6.1-terra": 3_000_000}
-    requests = min(options.max_requests, OPENAI_ORDINARY_MAX_REQUESTS)
+    requests = min(options.max_requests, OPENAI_STUDY_MAX_REQUESTS)
     return OpenAIOrdinaryPartitionV1(
-        envelope_version=2,
+        envelope_version=3,
         max_requests=requests,
-        max_input_bytes=min(options.max_input_bytes, OPENAI_ORDINARY_MAX_INPUT_BYTES),
+        max_input_bytes=min(options.max_input_bytes, OPENAI_STUDY_MAX_INPUT_BYTES),
         max_result_source_bytes=requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES,
         queue_input_tokens=options.queue_input_tokens or baseline[model],
         utilization_percent=options.utilization_percent,
         queue_source="caller" if options.queue_input_tokens else "openai_build_2026_12",
+        requested=options,
     )
 
 
