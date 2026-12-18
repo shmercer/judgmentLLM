@@ -67,6 +67,9 @@ class VertexService:
         self.downloads = 0
         self.hold_after_first = True
         self.result_page_limit = 1
+        self.failure_jobs = frozenset(("1", "2"))
+        self.failure_limit: int | None = None
+        self.explanation_size = 0
         self.account_id = "12345"
         self.drop_create = False
 
@@ -142,7 +145,7 @@ class VertexService:
         )
         for index in range(offset, stop):
             row = rows[len(rows) - index - 1]
-            assessment = (
+            assessment: dict[str, Any] = (
                 {"winner_id": "essay_01"}
                 if self.comparative
                 else {
@@ -152,6 +155,9 @@ class VertexService:
                     ]
                 }
             )
+            if self.explanation_size:
+                for score in assessment.get("scores", ()):
+                    score["explanation"] = "Supporting detail. " * self.explanation_size
             response = {
                 "candidates": [
                     {
@@ -171,7 +177,10 @@ class VertexService:
                     f"jllm_out_{operation}"
                 )
             )
-            status = {"code": int(job_id) + 12} if job_id in ("1", "2") else ""
+            has_failure = job_id in self.failure_jobs and (
+                self.failure_limit is None or index < self.failure_limit
+            )
+            status = {"code": int(job_id) + 12} if has_failure else ""
             result.append(
                 {
                     "f": [
