@@ -7,18 +7,17 @@ permissions:
 
 jobs:
   study:
-    name: ${{ matrix.backend }} ${{ matrix.scope }}
+    name: ${{ matrix.backend }} retry
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
         backend: [developer, vertex]
-        scope: [fragmented-results, retry]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f4373d43d6cb28ece2ad9ab9f7580b753e410ed7
+          ref: 5d01e6388702cbb5b1cf4454a0831c98aaa334a6
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -30,30 +29,35 @@ jobs:
       - name: Build and install the candidate
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = f4373d43d6cb28ece2ad9ab9f7580b753e410ed7
+          test "$(git rev-parse HEAD)" = 5d01e6388702cbb5b1cf4454a0831c98aaa334a6
           uv sync --locked --all-extras --group dev --no-install-project --python 3.11
           uv build --wheel --out-dir "$RUNNER_TEMP/wheels"
+          sha256sum "$RUNNER_TEMP"/wheels/*.whl
           uv pip install --offline --no-deps "$RUNNER_TEMP"/wheels/*.whl
           .venv/bin/python -c 'import judgmentllm; from pathlib import Path; assert "site-packages" in Path(judgmentllm.__file__).parts'
       - name: Run the offline resource test
         shell: bash
         env:
           BACKEND: ${{ matrix.backend }}
-          SCOPE: ${{ matrix.scope }}
         run: |
           scratch="$(mktemp -d)"
           mkdir "$scratch/home"
-          case "$SCOPE" in
-            fragmented-results) test_name=test_5001_plus_512_results_continue_and_verify ;;
-            retry) test_name=test_25001_member_gemini_retry_completes_two_jobs ;;
-          esac
-          export HOME="$scratch/home" PYTHONPATH="$PWD:$PWD/tests"
+          export HOME="$scratch/home" TMPDIR="$scratch" PYTHONPATH="$PWD:$PWD/tests"
           set +e
           /usr/bin/time -v -o "$scratch/metrics.txt" .venv/bin/python -m pytest -n 0 -vv --tb=short \
             -Werror::ResourceWarning -Werror::pytest.PytestUnraisableExceptionWarning \
-            --basetemp="$scratch/case" "tests/test_gemini_study_retry_scale.py::$test_name[$BACKEND]"
+            --basetemp="$scratch/case" "tests/test_gemini_study_retry_scale.py::test_25001_member_gemini_retry_completes_two_jobs[$BACKEND]" &
+          trial=$!
+          peak=0
+          while kill -0 "$trial" 2>/dev/null; do
+            read -r kib _ < <(du -sk "$scratch" 2>/dev/null)
+            if [[ "${kib:-0}" -gt "$peak" ]]; then peak="$kib"; fi
+            sleep 10
+          done
+          wait "$trial"
           status=$?
           set -e
           cat "$scratch/metrics.txt"
+          printf 'Sampled peak named scratch: %s KiB\n' "$peak"
           du -sk "$scratch/case"
           exit "$status"
