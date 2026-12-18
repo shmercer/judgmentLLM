@@ -31,6 +31,8 @@ from judgmentllm.batch_models import (
     BatchCursorV1,
     BatchMemberV1,
     BatchOperationIntentV1,
+    BatchOriginalAuditV1,
+    BatchRunStatusV1,
     BatchSubmitLimitsV1,
 )
 from judgmentllm.config import RunSpecification
@@ -1292,6 +1294,71 @@ async def _drive(
     return "ok"
 
 
+def _finish_original_anthropic_pass(
+    identifier: str, root: Path, budget: InvocationBudget, result: BoundBatchOutcome
+) -> BatchRunStatusV1:
+    from judgmentllm.execution.batch_exports import (
+        BatchAuditReportV3,
+        export_batch_audit,
+    )
+    from judgmentllm.native_batch import (
+        _MIN_COLLECT_PASS_INTERVAL,
+        _anthropic_control_status,
+        _batch_verification_scratch,
+        _batch_wait_pending,
+    )
+
+    status = _anthropic_control_status(
+        identifier, root, budget, result, under_ownership=True
+    )
+    scheduled = budget.scheduled
+    assert status.original_jobs is not None and status.collection is not None
+    # Wave proof can verify a retained create receipt before its submission is
+    # projected. The V3 jobs companion reads acceptance from that projection.
+    verified_acceptances = sum(
+        job.acceptance is not None for job in status.original_jobs
+    )
+    if verified_acceptances > status.batch.accepted_jobs:
+        if scheduled is not None:
+            scheduled.interrupted = True
+        codes = {*status.collection.codes, "original_wave_create_recovery_required"}
+        return status.model_copy(
+            update={
+                "outcome": "error" if status.outcome == "error" else "partial",
+                "collection": status.collection.model_copy(
+                    update={"codes": tuple(sorted(codes))}
+                ),
+            }
+        )
+    if scheduled is not None and _batch_wait_pending(status, scheduled):
+        interval = max(_MIN_COLLECT_PASS_INTERVAL, budget.options.poll_interval_seconds)
+        next_poll = asyncio.get_running_loop().time()
+        if not scheduled.local_progress:
+            next_poll += interval
+        if next_poll < scheduled.deadline:
+            scheduled.original_next_poll_at = next_poll
+            return status
+    if not status.batch.accepted_jobs or status.outcome == "error":
+        return status
+
+    audit = export_batch_audit(
+        identifier, root, scratch_directory=_batch_verification_scratch(root)
+    )
+    if (
+        not isinstance(audit, BatchAuditReportV3)
+        or audit.manifest.cut.source_manifest_sha256 != status.source_manifest_sha256
+    ):
+        raise IntegrityError("Original-only Batch audit differs from the owned pass")
+    return status.model_copy(
+        update={
+            "original_audit": BatchOriginalAuditV1(
+                bundle_id=audit.manifest.bundle_id,
+                audit_manifest_sha256=bytes_digest(canonical_bytes(audit.manifest)),
+            )
+        }
+    )
+
+
 async def control_original_waves(
     action: str,
     run_id: str,
@@ -1386,6 +1453,8 @@ async def control_original_waves(
                 if outcome == "ok":
                     session.finish()
             else:
+                if original_only:
+                    budget.read_ready()
                 outcome = await _drive(
                     session,
                     manifest,
@@ -1427,16 +1496,13 @@ async def control_original_waves(
             outcome = "partial"
             if budget.advances_original_waves:
                 collection_codes = ("original_wave_release_unverified",)
-        owned_status = None
-        if original_only:
-            from judgmentllm.native_batch import _batch_status
-
-            # An explicit retry can acquire the run as soon as this pass exits.
-            owned_status = _batch_status(run_id, root)
-        return BoundBatchOutcome(
+        result = BoundBatchOutcome(
             outcome,
             session.selection_pending,
             session.collection_budget_unfit,
             collection_codes=collection_codes,
-            owned_status=owned_status,
         )
+        if original_only:
+            status = _finish_original_anthropic_pass(run_id, root, budget, result)
+            return replace(result, owned_status=status)
+        return result

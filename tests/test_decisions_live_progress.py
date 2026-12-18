@@ -453,6 +453,7 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         "anthropic-messages-wave-retry-wait-v1",
         "anthropic-messages-original-wave-wait-v1",
         "anthropic-messages-original-only-v1",
+        "anthropic-messages-original-audit-v1",
         "batch-retry-request-uid-file-v1",
     ]
     help_result = CliRunner().invoke(
