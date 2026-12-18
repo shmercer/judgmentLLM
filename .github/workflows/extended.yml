@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f373877560a04bf29712c43de56bd74c7c92bab0
+          ref: f4373d43d6cb28ece2ad9ab9f7580b753e410ed7
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
@@ -30,7 +30,7 @@ jobs:
       - name: Build and install the candidate
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = f373877560a04bf29712c43de56bd74c7c92bab0
+          test "$(git rev-parse HEAD)" = f4373d43d6cb28ece2ad9ab9f7580b753e410ed7
           uv sync --locked --all-extras --group dev --no-install-project --python 3.11
           uv build --wheel --out-dir "$RUNNER_TEMP/wheels"
           uv pip install --offline --no-deps "$RUNNER_TEMP"/wheels/*.whl
