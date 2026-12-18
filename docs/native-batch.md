@@ -1917,6 +1917,21 @@ independent. [CLI workflow](cli-spec.md#run-and-collect-original-openai-response
 
 ### Acceptance and later gates
 
+The installed V3 capacity campaign exercises the count and encoded-input
+limits independently, an expanded retry, and an interrupted explanatory
+result file above the historical 128 MiB source limit. Run those fixtures
+as a separate isolated resource campaign with the tested wheel installed.
+Set `JUDGMENTLLM_TEST_WHEEL_PYTHON` to the wheel environment's Python and
+`JUDGMENTLLM_TEST_OPENAI_RESOURCE=1` to enable the large fixtures and record
+per-command wall time, peak RSS and sampled temporary bytes. Use the existing
+[local verification isolation](local-ci.md) and block external network during
+the test run. Routine CI retains the reduced workload, historical and resource
+regressions.
+
+```console
+python -m pytest -n 0 -m resource tests/test_openai_study_capacity_cli.py tests/test_openai_expanded_collection_cli.py tests/test_openai_original_waves_cli.py
+```
+
 Synthetic offline regressions cover both routes and capture modes: exact live/body
 parity and omission, actual SDK guards before secrets, ambiguous acceptance,
 accepted-finalizing poll failure/same-ID resume, reordered/error-only/partial data,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -49,6 +50,10 @@ from judgmentllm.persistence.repository import (
 from judgmentllm.planning import stable_id
 
 POSTS = [("POST", "/v1/files"), ("POST", "/v1/batches")]
+study_capacity_resource = pytest.mark.skipif(
+    os.environ.get("JUDGMENTLLM_TEST_OPENAI_RESOURCE") != "1",
+    reason="Run the installed study capacity campaign separately from routine CI",
+)
 
 
 def prepare(
@@ -1388,6 +1393,7 @@ def test_installed_upload_above_old_input_limit(tmp_path: Path) -> None:
 
 
 @pytest.mark.resource
+@study_capacity_resource
 @pytest.mark.parametrize(
     ("limit_mib", "requests", "quota"),
     [(32, 36, "100_000_000"), (128, 140, "400_000_000")],

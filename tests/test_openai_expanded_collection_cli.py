@@ -10,13 +10,19 @@ from pathlib import Path
 from time import perf_counter
 
 import pytest
-from test_openai_original_waves_cli import POSTS, posts, prepare
+from test_openai_original_waves_cli import (
+    POSTS,
+    posts,
+    prepare,
+    study_capacity_resource,
+)
 from test_openai_responses_batch_study import cli, companion, records
 
 from judgmentllm.persistence.repository import run_directory_path
 
 
 @pytest.mark.resource
+@study_capacity_resource
 def test_installed_expanded_result_source_recovers_and_publishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

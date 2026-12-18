@@ -3,7 +3,13 @@
 from pathlib import Path
 
 import pytest
-from test_openai_original_waves_cli import expire_wave, named_audit, posts, prepare
+from test_openai_original_waves_cli import (
+    expire_wave,
+    named_audit,
+    posts,
+    prepare,
+    study_capacity_resource,
+)
 from test_openai_responses_batch_study import cli, companion, records
 
 from judgmentllm.persistence.hashing import semantic_digest
@@ -91,6 +97,7 @@ def test_study_waves_settle_more_than_thirty_two_jobs(tmp_path: Path) -> None:
 
 
 @pytest.mark.resource
+@study_capacity_resource
 def test_installed_default_count_boundary_and_expanded_retry(tmp_path: Path) -> None:
     count = 5_000
     failures = 512
@@ -185,6 +192,7 @@ def test_installed_default_count_boundary_and_expanded_retry(tmp_path: Path) -> 
 
 
 @pytest.mark.resource
+@study_capacity_resource
 def test_installed_explicit_twenty_five_thousand_request_capacity(
     tmp_path: Path,
 ) -> None:
