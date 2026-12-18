@@ -13,7 +13,7 @@ from collections.abc import (
     Callable,
     Generator,
 )
-from contextlib import aclosing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, aclosing, contextmanager
 from contextvars import ContextVar
 from email.parser import BytesParser
 from email.policy import default
@@ -45,9 +45,11 @@ from judgmentllm.persistence.hashing import (
     semantic_digest,
 )
 from judgmentllm.planning import CapabilityProfile
+from judgmentllm.providers._openai_batch_upload import verify_multipart
 from judgmentllm.providers.batch_protocol import (
     BatchEvidenceWithheld,
     BatchSourceOverrun,
+    BatchUpload,
 )
 from judgmentllm.providers.openai import _SDK_LOGGING, _protected_client, _sdk
 from judgmentllm.providers.openai_batch_diagnostics import (
@@ -96,6 +98,9 @@ class OpenAIBatchAdapter:
         self._key: str | None = None
         self._uploads: dict[str, bytes] = {}
         self.upload_resolver: Callable[[Any], bytes | None] | None = None
+        self.upload_file_resolver: (
+            Callable[[Any], AbstractContextManager[bytes | BatchUpload]] | None
+        ) = None
         self.reconcile_uploads = True
         self.publish_diagnostic: Callable[[OpenAIBatchDiagnosticV1], None] | None = None
         self.before_forward: Callable[[], None] = lambda: None
@@ -389,7 +394,22 @@ class OpenAIBatchAdapter:
                     )
                 ):
                     raise ProviderIntegrityError("OpenAI Batch headers or path differ")
-                if method == "POST" and path == "/v1/files":
+                if (
+                    method == "POST"
+                    and path == "/v1/files"
+                    and isinstance(expected[1], BatchUpload)
+                ):
+                    wire = await verify_multipart(
+                        request, expected[0], expected[1], adapter.budget
+                    )
+                    request = http.Request(
+                        request.method,
+                        request.url,
+                        headers=request.headers,
+                        content=wire,
+                        extensions=request.extensions,
+                    )
+                elif method == "POST" and path == "/v1/files":
                     content_type = request.headers.get("content-type", "")
                     multipart_limit = len(expected[1]) + 16_384
                     buffered = bytearray()
@@ -688,34 +708,57 @@ class OpenAIBatchAdapter:
             self._receipt_diagnostic = call
             return receipt
 
+    async def invoke_file_upload(
+        self, intent: Any, payload: BatchUpload, guard: Callable[[], None]
+    ) -> bytes:
+        if intent.kind != "upload":
+            raise ProviderIntegrityError(
+                "OpenAI Batch file authority requires an upload"
+            )
+        return await self.invoke(intent, payload, guard)
+
     async def _invoke(self, intent: Any, payload: Any, guard: Any) -> Any:
         require_sdk()
-        data = bytearray()
-        async for chunk in payload:
-            data.extend(chunk)
-        data = bytes(data)
-        if bytes_digest(data) != intent.payload_sha256 or intent.sequence != 1:
+        data = b""
+        if isinstance(payload, BatchUpload):
+            digest = payload.identity.sha256
+        else:
+            buffer = bytearray()
+            async for chunk in payload:
+                buffer.extend(chunk)
+            data = bytes(buffer)
+            digest = bytes_digest(data)
+        if digest != intent.payload_sha256 or intent.sequence != 1:
             raise ProviderIntegrityError("OpenAI Batch operation payload differs")
         status = None
         if intent.kind == "upload":
             filename = self.filename(intent)
-            self.authorize_upload(data)
+            if isinstance(payload, BatchUpload):
+                payload.stream.seek(0)
+                file = payload.stream
+                byte_length = payload.identity.byte_length
+                expected = payload
+            else:
+                self.authorize_upload(data)
+                file = data
+                byte_length = len(data)
+                expected = data
             body = await self._json(
                 "POST",
                 "/v1/files",
                 lambda c: c.files.with_raw_response.create(
-                    file=(filename, data, "application/jsonl"),
+                    file=(filename, file, "application/jsonl"),
                     purpose="batch",
                     expires_after=_EXPIRY,
                 ),
-                body=(filename, data),
+                body=(filename, expected),
                 guard=guard,
             )
             if (
                 body.get("filename") != filename
                 or body.get("purpose") != "batch"
                 or type(body.get("bytes")) is not int
-                or body["bytes"] != len(data)
+                or body["bytes"] != byte_length
             ):
                 raise BatchEvidenceWithheld("unsafe upload acknowledgment")
         elif intent.kind == "create":
@@ -921,66 +964,94 @@ class OpenAIBatchAdapter:
         resource = "files" if intent.kind == "upload" else "batches"
         query = b"limit=100&purpose=batch" if resource == "files" else b"limit=100"
         operation = "upload_list" if resource == "files" else "create_list"
-        upload: tuple[str, bytes] | None = None
-        status: OpenAIBatchStatusV1 | None = None
-        with self.diagnose(operation, intent.instance_id) as call:
-            body = await self._json(
-                "GET",
-                "/v1/" + resource,
-                (lambda c: c.files.with_raw_response.list(limit=100, purpose="batch"))
-                if resource == "files"
-                else (lambda c: c.batches.with_raw_response.list(limit=100)),
-                query=query,
-            )
-            found = self._unique_match(body, intent, resource, call)
-            if found is None:
-                return None
-            if resource == "files":
-                expected = self._uploads.get(intent.payload_sha256)
-                if expected is None and self.upload_resolver is not None:
-                    expected = self.upload_resolver(intent)
-                if expected is None:
-                    call.reason = "inconclusive_lookup"
-                    return None
-                upload = self.provider_id(found.get("id"), "file-"), expected
-            else:
-                status = self._screen_job(found, intent.instance_id, intent=intent)
-
-        if upload is not None:
-            file_id, expected = upload
-            with self.diagnose("upload_metadata", intent.instance_id) as call:
-                if await self.file_metadata(file_id, purpose="batch") != (
-                    file_id,
-                    "batch",
-                    len(expected),
-                ):
-                    call.reason = "inconclusive_lookup"
-                    return None
-            received = 0
-            with self.diagnose("upload_content", intent.instance_id) as call:
-                async with aclosing(self.content(file_id, len(expected))) as stream:
-                    async for chunk in stream:
-                        end = received + len(chunk)
-                        # Compare authorized input bytes before any returned-data digest.
-                        if chunk != expected[received:end]:
-                            call.reason = "inconclusive_lookup"
-                            return None
-                        received = end
-                if received != len(expected):
-                    call.reason = "inconclusive_lookup"
-                    return None
-        else:
-            assert status is not None
-            # A positive match still requires the exact identified job retrieval.
-            with self.diagnose("create_get", intent.instance_id) as call:
-                retrieved = await self.status(
-                    intent.instance_id, status.remote_id, intent=intent
+        with ExitStack() as cleanup:
+            upload: tuple[str, bytes | BatchUpload] | None = None
+            status: OpenAIBatchStatusV1 | None = None
+            with self.diagnose(operation, intent.instance_id) as call:
+                body = await self._json(
+                    "GET",
+                    "/v1/" + resource,
+                    (
+                        lambda c: c.files.with_raw_response.list(
+                            limit=100, purpose="batch"
+                        )
+                    )
+                    if resource == "files"
+                    else (lambda c: c.batches.with_raw_response.list(limit=100)),
+                    query=query,
                 )
-                if retrieved != status:
-                    call.reason = "binding"
+                found = self._unique_match(body, intent, resource, call)
+                if found is None:
                     return None
-                self.diagnose_job(call, status)
+                if resource == "files":
+                    expected = self._uploads.get(intent.payload_sha256)
+                    if expected is None and self.upload_resolver is not None:
+                        expected = self.upload_resolver(intent)
+                    staged = (
+                        cleanup.enter_context(self.upload_file_resolver(intent))
+                        if expected is None and self.upload_file_resolver is not None
+                        else expected
+                    )
+                    if staged is None:
+                        call.reason = "inconclusive_lookup"
+                        return None
+                    upload = self.provider_id(found.get("id"), "file-"), staged
+                else:
+                    status = self._screen_job(found, intent.instance_id, intent=intent)
+
+            if upload is not None:
+                if not await self._verify_upload(intent, *upload):
+                    return None
+            else:
+                assert status is not None
+                # A positive match still requires the exact identified job retrieval.
+                with self.diagnose("create_get", intent.instance_id) as call:
+                    retrieved = await self.status(
+                        intent.instance_id, status.remote_id, intent=intent
+                    )
+                    if retrieved != status:
+                        call.reason = "binding"
+                        return None
+                    self.diagnose_job(call, status)
         return self._receipt(intent, found.get("id"))
+
+    async def _verify_upload(
+        self, intent: Any, file_id: str, staged: bytes | BatchUpload
+    ) -> bool:
+        """Reconcile an unknown upload against the exact retained input."""
+        size = (
+            staged.identity.byte_length
+            if isinstance(staged, BatchUpload)
+            else len(staged)
+        )
+        with self.diagnose("upload_metadata", intent.instance_id) as call:
+            if await self.file_metadata(file_id, purpose="batch") != (
+                file_id,
+                "batch",
+                size,
+            ):
+                call.reason = "inconclusive_lookup"
+                return False
+        received = 0
+        if isinstance(staged, BatchUpload):
+            staged.stream.seek(0)
+        with self.diagnose("upload_content", intent.instance_id) as call:
+            async with aclosing(self.content(file_id, size)) as stream:
+                async for chunk in stream:
+                    end = received + len(chunk)
+                    # Compare authorized input bytes before any returned-data digest.
+                    if chunk != (
+                        staged.stream.read(len(chunk))
+                        if isinstance(staged, BatchUpload)
+                        else staged[received:end]
+                    ):
+                        call.reason = "inconclusive_lookup"
+                        return False
+                    received = end
+            if received != size:
+                call.reason = "inconclusive_lookup"
+                return False
+        return True
 
     def _unique_match(
         self, body: dict[str, Any], intent: Any, resource: str, call: Call

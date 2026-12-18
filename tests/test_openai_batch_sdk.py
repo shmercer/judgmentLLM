@@ -439,6 +439,59 @@ def test_actual_sdk_upload_serialization_is_validated_before_forward(
     assert not service.events()
 
 
+@pytest.mark.parametrize("tamper", ["purpose", "content"])
+def test_file_backed_sdk_upload_requires_exact_multipart_before_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str
+) -> None:
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from openai.resources.files import AsyncFiles
+
+    from judgmentllm.batch_models import OpenAIJobOptionsV1
+    from judgmentllm.config import validate_run_spec
+    from judgmentllm.execution import _openai_original_waves
+    from judgmentllm.lifecycle_models import LifecycleError
+
+    service = Service(tmp_path / "service.sqlite")
+    install(monkeypatch, service)
+
+    def credentials(_provider: str) -> SimpleNamespace:
+        return SimpleNamespace(_api_key=lambda: "synthetic-batch-key")
+
+    monkeypatch.setattr(
+        _openai_original_waves,
+        "_resolve_credentials",
+        credentials,
+    )
+    configuration = specification(tmp_path).model_dump(mode="json")
+    configuration["prompt"].update(
+        structured_output="native", native_mechanism="openai.responses.text.format"
+    )
+    configuration["generation"] = {"max_output_tokens": 1024}
+    spec = validate_run_spec(configuration)
+    store = tmp_path / "store"
+    prepare_batch(
+        spec, store=store, run_id="001", openai_job_options=OpenAIJobOptionsV1()
+    )
+    original = AsyncFiles.create
+
+    async def tampered(self: Any, **kwargs: Any) -> Any:
+        filename, stream, media = kwargs["file"]
+        if tamper == "purpose":
+            kwargs["purpose"] = "other"
+        else:
+            expected = stream.read()
+            kwargs["file"] = (filename, BytesIO(b"!" + expected[1:]), media)
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(AsyncFiles, "create", tampered)
+    with pytest.raises(LifecycleError) as error:
+        submit_batch("001", store=store, spec=spec)
+    assert error.value.category == "execution"
+    assert service.events() == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "field,value", [("endpoint", "chat.completions"), ("model", "different-model")]

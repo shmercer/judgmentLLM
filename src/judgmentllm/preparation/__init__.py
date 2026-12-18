@@ -829,12 +829,14 @@ def prepare_run(
                 )
                 if partition is not None and shard_count:
                     assert isinstance(manifest, ExecutableRunManifestV13)
-                    wave_run = shard_count > 1 or _openai_partition_override is not None
+                    wave_run = (
+                        shard_count > 1
+                        or member_count > 32
+                        or _openai_partition_override is not None
+                    )
                     if not wave_run:
                         ((shard, _),) = iter_verified_batch_shards(repository, manifest)
-                        wave_run = (
-                            member_count > 32 or shard.input.byte_length > 131_072
-                        )
+                        wave_run = shard.input.byte_length > 131_072
                     if wave_run:
                         manifest = _revalidate_record(
                             manifest.model_copy(
@@ -1421,6 +1423,7 @@ def open_prepared_run(
     | gemini_types.GeminiProductionContext
     | None = None,
     _gemini_owner_token: str | None = None,
+    _indexed_openai_batch: bool = False,
 ) -> PreparedRun:
     """Verify and reopen; explicit snapshot permission is scoped to this call.
 
@@ -1463,6 +1466,7 @@ def open_prepared_run(
         owner_token=owner_token,
         transport_context=transport_context,
         gemini_owner_token=_gemini_owner_token,
+        indexed_openai_batch=_indexed_openai_batch,
     )
 
 
@@ -1563,6 +1567,7 @@ def _reopen_prepared_run(
     checked_manifest: ExecutableManifest | None = None,
     original_config: Path | None = None,
     checked_artifacts: ArtifactStore | None = None,
+    indexed_openai_batch: bool = False,
 ) -> PreparedRun:
     gemini_batch = scope is not None
     prepared: PreparedRun | None = None
@@ -1701,7 +1706,27 @@ def _reopen_prepared_run(
                 else frozenset(),
             )
             prepared.verify_compatibility(capabilities=profile)
-            prepared.verify_transport_index()
+            if indexed_openai_batch:
+                from judgmentllm.preparation.batch import (
+                    iter_verified_openai_study_shards,
+                )
+
+                if (
+                    unsealed
+                    or owner_token is None
+                    or use_frozen_snapshot
+                    or not isinstance(manifest, ExecutableRunManifestV13)
+                    or manifest.ordinary_partition is None
+                    or manifest.ordinary_partition.envelope_version != 3
+                ):
+                    raise PreparationError(
+                        "Indexed Batch reopen requires its sealed owned study run"
+                    )
+                repository.require_owner(run_id, owner_token)
+                for _ in iter_verified_openai_study_shards(repository, manifest):
+                    pass
+            else:
+                prepared.verify_transport_index()
             # Independently reparse every locator before completing an interrupted
             # seal. Ordinary reopened lookups verify selected records on demand.
             if unsealed:

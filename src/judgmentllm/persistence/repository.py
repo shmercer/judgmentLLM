@@ -1264,10 +1264,25 @@ class Repository:
     ) -> tuple[Result, ...]:
         """Read one bounded physical group in immutable attempt member order."""
         rows = self.connection.execute(
-            "SELECT r.record_json,r.record_sha256 FROM results r JOIN attempt_tasks a ON a.run_id=r.run_id AND a.attempt_id=r.attempt_id AND a.task_id=r.task_id WHERE r.run_id=? AND r.attempt_id=? ORDER BY a.position",
+            "SELECT r.record_json,r.record_sha256 FROM attempt_tasks a CROSS JOIN results r "
+            "ON r.run_id=a.run_id AND r.task_id=a.task_id AND r.attempt_id=a.attempt_id "
+            "WHERE a.run_id=? AND a.attempt_id=? ORDER BY a.position",
             (run_id, attempt_id),
         )
         return tuple(self._result_record(row) for row in rows)
+
+    def attempt_result_links(
+        self, run_id: str, attempt_id: str, *, through: int | None = None
+    ) -> Iterator[sqlite3.Row]:
+        """Read an attempt's result links by indexed task membership."""
+        yield from self.connection.execute(
+            "SELECT r.result_seq,r.request_uid,r.task_id,r.observation_id "
+            "FROM attempt_tasks a CROSS JOIN results r "
+            "ON r.run_id=a.run_id AND r.task_id=a.task_id AND r.attempt_id=a.attempt_id "
+            "WHERE a.run_id=? AND a.attempt_id=? AND (? IS NULL OR r.result_seq<=?) "
+            "ORDER BY r.result_seq",
+            (run_id, attempt_id, through, through),
+        )
 
     def get_result_for_attempt(
         self, run_id: str, attempt_id: str, *, task_id: str | None = None

@@ -459,7 +459,7 @@ def _plan_batch_jobs(
         if (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.ordinary_partition is not None
-            and manifest.ordinary_partition.envelope_version == 2
+            and manifest.ordinary_partition.envelope_version >= 2
         ):
             preparation = route_input
         provider_requests = provider.max_requests if provider else None

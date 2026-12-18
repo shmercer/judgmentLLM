@@ -447,6 +447,7 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
     assert json.loads(result.stdout) == [
         *expected,
         "openai-responses-original-wave-wait-v1",
+        "openai-responses-study-batch-capacity-v1",
         "openai-responses-wave-retry-v1",
         "openai-responses-wave-retry-wait-v1",
         "anthropic-messages-expiration-retry-v1",

@@ -1393,19 +1393,28 @@ unverified result source or uncertain send holds the slot. The command sends
 no replacement jobs automatically. For POSIX progress, add `--progress-jsonl`.
 
 Prepare with full capture, native structured outputs, cache off and an explicit
-output-token cap. To set job targets before sealing, use `--max-job-requests`
-and `--max-job-input-bytes`. New original jobs are capped at 512 physical
-requests or 32 MiB of encoded input and may split sooner on the estimated
-input-token allowance. `--queue-input-tokens` accepts a known model queue allowance,
-and `--queue-utilization-percent` defaults to 80. Supplying these job controls
-explicitly selects the wave lifecycle for a one-job run too. If an expanded
-original file reports `collection_budget_unfit`, collect the original run with
-`--max-io-steps` omitted to allow automatic read sizing. For a newly sealed
-original job, the default row allowance fits its physical request count. Use
-`--max-result-rows` to checkpoint sooner. Older seals carry their original limits.
+output-token cap. Defaults are 5,000 physical requests or 32 MiB of exact
+encoded input per job. Use `--max-job-requests` and `--max-job-input-bytes`
+to set targets up to 25,000 and 134,217,728 bytes. Jobs may split sooner under
+the saved model queue allowance. `--queue-input-tokens` supplies the known
+allowance, and `--queue-utilization-percent` defaults to 80. Explicit job
+controls also select the wave lifecycle for a one-job run.
 
-Probe the installed executable with `judgmentllm --capabilities`. Look for
-`openai-responses-original-wave-wait-v1` before passing the new flags.
+Probe `judgmentllm --capabilities` for
+`openai-responses-study-batch-capacity-v1`. New wave status includes
+`data.openai_capacity` with requested and clipped sizes, quota source and
+allowance, result limits and original job count. Original job entries contain
+the physical member count, exact input bytes, estimated demand, the reason the
+partition ended and the number of locally recorded member receipts. A receipt
+count alone does not prove full source settlement. When `next_job_ordinal` is
+present, run local `batch status --original-job-offset ORDINAL --json` for the
+next page. Audit companions retain all original receipts at the cut.
+
+For slower or larger sources, supply `--wait --wait-seconds SECONDS` to
+collect-only, or add `--advance-waves` to authorize dispatch too. A short
+`--deadline-seconds`, smaller `--max-result-rows` or constrained `--max-io-steps`
+can report a partial result with a saved frontier. Omit the per-pass controls
+to use admitted source sizing. Historical seals keep their original bounds.
 [Wave admission and collection bounds](native-batch.md#ordinary-openai-responses-original-waves)
 
 ### Batch collection progress
@@ -2022,9 +2031,10 @@ An unresolved acknowledgment keeps the slot held. Exit 2 with
 After the final collection, publish a new provenance bundle for the combined
 attempts. Replay the same retry command to read refreshed counts.
 
-For an already registered multi-job OpenAI retry, repeat the exact command
-with `--wait-seconds` to collect and advance the saved selection. Include the
-same UID selection if you supplied one when registering the retry.
+On a V3 OpenAI wave run, `--wait-seconds` can start or resume preparation and
+advance a saved selection. Partial registration authorizes no dispatch. Older
+seals require a registered multi-job retry for timed advancement. Repeat the
+same command with the original bundle, retry ID and UID selection.
 
 ```console
 judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --retry-id RETRY_ID --wait-seconds 600 --json
@@ -2056,9 +2066,11 @@ advertises `batch-retry-request-uid-file-v1` in `--capabilities`.
 judgmentllm batch retry --run ID --store STORE --bundle-id BUNDLE --retry-id RETRY_ID --request-uid-file "selected requests.txt" --json
 ```
 
-The file must be a readable regular file with 1 to 16,384 distinct original
-physical `request_uid` values from the named audit, one per line, and at most
-1,212,416 bytes. Each line contains `request-` followed by 64 lowercase
+The file must be a readable regular file of distinct original physical
+`request_uid` values from the named audit, one per line. The V3 OpenAI route
+can select across the run, with file size bounded by the original member count
+times the maximum line length. Other seals retain the 16,384-UID and
+1,212,416-byte limits. Each line contains `request-` followed by 64 lowercase
 hexadecimal digits. Use ASCII or UTF-8 with LF or CRLF line endings and an
 optional final newline. A BOM, blank lines, surrounding whitespace, and
 duplicate IDs are invalid. Pass the option once and omit `--request-uid`.

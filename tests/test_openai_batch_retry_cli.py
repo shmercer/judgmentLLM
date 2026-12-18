@@ -1,14 +1,18 @@
 """The installed ordinary Responses Batch retry path against a durable service."""
 
+import asyncio
 import json
 import shutil
 import subprocess
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from types import SimpleNamespace
+from typing import Any, Literal, cast
 
 import pytest
-from openai_batch_fixture import Service
+from batch_clock import batch_clock
+from openai_batch_fixture import Service, install
 from test_openai_batch_retry_selection import error_row
 from test_openai_comparative_batch_cli import MODELS, prepare_comparative
 from test_openai_direct_batch_cli import (
@@ -18,11 +22,22 @@ from test_openai_direct_batch_cli import (
 )
 from test_openai_responses_batch_study import cli, companion, records
 
-from judgmentllm.batch_models import BatchStopV1
-from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm import native_batch
+from judgmentllm.batch_models import BatchControlOptionsV1, BatchStopV1
+from judgmentllm.execution import (
+    _openai_batch_retry_dispatch,
+    _openai_original_waves,
+)
+from judgmentllm.execution.openai_batch import OpenAIBatchSession
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
 from judgmentllm.persistence.native_batch import put
 from judgmentllm.persistence.ownership import ExecutorOwnership
-from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.repository import (
+    ReadOnlyRepository,
+    Repository,
+    run_directory_path,
+)
 from judgmentllm.planning import stable_id
 
 
@@ -79,6 +94,532 @@ def assert_followup_upload(service: Service, parents: list[dict[str, Any]]) -> N
         source = original[parent["preparation"]["member_key"]]
         assert sent["custom_id"] != source["custom_id"]
         assert sent == {**source, "custom_id": sent["custom_id"]}
+
+
+def settled_study_retry_source(
+    root: Path, *, max_requests: int = 1
+) -> tuple[Service, dict[str, Any], dict[str, Any]]:
+    from test_openai_original_waves_cli import expire_wave
+    from test_openai_original_waves_cli import prepare as prepare_waves
+
+    jobs = 2 if max_requests == 1 else 1
+    saved, service, _ = prepare_waves(
+        root,
+        requests=2,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        expected_jobs=jobs,
+        job_options=(
+            "--max-job-requests",
+            str(max_requests),
+            "--max-job-input-bytes",
+            str(128 * 1024**2),
+        ),
+    )
+    invoke = partial(cli, root, "batch", study=True)
+    service.set("initial_status", "expired")
+    invoke("submit", *saved, exit_code=3 if jobs == 2 else 0)
+    (failed,) = expire_wave(service, 1, count=1)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("collect", *saved, "--wait", exit_code=3 if jobs == 2 else 0)
+    service.set("initial_status", "completed")
+    if jobs == 2:
+        invoke("resume", *saved, exit_code=3)
+        invoke("collect", *saved, "--wait", exit_code=3)
+        invoke("collect", *saved, "--wait")
+    audit = cli(root, "results", "provenance", *saved)
+    (parent,) = (
+        row
+        for row in records(companion(audit, "members.jsonl"))
+        if row["preparation"]["member_key"] == failed
+    )
+    uid = parent["preparation"]["request_uid"]
+    child_key = semantic_digest(
+        "batch-member-key-v1", ["001", uid, stable_id("attempt", "001", uid, 2)]
+    )
+    with service.connect() as db:
+        db.execute(
+            "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+            (child_key, failed),
+        )
+    return service, audit, parent
+
+
+def install_study_retry(monkeypatch: pytest.MonkeyPatch, service: Service) -> None:
+    install(monkeypatch, service)
+
+    def credentials(_provider: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            status="configured", _api_key=lambda: "synthetic-batch-key"
+        )
+
+    monkeypatch.setattr(_openai_original_waves, "_resolve_credentials", credentials)
+
+
+@pytest.mark.parametrize(
+    ("kind", "target", "retry_posts"),
+    [("upload", "reference", 0), ("upload", "receipt", 0), ("create", "failure", 1)],
+)
+def test_study_retry_checks_earlier_expiration_at_each_forward(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    target: str,
+    retry_posts: int,
+) -> None:
+    service, audit, parent = settled_study_retry_source(tmp_path)
+    store = tmp_path / "store"
+    run = run_directory_path(store, "001")
+    member_key = parent["preparation"]["member_key"]
+    path = run / f"batch/members/{member_key}.json"
+    if target == "failure":
+        path = run / parent["evidence"]["retained"]["relative_path"]
+    elif target == "receipt":
+        digest = bytes_digest(path.read_bytes())
+        path = run / f"objects/{digest[:2]}/{digest}"
+    install_study_retry(monkeypatch, service)
+    checkpoint = OpenAIBatchSession.checkpoint
+
+    def remove_evidence(session: OpenAIBatchSession, stage: str, identity: str) -> None:
+        if (
+            stage == "before_batch_forward"
+            and session.repository.connection.execute(
+                "SELECT 1 FROM batch_operations WHERE run_id=? AND instance_id=? AND kind=?",
+                ("001", identity, kind),
+            ).fetchone()
+        ):
+            path.unlink()
+        checkpoint(session, stage, identity)
+
+    monkeypatch.setattr(OpenAIBatchSession, "checkpoint", remove_evidence)
+    result = native_batch.retry_openai_batch(
+        "001",
+        store=store,
+        bundle_id=audit["manifest"]["bundle_id"],
+        retry_id="guarded-retry",
+    )
+    assert not path.exists()
+    assert result.outcome == "partial"
+    assert result.batch.unresolved_operations == 1
+    assert result.retried_requests == 0
+    assert [event for event in service.events() if event[0] == "POST"] == (
+        POSTS * 2 + POSTS[:retry_posts]
+    )
+
+
+@pytest.mark.parametrize("limit", ["automatic", "pass", "overall"])
+def test_study_retry_wait_sizes_proof_pass_and_keeps_caller_deadlines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    service, audit, _ = settled_study_retry_source(tmp_path)
+    install_study_retry(monkeypatch, service)
+    verify = _openai_batch_retry_dispatch.verify_registered_expirations
+    checkpoint = OpenAIBatchSession.checkpoint
+    proof_calls = eof_calls = 0
+
+    async def run():
+        with batch_clock(monkeypatch) as clock:
+
+            def slow_proof(*args: Any, **kwargs: Any) -> tuple[str, ...]:
+                nonlocal proof_calls
+                proof_calls += 1
+                clock.advance(30.125)
+                return verify(*args, **kwargs)
+
+            def slow_final_eof(
+                session: OpenAIBatchSession, stage: str, identity: str
+            ) -> None:
+                nonlocal eof_calls
+                if stage == "after_openai_batch_eof":
+                    eof_calls += 1
+                    if eof_calls == 2:
+                        clock.advance(30.125)
+                checkpoint(session, stage, identity)
+
+            monkeypatch.setattr(
+                _openai_batch_retry_dispatch,
+                "verify_registered_expirations",
+                slow_proof,
+            )
+            monkeypatch.setattr(OpenAIBatchSession, "checkpoint", slow_final_eof)
+            return await native_batch.aretry_openai_batch(
+                "001",
+                store=tmp_path / "store",
+                bundle_id=audit["manifest"]["bundle_id"],
+                retry_id="slow-proof",
+                options=BatchControlOptionsV1(deadline_seconds=30)
+                if limit == "pass"
+                else None,
+                wait_seconds=30 if limit == "overall" else 120,
+            )
+
+    result = asyncio.run(run())
+    assert proof_calls == 1
+    posts = [event for event in service.events() if event[0] == "POST"]
+    if limit == "automatic":
+        assert eof_calls == 2
+        assert result.outcome == "ok"
+        assert result.successful_requests == 1
+        assert posts == POSTS * 3
+        for role in ("output", "error"):
+            assert (
+                service.events().count(("GET", f"/v1/files/file-{role}_3/content")) == 1
+            )
+    else:
+        assert eof_calls == 0
+        assert result.outcome == "partial"
+        assert result.retried_requests == 0
+        assert posts == POSTS * 2
+
+
+@pytest.mark.parametrize("limit", ["automatic", "pass", "overall"])
+def test_study_retry_wait_sizes_saved_recovery_before_the_regular_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    service, audit, _ = settled_study_retry_source(tmp_path)
+    bundle = audit["manifest"]["bundle_id"]
+    store = tmp_path / "store"
+    cli(
+        tmp_path,
+        "batch",
+        "retry",
+        "--run",
+        "001",
+        "--store",
+        str(store),
+        "--bundle-id",
+        bundle,
+        "--retry-id",
+        "slow-recovery",
+        "--wait-seconds",
+        "30",
+        study=True,
+        cut="after_openai_retry_attempts",
+        exit_code=77,
+    )
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 2
+    install_study_retry(monkeypatch, service)
+    verify = _openai_batch_retry_dispatch.verify_retry_members
+    delayed = False
+
+    async def run():
+        with batch_clock(monkeypatch) as clock:
+
+            def slow_recovery(
+                *args: Any, **kwargs: Any
+            ) -> _openai_batch_retry_dispatch.RetryPlan:
+                nonlocal delayed
+                plan = verify(*args, **kwargs)
+                if not delayed:
+                    delayed = True
+                    # Spend more than the regular 30 seconds inside saved
+                    # recovery, before collection or dispatch starts.
+                    clock.advance(30 + 1 / 64)
+                return plan
+
+            monkeypatch.setattr(
+                _openai_batch_retry_dispatch, "verify_retry_members", slow_recovery
+            )
+            return await native_batch.aretry_openai_batch(
+                "001",
+                store=store,
+                bundle_id=bundle,
+                retry_id="slow-recovery",
+                options=BatchControlOptionsV1(deadline_seconds=30)
+                if limit == "pass"
+                else None,
+                wait_seconds=30 if limit == "overall" else 120,
+            )
+
+    result = asyncio.run(run())
+    assert delayed
+    posts = [event for event in service.events() if event[0] == "POST"]
+    if limit == "automatic":
+        assert result.outcome == "ok"
+        assert result.retried_requests == result.successful_requests == 1
+        assert posts == POSTS * 3
+    else:
+        assert result.outcome == "partial"
+        assert result.retried_requests == 0
+        assert result.batch.unresolved_operations == 0
+        assert posts == POSTS * 2
+
+
+@pytest.mark.parametrize("max_requests", [1, 256], ids=["upload-bound", "row-bound"])
+def test_study_retry_accepts_explicit_controls_within_saved_envelope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_requests: int
+) -> None:
+    service, audit, _ = settled_study_retry_source(tmp_path, max_requests=max_requests)
+    install_study_retry(monkeypatch, service)
+    retry = partial(
+        native_batch.retry_openai_batch,
+        "001",
+        store=tmp_path / "store",
+        bundle_id=audit["manifest"]["bundle_id"],
+        retry_id="explicit-controls",
+        wait_seconds=30,
+    )
+    with pytest.raises(LifecycleError, match="control exceeds its bounds"):
+        retry(options=BatchControlOptionsV1(max_result_rows=max_requests + 128))
+    result = retry(
+        options=BatchControlOptionsV1(max_io_steps=5_000, max_result_rows=max_requests)
+    )
+    assert result.outcome == "ok"
+    assert result.retried_requests == result.successful_requests == 1
+    assert [event for event in service.events() if event[0] == "POST"] == (
+        POSTS * (3 if max_requests == 1 else 2)
+    )
+
+
+def test_study_retry_resumes_staged_selection_and_advances_partitioned_jobs(
+    tmp_path: Path,
+) -> None:
+    from test_openai_original_waves_cli import expire_wave, named_audit
+    from test_openai_original_waves_cli import prepare as prepare_waves
+
+    saved, service, _ = prepare_waves(
+        tmp_path,
+        requests=4,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        stream_uploads=True,
+        job_options=("--max-job-requests", "2"),
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    service.set("initial_status", "expired")
+    invoke("submit", *saved, exit_code=3)
+    failed = expire_wave(service, 1, count=2)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("resume", *saved, exit_code=3)
+    failed += expire_wave(service, 2, count=2)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("collect", *saved, "--wait")
+    original = named_audit(tmp_path, saved)
+    bundle = original["manifest"]["bundle_id"]
+    parents = [
+        row["preparation"] for row in records(companion(original, "members.jsonl"))
+    ]
+    assert {member["member_key"] for member in parents} == set(failed)
+    with service.connect() as db:
+        for parent in parents:
+            uid = parent["request_uid"]
+            child = semantic_digest(
+                "batch-member-key-v1", ["001", uid, stable_id("attempt", "001", uid, 2)]
+            )
+            db.execute(
+                "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+                (child, parent["member_key"]),
+            )
+    service.set("initial_status", "completed")
+    selector = tmp_path / "selected.txt"
+    selector.write_text("".join(member["request_uid"] + "\n" for member in parents[:3]))
+    command = ("retry", *saved, "--bundle-id", bundle, "--retry-id", "study-retry")
+    selected = (*command, "--request-uid-file", str(selector))
+    wait = ("--wait-seconds", "20")
+    invoke(*selected, *wait, cut="after_openai_retry_prepared_page", exit_code=77)
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 2
+    with ReadOnlyRepository(Path(saved[-1])) as repository:
+        assert repository.summary("001").attempts == 6
+    traffic = service.events()
+    assert (
+        cli(tmp_path, "results", "provenance", *saved, "--bundle-id", bundle)
+        == original
+    )
+    assert service.events() == traffic
+    invoke(*command, *wait, exit_code=2, error_category="validation")
+    result = invoke(*selected, *wait)
+    assert result["selected_requests"] == result["retried_requests"] == 3
+    assert result["successful_requests"] == 3
+    assert len(result["retry_shard_ids"]) == 2
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 4
+    combined = named_audit(tmp_path, saved)
+    jobs = records(companion(combined, "jobs.jsonl"))
+    assert [job["preparation"]["member_count"] for job in jobs] == [2, 2, 2, 1]
+    assert len(records(companion(combined, "members.jsonl"))) == 7
+    traffic = service.events()
+    assert (
+        cli(tmp_path, "results", "provenance", *saved, "--bundle-id", bundle)
+        == original
+    )
+    assert service.events() == traffic
+
+    service.set("disputed_original_member", parents[-1]["member_key"])
+    blocked = invoke(
+        "retry",
+        *saved,
+        "--bundle-id",
+        bundle,
+        "--retry-id",
+        "disputed-retry",
+        "--request-uid",
+        parents[-1]["request_uid"],
+        *wait,
+        cut="dispute_at_retry_forward",
+        exit_code=1,
+        error_category="execution",
+    )
+    assert blocked["batch"]["conflicts"] == 1
+    assert blocked["retried_requests"] == 0
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 4
+
+
+def test_study_retry_registers_25001_selected_uids_in_bounded_pages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_openai_original_waves_cli import prepare as prepare_waves
+
+    from judgmentllm.execution import _openai_batch_retry_dispatch as retry
+    from judgmentllm.execution.openai_batch_retry import (
+        OpenAIBatchRetryRequest,
+        OpenAIBatchRetrySelection,
+    )
+    from judgmentllm.persistence.native_batch import BATCH_METADATA_MAX_BYTES
+
+    saved, service, prepared = prepare_waves(
+        tmp_path,
+        requests=1,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        job_options=("--max-job-requests", "25000"),
+    )
+    root = Path(saved[-1])
+    seal = prepared["source_manifest_sha256"]
+    candidates = tuple(
+        OpenAIBatchRetryRequest(
+            request_uid=f"request-{index:064x}",
+            task_ids=(f"task-{index}",),
+            original_attempt_id=f"attempt-{index}",
+            member_key=f"{index:064x}",
+            shard_id="synthetic-original",
+            submission_id="synthetic-submission",
+            reason="verified_expiration",
+            failure_category="batch_expired",
+        )
+        for index in range(25_001)
+    )
+    selection = OpenAIBatchRetrySelection(
+        run_id="001",
+        bundle_id="b" * 64,
+        audit_manifest_sha256="a" * 64,
+        source_manifest_sha256=seal,
+        requests=candidates,
+    )
+    command = retry.retry_command(
+        "study-retry",
+        selection.bundle_id,
+        [candidate.request_uid for candidate in candidates],
+    )
+
+    # This test isolates durable selection from the separate installed wire
+    # tests. Supply already verified candidates and their logical partition.
+    def verified_partitions(
+        *_: object,
+    ) -> Iterator[list[tuple[OpenAIBatchRetryRequest, None]]]:
+        yield [(candidate, None) for candidate in candidates[:25_000]]
+        yield [(candidates[-1], None)]
+
+    monkeypatch.setattr(retry, "_partition_retry_inputs", verified_partitions)
+
+    def interrupt(stage: str, _identity: str) -> None:
+        assert stage == "after_openai_retry_registration"
+        raise InterruptedError
+
+    with Repository(root) as repository, ExecutorOwnership(repository, "001") as owner:
+        assert owner.owner is not None
+        session = cast(
+            OpenAIBatchSession,
+            SimpleNamespace(
+                repository=repository,
+                run_id="001",
+                token=owner.owner.token,
+                budget=SimpleNamespace(remaining=lambda: None, scheduled=None),
+                checkpoint=interrupt,
+            ),
+        )
+        with pytest.raises(InterruptedError):
+            retry._begin_registration(  # pyright: ignore[reportPrivateUsage]
+                session, command, selection, candidates
+            )
+
+    with ReadOnlyRepository(root) as repository:
+        reopened = retry.read_plan(repository, "001", command.retry_id)
+        assert isinstance(reopened, retry.RegisteredRetryPreparation)
+        assert retry.matches_retry_command(reopened, command)
+        assert not reopened.complete and not retry.retry_jobs(reopened)
+        assert tuple(job.count for job in reopened.preparation.selections) == (
+            25_000,
+            1,
+        )
+        offset = 0
+        for job_index, job in enumerate(reopened.preparation.selections):
+            for page_index, reference in enumerate(job.pages):
+                page = retry._read_selection_page(  # pyright: ignore[reportPrivateUsage]
+                    repository, reopened.preparation, job_index, page_index
+                )
+                assert len(page.candidates) <= 256
+                assert page.candidates == candidates[offset : offset + reference.count]
+                assert (
+                    repository.get_registered_artifact(
+                        "001", reference.sha256
+                    ).byte_length
+                    < BATCH_METADATA_MAX_BYTES
+                )
+                offset += reference.count
+        assert offset == len(candidates)
+        assert repository.summary("001").retry_operations == 1
+        assert repository.summary("001").attempts == 1
+    assert service.events() == []
+
+
+def test_study_retry_uploads_an_individual_input_over_two_mib(tmp_path: Path) -> None:
+    from test_openai_original_waves_cli import expire_wave, named_audit
+    from test_openai_original_waves_cli import prepare as prepare_waves
+
+    saved, service, _ = prepare_waves(
+        tmp_path,
+        requests=1,
+        input_padding=1_048_576,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        stream_uploads=True,
+        job_options=("--max-job-requests", "1"),
+        timeout_seconds=90,
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True, timeout_seconds=90)
+    service.set("initial_status", "expired")
+    invoke("submit", *saved)
+    (old_key,) = expire_wave(service, 1, count=1)
+    invoke("collect", *saved, "--wait", exit_code=3)
+    invoke("collect", *saved, "--wait")
+    original = named_audit(tmp_path, saved)
+    (row,) = records(companion(original, "members.jsonl"))
+    parent = row["preparation"]
+    uid = parent["request_uid"]
+    child_key = semantic_digest(
+        "batch-member-key-v1", ["001", uid, stable_id("attempt", "001", uid, 2)]
+    )
+    with service.connect() as db:
+        db.execute(
+            "INSERT INTO outputs SELECT ?,text FROM outputs WHERE member=?",
+            (child_key, old_key),
+        )
+    service.set("initial_status", "completed")
+    result = invoke(
+        "retry",
+        *saved,
+        "--bundle-id",
+        original["manifest"]["bundle_id"],
+        "--retry-id",
+        "study-retry",
+        "--wait-seconds",
+        "60",
+    )
+    assert result["retried_requests"] == result["successful_requests"] == 1
+    assert len(service.file("file-input_2")[0]) > 2 * 1024**2
+    assert_followup_upload(service, [row])
+    assert [event for event in service.events() if event[0] == "POST"] == POSTS * 2
 
 
 @pytest.mark.parametrize(

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -48,6 +50,10 @@ from judgmentllm.persistence.repository import (
 from judgmentllm.planning import stable_id
 
 POSTS = [("POST", "/v1/files"), ("POST", "/v1/batches")]
+study_capacity_resource = pytest.mark.skipif(
+    os.environ.get("JUDGMENTLLM_TEST_OPENAI_RESOURCE") != "1",
+    reason="Run the installed study capacity campaign separately from routine CI",
+)
 
 
 def prepare(
@@ -60,6 +66,12 @@ def prepare(
     job_options: tuple[str, ...] = (),
     expected_jobs: int | None = None,
     reduced_jobs: bool = True,
+    legacy_envelope: bool = True,
+    traits: int = 2,
+    timeout_seconds: float = 35,
+    explanation_sample: str | None = None,
+    stream_uploads: bool = False,
+    model: str | None = None,
 ):
     if comparative:
         config = study_config(MODELS[0])
@@ -96,24 +108,33 @@ def prepare(
         ]
     else:
         config = specification(
-            root, responses=requests, traits=2, explanations=bool(explanations)
+            root, responses=requests, traits=traits, explanations=bool(explanations)
         ).model_dump(mode="json")
         config["prompt"].update(structured_output="native", native_mechanism=MECHANISM)
         config["generation"] = {"max_output_tokens": 32_768 if explanations else 1024}
         if input_padding:
             source = Path(config["input"]["path"])
-            items = [json.loads(line) for line in source.read_text().splitlines()]
-            for item in items:
-                item["text"] += "é" * input_padding
-            source.write_text(
-                "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in items),
-                encoding="utf-8",
-            )
+            padded = source.with_suffix(".padded.jsonl")
+            with (
+                source.open(encoding="utf-8") as incoming,
+                padded.open("w", encoding="utf-8") as outgoing,
+            ):
+                for line in incoming:
+                    item = json.loads(line)
+                    item["text"] += "é" * input_padding
+                    outgoing.write(json.dumps(item, ensure_ascii=False) + "\n")
+            padded.replace(source)
+    if model is not None:
+        config["model"] = model
     path = root / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     store = root / "store"
     selection = ("--run", "001", "--store", str(store))
     service = Service(root / "service.sqlite")
+    if stream_uploads:
+        service.set("stream_uploads", True)
+    if legacy_envelope:
+        service.set("legacy_original_envelope", True)
     if reduced_jobs:
         service.set("original_wave_members", 2)
     prepared = cli(
@@ -126,10 +147,16 @@ def prepare(
         *job_options,
         study=True,
         key="",
+        timeout_seconds=timeout_seconds,
     )
     assert service.events() == []
     assert prepared["batch"]["jobs"] == (expected_jobs or (requests + 1) // 2)
-    service.configure(store, load_run_spec(path), padding=explanations)
+    service.configure(
+        store,
+        load_run_spec(path),
+        padding=explanations,
+        explanation_sample=explanation_sample,
+    )
     return selection, service, prepared
 
 
@@ -437,11 +464,17 @@ def test_installed_rubric_wave_schedule_classifies_named_source_conflicts(
 
 
 def exercise_original_waves(
-    tmp_path: Path, comparative: bool, *, automatic: bool = False
+    tmp_path: Path,
+    comparative: bool,
+    *,
+    automatic: bool = False,
+    legacy_envelope: bool = True,
 ):
     selection, service, prepared = prepare(
         tmp_path,
         comparative=comparative,
+        legacy_envelope=legacy_envelope,
+        reduced_jobs=legacy_envelope,
         job_options=("--max-job-requests", "25000", "--queue-input-tokens", "22000")
         if automatic
         else (),
@@ -565,11 +598,12 @@ def test_installed_original_waves(tmp_path: Path, comparative: bool) -> None:
 
 @pytest.mark.r_interop
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+@pytest.mark.parametrize("legacy_envelope", [True, False], ids=["legacy", "study"])
 def test_r_reads_installed_original_wave_result_shape(
-    tmp_path: Path, comparative: bool
+    tmp_path: Path, comparative: bool, legacy_envelope: bool
 ) -> None:
     partial_audit, final_audit, final_status = exercise_original_waves(
-        tmp_path, comparative, automatic=True
+        tmp_path, comparative, automatic=True, legacy_envelope=legacy_envelope
     )
     status_path = tmp_path / "final-status.json"
     status_path.write_text(json.dumps(final_status), encoding="utf-8")
@@ -587,6 +621,7 @@ def test_r_reads_installed_original_wave_result_shape(
             str(companion(final_audit, "results_r.csv")),
             str(companion(final_audit, "members.jsonl")),
             "comparative" if comparative else "rubric",
+            "legacy" if legacy_envelope else "study",
         ],
         cwd=tmp_path,
         text=True,
@@ -617,8 +652,16 @@ def test_lost_create_ack_keeps_capacity_held_without_replay(tmp_path: Path) -> N
     assert posts(service) == POSTS * 2
 
 
-def test_restart_after_upload_receipt_uses_same_file(tmp_path: Path) -> None:
-    selection, service, _ = prepare(tmp_path)
+@pytest.mark.parametrize("legacy_envelope", [True, False])
+def test_restart_after_upload_receipt_uses_same_file(
+    tmp_path: Path, legacy_envelope: bool
+) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        reduced_jobs=legacy_envelope,
+        legacy_envelope=legacy_envelope,
+        job_options=() if legacy_envelope else ("--max-job-requests", "2"),
+    )
     invoke = partial(cli, tmp_path, "batch", study=True)
     invoke("submit", *selection, cut="after_batch_operation_receipt", exit_code=77)
     assert posts(service) == POSTS[:1]
@@ -771,6 +814,41 @@ def test_unverified_retained_member_holds_followup_wave(
         assert db.execute(
             "SELECT count(*) FROM batch_facts WHERE entity_id LIKE 'openai-original-wave:%'"
         ).fetchone() == (1,)
+
+
+def test_study_wave_detects_retained_artifact_change_before_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selection, service, _ = prepare(
+        tmp_path,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        expected_jobs=2,
+        job_options=("--max-job-requests", "2"),
+    )
+    invoke = partial(cli, tmp_path, "batch", study=True)
+    invoke("submit", *selection, exit_code=3)
+    for _ in range(2):
+        invoke("collect", *selection, "--wait", exit_code=3)
+    original = named_audit(tmp_path, selection)
+    member = records(companion(original, "members.jsonl"))[0]["evidence"]
+    store = tmp_path / "store"
+    response = run_directory_path(store, "001") / member["retained"]["relative_path"]
+    install(monkeypatch, service)
+
+    def credentials(_provider: str) -> SimpleNamespace:
+        return SimpleNamespace(_api_key=lambda: "synthetic-batch-key")
+
+    def damage(stage: str, _identity: str | None) -> None:
+        if stage == "after_openai_original_wave":
+            response.write_bytes(b"changed retained synthetic result")
+
+    monkeypatch.setattr(_openai_original_waves, "_resolve_credentials", credentials)
+    held = native_batch.resume_batch("001", store=store, _fault=damage)
+    assert held.outcome == "partial"
+    assert held.batch.accepted_jobs == 1 and held.batch.unresolved_operations == 1
+    assert response.read_bytes() == b"changed retained synthetic result"
+    assert posts(service) == POSTS
 
 
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
@@ -1098,8 +1176,9 @@ def test_installed_extended_wait_recovers_slow_result_prefix(
         "90",
         key="synthetic-replacement-key",
         exit_code=2,
+        error_message="OpenAI Batch waves require their original credential",
     )
-    assert service.events() == before
+    assert service.events() == [*before, ("LOOKUP", "openai")]
     partial_status = invoke(
         "collect", *selection, "--wait", "--max-result-rows", "2", exit_code=3
     )
@@ -1191,8 +1270,15 @@ def test_installed_collect_only_finishes_output_replay_after_sixty_seconds(
     service.set("content_seconds_per_byte", seconds_per_byte)
 
     before = service.events()
-    invoke(*wait, "--wait-seconds", "90", key="synthetic-replacement-key", exit_code=2)
-    assert service.events() == before
+    invoke(
+        *wait,
+        "--wait-seconds",
+        "90",
+        key="synthetic-replacement-key",
+        exit_code=2,
+        error_message="OpenAI Batch waves require their original credential",
+    )
+    assert service.events() == [*before, ("LOOKUP", "openai")]
     unfit = invoke(*wait, "--wait-seconds", "90", "--max-io-steps", "40", exit_code=3)
     assert "collection_budget_unfit" in unfit["collection"]["codes"]
     assert ("GET", "/v1/files/file-output_1/content") not in service.events()[
@@ -1314,6 +1400,71 @@ def test_installed_upload_above_old_input_limit(tmp_path: Path) -> None:
     assert ("GET", "/v1/files/file-error_1/content") in service.events()
     assert final["original_jobs"] == submitted["original_jobs"]
     assert posts(service) == POSTS
+
+
+@pytest.mark.resource
+@study_capacity_resource
+@pytest.mark.parametrize(
+    ("limit_mib", "requests", "quota"),
+    [(32, 36, "100_000_000"), (128, 140, "400_000_000")],
+)
+def test_installed_study_batch_encoded_input_boundary(
+    tmp_path: Path, limit_mib: int, requests: int, quota: str
+) -> None:
+    limit = limit_mib * 1024**2
+    override = ("--max-job-input-bytes", str(limit)) if limit_mib == 128 else ()
+    selection, service, prepared = prepare(
+        tmp_path,
+        requests=requests,
+        input_padding=490_000,
+        job_options=("--queue-input-tokens", quota, *override),
+        expected_jobs=2,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        stream_uploads=True,
+        timeout_seconds=240,
+    )
+    first, second = prepared["original_jobs"]
+    assert first["split_reason"] == "input_bytes"
+    assert limit - 1024**2 < first["input_bytes"] <= limit
+    assert first["input_bytes"] + second["input_bytes"] > limit
+    assert first["members"] + second["members"] == requests
+
+    final = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *selection,
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "180",
+        study=True,
+        timeout_seconds=210,
+    )
+    assert final["batch"]["accepted_jobs"] == 2
+    assert final["batch"]["missing_members"] == 0
+    assert posts(service) == POSTS * 2
+    with ReadOnlyRepository(tmp_path / "store") as repository, service.connect() as db:
+        for index, job in enumerate((first, second), 1):
+            source = repository.connection.execute(
+                "SELECT json_extract(record_json,'$.input.sha256') FROM batch_preparations "
+                "WHERE run_id='001' AND shard_id=?",
+                (job["shard_id"],),
+            ).fetchone()[0]
+            rowid, declared = db.execute(
+                "SELECT rowid,declared FROM files WHERE id=?", (f"file-input_{index}",)
+            ).fetchone()
+            with db.blobopen("files", "body", rowid, readonly=True) as wire:
+                assert sha256_stream(wire) == source
+            assert declared == job["input_bytes"]
+
+
+def sha256_stream(stream: sqlite3.Blob) -> str:
+    digest = sha256()
+    for chunk in iter(lambda: stream.read(65_536), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 def test_new_original_result_file_cannot_exceed_its_physical_row_count(

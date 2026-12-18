@@ -1077,7 +1077,11 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
                             else 1
                         )
                         <= self.batch_shard_count
-                        <= OPENAI_ORDINARY_MAX_JOBS
+                        <= self.batch_member_count
+                    )
+                    or (
+                        self.ordinary_partition.envelope_version < 3
+                        and self.batch_shard_count > OPENAI_ORDINARY_MAX_JOBS
                     )
                     or self.batch_context.endpoint != "responses"
                     or self.batch_context.model

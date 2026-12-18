@@ -11,6 +11,15 @@ comparative <- identical(args[[6L]], "comparative")
 rows_per_attempt <- if (comparative) 1L else 2L
 
 jobs <- status$original_jobs
+if (length(args) > 6L && identical(args[[7L]], "study")) {
+  capacity <- status$openai_capacity
+  stopifnot(
+    capacity$envelope_version == 3L, capacity$original_job_count == 2L,
+    capacity$queue_source == "caller", capacity$queue_budget == 17600L,
+    identical(vapply(jobs, function(x) x$split_reason, ""), c("queue_tokens", "end_of_run")),
+    identical(vapply(jobs, function(x) x$collected_members, 0L), c(2L, 1L))
+  )
+}
 creates <- lapply(jobs, function(x) x$acceptance)
 submissions <- vapply(creates, function(x) x$submission_id, "")
 stopifnot(

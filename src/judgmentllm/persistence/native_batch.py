@@ -336,8 +336,9 @@ def detail(
     )
     missing = int(
         connection.execute(
-            "SELECT count(*) FROM attempts a WHERE a.run_id=? AND NOT EXISTS(SELECT 1 FROM results r WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id)",
-            (run_id,),
+            "SELECT count(*) FROM (SELECT attempt_id FROM attempts WHERE run_id=? "
+            "EXCEPT SELECT attempt_id FROM results WHERE run_id=?)",
+            (run_id, run_id),
         ).fetchone()[0]
     )
     conflicts = int(

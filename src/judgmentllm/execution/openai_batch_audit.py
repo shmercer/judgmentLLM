@@ -217,11 +217,11 @@ def verify_openai_member_evidence(
     ).fetchone()
     if (bridge is None) != (evidence is None):
         raise IntegrityError("OpenAI Batch audit member receipt differs from the cut")
-    results = connection.execute(
-        "SELECT result_seq,request_uid,task_id,observation_id FROM results "
-        "WHERE run_id=? AND attempt_id=? AND (? IS NULL OR result_seq<=?) ORDER BY result_seq",
-        (run_id, member.attempt_id, result_high_water_mark, result_high_water_mark),
-    ).fetchall()
+    results = tuple(
+        repository.attempt_result_links(
+            run_id, member.attempt_id, through=result_high_water_mark
+        )
+    )
     if any(
         evidence is None
         or (row["request_uid"], row["observation_id"])
