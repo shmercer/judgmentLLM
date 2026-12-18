@@ -10,6 +10,48 @@ from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.planning import stable_id
 
 
+@pytest.mark.parametrize(
+    ("model", "utilization", "fit", "queue_budget"),
+    [
+        ("gpt-6.1-terra", None, 292, 2_400_000),
+        ("gpt-6-luna", "1", 24, 200_000),
+    ],
+)
+def test_installed_study_splits_using_unknown_tier_fallback(
+    tmp_path: Path, model: str, utilization: str | None, fit: int, queue_budget: int
+) -> None:
+    selection, service, prepared = prepare(
+        tmp_path,
+        requests=fit + 1,
+        comparative=True,
+        model=model,
+        reduced_jobs=False,
+        legacy_envelope=False,
+        expected_jobs=2,
+        job_options=("--queue-utilization-percent", utilization) if utilization else (),
+    )
+    capacity = prepared["openai_capacity"]
+    assert capacity["queue_source"] == "openai_build_2026_12"
+    assert capacity["queue_budget"] == queue_budget
+    assert capacity["request_ceiling_at_token_floor"] == fit
+    assert [job["members"] for job in prepared["original_jobs"]] == [fit, 1]
+    assert prepared["original_jobs"][0]["split_reason"] == "queue_tokens"
+    settled = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *selection,
+        "--wait",
+        "--advance-waves",
+        "--wait-seconds",
+        "45",
+        study=True,
+        timeout_seconds=50,
+    )
+    assert settled["batch"]["missing_members"] == 0
+    assert len(posts(service)) == 4
+
+
 def test_study_waves_settle_more_than_thirty_two_jobs(tmp_path: Path) -> None:
     count = 35
     selection, service, prepared = prepare(

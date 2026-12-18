@@ -66,6 +66,7 @@ def prepare(
     timeout_seconds: float = 35,
     explanation_sample: str | None = None,
     stream_uploads: bool = False,
+    model: str | None = None,
 ):
     if comparative:
         config = study_config(MODELS[0])
@@ -118,6 +119,8 @@ def prepare(
                     item["text"] += "é" * input_padding
                     outgoing.write(json.dumps(item, ensure_ascii=False) + "\n")
             padded.replace(source)
+    if model is not None:
+        config["model"] = model
     path = root / "config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     store = root / "store"
