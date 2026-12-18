@@ -280,6 +280,9 @@ def preseal_batches(
     expanded = (
         isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
         and ordinary_partition.envelope_version == 3
+    ) or (
+        isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
+        and ordinary_partition.envelope_version == 2
     )
     with (
         TemporaryFile(dir=builder.store.root) if expanded else BytesIO() as spool,
@@ -331,6 +334,7 @@ def _preseal_batches(
     job_limit = (
         ORDINARY_MAX_JOBS
         if isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
+        and ordinary_partition.envelope_version == 1
         else OPENAI_ORDINARY_MAX_JOBS
         if isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
         and ordinary_partition.envelope_version < 3
@@ -349,7 +353,11 @@ def _preseal_batches(
         # compiler context on every shard for reconstruction and recovery.
         limits = limits.model_copy(
             update={
-                "max_members": min(limits.max_members, ordinary_partition.max_requests),
+                "max_members": (
+                    ordinary_partition.max_requests
+                    if ordinary_partition.envelope_version == 2
+                    else min(limits.max_members, ordinary_partition.max_requests)
+                ),
                 "max_input_bytes": ordinary_partition.max_input_bytes,
             }
         )
@@ -390,7 +398,13 @@ def _preseal_batches(
         spool.write(suffix)
         size = spool.tell()
         spool.seek(0)
-        if expanded:
+        if expanded and builder.capture == "minimal":
+            digest = sha256()
+            while chunk := spool.read(65_536):
+                digest.update(chunk)
+            source = builder.store.hash_only(digest.hexdigest(), size, media)
+            register(repository, run_id, source)
+        elif expanded:
             source = builder.store.put_stream(
                 iter(lambda: spool.read(65_536), b""),
                 media,
@@ -401,7 +415,8 @@ def _preseal_batches(
             source = content(builder, spool.read(), media)
         size_evidence = (
             {"estimated_input_tokens": queued_tokens, "split_reason": reason}
-            if expanded
+            if isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
+            and ordinary_partition.envelope_version == 3
             else {}
         )
         shard = shard_model(manifest.batch_context).model_validate(
@@ -813,6 +828,11 @@ def iter_verified_batch_shards(
     )
     index = sha256(b"judgmentllm.batch-index.v1\n")
     initial_shards = initial_members = position = 0
+    messages = (
+        manifest.ordinary_partition
+        if isinstance(manifest, ExecutableRunManifestV14)
+        else None
+    )
     for ordinal, shard in enumerate(
         rows(
             repository,
@@ -836,6 +856,12 @@ def iter_verified_batch_shards(
             and (initial or partition.envelope_version >= 3)
         ):
             max_members = partition.max_requests
+        if messages is not None and messages.envelope_version == 2:
+            max_members = messages.max_requests
+            if shard.input.byte_length > messages.max_input_bytes:
+                raise IntegrityError(
+                    "Anthropic Batch job exceeds its sealed byte limit"
+                )
         if (shard.run_id, shard.ordinal) != (run_id, ordinal) or (
             shard.member_count > max_members
         ):

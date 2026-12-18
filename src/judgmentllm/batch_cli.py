@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 
 import typer
 
+from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchLimitsV1,
@@ -36,7 +37,7 @@ from judgmentllm.native_batch import (
     _approve_gemini_keyring_submit,  # pyright: ignore[reportPrivateUsage]
     _approve_openai_study_submit,  # pyright: ignore[reportPrivateUsage]
     _is_anthropic_retry,  # pyright: ignore[reportPrivateUsage]
-    _openai_study_retry_selection_limit,  # pyright: ignore[reportPrivateUsage]
+    _study_retry_selection_limit,  # pyright: ignore[reportPrivateUsage]
     cancel_batch,
     collect_batch,
     export_batch_crosswalk,
@@ -218,8 +219,8 @@ def register_commands(app: typer.Typer) -> None:
             float | None,
             typer.Option(
                 help=(
-                    "Wait and advance a registered multi-job Responses or Messages retry, "
-                    "or a registered one-job Anthropic Messages retry with explicit request "
+                    "Register, wait and advance a study Messages retry, or wait on an eligible registered "
+                    "Responses or historical Messages retry, including a one-job Messages selection with explicit request "
                     "UIDs on an original wave seal above 4 MiB per job. Maximum 86400 seconds."
                 )
             ),
@@ -227,7 +228,7 @@ def register_commands(app: typer.Typer) -> None:
         progress_jsonl: Annotated[bool, typer.Option("--progress-jsonl")] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Inspect or retry verified expirations in an ordinary Responses or Messages Batch."""
+        """Inspect or retry verified failures in an ordinary Responses or Messages Batch."""
 
         def selected_request_uids() -> list[str] | None:
             if not request_uid_file:
@@ -239,7 +240,7 @@ def register_commands(app: typer.Typer) -> None:
                 )
             return _read_retry_request_uids(
                 request_uid_file[0],
-                lambda: _openai_study_retry_selection_limit(run, store),
+                lambda: _study_retry_selection_limit(run, store),
             )
 
         if inspect:
@@ -463,12 +464,14 @@ def register_commands(app: typer.Typer) -> None:
         mock_max_members: Annotated[int, typer.Option(min=1)] = 1000,
         max_job_requests: Annotated[
             int | None,
-            typer.Option(min=1, max=50_000, help="OpenAI requests per job target."),
+            typer.Option(
+                min=1, max=100_000, help="Physical requests per provider job target."
+            ),
         ] = None,
         max_job_input_bytes: Annotated[
             int | None,
             typer.Option(
-                min=1, max=200_000_000, help="OpenAI encoded bytes per job target."
+                min=1, max=256_000_000, help="Encoded bytes per provider job target."
             ),
         ] = None,
         queue_input_tokens: Annotated[
@@ -535,7 +538,16 @@ def register_commands(app: typer.Typer) -> None:
                 gemini_expanded_result_file=gemini_expanded_result_file,
                 gemini_stream_result_file=gemini_stream_result_file,
                 openai_job_options=OpenAIJobOptionsV1.model_validate(job_values)
+                if queue_input_tokens is not None
+                or queue_utilization_percent is not None
+                else None,
+                job_size=BatchJobSizeV1(
+                    max_requests=max_job_requests or 5_000,
+                    max_input_bytes=max_job_input_bytes or 32 * 1024**2,
+                )
                 if job_values
+                and queue_input_tokens is None
+                and queue_utilization_percent is None
                 else None,
                 progress=batch_progress if progress_jsonl else None,
                 mock=BatchMockOptions(

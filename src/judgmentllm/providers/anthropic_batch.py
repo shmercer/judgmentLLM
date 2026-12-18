@@ -51,7 +51,7 @@ from judgmentllm.providers.anthropic_batch_response import (
     unsafe,
 )
 from judgmentllm.providers.anthropic_response import _mapping
-from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
+from judgmentllm.providers.batch_protocol import BatchCreateBody, BatchEvidenceWithheld
 
 if TYPE_CHECKING:
     from httpx2 import Headers
@@ -164,6 +164,7 @@ class _Call:
     intent_id: str | None = None
     source_id: str | None = None
     body: bytes = field(default=b"", repr=False)
+    create_body: BatchCreateBody | None = field(default=None, repr=False)
     before_send: Callable[[], None] | None = None
     check_status: Callable[[AnthropicBatchStatusV1], None] | None = None
     call_id: str = field(default_factory=lambda: uuid.uuid4().hex)
@@ -356,6 +357,51 @@ class AnthropicBatchAdapter:
                 raise OSError("Anthropic Batch cancel acknowledgment is unavailable")
         else:
             raise IntegrityError("invalid Anthropic Batch mutation")
+        return self._receipt(intent, call)
+
+    async def invoke_direct_create(
+        self,
+        intent: BatchOperationIntentV1,
+        payload: BatchCreateBody,
+        guard: Callable[[], None],
+    ) -> bytes:
+        if (
+            intent.kind != "create"
+            or intent.sequence != 1
+            or intent.remote_id is not None
+            or intent.payload_sha256 != payload.identity.sha256
+        ):
+            raise IntegrityError("Anthropic Batch intent differs from its sealed body")
+        call = _Call(
+            "create",
+            "POST",
+            BATCH_PATH,
+            AcceptedJob(intent.instance_id, "", payload.member_count),
+            intent_id=intent.instance_id,
+            create_body=payload,
+            before_send=guard,
+        )
+        client = await self._execution_client()
+        sdk, _ = _sdk()
+        headers = {
+            "content-type": "application/json",
+            "content-length": str(payload.identity.byte_length),
+        }
+        if (workspace := self._workspace_options.get("workspace_id")) is not None:
+            headers[_WORKSPACE_HEADER] = workspace
+        await self._control(
+            call,
+            lambda: client.post(
+                BATCH_PATH,
+                cast_to=sdk.types.messages.MessageBatch,
+                content=b"",
+                options={"headers": headers},
+            ),
+        )
+        return self._receipt(intent, call)
+
+    @staticmethod
+    def _receipt(intent: BatchOperationIntentV1, call: _Call) -> bytes:
         assert call.status is not None
         fields = dict(
             instance_id=intent.instance_id,
@@ -584,6 +630,28 @@ class AnthropicBatchAdapter:
             ):
                 # Synchronous verification can consume the remaining wait.
                 self.budget.read_ready()
+            if (body := call.create_body) is not None:
+                if request.headers.get_list("content-length") != [
+                    str(body.identity.byte_length)
+                ] or request.headers.get_list("content-type") != ["application/json"]:
+                    raise IntegrityError(
+                        "Anthropic Batch SDK changed sealed body headers"
+                    )
+                budget = self.budget
+
+                class SealedBodyStream(http.AsyncByteStream):
+                    async def __aiter__(self) -> AsyncIterator[bytes]:
+                        while chunk := body.stream.read(CHUNK_BYTES):
+                            budget.reconcile_step()
+                            yield chunk
+
+                request = http.Request(
+                    request.method,
+                    request.url,
+                    headers=request.headers,
+                    stream=SealedBodyStream(),
+                    extensions=request.extensions,
+                )
             forwarded = True
             response = await delegate.handle_async_request(request)
             call.http_status = response.status_code

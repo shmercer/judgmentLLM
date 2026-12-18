@@ -66,6 +66,7 @@ def _verify_member(
     store: ArtifactStore,
     cut: BatchAuditCutV1,
     context: AnthropicBatchContextV1,
+    capture: str,
     member: BatchMemberV1,
     link: AnthropicBatchMemberProvenanceV1,
     create: AnthropicBatchCreateReceiptV1 | None,
@@ -104,7 +105,8 @@ def _verify_member(
         )
         or repository.get_registered_artifact(run_id, receipt.retained.sha256)
         != receipt.retained
-        or store.verify(receipt.retained) is None
+        or receipt.capture != capture
+        or (store.verify(receipt.retained) is not None) != (capture == "full")
     ):
         raise IntegrityError("Anthropic rubric audit receipt differs from its source")
     rows = connection.execute(
@@ -480,6 +482,7 @@ def inspect_anthropic_wave_cut(
                     store,
                     cut,
                     job.preparation.context,
+                    manifest.capture,
                     member,
                     link,
                     create,

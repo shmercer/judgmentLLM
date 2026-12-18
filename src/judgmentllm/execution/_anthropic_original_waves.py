@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
@@ -137,7 +138,6 @@ def wave_record_type(entity: str) -> type[EvidenceModel] | None:
 @dataclass(frozen=True)
 class OriginalJob:
     shard: AnthropicBatchShardV1
-    members: tuple[BatchMemberV1, ...]
     scope: OrdinaryBatchScope
     claim: OriginalWaveClaim | None
     intent: BatchOperationIntentV1 | None
@@ -207,7 +207,7 @@ def _account(repository: Repository, run_id: str) -> WaveAccount | None:
     return account
 
 
-def _read_jobs(
+def _iter_jobs(
     repository: Repository,
     manifest: ExecutableRunManifestV14,
     seal: str,
@@ -216,7 +216,7 @@ def _read_jobs(
     *,
     before_ordinal: int | None = None,
     acknowledged_events: tuple[int, ...] | None = None,
-) -> tuple[OriginalJob, ...]:
+) -> Iterator[OriginalJob]:
     run_id = manifest.run_id
     partition = manifest.ordinary_partition
     scope = ordinary_batch_scope(manifest)
@@ -237,7 +237,11 @@ def _read_jobs(
     )
     if plan is not None and before_ordinal is not None:
         raise IntegrityError("Anthropic original wave has a registered retry")
-    jobs: list[OriginalJob] = []
+    if plan is not None and len(plan.originals) != manifest.batch_shard_count:
+        raise IntegrityError(
+            "Anthropic Batch retry differs from the original wave count"
+        )
+    previous = None
     remote_ids: set[str] = set()
     shards = iter_verified_batch_shards(
         repository, manifest, through=manifest.batch_shard_count - 1, bounded_reads=True
@@ -276,7 +280,6 @@ def _read_jobs(
         claim = _owned_fact(
             repository, run_id, _CLAIM + shard.shard_id, OriginalWaveClaim
         )
-        previous = jobs[-1] if jobs else None
         if claim is not None and (
             account is None
             or (
@@ -374,25 +377,45 @@ def _read_jobs(
             remote_ids.add(receipt.remote_id)
         elif create is None and batch["state"] != "prepared":
             raise IntegrityError("Anthropic unsent wave has a changed job state")
-        jobs.append(
-            OriginalJob(
-                shard,
-                members,
-                job_scope,
-                claim,
-                create.intent if create else None,
-                receipt,
-                create.projected if create else False,
+        job = OriginalJob(
+            shard,
+            job_scope,
+            claim,
+            create.intent if create else None,
+            receipt,
+            create.projected if create else False,
+        )
+        if plan is not None and (
+            not job.projected or plan.originals[shard.ordinal] != job.acceptance(seal)
+        ):
+            raise IntegrityError(
+                "Anthropic Batch retry differs from the original wave creates"
             )
+        previous = job
+        yield job
+
+
+def _read_jobs(
+    repository: Repository,
+    manifest: ExecutableRunManifestV14,
+    seal: str,
+    account: WaveAccount | None,
+    adapter: AnthropicBatchAdapter,
+    *,
+    before_ordinal: int | None = None,
+    acknowledged_events: tuple[int, ...] | None = None,
+) -> tuple[OriginalJob, ...]:
+    return tuple(
+        _iter_jobs(
+            repository,
+            manifest,
+            seal,
+            account,
+            adapter,
+            before_ordinal=before_ordinal,
+            acknowledged_events=acknowledged_events,
         )
-    if plan is not None and (
-        plan.original != tuple(job.acceptance(seal) for job in jobs)
-        or not all(job.projected for job in jobs)
-    ):
-        raise IntegrityError(
-            "Anthropic Batch retry differs from the original wave creates"
-        )
-    return tuple(jobs)
+    )
 
 
 def retry_create_receipts(
@@ -516,37 +539,61 @@ def wave_create_receipts_at_cut(
     return receipts
 
 
+STUDY_STATUS_PAGE_SIZE = 128
+
+
+def _original_job_report(job: OriginalJob, seal: str) -> AnthropicOriginalJobV1:
+    acceptance = job.acceptance(seal)
+    return AnthropicOriginalJobV1(
+        ordinal=job.shard.ordinal,
+        shard_id=job.shard.shard_id,
+        state="accepted"
+        if acceptance is not None
+        else "acceptance_uncertain"
+        if job.intent is not None
+        else "ready"
+        if job.claim is not None or job.shard.ordinal == 0
+        else "capacity_waiting",
+        acceptance=acceptance,
+        create_proof_sha256=acceptance.sha256 if acceptance is not None else None,
+    )
+
+
 def original_jobs(
     repository: Repository, manifest: ExecutableRunManifestV14, seal: str
 ) -> tuple[AnthropicOriginalJobV1, ...]:
-    jobs = _read_jobs(
+    return tuple(
+        _original_job_report(job, seal)
+        for job in _iter_jobs(
+            repository,
+            manifest,
+            seal,
+            _account(repository, manifest.run_id),
+            AnthropicBatchAdapter(manifest.batch_context),
+        )
+    )
+
+
+def original_job_page(
+    repository: Repository,
+    manifest: ExecutableRunManifestV14,
+    seal: str,
+    offset: int,
+) -> tuple[tuple[AnthropicOriginalJobV1, ...], int]:
+    """Verify the whole directory but retain only one page and its aggregate."""
+    accepted = 0
+    report: list[AnthropicOriginalJobV1] = []
+    for job in _iter_jobs(
         repository,
         manifest,
         seal,
         _account(repository, manifest.run_id),
         AnthropicBatchAdapter(manifest.batch_context),
-    )
-    report: list[AnthropicOriginalJobV1] = []
-    for job in jobs:
-        acceptance = job.acceptance(seal)
-        report.append(
-            AnthropicOriginalJobV1(
-                ordinal=job.shard.ordinal,
-                shard_id=job.shard.shard_id,
-                state="accepted"
-                if acceptance is not None
-                else "acceptance_uncertain"
-                if job.intent is not None
-                else "ready"
-                if job.claim is not None or job.shard.ordinal == 0
-                else "capacity_waiting",
-                acceptance=acceptance,
-                create_proof_sha256=acceptance.sha256
-                if acceptance is not None
-                else None,
-            )
-        )
-    return tuple(report)
+    ):
+        accepted += job.receipt is not None
+        if offset <= job.shard.ordinal < offset + STUDY_STATUS_PAGE_SIZE:
+            report.append(_original_job_report(job, seal))
+    return tuple(report), accepted
 
 
 def read_wave_create_proof(
@@ -585,7 +632,14 @@ def read_wave_create_proof(
 def _release(session: AnthropicBatchSession, job: OriginalJob) -> ReleasedJob | None:
     receipt = job.receipt
     assert receipt is not None
-    return _release_job(session, job.shard, job.members, receipt)
+    return _release_job(
+        session,
+        job.shard,
+        tuple(
+            members_for_manifest(session.repository, session.run_id, job.shard.shard_id)
+        ),
+        receipt,
+    )
 
 
 def _release_job(
@@ -702,7 +756,8 @@ def _release_job(
             linked.identity.submission_id != receipt.instance_id
             or linked.source_id != source
             or linked.source_position in positions
-            or linked.retained.relative_path is None
+            or linked.capture != session.manifest.capture
+            or (linked.retained.relative_path is not None) != (linked.capture == "full")
             or not tasks
             or tuple(row.task_id for row in results) != tasks
             or any(
@@ -738,7 +793,9 @@ def _release_job(
                 )
             messages.add(message_id)
         retained = repository.get_registered_artifact(run_id, linked.retained.sha256)
-        if retained != linked.retained or store.verify(retained) is None:
+        if retained != linked.retained or (store.verify(retained) is not None) != (
+            linked.capture == "full"
+        ):
             raise IntegrityError("Anthropic wave release lacks its retained response")
         counts[linked.provider_result] += 1
         positions[linked.source_position] = linked.retained.sha256
@@ -853,83 +910,85 @@ async def _dispatch(
         raise IntegrityError(
             "Anthropic original waves require their sealed native output"
         )
-    verified_shard_rows(
-        ArtifactStore(session.store.root, create=False, bounded_reads=True),
-        candidate.shard,
-        candidate.members,
-    )
-    payload = session.shard_payload(candidate.shard)
-    session.adapter._screen_control_evidence(payload)
+    if manifest.capture == "full":
+        verified_shard_rows(
+            ArtifactStore(session.store.root, create=False, bounded_reads=True),
+            candidate.shard,
+            members_for_manifest(repository, run_id, candidate.shard.shard_id),
+        )
     if (
         session.budget.options.max_io_steps - session.budget.steps
-        < session.budget.payload_steps(len(payload)) + 5
+        < session.budget.payload_steps(candidate.shard.input.byte_length) + 5
     ):
         raise LifecycleError(
             "validation",
             "Anthropic original Batch needs more I/O steps to send its wave",
         )
-    session.budget.read_ready()
-    require_wave_run_open(repository, run_id, seal)
-    claim = OriginalWaveClaim(
-        source_manifest_sha256=seal,
-        shard_id=candidate.shard.shard_id,
-        account_sha256=_digest(account),
-        requests=candidate.shard.member_count,
-        previous_release=release,
-    )
-    entity = _CLAIM + candidate.shard.shard_id
-    if candidate.claim is None:
-        session.write_fact("cursor", entity, claim)
-        session.checkpoint("after_anthropic_original_wave", candidate.shard.shard_id)
-    elif candidate.claim != claim:
-        raise IntegrityError(
-            "Anthropic reserved wave differs from its original release"
-        )
-    session._ordinary_scope = candidate.scope
-    session.ordinary_sender = BatchCredentialSenderV1(
-        owner_token=session.token, nonce=account.nonce, key_mac=account.key_mac
-    )
-
-    def guard(intent: BatchOperationIntentV1) -> None:
+    with session.wave_payload(candidate.shard) as payload:
+        session.budget.read_ready()
         require_wave_run_open(repository, run_id, seal)
-        if (
-            intent.shard_id != candidate.shard.shard_id
-            or _account(repository, run_id) != account
-            or _owned_fact(repository, run_id, entity, OriginalWaveClaim) != claim
-        ):
-            raise IntegrityError(
-                "Anthropic wave release or authority changed before create"
+        claim = OriginalWaveClaim(
+            source_manifest_sha256=seal,
+            shard_id=candidate.shard.shard_id,
+            account_sha256=_digest(account),
+            requests=candidate.shard.member_count,
+            previous_release=release,
+        )
+        entity = _CLAIM + candidate.shard.shard_id
+        if candidate.claim is None:
+            session.write_fact("cursor", entity, claim)
+            session.checkpoint(
+                "after_anthropic_original_wave", candidate.shard.shard_id
             )
-        if previous is not None:
-            if session.budget.advances_original_waves:
-                session.budget.read_ready()
-                predecessors = _read_jobs(
-                    repository,
-                    manifest,
-                    seal,
-                    account,
-                    session.adapter,
-                    before_ordinal=candidate.shard.ordinal,
-                )
-                if (
-                    predecessors != jobs[: candidate.shard.ordinal]
-                    or _verify_released_prefix(
-                        session, (*predecessors, replace(candidate, claim=claim))
-                    )
-                    is None
-                ):
-                    raise IntegrityError(
-                        "Anthropic wave predecessor evidence changed before create"
-                    )
-            elif _release(session, previous) != release:
+        elif candidate.claim != claim:
+            raise IntegrityError(
+                "Anthropic reserved wave differs from its original release"
+            )
+        session._ordinary_scope = candidate.scope
+        session.ordinary_sender = BatchCredentialSenderV1(
+            owner_token=session.token, nonce=account.nonce, key_mac=account.key_mac
+        )
+
+        def guard(intent: BatchOperationIntentV1) -> None:
+            require_wave_run_open(repository, run_id, seal)
+            if (
+                intent.shard_id != candidate.shard.shard_id
+                or _account(repository, run_id) != account
+                or _owned_fact(repository, run_id, entity, OriginalWaveClaim) != claim
+            ):
                 raise IntegrityError(
                     "Anthropic wave release or authority changed before create"
                 )
-        session.budget.read_ready()
+            if previous is not None:
+                if session.budget.advances_original_waves:
+                    session.budget.read_ready()
+                    predecessors = _read_jobs(
+                        repository,
+                        manifest,
+                        seal,
+                        account,
+                        session.adapter,
+                        before_ordinal=candidate.shard.ordinal,
+                    )
+                    if (
+                        predecessors != jobs[: candidate.shard.ordinal]
+                        or _verify_released_prefix(
+                            session, (*predecessors, replace(candidate, claim=claim))
+                        )
+                        is None
+                    ):
+                        raise IntegrityError(
+                            "Anthropic wave predecessor evidence changed before create"
+                        )
+                elif _release(session, previous) != release:
+                    raise IntegrityError(
+                        "Anthropic wave release or authority changed before create"
+                    )
+            session.budget.read_ready()
 
-    session.wave_forward_guard = guard
-    received = await session.submit_shard(candidate.shard, payload)
-    return received if isinstance(received, AnthropicBatchCreateReceiptV1) else None
+        session.wave_forward_guard = guard
+        received = await session.submit_shard(candidate.shard, payload)
+        return received if isinstance(received, AnthropicBatchCreateReceiptV1) else None
 
 
 def _authenticate_wave(
@@ -981,16 +1040,19 @@ async def _retry(
         session.manifest_sha256,
     )
     scheduled = session.budget.scheduled
+    partition = manifest.ordinary_partition
+    assert partition is not None
     plan = None
     if session.budget.advances_retry_jobs:
-        partition = manifest.ordinary_partition
-        assert partition is not None
         plan = _ordinary_retry_plan(repository, manifest)
-        if plan is None or (
-            len(plan.shards) == 1
-            and (
-                plan.command.request_uids is None
-                or partition.max_input_bytes <= _LEGACY_WAVE_INPUT_BYTES
+        if partition.envelope_version == 1 and (
+            plan is None
+            or (
+                len(plan.shards) == 1
+                and (
+                    plan.command.request_uids is None
+                    or partition.max_input_bytes <= _LEGACY_WAVE_INPUT_BYTES
+                )
             )
         ):
             raise LifecycleError(
@@ -998,7 +1060,7 @@ async def _retry(
                 "Retry wait requires a registered multi-job retry selection or an "
                 "explicit registered selection on an expanded Anthropic wave seal",
             )
-        if plan.command != command:
+        if plan is not None and plan.command != command:
             raise LifecycleError(
                 "validation",
                 "Anthropic Batch retry slot already belongs to a different retry command",
@@ -1009,7 +1071,9 @@ async def _retry(
             "validation", "Anthropic Batch retry requires the original wave account"
         )
     jobs = _read_jobs(repository, manifest, seal, account, session.adapter)
-    if any(job.shard.member_count > ORDINARY_RETRY_MAX_REQUESTS for job in jobs):
+    if partition.envelope_version == 1 and any(
+        job.shard.member_count > ORDINARY_RETRY_MAX_REQUESTS for job in jobs
+    ):
         raise LifecycleError(
             "validation",
             f"Anthropic Batch retry requires at most {ORDINARY_RETRY_MAX_REQUESTS} "
@@ -1127,8 +1191,17 @@ async def _retry(
         require_previous=require_previous,
         saved_plan=plan,
     )
-    if plan is not None:
-        assert scheduled is not None and scheduled.scope is not None
+    if session.budget.advances_retry_jobs:
+        assert scheduled is not None
+        if scheduled.scope is None:
+            scheduled.scope = CollectWaitScope(
+                seal,
+                {
+                    job.receipt.instance_id: _digest(job.receipt)
+                    for job in jobs
+                    if job.receipt is not None
+                },
+            )
         receipt = result.create_receipt
         if receipt is not None and receipt.instance_id not in scheduled.scope.receipts:
             scheduled.scope = CollectWaitScope(
@@ -1315,8 +1388,10 @@ def _finish_original_anthropic_pass(
     assert status.original_jobs is not None and status.collection is not None
     # Wave proof can verify a retained create receipt before its submission is
     # projected. The V3 jobs companion reads acceptance from that projection.
-    verified_acceptances = sum(
-        job.acceptance is not None for job in status.original_jobs
+    verified_acceptances = (
+        status.anthropic_capacity.accepted_original_jobs
+        if status.anthropic_capacity is not None
+        else sum(job.acceptance is not None for job in status.original_jobs)
     )
     if verified_acceptances > status.batch.accepted_jobs:
         if scheduled is not None:
@@ -1390,6 +1465,10 @@ async def control_original_waves(
         # enforces the sealed source byte ceiling independently.
         source_blocks = (source_bytes + CHUNK_BYTES - 1) // CHUNK_BYTES
         max_steps = 128 + 64 * source_blocks
+        if partition.envelope_version == 2:
+            max_steps = max(
+                max_steps, 128 + budget.payload_steps(partition.max_input_bytes)
+            )
         max_rows = max(max_rows, partition.max_requests + 1)
         defaults = {
             name: value
@@ -1401,8 +1480,10 @@ async def control_original_waves(
         }
         options = budget.options = options.model_copy(update=defaults)
     if (
-        options.deadline_seconds > 30
-        or options.max_polls > 30
+        (
+            partition.envelope_version == 1
+            and (options.deadline_seconds > 30 or options.max_polls > 30)
+        )
         or options.max_io_steps > max_steps
         or options.max_result_rows > max_rows
     ):

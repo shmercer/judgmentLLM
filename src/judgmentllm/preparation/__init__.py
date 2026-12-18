@@ -455,6 +455,7 @@ def prepare_run(
     _batch_job_targets: BatchJobSizeV1 | None = None,
     _ordinary_openai_batch: bool = False,
     _ordinary_anthropic_batch: bool = False,
+    _anthropic_job_targets: BatchJobSizeV1 | None = None,
     _openai_partition_override: OpenAIOrdinaryPartitionV1 | None = None,
     _gemini_execution: bool = False,
     _gemini_direct_envelope: bool = False,
@@ -804,12 +805,20 @@ def prepare_run(
                     else None
                 )
                 messages_partition = (
-                    anthropic_partition(spec)
+                    (
+                        anthropic_partition(spec, _anthropic_job_targets)
+                        if _anthropic_job_targets is not None
+                        else anthropic_partition(spec)
+                    )
                     if _ordinary_anthropic_batch
                     and isinstance(manifest, ExecutableRunManifestV14)
                     and _batch_job_targets is None
                     else None
                 )
+                if _anthropic_job_targets is not None and messages_partition is None:
+                    raise ValueError(
+                        "Job targets require ordinary Anthropic Batch preparation"
+                    )
                 shard_count, member_count, digest = preseal_batches(
                     builder,
                     spec,
@@ -845,7 +854,9 @@ def prepare_run(
                         )
                 if messages_partition is not None and shard_count:
                     assert isinstance(manifest, ExecutableRunManifestV14)
-                    wave_run = shard_count > 1
+                    wave_run = (
+                        messages_partition.envelope_version == 2 or shard_count > 1
+                    )
                     if not wave_run:
                         ((shard, _),) = iter_verified_batch_shards(repository, manifest)
                         wave_run = (

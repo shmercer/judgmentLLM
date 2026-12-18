@@ -1869,10 +1869,11 @@ winners, and per-member usage. A partial cut retains its original watermark.
 ## Run and collect original Anthropic Messages waves
 
 Check `judgmentllm --capabilities` for
-`anthropic-messages-original-wave-wait-v1`. Use the ordinary native Anthropic
-Messages configuration with full capture. Preparation partitions new original
-jobs at 640 physical requests or 32 MiB of encoded input, whichever comes
-first. Keep the same run and store throughout.
+`anthropic-messages-study-capacity-v1`. New ordinary native Messages runs
+split at 5,000 physical requests or 32 MiB of encoded input by default.
+Pass `--max-job-requests 25000 --max-job-input-bytes 134217728` to use the
+expanded limits. Use a smaller count target if your workspace has a lower
+queue limit. Keep the same run and store across all commands.
 
 ```console
 judgmentllm batch prepare --config CONFIG --run ID --store STORE --json
@@ -1888,6 +1889,11 @@ Plain collection and status refresh read accepted jobs. Resume can collect
 and advance one original job, and `--advance-waves` opts in to repeated
 advancement within `--wait-seconds`. An exit of 3 retains pending or
 unresolved work. Read the sealed job order in `data.original_jobs`.
+For study runs, pass `data.anthropic_capacity.next_job_ordinal` to
+`batch status --original-job-offset` until the cursor is null. Each page
+reports aggregate counts. `--wait-seconds` bounds the whole wait.
+`--deadline-seconds` can set a shorter pass on a study run. Local budget
+exhaustion preserves durable progress for a later collect.
 `capacity_waiting` identifies a prepared job awaiting release, `ready`
 identifies the first job or an owned unsent claim, and
 `acceptance_uncertain` identifies a create that cannot be safely repeated.
@@ -1926,7 +1932,7 @@ proof offline with `batch create-proof --shard-id` and optionally
 creates internally. The collection pin, rubric schedule and proof-pinned
 settled-cut publication apply to single-job runs. After all original waves
 settle, use the [explicit retry workflow](#retry-eligible-anthropic-messages-batch-expirations)
-for eligible expirations on runs whose original jobs each had at most 512 requests.
+for verified expirations and attributed server errors on study seals. Historical waves retain their prior expiry-only limits.
 Reopen wave cuts by the ID from `results provenance`
 and use the comparative crosswalk for comparative runs.
 [Wave and collection bounds](native-batch.md#ordinary-anthropic-messages-original-waves)
@@ -2109,8 +2115,9 @@ original configured credential. Omit both selector options to select all
 eligible requests. For a subset, repeat `--request-uid` or pass
 [`--request-uid-file`](#select-batch-retry-requests-from-a-file). Include
 the original `--config` when required to reconstruct the sealed inputs.
-Only `verified_expiration` qualifies. Choose the entire selection before
-dispatch. For a wave run the executor partitions it in sealed order under
+`verified_expiration` qualifies across supported Anthropic runs. A study seal
+also accepts `verified_server_error` for a screened original `api_error`.
+Choose the entire selection before dispatch. For a wave run the executor partitions it in sealed order under
 the saved per-job request count and encoded byte limits.
 
 For original waves, `retry --inspect` returns `data.create_proof_sha256`
@@ -2134,15 +2141,16 @@ command with the same original bundle, retry ID and selection to recover
 a retained acknowledgment or to submit the next job after its predecessor
 settles. An unresolved acknowledgment holds the slot without another POST.
 
-For a registered multi-job retry, or a registered one-job retry with
+For a study seal, add `--wait-seconds` when first invoking or resuming the
+retry. For a historical registered multi-job retry, or a registered one-job retry with
 explicit UIDs on an original wave seal above 4 MiB per job, add
 `--wait-seconds` to the exact command used to register it. Reuse the bundle,
 retry ID, UID selection and original create proof option if supplied. The
 overall wait accepts positive values up to 86,400 seconds. Exit 0 means all
 selected jobs have verified terminal collection. Exit 3 can include a receipt
 for the last accepted job while results remain pending. A fresh process can
-repeat the same wait. Use the ordinary retry command for new selections and
-for single-job pilot seals. Check `--capabilities` for
+repeat the same wait. Use the untimed retry command for new selections on
+historical seals and for single-job pilot seals. Check `--capabilities` for
 `anthropic-messages-wave-retry-wait-v1`.
 
 Open `results provenance --bundle-id BUNDLE` to read the original cut, or

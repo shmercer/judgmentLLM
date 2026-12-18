@@ -31,7 +31,7 @@ dimension. Public Batch job limits from provider docs use decimal MB/GB.
 | Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
 | --- | --- | --- | --- |
 | OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | Ordinary Responses V3 waves default to 5,000 requests or 32 MiB. Opt-in maxima are 25,000 requests and 128 MiB, subject to effective quota. Other OpenAI routes use frozen preparation limits. | V3 original and retry waves allow 256 KiB per record. Each source is bounded by the actual physical job count times that record limit. See [wave bounds](#ordinary-openai-responses-original-waves) for older seals and retries. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
-| Anthropic Messages | 100,000 requests, 256 MB POST body | New full-capture original partitions clip to 640 requests and 32 MiB. See [original waves](#ordinary-anthropic-messages-original-waves) for historical seals and single-job proofs. | 64 KiB per framed record and up to 40 MiB per source on new original seals. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| Anthropic Messages | 100,000 requests, 256 MB POST body | Study defaults are 5,000 requests and 32 MiB per job. Overrides support 25,000 requests and 128 MiB. See [original waves](#ordinary-anthropic-messages-original-waves) for historical seals and single-job proofs. | 64 KiB per framed record, with a sealed source limit based on the effective job count. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
 | Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
 | Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
 
@@ -1300,25 +1300,28 @@ upload authority.
 
 ### Ordinary Anthropic Messages original waves
 
-Full-capture ordinary native rubric and independent forced-choice comparative
-preparation splits Messages requests in seal order at 640 physical requests or
-32 MiB of encoded POST bytes, whichever comes first. The exact bytes include
-the UTF-8 JSON wrapper, commas, escaped prompt and native schema. Grouped rubric tasks
-sharing one Messages request count once. The release keeps up to 32 original
-jobs in one run. Jobs that need the expanded envelope use the original wave
-proof even when the run fits in one job. A single job within the pilot
-envelope (27 comparative requests or 128 rubric requests, and 100,000 input
-bytes) keeps its single-job proof and retry contract. Historical seals,
-including the 512-request and 4 MiB wave seals, keep their recorded envelope.
-The wave partition supplies the input byte limit for preparation, planning, and
-selected retries. The original compiler context still identifies the sealed
-request encoding. An individual request above the job byte bound needs a
-smaller encoded input.
+Ordinary native rubric and independent forced-choice comparative preparations
+use the study envelope at every run size. Jobs split in seal order at 5,000
+physical requests or 32 MiB of encoded POST bytes by default. Set
+`--max-job-requests` and `--max-job-input-bytes` to use another target. The
+installed study envelope supports up to 25,000 requests and 128 MiB per job.
+The exact bytes include the UTF-8 JSON wrapper, commas, escaped prompt and
+native schema. Grouped rubric tasks that share one request count once. One
+item must fit its job byte limit.
 
-The pinned Anthropic SDK buffers the create body. The guarded transport
-compares the serialized POST byte for byte against the sealed input before
-forwarding under the invocation deadline and I/O budget. SDK and HTTP
-transport retries are disabled.
+The V14 seal records the effective limits and version 2 of the partition
+envelope. Small preparations use the same lifecycle as multi-job runs.
+Historical pilot and wave seals retain their original fields, limits, proof
+identities and audit cuts, including the 512-request and 4 MiB and the
+640-request and 32 MiB envelopes. Status uses the original ordinal as its
+cursor. Study status returns at most 128 original jobs per page and reports
+the full original and accepted job counts on each page.
+
+Study submission reconstructs and screens each sealed row, verifies the
+complete POST size and digest, and sends the exact bytes through the guarded
+SDK from an owned temporary stream. SDK and transport retries are disabled.
+Minimal capture keeps the original input and result bodies hash-only in the
+run store. Full capture retains permitted artifacts for later inspection.
 
 The documented Standard Start tier allows 200,000 queued physical requests
 across models and 1,000 Batch API calls per minute. Evaluation organizations
@@ -1359,45 +1362,40 @@ can settle. The published V3 provenance cut preserves all
 prepared jobs and the accepted subset at its watermark. Grouped rubric tasks
 share the physical observation and count usage once.
 
-New original seals allow 64 KiB per framed record, including the delimiter,
-and 40 MiB per result source. Collection streams framed data and checkpoints
-verified members.
-Reopening charges the bytes and I/O steps needed to verify the committed
-prefix again. Full capture needs disk space for the retained inputs, screened
-responses, normalized results and provenance. Synthetic evidence covers a
-640+1 comparative split, a 640-request grouped rubric job with a fragmented
-result source above 32 MiB, direct and comparative input splits near 32 MiB,
-and an explicit selected retry over 16 MiB. The 5,000-request / 32 MiB target
-and 25,000-request / 128 MiB override remain unverified. Publishing a settled cut with a single
-original create proof remains limited to the single-job pilot route.
+Study seals allow 64 KiB per framed result record including the delimiter.
+The source allowance scales with the sealed job count limit. Collection
+streams framed data and commits exact checkpoints. Anthropic serves the
+source as a stream from the beginning. A fresh pass verifies the committed
+prefix and continues into the tail. Set a wait budget that can accommodate
+the prefix replay and remaining work. Shorter passes preserve committed
+results and local budget exhaustion stays a partial collection outcome.
+Full capture requires disk space for screened responses, normalized results
+and provenance. Proof-pinned single-create settled publication retains its
+historical single-job scope. Use named wave cuts with the study envelope.
 [CLI workflow](cli-spec.md#run-and-collect-original-anthropic-messages-waves)
 
 ### Explicit retry of ordinary Messages Batch expirations
 
-Ordinary configured native Messages Batch supports an explicit retry on a
-saved direct rubric or comparative run. Once all original jobs settle, a
-wave run can retry requests from multiple jobs when every original job contains
-at most 512 requests. The executor partitions the entire eligible selection
-in sealed order using the saved encoded byte limit and a request limit of
-512 or the lower saved count limit. An ordinary single-job pilot keeps its
-one-job retry.
+Ordinary configured native Messages Batch supports explicit retry on a
+saved rubric or comparative run. Study retries partition eligible requests in
+sealed order at the saved count and byte limits. Historical expiry-only
+retry limits and authorization records retain their original interpretation.
 
-Anthropic's [Batch processing guide](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
-specifies that an `expired` request never reached the model and is unbilled.
-The [results endpoint](https://platform.claude.com/docs/en/api/http/messages/batches/results)
-keys its outcome to the submitted request by `custom_id`. The retry
-requires a screened, attributable `expired` row and its original
-observation receipt from the exact accepted job's ended result stream.
-The original named cut must include the pinned source and verified EOF.
-Every original member must account for its job's terminal counts without
-gaps, duplicates, disputed rows, cancellation, or ambiguous evidence.
-For waves, the executor verifies every create receipt against the original
-account binding and rechecks the cumulative releases under run ownership
-before sending. A pending, missing, errored, canceled or successfully
-returned request remains outside the eligible class.
+A screened `expired` result is eligible when its original observation and
+ended source are verified. A study seal can also retry an exact `api_error`
+bound to an original errored observation by the screened member evidence.
+Anthropic documents that an errored result did not create a message and that
+a server error can be retried. An invalid request requires a changed request.
+Canceled work, successful requests, unclassified errors, ambiguous or
+disputed rows, and missing evidence are excluded.
+[Anthropic result types and retry behavior](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 
-One owned registration seals every follow-up job under the same retry ID
-and appends one physical attempt for each selected request. Provider parameters, logical
+The named original cut must include the pinned source and verified EOF for
+each accepted job. The original members must reconcile exactly with the
+provider's terminal counts. Before sending, job and member receipts are
+verified again against the original account and run ownership.
+
+The explicit command binds the retry ID and selection. Study registration stages members in bounded pages and can resume with the same selection. Activation seals every follow-up job and appends one physical attempt per selected request before dispatch. Provider parameters, logical
 membership and comparative presentations are preserved. The only wire
 request change is a new deterministic `custom_id`. The original
 credential binding covers the new sender, and the accepted receipt is
@@ -1410,7 +1408,7 @@ has a verified terminal result stream and EOF. Ordinary collection can
 recover and collect the accepted jobs. Only the explicit retry command
 can dispatch another retry job.
 
-For an already registered multi-job selection, repeat the exact
+On a study seal, `--wait-seconds` can register and advance the entire selection. On a historical seal with an already registered multi-job selection, repeat the exact
 `batch retry` command with `--wait-seconds`. This also works for a one-job
 retry with explicit request UIDs when the original wave seal's per-job
 input limit exceeds 4 MiB. Each bounded pass reopens the selection with

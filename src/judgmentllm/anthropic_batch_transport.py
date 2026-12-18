@@ -1,9 +1,11 @@
 """Offline compilation for the pinned Anthropic Messages Batch route."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import import_module, metadata
-from typing import Literal, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import field_validator
 
@@ -51,6 +53,9 @@ from judgmentllm.reasoning import ReasoningPolicyV1
 from judgmentllm.service_tiers import service_policy
 from judgmentllm.transport import _contract
 
+if TYPE_CHECKING:
+    from judgmentllm.batch_job_plan import BatchJobSizeV1
+
 # pyright: reportPrivateUsage=false
 
 BATCH_PATH = "/v1/messages/batches"
@@ -68,6 +73,11 @@ ORDINARY_RETRY_MAX_REQUESTS = 512
 PRACTICAL_MAX_REQUESTS = 640
 PRACTICAL_MAX_INPUT_BYTES = 32 * 1024**2
 PRACTICAL_MAX_RESULT_BYTES = PRACTICAL_MAX_REQUESTS * ORDINARY_RESULT_RECORD_BYTES
+PROVIDER_MAX_REQUESTS = 100_000
+PROVIDER_MAX_INPUT_BYTES = 256_000_000
+STUDY_DEFAULT_REQUESTS = 5_000
+STUDY_MAX_REQUESTS = 25_000
+STUDY_MAX_INPUT_BYTES = 128 * 1024**2
 
 
 def pilot_member_limit(*, native_comparative: bool) -> int:
@@ -78,11 +88,12 @@ def pilot_member_limit(*, native_comparative: bool) -> int:
     )
 
 
-def ordinary_partition(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 | None:
+def ordinary_partition(
+    spec: RunSpecification, targets: BatchJobSizeV1 | None = None
+) -> AnthropicOrdinaryPartitionV1 | None:
     """Choose job targets within the verified collector and ordinary route."""
     if not (
         isinstance(spec, RunSpecV3)
-        and spec.capture == "full"
         and spec.prompt.structured_output == "native"
         and spec.prompt.native_mechanism == "anthropic.messages.output_config.format"
         and spec.generation is not None
@@ -103,10 +114,19 @@ def ordinary_partition(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 |
         return None
     if spec.generation.max_output_tokens > (2048 if comparative else 8192):
         return None
+    max_requests = targets.max_requests if targets else STUDY_DEFAULT_REQUESTS
+    max_input_bytes = targets.max_input_bytes if targets else PRACTICAL_MAX_INPUT_BYTES
+    if (
+        max_requests > PROVIDER_MAX_REQUESTS
+        or max_input_bytes > PROVIDER_MAX_INPUT_BYTES
+    ):
+        raise ValueError("Anthropic Batch targets exceed provider job limits")
+    max_requests = min(max_requests, STUDY_MAX_REQUESTS)
     return AnthropicOrdinaryPartitionV1(
-        max_requests=PRACTICAL_MAX_REQUESTS,
-        max_input_bytes=PRACTICAL_MAX_INPUT_BYTES,
-        max_result_source_bytes=PRACTICAL_MAX_RESULT_BYTES,
+        envelope_version=2,
+        max_requests=max_requests,
+        max_input_bytes=min(max_input_bytes, STUDY_MAX_INPUT_BYTES),
+        max_result_source_bytes=max_requests * ORDINARY_RESULT_RECORD_BYTES,
     )
 
 
@@ -323,12 +343,12 @@ class PreparedAnthropicBatchRequest(PreparedRequest):
 
 
 def encode_row(member_key: str, wire: PreparedAnthropicBatchRequest) -> bytes:
+    return frame_member(member_key, wire.payload)
+
+
+def frame_member(member_key: str, payload: bytes) -> bytes:
     return (
-        b'{"custom_id":'
-        + canonical_bytes(member_key)
-        + b',"params":'
-        + wire.payload
-        + b"}"
+        b'{"custom_id":' + canonical_bytes(member_key) + b',"params":' + payload + b"}"
     )
 
 

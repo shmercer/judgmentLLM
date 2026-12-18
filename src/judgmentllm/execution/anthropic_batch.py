@@ -12,12 +12,14 @@ import stat
 import sys
 import uuid
 from collections import Counter
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from hashlib import sha256
 from itertools import islice
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal, Protocol, TypeVar
 
 from pydantic import Field, ValidationError
@@ -128,7 +130,12 @@ from judgmentllm.preparation import (
     open_prepared_run,
     preflight_run_write,
 )
-from judgmentllm.preparation.batch import members_for
+from judgmentllm.preparation.batch import (
+    encode_row,
+    members_for,
+    reconstruct,
+    shard_framing,
+)
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     NativeBatchManifest,
@@ -147,7 +154,11 @@ from judgmentllm.providers.anthropic_batch_response import (
     AnthropicFailureCategory,
     ScreenedAnthropicBatchRowV1,
 )
-from judgmentllm.providers.batch_protocol import BatchAdapter, BatchEvidenceWithheld
+from judgmentllm.providers.batch_protocol import (
+    BatchAdapter,
+    BatchCreateBody,
+    BatchEvidenceWithheld,
+)
 from judgmentllm.providers.protocol import ProviderResponse
 
 if TYPE_CHECKING:
@@ -484,8 +495,55 @@ class AnthropicBatchSession(BatchSession):
             self.checkpoint("after_anthropic_batch_headers", diagnostic.stage)
         return digest
 
+    @contextmanager
+    def wave_payload(
+        self, shard: AnthropicBatchShardV1
+    ) -> Generator[bytes | BatchCreateBody]:
+        assert self.prepared is not None
+        assert isinstance(self.manifest, ExecutableRunManifestV14)
+        partition = self.manifest.ordinary_partition
+        if partition is None or partition.envelope_version == 1:
+            payload = self.shard_payload(shard)
+            self.adapter._screen_control_evidence(payload)  # pyright: ignore[reportPrivateUsage]
+            yield payload
+            return
+        if shard.context != self.adapter.context() or (
+            self.store.verify(shard.input) is not None
+        ) != (self.manifest.capture == "full"):
+            raise IntegrityError("Anthropic Batch create lacks its sealed input")
+        prefix, separator, suffix, media = shard_framing(shard.context)
+        with TemporaryFile(dir=self.store.root) as body:
+            digest = sha256()
+
+            def append(data: bytes) -> None:
+                digest.update(data)
+                body.write(data)
+
+            append(prefix)
+            for count, member in enumerate(
+                members_for(self.prepared, shard.shard_id), 1
+            ):
+                self.budget.remaining()
+                _, wire = reconstruct(self.prepared, self.adapter, member)
+                row = encode_row(member.member_key, wire)
+                self.adapter._screen_control_evidence(row)  # pyright: ignore[reportPrivateUsage]
+                if count > 1:
+                    append(separator)
+                append(row)
+            append(suffix)
+            if (digest.hexdigest(), body.tell(), media) != (
+                shard.input.sha256,
+                shard.input.byte_length,
+                shard.input.media_type,
+            ):
+                raise IntegrityError(
+                    "Anthropic Batch create body differs from its seal"
+                )
+            body.seek(0)
+            yield BatchCreateBody(shard.input, body, shard.member_count)
+
     async def submit_shard(
-        self, shard: BatchShardV1, payload: bytes
+        self, shard: BatchShardV1, payload: bytes | BatchCreateBody
     ) -> BatchOperationReceiptV1 | None:
         disputed = self.repository.connection.execute(
             "SELECT 1 FROM batch_prepared_members m "
@@ -1187,10 +1245,21 @@ class AnthropicBatchSession(BatchSession):
             self._fail(ready.source_id, error.code)
         except BatchEvidenceWithheld:
             self._fail(ready.source_id, "unsafe_metadata")
-        except (BudgetExhausted, TimeoutError, OSError):
+        except (BudgetExhausted, TimeoutError, OSError) as error:
             self.selection_pending = True
             if self.budget.scheduled is not None:
                 self.budget.scheduled.interrupted = True
+            partition = (
+                self.manifest.ordinary_partition
+                if isinstance(self.manifest, ExecutableRunManifestV14)
+                else None
+            )
+            if (
+                partition is not None
+                and partition.envelope_version == 2
+                and isinstance(error, (BudgetExhausted, TimeoutError))
+            ):
+                return True
             admission = self._admission(ready.source_id)
             cursor = self._cursor(ready.source_id)
             if (
@@ -1268,7 +1337,18 @@ class AnthropicBatchSession(BatchSession):
 
         receipts: dict[str, AnthropicBatchMemberReceiptV1] = {}
         ahead: AnthropicBatchMemberReceiptV1 | None = None
-        for member in by_key.values():
+        partition = self.manifest.ordinary_partition
+        study = partition is not None and partition.envelope_version == 2
+        receipt_keys = by_key
+        if study:
+            receipt_keys = {
+                key: by_key[key]
+                for (key,) in self.repository.connection.execute(
+                    "SELECT member_key FROM batch_member_receipts WHERE run_id=? AND shard_id=?",
+                    (self.run_id, shard.shard_id),
+                )
+            }
+        for member in receipt_keys.values():
             self.budget.remaining()
             receipt = load_receipt(member.member_key)
             if receipt is None:
@@ -1335,7 +1415,7 @@ class AnthropicBatchSession(BatchSession):
         stalls = (
             0 if previous is None or target > previous.frontier else previous.stalls
         )
-        if stalls >= 3:
+        if stalls >= 3 and not study:
             self._fail(source, "collection_no_progress")
             return
 
@@ -1373,7 +1453,7 @@ class AnthropicBatchSession(BatchSession):
                 AnthropicBatchAdmissionV1(
                     sequence=previous.sequence + 1 if previous else 1,
                     frontier=target,
-                    stalls=stalls + 1,
+                    stalls=min(3, stalls + 1),
                     code="admitted",
                 ),
             )
@@ -2295,6 +2375,7 @@ def ordinary_batch_scope(
         return None
     if (
         model == "claude-haiku-5-5"
+        and manifest.ordinary_partition is None
         and manifest.execution.grouping == "independent"
         and not manifest.execution.explanations
         and manifest.batch_member_count == 1
@@ -2549,11 +2630,7 @@ def _inspect_retry_authorization(
         )
     if plan is not None:
         wanted = set(plan.request_uids)
-        eligible = tuple(
-            row.request_uid
-            for row in selection.requests
-            if row.reason == "verified_expiration"
-        )
+        eligible = tuple(row.request_uid for row in selection.requests if row.eligible)
         if (
             original != plan.original
             or selection.audit_manifest_sha256 != plan.audit_manifest_sha256
@@ -2637,11 +2714,9 @@ async def _dispatch_ordinary_retry(
     if plan is None:
         plan = prepare(session, command, selection, original)
     shard = plan.shards[index]
-    payload = session.shard_payload(shard)
-    minimum_steps = session.budget.payload_steps(len(payload)) + 5
+    minimum_steps = session.budget.payload_steps(shard.input.byte_length) + 5
     if session.budget.options.max_io_steps - session.budget.steps < minimum_steps:
         return BoundBatchOutcome("partial")
-    session.adapter._screen_control_evidence(payload)  # pyright: ignore[reportPrivateUsage]
     await session.adapter._execution_client()  # pyright: ignore[reportPrivateUsage]
     session.retry_binding = (
         BatchCredentialSenderV1(
@@ -2706,7 +2781,8 @@ async def _dispatch_ordinary_retry(
             session.budget.remaining()
 
         session.wave_forward_guard = guard
-    receipt = await session.submit_shard(shard, payload)
+    with session.wave_payload(shard) as payload:
+        receipt = await session.submit_shard(shard, payload)
     if not isinstance(receipt, AnthropicBatchCreateReceiptV1):
         return BoundBatchOutcome("partial")
     return BoundBatchOutcome(
