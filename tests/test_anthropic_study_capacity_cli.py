@@ -91,6 +91,11 @@ def test_new_small_default_uses_study_contract(tmp_path: Path) -> None:
         code=77,
     )
     assert _proof(tmp_path, scope, seal, job)["state"] == "accepted"
+    intent = original_create_intents(tmp_path)
+    assert len(intent) == 1
+    cli(tmp_path, "batch", "collect", *scope, mode="ordinary-replaced", code=2)
+    assert _posts(service) == [("POST", BATCH)]
+    assert original_create_intents(tmp_path) == intent
     status = cli(
         tmp_path,
         "batch",
@@ -102,6 +107,7 @@ def test_new_small_default_uses_study_contract(tmp_path: Path) -> None:
         mode="ordinary",
     )
     assert status["data"]["batch"]["accepted_jobs"] == 1
+    assert original_create_intents(tmp_path) == intent
     assert len(records(companion(_audit(tmp_path, scope), "members.jsonl"))) == 2
     assert _posts(service) == [("POST", BATCH)]
 
@@ -594,3 +600,136 @@ def test_installed_study_settles_more_than_32_original_jobs(tmp_path: Path) -> N
     )
     assert len(records(companion(_audit(tmp_path, scope), "jobs.jsonl"))) == 35
     assert _posts(service) == [("POST", BATCH)] * 35
+
+
+def original_create_intents(root: Path) -> list[tuple[str, str]]:
+    from judgmentllm.persistence.repository import ReadOnlyRepository
+
+    with ReadOnlyRepository(root / "store") as repository:
+        return [
+            (row[0], row[1])
+            for row in repository.connection.execute(
+                "SELECT instance_id,record_json FROM batch_operations "
+                "WHERE run_id='001' AND kind='create' ORDER BY sequence"
+            )
+        ]
+
+
+def test_study_create_reconstruction_deadline_leaves_no_intent_or_send(
+    tmp_path: Path,
+) -> None:
+    service, scope, prepared = prepare(tmp_path, 2, input_padding=2000)
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        mode="ordinary",
+        fault="deadline_during_create_reconstruction",
+        code=3,
+    )
+    assert service.events() == [("DEADLINE", "sealed-body")]
+    assert original_create_intents(tmp_path) == []
+    cli(tmp_path, "batch", "collect", *scope, mode="ordinary", code=3)
+    assert _posts(service) == []
+    # A new explicit submit can act because no intent or forward was committed.
+    cli(tmp_path, "batch", "submit", *scope, mode="ordinary", code=3)
+    assert _posts(service) == [("POST", BATCH)]
+    [(instance, raw)] = original_create_intents(tmp_path)
+    manifest = Path(prepared["artifacts"]["manifest"]).read_bytes()
+    assert json.loads(raw)["manifest_sha256"] == hashlib.sha256(manifest).hexdigest()
+    cli(tmp_path, "batch", "collect", *scope, "--wait", mode="ordinary")
+    assert [intent for intent, _ in original_create_intents(tmp_path)] == [instance]
+    assert _posts(service) == [("POST", BATCH)]
+
+
+@pytest.mark.parametrize(
+    ("fault", "exit_code", "post_count"),
+    [
+        ("before_batch_forward", 77, 0),
+        ("interrupt_during_create_stream", 77, 1),
+        ("lost_ack", 3, 1),
+    ],
+)
+def test_study_unacknowledged_create_holds_same_intent(
+    tmp_path: Path,
+    fault: str,
+    exit_code: int,
+    post_count: int,
+) -> None:
+    service, scope, prepared = prepare(tmp_path, 2, input_padding=2200)
+    manifest = Path(prepared["artifacts"]["manifest"]).read_bytes()
+    seal = hashlib.sha256(manifest).hexdigest()
+    job = prepared["data"]["original_jobs"][0]
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        fault=fault,
+        code=exit_code,
+        mode="ordinary",
+    )
+    intent = original_create_intents(tmp_path)
+    assert len(intent) == 1
+    assert json.loads(intent[0][1])["manifest_sha256"] == seal
+    assert _proof(tmp_path, scope, seal, job)["state"] == "unresolved"
+    assert _posts(service) == [("POST", BATCH)] * post_count
+    if fault == "interrupt_during_create_stream":
+        assert ("CREATE_BYTES", "65536") in service.events()
+    elif fault == "lost_ack":
+        # The provider fixture accepted the whole create despite the lost response.
+        assert len(json.loads(service.body())["requests"]) == 2
+
+    traffic = service.events()
+    for action in ("collect", "resume", "submit"):
+        result = cli(tmp_path, "batch", action, *scope, mode="ordinary", code=3)["data"]
+        assert result["original_jobs"][0]["state"] == "acceptance_uncertain"
+        assert result["batch"]["accepted_jobs"] == 0
+        assert original_create_intents(tmp_path) == intent
+        assert service.events() == traffic
+
+
+@pytest.mark.resource
+@pytest.mark.parametrize("job_count", [257, 1025])
+def test_installed_study_job_directory_storage_profile(
+    tmp_path: Path, job_count: int
+) -> None:
+    require_resource()
+    service, scope, prepared = prepare(tmp_path, job_count, "--max-job-requests", "1")
+    status = cli(
+        tmp_path,
+        "batch",
+        "status",
+        *scope,
+        "--original-job-offset",
+        "128",
+        mode="closed",
+    )["data"]
+    assert prepared["data"]["anthropic_capacity"]["original_job_count"] == job_count
+    assert status["anthropic_capacity"]["original_job_count"] == job_count
+    assert len(status["original_jobs"]) == 128
+    assert service.events() == []
+    cli(
+        tmp_path,
+        "batch",
+        "submit",
+        *scope,
+        "--deadline-seconds",
+        "180",
+        mode="ordinary",
+        code=3,
+    )
+    status = cli(
+        tmp_path,
+        "batch",
+        "collect",
+        *scope,
+        "--wait",
+        "--deadline-seconds",
+        "180",
+        mode="ordinary",
+        code=3,
+    )["data"]
+    assert status["anthropic_capacity"]["accepted_original_jobs"] == 1
+    assert _posts(service) == [("POST", BATCH)]

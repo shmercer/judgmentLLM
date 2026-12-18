@@ -239,7 +239,10 @@ async def ordinary_forward(request: httpx2.Request) -> httpx2.Response:
 def ordinary_transport(*, retries: int, trust_env: bool) -> httpx2.MockTransport:
     assert retries == 0 and not trust_env
     transport = httpx2.MockTransport(ordinary_forward)
-    if service.get("study_create_witnesses"):
+    if (
+        service.get("study_create_witnesses")
+        or fault == "interrupt_during_create_stream"
+    ):
         original = transport.handle_async_request
 
         async def handle(request: httpx2.Request) -> httpx2.Response:
@@ -248,6 +251,15 @@ def ordinary_transport(*, retries: int, trust_env: bool) -> httpx2.MockTransport
                     "Bearer synthetic-anthropic-carrier-alpha-key"
                 ]
                 assert not request.headers.get_list("anthropic-workspace-id")
+                if fault == "interrupt_during_create_stream":
+                    service.record("POST", request.url.path)
+                    stream = request.stream
+                    assert isinstance(stream, httpx2.AsyncByteStream)
+                    async for chunk in stream:
+                        assert 0 < len(chunk) < int(request.headers["content-length"])
+                        service.record("CREATE_BYTES", str(len(chunk)))
+                        os._exit(77)
+                    raise AssertionError("the create yielded no bytes")
                 return await service.streamed_create(request)
             return await original(request)
 
@@ -315,6 +327,20 @@ with ExitStack() as stack:
         patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
     )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if fault == "deadline_during_create_reconstruction":
+        reconstruct = anthropic_batch.reconstruct
+
+        def expire_during_reconstruction(*args: Any, **kwargs: Any) -> Any:
+            result = reconstruct(*args, **kwargs)
+            loop = asyncio.get_running_loop()
+            now = loop.time
+            stack.enter_context(patch.object(loop, "time", lambda: now() + 60))
+            service.record("DEADLINE", "sealed-body")
+            return result
+
+        stack.enter_context(
+            patch.object(anthropic_batch, "reconstruct", expire_during_reconstruction)
+        )
     if fault == "before_wave_finish":
 
         def interrupt_wave_finish(session: AnthropicBatchSession) -> None:
