@@ -1286,7 +1286,7 @@ def test_installed_retry_has_no_public_account_proof(
 
 
 @pytest.mark.parametrize("model", ["gpt-6-luna", "gpt-6.1-terra"])
-def test_explicit_cache_batch_rejects_split_groups(tmp_path: Path, model: str) -> None:
+def test_explicit_cache_batch_prepares_split_groups(tmp_path: Path, model: str) -> None:
     slug = model.replace("-", "_").replace(".", "_")
     source = PACKAGE / "sources/rubric/configs" / f"{slug}__all_12_score_only.yaml"
     spec = load_run_spec(source)
@@ -1308,7 +1308,9 @@ def test_explicit_cache_batch_rejects_split_groups(tmp_path: Path, model: str) -
     data["execution"]["cache_policy"] = "explicit"
     data["prompt"]["cache_breakpoints"] = [{"after": "output_instructions"}]
     config.write_text(json.dumps(data), encoding="utf-8")
-    cli(tmp_path, *preview, "--trait", TRAIT, exit_code=2)
+    explicit = cli(tmp_path, *preview, "--trait", TRAIT)
+    assert explicit["text"] == off["text"]
+    assert len(explicit["explicit_cache"]["prefixes"]) == 1
     store = tmp_path / "store"
     cli(
         tmp_path,
@@ -1318,9 +1320,8 @@ def test_explicit_cache_batch_rejects_split_groups(tmp_path: Path, model: str) -
         str(config),
         "--store",
         str(store),
-        exit_code=2,
     )
-    assert not store.exists()
+    assert store.exists()
     assert service.events() == []
 
 

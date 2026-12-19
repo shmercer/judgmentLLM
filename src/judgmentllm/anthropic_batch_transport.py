@@ -26,6 +26,7 @@ from judgmentllm.batch_models import (
     AnthropicBatchContextV1,
     AnthropicOrdinaryPartitionV1,
 )
+from judgmentllm.cache_policy import ANTHROPIC_EXPLICIT_BATCH_MODELS
 from judgmentllm.config import RunSpecification, RunSpecV3, validate_run_spec
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.native_schema import NativeProjectionScopeV1
@@ -62,7 +63,7 @@ BATCH_PATH = "/v1/messages/batches"
 BATCH_ORIGIN = "https://api.anthropic.com"
 HAIKU_SENDER = "anthropic-ordinary-haiku-sender"
 SONNET_SENDER = "anthropic-ordinary-sonnet-sender"
-ANTHROPIC_BATCH_NATIVE_MODELS = frozenset({"claude-haiku-5-5", "claude-sonnet-5-5"})
+ANTHROPIC_BATCH_NATIVE_MODELS = ANTHROPIC_EXPLICIT_BATCH_MODELS
 ORDINARY_COMPARATIVE_MAX_MEMBERS = 27
 ORDINARY_RUBRIC_MAX_MEMBERS = 128
 ORDINARY_MAX_INPUT_BYTES = 100_000
@@ -94,6 +95,7 @@ def ordinary_partition(
     """Choose job targets within the verified collector and ordinary route."""
     if not (
         isinstance(spec, RunSpecV3)
+        and spec.execution.cache_policy == "off"
         and spec.prompt.structured_output == "native"
         and spec.prompt.native_mechanism == "anthropic.messages.output_config.format"
         and spec.generation is not None
@@ -181,15 +183,21 @@ def require_anthropic_batch(
         not isinstance(spec, RunSpecV3)
         or (spec.provider, spec.endpoint, spec.execution.mode)
         != ("anthropic", "messages", "batch_native")
-        or spec.execution.cache_policy != "off"
         or spec.execution.tier is not None
         or spec.execution.bulk_limits is not None
-        or spec.prompt.cache_breakpoints is not None
         or spec.account_scope is not None
         or spec.strict_capabilities
     ):
         raise ValueError(
-            "Anthropic Batch requires V3 non-strict Messages, cache OFF, and no tier, account or bulk override"
+            "Anthropic Batch requires V3 non-strict Messages and no tier, account or bulk override"
+        )
+    if spec.execution.cache_policy != "off" and (
+        for_dispatch
+        or spec.cache_policy_version != 3
+        or spec.execution.cache_policy != "explicit"
+    ):
+        raise ValueError(
+            "Anthropic explicit caching is limited to offline Batch preparation"
         )
     native = spec.prompt.structured_output == "native"
     if native and spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS:
@@ -314,8 +322,12 @@ def _output(spec: RunSpecV3, request: PlannedRequest) -> OutputCommitmentV5:
             else "adapter_default_4096",
             effective_max_tokens=4096 if limit is None else limit,
             service_tier="standard_only",
-            cache="off",
+            cache="explicit_semantic" if spec.cache_policy_version == 3 else "off",
+            cache_ttl=(spec.prompt.anthropic_cache_ttl or "5m")
+            if spec.cache_policy_version == 3
+            else None,
         ),
+        cache_breakpoints=tuple(spec.prompt.cache_breakpoints or ()) or None,
         schema_text=raw.decode("utf-8"),
         schema_sha256=bytes_digest(raw),
         neutral_semantic_sha256=semantic_digest(
@@ -368,6 +380,7 @@ def compile_request(
         prompt=rendered.text,
         output=output,
         generation=checked.generation,
+        cache_prefixes=rendered.cache_prefixes,
     )
     return PreparedAnthropicBatchRequest(
         request_uid=dependency.request.request_uid,

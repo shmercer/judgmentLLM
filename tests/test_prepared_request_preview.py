@@ -14,6 +14,7 @@ from gemini_fixture import batch_preparation_case
 from test_decisions_contracts import pair_spec, presentation
 from test_decisions_lifecycle import native_spec
 
+from judgmentllm import cache_advisory
 from judgmentllm.config import (
     GenerationSpec,
     RunSpecification,
@@ -25,22 +26,27 @@ from judgmentllm.config import (
 from judgmentllm.decisions.records import project_presentation
 from judgmentllm.io import read_pairs, write_jsonl
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.models import ResponseItem
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import ArtifactIdentity
 from judgmentllm.preparation import open_prepared_run, prepare_run
-from judgmentllm.preparation.batch import iter_verified_batch_shards
+from judgmentllm.preparation.batch import iter_verified_batch_shards, reconstruct
 from judgmentllm.preparation.decisions import DecisionsPreparedRun
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
+    ExecutableRunManifestV14,
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
     ExecutableRunManifestV20,
 )
 from judgmentllm.prepared_preview import (
+    PreparedRequestEntry,
     preview_prepared_request,
     private_preview_content,
 )
+from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
+from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from judgmentllm.reasoning import ReasoningSpec
 
 _DECISIONS = (
@@ -1471,6 +1477,295 @@ def test_minimal_capture_missing_selector_and_unsupported_route(tmp_path: Path) 
     )
 
 
+def _explicit_config(
+    directory: Path, *, provider: str = "anthropic", ttl: str | None = "1h"
+) -> Path:
+    spec = _terra_spec(directory)
+    data = spec.model_dump(mode="json")
+    if provider == "anthropic":
+        data.update(
+            provider="anthropic", endpoint="messages", model="claude-sonnet-5-5"
+        )
+        data["prompt"].update(
+            native_mechanism="anthropic.messages.output_config.format",
+            anthropic_cache_ttl=ttl,
+        )
+    inputs = directory / "essays.jsonl"
+    write_jsonl(
+        inputs,
+        [
+            ResponseItem(item_id="001", text="A neighbor cared for a small garden. 雪"),
+            ResponseItem(
+                item_id="002", text="My draft argued for a local library, with reasons."
+            ),
+        ],
+    )
+    data["input"] = {"path": str(inputs), "format": "jsonl"}
+    data["execution"]["cache_policy"] = "explicit"
+    data["exemplars"][0]["metadata"] = {"z": "first field", "a": "second field"}
+    data["prompt"]["cache_breakpoints"] = [
+        {"after": "assessment"},
+        {"after": "exemplar", "exemplar_id": "001"},
+        {"after": "exemplar", "exemplar_id": "002"},
+        {"after": "output_instructions"},
+    ]
+    config = directory / "explicit.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    return config
+
+
+@pytest.mark.parametrize(
+    ("provider", "ttl"), [("openai", None), ("anthropic", None), ("anthropic", "1h")]
+)
+def test_explicit_batch_preview_matches_each_sealed_row(
+    tmp_path: Path, provider: str, ttl: str | None
+) -> None:
+    config = _explicit_config(tmp_path, provider=provider, ttl=ttl)
+    reports = [_preview(config, "--item-id", item)["data"] for item in ("001", "002")]
+    entries = [report["requests"][0] for report in reports]
+    assert entries[0]["cache"] == entries[1]["cache"]
+    assert entries[0]["prompt_text"] != entries[1]["prompt_text"]
+    for entry in entries:
+        cache = entry["cache"]
+        assert cache["version"] == 1 and cache["qualification"] == "offline_candidate"
+        assert cache["provider_reference_tokens"] == (
+            512 if provider == "anthropic" else 1024
+        )
+        assert cache["effective_ttl"] == (
+            ttl or ("5m" if provider == "anthropic" else "30m")
+        )
+        assert len(cache["prefixes"]) == 4
+        assert {mark["matching_requests"] for mark in cache["prefixes"]} == {2}
+        body = json.loads(entry["payload_text"])
+        if provider == "anthropic":
+            blocks = body["messages"][0]["content"]
+            assert all(
+                block["cache_control"] == {"type": "ephemeral", "ttl": ttl or "5m"}
+                for block in blocks[:-1]
+            )
+            assert "cache_control" not in blocks[-1] and "cache_control" not in body
+            assert body["output_config"]["format"]["type"] == "json_schema"
+        else:
+            blocks = body["input"][0]["content"]
+            assert all(
+                block["prompt_cache_breakpoint"] == {"mode": "explicit"}
+                for block in blocks[:-1]
+            )
+            assert "prompt_cache_breakpoint" not in blocks[-1]
+        assert "".join(block["text"] for block in blocks) == entry["prompt_text"]
+        for marker, end in zip(cache["prefixes"], range(1, 5), strict=True):
+            prefix = "".join(block["text"] for block in blocks[:end]).encode()
+            assert marker["prefix"] == {
+                "sha256": bytes_digest(prefix),
+                "byte_length": len(prefix),
+            }
+            assert b"neighbor cared" not in prefix and b"My draft argued" not in prefix
+
+    store = tmp_path / "sealed"
+    _cli(
+        tmp_path,
+        "batch",
+        "prepare",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--run",
+        "preview",
+    )
+    with open_prepared_run("preview", store=store) as frozen:
+        manifest = frozen.manifest
+        assert isinstance(
+            manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+        )
+        assert manifest.cache_policy_version == 3
+        ((_, members),) = iter_verified_batch_shards(frozen.repository, manifest)
+        if isinstance(manifest, ExecutableRunManifestV13):
+            adapter = OpenAIBatchAdapter(manifest.batch_context)
+        else:
+            adapter = AnthropicBatchAdapter(manifest.batch_context)
+        for entry, member in zip(entries, members, strict=True):
+            _, reopened = reconstruct(frozen, adapter, member)
+            assert reopened.payload == entry["payload_text"].encode()
+            assert entry["batch_member"]["row_sha256"] == member.row_sha256
+            assert entry["batch_member"]["row_bytes"] == member.row_bytes
+            assert entry["payload_text"].encode() == frozen.store.read(member.payload)
+    rejected = _cli(
+        tmp_path, "batch", "submit", "--store", str(store), "--run", "preview", status=2
+    )
+    assert rejected["error"]["category"] == "unsupported_capability"
+
+
+def test_anthropic_cohort_commits_reasoning_controls(tmp_path: Path) -> None:
+    config = _explicit_config(tmp_path)
+    baseline = _preview(config, "--item-id", "001")["data"]["requests"][0]["cache"]
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["generation"]["reasoning"] = {"mode": "adaptive", "effort": "low"}
+    config.write_text(json.dumps(data), encoding="utf-8")
+    changed = _preview(config, "--item-id", "001")["data"]["requests"][0]["cache"]
+    for old, new in zip(baseline["prefixes"], changed["prefixes"], strict=True):
+        assert old["prefix"] == new["prefix"]
+        assert old["cohort_sha256"] != new["cohort_sha256"]
+
+
+def test_openai_batch_preview_reports_token_estimates_that_straddle_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _explicit_config(tmp_path, provider="openai")
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["prompt"]["cache_breakpoints"] = data["prompt"]["cache_breakpoints"][:2]
+    config.write_text(json.dumps(data), encoding="utf-8")
+    (original,) = preview_prepared_request(config, item_id="001").requests
+    first, second, _ = json.loads(original.payload_text)["input"][0]["content"]
+    # Joining two wire blocks can change BPE merges at their boundary.
+    counts: dict[str, int] = {
+        first["text"]: 500,
+        second["text"]: 524,
+        first["text"] + second["text"]: 1023,
+    }
+    monkeypatch.setattr(
+        cache_advisory, "_estimator", lambda: ("ready", counts.__getitem__)
+    )
+
+    (preview,) = preview_prepared_request(config, item_id="001").requests
+    assert preview.payload_text == original.payload_text
+    assert preview.cache is not None
+    first_marker, second_marker = preview.cache.prefixes
+    assert first_marker.warnings == ("below_minimum",)
+    assert second_marker.warnings == ("near_minimum", "disagreement")
+    assert second_marker.estimated_tokens == 1023
+    assert second_marker.wire_block_estimated_tokens == 1024
+
+
+def test_explicit_batch_preview_bounds_logical_tasks_before_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _explicit_config(tmp_path, provider="openai")
+    data = json.loads(config.read_text(encoding="utf-8"))
+    traits = data["rubric"]["traits"]
+    traits.append({**traits[-1], "trait_id": "additional_trait"})
+    config.write_text(json.dumps(data), encoding="utf-8")
+    write_jsonl(
+        Path(data["input"]["path"]),
+        [
+            ResponseItem(item_id=f"{index:03}", text=f"Synthetic essay {index}.")
+            for index in range(60)
+        ],
+    )
+
+    def unexpected_render(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("An over-budget rubric plan reached rendering.")
+
+    monkeypatch.setattr(
+        "judgmentllm.prepared_preview.render_batch_request", unexpected_render
+    )
+    with pytest.raises(LifecycleError, match="768 rubric tasks") as error:
+        preview_prepared_request(config, item_id="000")
+    assert error.value.category == "validation"
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_explicit_batch_preview_bounds_repeated_ids_without_dumping_whole_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: str
+) -> None:
+    config = _explicit_config(tmp_path, provider="openai")
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["capture"] = capture
+    config.write_text(json.dumps(data), encoding="utf-8")
+    item_id = "😀" * 150_000
+    write_jsonl(
+        Path(data["input"]["path"]),
+        [ResponseItem(item_id=item_id, text="Synthetic essay.")],
+    )
+
+    model_dump = PreparedRequestEntry.model_dump
+
+    def only_bounded_metadata(
+        entry: PreparedRequestEntry, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        assert capture == "full", "minimal capture built a report entry"
+        assert {"tasks", "prompt_text", "payload_text"} <= kwargs.get("exclude", set())
+        return model_dump(entry, *args, **kwargs)
+
+    monkeypatch.setattr(PreparedRequestEntry, "model_dump", only_bounded_metadata)
+    if capture == "full":
+        with pytest.raises(LifecycleError, match="report read and output budget"):
+            preview_prepared_request(config, item_id=item_id)
+    else:
+        preview = preview_prepared_request(config, item_id=item_id)
+        assert preview.availability == "minimal_capture"
+        assert preview.requests == () and preview.preparation_run_id is None
+
+
+def _explicit_choice_config(directory: Path, provider: str) -> Path:
+    spec = _native_batch_choices(directory)
+    data = spec.model_dump(mode="json")
+    if provider == "anthropic":
+        data.update(provider="anthropic", endpoint="messages", model="claude-haiku-5-5")
+        data["prompt"]["native_mechanism"] = "anthropic.messages.output_config.format"
+    else:
+        data.update(provider="openai", endpoint="responses", model="gpt-6-luna")
+        data["prompt"]["native_mechanism"] = "openai.responses.text.format"
+    data["execution"]["cache_policy"] = "explicit"
+    data["prompt"]["cache_breakpoints"] = [{"after": "assessment"}]
+    config = directory / "choices.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    return config
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_explicit_batch_preview_preserves_comparative_reversal(
+    tmp_path: Path, provider: str
+) -> None:
+    config = _explicit_choice_config(tmp_path, provider)
+    forward, reverse = [
+        _preview(config, "--pair-uid", pair)["data"]["requests"][0]
+        for pair in ("000-forward", "000-reverse")
+    ]
+    assert forward["cache"] == reverse["cache"]
+    assert reverse["cache"]["prefixes"][0]["matching_requests"] == 2
+    assert forward["batch_choice"]["presented_order"] == ["001", "002"]
+    assert reverse["batch_choice"]["presented_order"] == ["002", "001"]
+    for entry, original_writing in [
+        (forward, "First synthetic essay"),
+        (reverse, "Second synthetic essay"),
+    ]:
+        assert original_writing == (
+            "First synthetic essay"
+            if entry["prompt_text"].index("First synthetic essay")
+            < entry["prompt_text"].index("Second synthetic essay")
+            else "Second synthetic essay"
+        )
+        body = json.loads(entry["payload_text"])
+        if provider == "anthropic":
+            schema = body["output_config"]["format"]["schema"]
+        else:
+            schema = body["text"]["format"]["schema"]
+        assert schema["properties"]["winner_id"]["enum"] == ["essay_01", "essay_02"]
+
+
+def test_explicit_batch_preview_rejects_unstable_placement_and_distinguishes_cohorts(
+    tmp_path: Path,
+) -> None:
+    config = _explicit_config(tmp_path, provider="openai")
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["execution"]["grouping"] = "independent"
+    data["prompt"]["cache_breakpoints"] = [{"after": "assessment"}]
+    config.write_text(json.dumps(data), encoding="utf-8")
+    report = _preview(config, "--item-id", "001")["data"]
+    marks = [entry["cache"]["prefixes"][0] for entry in report["requests"]]
+    assert len({mark["cohort_sha256"] for mark in marks}) == len(marks) == 12
+    assert {mark["matching_requests"] for mark in marks} == {2}
+    assert all("multiple_cohorts" in mark["warnings"] for mark in marks)
+    data["prompt"]["cache_breakpoints"] = [
+        {"after": "output_instructions"},
+        {"after": "assessment"},
+    ]
+    config.write_text(json.dumps(data), encoding="utf-8")
+    rejected = _preview(config, "--item-id", "001", status=2)
+    assert "out of order" in rejected["error"]["message"]
+
+
 @pytest.mark.r_interop
 def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
     gemini = tmp_path / "batch"
@@ -1502,10 +1797,26 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
     choice_report = _preview(
         _config(choice, _native_batch_choices(choice)), "--pair-uid", "000-reverse"
     )
+    explicit_report = _preview(
+        _explicit_config(tmp_path / "explicit"), "--item-id", "001"
+    )
+    explicit_choice = _preview(
+        _explicit_choice_config(tmp_path / "explicit-choice", "openai"),
+        "--pair-uid",
+        "000-reverse",
+    )
     bundle = tmp_path / "previews.json"
     bundle.write_text(
         json.dumps(
-            [batch_report, rubric_report, pair_report, terra_report, choice_report]
+            [
+                batch_report,
+                rubric_report,
+                pair_report,
+                terra_report,
+                choice_report,
+                explicit_report,
+                explicit_choice,
+            ]
         ),
         encoding="utf-8",
     )
@@ -1578,6 +1889,18 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
                       identical(body$contents[[1]]$parts[[1]]$text, batch_choice$prompt_text),
                       is.null(body$generationConfig$maxOutputTokens),
                       is.null(body$generationConfig$thinkingConfig))
+            explicit <- reports[[6]]$data$requests[[1]]
+            marks <- explicit$cache$prefixes
+            stopifnot(identical(explicit$tasks[[1]]$item_id, "001"),
+                      identical(explicit$cache$effective_ttl, "1h"),
+                      identical(explicit$cache$qualification, "offline_candidate"),
+                      length(marks) == 4L,
+                      all(vapply(marks, `[[`, 0L, "matching_requests") == 2L),
+                      all(vapply(marks, function(mark) is.null(mark$estimated_tokens), TRUE)))
+            cached_choice <- reports[[7]]$data$requests[[1]]
+            stopifnot(identical(cached_choice$batch_choice$presented_order, list("002", "001")),
+                      identical(cached_choice$tasks[[1]]$pair_uid, "000-reverse"),
+                      identical(cached_choice$cache$prefixes[[1]]$matching_requests, 2L))
 
             """,
             str(bundle),

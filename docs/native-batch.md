@@ -795,14 +795,19 @@ publication require separate authorization.
 The offline route accepts V3 `anthropic/messages` with `batch_native`, cache
 `off` and non-strict `text` or `auto` output. It uses locally validated text
 for rubric, grouped traits and pairwise work. Tier, account, bulk-live,
-sampling and prompt-cache overrides fail locally. The Sonnet 4.6
+and sampling overrides fail locally. The Sonnet 4.6
 output-token bound is 128,000. Unknown models can be
 sealed offline with unknown serving capability. The route checks actual and
 loaded Anthropic 2.3.0 and HTTPX2 2.16.0 before constructing any client.
 Explicit native output is available for offline rubric and comparative preparation on
 `claude-haiku-5-5` and `claude-sonnet-5-5`. The sealed Messages body carries
 `output_config.format` with a JSON Schema projection. Each frozen run binds
-one model, and local validation still applies to keyed result rows. See the
+one model, and local validation still applies to keyed result rows.
+The two exact native models can also prepare an offline explicit-cache
+candidate with ordered semantic markers and a five-minute or one-hour
+lifetime. Its remote controls remain unavailable pending separate
+qualification. See [prompt caching](prompt-caching.md#anthropic-messages-native-batch-preparation).
+See the
 [study preparation settings](anthropic.md#native-message-batches).
 On those exact native scopes, preparation can seal adaptive thinking controls
 and the three rubric explanation layouts. Both private submit paths

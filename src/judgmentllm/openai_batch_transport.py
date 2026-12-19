@@ -100,11 +100,10 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
             spec.allow_ties
             or spec.execution.explanations
             or spec.execution.grouping != "independent"
-            or spec.execution.cache_policy != "off"
         ):
             raise ValueError(
-                "OpenAI native comparative Batch requires independent forced choices, "
-                "cache OFF and explanations disabled"
+                "OpenAI native comparative Batch requires independent forced choices "
+                "and explanations disabled"
             )
         if spec.generation is not None and (
             spec.generation.temperature is not None or spec.generation.top_p is not None

@@ -271,6 +271,48 @@ def test_batch_output_commitment_requires_agreeing_identities(
             )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl", ["5m", "1h"])
+async def test_semantic_markers_survive_pinned_batch_sdk(
+    tmp_path: Path, ttl: str
+) -> None:
+    config = write_case(tmp_path, capture="full", count=2)
+    data = load_run_spec(config).model_dump(mode="json")
+    data["model"] = "claude-sonnet-5-5"
+    data["execution"]["cache_policy"] = "explicit"
+    data["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+        cache_breakpoints=[{"after": "assessment"}],
+        anthropic_cache_ttl=ttl,
+    )
+    config = tmp_path / "cache.json"
+    config.write_text(json.dumps(data), encoding="utf-8")
+    store = tmp_path / "store"
+    prepare_batch(config, store=store, run_id="001")
+    spec = load_run_spec(config)
+    adapter = AnthropicBatchAdapter(transport.batch_context(spec))
+    with open_prepared_run(
+        "001", store=store, spec=spec, capabilities=adapter.capabilities(spec)
+    ) as prepared:
+        (shard,) = rows(
+            prepared.repository, "batch_preparations", "001", AnthropicBatchShardV1
+        )
+        sealed = prepared.store.read(shard.input)
+        for member in members_for(prepared, shard.shard_id):
+            _, wire = reconstruct(prepared, adapter, member)
+            assert isinstance(wire, transport.PreparedAnthropicBatchRequest)
+            assert wire.output_commitment.request_policy.cache_ttl == ttl
+            assert wire.payload == prepared.store.read(member.payload)
+    parsed = json.loads(sealed)["requests"]
+    blocks = [row["params"]["messages"][0]["content"] for row in parsed]
+    assert blocks[0][0] == blocks[1][0]
+    assert blocks[0][-1]["text"] != blocks[1][-1]["text"]
+    assert blocks[0][0]["cache_control"] == {"type": "ephemeral", "ttl": ttl}
+    assert all("cache_control" not in row[-1] for row in blocks)
+    await assert_sdk_post(sealed)
+
+
 def test_historical_v14_reconstructs_original_batch_bytes(tmp_path: Path) -> None:
     config = write_case(tmp_path, capture="full", count=1)
     store = tmp_path / "store"

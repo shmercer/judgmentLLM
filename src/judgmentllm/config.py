@@ -25,10 +25,12 @@ from pydantic import (
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 
 from judgmentllm.cache_policy import (
-    OPENAI_BATCH_CACHE_BREAKPOINTS,
+    ANTHROPIC_CACHE_MECHANISM,
+    ANTHROPIC_EXPLICIT_BATCH_MODELS,
     OPENAI_CACHE_MECHANISM,
     OPENAI_EXPLICIT_BATCH_ROUTES,
     OPENAI_EXPLICIT_ROUTE,
+    AnthropicCacheTTL,
     CacheBreakpoint,
     CachePolicyVersion,
 )
@@ -208,6 +210,10 @@ class PromptSpecV3(PromptSpecV2):
     native_mechanism: NativeTransportMechanism | None = None
     cache_breakpoints: list[CacheBreakpoint] | None = Field(
         default=None, min_length=1, max_length=4, exclude_if=lambda value: value is None
+    )
+
+    anthropic_cache_ttl: AnthropicCacheTTL | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
     @model_validator(mode="after")
@@ -433,45 +439,41 @@ class RunSpecV3(_RunSpecFields[Literal[3], PromptSpecV3]):
 
     @model_validator(mode="after")
     def transport_settings(self) -> RunSpecV3:
+        route = (self.provider, self.endpoint, self.model)
+        batch = self.execution.mode == "batch_native" and self.execution.tier is None
+        anthropic_batch = (
+            batch
+            and route[:2] == ("anthropic", "messages")
+            and self.model in ANTHROPIC_EXPLICIT_BATCH_MODELS
+            and self.prompt.native_mechanism == ANTHROPIC_CACHE_MECHANISM
+        )
+        if self.prompt.anthropic_cache_ttl is not None and not (
+            anthropic_batch
+            and self.execution.cache_policy == "explicit"
+            and self.prompt.cache_breakpoints is not None
+        ):
+            raise ValueError(
+                "prompt.anthropic_cache_ttl requires explicit Messages Batch"
+            )
         if self.prompt.cache_breakpoints is not None:
-            route = (self.provider, self.endpoint, self.model)
-            live = (
-                self.execution.mode == "live"
+            openai_scope = self.prompt.native_mechanism == OPENAI_CACHE_MECHANISM and (
+                batch
+                and route in OPENAI_EXPLICIT_BATCH_ROUTES
+                or self.execution.mode == "live"
                 and route == OPENAI_EXPLICIT_ROUTE
                 and self.execution.tier in (None, "default")
             )
-            batch = (
-                self.execution.mode == "batch_native"
-                and route in OPENAI_EXPLICIT_BATCH_ROUTES
-                and self.task_kind == "rubric"
-                and self.execution.tier is None
-                and tuple(self.prompt.cache_breakpoints)
-                == OPENAI_BATCH_CACHE_BREAKPOINTS
-            )
             if (
                 self.execution.cache_policy != "explicit"
-                or not (live or batch)
+                or not (openai_scope or anthropic_batch)
                 or self.prompt.structured_output != "native"
-                or self.prompt.native_mechanism != OPENAI_CACHE_MECHANISM
                 or self.prompt.advanced
             ):
                 raise ValueError(
                     "prompt.cache_breakpoints requires explicit caching with native "
-                    "output and a simple template on Luna Responses Standard live "
-                    "or Luna/Terra Responses rubric Batch with only after: output_instructions"
+                    "output and a simple template on a supported Responses or "
+                    "Messages route"
                 )
-            if batch:
-                assert self.rubric is not None
-                trait_ids = [trait.trait_id for trait in self.rubric.traits]
-                if (
-                    self.execution.grouping != "grouped"
-                    or len(trait_ids) != 12
-                    or self.execution.groups not in (None, [trait_ids])
-                ):
-                    raise ValueError(
-                        "OpenAI explicit-cache Batch requires execution.grouping: grouped "
-                        "with all 12 rubric traits in one group in rubric order"
-                    )
         if self.prompt.output_order != "together" and (
             self.task_kind == "pairwise" or not self.execution.explanations
         ):

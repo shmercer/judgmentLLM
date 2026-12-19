@@ -47,11 +47,15 @@ class RenderedProductionPromptV1(_TransportModel):
         return self
 
 
-def _cache_layout(
+class CacheBoundaryError(PromptError):
+    """An invalid protected cache boundary, with a content-free diagnostic."""
+
+
+def cache_prefixes(
     text: str,
     spans: list[_ProtectedSpan],
     selectors: tuple[CacheBreakpoint, ...],
-) -> ExplicitCacheLayoutV1:
+) -> tuple[CachePrefixV1, ...]:
     raw = text.encode("utf-8")
     student_start = min(
         span.start for span in spans if span.kind in {"response", "first", "second"}
@@ -76,10 +80,10 @@ def _cache_layout(
                 )
             ]
             if len(matching) != 1:
-                raise PromptError("Cache breakpoint is missing or ambiguous.")
+                raise CacheBoundaryError("Cache breakpoint is missing or ambiguous.")
             end = matching[0]
         if not previous < end < len(raw) or end > student_start:
-            raise PromptError(
+            raise CacheBoundaryError(
                 "Cache breakpoint is out of order or crosses student input."
             )
         prefixes.append(
@@ -90,7 +94,7 @@ def _cache_layout(
             )
         )
         previous = end
-    return ExplicitCacheLayoutV1(prefixes=tuple(prefixes))
+    return tuple(prefixes)
 
 
 def render_production_request(
@@ -124,11 +128,13 @@ def render_production_request(
             if spec.prompt.advanced or selectors != tuple(
                 spec.prompt.cache_breakpoints or ()
             ):
-                raise PromptError(
+                raise CacheBoundaryError(
                     "Cache breakpoint intent differs from its committed template."
                 )
             assert selectors is not None
-            layout = _cache_layout(text, spans, selectors)
+            layout = ExplicitCacheLayoutV1(
+                prefixes=cache_prefixes(text, spans, selectors)
+            )
         return RenderedProductionPromptV1(
             text=text,
             exemplar_ids=tuple(item.exemplar_id for item in spec.exemplars),
@@ -136,6 +142,8 @@ def render_production_request(
             output_commitment=output,
             explicit_cache=layout,
         )
+    except CacheBoundaryError:
+        raise
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
         raise PromptError(
             "Production prompt does not satisfy its output contract."
