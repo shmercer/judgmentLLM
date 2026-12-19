@@ -132,6 +132,7 @@ if TYPE_CHECKING:
         BatchAuditReportV1,
         BatchAuditReportV2,
         BatchAuditReportV4,
+        BatchAuditReportV5,
     )
     from judgmentllm.production_transport import ProductionContext
     from judgmentllm.providers.protocol import ProviderAdapter
@@ -1777,6 +1778,7 @@ def export_run_provenance(
     | BatchAuditReportV1
     | BatchAuditReportV2
     | BatchAuditReportV4
+    | BatchAuditReportV5
 ):
     """Publish the immutable companion selected by a run's sealed manifest."""
     from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
@@ -1791,7 +1793,7 @@ def export_run_provenance(
             raise ValueError(
                 "explicit occurrence export requires a frozen V4 Decisions run"
             )
-        if manifest.schema_version in (12, 13, 14, 16, 17, 18, 19):
+        if manifest.schema_version in (12, 13, 14, 16, 17, 18, 19, 20, 21):
             from judgmentllm.native_batch import export_batch_provenance
 
             return export_batch_provenance(identifier, store=root)

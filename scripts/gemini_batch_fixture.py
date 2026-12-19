@@ -131,12 +131,19 @@ class Service:
 
     def results(self, slot: int = 0) -> bytes:
         keys = self.get("keys", slot)
+        if self.get("all_terminal_failures", slot):
+            return b"".join(
+                json.dumps({"key": key, "status": {"code": 13}}).encode() + b"\n"
+                for key in reversed(keys)
+            )
         if self.get("pairwise"):
             assessed = {"winner_id": "essay_01"}
         else:
+            size = self.get("study_explanation_size") or 0
+            explanation = {"explanation": "Supporting detail. " * size} if size else {}
             assessed = {
                 "scores": [
-                    {"trait_id": trait, "category_label": label}
+                    {"trait_id": trait, "category_label": label, **explanation}
                     for trait, label in (("01", "top"), ("02", "001"))
                 ]
             }
@@ -162,8 +169,18 @@ class Service:
                 for value in values
             )
             return encoded[:-1].ljust(399) + b"\n"
-        rows = [{"key": key, "response": success} for key in reversed(keys)]
-        if self.scenario == "mixed" and len(rows) > 1:
+        terminal_failures = self.get("study_failure_count", slot) or 0
+        rows = [
+            {"key": key, "status": {"code": 13}}
+            if index < terminal_failures
+            else {"key": key, "response": success}
+            for index, key in enumerate(reversed(keys))
+        ]
+        if (
+            self.scenario == "mixed"
+            and len(rows) > 1
+            and not self.get("study_pure_success")
+        ):
             rows[-1].pop("response")
             rows[-1]["status"] = {"code": 13, "message": PRIVATE}
         return b"".join(json.dumps(row).encode() + b"\n" for row in rows)
@@ -278,16 +295,30 @@ class Service:
                     stored.encode("utf-8") if stored is not None else self.results(slot)
                 )
             if stage == "job":
+                pending = self.get("hold_job", slot) is True
+                terminal = (
+                    self.get("study_terminal_state", slot) or "BATCH_STATE_SUCCEEDED"
+                )
                 body = json.dumps(
                     {
                         "name": job_name,
-                        "done": True,
-                        "response": {"responsesFile": output_name},
+                        "done": not pending,
+                        **(
+                            {}
+                            if pending
+                            else {"response": {"responsesFile": output_name}}
+                            if terminal == "BATCH_STATE_SUCCEEDED"
+                            else {"error": {"code": 1}}
+                        ),
                         "metadata": {
                             "model": model,
-                            "state": "BATCH_STATE_SUCCEEDED",
+                            "state": "BATCH_STATE_RUNNING" if pending else terminal,
                             "inputConfig": {"fileName": input_name},
-                            "output": {"responsesFile": output_name},
+                            **(
+                                {}
+                                if pending or terminal != "BATCH_STATE_SUCCEEDED"
+                                else {"output": {"responsesFile": output_name}}
+                            ),
                             "batchStats": {
                                 "requestCount": str(len(self.get("keys", slot)))
                             },
@@ -364,17 +395,31 @@ async def developer_exchange(service: Service, key: str, request: Request) -> Re
     assert not {"x-goog-user-project", "x-goog-project", "x-goog-workspace"} & set(
         request.headers
     )
-    path = SESSION if url == UPLOAD else ORIGIN + url.removeprefix(HOST)
-    if ":download" in url:
-        assert url == MEDIA
-        path = f"{ORIGIN}/v1beta/{OUTPUT}:download?alt=media"
+    slots = range(service.get("shards") or 1)
+    uploads = {
+        UPLOAD.replace(SESSION_ID, shard_resource(SESSION_ID, slot)): shard_resource(
+            SESSION, slot
+        )
+        for slot in slots
+    }
+    path = uploads.get(url, ORIGIN + url.removeprefix(HOST))
+    media = ":download" in url
+    if media:
+        assert url in {
+            MEDIA.replace(OUTPUT, shard_resource(OUTPUT, slot)) for slot in slots
+        }
+        path = path.replace("/download/v1beta/", "/v1beta/", 1)
     response = await service.request(
         Request(request.method, path, headers=request.headers, content=request.content)
     )
-    if response.headers.get("x-goog-upload-url") == SESSION:
-        response.headers["x-goog-upload-url"] = UPLOAD
+    upload_session = response.headers.get("x-goog-upload-url")
+    if upload_session is not None:
+        response.headers["x-goog-upload-url"] = next(
+            (wire for wire, local in uploads.items() if local == upload_session),
+            upload_session,
+        )
     if (
-        url == MEDIA
+        media
         and "content-length" not in response.headers
         and "connection" not in response.headers
     ):
@@ -419,6 +464,10 @@ def installed(
             and cut == service.calls()[-1]
             or stage == "after_batch_member_receipt"
             and cut == "member_receipt"
+            or stage == "after_gemini_study_media"
+            and cut == "study_media"
+            or stage == "after_gemini_retry_shard"
+            and cut == "retry_shard"
         ):
             os._exit(73)
         checkpoint(session, stage, identity)
@@ -459,14 +508,38 @@ def installed(
         patch.object(socket.socket, "connect", connect),
         patch.object(socket.socket, "connect_ex", denied),
     ):
+        if not service.get("study_prepare"):
+            prepare = native_batch._prepare_batch  # pyright: ignore[reportPrivateUsage]
+
+            def prepare_historical(*args: Any, **kwargs: Any) -> Any:
+                return prepare(*args, **kwargs, _legacy_gemini_fixture=True)
+
+            stack.enter_context(
+                patch.object(native_batch, "_prepare_batch", prepare_historical)
+            )
         if configured:
             stack.enter_context(
                 patch.object(httpx2, "AsyncHTTPTransport", configured_transport)
             )
+            if service.get("study_retry_qualification"):
+                from judgmentllm.execution import _gemini_batch_retry_evidence
+
+                def synthetic_retry(backend: str) -> None:
+                    assert backend == "developer"
+
+                stack.enter_context(
+                    patch.object(
+                        _gemini_batch_retry_evidence,
+                        "require_gemini_retry_qualification",
+                        synthetic_retry,
+                    )
+                )
             if service.get("configured_cut") in (
                 "finalize",
                 "create",
                 "member_receipt",
+                "study_media",
+                "retry_shard",
             ):
                 stack.enter_context(
                     patch.object(BatchSession, "checkpoint", configured_checkpoint)

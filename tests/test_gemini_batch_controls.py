@@ -20,6 +20,7 @@ from judgmentllm.gemini_transport import (
     build_gemini_request_body,
 )
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.native_batch import _prepare_batch  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import put, register
@@ -112,7 +113,7 @@ def test_native_rubric_controls(tmp_path: Path, model: str, scenario: str) -> No
         ) as prepared:
             manifest = prepared.manifest
             assert isinstance(manifest, ExecutableRunManifestV15)
-            assert manifest.schema_version == 15 and manifest.capabilities is None
+            assert manifest.schema_version == 20 and manifest.capabilities is None
             assert manifest.generation.model_dump(mode="json")["settings"] == generation
             assert [entry.exemplar_id for entry in manifest.exemplars] == ["001", "002"]
             assert status.source_manifest_sha256 == prepared.manifest_sha256
@@ -241,7 +242,7 @@ def test_explicit_default_binds_batch_output_commitment(
             data["generation"]["reasoning"] = {"effort": DEFAULTS[model]}
             config.write_text(json.dumps(data), encoding="utf-8")
         store = tmp_path / ("explicit" if explicit else "omitted")
-        prepare_batch(config, store=store, run_id="001")
+        _prepare_batch(config, store=store, run_id="001", _legacy_gemini_fixture=True)
         with open_prepared_run("001", store=store) as prepared:
             assert isinstance(prepared.manifest, ExecutableRunManifestV15)
             ((shard, (member,)),) = iter_verified_batch_shards(
@@ -310,7 +311,13 @@ def test_changed_policy_with_same_wire_cannot_reopen(
     data["generation"]["reasoning"] = {"effort": "minimal"}
     config.write_text(json.dumps(data), encoding="utf-8")
     store = tmp_path / "store"
-    prepare_batch(config, store=store, run_id="001", enable_remote=enable_remote)
+    _prepare_batch(
+        config,
+        store=store,
+        run_id="001",
+        enable_remote=enable_remote,
+        _legacy_gemini_fixture=True,
+    )
     with open_prepared_run("001", store=store) as prepared:
         manifest = prepared.manifest
         assert isinstance(manifest, ExecutableRunManifestV15)
@@ -424,7 +431,7 @@ def test_flash_keeps_minimal_out_of_native_comparative_preparation(
 @pytest.mark.parametrize(
     ("effort", "order"), [("minimal", "together"), (None, "scores_first")]
 )
-def test_new_direct_controls_stop_before_live_keyring(
+def test_study_direct_controls_stop_before_live_keyring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effort: str | None, order: str
 ) -> None:
     def unexpected(*args: object, **kwargs: object) -> None:
@@ -457,7 +464,7 @@ def test_new_direct_controls_stop_before_live_keyring(
     ):
         result, _ = control(["batch", *action, *selection], 2)
         assert result["error"]["category"] == "unsupported_capability"
-        assert "offline only" in result["error"]["message"]
+        assert "configured credential seal" in result["error"]["message"]
     run = Path(prepared["artifacts"]["manifest"]).parent
     assert not list((run / "batch/operations").glob("*.json"))
     assert not (run / "batch/gemini-keyring-grant.json").exists()
@@ -498,10 +505,15 @@ def test_reverse_exemplar_keys_keep_public_v16_fail_closed(
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
     selection = ["--store", str(store), "--run", "001"]
-    prepared, _ = control(
-        ["batch", "prepare", "--enable-remote", "--config", str(config), *selection]
+    prepared = _prepare_batch(
+        config,
+        store=store,
+        run_id="001",
+        enable_remote=True,
+        _legacy_gemini_fixture=True,
     )
-    seal = prepared["data"]["source_manifest_sha256"]
+    seal = prepared.source_manifest_sha256
+    assert seal is not None
     with open_prepared_run("001", store=store, spec=spec) as frozen:
         assert frozen.manifest.schema_version == 16
         frozen_spec = frozen.store.read(frozen.manifest.specification)
@@ -538,6 +550,8 @@ def test_reverse_exemplar_keys_keep_public_v16_fail_closed(
             result, _ = control(["batch", *action, *selection], 2)
             assert result["error"]["category"] == "unsupported_capability"
             assert "offline only" in result["error"]["message"]
-    run = Path(prepared["artifacts"]["manifest"]).parent
+    manifest_path = prepared.artifacts["manifest"]
+    assert manifest_path is not None
+    run = Path(manifest_path).parent
     assert not list((run / "batch/operations").glob("*.json"))
     assert not (run / "batch/gemini-keyring-grant.json").exists()

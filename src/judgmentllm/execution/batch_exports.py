@@ -6,8 +6,9 @@ import csv
 import tempfile
 from collections.abc import Generator, Iterator
 from contextlib import closing, nullcontext
+from functools import lru_cache
 from hashlib import file_digest, sha256
-from itertools import islice, zip_longest
+from itertools import chain, islice, zip_longest
 from pathlib import Path
 from typing import Literal, TypeVar, cast
 
@@ -41,6 +42,7 @@ from judgmentllm.batch_models import (
     BatchStatusEvidenceV1,
     BatchStopV1,
     GeminiBatchExecutionShardV1,
+    GeminiStudyExecutionShardV1,
     OpenAIBatchAbsentV1,
     OpenAIBatchAdmissionV1,
     OpenAIBatchPreludeFailureV1,
@@ -50,11 +52,37 @@ from judgmentllm.batch_models import (
     OpenAIBatchShardV1,
     OpenAIBatchSourceBindingV1,
     OpenAIBatchStatusV1,
+    VertexStudyExecutionShardV1,
     member_receipt_model,
     operation_receipt_model,
     shard_model,
 )
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._gemini_batch_result_index import iter_result_index
+from judgmentllm.execution._gemini_study_file import (
+    MEDIA as DEVELOPER_STUDY_MEDIA,
+)
+from judgmentllm.execution._gemini_study_file import (
+    GeminiStudyCursorV1,
+    GeminiStudyMediaV1,
+)
+from judgmentllm.execution._gemini_study_retry import (
+    RETRY_PLAN as GEMINI_RETRY_PLAN,
+)
+from judgmentllm.execution._gemini_study_retry import (
+    RETRY_READY as GEMINI_RETRY_READY,
+)
+from judgmentllm.execution._gemini_study_retry import (
+    RETRY_SHARD as GEMINI_RETRY_SHARD,
+)
+from judgmentllm.execution._gemini_study_retry import (
+    GeminiRetryPlanV1,
+    GeminiRetryReadyV1,
+    GeminiRetryShardV1,
+)
+from judgmentllm.execution._gemini_study_retry import (
+    retry_shards as gemini_retry_shards,
+)
 from judgmentllm.execution._openai_batch_admission import (
     APPROVAL,
     COMPARATIVE_SENDER,
@@ -64,6 +92,20 @@ from judgmentllm.execution._openai_batch_admission import (
     DirectSender,
     StudyAnchor,
     StudySender,
+)
+from judgmentllm.execution._vertex_batch_results import (
+    PAGE as VERTEX_PAGE,
+)
+from judgmentllm.execution._vertex_batch_results import (
+    SCAN as VERTEX_SCAN,
+)
+from judgmentllm.execution._vertex_batch_results import (
+    SNAPSHOT as VERTEX_SNAPSHOT,
+)
+from judgmentllm.execution._vertex_batch_results import (
+    VertexReadPageV1,
+    VertexScanV1,
+    vertex_source_id,
 )
 from judgmentllm.execution.batch_settled import (
     SETTLED_CUT_EVENT,
@@ -90,6 +132,9 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchJobV1,
     GeminiBatchSelectionV1,
     GeminiFileVersion,
+    GeminiStudyBatchCreateReceiptV1,
+    GeminiStudyBatchJobV1,
+    first_result_positions,
 )
 from judgmentllm.io import export_results_csv, write_results_jsonl
 from judgmentllm.output_contracts import decode_assessment_output
@@ -120,6 +165,7 @@ from judgmentllm.preparation import (
 )
 from judgmentllm.preparation.batch import (
     binds_gemini_member_outputs,
+    iter_verified_gemini_study_shards,
     shard_membership_digest,
 )
 from judgmentllm.preparation.manifest import (
@@ -127,6 +173,8 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV16,
+    ExecutableRunManifestV20,
+    ExecutableRunManifestV21,
     NativeBatchManifest,
 )
 from judgmentllm.providers.openai_batch_diagnostics import (
@@ -137,6 +185,15 @@ from judgmentllm.providers.openai_batch_diagnostics import (
 )
 from judgmentllm.r_exports import export_pairwise_r_csv, export_rubric_r_csv
 from judgmentllm.results import PairwiseResult, RubricResult
+from judgmentllm.vertex_batch_evidence import (
+    VertexBatchAuthorityV1,
+    VertexBatchOutputV1,
+)
+from judgmentllm.vertex_batch_models import (
+    VertexBatchCreateReceiptV1,
+    VertexBatchStatusV1,
+    VertexBatchUploadReceiptV1,
+)
 
 
 class BatchAuditFileV1(EvidenceModel):
@@ -414,6 +471,72 @@ class BatchAuditReportV4(BatchAuditReportV1):
         return value
 
 
+class StudyGeminiBatchJobProvenanceV1(BatchJobProvenanceV1):
+    preparation: GeminiStudyExecutionShardV1 | VertexStudyExecutionShardV1  # pyright: ignore[reportIncompatibleVariableOverride]
+
+
+class StudyGeminiBatchOperationProvenanceV1(BatchOperationProvenanceV1):
+    receipt: (  # pyright: ignore[reportIncompatibleVariableOverride]
+        GeminiStudyBatchCreateReceiptV1
+        | VertexBatchCreateReceiptV1
+        | VertexBatchUploadReceiptV1
+        | BatchOperationReceiptV1
+        | None
+    )
+
+
+class StudyGeminiBatchControlProvenanceV1(BatchControlProvenanceV1):
+    record: (  # pyright: ignore[reportIncompatibleVariableOverride]
+        GeminiStudyBatchCreateReceiptV1
+        | GeminiStudyBatchJobV1
+        | GeminiStudyMediaV1
+        | GeminiStudyCursorV1
+        | VertexBatchCreateReceiptV1
+        | VertexBatchUploadReceiptV1
+        | VertexBatchStatusV1
+        | VertexBatchAuthorityV1
+        | VertexBatchOutputV1
+        | VertexReadPageV1
+        | VertexScanV1
+        | GeminiRetryPlanV1
+        | GeminiRetryReadyV1
+        | GeminiRetryShardV1
+        | GeminiBatchHTTPV1
+        | GeminiBatchCarrierV1
+        | GeminiBatchFailureV1
+        | GeminiBatchSelectionV1
+        | BatchOperationReceiptV1
+        | BatchStopV1
+        | BatchCursorV1
+        | BatchDiagnosticV1
+    )
+
+
+class BatchAuditManifestV5(BatchAuditManifestV1):
+    schema_version: Literal[5] = 5  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def strict_version(cls, value: object) -> object:
+        if type(value) is not int or value != 5:
+            raise ValueError("Gemini study Batch audit version must be integer 5")
+        return value
+
+
+class BatchAuditReportV5(BatchAuditReportV1):
+    schema_version: Literal[5] = 5  # pyright: ignore[reportIncompatibleVariableOverride]
+    manifest: BatchAuditManifestV5  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def strict_version(cls, value: object) -> object:
+        if type(value) is not int or value != 5:
+            raise ValueError(
+                "Gemini study Batch audit report version must be integer 5"
+            )
+        return value
+
+
 _ANTHROPIC_CURSORS = {
     model.model_fields["record_type"].default: model
     for model in (
@@ -562,7 +685,10 @@ def write_audit_results(
 
 def verify_audit_results(
     repository: Repository,
-    bundle: BatchAuditManifestV2 | BatchAuditManifestV3 | BatchAuditManifestV4,
+    bundle: BatchAuditManifestV2
+    | BatchAuditManifestV3
+    | BatchAuditManifestV4
+    | BatchAuditManifestV5,
     task_kind: str,
     *,
     scratch_directory: Path | None,
@@ -582,7 +708,7 @@ def verify_audit_results(
                 ) as stream:
                     digest = file_digest(stream, "sha256").hexdigest()
                 if (count, digest) != (file.rows, file.artifact.sha256):
-                    provider = {2: "OpenAI", 3: "Anthropic", 4: "Gemini"}[
+                    provider = {2: "OpenAI", 3: "Anthropic", 4: "Gemini", 5: "Gemini"}[
                         bundle.schema_version
                     ]
                     raise IntegrityError(
@@ -599,6 +725,102 @@ def _anthropic_wave_audit_cut_state(cut: BatchAuditCutV1) -> str:
     return "anthropic-original-wave-cut-v1:" + bytes_digest(canonical_bytes(cut))
 
 
+def _gemini_study_cut_state(cut: BatchAuditCutV1) -> str:
+    return "gemini-study-batch-cut-v1:" + bytes_digest(canonical_bytes(cut))
+
+
+def _gemini_study_cursor_model(entity: str, tag: object) -> type[EvidenceModel]:
+    if entity == "vertex-batch-authority":
+        return VertexBatchAuthorityV1
+    for prefix, model in (
+        (DEVELOPER_STUDY_MEDIA, GeminiStudyMediaV1),
+        ("gemini-source:", GeminiStudyCursorV1),
+        (VERTEX_SCAN, VertexScanV1),
+        (VERTEX_SNAPSHOT, VertexBatchOutputV1),
+        (VERTEX_PAGE, VertexReadPageV1),
+        (GEMINI_RETRY_PLAN, GeminiRetryPlanV1),
+        (GEMINI_RETRY_READY, GeminiRetryReadyV1),
+        (GEMINI_RETRY_SHARD, GeminiRetryShardV1),
+    ):
+        if entity.startswith(prefix):
+            return model
+    return (
+        _GEMINI_CURSORS.get(tag, BatchCursorV1)
+        if isinstance(tag, str)
+        else BatchCursorV1
+    )
+
+
+def _study_member_source(
+    repository: Repository,
+    store: ArtifactStore,
+    run_id: str,
+    through: int,
+    submission: str,
+    *,
+    vertex: bool,
+) -> tuple[str, dict[str, tuple[int, str, int | None]]]:
+    def retained(kind: str, entity: str) -> bytes:
+        return _gemini_fact_at(repository, store, run_id, through, kind, entity)
+
+    positions: dict[str, tuple[int, str, int | None]] = {}
+    if vertex:
+        output = VertexBatchOutputV1.model_validate_json(
+            retained("cursor", VERTEX_SNAPSHOT + submission)
+        )
+        status = VertexBatchStatusV1.model_validate_json(retained("status", submission))
+        scan = VertexScanV1.model_validate_json(
+            retained("cursor", VERTEX_SCAN + submission)
+        )
+        source_id = vertex_source_id(status, output, scan.source_id)
+        if (
+            scan.source_id != source_id
+            or not scan.exhausted
+            or scan.count != output.snapshot.rows
+            or scan.pages > max(1, scan.count)
+        ):
+            raise IntegrityError("Vertex Batch audit lacks an exhausted snapshot scan")
+        prefix = semantic_digest("vertex-batch-pages-origin-v1", source_id)
+        for number in range(scan.pages):
+            page = VertexReadPageV1.model_validate_json(
+                retained("cursor", f"{VERTEX_PAGE}{source_id}:{number}")
+            )
+            if page.source_id != source_id or page.first != len(positions):
+                raise IntegrityError(
+                    "Vertex Batch audit page differs from its snapshot"
+                )
+            for offset, (key, digest, code) in enumerate(page.rows):
+                if key in positions:
+                    raise IntegrityError("Vertex Batch audit snapshot repeats a member")
+                positions[key] = (page.first + offset, digest, code)
+            prefix = semantic_digest("vertex-batch-snapshot-pages-v1", [prefix, page])
+        if len(positions) != scan.count or scan.prefix_sha256 != prefix:
+            raise IntegrityError("Vertex Batch audit snapshot prefix differs")
+        return source_id, positions
+
+    proof = GeminiStudyMediaV1.model_validate_json(
+        retained("cursor", DEVELOPER_STUDY_MEDIA + submission)
+    )
+    if (
+        proof.binding.submission_id != submission
+        or proof.binding.source_id != proof.index.source_id
+        or proof.observed_members != proof.index.row_count
+    ):
+        raise IntegrityError("Gemini Developer study audit File differs from its index")
+    retained("status", submission)
+    if bytes_digest(retained("operation", submission)) != proof.binding.create_sha256:
+        raise IntegrityError(
+            "Gemini Developer study audit File differs from its Job receipt"
+        )
+    for position, row, _ in iter_result_index(store, proof.index):
+        if row.key in positions:
+            raise IntegrityError(
+                "Gemini Developer study File repeats an indexed member"
+            )
+        positions[row.key] = (position, row.screened_sha256, row.terminal_rpc_code)
+    return proof.binding.source_id, positions
+
+
 def export_batch_audit(
     run_id: str,
     root: Path,
@@ -609,7 +831,13 @@ def export_batch_audit(
     settled_audit_sha256: str | None = None,
     _expected_manifest_sha256: str | None = None,
     _inspection: ReadOnlyRepository | None = None,
-) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
+) -> (
+    BatchAuditReportV1
+    | BatchAuditReportV2
+    | BatchAuditReportV3
+    | BatchAuditReportV4
+    | BatchAuditReportV5
+):
     settled_cut = None
     original_create = None
     registered = None
@@ -646,9 +874,18 @@ def export_batch_audit(
         openai = isinstance(manifest, ExecutableRunManifestV13)
         anthropic = isinstance(manifest, ExecutableRunManifestV14)
         anthropic_waves = anthropic and manifest.ordinary_partition is not None
-        gemini = isinstance(manifest, ExecutableRunManifestV16)
+        study_gemini = isinstance(
+            manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
+        )
+        gemini = isinstance(manifest, ExecutableRunManifestV16) and not study_gemini
+        if study_gemini and (
+            publish_settled_for is not None or settled_audit_sha256 is not None
+        ):
+            raise ValueError("Gemini study Batch has an independent named audit cut")
         bundle_model = (
-            BatchAuditManifestV4
+            BatchAuditManifestV5
+            if study_gemini
+            else BatchAuditManifestV4
             if gemini
             else BatchAuditManifestV3
             if anthropic
@@ -712,7 +949,7 @@ def export_batch_audit(
         if bundle_id is not None:
             if (
                 not settled
-                and (openai or gemini or anthropic_waves)
+                and (openai or gemini or study_gemini or anthropic_waves)
                 and not inspection.connection.in_transaction
             ):
                 inspection.connection.execute("BEGIN")
@@ -721,6 +958,7 @@ def export_batch_audit(
                 or openai
                 or anthropic
                 or gemini
+                or study_gemini
             )
             bundle = read_reference(
                 inspection,
@@ -776,6 +1014,22 @@ def export_batch_audit(
                     )
                 if not bounded:
                     store.read(inspection.get_artifact(run_id, digest))
+                if (
+                    study_gemini
+                    and not inspection.connection.execute(
+                        "SELECT 1 FROM events WHERE run_id=? AND kind='artifact_registered' "
+                        "AND entity_kind='artifact' AND entity_id=? AND new_state=? AND event_seq>?",
+                        (
+                            run_id,
+                            digest,
+                            _gemini_study_cut_state(bundle.cut),
+                            bundle.cut.event_high_water_mark,
+                        ),
+                    ).fetchone()
+                ):
+                    raise IntegrityError(
+                        "Gemini study Batch audit lacks its original publication cut"
+                    )
                 if (
                     openai
                     and not inspection.connection.execute(
@@ -870,7 +1124,14 @@ def export_batch_audit(
                     manifest.capture,
                     cast(BatchAuditManifestV3, bundle),
                 )
-            if isinstance(manifest, ExecutableRunManifestV16):
+            if isinstance(bundle, BatchAuditManifestV5):
+                verify_audit_results(
+                    inspection,
+                    bundle,
+                    manifest.task_kind,
+                    scratch_directory=scratch_directory,
+                )
+            if isinstance(manifest, ExecutableRunManifestV16) and not study_gemini:
                 _verify_named_gemini_controls(
                     inspection,
                     store,
@@ -885,7 +1146,9 @@ def export_batch_audit(
                 _verify_named_gemini_operations(inspection, store, named)
             return report(inspection, store, bundle, settled_cut)
     job_model = (
-        GeminiBatchJobProvenanceV1
+        StudyGeminiBatchJobProvenanceV1
+        if study_gemini
+        else GeminiBatchJobProvenanceV1
         if gemini
         else AnthropicBatchJobProvenanceV1
         if anthropic
@@ -898,14 +1161,18 @@ def export_batch_audit(
     )
     receipt_model = member_receipt_model(manifest.batch_context)
     operation_model = (
-        GeminiBatchOperationProvenanceV1
+        StudyGeminiBatchOperationProvenanceV1
+        if study_gemini
+        else GeminiBatchOperationProvenanceV1
         if gemini
         else AnthropicBatchOperationProvenanceV1
         if anthropic
         else BatchOperationProvenanceV1
     )
     control_model = (
-        GeminiBatchControlProvenanceV1
+        StudyGeminiBatchControlProvenanceV1
+        if study_gemini
+        else GeminiBatchControlProvenanceV1
         if gemini
         else AnthropicBatchControlProvenanceV1
         if anthropic
@@ -1017,11 +1284,21 @@ def export_batch_audit(
                     )
 
                 def jobs() -> Iterator[EvidenceModel]:
-                    for shard in rows(
-                        repository,
-                        "batch_preparations",
-                        run_id,
-                        shard_model(manifest.batch_context),
+                    for shard in (
+                        chain(
+                            iter_verified_gemini_study_shards(repository, manifest),
+                            gemini_retry_shards(repository, manifest),
+                        )
+                        if isinstance(
+                            manifest,
+                            (ExecutableRunManifestV20, ExecutableRunManifestV21),
+                        )
+                        else rows(
+                            repository,
+                            "batch_preparations",
+                            run_id,
+                            shard_model(manifest.batch_context),
+                        )
                     ):
                         row = connection.execute(
                             "SELECT submission_id,remote_id FROM submissions WHERE run_id=? AND batch_uid=? AND certainty='accepted'",
@@ -1036,6 +1313,19 @@ def export_batch_audit(
                         )
 
                 def members() -> Iterator[EvidenceModel]:
+                    @lru_cache(maxsize=1)
+                    def source(
+                        submission: str,
+                    ) -> tuple[str, dict[str, tuple[int, str, int | None]]]:
+                        return _study_member_source(
+                            repository,
+                            store,
+                            run_id,
+                            cut.fact_high_water_mark,
+                            submission,
+                            vertex=isinstance(manifest, ExecutableRunManifestV21),
+                        )
+
                     fixture = True
                     if gemini:
                         carrier = connection.execute(
@@ -1059,6 +1349,7 @@ def export_batch_audit(
                             for member in members
                         )
                         if isinstance(manifest, ExecutableRunManifestV16)
+                        and not study_gemini
                         and binds_gemini_member_outputs(manifest)
                         else rows(
                             repository, "batch_prepared_members", run_id, BatchMemberV1
@@ -1088,6 +1379,7 @@ def export_batch_audit(
                             store.verify(repository.get_artifact(run_id, row[1]))
                             if (
                                 isinstance(manifest, ExecutableRunManifestV16)
+                                and not study_gemini
                                 and evidence.retained.relative_path is not None
                             ):
                                 _read_gemini_audit_member(
@@ -1099,6 +1391,22 @@ def export_batch_audit(
                                 )
                             else:
                                 store.verify(evidence.retained)
+                            if study_gemini:
+                                submission = evidence.identity.submission_id
+                                source_id, positions = source(submission)
+                                position = positions.get(member.member_key)
+                                if (
+                                    evidence.source_id != source_id
+                                    or position is None
+                                    or position[:2]
+                                    != (
+                                        evidence.source_position,
+                                        evidence.retained.sha256,
+                                    )
+                                ):
+                                    raise IntegrityError(
+                                        "Gemini study member differs from its original result source"
+                                    )
                         result_ids = tuple(
                             int(r[0])
                             for r in repository.attempt_result_links(
@@ -1136,7 +1444,7 @@ def export_batch_audit(
                             ),
                         )
                         if (
-                            (anthropic or gemini)
+                            (anthropic or gemini or study_gemini)
                             and receipt is not None
                             and (
                                 receipt.instance_id != intent.instance_id
@@ -1178,6 +1486,10 @@ def export_batch_audit(
                         models["status"] = AnthropicBatchStatusV1
                     elif gemini:
                         models["status"] = GeminiBatchJobV1
+                    elif isinstance(manifest, ExecutableRunManifestV20):
+                        models["status"] = GeminiStudyBatchJobV1
+                    elif isinstance(manifest, ExecutableRunManifestV21):
+                        models["status"] = VertexBatchStatusV1
                     for sequence, kind, entity, digest, raw in connection.execute(
                         "SELECT fact_seq,kind,entity_id,receipt_sha256,record_json FROM batch_facts WHERE run_id=? AND fact_seq<=? ORDER BY fact_seq",
                         (run_id, cut.fact_high_water_mark),
@@ -1233,7 +1545,9 @@ def export_batch_audit(
                         if record is None:
                             model = models[kind]
                             tag = fields.get("record_type")
-                            if gemini and kind == "cursor" and isinstance(tag, str):
+                            if study_gemini and kind == "cursor":
+                                model = _gemini_study_cursor_model(entity, tag)
+                            elif gemini and kind == "cursor" and isinstance(tag, str):
                                 model = _GEMINI_CURSORS.get(tag, BatchCursorV1)
                             elif (
                                 (openai or anthropic)
@@ -1243,7 +1557,9 @@ def export_batch_audit(
                                 model = (
                                     _OPENAI_CONTROLS if openai else _ANTHROPIC_CURSORS
                                 ).get(tag, BatchCursorV1)
-                            elif (anthropic or gemini) and kind == "operation":
+                            elif (
+                                anthropic or gemini or study_gemini
+                            ) and kind == "operation":
                                 intent_kind = connection.execute(
                                     "SELECT kind FROM batch_operations WHERE run_id=? AND instance_id=?",
                                     (run_id, entity),
@@ -1279,7 +1595,10 @@ def export_batch_audit(
                                 entity,
                                 record,
                             )
-                        if isinstance(manifest, ExecutableRunManifestV16):
+                        if (
+                            isinstance(manifest, ExecutableRunManifestV16)
+                            and not study_gemini
+                        ):
                             _verify_gemini_control(
                                 repository,
                                 store,
@@ -1409,9 +1728,25 @@ def export_batch_audit(
                 repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
                     run_id, identity, event_state=_anthropic_wave_audit_cut_state(cut)
                 )
+            if study_gemini:
+                if (
+                    high("events", "event_seq"),
+                    high("results", "result_seq"),
+                    high("batch_facts", "fact_seq"),
+                ) != (
+                    cut.event_high_water_mark,
+                    cut.result_high_water_mark,
+                    cut.fact_high_water_mark,
+                ):
+                    raise IntegrityError(
+                        "Gemini study Batch audit cut advanced during publication"
+                    )
+                repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
+                    run_id, identity, event_state=_gemini_study_cut_state(cut)
+                )
             for file in bundle.files:
                 register(repository, run_id, file.artifact)
-            if not openai and not anthropic_waves:
+            if not openai and not anthropic_waves and not study_gemini:
                 register(repository, run_id, identity)
             if publish_settled_for is not None:
                 # Commit the designation only after its named audit can be opened.
@@ -2140,11 +2475,12 @@ def _verify_gemini_member_at_cut(
     link: BatchMemberProvenanceV1,
     receipt: GeminiBatchCreateReceiptV1 | None,
     *,
+    proof: GeminiBatchEOFV1 | None,
+    first: int | None,
+    create_sha256: str | None,
     file_version: GeminiFileVersion,
     native_comparative: bool,
 ) -> bool:
-    from judgmentllm.execution.gemini_batch import EOF
-
     run_id, cut, member, evidence = (
         bundle.run_id,
         bundle.cut,
@@ -2236,28 +2572,16 @@ def _verify_gemini_member_at_cut(
         raise IntegrityError("Gemini Batch audit member observation bridge differs")
     if receipt is None or receipt.instance_id != identity.submission_id:
         raise IntegrityError("Gemini Batch audit member differs from its accepted job")
-    proof = EOF_MODELS[file_version].model_validate_json(
-        _gemini_fact_at(
-            repository,
-            store,
-            run_id,
-            cut.fact_high_water_mark,
-            "cursor",
-            EOF + identity.submission_id,
-        )
-    )
-    first = next(
-        (i for i, row in enumerate(proof.rows) if row.key == member.member_key), None
-    )
     if (
-        (
+        proof is None
+        or (
             proof.binding.submission_id,
             proof.binding.create_sha256,
             proof.binding.source_id,
         )
         != (
             identity.submission_id,
-            bytes_digest(canonical_bytes(receipt)),
+            create_sha256,
             evidence.source_id,
         )
         or first is None
@@ -2302,6 +2626,8 @@ def _verify_named_gemini_jobs_and_members(
     manifest: ExecutableRunManifestV16,
     bundle: BatchAuditManifestV4,
 ) -> None:
+    from judgmentllm.execution.gemini_batch import EOF
+
     files = {file.name: file for file in bundle.files}
     job_file, member_file = files["jobs.jsonl"], files["members.jsonl"]
     job_path, member_path = (
@@ -2325,6 +2651,11 @@ def _verify_named_gemini_jobs_and_members(
                     "Gemini Batch named audit job differs from the seal"
                 )
             receipt = _verify_gemini_job_at_cut(repository, store, bundle, job)
+            create_sha256 = (
+                bytes_digest(canonical_bytes(receipt)) if receipt is not None else None
+            )
+            proof = None
+            positions: dict[str, int] = {}
             for member in prepared_members:
                 line = next(member_lines, None)
                 if line is None:
@@ -2332,6 +2663,20 @@ def _verify_named_gemini_jobs_and_members(
                 link = BatchMemberProvenanceV1.model_validate_json(line)
                 if canonical_bytes(link) + b"\n" != line or link.preparation != member:
                     raise IntegrityError("Gemini Batch named audit preparation differs")
+                if link.evidence is not None and receipt is not None and proof is None:
+                    proof = EOF_MODELS[
+                        manifest.gemini_file_version
+                    ].model_validate_json(
+                        _gemini_fact_at(
+                            repository,
+                            store,
+                            bundle.run_id,
+                            bundle.cut.fact_high_water_mark,
+                            "cursor",
+                            EOF + receipt.instance_id,
+                        )
+                    )
+                    positions = first_result_positions(proof)
                 receipts += _verify_gemini_member_at_cut(
                     repository,
                     store,
@@ -2339,6 +2684,9 @@ def _verify_named_gemini_jobs_and_members(
                     manifest.capture,
                     link,
                     receipt,
+                    proof=proof,
+                    first=positions.get(member.member_key),
+                    create_sha256=create_sha256,
                     file_version=manifest.gemini_file_version,
                     native_comparative=manifest.native_comparative,
                 )
@@ -2407,10 +2755,18 @@ def report(
     store: ArtifactStore,
     bundle: BatchAuditManifestV1,
     settled_cut: BatchSettledCutV1 | None = None,
-) -> BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4:
+) -> (
+    BatchAuditReportV1
+    | BatchAuditReportV2
+    | BatchAuditReportV3
+    | BatchAuditReportV4
+    | BatchAuditReportV5
+):
     path = str(store.reference_path(f"batch/audits/{bundle.bundle_id}.json"))
     model = (
-        BatchAuditReportV4
+        BatchAuditReportV5
+        if isinstance(bundle, BatchAuditManifestV5)
+        else BatchAuditReportV4
         if isinstance(bundle, BatchAuditManifestV4)
         else BatchAuditReportV3
         if isinstance(bundle, BatchAuditManifestV3)

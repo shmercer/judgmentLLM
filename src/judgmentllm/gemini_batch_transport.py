@@ -8,8 +8,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from judgmentllm.batch_models import GeminiBatchContextV1, GeminiBatchExecutionContextV1
+from judgmentllm.batch_models import (
+    GeminiBatchContextV1,
+    GeminiBatchExecutionContextV1,
+    GeminiStudyExecutionContextV1,
+)
 from judgmentllm.config import RunSpecification, RunSpecV3, validate_run_spec
+from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
 from judgmentllm.gemini_prompts import RenderedGeminiPromptV1, render_gemini_request
 from judgmentllm.gemini_transport import (
     GeminiBatchReasoningPolicyV1,
@@ -255,13 +260,13 @@ def has_study_controls(spec: RunSpecV3) -> bool:
     )
 
 
-def batch_specification_bytes(spec: RunSpecification) -> bytes:
+def batch_specification_bytes(spec: RunSpecification, *, study: bool = False) -> bytes:
     """Keep the existing specification bytes for each Batch settings scope."""
     if (
         isinstance(spec, RunSpecV3)
         and spec.exemplars
         and spec.prompt.structured_output == "native"
-        and has_study_controls(spec)
+        and (study or has_study_controls(spec))
     ):
         return spec.model_dump_json().encode("utf-8")
     return canonical_bytes(spec)
@@ -287,6 +292,21 @@ def execution_context(spec: RunSpecification) -> GeminiBatchExecutionContextV1:
     ):
         raise ValueError("Gemini Batch execution intent has unsupported settings")
     return GeminiBatchExecutionContextV1(model=checked.model)
+
+
+def study_execution_context(
+    spec: RunSpecification, capacity: GeminiBatchStudyCapacityV1
+) -> GeminiStudyExecutionContextV1:
+    context = execution_context(spec)
+    if not isinstance(spec, RunSpecV3) or spec.prompt.structured_output != "native":
+        raise ValueError("Gemini Developer study Batch requires native JSON Schema")
+    limits = capacity.limits
+    return GeminiStudyExecutionContextV1(
+        model=context.model,
+        study_capacity=capacity,
+        limits=limits,
+        max_source_bytes=limits.max_members * limits.max_record_bytes,
+    )
 
 
 def _render(

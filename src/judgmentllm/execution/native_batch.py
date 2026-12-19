@@ -75,6 +75,7 @@ from judgmentllm.preparation.batch import (
 )
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV16,
+    ExecutableRunManifestV21,
     NativeBatchManifest,
 )
 from judgmentllm.preparation.session import PreparedRun, RequestDependency
@@ -428,7 +429,10 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             require_storage(self.repository)
             manifest = _load_manifest(self.repository, run_id, unsealed=False)
             if not isinstance(manifest, NativeBatchManifest) or (
-                isinstance(manifest, ExecutableRunManifestV16) != self.gemini_execution
+                isinstance(
+                    manifest, (ExecutableRunManifestV16, ExecutableRunManifestV21)
+                )
+                != self.gemini_execution
             ):
                 raise IntegrityError("run is not a native batch preparation")
             owner = self.ownership.owner or self.ownership.acquire()

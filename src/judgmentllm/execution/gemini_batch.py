@@ -37,7 +37,10 @@ from judgmentllm.batch_models import (
     BatchOperationReceiptV1,
     BatchShardV1,
     BatchStatusEvidenceV1,
+    GeminiStudyOriginalJobV1,
     OpenAIBatchCollectionV1,
+    operation_receipt_model,
+    shard_model,
 )
 from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.evidence._base import EvidenceModel
@@ -75,7 +78,11 @@ from judgmentllm.gemini_batch_models import (
     GeminiBatchSelectionV1,
     GeminiCredentialSource,
     GeminiFileVersion,
+    GeminiStudyBatchCreateReceiptV1,
+    GeminiStudyBatchInputV1,
+    GeminiStudyBatchJobV1,
     ScreenedBatchRow,
+    first_result_positions,
 )
 from judgmentllm.gemini_batch_transport import has_study_controls
 from judgmentllm.gemini_transport import model_path
@@ -101,12 +108,18 @@ from judgmentllm.persistence.native_batch import (
 )
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation import open_prepared_run
-from judgmentllm.preparation.batch import members_for, reconstruct_gemini_member
+from judgmentllm.preparation.batch import (
+    members_for,
+    owned_gemini_input,
+    verified_gemini_study_members,
+)
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV16,
     ExecutableRunManifestV17,
+    ExecutableRunManifestV20,
+    ExecutableRunManifestV21,
 )
-from judgmentllm.providers.batch_protocol import BatchAdapter
+from judgmentllm.providers.batch_protocol import BatchAdapter, BatchUpload
 from judgmentllm.providers.gemini_batch import (
     FIXTURE_KEY,
     MAX_RESPONSE_ADVANCES,
@@ -140,8 +153,123 @@ def reject_unbound_developer_scope(store: ArtifactStore) -> None:
         )
 
 
+STUDY_JOB_PAGE_SIZE = 128
+
+
+def study_original_jobs(
+    repository: Repository,
+    manifest: ExecutableRunManifestV20 | ExecutableRunManifestV21,
+    offset: int,
+) -> tuple[GeminiStudyOriginalJobV1, ...]:
+    from judgmentllm.execution._gemini_study_file import (
+        MEDIA,
+        GeminiStudyCursorV1,
+        GeminiStudyMediaV1,
+    )
+    from judgmentllm.execution._vertex_batch_results import SOURCE as VERTEX_SOURCE
+    from judgmentllm.vertex_batch_models import VertexBatchStatusV1, vertex_job_state
+
+    run_id = manifest.run_id
+    vertex = isinstance(manifest, ExecutableRunManifestV21)
+    status_model = VertexBatchStatusV1 if vertex else GeminiStudyBatchJobV1
+    cursor_model = BatchCursorV1 if vertex else GeminiStudyCursorV1
+    source_prefix = VERTEX_SOURCE if vertex else SOURCE
+    output: list[GeminiStudyOriginalJobV1] = []
+    for shard in rows(
+        repository,
+        "batch_preparations",
+        run_id,
+        shard_model(manifest.batch_context),
+        after=offset - 1,
+        through=min(offset + STUDY_JOB_PAGE_SIZE, manifest.batch_shard_count) - 1,
+    ):
+        operation = repository.connection.execute(
+            "SELECT kind,instance_id FROM batch_operations "
+            "WHERE run_id=? AND shard_id=? ORDER BY CASE kind WHEN 'create' THEN 0 ELSE 1 END LIMIT 1",
+            (run_id, shard.shard_id),
+        ).fetchone()
+        state = "pending"
+        provider_state = None
+        submission_id = None
+        if operation is not None:
+            submission_id = operation["instance_id"]
+            receipt_model = operation_receipt_model(
+                manifest.batch_context, operation["kind"]
+            )
+            receipt = latest(
+                repository, run_id, "operation", submission_id, receipt_model
+            )
+            if receipt is None:
+                state = "unresolved"
+            elif operation["kind"] == "upload":
+                submission_id = None
+                state = "admitted"
+            else:
+                status = latest(
+                    repository, run_id, "status", submission_id, status_model
+                )
+                cursor = latest(
+                    repository,
+                    run_id,
+                    "cursor",
+                    source_prefix + submission_id,
+                    cursor_model,
+                )
+                if isinstance(status, VertexBatchStatusV1):
+                    provider_state = status.job.state
+                    terminal_state = vertex_job_state(status.job)
+                else:
+                    terminal_state = status.state if status is not None else None
+                if terminal_state in ("failed", "cancelled"):
+                    state = terminal_state
+                elif (
+                    terminal_state == "completed"
+                    and isinstance(status, VertexBatchStatusV1)
+                    and status.job.output_sha256 is None
+                ):
+                    state = "withheld"
+                elif cursor is not None and cursor.exhausted:
+                    proof = (
+                        latest(
+                            repository,
+                            run_id,
+                            "cursor",
+                            MEDIA + submission_id,
+                            GeminiStudyMediaV1,
+                        )
+                        if not vertex
+                        else None
+                    )
+                    state = (
+                        "withheld"
+                        if cursor.position != shard.member_count
+                        or (proof is not None and proof.incomplete)
+                        else "completed"
+                    )
+                else:
+                    state = "submitted"
+        output.append(
+            GeminiStudyOriginalJobV1.model_validate(
+                dict(
+                    ordinal=shard.ordinal,
+                    shard_id=shard.shard_id,
+                    member_count=shard.member_count,
+                    input_bytes=shard.input.byte_length,
+                    state=state,
+                    provider_state=provider_state,
+                    submission_id=submission_id,
+                )
+            )
+        )
+    return tuple(output)
+
+
 def collection_summary(
-    repository: Repository, run_id: str, *, file_version: GeminiFileVersion = 1
+    repository: Repository,
+    run_id: str,
+    *,
+    file_version: GeminiFileVersion = 1,
+    study: bool = False,
 ) -> OpenAIBatchCollectionV1:
     failures = repository.connection.execute(
         "SELECT DISTINCT json_extract(record_json,'$.code') FROM batch_facts "
@@ -165,6 +293,29 @@ def collection_summary(
         (file_version == 3, run_id),
     ).fetchone()
     codes = {row[0] for row in failures}
+    if study:
+        if (
+            repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' "
+                "AND entity_id LIKE 'gemini-study-media:%' "
+                "AND json_extract(record_json,'$.incomplete')=1 LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            is not None
+        ):
+            codes.add("row_incomplete_source")
+        if (
+            repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='cursor' "
+                "AND entity_id LIKE 'gemini-study-media:%' LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            is not None
+        ):
+            codes.update(_result_codes(repository, run_id))
+        return OpenAIBatchCollectionV1(
+            failed_sources=failed, pending_sources=pending, codes=tuple(sorted(codes))
+        )
     if file_version == 3 and pending and not stopped(repository, run_id):
         (identity,) = repository.connection.execute(
             "SELECT submission_id FROM submissions WHERE run_id=? "
@@ -210,20 +361,24 @@ def collection_summary(
             if present
         )
     if has_scan:
-        codes.update(
-            row[0]
-            for row in repository.connection.execute(
-                "SELECT DISTINCT CASE WHEN status='invalid' THEN 'row_invalid_output' "
-                "ELSE 'row_provider_error' END FROM results WHERE run_id=? AND "
-                "(status='invalid' OR json_extract(record_json,'$.error_kind')='provider_error')",
-                (run_id,),
-            )
-        )
+        codes.update(_result_codes(repository, run_id))
     return OpenAIBatchCollectionV1(
         failed_sources=failed,
         pending_sources=pending,
         codes=tuple(sorted(codes)),
     )
+
+
+def _result_codes(repository: Repository, run_id: str) -> set[str]:
+    return {
+        row[0]
+        for row in repository.connection.execute(
+            "SELECT DISTINCT CASE WHEN status='invalid' THEN 'row_invalid_output' "
+            "ELSE 'row_provider_error' END FROM results WHERE run_id=? AND "
+            "(status='invalid' OR json_extract(record_json,'$.error_kind')='provider_error')",
+            (run_id,),
+        )
+    }
 
 
 def _stalls_at(
@@ -350,10 +505,21 @@ class GeminiBatchSession(BatchSession):
                 )
             ):
                 raise IntegrityError("Gemini Batch adapter differs from the seal")
+            self.study = isinstance(self.manifest, ExecutableRunManifestV20)
             self.file_version: GeminiFileVersion = self.manifest.gemini_file_version
             self._file_model = FILE_MODELS[self.file_version]
             self._eof_model = EOF_MODELS[self.file_version]
-            self.status_model = GeminiBatchJobV1
+            self._job_model = GeminiStudyBatchJobV1 if self.study else GeminiBatchJobV1
+            self.status_model = self._job_model
+            self._create_model = (
+                GeminiStudyBatchCreateReceiptV1
+                if self.study
+                else GeminiBatchCreateReceiptV1
+            )
+            self._input_model = (
+                GeminiStudyBatchInputV1 if self.study else GeminiBatchInputV1
+            )
+            self.created_study_job = False
             self.model = model_path(adapter.context().model)
             self.native_comparative = self.manifest.native_comparative
             reject_unbound_developer_scope(self.store)
@@ -486,7 +652,7 @@ class GeminiBatchSession(BatchSession):
         if (
             self.transport.route != CONFIGURED_DEVELOPER_ROUTE
             or seal != self.manifest_sha256
-            or self.manifest.batch_shard_count != 1
+            or (not self.study and self.manifest.batch_shard_count != 1)
             or prepared is None
             or not isinstance(prepared.spec, RunSpecV3)
             or prepared.spec.prompt.structured_output != "native"
@@ -899,7 +1065,7 @@ class GeminiBatchSession(BatchSession):
         intent: BatchOperationIntentV1,
         receipt: BatchOperationReceiptV1,
     ) -> GeminiBatchInputV1:
-        return GeminiBatchInputV1.model_validate(
+        return self._input_model.model_validate(
             dict(
                 upload_intent=intent.instance_id,
                 upload_receipt=bytes_digest(canonical_bytes(receipt)),
@@ -961,7 +1127,7 @@ class GeminiBatchSession(BatchSession):
                         self.repository,
                         self.run_id,
                         self.receipt_reference(intent.instance_id),
-                        GeminiBatchCreateReceiptV1
+                        self._create_model
                         if kind == "create"
                         else BatchOperationReceiptV1,
                     )
@@ -977,6 +1143,11 @@ class GeminiBatchSession(BatchSession):
                     (self.run_id, intent.instance_id),
                 ).fetchone()
                 if projected is None:
+                    if self.study and kind == "create":
+                        assert self.prepared is not None
+                        verified_gemini_study_members(
+                            self.prepared, shard, check=self.io.read_ready
+                        )
                     self.io.physical_step()
                     self.io.read_ready()
                     self.accept_receipt(intent, receipt)
@@ -985,7 +1156,7 @@ class GeminiBatchSession(BatchSession):
         self,
         shard: BatchShardV1,
         kind: Literal["upload", "create"],
-        payload: bytes,
+        payload: bytes | BatchUpload,
         remote_id: str | None = None,
     ) -> BatchOperationIntentV1:
         self.io.remaining()
@@ -1000,7 +1171,7 @@ class GeminiBatchSession(BatchSession):
         self,
         shard: BatchShardV1,
         intent: BatchOperationIntentV1,
-        payload: bytes,
+        payload: bytes | BatchUpload,
         binding: GeminiBatchInputV1 | None = None,
     ) -> BatchOperationReceiptV1:
         kept: tuple[BatchOperationReceiptV1, ArtifactIdentity] | None = None
@@ -1044,7 +1215,7 @@ class GeminiBatchSession(BatchSession):
                 receipt = self._check_create(
                     shard,
                     intent,
-                    GeminiBatchCreateReceiptV1.model_validate(
+                    self._create_model.model_validate(
                         fields
                         | dict(
                             model=self.model,
@@ -1077,37 +1248,57 @@ class GeminiBatchSession(BatchSession):
         self.project_receipt(intent, *kept)
         return kept[0]
 
-    async def submit(self) -> None:
+    async def submit(self, *, retry_id: str | None = None) -> None:
         if self.block_mutations or stopped(self.repository, self.run_id):
             return
         prepared = self.prepared
         assert prepared is not None
-        for shard in self._shards():
+        if self.study:
+            from judgmentllm.execution._gemini_study_release import verified_release
+
+            for shard, accepted in self.accepted_jobs():
+                if not verified_release(
+                    self, shard, accepted, self.wait_status(accepted), vertex=False
+                ):
+                    return
+        manifest = self.manifest
+        if isinstance(manifest, ExecutableRunManifestV20):
+            from judgmentllm.execution._gemini_study_retry import dispatch_shards
+
+            shards = dispatch_shards(self.repository, manifest, retry_id)
+        else:
+            if retry_id is not None:
+                raise IntegrityError(
+                    "Historical Gemini Batch does not accept study retry jobs"
+                )
+            shards = self._shards()
+        for shard in shards:
             if self.accepted_submission(shard.shard_id) is not None:
                 continue
             upload = self._intent(shard, "upload")
             if upload is None:
-                payload = b"".join(
-                    reconstruct_gemini_member(
-                        prepared,
-                        member,
-                        prepared.dependency_for_request(member.request_uid).request,
-                    ).row
-                    for member in members_for(prepared, shard.shard_id)
+                members = (
+                    verified_gemini_study_members(
+                        prepared, shard, check=self.io.read_ready
+                    )
+                    if self.study
+                    else members_for(prepared, shard.shard_id)
                 )
-                if (len(payload), bytes_digest(payload)) != (
-                    shard.input.byte_length,
-                    shard.input.sha256,
-                ):
-                    raise IntegrityError("Gemini Batch upload differs from its seal")
-                if self.transport.live:
-                    self.transport._prepare_upload()  # pyright: ignore[reportPrivateUsage]
-                upload = self._initial_intent(shard, "upload", payload)
-                uploaded = await self._send(shard, upload, payload)
+                with owned_gemini_input(
+                    prepared, shard, members, check=self.io.read_ready
+                ) as payload:
+                    if self.transport.live:
+                        self.transport._prepare_upload()  # pyright: ignore[reportPrivateUsage]
+                    upload = self._initial_intent(shard, "upload", payload)
+                    uploaded = await self._send(shard, upload, payload)
             else:
                 uploaded = self.operation_receipt(upload)
                 if uploaded is None:
                     return
+                if self.study:
+                    verified_gemini_study_members(
+                        prepared, shard, check=self.io.read_ready
+                    )
             binding = self._upload_binding(shard, upload, uploaded)
             await self.transport.metadata(
                 "input",
@@ -1124,6 +1315,9 @@ class GeminiBatchSession(BatchSession):
             body = create_body(binding.file)
             intent = self._initial_intent(shard, "create", body, binding.file)
             await self._send(shard, intent, body, binding)
+            if self.study:
+                self.created_study_job = True
+                return
 
     def _accepted(
         self, shard: BatchShardV1, submission: SubmissionRecord
@@ -1132,9 +1326,7 @@ class GeminiBatchSession(BatchSession):
         if (
             self._intent(shard, "create") != intent
             or submission.payload_sha256 != intent.payload_sha256
-            or self._load(
-                intent.instance_id, GeminiBatchCreateReceiptV1, kind="operation"
-            )
+            or self._load(intent.instance_id, self._create_model, kind="operation")
             != receipt
         ):
             raise IntegrityError(
@@ -1151,7 +1343,7 @@ class GeminiBatchSession(BatchSession):
                 self.repository,
                 self.run_id,
                 self.receipt_reference(receipt.instance_id),
-                GeminiBatchCreateReceiptV1,
+                self._create_model,
                 bounded_reads=True,
             )
             != receipt
@@ -1210,7 +1402,7 @@ class GeminiBatchSession(BatchSession):
             "cancelled": "cancelled",
             "expired": "failed",
         }
-        return GeminiBatchJobV1.model_validate(
+        return self._job_model.model_validate(
             dict(
                 submission_id=receipt.instance_id,
                 remote_id=receipt.remote_id,
@@ -1309,6 +1501,13 @@ class GeminiBatchSession(BatchSession):
         verified = self._check_status(status, receipt)
         if verified.state != "completed":
             return "settled"
+        if self.study:
+            from judgmentllm.execution._gemini_study_file import GeminiStudyCursorV1
+
+            progress = self._load(
+                SOURCE + submission.submission_id, GeminiStudyCursorV1
+            )
+            return "settled" if progress is not None and progress.exhausted else "ready"
         _, proof, cursor = self._retained_source(verified, receipt)
         if cursor is not None and cursor.exhausted:
             return "settled"
@@ -1345,7 +1544,8 @@ class GeminiBatchSession(BatchSession):
                 if (
                     row[0] != SELECTION + previous.invocation_id
                     or previous.manifest_sha256 != self.manifest_sha256
-                    or previous.ordinal >= self.manifest.batch_shard_count
+                    or not self.study
+                    and previous.ordinal >= self.manifest.batch_shard_count
                     or shard is None
                     or shard[0] != previous.shard_id
                     or submission is None
@@ -1511,6 +1711,11 @@ class GeminiBatchSession(BatchSession):
         submission: SubmissionRecord,
         status: GeminiBatchJobV1,
     ) -> None:
+        if self.study:
+            from judgmentllm.execution._gemini_study_file import collect_study_file
+
+            await collect_study_file(self, shard, submission, status)
+            return
         prepared = self.prepared
         assert prepared is not None and status.output_file is not None
         identity = submission.submission_id
@@ -1690,6 +1895,7 @@ class GeminiBatchSession(BatchSession):
                 self.checkpoint("after_gemini_batch_eof", identity)
                 if not candidate.rows:
                     self._cursor(candidate, 0)
+                positions = first_result_positions(candidate)
                 for index in range(position, len(candidate.rows)):
                     if self.io.result_rows == self.io.options.max_result_rows:
                         break
@@ -1712,6 +1918,7 @@ class GeminiBatchSession(BatchSession):
                         index,
                         line,
                         projected,
+                        first=positions[candidate.rows[index].key],
                         staged_diagnostic=diagnostic,
                     )
         except BudgetExhausted:
@@ -1857,14 +2064,13 @@ class GeminiBatchSession(BatchSession):
         members: dict[str, BatchMemberV1],
         position: int,
     ) -> int:
+        positions = first_result_positions(proof)
         while (
             position < len(proof.rows)
             and self.io.result_rows < self.io.options.max_result_rows
         ):
             row = proof.rows[position]
-            first = next(
-                index for index, value in enumerate(proof.rows) if value.key == row.key
-            )
+            first = positions[row.key]
             member = members.get(row.key)
             if member is None:
                 raise IntegrityError("Gemini Batch proof contains a foreign member")
@@ -1883,7 +2089,9 @@ class GeminiBatchSession(BatchSession):
                 )
             finally:
                 self.io.read_ready()
-            self._import_row(submission, proof, members, position, raw, screened)
+            self._import_row(
+                submission, proof, members, position, raw, screened, first=first
+            )
             position += 1
         return position
 
@@ -1896,13 +2104,11 @@ class GeminiBatchSession(BatchSession):
         raw: bytes,
         screened: ScreenedBatchRow,
         *,
+        first: int,
         staged_diagnostic: bytes | None = None,
     ) -> None:
         row = proof.rows[position]
         member = members[row.key]
-        first = next(
-            index for index, value in enumerate(proof.rows) if value.key == row.key
-        )
         prior = self._member_receipt(proof, member, first)
         self.io.physical_step()
         self.io.read_ready()

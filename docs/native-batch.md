@@ -24,16 +24,30 @@ plan = plan_batch_jobs(
 `BatchJobPlanV1` carries the run ID, original manifest SHA-256, route and
 `execution_readiness="not_assessed"`. The report has separate provider hard
 limits, frozen preparation limits, local route limits, operating targets and
-effective input limits. The default target is 5,000 physical requests and
-32 MiB per job. The planner uses the smallest known limit in each input
-dimension. Public Batch job limits from provider docs use decimal MB/GB.
+effective input limits. The planner uses the smallest known limit in each
+dimension. Public Batch job limits from provider docs use decimal MB and GB.
 
-| Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
+| Current study route | Default per job | Supported override per job | Provider input limits and admission |
 | --- | --- | --- | --- |
-| OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | Ordinary Responses V3 waves default to 5,000 requests or 32 MiB. Opt-in maxima are 25,000 requests and 128 MiB, subject to effective quota. Other OpenAI routes use frozen preparation limits. | V3 original and retry waves allow 256 KiB per record. Each source is bounded by the actual physical job count times that record limit. See [wave bounds](#ordinary-openai-responses-original-waves) for older seals and retries. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
-| Anthropic Messages | 100,000 requests, 256 MB POST body | Study defaults are 5,000 requests and 32 MiB per job. Overrides support 25,000 requests and 128 MiB. See [original waves](#ordinary-anthropic-messages-original-waves) for historical seals and single-job proofs. | 64 KiB per framed record, with a sealed source limit based on the effective job count. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
-| Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
-| Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
+| [OpenAI Responses, ordinary V3 waves](#ordinary-openai-responses-original-waves) | 5,000 requests or 32 MiB JSONL | Up to 25,000 requests and 128 MiB | 50,000 requests and 200 MB per file. The model input-token queue can reduce the effective job size. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
+| [Anthropic Messages, V14 study envelope](#ordinary-anthropic-messages-original-waves) | 5,000 requests or 32 MiB encoded POST body | Up to 25,000 requests and 128 MiB | 100,000 requests and 256 MB per POST body. Admission also depends on the account's shared request queue. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| [Gemini Developer, V20 Files input](#study-scale-gemini-batch) | 5,000 requests or 32 MiB JSONL | Up to 25,000 requests and 128 MiB | 2 GB per input file. Admission also depends on the Developer project's model input-token quota. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
+| [Vertex AI, V21 regional BigQuery input](#study-scale-gemini-batch) | 5,000 requests or 32 MiB encoded rows | Up to 25,000 requests and 128 MiB | 200,000 requests per job. Shared service capacity, regional availability and BigQuery limits also apply. [Vertex Batch](https://docs.cloud.google.com/gemini/platform/models/consumption-options/batch-inference#quotas_and_limits) |
+
+Each study job splits at the first limit the next physical request would
+exceed. Result ceilings are separately sealed. OpenAI Responses V3 permits
+256 KiB per record. Anthropic study permits 64 KiB per framed record. Gemini
+study permits 512 KiB per record on each backend. The source bound also
+depends on the applicable seal and job size.
+
+Historical OpenAI Responses V2 caps originals at 512 requests or 32 MiB.
+Earlier Responses envelopes and Chat Completions retain their sealed limits.
+Earlier Anthropic Messages envelopes include the 512-request/4 MiB and
+640-request/32 MiB partitions. Gemini Developer V15–V19 retain the
+16-request/16 MiB input envelope. Their result File ceilings are 64 KiB in
+V15 and V16, 128 KiB in fixture V17 and configured V18, and 8 MiB in V19.
+V19 permits up to 512 KiB per record. Synthetic Batch keeps its fixture
+preparation limits.
 
 Result record and source ceilings apply to provider output. Fitting the input
 envelope alone leaves result fit and route admission unassessed. Existing
@@ -53,10 +67,6 @@ and commas. A request exactly at the cap fits, and a request too large for an
 empty job fails with its position and byte requirement. Nonempty plans require
 retained input from full capture. The Python report keeps its jobs in memory
 and carries no raw request text. Retries are outside its initial membership.
-The Gemini File ceiling in the table is the default. The optional
-[configured V18 envelope](#configured-credential-execution) reports its sealed
-128 KiB File ceiling in the same plan. The V19 streaming envelope reports
-its 8 MiB File and 512 KiB record ceilings.
 
 ### Offline input-token estimates (issue #221)
 
@@ -2257,7 +2267,74 @@ checks after a separate review of its Messages scope and credential binding.
 Its installed production gate continues to refuse remote controls. Offline
 preparation and inspection remain available. [Anthropic Batch policy](native-batch.md#submission-cancellation-and-recovery)
 
-## Gemini Developer Batch offline preparation (M5 PR5)
+## Study-scale Gemini Batch
+
+New ordinary native JSON Schema Batch runs use a study preparation on both
+Gemini Developer and Vertex AI. A job holds up to 5,000 physical requests or
+32 MiB of encoded input by default. Set `--max-job-requests 25000` and
+`--max-job-input-bytes 134217728` to raise one or both limits. Preparation runs
+offline and splits the exact encoded rows in request order. The resulting
+manifest commits the backend and every original job. Keep the saved store
+and the original sources for recovery.
+
+Gemini Developer uses `provider: gemini`. It sends each sealed partition to
+the Files API and checks the accepted Batch job before collecting its result
+File. Set the original `GEMINI_API_KEY` or `GOOGLE_API_KEY` when submitting or
+collecting. Vertex uses `provider: vertex` and regional BigQuery input and output.
+Set up service-account ADC and the regional dataset once with your Cloud
+administrator. [Vertex setup and resource retention](vertex.md#bigquery-resources-for-vertex-native-batch)
+
+Use `batch prepare --json` and save the `data.source_manifest_sha256`.
+Use `--gemini-developer-seal` for the Developer manifest and `--gemini-vertex-seal`
+for the Vertex manifest. Include the same seal, `--run`, and `--store` in later
+remote commands. `batch submit` sends the next job only after each earlier
+accepted job has a successful provider terminal state, an exhausted verified
+source, and one undisputed scientific member receipt for every sealed request.
+A Job can satisfy these checks with keyed member errors. A failed, cancelled,
+or incomplete job keeps the next wave on hold. A second process can read the
+same named job and resume its collection. An uncertain Developer create stays unresolved when
+JudgmentLLM lacks the original named receipt. Vertex can recover a unique
+authoritative match under the original project and location.
+
+`batch collect --wait --wait-seconds 300` waits for already accepted jobs.
+Add `--advance-waves` to authorize submission of the remaining original jobs.
+`--wait-seconds` accepts up to 86,400 seconds. For a large transfer, set
+`--deadline-seconds` to a longer per-pass deadline within that overall wait.
+With `--progress-jsonl --json`, progress appears as JSON lines on stderr and
+the final envelope stays on stdout. Read `batch status --original-job-offset`
+for later pages of original jobs.
+
+`results provenance --json` publishes a named V5 audit. Its
+`results_r.csv` preserves IDs and category labels when read with
+`colClasses = "character"`. Use `jsonlite::stream_in()` on `results.jsonl`
+and the audit's member and job companions to reconcile scientific rows, source
+jobs, and usage. Join by stable IDs such as `request_uid`, `attempt_id`, and
+`task_id`. File or BigQuery row order can differ from input order. Downstream
+rubricLLM and pairwiseLLM integrations can use the same wait and export commands
+with their chosen backend seal.
+
+`batch retry --inspect --bundle-id ID` reads candidates from a verified audit.
+Candidate codes are a keyed terminal `google.rpc.Status` INTERNAL (13) or
+UNAVAILABLE (14) after complete original source reconciliation. Production
+dispatch is gated independently for both backends. Developer's Batch API
+documents structured per-member errors. Vertex documents provider-managed
+resume and internal retries. The available records do not establish an
+eligible selected-subset replay for either surface.
+[Developer member results](https://ai.google.dev/gemini-api/docs/batch-api)
+· [Vertex resume](https://docs.cloud.google.com/gemini/platform/models/consumption-options/batch-inference/resume-job)
+· [Vertex retry strategy](https://docs.cloud.google.cn/gemini/platform/models/retry-strategy?hl=en)
+
+A qualification campaign needs separate paid-execution approval for each
+backend. Start with a small consented synthetic original containing a successful
+control and a naturally observed qualifying terminal member failure. Retain
+the accepted job, complete bound output, and original account identity. When
+that evidence exists, independently approve one explicit new attempt for
+only the failed member. Verify that the new job used the same request bytes
+and scientific IDs, and reconcile usage across the two attempts. Obtain Google
+clarification on Vertex's selected-subset use before enabling that route.
+[Campaign, registry proposal, and evidence template](gemini-batch-retry-qualification.md)
+
+## Historical Gemini Developer Batch preparation (V15–V19)
 
 RunSpec V3 with Gemini Developer `models.generate_content` and `batch_native`
 supports local `validate`, `plan`, `batch prepare` and `batch status`. Use cache
@@ -2352,8 +2429,9 @@ input per shard, 1 MiB per control response, and 64 KiB per result File.
 
 The fixture sends one upload start and one offset-zero finalize. The pinned
 SDK's upload helper chunks at 8 MiB and internally retries, so the synthetic
-adapter uses explicit guarded HTTP for those two calls. Create and named
-reads still cross the SDK. Exact uploaded bytes, both canonical digest
+adapter uses explicit guarded HTTP for those two calls. Uploads stream an
+owned copy of the original sealed input from a private temporary file.
+Create and named reads still cross the SDK. Exact uploaded bytes, both canonical digest
 encodings and the verified original File bind create. A mutation receipt is
 published at verified raw EOF before conversion or awaited close. For HTTP 200
 create and finalize, receipt publication also precedes diagnostic writes. Missing
@@ -2586,7 +2664,7 @@ scope. Multiple shards, frozen-source overrides, scientific retry and remote
 cancellation stay gated. The V16 cap remains 16 members
 and 16 MiB of keyed input, with a 64 KiB aggregate result File limit.
 
-For a new configured run, add `--gemini-expanded-result-file` to
+Historical preparations used `--gemini-expanded-result-file` with
 `batch prepare --enable-remote` to seal V18. It accepts the same native rubric
 and independent forced-choice comparative settings and requires exactly one
 job. The input limits stay at 16 physical members and 16 MiB. The result limits
@@ -2612,7 +2690,7 @@ after partial import. Already committed physical usage is counted once. The
 installed offline fixtures collect 74,848 bytes for rubric scoring and
 77,856 bytes for comparative scoring with 16 members each. An existing V16 or V18 job stays under its original seal.
 
-For a new configured run, `batch prepare --enable-remote
+Historical preparations used `batch prepare --enable-remote
 --gemini-stream-result-file` seals V19 on the same rubric and comparative
 routes. V19 accepts one job of up to 16 members with at most 16 MiB of
 input. Collection admits one result File up to 8 MiB, up to 32 physical

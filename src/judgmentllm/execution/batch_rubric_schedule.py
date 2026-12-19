@@ -19,10 +19,13 @@ from judgmentllm.execution.batch_exports import (
     BatchAuditManifestV2,
     BatchAuditManifestV3,
     BatchAuditManifestV4,
+    BatchAuditManifestV5,
     BatchAuditReportV2,
     BatchAuditReportV3,
     BatchAuditReportV4,
+    BatchAuditReportV5,
     BatchMemberProvenanceV1,
+    StudyGeminiBatchJobProvenanceV1,
     audit_lines,
     audit_records,
     export_batch_audit,
@@ -63,6 +66,8 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     ExecutableRunManifestV16,
     ExecutableRunManifestV17,
+    ExecutableRunManifestV20,
+    ExecutableRunManifestV21,
 )
 from judgmentllm.results import RubricResult
 
@@ -108,7 +113,7 @@ class BatchRubricScheduleV2(_BatchRubricSchedule):
     """Descriptor for the original wave tasks and a verified named cut."""
 
     rubric_schedule_version: Literal[2] = 2
-    audit_manifest: BatchAuditManifestV2 | BatchAuditManifestV3
+    audit_manifest: BatchAuditManifestV2 | BatchAuditManifestV3 | BatchAuditManifestV5
     cut_kind: Literal["original", "combined"]
     disposition: Literal["partial", "settled", "unknown"]
 
@@ -416,7 +421,8 @@ def _planned_rows(
     repository: ReadOnlyRepository,
     manifest: ExecutableRunManifestV13
     | ExecutableRunManifestV14
-    | ExecutableRunManifestV16,
+    | ExecutableRunManifestV16
+    | ExecutableRunManifestV21,
     members: Iterator[BatchMemberV1],
 ) -> Generator[BatchRubricTaskV1, None, None]:
     run_id = manifest.run_id
@@ -443,7 +449,12 @@ def _planned_rows(
         task_ids = tuple(
             stable_id("task", "rubric", item_id, trait_id) for trait_id in group
         )
-        if isinstance(manifest, ExecutableRunManifestV14 | ExecutableRunManifestV16):
+        if isinstance(
+            manifest,
+            ExecutableRunManifestV14
+            | ExecutableRunManifestV16
+            | ExecutableRunManifestV21,
+        ):
             request = repository.get_request(run_id, member.request_uid)
             attempt = repository.get_attempt(run_id, member.attempt_id)
             if (
@@ -695,7 +706,7 @@ def _verify_gemini_schedule_cut(
 def _gemini_planned_members(
     repository: ReadOnlyRepository,
     directory: Path,
-    manifest: ExecutableRunManifestV16,
+    manifest: ExecutableRunManifestV16 | ExecutableRunManifestV21,
 ) -> Iterator[BatchMemberV1]:
     store = ArtifactStore(directory, create=False, bounded_reads=True)
     if (
@@ -710,7 +721,7 @@ def _gemini_planned_members(
         if source.snapshot is not None:
             store.verify(source.snapshot)
     for shard, members in iter_verified_batch_shards(
-        repository, manifest, bounded_reads=True
+        repository, manifest, bounded_reads=True, through=manifest.batch_shard_count - 1
     ):
         if manifest.capture == "full":
             verified_shard_rows(store, shard, members)
@@ -718,6 +729,45 @@ def _gemini_planned_members(
             store.verify(member.prompt)
             store.verify(member.payload)
             yield member
+
+
+def _study_gemini_rubric_cut(
+    repository: ReadOnlyRepository,
+    directory: Path,
+    manifest: ExecutableRunManifestV20 | ExecutableRunManifestV21,
+    audit: BatchAuditReportV5,
+) -> tuple[Literal["original", "combined"], Literal["partial", "settled"]]:
+    from judgmentllm.execution._vertex_batch_results import SOURCE as VERTEX_SOURCE
+    from judgmentllm.execution.gemini_batch import SOURCE
+
+    jobs = next(file for file in audit.manifest.files if file.name == "jobs.jsonl")
+    kind = "combined" if jobs.rows > manifest.batch_shard_count else "original"
+    prefix = VERTEX_SOURCE if isinstance(manifest, ExecutableRunManifestV21) else SOURCE
+    settled, found = True, 0
+    for job in audit_records(directory, jobs, StudyGeminiBatchJobProvenanceV1):
+        found += 1
+        if job.submission_id is None:
+            settled = False
+            continue
+        cursor = repository.connection.execute(
+            "SELECT json_extract(record_json,'$.position'),json_extract(record_json,'$.exhausted') "
+            "FROM batch_facts WHERE run_id=? AND kind='cursor' AND entity_id=? "
+            "AND fact_seq<=? ORDER BY fact_seq DESC LIMIT 1",
+            (
+                manifest.run_id,
+                prefix + job.submission_id,
+                audit.manifest.cut.fact_high_water_mark,
+            ),
+        ).fetchone()
+        settled &= cursor is not None and tuple(cursor) == (
+            job.preparation.member_count,
+            1,
+        )
+    if found != jobs.rows or found < manifest.batch_shard_count:
+        raise IntegrityError(
+            "Gemini study rubric audit has an incomplete job directory"
+        )
+    return kind, "settled" if settled else "partial"
 
 
 def write_batch_rubric_schedule(
@@ -759,7 +809,8 @@ def write_batch_rubric_schedule(
                     manifest,
                     ExecutableRunManifestV13
                     | ExecutableRunManifestV14
-                    | ExecutableRunManifestV16,
+                    | ExecutableRunManifestV16
+                    | ExecutableRunManifestV21,
                 )
                 or manifest.task_kind != "rubric"
                 or isinstance(manifest, ExecutableRunManifestV13)
@@ -769,6 +820,7 @@ def write_batch_rubric_schedule(
                     and not _has_direct_sender(repository, run_id)
                 )
                 or isinstance(manifest, ExecutableRunManifestV16)
+                and not isinstance(manifest, ExecutableRunManifestV20)
                 and (
                     isinstance(manifest, ExecutableRunManifestV17)
                     or manifest.batch_shard_count != 1
@@ -789,7 +841,12 @@ def write_batch_rubric_schedule(
                 isinstance(manifest, ExecutableRunManifestV14)
                 and manifest.ordinary_partition is not None
             )
-            if include_retries and not (openai_waves or anthropic_waves):
+            gemini_study = isinstance(
+                manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
+            )
+            if include_retries and not (
+                openai_waves or anthropic_waves or gemini_study
+            ):
                 raise LifecycleError(
                     "unsupported_capability",
                     "including retries requires ordinary OpenAI or Anthropic rubric Batch waves",
@@ -797,14 +854,14 @@ def write_batch_rubric_schedule(
             wave_cut = None
             receipt_sha256 = None
             acceptance = None
-            if create_receipt_sha256 is not None and not isinstance(
-                manifest, ExecutableRunManifestV16
+            if create_receipt_sha256 is not None and (
+                gemini_study or not isinstance(manifest, ExecutableRunManifestV16)
             ):
                 raise LifecycleError(
                     "validation",
                     "the create receipt pin is for configured Gemini Batch",
                 )
-            if isinstance(manifest, ExecutableRunManifestV16):
+            if isinstance(manifest, ExecutableRunManifestV16) and not gemini_study:
                 audit = export_batch_audit(
                     run_id,
                     root,
@@ -824,7 +881,7 @@ def write_batch_rubric_schedule(
                     require_settled=require_settled,
                     scratch_directory=scratch_directory,
                 )
-            elif openai_waves or anthropic_waves:
+            elif openai_waves or anthropic_waves or gemini_study:
                 audit = export_batch_audit(
                     run_id,
                     root,
@@ -833,7 +890,13 @@ def write_batch_rubric_schedule(
                     _expected_manifest_sha256=audit_manifest_sha256,
                     _inspection=repository,
                 )
-                if isinstance(manifest, ExecutableRunManifestV13) and isinstance(
+                if isinstance(
+                    manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
+                ) and isinstance(audit, BatchAuditReportV5):
+                    wave_cut = _study_gemini_rubric_cut(
+                        repository, directory, manifest, audit
+                    )
+                elif isinstance(manifest, ExecutableRunManifestV13) and isinstance(
                     audit, BatchAuditReportV2
                 ):
                     wave_cut = inspect_openai_wave_cut(
@@ -925,7 +988,9 @@ def write_batch_rubric_schedule(
                 _verify_result_links(repository, directory, audit)
             require_canonical_rubric_run_directory(root, directory)
             with ExitStack() as reading:
-                if isinstance(manifest, ExecutableRunManifestV16):
+                if isinstance(
+                    manifest, (ExecutableRunManifestV16, ExecutableRunManifestV21)
+                ):
                     members = _gemini_planned_members(repository, directory, manifest)
                 elif wave_cut is not None:
                     members = (
@@ -1007,7 +1072,9 @@ def write_batch_rubric_schedule(
                 )
             )
             if wave_cut is not None
-            and isinstance(audit, BatchAuditReportV2 | BatchAuditReportV3)
+            and isinstance(
+                audit, (BatchAuditReportV2, BatchAuditReportV3, BatchAuditReportV5)
+            )
             else BatchRubricScheduleV1.model_validate(
                 dict(
                     report_fields,

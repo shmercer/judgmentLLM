@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Set
+from collections.abc import Callable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import BinaryIO, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, BinaryIO, Generic, TypeVar, cast
 
 from judgmentllm._gemini_batch_wire import (
     BatchWireError,
@@ -26,7 +26,9 @@ from judgmentllm.gemini_batch_models import (
 from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import IntegrityError
-from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
+
+if TYPE_CHECKING:
+    from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
 
 DEVELOPER_FILE_RECORD_LIMIT = 32
 _Staged = TypeVar("_Staged")
@@ -50,6 +52,8 @@ class DeveloperFileScan(Generic[_Staged]):
         native_comparative: bool,
         committed_rows: Mapping[str, str] | None,
         stage: Callable[[bytes, ScreenedBatchRow], _Staged],
+        record_count_limit: int = DEVELOPER_FILE_RECORD_LIMIT,
+        retain_terminal_codes: bool = False,
     ) -> None:
         self.transport = transport
         self.budget = budget
@@ -58,6 +62,8 @@ class DeveloperFileScan(Generic[_Staged]):
         self.native_comparative = native_comparative
         self.committed_rows = committed_rows
         self.stage = stage
+        self.record_count_limit = record_count_limit
+        self.retain_terminal_codes = retain_terminal_codes
         self.candidates: dict[str, _Candidate[_Staged]] = {}
         self.invalid: set[str] = set()
         self.conflicts: set[str] = set()
@@ -76,7 +82,7 @@ class DeveloperFileScan(Generic[_Staged]):
     def frame(self, line: bytes) -> None:
         self.budget.physical_step()
         self.records += 1
-        if self.records > DEVELOPER_FILE_RECORD_LIMIT:
+        if self.records > self.record_count_limit:
             raise BatchWireError("Gemini Batch result has too many physical records")
         if self.version == 3:
             self.transport.check_stream_frame(line)
@@ -125,13 +131,23 @@ class DeveloperFileScan(Generic[_Staged]):
             self.conflicts.add(key)
             return
         raw_sha256 = bytes_digest(line)
+        from judgmentllm.providers.gemini_batch_response import terminal_rpc_code
+
         row = GeminiBatchRowV1(
             key=key,
             screened_sha256=bytes_digest(projected[3]),
             original_sha256=raw_sha256 if projected[4] else None,
+            terminal_rpc_code=terminal_rpc_code(projected[3])
+            if self.retain_terminal_codes and projected[1].kind == "provider_error"
+            else None,
         )
         self.candidates[key] = _Candidate(raw_sha256, row, self.stage(line, projected))
         self.budget.read_ready()
+
+    def accepted_frames(self) -> Iterator[_Candidate[_Staged]]:
+        return (
+            value for key, value in self.candidates.items() if key not in self.conflicts
+        )
 
     def finish(
         self,
@@ -142,9 +158,7 @@ class DeveloperFileScan(Generic[_Staged]):
         checksum_verified: bool,
     ) -> tuple[list[_Staged], GeminiBatchEOFV1]:
         self.budget.read_ready()
-        selected = [
-            value for key, value in self.candidates.items() if key not in self.conflicts
-        ]
+        selected = list(self.accepted_frames())
         exact = not (
             self.malformed
             or self.missing_key
@@ -187,11 +201,17 @@ class StreamedFile:
     """One temporary inode holding only individually screened frames."""
 
     def __init__(
-        self, scratch: BinaryIO, transport: GeminiBatchAdapter, *, diagnostics: bool
+        self,
+        scratch: BinaryIO,
+        transport: GeminiBatchAdapter,
+        *,
+        diagnostics: bool,
+        source_limit: int = GEMINI_STREAM_RESULT_FILE_BYTES,
     ) -> None:
         self.scratch = scratch
         self.transport = transport
         self.diagnostics = diagnostics
+        self.source_limit = source_limit
         self.pending = bytearray()
         self.digest = sha256()
         self.length = 0
@@ -225,7 +245,7 @@ class StreamedFile:
             raise BatchWireError("Gemini Batch screened media evidence is unsafe")
         data = raw if exact else safe
         offset = self.scratch.tell()
-        if offset + len(data) > GEMINI_STREAM_RESULT_FILE_BYTES:
+        if offset + len(data) > self.source_limit:
             raise BatchWireError("Gemini Batch screened scratch exceeds its limit")
         diagnostic = (
             self.transport.member_diagnostic(raw, key)
@@ -236,15 +256,19 @@ class StreamedFile:
             raise OSError("Gemini Batch scratch write was incomplete")
         return StagedFrame(offset, len(data), diagnostic)
 
-    def read(
-        self, staged: StagedFrame, row: GeminiBatchRowV1, *, native_comparative: bool
-    ) -> tuple[bytes, ScreenedBatchRow]:
+    def checked_bytes(self, staged: StagedFrame, row: GeminiBatchRowV1) -> bytes:
         self.scratch.seek(staged.offset)
         raw = self.scratch.read(staged.length)
         if len(raw) != staged.length or bytes_digest(raw) != (
             row.original_sha256 or row.screened_sha256
         ):
             raise IntegrityError("Gemini Batch scratch frame differs from its proof")
+        return raw
+
+    def read(
+        self, staged: StagedFrame, row: GeminiBatchRowV1, *, native_comparative: bool
+    ) -> tuple[bytes, ScreenedBatchRow]:
+        raw = self.checked_bytes(staged, row)
         screened = self.transport.screen_member(
             raw, {row.key}, replay=True, native_comparative=native_comparative
         )

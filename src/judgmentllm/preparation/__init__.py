@@ -21,10 +21,14 @@ from judgmentllm import __version__, gemini_types, vertex_types
 from judgmentllm.batch_models import (
     GEMINI_BATCH_EXECUTION,
     GEMINI_BATCH_PREPARATION,
+    VERTEX_BATCH_EXECUTION,
     BatchLimitsV1,
     GeminiBatchContextV1,
     GeminiBatchExecutionContextV1,
+    GeminiStudyExecutionContextV1,
     OpenAIOrdinaryPartitionV1,
+    VertexStudyExecutionContextV1,
+    parse_gemini_execution_context,
 )
 from judgmentllm.config import (
     InputSpec,
@@ -39,6 +43,7 @@ from judgmentllm.config import (
     validate_run_spec,
     validate_run_spec_json,
 )
+from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
 from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.output_commitments import resolve_schema_selection
@@ -101,6 +106,8 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV17,
     ExecutableRunManifestV18,
     ExecutableRunManifestV19,
+    ExecutableRunManifestV20,
+    ExecutableRunManifestV21,
     ExemplarCommitment,
     FrozenSnapshotAuthorization,
     NativeBatchManifest,
@@ -175,7 +182,13 @@ def _manifest(
     if gemini_batch is not None:
         from judgmentllm.gemini_batch_transport import batch_specification_bytes
 
-        raw = batch_specification_bytes(spec)
+        raw = batch_specification_bytes(
+            spec,
+            study=isinstance(
+                gemini_batch,
+                (GeminiStudyExecutionContextV1, VertexStudyExecutionContextV1),
+            ),
+        )
     else:
         raw = canonical_bytes(spec)
     identity = (
@@ -281,7 +294,11 @@ def _manifest(
         from judgmentllm.gemini_batch_transport import is_native_comparative
 
         gemini_manifest_type = (
-            ExecutableRunManifestV19
+            ExecutableRunManifestV21
+            if isinstance(gemini_batch, VertexStudyExecutionContextV1)
+            else ExecutableRunManifestV20
+            if isinstance(gemini_batch, GeminiStudyExecutionContextV1)
+            else ExecutableRunManifestV19
             if gemini_stream_result_file
             else ExecutableRunManifestV18
             if gemini_expanded_result_file
@@ -458,6 +475,7 @@ def prepare_run(
     _anthropic_job_targets: BatchJobSizeV1 | None = None,
     _openai_partition_override: OpenAIOrdinaryPartitionV1 | None = None,
     _gemini_execution: bool = False,
+    _gemini_study_capacity: GeminiBatchStudyCapacityV1 | None = None,
     _gemini_direct_envelope: bool = False,
     _gemini_expanded_result_file: bool = False,
     _gemini_stream_result_file: bool = False,
@@ -473,6 +491,13 @@ def prepare_run(
     """
     if type(exhaustive_rendering) is not bool:
         raise PreparationError("exhaustive_rendering must be a boolean")
+    if _gemini_study_capacity is not None and (
+        not _gemini_execution
+        or _gemini_direct_envelope
+        or _gemini_expanded_result_file
+        or _gemini_stream_result_file
+    ):
+        raise PreparationError("Gemini study capacity requires its own execution seal")
     if _gemini_direct_envelope and (
         not _gemini_execution or isinstance(spec_or_path, RunSpecV4)
     ):
@@ -572,11 +597,37 @@ def prepare_run(
                 batch_context,
                 execution_context,
                 has_study_controls,
+                study_execution_context,
             )
 
-            gemini_batch = (
-                execution_context(spec) if _gemini_execution else batch_context(spec)
-            )
+            if (
+                _gemini_study_capacity is not None
+                and _gemini_study_capacity.backend == "vertex"
+            ):
+                from judgmentllm.vertex_batch_transport import (
+                    configured_scope,
+                    require_vertex_batch,
+                )
+
+                checked = require_vertex_batch(spec)
+                vertex = configured_scope()
+                gemini_batch = VertexStudyExecutionContextV1(
+                    model=checked.model,
+                    study_capacity=_gemini_study_capacity,
+                    project=vertex.runtime.project,
+                    location=vertex.runtime.location,
+                    project_number=vertex.project_number,
+                    dataset=vertex.dataset,
+                    limits=_gemini_study_capacity.limits,
+                )
+            else:
+                gemini_batch = (
+                    study_execution_context(spec, _gemini_study_capacity)
+                    if _gemini_study_capacity is not None
+                    else execution_context(spec)
+                    if _gemini_execution
+                    else batch_context(spec)
+                )
             if configured_file and (
                 not isinstance(spec, RunSpecV3)
                 or spec.prompt.structured_output != "native"
@@ -683,7 +734,9 @@ def prepare_run(
             model=spec.model,
             capture=spec.capture,
         )
-        if isinstance(gemini_batch, GeminiBatchExecutionContextV1):
+        if isinstance(
+            gemini_batch, (GeminiBatchExecutionContextV1, VertexStudyExecutionContextV1)
+        ):
             repository.create_run(record, _gemini_batch_execution=gemini_batch)
         elif gemini_batch is None:
             repository.create_run(record)
@@ -1158,18 +1211,24 @@ def _gemini_batch_scope(repository: Repository, run_id: str) -> str | None:
         (run_id,),
     ).fetchone()
     protocol = marker[1] if marker is not None else None
-    marked = protocol in (GEMINI_BATCH_PREPARATION, GEMINI_BATCH_EXECUTION)
-    gemini = (run.provider, run.endpoint) == ("gemini", "models.generate_content")
+    marked = protocol in (
+        GEMINI_BATCH_PREPARATION,
+        GEMINI_BATCH_EXECUTION,
+        VERTEX_BATCH_EXECUTION,
+    )
+    provider = "vertex" if protocol == VERTEX_BATCH_EXECUTION else "gemini"
+    gemini = (run.provider, run.endpoint) == (provider, "models.generate_content")
     if not marked and not gemini:
         return None
     if marker is not None:
         try:
-            context_model = (
-                GeminiBatchExecutionContextV1
+            context = (
+                parse_gemini_execution_context(marker[0])
                 if protocol == GEMINI_BATCH_EXECUTION
-                else GeminiBatchContextV1
+                else VertexStudyExecutionContextV1.model_validate_json(marker[0])
+                if protocol == VERTEX_BATCH_EXECUTION
+                else GeminiBatchContextV1.model_validate_json(marker[0])
             )
-            context = context_model.model_validate_json(marker[0])
         except ValueError:
             raise PreparationError("invalid Gemini Batch preparation marker") from None
         if (
@@ -1223,7 +1282,7 @@ def preflight_run_write(
         return
     _preflight_v12_write(repository, run_id)
     scope = _gemini_batch_scope(repository, run_id)
-    if scope == GEMINI_BATCH_EXECUTION and gemini_execution:
+    if scope in (GEMINI_BATCH_EXECUTION, VERTEX_BATCH_EXECUTION) and gemini_execution:
         repository.require_preparation_root(gemini_execution=True)
         _load_manifest(repository, run_id, unsealed=False)
     elif scope is not None:
@@ -1360,7 +1419,12 @@ def _restore_context(
         from judgmentllm.gemini_batch_transport import batch_specification_bytes
 
         # Earlier Gemini Batch specifications used the canonical encoding.
-        raw = batch_specification_bytes(spec)
+        raw = batch_specification_bytes(
+            spec,
+            study=isinstance(
+                manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
+            ),
+        )
     if (bytes_digest(raw), len(raw)) != committed:
         raise PreparationError("validated specification artifact differs from manifest")
     template: str | None = None
@@ -1447,7 +1511,10 @@ def open_prepared_run(
         root = inspection.root
         scope = _gemini_batch_scope(inspection, run_id)
         gemini_batch = scope is not None
-        if _gemini_owner_token is not None and scope != GEMINI_BATCH_EXECUTION:
+        if _gemini_owner_token is not None and scope not in (
+            GEMINI_BATCH_EXECUTION,
+            VERTEX_BATCH_EXECUTION,
+        ):
             raise PreparationError("Gemini Batch reopen has incompatible ownership")
         if gemini_batch and (
             inspection.get_run(run_id).manifest_sha256 is None
@@ -1735,6 +1802,18 @@ def _reopen_prepared_run(
                     )
                 repository.require_owner(run_id, owner_token)
                 for _ in iter_verified_openai_study_shards(repository, manifest):
+                    pass
+            elif gemini_owner_token is not None and isinstance(
+                manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
+            ):
+                from judgmentllm.execution._gemini_study_retry import retry_shards
+                from judgmentllm.preparation.batch import (
+                    iter_verified_gemini_study_shards,
+                )
+
+                for _ in iter_verified_gemini_study_shards(repository, manifest):
+                    pass
+                for _ in retry_shards(repository, manifest):
                     pass
             else:
                 prepared.verify_transport_index()

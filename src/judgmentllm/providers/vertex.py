@@ -13,7 +13,8 @@ import logging
 import ssl
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Literal, cast
@@ -139,14 +140,7 @@ class _ExecutionLogFilter(logging.Filter):
         return _INVOKING.get() is None and not _SDK_LOGGING.get()
 
 
-def _sdk() -> tuple[Any, Any]:
-    try:
-        sdk = importlib.import_module("google.genai")
-        http = importlib.import_module("httpx2")
-    except ImportError:
-        raise ProviderError(
-            "Install judgmentllm[google] to execute Vertex requests"
-        ) from None
+def _install_vertex_log_filters() -> None:
     # The SDK can log request options at DEBUG. Suppress them within our calls,
     # without changing logging for unrelated SDK users in this process.
     for name in (
@@ -178,6 +172,28 @@ def _sdk() -> tuple[Any, Any]:
         logger = logging.getLogger(name)
         if not any(isinstance(item, _ExecutionLogFilter) for item in logger.filters):
             logger.addFilter(_ExecutionLogFilter())
+
+
+@contextmanager
+def private_vertex_transport() -> Generator[None]:
+    """Keep credential-bearing control URLs and headers out of SDK logs."""
+    _install_vertex_log_filters()
+    token = _SDK_LOGGING.set(True)
+    try:
+        yield
+    finally:
+        _SDK_LOGGING.reset(token)
+
+
+def _sdk() -> tuple[Any, Any]:
+    try:
+        sdk = importlib.import_module("google.genai")
+        http = importlib.import_module("httpx2")
+    except ImportError:
+        raise ProviderError(
+            "Install judgmentllm[google] to execute Vertex requests"
+        ) from None
+    _install_vertex_log_filters()
     return sdk, http
 
 

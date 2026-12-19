@@ -2285,6 +2285,22 @@ dispatch and recovery rules. Keep the permanent claim after invoking submit.
 
 ### Submit and recover with a configured Gemini credential
 
+Use `batch prepare --run ID --store STORE --config FILE --json` for a new
+native JSON Schema study. Gemini partitions the input at 5,000 requests or
+32 MiB per job by default. The `--max-job-requests` and
+`--max-job-input-bytes` options can raise the limits to 25,000 requests and
+128 MiB. Pass `data.source_manifest_sha256` as `--gemini-developer-seal`
+or `--gemini-vertex-seal` when invoking a remote control. The seal identifies
+the backend as well as the exact local preparation.
+
+Use `batch collect --wait` for accepted jobs, or add `--advance-waves` to
+authorize further original submissions. A local `batch status --original-job-offset N`
+lists the next page. `batch retry --inspect --bundle-id ID` reads candidates
+from the named audit. Production retry dispatch requires a separately qualified
+terminal failure category. [Study Batch workflow](native-batch.md#study-scale-gemini-batch)
+
+#### Historical one-job Developer seals
+
 For native JSON Schema rubric and forced-choice comparative runs that seal
 exactly one job, use the configured Developer credential with
 `--gemini-developer-seal`. Obtain `SHA256` from `data.source_manifest_sha256`
@@ -2293,19 +2309,10 @@ and HTTPX2 2.16.0. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` in the process
 environment. The ordinary Gemini precedence applies, with `GOOGLE_API_KEY`
 selected first.
 
-For a new configured run with an 8 MiB result File allowance, prepare V19
-offline. It accepts one job with up to 16 members and 16 MiB of input, and
-streams result records up to 512 KiB each.
-
-```console
-judgmentllm batch prepare --run ID --store STORE --config FILE --enable-remote --gemini-stream-result-file --json
-```
-
-The Python option is `gemini_stream_result_file=True` with
-`enable_remote=True`. The existing `--gemini-expanded-result-file` and
-`gemini_expanded_result_file=True` select V18 with its 128 KiB aggregate File
-and 64 KiB record limits. Choose one option at preparation. Use that run's
-exact returned seal for configured controls.
+V19 has an 8 MiB result File allowance and supports streaming records up to
+512 KiB each. Its one job has up to 16 members and 16 MiB of input. V18 has
+a 128 KiB aggregate File and 64 KiB record limits. Use the saved run's exact
+seal for configured controls.
 
 ```bash
 judgmentllm batch submit --run ID --store STORE --gemini-developer-seal SHA256 --json

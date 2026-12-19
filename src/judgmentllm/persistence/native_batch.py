@@ -8,6 +8,7 @@ from typing import Literal, TypeVar
 from judgmentllm.batch_models import (
     GEMINI_BATCH_EXECUTION,
     GEMINI_BATCH_PREPARATION,
+    VERTEX_BATCH_EXECUTION,
     BatchDetailV1,
     BatchShardV1,
     BatchStopV1,
@@ -394,6 +395,11 @@ def detail(
         collection = collection_summary(
             repository, run_id, file_version=gemini_file_version
         )
+        unread_sources = bool(collection.pending_sources or collection.failed_sources)
+    elif protocol == VERTEX_BATCH_EXECUTION:
+        from judgmentllm.execution.vertex_batch import collection_summary
+
+        collection = collection_summary(repository, run_id)
         unread_sources = bool(collection.pending_sources or collection.failed_sources)
     return BatchDetailV1(
         local_stop=stopped(repository, run_id),

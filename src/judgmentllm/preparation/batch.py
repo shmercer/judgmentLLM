@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from io import BytesIO
 from itertools import islice
@@ -54,13 +54,15 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV14,
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
+    ExecutableRunManifestV20,
+    ExecutableRunManifestV21,
     NativeBatchManifest,
 )
 from judgmentllm.preparation.native import _input_ids  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.session import _render_request, _request_dependency  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.production_prompts import RenderedProductionPromptV1
 from judgmentllm.prompts import RenderedAssessmentPrompt
-from judgmentllm.providers.batch_protocol import BatchPreparedRequest
+from judgmentllm.providers.batch_protocol import BatchPreparedRequest, BatchUpload
 from judgmentllm.providers.protocol import PreparedRequestV2
 
 if TYPE_CHECKING:
@@ -236,7 +238,7 @@ def binds_gemini_member_outputs(
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
 ) -> bool:
     settings = manifest.generation.settings
-    return (
+    return isinstance(manifest, ExecutableRunManifestV21) or (
         isinstance(manifest, ExecutableRunManifestV15)
         and settings is not None
         and settings.reasoning is not None
@@ -247,6 +249,11 @@ def shard_membership_digest(
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
     members: Sequence[BatchMemberV1],
 ) -> str:
+    if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
+        digest = sha256(b"judgmentllm.gemini-study-batch-members.v1\n")
+        for member in members:
+            digest.update(canonical_bytes(member) + b"\n")
+        return digest.hexdigest()
     if binds_gemini_member_outputs(manifest):
         if any(member.output_commitment_sha256 is None for member in members):
             raise IntegrityError("Gemini Batch member lacks its output commitment")
@@ -277,15 +284,19 @@ def preseal_batches(
     | AnthropicOrdinaryPartitionV1
     | None = None,
 ) -> tuple[int, int, str]:
-    expanded = (
-        isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
-        and ordinary_partition.envelope_version == 3
-    ) or (
-        isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
-        and ordinary_partition.envelope_version == 2
+    spill = (
+        (
+            isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
+            and ordinary_partition.envelope_version == 3
+        )
+        or (
+            isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
+            and ordinary_partition.envelope_version == 2
+        )
+        or isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21))
     )
     with (
-        TemporaryFile(dir=builder.store.root) if expanded else BytesIO() as spool,
+        TemporaryFile(dir=builder.store.root) if spill else BytesIO() as spool,
         ExitStack() as transactions,
     ):
         return _preseal_batches(
@@ -297,7 +308,7 @@ def preseal_batches(
             checkpoint,
             spool,
             transactions,
-            expanded=expanded,
+            spill=spill,
             targets=targets,
             ordinary_partition=ordinary_partition,
         )
@@ -313,7 +324,7 @@ def _preseal_batches(
     spool: BinaryIO,
     transactions: ExitStack,
     *,
-    expanded: bool,
+    spill: bool,
     targets: BatchJobSizeV1 | None,
     ordinary_partition: OpenAIOrdinaryPartitionV1 | AnthropicOrdinaryPartitionV1 | None,
 ) -> tuple[int, int, str]:
@@ -398,18 +409,15 @@ def _preseal_batches(
         spool.write(suffix)
         size = spool.tell()
         spool.seek(0)
-        if expanded and builder.capture == "minimal":
-            digest = sha256()
-            while chunk := spool.read(65_536):
-                digest.update(chunk)
-            source = builder.store.hash_only(digest.hexdigest(), size, media)
-            register(repository, run_id, source)
-        elif expanded:
-            source = builder.store.put_stream(
-                iter(lambda: spool.read(65_536), b""),
-                media,
-                expected_length=size,
-            )
+        if spill:
+            chunks = iter(lambda: spool.read(65_536), b"")
+            if builder.capture == "full":
+                source = builder.store.put_stream(chunks, media, expected_length=size)
+            else:
+                digest = sha256()
+                for chunk in chunks:
+                    digest.update(chunk)
+                source = builder.store.hash_only(digest.hexdigest(), size, media)
             register(repository, run_id, source)
         else:
             source = content(builder, spool.read(), media)
@@ -498,7 +506,27 @@ def _preseal_batches(
             )
             attempt_id, key = initial_batch_member_ids(run_id, planned.request_uid)
             output_commitment_sha256 = None
-            if gemini:
+            if isinstance(manifest, ExecutableRunManifestV21):
+                from judgmentllm.vertex_batch_transport import (
+                    compile_member as compile_vertex,
+                )
+
+                compiled = compile_vertex(
+                    spec,
+                    manifest.batch_context.scope(),
+                    planned,
+                    builder.lookup,
+                    member_key=key,
+                    template=template,
+                )
+                prompt_bytes, payload_bytes, row = (
+                    compiled.prompt,
+                    compiled.payload,
+                    compiled.row,
+                )
+                output_commitment_sha256 = compiled.output_commitment_sha256
+                task_ids = tuple(task.task_id for task in planned.tasks)
+            elif gemini:
                 from judgmentllm.gemini_batch_transport import compile_member
 
                 compiled = compile_member(
@@ -559,7 +587,7 @@ def _preseal_batches(
             elif queue_budget is not None and queued_tokens + demand > queue_budget:
                 flush("queue_tokens")
             queued_tokens += demand
-            if expanded and pending_members == 0:
+            if spill and pending_members == 0:
                 transactions.enter_context(
                     repository.execution_transaction(run_id, builder.owner_token)
                 )
@@ -619,7 +647,7 @@ def _preseal_batches(
             shard_members.append(member)
             spool.write(row)
             ordinal += 1
-            if expanded:
+            if spill:
                 pending_members += 1
                 if pending_members == 128:
                     transactions.close()
@@ -647,6 +675,30 @@ def members_for(prepared: PreparedRun, shard_id: str) -> Iterator[BatchMemberV1]
             prepared.repository.get_artifact(prepared.manifest.run_id, row[1])
         )
         yield member
+
+
+def verified_gemini_study_members(
+    prepared: PreparedRun,
+    shard: BatchShardV1,
+    *,
+    check: Callable[[], None] | None = None,
+) -> tuple[BatchMemberV1, ...]:
+    manifest = prepared.manifest
+    if not isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
+        raise IntegrityError("Gemini study members require their original seal")
+    members: list[BatchMemberV1] = []
+    for member in islice(members_for(prepared, shard.shard_id), shard.member_count + 1):
+        if check is not None:
+            check()
+        if (member.run_id, member.shard_id) != (manifest.run_id, shard.shard_id):
+            raise IntegrityError("Gemini study member is outside its partition")
+        members.append(member)
+    if (
+        len(members) != shard.member_count
+        or shard_membership_digest(manifest, members) != shard.membership_sha256
+    ):
+        raise IntegrityError("Gemini study partition membership differs from its seal")
+    return tuple(members)
 
 
 def reconstruct(
@@ -722,13 +774,25 @@ def reconstruct_gemini_member(
 ) -> GeminiCompiledMember:
     from judgmentllm.gemini_batch_transport import compile_member
 
-    compiled = compile_member(
-        prepared.spec,
-        request,
-        prepared._get,  # pyright: ignore[reportPrivateUsage]
-        member_key=member.member_key,
-        template=prepared.template,
-    )
+    if isinstance(prepared.manifest, ExecutableRunManifestV21):
+        from judgmentllm.vertex_batch_transport import compile_member as compile_vertex
+
+        compiled = compile_vertex(
+            prepared.spec,
+            prepared.manifest.batch_context.scope(),
+            request,
+            prepared._get,  # pyright: ignore[reportPrivateUsage]
+            member_key=member.member_key,
+            template=prepared.template,
+        )
+    else:
+        compiled = compile_member(
+            prepared.spec,
+            request,
+            prepared._get,  # pyright: ignore[reportPrivateUsage]
+            member_key=member.member_key,
+            template=prepared.template,
+        )
     if (len(compiled.row), bytes_digest(compiled.row)) != (
         member.row_bytes,
         member.row_sha256,
@@ -739,6 +803,41 @@ def reconstruct_gemini_member(
             "Gemini Batch member output commitment differs from its seal"
         )
     return compiled
+
+
+@contextmanager
+def owned_gemini_input(
+    prepared: PreparedRun,
+    shard: BatchShardV1,
+    members: Iterable[BatchMemberV1],
+    *,
+    check: Callable[[], None],
+) -> Generator[BatchUpload]:
+    """Use the exact sealed bytes, or rebuild one ephemeral input for minimal capture."""
+    manifest = prepared.manifest
+    check()
+    if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
+        path = prepared.store.verify(shard.input)
+        if path is not None:
+            check()
+            with open_regular_file(path, byte_length=shard.input.byte_length) as stream:
+                yield BatchUpload(shard.input, stream)
+            return
+    with TemporaryFile("w+b", buffering=0) as spool:
+        digest = sha256()
+        for member in members:
+            check()
+            dependency = prepared.dependency_for_request(member.request_uid)
+            row = reconstruct_gemini_member(prepared, member, dependency.request).row
+            digest.update(row)
+            if spool.write(row) != len(row):
+                raise OSError("Gemini Batch staged upload write was incomplete")
+        if (spool.tell(), digest.hexdigest()) != (
+            shard.input.byte_length,
+            shard.input.sha256,
+        ):
+            raise IntegrityError("Gemini Batch upload differs from its seal")
+        yield BatchUpload(shard.input, spool)
 
 
 def iter_verified_openai_study_shards(
@@ -775,6 +874,46 @@ def iter_verified_openai_study_shards(
         raise IntegrityError("OpenAI Batch shard index differs from the seal")
 
 
+def iter_verified_gemini_study_shards(
+    repository: Repository,
+    manifest: ExecutableRunManifestV20 | ExecutableRunManifestV21,
+) -> Iterator[BatchShardV1]:
+    """Verify the sealed job directory before reopening an owned study invocation."""
+    run_id = manifest.run_id
+    digest = sha256(b"judgmentllm.batch-index.v1\n")
+    shards = members = 0
+    for shard in rows(
+        repository,
+        "batch_preparations",
+        run_id,
+        shard_model(manifest.batch_context),
+        bounded_reads=True,
+        through=manifest.batch_shard_count - 1,
+    ):
+        if (
+            (shard.run_id, shard.ordinal, shard.shard_id, shard.context)
+            != (
+                run_id,
+                shards,
+                stable_id("native-batch-shard", run_id, shards),
+                manifest.batch_context,
+            )
+            or shard.member_count > manifest.batch_context.limits.max_members
+            or shard.input.byte_length > manifest.batch_context.limits.max_input_bytes
+        ):
+            raise IntegrityError("Gemini study Batch shard differs from the seal")
+        digest.update(canonical_bytes(shard) + b"\n")
+        shards += 1
+        members += shard.member_count
+        yield shard
+    if (shards, members, digest.hexdigest()) != (
+        manifest.batch_shard_count,
+        manifest.batch_member_count,
+        manifest.batch_index_sha256,
+    ):
+        raise IntegrityError("Gemini study Batch directory differs from the seal")
+
+
 def iter_verified_batch_shards(
     repository: Repository,
     manifest: NativeBatchManifest | ExecutableRunManifestV15,
@@ -792,7 +931,14 @@ def iter_verified_batch_shards(
         - 1
     )
     if (
-        isinstance(manifest, ExecutableRunManifestV13)
+        isinstance(
+            manifest,
+            (
+                ExecutableRunManifestV13,
+                ExecutableRunManifestV20,
+                ExecutableRunManifestV21,
+            ),
+        )
         and through is not None
         and through >= manifest.batch_shard_count
     ):
@@ -828,6 +974,11 @@ def iter_verified_batch_shards(
     )
     index = sha256(b"judgmentllm.batch-index.v1\n")
     initial_shards = initial_members = position = 0
+    gemini_children: Iterator[BatchShardV1] | None = None
+    if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
+        from judgmentllm.execution._gemini_study_retry import retry_shards
+
+        gemini_children = retry_shards(repository, manifest)
     messages = (
         manifest.ordinary_partition
         if isinstance(manifest, ExecutableRunManifestV14)
@@ -885,6 +1036,11 @@ def iter_verified_batch_shards(
             index.update(canonical_bytes(shard) + b"\n")
             initial_shards += 1
             initial_members += shard.member_count
+        elif gemini_children is not None:
+            if next(gemini_children, None) != shard:
+                raise IntegrityError(
+                    "Gemini Batch child differs from its retry authorization"
+                )
         elif isinstance(manifest, ExecutableRunManifestV15) or (
             not isinstance(manifest, ExecutableRunManifestV13)
             and not isinstance(manifest, ExecutableRunManifestV14)
@@ -963,10 +1119,20 @@ def verify_batches(
     gemini = isinstance(manifest, ExecutableRunManifestV15)
     limits = manifest.batch_context.limits
     if gemini:
-        from judgmentllm.gemini_batch_transport import batch_context, execution_context
+        from judgmentllm.gemini_batch_transport import (
+            batch_context,
+            execution_context,
+            study_execution_context,
+        )
 
         context = (
-            execution_context(prepared.spec)
+            study_execution_context(
+                prepared.spec, manifest.batch_context.study_capacity
+            )
+            if isinstance(manifest, ExecutableRunManifestV20)
+            else manifest.batch_context
+            if isinstance(manifest, ExecutableRunManifestV21)
+            else execution_context(prepared.spec)
             if isinstance(manifest, ExecutableRunManifestV16)
             else batch_context(prepared.spec)
         )
@@ -983,6 +1149,11 @@ def verify_batches(
     index = sha256(b"judgmentllm.batch-index.v1\n")
     count = shards = children = 0
     dependencies = iter(prepared.iter_request_dependencies())
+    retry_directory: Iterator[BatchShardV1] | None = None
+    if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
+        from judgmentllm.execution._gemini_study_retry import retry_shards
+
+        retry_directory = retry_shards(prepared.repository, manifest)
     for shard in rows(
         prepared.repository,
         "batch_preparations",
@@ -991,6 +1162,15 @@ def verify_batches(
         artifacts=artifacts,
     ):
         if shard.ordinal >= manifest.batch_shard_count:
+            if retry_directory is not None:
+                if next(retry_directory, None) != shard:
+                    raise IntegrityError(
+                        "Gemini retry shard differs from its authorized directory"
+                    )
+                for member in verified_gemini_study_members(prepared, shard):
+                    dependency = prepared.dependency_for_request(member.request_uid)
+                    reconstruct_gemini_member(prepared, member, dependency.request)
+                continue
             if isinstance(manifest, ExecutableRunManifestV15):
                 raise IntegrityError(
                     "Gemini Batch preparation contains an unsealed shard"

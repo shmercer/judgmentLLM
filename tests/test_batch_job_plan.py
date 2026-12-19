@@ -32,11 +32,13 @@ from judgmentllm.batch_models import (
     BatchMemberV1,
     BatchShardV1,
     GeminiBatchShardV1,
+    GeminiStudyExecutionShardV1,
     OpenAIBatchShardV1,
 )
 from judgmentllm.io import write_jsonl
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import Exemplar, ResponseItem
+from judgmentllm.native_batch import _prepare_batch  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.native_batch import put, register
@@ -407,9 +409,13 @@ def test_openai_exact_jsonl_and_model_token_allowance(
     assert snapshot(root) == before
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_gemini_offline_sizing_uses_smaller_execution_envelope(
-    tmp_path: Path, native: bool
+@pytest.mark.parametrize(
+    ("native", "study"),
+    [(False, False), (True, False), (True, True)],
+    ids=["historical-text", "historical-native", "study-native"],
+)
+def test_gemini_offline_sizing_uses_sealed_execution_envelope(
+    tmp_path: Path, native: bool, study: bool
 ) -> None:
     spec = batch_preparation_case(tmp_path)
     if native:
@@ -435,24 +441,32 @@ def test_gemini_offline_sizing_uses_smaller_execution_envelope(
         ),
     )
     root = tmp_path / "store"
-    prepared = prepare_batch(spec, store=root, run_id="001")
+    prepared = (
+        prepare_batch(spec, store=root, run_id="001")
+        if study
+        else _prepare_batch(spec, store=root, run_id="001", _legacy_gemini_fixture=True)
+    )
     plan = plan_batch_jobs("001", store=root, schema_version=2)
     assert prepared.batch.jobs == 1 and prepared.batch.accepted_jobs == 0
-    assert [len(job.members) for job in plan.jobs] == [16, 1]
+    assert [len(job.members) for job in plan.jobs] == ([17] if study else [16, 1])
     assert plan.provider_limits is not None and plan.route_limits is not None
     assert plan.provider_limits.max_requests is None
     assert plan.provider_limits.max_input_bytes == 2_000_000_000
     assert plan.effective_limits == BatchJobSizeV1(
-        max_requests=16, max_input_bytes=16 * 1024**2
+        max_requests=5_000 if study else 16,
+        max_input_bytes=(32 if study else 16) * 1024**2,
     )
-    assert plan.route_limits.max_result_source_bytes == 65_536
+    assert plan.route_limits.max_result_source_bytes == (
+        5_000 * 512 * 1024 if study else 65_536
+    )
     assert plan.queue is not None and plan.queue.unit == "model_input_tokens"
     assert plan.input_token_estimate_method == "padded_wire_bytes_v1"
     assert (
         plan.queue.model == spec.model
         and plan.queue.available is plan.queue.demand is None
     )
-    rows = shard_bytes(root, GeminiBatchShardV1).splitlines(keepends=True)
+    shard_model = GeminiStudyExecutionShardV1 if study else GeminiBatchShardV1
+    rows = shard_bytes(root, shard_model).splitlines(keepends=True)
     assert b"\\u96ea" in rows[0]
     config = json.loads(rows[0])["request"]["generationConfig"]
     assert ("responseJsonSchema" in config) == native
@@ -462,10 +476,9 @@ def test_gemini_offline_sizing_uses_smaller_execution_envelope(
     assert [
         member.estimated_input_tokens for job in plan.jobs for member in job.members
     ] == estimates
-    assert [job.estimated_input_tokens for job in plan.jobs] == [
-        sum(estimates[:16]),
-        estimates[16],
-    ]
+    assert [job.estimated_input_tokens for job in plan.jobs] == (
+        [sum(estimates)] if study else [sum(estimates[:16]), estimates[16]]
+    )
     assert plan.queue.estimated_input_tokens == sum(estimates)
     with pytest.raises(LifecycleError) as rejected:
         submit_batch("001", store=root)

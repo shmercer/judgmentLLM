@@ -47,13 +47,14 @@ def installed_cli(
     configured: bool = False,
     credential: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    console = Path(sys.executable).with_name(
+    python = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON", sys.executable)
+    console = Path(python).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
     assert console.is_file(), "required installed judgmentllm executable is unavailable"
     command = (
         [
-            sys.executable,
+            python,
             str(ROOT / "scripts" / "gemini_batch_fixture.py"),
             "configured-cli" if configured else "cli",
             str(directory),
@@ -415,7 +416,7 @@ def test_native_study_validate_plan_and_local_seal(tmp_path: Path) -> None:
         ]
     )
     with open_prepared_run("001", store=store) as prepared:
-        assert prepared.manifest.schema_version == 15
+        assert prepared.manifest.schema_version == 20
         rendered = prepared.render(next(prepared.iter_request_dependencies()))
         assert isinstance(rendered, RenderedGeminiPromptV1)
         assert rendered.output_commitment.projection is not None

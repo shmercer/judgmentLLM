@@ -21,6 +21,7 @@ from judgmentllm.execution.batch_exports import (
     BatchAuditReportV2,
     BatchAuditReportV3,
     BatchAuditReportV4,
+    BatchAuditReportV5,
     BatchMemberProvenanceV1,
     audit_lines,
     export_batch_audit,
@@ -52,7 +53,11 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.presentation import PresentationVersion
 
 _AuditReport = (
-    BatchAuditReportV1 | BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV4
+    BatchAuditReportV1
+    | BatchAuditReportV2
+    | BatchAuditReportV3
+    | BatchAuditReportV4
+    | BatchAuditReportV5
 )
 _CROSSWALK_MEDIA_TYPE = "application/x-ndjson"
 

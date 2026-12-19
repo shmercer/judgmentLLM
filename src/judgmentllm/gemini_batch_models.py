@@ -13,6 +13,11 @@ from judgmentllm.batch_models import (
 from judgmentllm.batch_models import SecretServiceItemV1 as GeminiBatchKeyringItemV1
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.evidence.usage import ReportedUsageInput
+from judgmentllm.gemini_batch_capacity import (
+    MAX_STUDY_BYTES,
+    MAX_STUDY_REQUESTS,
+    STUDY_RESULT_RECORD_BYTES,
+)
 from judgmentllm.models import ID
 from judgmentllm.persistence.models import SHA256
 from judgmentllm.providers.protocol import ProviderResponse
@@ -92,10 +97,35 @@ class GeminiBatchFileV1(EvidenceModel):
     size: int | None = Field(ge=0, le=65_536)
 
 
+class GeminiStudyBatchInputV1(GeminiBatchInputV1):
+    size: int = Field(gt=0, le=MAX_STUDY_BYTES)
+
+
+class GeminiStudyBatchCreateReceiptV1(GeminiBatchCreateReceiptV1):
+    record_type: Literal["gemini_study_batch_create_v1"] = (  # pyright: ignore[reportIncompatibleVariableOverride]
+        "gemini_study_batch_create_v1"  # pyright: ignore[reportIncompatibleVariableOverride]
+    )
+    input: GeminiStudyBatchInputV1  # pyright: ignore[reportIncompatibleVariableOverride]
+    member_count: int = Field(ge=1, le=MAX_STUDY_REQUESTS)
+
+
+class GeminiStudyBatchJobV1(GeminiBatchJobV1):
+    record_type: Literal["gemini_study_batch_job_v1"] = "gemini_study_batch_job_v1"  # pyright: ignore[reportIncompatibleVariableOverride]
+    member_count: int = Field(ge=1, le=MAX_STUDY_REQUESTS)
+
+
+class GeminiStudyBatchFileV1(GeminiBatchFileV1):
+    record_type: Literal["gemini_study_batch_file_v1"] = "gemini_study_batch_file_v1"  # pyright: ignore[reportIncompatibleVariableOverride]
+    size: int | None = Field(ge=0, le=MAX_STUDY_REQUESTS * STUDY_RESULT_RECORD_BYTES)
+
+
 class GeminiBatchRowV1(EvidenceModel):
     key: SHA256
     screened_sha256: SHA256
     original_sha256: SHA256 | None
+    terminal_rpc_code: RPCCode | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class GeminiBatchFileScanV1(EvidenceModel):
@@ -161,6 +191,14 @@ class GeminiBatchEOFV1(EvidenceModel):
                     "Gemini Batch scan disagrees with its File or member set"
                 )
         return self
+
+
+def first_result_positions(proof: GeminiBatchEOFV1) -> dict[str, int]:
+    """Index the first occurrence without changing historical duplicate semantics."""
+    positions: dict[str, int] = {}
+    for position, row in enumerate(proof.rows):
+        positions.setdefault(row.key, position)
+    return positions
 
 
 class GeminiBatchFileV2(GeminiBatchFileV1):
