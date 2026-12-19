@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import typer
+from pydantic import TypeAdapter, ValidationError
 
 from judgmentllm import __version__
 from judgmentllm._auth import _select_providers  # pyright: ignore[reportPrivateUsage]
@@ -62,6 +63,7 @@ from judgmentllm.prompts import init_template, list_templates
 from judgmentllm.providers.openai_cli import (
     register_commands as _register_openai_commands,
 )
+from judgmentllm.scoring_control import ScoringRunId
 
 app = typer.Typer(
     name="judgmentllm",
@@ -428,6 +430,14 @@ def run_command(
         fail("usage", "--decisions-progress requires --json and its own stream.")
         return
     on_mode = select_scoring_receipt() if scoring_receipt else None
+    if scoring_receipt and run_id is not None:
+        try:
+            TypeAdapter(ScoringRunId).validate_python(run_id, strict=True)
+        except ValidationError:
+            fail(
+                "validation", "--scoring-receipt requires a UUIDv4 hexadecimal run ID."
+            )
+            return
     perform(
         lambda: _run_config(
             config,

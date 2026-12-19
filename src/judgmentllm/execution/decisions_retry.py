@@ -15,6 +15,7 @@ from judgmentllm.decisions.handoff import (
 )
 from judgmentllm.execution.retry import (
     DECISIONS_SELECTION_ATTEMPT_PREFIX,
+    DEFAULT_RETRY_POLICY,
     prepare_subset_retry,
 )
 from judgmentllm.lifecycle_models import LifecycleError
@@ -52,6 +53,7 @@ class DecisionsEligibilityMemberV1(VersionedModel):
         "production_retry_unqualified",
         "no_verified_failure",
         "newer_outcome",
+        "attempt_budget_exhausted",
     ]
 
 
@@ -107,12 +109,21 @@ def _page(
     synthetic = (run.provider, run.endpoint) == ("mock", "synthetic")
     rows = repository.connection.execute(
         """SELECT t.task_id, rt.request_uid, r.attempt_id, r.status, r.record_sha256,
+                  (SELECT COALESCE(MAX(history.attempt_number),0) FROM attempts history
+                    WHERE history.run_id=t.run_id AND history.request_uid=rt.request_uid) AS attempts,
                   EXISTS(SELECT 1 FROM results newer WHERE newer.run_id=t.run_id
                     AND newer.task_id=t.task_id AND newer.result_seq>?) AS newer,
-                  EXISTS(SELECT 1 FROM attempts a WHERE a.run_id=t.run_id
+                  EXISTS(SELECT 1 FROM attempts a
+                    LEFT JOIN submissions s ON s.run_id=a.run_id AND s.attempt_id=a.attempt_id
+                    WHERE a.run_id=t.run_id
                     AND a.request_uid=rt.request_uid AND a.state IN
                     ('prepared','claimed','submitting','acknowledged','response_saved','uncertain')
-                    AND (a.attempt_number>1 OR a.state NOT IN ('prepared','claimed'))) AS pending
+                    AND (a.attempt_number>1 OR (a.state NOT IN ('prepared','claimed')
+                      AND (a.state!='submitting' OR COALESCE(
+                        (SELECT new_state FROM events WHERE run_id=a.run_id
+                          AND entity_kind='submission' AND entity_id=s.submission_id
+                          AND kind='transition' ORDER BY event_seq DESC LIMIT 1), ''
+                      )!='local_forward_not_started')))) AS pending
            FROM tasks t JOIN request_tasks rt ON rt.run_id=t.run_id AND rt.task_id=t.task_id
            LEFT JOIN results r ON r.result_seq=(SELECT MAX(previous.result_seq) FROM results previous
              WHERE previous.run_id=t.run_id AND previous.task_id=t.task_id AND previous.result_seq<=?)
@@ -134,6 +145,8 @@ def _page(
             disposition, reason = "ineligible", "untouched"
         elif not synthetic:
             disposition, reason = "unsupported", "production_retry_unqualified"
+        elif row["attempts"] >= DEFAULT_RETRY_POLICY.max_attempts:
+            disposition, reason = "ineligible", "attempt_budget_exhausted"
         elif row["status"] == "refused" and _verified_refusal(
             repository, run_id, row["task_id"], row["attempt_id"]
         ):
@@ -160,7 +173,6 @@ def _verified_refusal(
     submission = repository.get_submission_for_attempt(run_id, attempt_id)
     if (
         attempt.state != "normalized"
-        or attempt.attempt_number >= 3
         or submission is None
         or submission.certainty != "accepted"
     ):

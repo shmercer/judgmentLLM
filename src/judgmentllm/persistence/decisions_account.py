@@ -197,7 +197,8 @@ def read_account_proof(
         """SELECT 1 FROM events binding
            JOIN events send ON send.run_id=binding.run_id
                 AND send.entity_kind='submission' AND send.entity_id=?
-                AND send.kind='transition' AND send.new_state='submitting'
+                AND send.kind='transition'
+                AND send.new_state IN ('submitting','local_forward_armed')
                 AND send.owner_token=binding.owner_token
                 AND send.event_seq<binding.event_seq
            WHERE binding.run_id=? AND binding.entity_kind='artifact' AND binding.entity_id=?

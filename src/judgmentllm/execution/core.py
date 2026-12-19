@@ -65,6 +65,7 @@ class _CancellationWork:
     acknowledgment: ProviderAcknowledgment | None = None
     response: ProviderResponse | None = None
     invoked: bool = False
+    forward_not_started: bool = True
     rejection_write: asyncio.Future[None] | None = None
     drained_failure: TransportNotSubmitted | SubmissionUncertain | None = None
 
@@ -180,7 +181,9 @@ async def execute_run(
             ),
         )
 
-    async def retain_known_work(*, preserve_original_error: bool = False) -> None:
+    async def retain_known_work(
+        *, preserve_original_error: bool = False, retain_interruption: bool = False
+    ) -> None:
         """Drain bounded native Decisions handoffs after TaskGroup stops workers.
 
         A worker fault can cancel another already invoked request just as caller
@@ -266,6 +269,14 @@ async def execute_run(
                         known_invoked=retained.invoked,
                     )
                 )
+                if (
+                    retain_interruption
+                    and retained.forward_not_started
+                    and not retained.invoked
+                    and retained.acknowledgment is None
+                    and response is None
+                ):
+                    await drain(partial(session.retain_local_interruption, work))
             except Exception:
                 if not preserve_original_error:
                     raise
@@ -397,7 +408,9 @@ async def execute_run(
             while (work := await pending.get()) is not None:
                 retained = (
                     _CancellationWork(work)
-                    if cancellation_handoff is not None or bulk is not None
+                    if resumable_interrupt
+                    or cancellation_handoff is not None
+                    or bulk is not None
                     else None
                 )
                 if retained is not None:
@@ -415,6 +428,8 @@ async def execute_run(
                                 await bulk.wait(deferred.wait, changed)
                             else:
                                 break
+                    if retained is not None:
+                        retained.forward_not_started = False
                     if admitted:
                         if isinstance(admitted, BulkPermit):
                             assert retained is not None
@@ -503,7 +518,8 @@ async def execute_run(
                     await deliver_response(work, response)
                 except ProviderInvocationCancelled as exc:
                     if retained is not None:
-                        retained.invoked = exc.invoked
+                        retained.invoked |= exc.invoked
+                        retained.forward_not_started = not exc.invoked
                     if isinstance(
                         exc,
                         (TypeSafeRejectionCancelled, GeminiDecisionsRejectionCancelled),
@@ -542,6 +558,10 @@ async def execute_run(
                 except (RetrievalUnavailable, TimeoutError):
                     await call(session.uncertain, work)
                     cancellation_work.pop(work.submission_id, None)
+                except asyncio.CancelledError:
+                    if retained is not None and permit is not None and not permit.used:
+                        retained.forward_not_started = True
+                    raise
             await responses.put(None)
 
         async def consume() -> None:
@@ -586,7 +606,11 @@ async def execute_run(
     except asyncio.CancelledError:
         await settle_bulk()
         if cancellation_work:
-            await drain_pending(asyncio.create_task(retain_known_work()))
+            await drain_pending(
+                asyncio.create_task(
+                    retain_known_work(retain_interruption=resumable_interrupt)
+                )
+            )
         if not resumable_interrupt:
             await drain(cancel)
         raise

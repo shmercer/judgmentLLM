@@ -82,6 +82,29 @@ def accepted(store: Path) -> int:
         ).fetchone()[0]
 
 
+def test_caller_selected_scoring_receipt_id(tmp_path: Path) -> None:
+    env = environment(tmp_path / "offline")
+    store = tmp_path / "runs"
+    arguments = (
+        "run",
+        "--config",
+        str(EXAMPLES / "rubric.yaml"),
+        "--store",
+        str(store),
+        "--scoring-receipt",
+        "--run",
+    )
+    rejected, _ = call(env, *arguments, "probe", codes=(2,))
+    assert rejected["error"]["category"] == "validation"
+    assert rejected["run_id"] is None and rejected["data"]["counts"] is None
+    assert not store.exists()
+    run_id = "11111111111141118111111111111111"
+    receipt, _ = call(env, *arguments, run_id)
+    assert receipt["run_id"] == run_id
+    assert receipt["data"]["counts"]["completed_tasks"] == 4
+    assert accepted(store) == 2
+
+
 def test_uncommitted_reference_cannot_dispatch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -554,3 +577,259 @@ def test_original_reference_and_continuation_with_no_output(
     assert continued["data"]["saved_run"] == reference and accepted(store) == 3
     assert continued["data"]["decisions_progress"]["admitted_results"] == 6
     assert continued["data"]["decisions_progress"]["unresolved_requests"] == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="real signal to an installed child")
+@pytest.mark.parametrize(
+    ("mode", "action"),
+    [
+        ("live", "resume"),
+        ("bulk_live", "resume"),
+        ("bound", "resume"),
+        ("live", "cancel"),
+        ("live", "kill"),
+        ("live", "rearm-kill"),
+        ("live", "adapter"),
+    ],
+)
+def test_interrupt_at_committed_local_boundary(
+    tmp_path: Path, mode: str, action: str
+) -> None:
+    env = environment(tmp_path / "offline")
+    store = tmp_path / "runs"
+    spec = native_spec(tmp_path, sources=2).model_dump(mode="json")
+    spec["execution"]["mode"] = "live" if mode == "bound" else mode
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    paused = tmp_path / "paused"
+    workers_cancelled = tmp_path / "workers-cancelled"
+    with (tmp_path / "offline" / "sitecustomize.py").open(
+        "a", encoding="utf-8"
+    ) as hook:
+        hook.write(
+            "\nimport asyncio, os, time\nfrom pathlib import Path\n"
+            "from judgmentllm.execution.session import ExecutionSession\n"
+            "from judgmentllm.providers.decisions_mock import MockDecisionsAdapter\n"
+            "from judgmentllm.providers.protocol import ProviderInvocationCancelled\n"
+            "from asyncio import TaskGroup\n"
+            "if 'PACKAGE_A_BOUNDARY' in os.environ:\n"
+            "    root = Path(os.environ['PACKAGE_A_BOUNDARY'])\n"
+            "    base_abort = TaskGroup._abort\n"
+            "    base_checkpoint = ExecutionSession.checkpoint\n"
+            "    def abort(self):\n"
+            "        base_abort(self)\n"
+            "        (root / 'workers-cancelled').touch()\n"
+            "    def checkpoint(self, stage, uid=''):\n"
+            "        base_checkpoint(self, stage, uid)\n"
+            "        if stage != 'after_submitting':\n"
+            "            return\n"
+            "        (root / 'paused').touch()\n"
+            "        deadline = time.monotonic() + 15\n"
+            "        while not (root / 'workers-cancelled').is_file():\n"
+            "            if time.monotonic() >= deadline:\n"
+            "                raise RuntimeError('workers did not stop')\n"
+            "            time.sleep(0.01)\n"
+            "    async def before_forward(self, *args, **kwargs):\n"
+            "        (root / 'paused').touch()\n"
+            "        try:\n"
+            "            await asyncio.sleep(120)\n"
+            "        except asyncio.CancelledError:\n"
+            "            raise ProviderInvocationCancelled(invoked=False)\n"
+            "    TaskGroup._abort = abort\n"
+            "    if os.environ.get('PACKAGE_A_ADAPTER') == '1':\n"
+            "        MockDecisionsAdapter.submit = before_forward\n"
+            "    else:\n"
+            "        ExecutionSession.checkpoint = checkpoint\n"
+        )
+    common = ("--run", "local-boundary", "--store", str(store))
+
+    def interrupt(*args: str, killed: bool) -> dict[str, Any]:
+        paused.unlink(missing_ok=True)
+        workers_cancelled.unlink(missing_ok=True)
+        child = subprocess.Popen(
+            [str(CLI), *args, "--json"],
+            env=dict(
+                env,
+                PACKAGE_A_BOUNDARY=str(tmp_path),
+                PACKAGE_A_ADAPTER=str(int(action == "adapter")),
+            ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            while (
+                not paused.exists()
+                and child.poll() is None
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.02)
+            assert paused.is_file(), child.poll()
+            assert accepted(store) == 0
+            current, _ = call(env, "runs", "status", *common)
+            assert current["data"]["decisions_progress"]["unresolved_requests"] == 1
+            if killed:
+                child.kill()
+            else:
+                child.send_signal(signal.SIGINT)
+            assert child.wait(timeout=20) == (-9 if killed else 130)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+        assert workers_cancelled.is_file() == (not killed)
+        return current
+
+    killed = action == "kill"
+    continuation = ("resume", *common, "--expected-seal")
+    if mode == "bound":
+        identity = grouped_decisions_preparation_identity("local-boundary", store=store)
+        prepared = prepare_grouped_decisions(
+            config,
+            run_id="local-boundary",
+            store=store,
+            preparation_identity=identity.preparation_identity,
+        )
+        assert prepared.saved_run is not None
+        continuation = ("runs", "start", *common, "--preparation-seal")
+        before = interrupt(
+            *continuation, prepared.saved_run.source_manifest_sha256, killed=False
+        )
+    else:
+        before = interrupt("run", "--config", str(config), *common, killed=killed)
+    seal = before["data"]["saved_run"]["source_manifest_sha256"]
+    after, _ = call(env, "runs", "status", *common)
+    assert after["data"]["saved_run"] == before["data"]["saved_run"]
+    assert after["data"]["decisions_progress"]["unresolved_requests"] == int(killed)
+    assert after["data"]["decisions_progress"]["untouched_requests"] == (
+        1 if killed else 2
+    )
+    if mode == "live" and action == "resume" and sys.platform == "linux":
+        cut, _ = call(env, "results", "publish-decisions", *common, "--snapshot")
+        physical, _ = call(
+            env,
+            "results",
+            "read-decisions",
+            *common,
+            "--kind",
+            "physical",
+            "--handoff-sha256",
+            cut["data"]["handoff_sha256"],
+        )
+        rows = [json.loads(line) for line in physical["data"]["jsonl"].splitlines()]
+        assert len(rows) == 2
+        assert all(
+            row["invocation_evidence"] == "not_started"
+            and row["selected_usage"] is None
+            for row in rows
+        )
+    if action == "cancel":
+        terminal, _ = call(env, "runs", "cancel", *common)
+        assert terminal["run_status"] == "cancelled"
+        assert terminal["data"]["cancelled_tasks"] == 6
+    if action == "rearm-kill":
+        interrupt(*continuation, seal, killed=True)
+        after_rearm, _ = call(env, "runs", "status", *common)
+        assert after_rearm["data"]["decisions_progress"]["unresolved_requests"] == 1
+    continued, _ = call(
+        env,
+        *continuation,
+        seal,
+        codes=(0,) if action in {"resume", "adapter"} else (3,),
+    )
+    assert continued["data"]["saved_run"] == before["data"]["saved_run"]
+    assert continued["data"]["attempts"] == 2
+    assert (
+        accepted(store)
+        == {"resume": 2, "adapter": 2, "kill": 1, "rearm-kill": 1, "cancel": 0}[action]
+    )
+    with Repository(store) as repository:
+        records = list(repository.iter_attempts("local-boundary"))
+        assert all(record.attempt_number == 1 for record in records)
+    if action == "resume" and sys.platform == "linux":
+        cut, _ = call(env, "results", "publish-decisions", *common, "--snapshot")
+        physical, _ = call(
+            env,
+            "results",
+            "read-decisions",
+            *common,
+            "--kind",
+            "physical",
+            "--handoff-sha256",
+            cut["data"]["handoff_sha256"],
+        )
+        rows = [json.loads(line) for line in physical["data"]["jsonl"].splitlines()]
+        assert len(rows) == 2 and all(row["selected_usage"] is not None for row in rows)
+        assert len({row["identity"]["attempt_id"] for row in rows}) == 2
+        if mode == "bulk_live":
+            assert len({row["reservation"]["event_seq"] for row in rows}) == 2
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="verified Decisions snapshot filesystem support"
+)
+def test_grouped_retry_eligibility_observes_shared_physical_budget(
+    tmp_path: Path,
+) -> None:
+    env = environment(tmp_path / "offline")
+    store = tmp_path / "runs"
+    config = tmp_path / "config.json"
+    config.write_text(native_spec(tmp_path).model_dump_json(), encoding="utf-8")
+    fixture = tmp_path / "refusal.json"
+    fixture.write_text(
+        '{"members":{"00":{"outcome":"refusal"},"01":{"outcome":"refusal"}}}',
+        encoding="utf-8",
+    )
+    common = ("--run", "sibling-budget", "--store", str(store))
+    mock = ("--mock-fixture", str(fixture))
+    call(env, "run", "--config", str(config), *common, *mock, codes=(3,))
+
+    def inspect() -> tuple[str, list[dict[str, Any]]]:
+        cut, _ = call(env, "results", "publish-decisions", *common, "--snapshot")
+        digest = cut["data"]["handoff_sha256"]
+        found, _ = call(
+            env, "runs", "decisions-eligibility", *common, "--handoff-sha256", digest
+        )
+        return digest, found["data"]["members"]
+
+    _, members = inspect()
+    selected, sibling = [
+        m["task_id"] for m in members if m["disposition"] == "eligible"
+    ]
+    for number in (1, 2):
+        digest, _ = inspect()
+        call(
+            env,
+            "runs",
+            "retry-decisions",
+            *common,
+            "--operation-id",
+            f"retry-{number}",
+            "--handoff-sha256",
+            digest,
+            "--task",
+            selected,
+            *mock,
+            codes=(3,),
+        )
+    digest, members = inspect()
+    row = next(m for m in members if m["task_id"] == sibling)
+    assert (row["disposition"], row["reason"]) == (
+        "ineligible",
+        "attempt_budget_exhausted",
+    )
+    call(
+        env,
+        "runs",
+        "retry-decisions",
+        *common,
+        "--operation-id",
+        "other-member",
+        "--handoff-sha256",
+        digest,
+        "--all-eligible",
+        "--register-only",
+        codes=(2,),
+    )
+    assert accepted(store) == 3

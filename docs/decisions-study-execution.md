@@ -75,7 +75,8 @@ identity separately for attributing a lost prepare reply.
 
 Packages C and D can allocate a fresh opaque run ID and persist it together with
 the configured project store before invoking ordinary scoring with `--run`.
-Use 32 lowercase hexadecimal characters with the closed scoring receipt.
+Use a UUIDv4 without hyphens, such as Python's `uuid.uuid4().hex`, with the
+closed scoring receipt.
 After interruption, query that exact key or list the project's local runs. A
 lost stdout or stderr stream does not strand the saved reference. Repeating
 ordinary scoring with an existing ID fails without another dispatch.
@@ -83,9 +84,14 @@ ordinary scoring with an existing ID fails without another dispatch.
 **Ctrl+C is resumable for native Decisions scoring, start and continuation.**
 It stops local dispatch and retains verified results and evidence. Explicit
 continuation sends only work that the executor can safely continue. Accepted
-and uncertain requests remain held when they cannot be reconciled. For a saved
-ordinary reference use `runs resume --expected-seal SHA256` with the original
-store and run ID. For a separately prepared reference use
+and uncertain requests remain held when they cannot be reconciled. A graceful
+interrupt can preserve local proof that forwarding never started, even after
+the request was durably admitted. Continuation then uses the same attempt.
+A process loss without that proof leaves the dispatch outcome unresolved.
+If OpenAI has already recorded a credential commitment for the attempt, the
+original credential must pass that check before continuation can dispatch it.
+For a saved ordinary reference use `runs resume --expected-seal SHA256` with
+the original store and run ID. For a separately prepared reference use
 `runs start --preparation-seal SHA256` and the existing proof where required.
 Keep the compatible original configuration available for minimal capture.
 
@@ -150,6 +156,7 @@ selection and failure basis are durable before forwarding. To test registration
 without dispatch, add `--register-only`. Continue the same risk-bounded
 operation using its ID, original store and original run. Successful, untouched,
 pending and uncertain members are outside this retry selection.
+The physical attempt budget is shared by all members of one original request.
 
 | Route | Restriction | Next qualification action |
 | --- | --- | --- |

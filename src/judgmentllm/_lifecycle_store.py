@@ -291,6 +291,7 @@ def inspect_run(
                 "AND (s.submission_id IS NULL OR s.certainty='not_started')",
                 (run_id,),
             ).fetchone()[0]
+            + repository.local_untouched_requests(run_id)
             if decisions is not None
             else None
         )

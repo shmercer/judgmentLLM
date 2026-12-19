@@ -52,9 +52,11 @@ from judgmentllm.persistence.decisions_account import (
     read_account_proof,
     register_account_proof,
 )
+from judgmentllm.persistence.decisions_invocations import read_invocation
 from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV3,
     DecisionsEvidenceReceiptV4,
+    read_evidence_receipt,
 )
 from judgmentllm.persistence.hashing import (
     bytes_digest,
@@ -757,10 +759,16 @@ class ExecutionSession:
     def boundary(
         self, work: ExecutionWork, bulk: BulkDispatch | None = None
     ) -> bool | BulkPermit:
-        """Return true only for safe prepared/claimed work; reconcile all other work."""
+        """Admit untouched work and reconcile everything else."""
         assert self.prepared is not None
         attempt = self.repository.get_attempt(self.run_id, work.attempt_id)
-        if self.cancelled or attempt.state not in {"prepared", "claimed"}:
+        if self.cancelled:
+            return False
+        rearm = (
+            attempt.state == "submitting"
+            and self.repository.has_local_interruption(self.run_id, work.submission_id)
+        )
+        if not rearm and attempt.state not in {"prepared", "claimed"}:
             return False
         # Older releases could prepare a retry that was never sent. Apply the
         # account gate on plain recovery as well, before checking credentials.
@@ -810,6 +818,67 @@ class ExecutionSession:
         )
         if check_before_claim and readiness is not None:
             readiness()
+        if not rearm:
+            self.claim(work, attempt)
+            self.checkpoint("after_claim", work.prepared.request_uid)
+        self.verify()
+        current = self.prepare_attempt(work.dependency, work.attempt_id)
+        if current != work.prepared:
+            raise IntegrityError("payload changed before submission")
+        if self.bound_start:
+            manifest = self.prepared.manifest
+            assert isinstance(manifest, ExecutableRunManifestV8)
+            run = self.repository.get_run(self.run_id)
+            manifest.verify_bound_start_identity(self.repository.root, run.created_at)
+        if readiness is not None and not check_before_claim:
+            readiness()
+        if rearm:
+            if self.has_retained_forwarding(work):
+                raise IntegrityError(
+                    "local interruption conflicts with provider evidence"
+                )
+            if isinstance(work.prepared, PreparedDecisionsRequestV2):
+                original = read_account_proof(
+                    self.repository,
+                    self.prepared.store,
+                    self.run_id,
+                    work.submission_id,
+                )
+                if original is not None:
+                    validate_account = getattr(
+                        self.adapter, "validate_original_account", None
+                    )
+                    if validate_account is None:
+                        raise IntegrityError(
+                            "original Decisions account cannot be verified"
+                        )
+                    validate_account(original)
+            if reservation is not None:
+                self.prepared.store.verify(
+                    self.repository.get_registered_artifact(
+                        self.run_id, bytes_digest(canonical_bytes(reservation))
+                    )
+                )
+            with self.transaction():
+                if bulk is not None:
+                    assert reservation is not None
+                    bulk.require_capacity(reservation.tokens or 0)
+                # Consume the proof before releasing a permit to the worker.
+                if not self.repository.record_local_forwarding(
+                    self.run_id, work.submission_id, rearm=True
+                ):
+                    raise IntegrityError("local interruption cannot be rearmed")
+        else:
+            self.commit_submission(work, bulk, reservation)
+        permit = (
+            bulk.committed(reservation)
+            if bulk is not None and reservation is not None
+            else None
+        )
+        self.checkpoint("after_submitting", work.prepared.request_uid)
+        return permit if permit is not None else True
+
+    def claim(self, work: ExecutionWork, attempt: AttemptRecord) -> None:
         with self.transaction():
             if attempt.state == "claimed":
                 self.repository.transition(
@@ -845,18 +914,14 @@ class ExecutionSession:
                         "active",
                         authorization_id=attempt.authorization_id,
                     )
-        self.checkpoint("after_claim", work.prepared.request_uid)
-        self.verify()
-        current = self.prepare_attempt(work.dependency, work.attempt_id)
-        if current != work.prepared:
-            raise IntegrityError("payload changed before submission")
-        if self.bound_start:
-            manifest = self.prepared.manifest
-            assert isinstance(manifest, ExecutableRunManifestV8)
-            run = self.repository.get_run(self.run_id)
-            manifest.verify_bound_start_identity(self.repository.root, run.created_at)
-        if readiness is not None and not check_before_claim:
-            readiness()
+
+    def commit_submission(
+        self,
+        work: ExecutionWork,
+        bulk: BulkDispatch | None,
+        reservation: BulkReservation | None,
+    ) -> None:
+        assert self.prepared is not None
         artifact = None
         if reservation is not None:
             artifact = publish_reservation(self.prepared.store, reservation)
@@ -891,13 +956,33 @@ class ExecutionSession:
             )
             if bulk is not None:
                 self.checkpoint("during_bulk_debit", work.prepared.request_uid)
-        permit = (
-            bulk.committed(reservation)
-            if bulk is not None and reservation is not None
-            else None
+
+    def has_retained_forwarding(self, work: ExecutionWork) -> bool:
+        assert self.prepared is not None
+        return (
+            read_acknowledgment(self.prepared.store, work.submission_id) is not None
+            or read_receipt(self.prepared.store, work.submission_id) is not None
+            or read_evidence_receipt(self.prepared.store, work.submission_id)
+            is not None
+            or read_invocation(self.prepared.store, work.submission_id) is not None
+            or self.repository.get_evidence_for_submission(
+                self.run_id, work.submission_id
+            )
+            is not None
+            or self.repository.get_observation_for_submission(
+                self.run_id, work.submission_id
+            )
+            is not None
         )
-        self.checkpoint("after_submitting", work.prepared.request_uid)
-        return permit if permit is not None else True
+
+    def retain_local_interruption(self, work: ExecutionWork) -> None:
+        submission = self.repository.get_submission(self.run_id, work.submission_id)
+        if submission.state != "submitting" or self.has_retained_forwarding(work):
+            return
+        with self.transaction():
+            self.repository.record_local_forwarding(
+                self.run_id, work.submission_id, rearm=False
+            )
 
     def bind_openai_decisions_account(
         self, work: ExecutionWork, proof: OpenAIDecisionsAccountProofV1
@@ -914,6 +999,13 @@ class ExecutionSession:
             raise IntegrityError(
                 "OpenAI Decisions credential proof differs from prepared work"
             )
+        boundary = self.repository.submission_boundary(self.run_id, work.submission_id)
+        if boundary is not None and boundary.new_state == "local_forward_armed":
+            original = read_account_proof(
+                self.repository, self.prepared.store, self.run_id, work.submission_id
+            )
+            if original is not None:
+                return original
         register_account_proof(
             self.repository, self.prepared.store, proof, owner_token=self.token
         )
