@@ -14,6 +14,7 @@ from gemini_fixture import batch_preparation_case
 from test_decisions_contracts import pair_spec, presentation
 from test_decisions_lifecycle import native_spec
 
+from judgmentllm import cache_advisory
 from judgmentllm.config import (
     GenerationSpec,
     RunSpecification,
@@ -1604,6 +1605,35 @@ def test_anthropic_cohort_commits_reasoning_controls(tmp_path: Path) -> None:
     for old, new in zip(baseline["prefixes"], changed["prefixes"], strict=True):
         assert old["prefix"] == new["prefix"]
         assert old["cohort_sha256"] != new["cohort_sha256"]
+
+
+def test_openai_batch_preview_reports_token_estimates_that_straddle_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _explicit_config(tmp_path, provider="openai")
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["prompt"]["cache_breakpoints"] = data["prompt"]["cache_breakpoints"][:2]
+    config.write_text(json.dumps(data), encoding="utf-8")
+    (original,) = preview_prepared_request(config, item_id="001").requests
+    first, second, _ = json.loads(original.payload_text)["input"][0]["content"]
+    # Joining two wire blocks can change BPE merges at their boundary.
+    counts: dict[str, int] = {
+        first["text"]: 500,
+        second["text"]: 524,
+        first["text"] + second["text"]: 1023,
+    }
+    monkeypatch.setattr(
+        cache_advisory, "_estimator", lambda: ("ready", counts.__getitem__)
+    )
+
+    (preview,) = preview_prepared_request(config, item_id="001").requests
+    assert preview.payload_text == original.payload_text
+    assert preview.cache is not None
+    first_marker, second_marker = preview.cache.prefixes
+    assert first_marker.warnings == ("below_minimum",)
+    assert second_marker.warnings == ("near_minimum", "disagreement")
+    assert second_marker.estimated_tokens == 1023
+    assert second_marker.wire_block_estimated_tokens == 1024
 
 
 def _explicit_choice_config(directory: Path, provider: str) -> Path:

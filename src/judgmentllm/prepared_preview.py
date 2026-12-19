@@ -160,16 +160,25 @@ class BatchChoicePreview(StrictModel):
     choice_aliases: tuple[str, str]
 
 
+PreparedCacheWarning = Literal[
+    "unknown_tokens",
+    "below_minimum",
+    "near_minimum",
+    "disagreement",
+    "multiple_cohorts",
+]
+
+
 class PreparedCachePrefixV1(StrictModel):
     marker: CacheBreakpoint
     prefix: ByteCommitment
     cohort_sha256: SHA256
     matching_requests: int = Field(ge=1)
     estimated_tokens: int | None = Field(default=None, ge=0)
-    warnings: tuple[
-        Literal["unknown_tokens", "below_minimum", "near_minimum", "multiple_cohorts"],
-        ...,
-    ]
+    wire_block_estimated_tokens: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    warnings: tuple[PreparedCacheWarning, ...]
 
 
 class PreparedBatchCacheV1(StrictModel):
@@ -713,7 +722,12 @@ def _explicit_batch_preview(
 ) -> PreparedRequestPreviewV1:
     from judgmentllm.anthropic_batch_transport import batch_context as anthropic_context
     from judgmentllm.anthropic_prompts import RenderedAnthropicPromptV1
-    from judgmentllm.cache_advisory import _estimator  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.cache_advisory import (
+        WarningCode,
+        _estimator,  # pyright: ignore[reportPrivateUsage]
+        estimate_prefix_tokens,
+        prefix_token_warnings,
+    )
     from judgmentllm.openai_batch_transport import batch_context as openai_context
     from judgmentllm.production_prompts import (
         CacheBoundaryError,
@@ -789,6 +803,12 @@ def _explicit_batch_preview(
         _PREVIEW_BYTE_LIMIT - 1024 - len(json.dumps(report.model_dump(mode="json")))
     )
     _, estimate = _estimator() if spec.provider == "openai" else (None, None)
+    preview_warnings: dict[WarningCode, PreparedCacheWarning] = {
+        "unknown": "unknown_tokens",
+        "short": "below_minimum",
+        "borderline": "near_minimum",
+        "disagreement": "disagreement",
+    }
     counts: Counter[str] = Counter()
     cohorts: dict[CacheBreakpoint, set[str]] = defaultdict(set)
     position = 0
@@ -848,12 +868,15 @@ def _explicit_batch_preview(
             ):
                 raise _Withheld
 
+            wire_blocks: tuple[str, ...] = ()
             if (
                 isinstance(rendered, RenderedProductionPromptV1)
                 and rendered.explicit_cache
             ):
                 prefixes = rendered.explicit_cache.prefixes
                 ttl, minimum = rendered.explicit_cache.effective_ttl, 1024
+                if estimate is not None:
+                    wire_blocks = rendered.explicit_cache.blocks(rendered.text)[:-1]
             elif (
                 isinstance(rendered, RenderedAnthropicPromptV1)
                 and rendered.cache_prefixes
@@ -865,8 +888,8 @@ def _explicit_batch_preview(
             assert ttl is not None and spec.prompt.cache_breakpoints is not None
             marks: list[PreparedCachePrefixV1] = []
             history: list[str] = []
-            for selector, prefix in zip(
-                spec.prompt.cache_breakpoints, prefixes, strict=True
+            for index, (selector, prefix) in enumerate(
+                zip(spec.prompt.cache_breakpoints, prefixes, strict=True), 1
             ):
                 history.append(prefix.prefix_sha256)
                 cohort = semantic_digest(
@@ -882,22 +905,7 @@ def _explicit_batch_preview(
                 )
                 counts[cohort] += 1
                 cohorts[selector].add(cohort)
-                tokens = (
-                    estimate(raw[: prefix.prefix_bytes].decode("utf-8"))
-                    if estimate
-                    else None
-                )
-                warning: (
-                    Literal["unknown_tokens", "below_minimum", "near_minimum"] | None
-                )
-                if tokens is None:
-                    warning = "unknown_tokens"
-                elif tokens < minimum:
-                    warning = "below_minimum"
-                elif tokens <= minimum + 1:
-                    warning = "near_minimum"
-                else:
-                    warning = None
+                joined, separate = estimate_prefix_tokens(wire_blocks[:index], estimate)
                 marks.append(
                     PreparedCachePrefixV1(
                         marker=selector,
@@ -906,8 +914,12 @@ def _explicit_batch_preview(
                         ),
                         cohort_sha256=cohort,
                         matching_requests=1,
-                        estimated_tokens=tokens,
-                        warnings=() if warning is None else (warning,),
+                        estimated_tokens=joined,
+                        wire_block_estimated_tokens=separate,
+                        warnings=tuple(
+                            preview_warnings[warning]
+                            for warning in prefix_token_warnings(joined, separate)
+                        ),
                     )
                 )
             matches = (

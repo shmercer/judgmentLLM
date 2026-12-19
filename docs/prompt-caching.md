@@ -185,6 +185,10 @@ counts only the inspected cohort members. Matching cohorts describe intentional
 local reuse. Only provider-reported counters establish cache activity.
 Anthropic token estimates remain unknown in offline preparation. OpenAI uses
 only a verified optional local estimator, with no provider request.
+`estimated_tokens` counts the joined prefix, and
+`wire_block_estimated_tokens` sums the estimates for its separate wire blocks.
+The preview reports `disagreement` when the estimates differ. If they fall
+on opposite sides of the 1,024-token floor, the warning is `near_minimum`.
 
 Review the full prepared preview in an approved environment because it can
 contain student writing and reusable confidential examples. The cache

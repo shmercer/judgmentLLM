@@ -142,7 +142,21 @@ def _estimator() -> Estimator:
     return "ready", lambda text: len(encode(text))
 
 
-def _warnings(joined: int | None, blocks: int | None) -> tuple[WarningCode, ...]:
+def estimate_prefix_tokens(
+    blocks: tuple[str, ...], count: Callable[[str], int] | None
+) -> tuple[int | None, int | None]:
+    """Estimate joined text and separate wire blocks using the same tokenizer."""
+    if count is None:
+        return None, None
+    try:
+        return count("".join(blocks)), sum(count(block) for block in blocks)
+    except Exception:
+        return None, None
+
+
+def prefix_token_warnings(
+    joined: int | None, blocks: int | None
+) -> tuple[WarningCode, ...]:
     if joined is None or blocks is None:
         return ("unknown",)
     codes: list[WarningCode] = []
@@ -169,20 +183,14 @@ def _advisory(
     blocks = layout.blocks(text)[:-1] if count is not None else ()
     markers: list[MarkerAdvisory] = []
     for index, prefix in enumerate(layout.prefixes, 1):
-        joined = separate = None
-        if count is not None:
-            try:
-                joined = count("".join(blocks[:index]))
-                separate = sum(count(block) for block in blocks[:index])
-            except Exception:
-                joined = separate = None
+        joined, separate = estimate_prefix_tokens(blocks[:index], count)
         markers.append(
             MarkerAdvisory(
                 **prefix.model_dump(),
                 marker_ordinal=index,
                 joined_estimate=joined,
                 block_estimate=separate,
-                warnings=_warnings(joined, separate),
+                warnings=prefix_token_warnings(joined, separate),
             )
         )
     return CacheAdvisory(
