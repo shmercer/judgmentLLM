@@ -24,16 +24,30 @@ plan = plan_batch_jobs(
 `BatchJobPlanV1` carries the run ID, original manifest SHA-256, route and
 `execution_readiness="not_assessed"`. The report has separate provider hard
 limits, frozen preparation limits, local route limits, operating targets and
-effective input limits. The default target is 5,000 physical requests and
-32 MiB per job. The planner uses the smallest known limit in each input
-dimension. Public Batch job limits from provider docs use decimal MB/GB.
+effective input limits. The planner uses the smallest known limit in each
+dimension. Public Batch job limits from provider docs use decimal MB and GB.
 
-| Prepared route | Provider per-job hard limits | Local sizing envelope | Local result ceilings |
+| Current study route | Default per job | Supported override per job | Provider input limits and admission |
 | --- | --- | --- | --- |
-| OpenAI Responses or Chat Completions | 50,000 requests, 200 MB input file | Ordinary Responses V3 waves default to 5,000 requests or 32 MiB. Opt-in maxima are 25,000 requests and 128 MiB, subject to effective quota. Other OpenAI routes use frozen preparation limits. | V3 original and retry waves allow 256 KiB per record. Each source is bounded by the actual physical job count times that record limit. See [wave bounds](#ordinary-openai-responses-original-waves) for older seals and retries. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
-| Anthropic Messages | 100,000 requests, 256 MB POST body | New full-capture original partitions clip to 640 requests and 32 MiB. See [original waves](#ordinary-anthropic-messages-original-waves) for historical seals and single-job proofs. | 64 KiB per framed record and up to 40 MiB per source on new original seals. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
-| Gemini Developer file input | 2 GB input file, physical requests per job unspecified | Execution sizing envelope of 16 requests and 16 MiB, including for a V15 offline plan | 64 KiB per record and result File. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
-| Synthetic Batch | No provider limit | Frozen fixture preparation limits | Fixture controls |
+| [OpenAI Responses, ordinary V3 waves](#ordinary-openai-responses-original-waves) | 5,000 requests or 32 MiB JSONL | Up to 25,000 requests and 128 MiB | 50,000 requests and 200 MB per file. The model input-token queue can reduce the effective job size. [OpenAI Batch](https://developers.openai.com/api/docs/guides/batch#rate-limits) |
+| [Anthropic Messages, V14 study envelope](#ordinary-anthropic-messages-original-waves) | 5,000 requests or 32 MiB encoded POST body | Up to 25,000 requests and 128 MiB | 100,000 requests and 256 MB per POST body. Admission also depends on the account's shared request queue. [Claude Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| [Gemini Developer, V20 Files input](#study-scale-gemini-batch) | 5,000 requests or 32 MiB JSONL | Up to 25,000 requests and 128 MiB | 2 GB per input file. Admission also depends on the Developer project's model input-token quota. [Gemini Batch](https://ai.google.dev/gemini-api/docs/batch-api) |
+| [Vertex AI, V21 regional BigQuery input](#study-scale-gemini-batch) | 5,000 requests or 32 MiB encoded rows | Up to 25,000 requests and 128 MiB | 200,000 requests per job. Shared service capacity, regional availability and BigQuery limits also apply. [Vertex Batch](https://docs.cloud.google.com/gemini/platform/models/consumption-options/batch-inference#quotas_and_limits) |
+
+Each study job splits at the first limit the next physical request would
+exceed. Result ceilings are separately sealed. OpenAI Responses V3 permits
+256 KiB per record. Anthropic study permits 64 KiB per framed record. Gemini
+study permits 512 KiB per record on each backend. The source bound also
+depends on the applicable seal and job size.
+
+Historical OpenAI Responses V2 caps originals at 512 requests or 32 MiB.
+Earlier Responses envelopes and Chat Completions retain their sealed limits.
+Earlier Anthropic Messages envelopes include the 512-request/4 MiB and
+640-request/32 MiB partitions. Gemini Developer V15–V19 retain the
+16-request/16 MiB input envelope. Their result File ceilings are 64 KiB in
+V15 and V16, 128 KiB in fixture V17 and configured V18, and 8 MiB in V19.
+V19 permits up to 512 KiB per record. Synthetic Batch keeps its fixture
+preparation limits.
 
 Result record and source ceilings apply to provider output. Fitting the input
 envelope alone leaves result fit and route admission unassessed. Existing
@@ -53,10 +67,6 @@ and commas. A request exactly at the cap fits, and a request too large for an
 empty job fails with its position and byte requirement. Nonempty plans require
 retained input from full capture. The Python report keeps its jobs in memory
 and carries no raw request text. Retries are outside its initial membership.
-The Gemini File ceiling in the table is the default. The optional
-[configured V18 envelope](#configured-credential-execution) reports its sealed
-128 KiB File ceiling in the same plan. The V19 streaming envelope reports
-its 8 MiB File and 512 KiB record ceilings.
 
 ### Offline input-token estimates (issue #221)
 

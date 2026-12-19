@@ -80,6 +80,7 @@ class VertexService:
         self.snapshot_clock = datetime.fromisoformat(_ENDED) + timedelta(minutes=5)
         self.account_id = "12345"
         self.drop_create = False
+        self.drop_snapshot_create = False
 
     def _table(self, table: str) -> dict[str, Any]:
         operation = table.rsplit("_", 1)[-1]
@@ -240,6 +241,11 @@ class VertexService:
                 if "copy" in body["configuration"]:
                     assert job_id not in self.snapshots
                     self.snapshots[job_id] = body | {"status": {"state": "DONE"}}
+                    if self.drop_snapshot_create:
+                        self.drop_snapshot_create = False
+                        raise httpx2.ReadError(
+                            "synthetic lost snapshot create response", request=request
+                        )
                     return _response(200, self.snapshots[job_id])
                 assert job_id not in self.loads
                 self.loads[job_id] = body
@@ -474,6 +480,43 @@ def test_vertex_time_travel_expiry_recovers_only_the_original_snapshot(
             ).batch.accepted_jobs
             == 1
         )
+
+
+def test_vertex_recovers_snapshot_created_without_acknowledgement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, root, seal = _release_case(tmp_path, monkeypatch)
+    service.time_travel_hours = "48"
+    service.drop_snapshot_create = True
+    submit_batch("release", store=root, gemini_vertex_seal=seal)
+    poll_batch("release", store=root, gemini_vertex_seal=seal)
+
+    interrupted = collect_batch("release", store=root, gemini_vertex_seal=seal)
+    assert interrupted.outcome == "partial"
+    assert interrupted.batch.missing_members == 3
+    assert len(service.snapshots) == service.creates == 1
+    assert service.downloads == 0
+    snapshot_id = next(iter(service.snapshots))
+
+    service.snapshot_clock += timedelta(hours=49)
+    recovered = collect_batch("release", store=root, gemini_vertex_seal=seal)
+    assert recovered.batch.missing_members == 2
+    assert recovered.batch.accepted_jobs == service.creates == 1
+    assert service.downloads == 1
+    assert list(service.snapshots) == [snapshot_id]
+
+    repeated = collect_batch("release", store=root, gemini_vertex_seal=seal)
+    assert repeated.batch.missing_members == 2
+    assert repeated.batch.accepted_jobs == service.creates == 1
+    assert service.downloads == 1
+    audit = export_batch_provenance("release", store=root)
+    assert audit.manifest.cut.member_receipt_count == 1
+    assert (
+        export_batch_provenance(
+            "release", store=root, bundle_id=audit.manifest.bundle_id
+        ).manifest
+        == audit.manifest
+    )
 
 
 @pytest.mark.parametrize("fault", ["missing", "disputed"])
