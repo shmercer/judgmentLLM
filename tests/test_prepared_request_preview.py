@@ -35,6 +35,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV15,
     ExecutableRunManifestV16,
+    ExecutableRunManifestV20,
 )
 from judgmentllm.prepared_preview import (
     preview_prepared_request,
@@ -965,8 +966,7 @@ def test_installed_gemini_native_choice_preview_matches_sealed_batch(
         tmp_path, "batch", "crosswalk", "--store", str(store), "--run", "preview"
     )["data"]["rows"]
     with open_prepared_run("preview", store=store) as frozen:
-        assert isinstance(frozen.manifest, ExecutableRunManifestV15)
-        assert not isinstance(frozen.manifest, ExecutableRunManifestV16)
+        assert isinstance(frozen.manifest, ExecutableRunManifestV20)
         assert frozen.manifest.native_comparative
         ((shard, members),) = iter_verified_batch_shards(
             frozen.repository, frozen.manifest

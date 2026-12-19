@@ -415,7 +415,8 @@ async def developer_exchange(service: Service, key: str, request: Request) -> Re
     upload_session = response.headers.get("x-goog-upload-url")
     if upload_session is not None:
         response.headers["x-goog-upload-url"] = next(
-            wire for wire, local in uploads.items() if local == upload_session
+            (wire for wire, local in uploads.items() if local == upload_session),
+            upload_session,
         )
     if (
         media

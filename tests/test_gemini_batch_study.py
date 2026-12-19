@@ -416,7 +416,7 @@ def test_native_study_validate_plan_and_local_seal(tmp_path: Path) -> None:
         ]
     )
     with open_prepared_run("001", store=store) as prepared:
-        assert prepared.manifest.schema_version == 15
+        assert prepared.manifest.schema_version == 20
         rendered = prepared.render(next(prepared.iter_request_dependencies()))
         assert isinstance(rendered, RenderedGeminiPromptV1)
         assert rendered.output_commitment.projection is not None
