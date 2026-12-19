@@ -721,18 +721,25 @@ async def test_sdk_queued_rejection_is_committed_before_cancel(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route", ["responses", "openai-decisions", "jev", "gemini-decisions"]
+)
 async def test_sdk_send_delay_stays_charged_past_one_minute(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    route: str,
 ) -> None:
-    spec = _bulk(_case(tmp_path / "inputs", "responses", monkeypatch))
-    assert isinstance(spec, RunSpecV3)
-    spec.execution.concurrency = 2
-    spec.execution.bulk_limits = BulkLimits(requests_per_minute=1)
-    with spec.input.path.open("a", encoding="utf-8") as source:
-        source.write(
-            json.dumps({"item_id": "9999", "text": "Second synthetic input."}) + "\n"
-        )
+    data = _bulk(_case(tmp_path / "inputs", route, monkeypatch)).model_dump()
+    data["execution"]["concurrency"] = 2
+    data["execution"]["bulk_limits"] = {"requests_per_minute": 1}
+    spec = validate_run_spec(data)
+    assert isinstance(spec, (RunSpecV3, RunSpecV4))
+    if isinstance(spec, RunSpecV3):
+        with spec.input.path.open("a", encoding="utf-8") as source:
+            source.write(
+                json.dumps({"item_id": "9999", "text": "Second synthetic input."})
+                + "\n"
+            )
     now = 100.0
     monkeypatch.setattr(clock, "monotonic", lambda: now)
     deadlines: asyncio.Queue[tuple[BulkDispatch, QuotaWait]] = asyncio.Queue()
@@ -801,6 +808,50 @@ async def test_sdk_send_delay_stays_charged_past_one_minute(
             run.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["openai-decisions", "jev", "gemini-decisions"])
+@pytest.mark.parametrize("bulk", [False, True])
+async def test_decisions_sdk_concurrency_and_timeout_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    bulk: bool,
+) -> None:
+    data = _case(tmp_path / "inputs", route, monkeypatch).model_dump()
+    data["execution"]["mode"] = "bulk_live" if bulk else "live"
+    data["execution"]["concurrency"] = 2
+    spec = validate_run_spec(data)
+    assert isinstance(spec, RunSpecV4)
+    both = asyncio.Event()
+    forwarded: list[bytes] = []
+
+    async def transport(request: httpx2.Request) -> httpx2.Response:
+        forwarded.append(request.content)
+        if len(forwarded) == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), timeout=10)
+        raise httpx2.ReadTimeout("synthetic transport timeout", request=request)
+
+    root = tmp_path / "store"
+    adapter = _adapter(spec, httpx2.MockTransport(transport))
+    _prepare(spec, root, adapter)
+    try:
+        report = await asyncio.wait_for(
+            execute_run("001", spec=spec, store=root, adapter=adapter),
+            timeout=15,
+        )
+    finally:
+        await adapter.aclose()
+    assert report.summary.unresolved_submissions == len(forwarded) == 2
+    assert report.summary.results == 0 and report.recovery_required
+    adapter = _adapter(spec, httpx2.MockTransport(transport))
+    try:
+        recovered = await recover_run("001", spec=spec, store=root, adapter=adapter)
+    finally:
+        await adapter.aclose()
+    assert recovered.summary.unresolved_submissions == len(forwarded) == 2
 
 
 @pytest.mark.asyncio

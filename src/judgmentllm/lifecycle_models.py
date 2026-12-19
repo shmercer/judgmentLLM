@@ -175,6 +175,43 @@ class LiveProgressEventV1(VersionedModel):
 LiveProgress = Callable[[LiveProgressEventV1], None]
 
 
+class DecisionsProgressCountsV1(PublicModel):
+    """Local progress counts. Physical work and scientific outcomes have separate units."""
+
+    planned_assessments: ProgressCount | None = None
+    planned_requests: ProgressCount | None = None
+    observed_responses: ProgressCount | None = None
+    verified_successes: ProgressCount | None = None
+    terminal_failures: ProgressCount | None = None
+    unresolved_requests: ProgressCount | None = None
+    untouched_requests: ProgressCount | None = None
+    admitted_results: ProgressCount | None = None
+    eligible_retries: ProgressCount | None = None
+
+
+class DecisionsProgressEventV1(VersionedModel):
+    """Provider-neutral Decisions progress, independent of command stdout."""
+
+    model_config = ConfigDict(frozen=True)
+    event: Literal["decisions_progress"] = "decisions_progress"
+    mode: Literal["live", "bulk_live"]
+    stage: Literal[
+        "preparing",
+        "prepared",
+        "recovering",
+        "executing",
+        "settled",
+        "partial",
+        "failed",
+        "interrupted",
+    ]
+    elapsed_seconds: ProgressCount
+    local: DecisionsProgressCountsV1 | None = None
+
+
+DecisionsProgress = Callable[[DecisionsProgressEventV1], None]
+
+
 class InputValidationReport(ExecutionModel):
     """Complete input validation with bounded, safe issue reporting."""
 
@@ -348,6 +385,16 @@ class DecisionsPreparationProofV1(PublicModel):
     artifacts: ArtifactPaths
 
 
+class DecisionsRunReferenceV1(PublicModel):
+    """A committed Decisions execution address, usable after process loss."""
+
+    reference_version: Literal[1] = 1
+    run_id: ID
+    store: str
+    source_manifest_sha256: SHA256
+    continuation: Literal["resume", "start"]
+
+
 class RunStatus(ExecutionModel):
     """Bounded persisted inspection; historical outcomes differ from tasks."""
 
@@ -387,6 +434,12 @@ class RunStatus(ExecutionModel):
         default=None, exclude_if=lambda value: value is None
     )
     preparation: DecisionsBoundPreparationV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    saved_run: DecisionsRunReferenceV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    decisions_progress: DecisionsProgressCountsV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     batch: BatchDetailV1 | None = Field(

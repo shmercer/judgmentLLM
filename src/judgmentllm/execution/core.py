@@ -94,6 +94,9 @@ async def execute_run(
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
     preparation_seal: str | None = None,
     bulk_progress: LiveProgressReporter | None = None,
+    expected_manifest_sha256: str | None = None,
+    resumable_interrupt: bool = False,
+    selected_retry_ids: frozenset[str] | None = None,
 ) -> ExecutionReport:
     """Execute/recover prepared work and durable eligible retry operations.
 
@@ -125,6 +128,8 @@ async def execute_run(
             use_frozen_snapshot,
             fault,
             preparation_seal=preparation_seal,
+            expected_manifest_sha256=expected_manifest_sha256,
+            selected_retry_ids=selected_retry_ids,
         )
         holder.append(created)
         return created
@@ -582,7 +587,8 @@ async def execute_run(
         await settle_bulk()
         if cancellation_work:
             await drain_pending(asyncio.create_task(retain_known_work()))
-        await drain(cancel)
+        if not resumable_interrupt:
+            await drain(cancel)
         raise
     except ExceptionGroup:
         # Ordinary worker errors also cancel sibling SDK calls. Preserve their
@@ -621,6 +627,8 @@ async def recover_run(
     retry_policy: RetryPolicy = DEFAULT_RETRY_POLICY,
     preparation_seal: str | None = None,
     bulk_progress: LiveProgressReporter | None = None,
+    expected_manifest_sha256: str | None = None,
+    resumable_interrupt: bool = False,
 ) -> ExecutionReport:
     """Reconcile original work and authorized retries; never resubmit uncertainty."""
     return await execute_run(
@@ -633,4 +641,6 @@ async def recover_run(
         retry_policy=retry_policy,
         preparation_seal=preparation_seal,
         bulk_progress=bulk_progress,
+        expected_manifest_sha256=expected_manifest_sha256,
+        resumable_interrupt=resumable_interrupt,
     )

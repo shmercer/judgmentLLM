@@ -108,6 +108,7 @@ def automatic_retry_id(attempt: AttemptRecord) -> str:
 
 
 DEFAULT_RETRY_POLICY = RetryPolicy()
+DECISIONS_SELECTION_ATTEMPT_PREFIX = "decisions-selection-attempt-v1-"
 
 
 def explicit_retry_account_unverified(
@@ -744,6 +745,10 @@ def authorize_subset_retry(
 ) -> AttemptRecord:
     """Provider-free owned operation selecting tasks from one logical request."""
     selected = tuple(task_ids)
+    if operation_id.startswith(DECISIONS_SELECTION_ATTEMPT_PREFIX):
+        raise RetryAuthorizationError(
+            "operation ID is reserved for saved Decisions retry"
+        )
     if not selected or len(set(selected)) != len(selected):
         raise RetryAuthorizationError("retry selection requires unique task IDs")
     with ReadOnlyRepository(store) as inspection:

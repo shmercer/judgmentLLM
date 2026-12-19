@@ -1,8 +1,14 @@
 """Advisory progress for ordinary Decisions live and managed bulk-live runs."""
 
+import asyncio
+from collections.abc import Callable
 from time import monotonic
+from typing import Literal
 
 from judgmentllm.lifecycle_models import (
+    DecisionsProgress,
+    DecisionsProgressCountsV1,
+    DecisionsProgressEventV1,
     LiveProgress,
     LiveProgressCountsV1,
     LiveProgressEventV1,
@@ -12,11 +18,80 @@ from judgmentllm.lifecycle_models import (
 
 _MAX_COUNT = 2**31 - 1
 _SNAPSHOT_INTERVAL_SECONDS = 10
+_DECISIONS_HEARTBEAT_SECONDS = 15
 _OUTCOME_STAGE: dict[str, LiveProgressStage] = {
     "ok": "settled",
     "partial": "partial",
     "error": "failed",
 }
+
+DecisionsStage = Literal[
+    "preparing",
+    "prepared",
+    "recovering",
+    "executing",
+    "settled",
+    "partial",
+    "failed",
+    "interrupted",
+]
+
+
+class DecisionsProgressReporter:
+    """Shared advisory reporting for Decisions start, score and continue."""
+
+    def __init__(self, callback: DecisionsProgress) -> None:
+        self.callback = callback
+        self.mode: Literal["live", "bulk_live"] | None = None
+        self.stage: DecisionsStage = "preparing"
+        self.started = monotonic()
+        self.snapshot: Callable[[], DecisionsProgressCountsV1 | None] | None = None
+
+    def begin(
+        self,
+        mode: Literal["live", "bulk_live"],
+        snapshot: Callable[[], DecisionsProgressCountsV1 | None],
+        *,
+        recovering: bool = False,
+    ) -> None:
+        self.mode = mode
+        self.snapshot = snapshot
+        self.emit("recovering" if recovering else "preparing")
+
+    def emit(
+        self, stage: DecisionsStage, local: DecisionsProgressCountsV1 | None = None
+    ) -> None:
+        if self.mode is None:
+            return
+        self.stage = stage
+        try:
+            self.callback(
+                DecisionsProgressEventV1(
+                    mode=self.mode,
+                    stage=stage,
+                    elapsed_seconds=min(_MAX_COUNT, int(monotonic() - self.started)),
+                    local=local,
+                )
+            )
+        except Exception:
+            # Observation must not change dispatch or its outcome.
+            pass
+
+    async def heartbeat(self) -> None:
+        while True:
+            await asyncio.sleep(_DECISIONS_HEARTBEAT_SECONDS)
+            if self.snapshot is not None:
+                local = await self.read()
+                self.emit(self.stage, local)
+
+    async def read(self) -> DecisionsProgressCountsV1 | None:
+        if self.snapshot is None:
+            return None
+        try:
+            return await asyncio.to_thread(self.snapshot)
+        except Exception:
+            # Startup, a concurrent commit or a closed store can withhold counts.
+            return None
 
 
 def _count(value: int | None) -> int | None:

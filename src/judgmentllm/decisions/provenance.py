@@ -1450,6 +1450,7 @@ def export_decisions_provenance(
     max_companion_bytes: int | None = None,
     decisions_manifest_max_bytes: int | None = None,
     fault: Callable[[str], None] | None = None,
+    inspect_snapshot: Callable[[Repository], None] | None = None,
     verify_initial_membership: Callable[
         [Iterator[DecisionsCommitmentV1], ArtifactIdentity, ArtifactIdentity], None
     ]
@@ -1510,6 +1511,8 @@ def export_decisions_provenance(
         repository.connection.execute("BEGIN")
         try:
             cut = _decisions_cut(repository, run_id, version)
+            if inspect_snapshot is not None:
+                inspect_snapshot(repository)
             bundle_id = cut.bundle_id
             existing = None
             if artifacts.reference_path(_reference(bundle_id)).exists():

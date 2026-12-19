@@ -29,6 +29,7 @@ from judgmentllm.auth import CredentialStatus, CredentialStatusV2
 from judgmentllm.lifecycle import LifecycleError, ProgressEvent, _get_run_status  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.lifecycle_models import (
     BatchProgressEventV1,
+    DecisionsProgressEventV1,
     ErrorCategory,
     LiveProgressEventV1,
     RunSummary,
@@ -256,8 +257,18 @@ def live_progress(event: LiveProgressEventV1) -> None:
     _write_machine_stderr(event)
 
 
+def decisions_progress(event: DecisionsProgressEventV1) -> None:
+    """Best-effort common Decisions progress on the existing stderr transport."""
+    _write_machine_stderr(event)
+
+
+_StderrRecord = (
+    Diagnostic | BatchProgressEventV1 | LiveProgressEventV1 | DecisionsProgressEventV1
+)
+
+
 def _stderr_frame(
-    record: Diagnostic | BatchProgressEventV1 | LiveProgressEventV1,
+    record: _StderrRecord,
 ) -> bytes:
     if isinstance(record, Diagnostic):
         line = json.dumps(
@@ -269,7 +280,7 @@ def _stderr_frame(
 
 
 def _write_machine_stderr(
-    record: Diagnostic | BatchProgressEventV1 | LiveProgressEventV1,
+    record: _StderrRecord,
 ) -> None:
     """Keep stderr pressure and write errors out of the machine control result."""
     stream = sys.stderr
@@ -277,7 +288,8 @@ def _write_machine_stderr(
         return
     progress = not isinstance(record, Diagnostic)
     frame = _stderr_frame(record)
-    if progress and len(frame) > 512:
+    limit = 1024 if isinstance(record, DecisionsProgressEventV1) else 512
+    if progress and len(frame) > limit:
         return
     try:
         try:
@@ -352,16 +364,25 @@ def _emit(
     code: int,
     *,
     human: Callable[[], None] | None = None,
+    max_response_bytes: int | None = None,
 ) -> None:
     invocation = _current()
     if invocation.machine:
-        typer.echo(
-            json.dumps(
-                envelope.model_dump(mode="json", exclude_none=False),
-                ensure_ascii=True,
-                separators=(",", ":"),
-            )
+        line = json.dumps(
+            envelope.model_dump(mode="json", exclude_none=False),
+            ensure_ascii=True,
+            separators=(",", ":"),
         )
+        # The budget is for the protocol frame, after escaping and with its newline.
+        if max_response_bytes is not None and len(line) + 1 > max_response_bytes:
+            invocation.run_id = None
+            invocation.store = None
+            fail(
+                "validation",
+                "Encoded Decisions delivery exceeds the response byte limit.",
+            )
+            return
+        typer.echo(line)
     elif human is not None:
         human()
     else:
@@ -588,6 +609,7 @@ def perform(
     validation: bool = False,
     present: Callable[[_Model], None] | None = None,
     inspect_on_error: bool = True,
+    max_response_bytes: int | None = None,
 ) -> None:
     """Call one public service and present its typed outcome without interpretation of judgments."""
     invocation = _current()
@@ -709,6 +731,7 @@ def perform(
             error=error,
         ),
         code,
+        max_response_bytes=max_response_bytes,
     )
 
 

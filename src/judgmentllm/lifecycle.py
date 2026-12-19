@@ -28,7 +28,7 @@ from judgmentllm._lifecycle_store import (
     resolve_control_run,
     resolve_run,
 )
-from judgmentllm._live_progress import LiveProgressReporter
+from judgmentllm._live_progress import DecisionsProgressReporter, LiveProgressReporter
 from judgmentllm.config import (
     ConfigurationError,
     RunSpec,
@@ -41,9 +41,12 @@ from judgmentllm.config import (
     validate_run_spec,
 )
 from judgmentllm.decisions.handoff import (
+    DecisionsDeliveryKind,
+    DecisionsDeliveryV1,
     DecisionsHandoffReport,
     open_decisions_handoff,
     publish_decisions_handoff,
+    read_decisions_delivery,
 )
 from judgmentllm.decisions.provenance import (
     DecisionsProvenanceReportV1,
@@ -61,6 +64,12 @@ from judgmentllm.execution.bulk_provenance import (
     BulkProvenanceReport,
     export_bulk_provenance,
 )
+from judgmentllm.execution.decisions_retry import (
+    DecisionsEligibilityV1,
+    DecisionsRetrySelectionV1,
+    inspect_decisions_eligibility,
+    register_decisions_retry,
+)
 from judgmentllm.execution.exports import export_run
 from judgmentllm.execution.retry import (
     authorize_subset_retry,
@@ -72,6 +81,7 @@ from judgmentllm.lifecycle_models import (
     DecisionsPreparationIdentityV1,
     DecisionsPreparationProofV1,
     DecisionsPreparationV1,
+    DecisionsProgress,
     ErrorCategory,
     ExecutionPlan,
     ExportFile,
@@ -1085,10 +1095,18 @@ async def _arun(
     on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
     live_progress: LiveProgressReporter | None = None,
     grouped_progress_only: bool = False,
+    run_id: str | None = None,
+    decisions_reporter: DecisionsProgressReporter | None = None,
 ) -> RunSummary:
     """Execute in this process until drained; cancellation preserves durable work."""
     with _errors():
         spec = _checked_spec(spec_or_path)
+        if run_id is not None:
+            if not isinstance(spec, RunSpecV4):
+                raise LifecycleError(
+                    "validation", "a caller-selected run ID requires Decisions V4"
+                )
+            run_id = TypeAdapter(ID).validate_python(run_id)
         selected_mode = spec.execution.mode
         if selected_mode == "batch_native" or (
             mode is not None and selected_mode != mode
@@ -1179,10 +1197,15 @@ async def _arun(
             raise LifecycleError(
                 "unsupported_capability", "provider settings are unsupported"
             ) from None
-    run_id = uuid.uuid4().hex
+    run_id = run_id if run_id is not None else uuid.uuid4().hex
     executor_closes = False
     try:
         with _errors(run_id, root):
+            if decisions_reporter is not None and isinstance(spec, RunSpecV4):
+                decisions_reporter.begin(
+                    selected_mode,
+                    lambda: get_run(run_id, store=root).decisions_progress,
+                )
             _progress(progress, "started", run_id, root)
             if live_progress is not None:
                 live_progress.emit("preparing")
@@ -1202,7 +1225,7 @@ async def _arun(
                 )
             )
             try:
-                await asyncio.shield(preparation)
+                manifest_sha256 = await asyncio.shield(preparation)
             except asyncio.CancelledError:
                 while not preparation.done():
                     try:
@@ -1215,6 +1238,9 @@ async def _arun(
                     preparation.exception()
                 raise
             _progress(progress, "prepared", run_id, root)
+            if decisions_reporter is not None:
+                decisions_reporter.emit("prepared", await decisions_reporter.read())
+                decisions_reporter.emit("executing")
             if live_progress is not None and not bulk:
                 live_progress.emit("executing")
             executor_closes = bulk
@@ -1224,6 +1250,8 @@ async def _arun(
                 adapter=adapter,
                 spec=spec,
                 bulk_progress=live_progress if bulk else None,
+                expected_manifest_sha256=manifest_sha256,
+                resumable_interrupt=isinstance(spec, RunSpecV4),
             )
             result = _summary(run_id, root)
             _progress(progress, "finished", run_id, root)
@@ -1244,7 +1272,7 @@ def _prepare(
     | gemini_types.GeminiProductionContext
     | None = None,
     decisions_context: object = None,
-) -> None:
+) -> str | None:
     if decisions_context is not None:
         from judgmentllm.decisions.records import OpenAIDecisionsContextV1
         from judgmentllm.decisions.transport import DecisionsContextV1
@@ -1265,9 +1293,8 @@ def _prepare(
             run_id=run_id,
             capabilities=profile,
             context=decisions_context,
-        ):
-            pass
-        return
+        ) as prepared:
+            return prepared.manifest_sha256
     with prepare_run(
         spec_or_path,
         store=root,
@@ -1276,6 +1303,7 @@ def _prepare(
         transport_context=context,
     ):
         pass
+    return None
 
 
 def _no_event_loop(operation: str) -> None:
@@ -1295,10 +1323,16 @@ async def arun_live(
     store: str | Path | None = None,
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
+    run_id: str | None = None,
 ) -> RunSummary:
     """Execute a live run until drained."""
     return await _arun(
-        spec_or_path, store=store, progress=progress, mock=mock, mode="live"
+        spec_or_path,
+        store=store,
+        progress=progress,
+        mock=mock,
+        mode="live",
+        run_id=run_id,
     )
 
 
@@ -1308,10 +1342,16 @@ async def arun_bulk_live(
     store: str | Path | None = None,
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
+    run_id: str | None = None,
 ) -> RunSummary:
     """Execute a managed bulk-live run with durable per-send reservations."""
     return await _arun(
-        spec_or_path, store=store, progress=progress, mock=mock, mode="bulk_live"
+        spec_or_path,
+        store=store,
+        progress=progress,
+        mock=mock,
+        mode="bulk_live",
+        run_id=run_id,
     )
 
 
@@ -1321,11 +1361,14 @@ def run_live(
     store: str | Path | None = None,
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
+    run_id: str | None = None,
 ) -> RunSummary:
     """Synchronous counterpart; use arun_live from an active event loop."""
     _no_event_loop("run_live")
     return asyncio.run(
-        arun_live(spec_or_path, store=store, progress=progress, mock=mock)
+        arun_live(
+            spec_or_path, store=store, progress=progress, mock=mock, run_id=run_id
+        )
     )
 
 
@@ -1335,11 +1378,14 @@ def run_bulk_live(
     store: str | Path | None = None,
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
+    run_id: str | None = None,
 ) -> RunSummary:
     """Synchronous counterpart to arun_bulk_live."""
     _no_event_loop("run_bulk_live")
     return asyncio.run(
-        arun_bulk_live(spec_or_path, store=store, progress=progress, mock=mock)
+        arun_bulk_live(
+            spec_or_path, store=store, progress=progress, mock=mock, run_id=run_id
+        )
     )
 
 
@@ -1352,9 +1398,11 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
     on_mode: Callable[[Literal["live", "bulk_live"]], None] | None = None,
     progress_jsonl: LiveProgress | None = None,
     grouped_progress_only: bool = False,
+    run_id: str | None = None,
+    decisions_progress: DecisionsProgress | None = None,
 ) -> RunSummary:
     return _run_with_live_progress(
-        lambda reporter: _arun(
+        lambda reporter, decisions_reporter: _arun(
             config,
             store=store,
             progress=progress,
@@ -1363,20 +1411,54 @@ def _run_config(  # pyright: ignore[reportUnusedFunction]
             on_mode=on_mode,
             live_progress=reporter,
             grouped_progress_only=grouped_progress_only,
+            run_id=run_id,
+            decisions_reporter=decisions_reporter,
         ),
         progress_jsonl,
+        decisions_progress,
     )
 
 
 def _run_with_live_progress(
     operation: Callable[
-        [LiveProgressReporter | None], Coroutine[None, None, RunSummary]
+        [LiveProgressReporter | None, DecisionsProgressReporter | None],
+        Coroutine[None, None, RunSummary],
     ],
     progress_jsonl: LiveProgress | None,
+    decisions_progress: DecisionsProgress | None = None,
 ) -> RunSummary:
     reporter = LiveProgressReporter(progress_jsonl) if progress_jsonl else None
+    common = (
+        DecisionsProgressReporter(decisions_progress) if decisions_progress else None
+    )
+
+    async def execute() -> RunSummary:
+        if common is None:
+            return await operation(reporter, None)
+        heartbeat = asyncio.create_task(common.heartbeat())
+        try:
+            result = await operation(reporter, common)
+        except asyncio.CancelledError:
+            common.emit("interrupted")
+            raise
+        except Exception:
+            common.emit("failed")
+            raise
+        else:
+            match result.outcome:
+                case "ok":
+                    common.emit("settled", result.decisions_progress)
+                case "partial":
+                    common.emit("partial", result.decisions_progress)
+                case "error":
+                    common.emit("failed", result.decisions_progress)
+            return result
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+
     try:
-        result = asyncio.run(operation(reporter))
+        result = asyncio.run(execute())
     except KeyboardInterrupt:
         if reporter is not None:
             reporter.emit("interrupted")
@@ -1508,19 +1590,22 @@ def start_grouped_decisions(
     preparation_seal: str | None = None,
     progress: Progress | None = None,
     progress_jsonl: LiveProgress | None = None,
+    decisions_progress: DecisionsProgress | None = None,
 ) -> RunSummary:
     """Start or recover with the original seal. OpenAI rubric can use the registry seal."""
     _no_event_loop("start_grouped_decisions")
     return _run_with_live_progress(
-        lambda reporter: aresume_run(
+        lambda reporter, decisions_reporter: aresume_run(
             run_id,
             store=store,
             progress=progress,
             _preparation_seal=preparation_seal,
             _start_prepared=True,
             _bound_progress=reporter,
+            _decisions_reporter=decisions_reporter,
         ),
         progress_jsonl,
+        decisions_progress,
     )
 
 
@@ -1533,9 +1618,11 @@ async def aresume_run(
     retry: RetrySelection | None = None,
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
+    expected_manifest_sha256: str | None = None,
     _preparation_seal: str | None = None,
     _start_prepared: bool = False,
     _bound_progress: LiveProgressReporter | None = None,
+    _decisions_reporter: DecisionsProgressReporter | None = None,
 ) -> RunSummary:
     """Recover original work and optionally authorize one exact retry subset."""
     start_prepared = _start_prepared or _preparation_seal is not None
@@ -1572,6 +1659,11 @@ async def aresume_run(
                 if sealed is None
                 else isinstance(sealed, ExecutableRunManifestV8)
             )
+        if expected_manifest_sha256 is not None and (
+            not isinstance(sealed, ExecutableRunManifestV8)
+            or run.manifest_sha256 != expected_manifest_sha256
+        ):
+            raise LifecycleError("validation", "saved Decisions run seal differs")
         if start_prepared and (
             not isinstance(sealed, ExecutableRunManifestV8)
             or sealed.bound_start_identity_sha256 is None
@@ -1677,6 +1769,14 @@ async def aresume_run(
             adapter.transport_context = decisions_manifest.production_context
         executor_closes = False
         try:
+            if _decisions_reporter is not None and isinstance(
+                sealed, ExecutableRunManifestV8
+            ):
+                _decisions_reporter.begin(
+                    sealed.execution.mode,
+                    lambda: get_run(identifier, store=root).decisions_progress,
+                    recovering=True,
+                )
             _progress(progress, "started", identifier, root)
             if retry is not None:
                 selection = RetrySelection.model_validate(dict(retry))
@@ -1729,6 +1829,8 @@ async def aresume_run(
                 use_frozen_snapshot=use_frozen_snapshot,
                 preparation_seal=_preparation_seal,
                 bulk_progress=live_progress if executor_closes else None,
+                expected_manifest_sha256=expected_manifest_sha256,
+                resumable_interrupt=decisions,
             )
             result = _summary(
                 identifier,
@@ -1751,11 +1853,13 @@ def resume_run(
     retry: RetrySelection | None = None,
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
+    expected_manifest_sha256: str | None = None,
+    decisions_progress: DecisionsProgress | None = None,
 ) -> RunSummary:
     """Synchronous counterpart; use aresume_run from an active event loop."""
     _no_event_loop("resume_run")
-    return asyncio.run(
-        aresume_run(
+    return _run_with_live_progress(
+        lambda _, decisions_reporter: aresume_run(
             run_id,
             store=store,
             spec=spec,
@@ -1763,7 +1867,11 @@ def resume_run(
             retry=retry,
             progress=progress,
             mock=mock,
-        )
+            expected_manifest_sha256=expected_manifest_sha256,
+            _decisions_reporter=decisions_reporter,
+        ),
+        None,
+        decisions_progress,
     )
 
 
@@ -1810,6 +1918,7 @@ def publish_decisions_results(
     store: Path,
     destination: Path | None = None,
     source_quiescent: bool = False,
+    snapshot: bool = False,
 ) -> DecisionsHandoffReport:
     """Publish a comparative V5 cut or a settled Decisions rubric cut."""
     with _errors(run_id, store):
@@ -1818,6 +1927,7 @@ def publish_decisions_results(
             store=store,
             destination=destination,
             source_quiescent=source_quiescent,
+            snapshot=snapshot,
         )
 
 
@@ -1829,6 +1939,107 @@ def open_decisions_results(
         return open_decisions_handoff(
             run_id, store=store, handoff_sha256=handoff_sha256, destination=destination
         )
+
+
+def read_decisions_results(
+    run_id: str,
+    *,
+    store: Path,
+    handoff_sha256: str,
+    kind: DecisionsDeliveryKind = "results",
+    max_bytes: int = 16 * 1024 * 1024,
+) -> DecisionsDeliveryV1:
+    """Deliver verified immutable Decisions data without consulting mutable results."""
+    with _errors():
+        return read_decisions_delivery(
+            run_id,
+            store=store,
+            handoff_sha256=handoff_sha256,
+            kind=kind,
+            max_bytes=max_bytes,
+        )
+
+
+def decisions_retry_eligibility(
+    run_id: str,
+    *,
+    store: Path,
+    handoff_sha256: str,
+    after: str = "",
+    limit: int = 100,
+) -> DecisionsEligibilityV1:
+    """Inspect a pinned Decisions cut locally, without registering new work."""
+    with _errors():
+        return inspect_decisions_eligibility(
+            run_id,
+            store=store,
+            handoff_sha256=handoff_sha256,
+            after=after,
+            limit=limit,
+        )
+
+
+def retry_decisions(
+    run_id: str,
+    *,
+    store: Path,
+    operation_id: str,
+    handoff_sha256: str | None = None,
+    all_eligible: bool = False,
+    task_ids: tuple[str, ...] = (),
+    spec: RunSpecification | None = None,
+    register_only: bool = False,
+    mock: MockExecutionOptions | None = None,
+) -> DecisionsRetrySelectionV1 | RunSummary:
+    """Register or execute exactly one verified, durably saved selection."""
+    from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
+
+    root = store.resolve()
+    with _errors(run_id, root):
+        _no_event_loop("retry_decisions")
+        status = get_run(run_id, store=root)
+        if status.saved_run is None or (status.provider, status.endpoint) != (
+            "mock",
+            "synthetic",
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Production Decisions retry requires exact-route failure and original-account evidence.",
+            )
+        adapter = _execution_adapter(
+            status.provider,
+            status.endpoint,
+            status.model,
+            root,
+            mock,
+            resume=True,
+            decisions=True,
+        )
+        assert isinstance(adapter, MockDecisionsAdapter)
+        selection = register_decisions_retry(
+            run_id,
+            store=root,
+            operation_id=operation_id,
+            adapter=adapter,
+            handoff_sha256=handoff_sha256,
+            all_eligible=all_eligible,
+            task_ids=task_ids,
+            spec=spec,
+        )
+        if register_only:
+            return selection
+        asyncio.run(
+            execute_run(
+                run_id,
+                store=root,
+                adapter=adapter,
+                spec=spec,
+                expected_manifest_sha256=selection.source_manifest_sha256,
+                resumable_interrupt=True,
+                selected_retry_ids=selection.attempt_authorizations(),
+            )
+        )
+        return _summary(run_id, root, retry_operation_id=operation_id)
 
 
 def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunStatus:

@@ -145,11 +145,14 @@ class ExecutionSession:
         fault: Fault | None,
         *,
         preparation_seal: str | None = None,
+        expected_manifest_sha256: str | None = None,
+        selected_retry_ids: frozenset[str] | None = None,
     ) -> None:
         self.run_id = run_id
         self.adapter = adapter
         self.fault = fault
         self.retry_policy = DEFAULT_RETRY_POLICY
+        self.selected_retry_ids = selected_retry_ids
         with ReadOnlyRepository(store) as inspection:
             preflight_run_write(inspection, run_id)
         self.bootstrap = Repository(store)
@@ -159,6 +162,11 @@ class ExecutionSession:
             owner = self.ownership.acquire()
             self.token = owner.token
             run = self.bootstrap.get_run(run_id)
+            if (
+                expected_manifest_sha256 is not None
+                and expected_manifest_sha256 != run.manifest_sha256
+            ):
+                raise PreparationError("saved Decisions run seal differs")
             if preparation_seal is not None and (
                 preparation_seal != run.manifest_sha256
                 or spec is not None
@@ -458,10 +466,20 @@ class ExecutionSession:
         self.checkpoint("after_initial_submission", attempt.request_uid)
 
     def next_work(self) -> ExecutionWork | None:
+        from judgmentllm.execution.retry import DECISIONS_SELECTION_ATTEMPT_PREFIX
+
         assert self.prepared is not None
         while True:
             existing = next(self.existing, None)
             if existing is not None:
+                authorization = existing.authorization_id or ""
+                if self.selected_retry_ids is not None:
+                    if authorization not in self.selected_retry_ids:
+                        continue
+                elif authorization.startswith(DECISIONS_SELECTION_ATTEMPT_PREFIX):
+                    # An original continuation never starts an explicitly
+                    # selected follow-up operation.
+                    continue
                 if self.prepared.manifest.schema_version in (
                     3,
                     4,
@@ -506,7 +524,7 @@ class ExecutionSession:
                 ).scheduling_ordinal
                 attempt_id = existing.attempt_id
             else:
-                if self.cancelled:
+                if self.cancelled or self.selected_retry_ids is not None:
                     return None
                 dependency = next(self.dependencies, None)
                 if dependency is None:
@@ -1104,7 +1122,7 @@ class ExecutionSession:
                     results,
                     failure_submission_id=work.submission_id,
                 )
-                if transient and not self.cancelled:
+                if transient and not self.cancelled and self.selected_retry_ids is None:
                     authorize_automatic_retry(
                         self.repository,
                         self.repository.get_attempt(self.run_id, work.attempt_id),
@@ -1125,7 +1143,7 @@ class ExecutionSession:
         Each iteration holds only one original group and its exact subset.
         """
         assert self.prepared is not None
-        if self.cancelled:
+        if self.cancelled or self.selected_retry_ids is not None:
             return None
         for prior in self.repository.iter_attempts(self.run_id):
             if prior.state != "not_submitted" or prior.next_eligible_at is None:

@@ -18,6 +18,8 @@ from judgmentllm.config import (
 from judgmentllm.lifecycle_models import (
     ArtifactPaths,
     DecisionsBoundPreparationV1,
+    DecisionsProgressCountsV1,
+    DecisionsRunReferenceV1,
     LifecycleError,
     RunStatus,
     SubmissionCounts,
@@ -280,6 +282,18 @@ def inspect_run(
             if isinstance(manifest, ExecutableRunManifestV8)
             else None
         )
+        untouched = (
+            repository.connection.execute(
+                "SELECT COUNT(*) FROM attempts a LEFT JOIN submissions s "
+                "ON s.run_id=a.run_id AND s.attempt_id=a.attempt_id "
+                "WHERE a.run_id=? AND a.attempt_number=1 "
+                "AND a.state IN ('prepared','claimed') "
+                "AND (s.submission_id IS NULL OR s.certainty='not_started')",
+                (run_id,),
+            ).fetchone()[0]
+            if decisions is not None
+            else None
+        )
         from judgmentllm.persistence.native_batch import detail
         from judgmentllm.preparation.manifest import (
             ExecutableRunManifestV15,
@@ -438,6 +452,27 @@ def inspect_run(
         ),
         decisions=decisions,
         preparation=preparation,
+        saved_run=DecisionsRunReferenceV1(
+            run_id=run_id,
+            store=str(repository.root),
+            source_manifest_sha256=run.manifest_sha256,
+            continuation="start" if preparation is not None else "resume",
+        )
+        if isinstance(manifest, ExecutableRunManifestV8)
+        and run.manifest_sha256 is not None
+        else None,
+        decisions_progress=DecisionsProgressCountsV1(
+            planned_assessments=planned_tasks,
+            planned_requests=planned_requests,
+            observed_responses=decisions.observed_responses,
+            verified_successes=summary.successful_results,
+            terminal_failures=row["failed"],
+            unresolved_requests=summary.unresolved_submissions,
+            untouched_requests=untouched,
+            admitted_results=summary.logical_completed_tasks,
+        )
+        if decisions is not None
+        else None,
         batch=batch,
         artifacts=ArtifactPaths(**paths),
         output_selection=manifest.output_selection

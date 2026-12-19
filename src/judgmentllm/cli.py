@@ -16,6 +16,7 @@ from judgmentllm.cache_advisory import CacheAdvisoryReport
 from judgmentllm.cli_controls import (
     LifecycleGroup,
     _AuthStatusReport,  # pyright: ignore[reportPrivateUsage]
+    decisions_progress,
     diagnostic,
     fail,
     live_progress,
@@ -25,6 +26,7 @@ from judgmentllm.cli_controls import (
     select_scoring_receipt,
 )
 from judgmentllm.config import RunSpecV2, RunSpecV3, RunSpecV4, load_run_spec
+from judgmentllm.decisions.handoff import DecisionsDeliveryKind
 from judgmentllm.decisions.records import DecisionsPreparationBindingV1
 from judgmentllm.installed_identity import read_installed_identity
 from judgmentllm.lifecycle import (
@@ -35,6 +37,7 @@ from judgmentllm.lifecycle import (
     RunSummary,
     _run_config,  # pyright: ignore[reportPrivateUsage]
     cancel_run,
+    decisions_retry_eligibility,
     estimate_run,
     export_run_provenance,
     export_run_results,
@@ -45,7 +48,9 @@ from judgmentllm.lifecycle import (
     prepare_grouped_decisions,
     prove_grouped_decisions_preparation,
     publish_decisions_results,
+    read_decisions_results,
     resume_run,
+    retry_decisions,
     start_grouped_decisions,
     validate_inputs,
 )
@@ -97,7 +102,7 @@ def main(
         raise typer.Exit()
     if capabilities:
         protocols = (
-            [_SCORING_RECEIPT_PROGRESS, _BOUND_START_PROGRESS]
+            [_SCORING_RECEIPT_PROGRESS, _BOUND_START_PROGRESS, "decisions-progress-v1"]
             if os.name == "posix"
             else []
         )
@@ -114,6 +119,9 @@ def main(
                 "anthropic-messages-original-only-v1",
                 "anthropic-messages-original-audit-v1",
                 "batch-retry-request-uid-file-v1",
+                "decisions-saved-run-v1",
+                "decisions-verified-delivery-v1",
+                "decisions-retry-selection-v1",
             )
         )
         typer.echo(json.dumps(protocols))
@@ -397,6 +405,17 @@ def run_command(
             "on POSIX stderr with --json. Progress with a scoring receipt requires grouping.",
         ),
     ] = False,
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run", help="Unused caller-selected Decisions run ID."),
+    ] = None,
+    progress_v2: Annotated[
+        bool,
+        typer.Option(
+            "--decisions-progress",
+            help="Stream common Decisions progress on POSIX stderr.",
+        ),
+    ] = False,
 ) -> None:
     """Run live or managed bulk-live. Production bulk-live supports requests_per_minute only."""
     if scoring_receipt and not json_output:
@@ -404,6 +423,9 @@ def run_command(
         return
     if progress_jsonl and not json_output:
         fail("usage", "--progress-jsonl requires --json.")
+        return
+    if progress_v2 and (not json_output or progress_jsonl):
+        fail("usage", "--decisions-progress requires --json and its own stream.")
         return
     on_mode = select_scoring_receipt() if scoring_receipt else None
     perform(
@@ -419,6 +441,8 @@ def run_command(
             if progress_jsonl and (not scoring_receipt or os.name == "posix")
             else None,
             grouped_progress_only=scoring_receipt,
+            run_id=run_id,
+            decisions_progress=decisions_progress if progress_v2 else None,
         ),
         processing=True,
     )
@@ -463,8 +487,24 @@ def resume_command(
     mock_no_retrieval: MockNoRetrievalOption = False,
     mock_no_reconciliation: MockNoReconciliationOption = False,
     json_output: JsonOption = False,
+    expected_manifest_sha256: Annotated[
+        str | None,
+        typer.Option(
+            "--expected-seal", help="Seal from the saved Decisions run reference."
+        ),
+    ] = None,
+    progress_v2: Annotated[
+        bool,
+        typer.Option(
+            "--decisions-progress",
+            help="Stream common Decisions progress on POSIX stderr.",
+        ),
+    ] = False,
 ) -> None:
     """Recover original work or execute a durably authorized exact subset retry."""
+    if progress_v2 and not json_output:
+        fail("usage", "--decisions-progress requires --json.")
+        return
 
     def operation() -> RunSummary:
         if retry_task and retry_id is None:
@@ -489,6 +529,8 @@ def resume_command(
             use_frozen_snapshot=use_frozen_snapshot,
             retry=retry,
             progress=progress,
+            expected_manifest_sha256=expected_manifest_sha256,
+            decisions_progress=decisions_progress if progress_v2 else None,
             mock=_mock(
                 mock_ledger, mock_fixture, mock_no_retrieval, mock_no_reconciliation
             ),
@@ -600,10 +642,20 @@ def runs_start(
             "on POSIX stderr with --json.",
         ),
     ] = False,
+    progress_v2: Annotated[
+        bool,
+        typer.Option(
+            "--decisions-progress",
+            help="Stream common Decisions progress on POSIX stderr.",
+        ),
+    ] = False,
 ) -> None:
     """Start or recover an eligible Decisions preparation in its original store."""
     if progress_jsonl and not json_output:
         fail("usage", "--progress-jsonl requires --json.")
+        return
+    if progress_v2 and (not json_output or progress_jsonl):
+        fail("usage", "--decisions-progress requires --json and its own stream.")
         return
     perform(
         lambda: start_grouped_decisions(
@@ -614,6 +666,7 @@ def runs_start(
             progress_jsonl=live_progress
             if progress_jsonl and os.name == "posix"
             else None,
+            decisions_progress=decisions_progress if progress_v2 else None,
         ),
         processing=True,
     )
@@ -649,6 +702,73 @@ def runs_cancel(
 ) -> None:
     """Stop an idle run under exclusive ownership."""
     perform(lambda: cancel_run(run, store=store))
+
+
+@runs_app.command("decisions-eligibility")
+def runs_decisions_eligibility(
+    run: HandoffRunOption,
+    store: Annotated[Path, typer.Option(help="Original local run store.")],
+    handoff_sha256: Annotated[
+        str, typer.Option(help="Verified Decisions snapshot digest.")
+    ],
+    after: Annotated[
+        str, typer.Option(help="Last task ID from the preceding page.")
+    ] = "",
+    limit: Annotated[int, typer.Option(min=1, max=1024)] = 100,
+    json_output: JsonOption = False,
+) -> None:
+    """Inspect retry dispositions for an immutable Decisions cut without dispatch."""
+    perform(
+        lambda: decisions_retry_eligibility(
+            run,
+            store=store,
+            handoff_sha256=handoff_sha256,
+            after=after,
+            limit=limit,
+        ),
+        inspect_on_error=False,
+    )
+
+
+@runs_app.command("retry-decisions")
+def runs_retry_decisions(
+    run: HandoffRunOption,
+    store: Annotated[Path, typer.Option(help="Original local run store.")],
+    operation_id: Annotated[str, typer.Option(help="Stable retry selection ID.")],
+    handoff_sha256: Annotated[
+        str | None, typer.Option(help="Original verified cut digest.")
+    ] = None,
+    all_eligible: Annotated[
+        bool, typer.Option(help="Select all verified eligible members of the cut.")
+    ] = False,
+    task: Annotated[
+        list[str] | None, typer.Option(help="Explicit task ID. Repeat for a subset.")
+    ] = None,
+    register_only: Annotated[
+        bool, typer.Option(help="Persist the selection without dispatch.")
+    ] = False,
+    config: Annotated[
+        Path | None,
+        typer.Option(help="Original compatible configuration where required."),
+    ] = None,
+    mock_fixture: MockFixtureOption = None,
+    json_output: JsonOption = False,
+) -> None:
+    """Run a supported selection or recover that operation using its saved ID."""
+    perform(
+        lambda: retry_decisions(
+            run,
+            store=store,
+            operation_id=operation_id,
+            handoff_sha256=handoff_sha256,
+            all_eligible=all_eligible,
+            task_ids=tuple(task or ()),
+            register_only=register_only,
+            spec=load_resume_spec(config, run, store) if config is not None else None,
+            mock=_mock(None, mock_fixture, False, False),
+        ),
+        processing=not register_only,
+    )
 
 
 @results_app.command("export")
@@ -747,11 +867,22 @@ def results_publish_decisions(
         ),
     ] = False,
     json_output: JsonOption = False,
+    snapshot: Annotated[
+        bool,
+        typer.Option(
+            "--snapshot",
+            help="Publish the current immutable Decisions cut, including partial work.",
+        ),
+    ] = False,
 ) -> None:
     """Publish a comparative V5 or settled Decisions rubric cut offline."""
     perform(
         lambda: publish_decisions_results(
-            run, store=store, destination=destination, source_quiescent=source_quiescent
+            run,
+            store=store,
+            destination=destination,
+            source_quiescent=source_quiescent,
+            snapshot=snapshot,
         )
     )
 
@@ -773,6 +904,36 @@ def results_open_decisions(
         lambda: open_decisions_results(
             run, store=store, handoff_sha256=handoff_sha256, destination=destination
         )
+    )
+
+
+@results_app.command("read-decisions")
+def results_read_decisions(
+    run: HandoffRunOption,
+    store: Annotated[Path, typer.Option(help="Original local run store.")],
+    handoff_sha256: Annotated[
+        str, typer.Option(help="Pinned verified Decisions handoff digest.")
+    ],
+    kind: Annotated[DecisionsDeliveryKind, typer.Option()] = "results",
+    max_response_bytes: Annotated[int, typer.Option(min=1024, max=16 * 1024 * 1024)] = 4
+    * 1024
+    * 1024,
+    json_output: JsonOption = False,
+) -> None:
+    """Return one bounded JSON envelope with independently verified JSONL bytes."""
+    if not json_output:
+        fail("usage", "Verified Decisions delivery requires --json.")
+        return
+    perform(
+        lambda: read_decisions_results(
+            run,
+            store=store,
+            handoff_sha256=handoff_sha256,
+            kind=kind,
+            max_bytes=max_response_bytes,
+        ),
+        inspect_on_error=False,
+        max_response_bytes=max_response_bytes,
     )
 
 

@@ -1,0 +1,17 @@
+schema_version: 4
+task_kind: pairwise
+input: responses.jsonl
+pair_presentations: presentations.jsonl
+provider: mock
+endpoint: synthetic
+model: synthetic-decisions
+criteria:
+  - trait_id: support
+    name: Support
+    description: Pick the response that gives more concrete support for the proposal.
+execution:
+  mode: live
+  concurrency: 1
+  request_grouping:
+    mode: auto
+    max_questions_per_request: 2
