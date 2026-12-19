@@ -68,7 +68,8 @@ Both ordinary scoring and explicit prepare/start commit the original preparation
 before dispatch. `runs status` and bounded `runs list` return an additive
 `data.saved_run` on verified sealed Decisions runs. It contains
 `reference_version`, `run_id`, the original resolved `store`,
-`source_manifest_sha256` and a `continuation` of `resume` or `start`.
+`source_manifest_sha256`, execution `mode` and a `continuation` of `resume`
+or `start`.
 An unsealed run has no saved reference yet. Preserve the bound preparation
 identity separately for attributing a lost prepare reply.
 
@@ -106,8 +107,10 @@ shape. Use `runs status` for a quiet or portable fallback.
 Counts distinguish planned scientific assessments, planned physical requests,
 observed responses, verified successful result rows, terminal logical failures,
 unresolved attempts, untouched physical work, and admitted logical results.
-Null counts are unknown. Retry eligibility needs the verified cut and the
-separate eligibility command. Progress never substitutes for a scientific cut.
+Null counts are unknown. The eligibility command reports eligible members for
+its verified page. Retry execution can stream the same progress contract with
+`--decisions-progress` and reports the size of its registered selection apart
+from current eligibility. Progress never substitutes for a scientific cut.
 
 `results publish-decisions --snapshot` publishes an immutable V5 handoff. It
 pins the results, usage and event high-water marks together and records its

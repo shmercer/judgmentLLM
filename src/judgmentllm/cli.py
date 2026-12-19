@@ -753,8 +753,18 @@ def runs_retry_decisions(
     ] = None,
     mock_fixture: MockFixtureOption = None,
     json_output: JsonOption = False,
+    progress_v2: Annotated[
+        bool,
+        typer.Option(
+            "--decisions-progress",
+            help="Stream common Decisions progress on POSIX stderr.",
+        ),
+    ] = False,
 ) -> None:
     """Run a supported selection or recover that operation using its saved ID."""
+    if progress_v2 and (not json_output or register_only):
+        fail("usage", "--decisions-progress requires JSON retry execution.")
+        return
     perform(
         lambda: retry_decisions(
             run,
@@ -766,6 +776,7 @@ def runs_retry_decisions(
             register_only=register_only,
             spec=load_resume_spec(config, run, store) if config is not None else None,
             mock=_mock(None, mock_fixture, False, False),
+            decisions_progress=decisions_progress if progress_v2 else None,
         ),
         processing=not register_only,
     )

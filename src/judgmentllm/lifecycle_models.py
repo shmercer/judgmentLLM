@@ -187,6 +187,7 @@ class DecisionsProgressCountsV1(PublicModel):
     untouched_requests: ProgressCount | None = None
     admitted_results: ProgressCount | None = None
     eligible_retries: ProgressCount | None = None
+    selected_retry_assessments: ProgressCount | None = None
 
 
 class DecisionsProgressEventV1(VersionedModel):
@@ -199,6 +200,7 @@ class DecisionsProgressEventV1(VersionedModel):
         "preparing",
         "prepared",
         "recovering",
+        "retrying",
         "executing",
         "settled",
         "partial",
@@ -392,6 +394,7 @@ class DecisionsRunReferenceV1(PublicModel):
     run_id: ID
     store: str
     source_manifest_sha256: SHA256
+    mode: Literal["live", "bulk_live"]
     continuation: Literal["resume", "start"]
 
 

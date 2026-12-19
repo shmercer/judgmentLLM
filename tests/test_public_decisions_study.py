@@ -94,6 +94,47 @@ def test_uncommitted_reference_cannot_dispatch(
     assert accepted(store) == 0
 
 
+@pytest.mark.skipif(os.name != "posix", reason="live POSIX progress pipe")
+def test_public_progress_heartbeats_during_idle_preparation(tmp_path: Path) -> None:
+    from judgmentllm import _live_progress
+
+    assert _live_progress._DECISIONS_HEARTBEAT_SECONDS == 15  # pyright: ignore[reportPrivateUsage]
+    env = environment(tmp_path / "offline")
+    with (tmp_path / "offline" / "sitecustomize.py").open(
+        "a", encoding="utf-8"
+    ) as stream:
+        stream.write(
+            "\nimport time\nfrom judgmentllm import lifecycle, _live_progress\n"
+            "_live_progress._DECISIONS_HEARTBEAT_SECONDS = 0.05\n"
+            "prepare = lifecycle._prepare\n"
+            "def slow_prepare(*args, **kwargs):\n"
+            "    time.sleep(0.5)\n"
+            "    return prepare(*args, **kwargs)\n"
+            "lifecycle._prepare = slow_prepare\n"
+        )
+    _, process = call(
+        env,
+        "run",
+        "--config",
+        str(EXAMPLES / "rubric.yaml"),
+        "--store",
+        str(tmp_path / "runs"),
+        "--decisions-progress",
+    )
+    events = [
+        event
+        for line in process.stderr.splitlines()
+        if (event := json.loads(line)).get("event") == "decisions_progress"
+    ]
+    prepared = next(i for i, event in enumerate(events) if event["stage"] == "prepared")
+    assert prepared >= 2
+    assert all(
+        event["stage"] == "preparing" and event["local"] is None
+        for event in events[:prepared]
+    )
+    assert events[-1]["stage"] == "settled"
+
+
 @pytest.mark.skipif(
     sys.platform != "linux", reason="verified Decisions snapshot filesystem support"
 )
@@ -327,6 +368,7 @@ def test_public_retry_registration_and_explicit_recovery(
     members = eligible["data"]["members"]
     selected = [m["task_id"] for m in members if m["disposition"] == "eligible"]
     assert len(selected) == 2
+    assert eligible["data"]["eligible_on_page"] == 2
     assert sum(m["reason"] == "successful" for m in members) == 2
     args = ("runs", "retry-decisions", *common, "--operation-id", "fix-refusal")
     selection = ("--all-eligible",) if all_eligible else ("--task", selected[0])
@@ -336,7 +378,14 @@ def test_public_retry_registration_and_explicit_recovery(
     assert len(registered["data"]["members"]) == (len(selected) if all_eligible else 1)
     call(env, "resume", *common, codes=(3,))
     assert accepted(store) == 2
-    call(env, *args, codes=(0, 3))
+    retried, process = call(env, *args, "--decisions-progress", codes=(0, 3))
+    assert retried["data"]["decisions_progress"]["selected_retry_assessments"] == (
+        2 if all_eligible else 1
+    )
+    assert any(
+        json.loads(line).get("stage") == "retrying"
+        for line in process.stderr.splitlines()
+    )
     assert accepted(store) == (4 if all_eligible else 3)
     call(env, *args, codes=(0, 3))
     assert accepted(store) == (4 if all_eligible else 3)

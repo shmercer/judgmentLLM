@@ -82,6 +82,7 @@ from judgmentllm.lifecycle_models import (
     DecisionsPreparationProofV1,
     DecisionsPreparationV1,
     DecisionsProgress,
+    DecisionsProgressCountsV1,
     ErrorCategory,
     ExecutionPlan,
     ExportFile,
@@ -1775,7 +1776,7 @@ async def aresume_run(
                 _decisions_reporter.begin(
                     sealed.execution.mode,
                     lambda: get_run(identifier, store=root).decisions_progress,
-                    recovering=True,
+                    stage="recovering",
                 )
             _progress(progress, "started", identifier, root)
             if retry is not None:
@@ -1990,6 +1991,7 @@ def retry_decisions(
     spec: RunSpecification | None = None,
     register_only: bool = False,
     mock: MockExecutionOptions | None = None,
+    decisions_progress: DecisionsProgress | None = None,
 ) -> DecisionsRetrySelectionV1 | RunSummary:
     """Register or execute exactly one verified, durably saved selection."""
     from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
@@ -2028,8 +2030,34 @@ def retry_decisions(
         )
         if register_only:
             return selection
-        asyncio.run(
-            execute_run(
+        mode = status.saved_run.mode
+
+        def with_selection(
+            counts: DecisionsProgressCountsV1 | None,
+        ) -> DecisionsProgressCountsV1 | None:
+            return (
+                counts.model_copy(
+                    update={"selected_retry_assessments": len(selection.members)}
+                )
+                if counts is not None
+                else None
+            )
+
+        def retry_counts() -> DecisionsProgressCountsV1 | None:
+            return with_selection(get_run(run_id, store=root).decisions_progress)
+
+        async def execute_selection(
+            _: LiveProgressReporter | None,
+            reporter: DecisionsProgressReporter | None,
+        ) -> RunSummary:
+            if reporter is not None:
+                reporter.begin(
+                    mode,
+                    retry_counts,
+                    stage="retrying",
+                    local=await asyncio.to_thread(retry_counts),
+                )
+            await execute_run(
                 run_id,
                 store=root,
                 adapter=adapter,
@@ -2038,8 +2066,12 @@ def retry_decisions(
                 resumable_interrupt=True,
                 selected_retry_ids=selection.attempt_authorizations(),
             )
-        )
-        return _summary(run_id, root, retry_operation_id=operation_id)
+            result = _summary(run_id, root, retry_operation_id=operation_id)
+            return result.model_copy(
+                update={"decisions_progress": with_selection(result.decisions_progress)}
+            )
+
+        return _run_with_live_progress(execute_selection, None, decisions_progress)
 
 
 def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunStatus:

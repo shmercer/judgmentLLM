@@ -60,6 +60,7 @@ class DecisionsEligibilityV1(VersionedModel):
     handoff_sha256: SHA256
     members: tuple[DecisionsEligibilityMemberV1, ...]
     next_after: ID | None
+    eligible_on_page: int = Field(ge=0)
 
 
 class DecisionsRetrySelectionV1(VersionedModel):
@@ -203,6 +204,9 @@ def inspect_decisions_eligibility(
         handoff_sha256=report.handoff_sha256,
         members=members[:limit],
         next_after=members[limit - 1].task_id if len(members) > limit else None,
+        eligible_on_page=sum(
+            member.disposition == "eligible" for member in members[:limit]
+        ),
     )
 
 

@@ -29,6 +29,7 @@ DecisionsStage = Literal[
     "preparing",
     "prepared",
     "recovering",
+    "retrying",
     "executing",
     "settled",
     "partial",
@@ -52,11 +53,12 @@ class DecisionsProgressReporter:
         mode: Literal["live", "bulk_live"],
         snapshot: Callable[[], DecisionsProgressCountsV1 | None],
         *,
-        recovering: bool = False,
+        stage: DecisionsStage = "preparing",
+        local: DecisionsProgressCountsV1 | None = None,
     ) -> None:
         self.mode = mode
         self.snapshot = snapshot
-        self.emit("recovering" if recovering else "preparing")
+        self.emit(stage, local)
 
     def emit(
         self, stage: DecisionsStage, local: DecisionsProgressCountsV1 | None = None

@@ -456,6 +456,7 @@ def inspect_run(
             run_id=run_id,
             store=str(repository.root),
             source_manifest_sha256=run.manifest_sha256,
+            mode=manifest.execution.mode,
             continuation="start" if preparation is not None else "resume",
         )
         if isinstance(manifest, ExecutableRunManifestV8)
