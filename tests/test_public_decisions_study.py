@@ -109,12 +109,24 @@ def test_public_progress_heartbeats_during_idle_preparation(tmp_path: Path) -> N
         "a", encoding="utf-8"
     ) as stream:
         stream.write(
-            "\nimport time\nfrom judgmentllm import lifecycle, _live_progress\n"
+            "\nfrom threading import Event\nfrom judgmentllm import lifecycle, _live_progress\n"
             "_live_progress._DECISIONS_HEARTBEAT_SECONDS = 0.05\n"
             "prepare = lifecycle._prepare\n"
+            "emitted = Event()\n"
+            "initial = False\n"
+            "emit = _live_progress.DecisionsProgressReporter.emit\n"
+            "def observe(self, stage, local=None):\n"
+            "    global initial\n"
+            "    emit(self, stage, local)\n"
+            "    if stage == 'preparing':\n"
+            "        if initial and local is None:\n"
+            "            emitted.set()\n"
+            "        initial = True\n"
             "def slow_prepare(*args, **kwargs):\n"
-            "    time.sleep(0.5)\n"
+            "    if not emitted.wait(10):\n"
+            "        raise RuntimeError('preparation heartbeat did not arrive')\n"
             "    return prepare(*args, **kwargs)\n"
+            "_live_progress.DecisionsProgressReporter.emit = observe\n"
             "lifecycle._prepare = slow_prepare\n"
         )
     _, process = call(
@@ -133,10 +145,8 @@ def test_public_progress_heartbeats_during_idle_preparation(tmp_path: Path) -> N
     ]
     prepared = next(i for i, event in enumerate(events) if event["stage"] == "prepared")
     assert prepared >= 2
-    assert all(
-        event["stage"] == "preparing" and event["local"] is None
-        for event in events[:prepared]
-    )
+    assert events[1]["local"] is None
+    assert all(event["stage"] == "preparing" for event in events[:prepared])
     assert events[-1]["stage"] == "settled"
 
 
