@@ -62,6 +62,10 @@ from judgmentllm.execution.batch_rubric_schedule import (
     require_canonical_rubric_run_directory,
     write_batch_rubric_schedule,
 )
+from judgmentllm.execution.batch_terminal_outcomes import (
+    BatchTerminalOutcomesV1,
+    write_batch_terminal_outcomes,
+)
 from judgmentllm.execution.native_batch import (
     BatchSession,
     BudgetExhausted,
@@ -855,6 +859,47 @@ def get_batch_result_cut(
             crosswalk_store=Path(crosswalk_store)
             if crosswalk_store is not None
             else None,
+        )
+
+
+def export_batch_terminal_outcomes(
+    run_id: str,
+    *,
+    store: str | Path,
+    bundle_id: str,
+    source_manifest_sha256: str,
+    audit_manifest_sha256: str,
+    destination: str | Path,
+) -> BatchTerminalOutcomesV1:
+    """Export screened original-member diagnostics from a pinned Batch cut."""
+    with _errors():
+        for label, value in (
+            ("bundle ID", bundle_id),
+            ("preparation seal", source_manifest_sha256),
+            ("audit manifest identity", audit_manifest_sha256),
+        ):
+            _require_sha256(value, label)
+        root = Path(store).resolve()
+        output = Path(destination).resolve()
+        if (
+            not output.is_dir()
+            or output.is_relative_to(root)
+            or root.is_relative_to(output)
+        ):
+            raise LifecycleError(
+                "validation",
+                "Batch terminal outcomes require an existing directory separate from the store",
+            )
+        scratch = _batch_verification_scratch(root)
+    with _errors(run_id, root):
+        return write_batch_terminal_outcomes(
+            run_id,
+            root,
+            bundle_id=bundle_id,
+            audit_manifest_sha256=audit_manifest_sha256,
+            source_manifest_sha256=source_manifest_sha256,
+            destination=output,
+            scratch_directory=scratch,
         )
 
 

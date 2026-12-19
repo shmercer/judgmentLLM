@@ -1453,6 +1453,25 @@ attempts and the original presentation. The named original audit can
 still be opened using its original bundle ID.
 [Installed retry command](cli-spec.md#retry-eligible-anthropic-messages-batch-expirations)
 
+### Join screened original Batch terminal outcomes
+
+Call [`batch terminal-outcomes`](cli-spec.md#export-original-batch-terminal-outcomes)
+with the same run, original seal, bundle ID and named manifest SHA-256 as the
+saved audit. Supply an existing destination outside the execution store.
+Check the successful command result, the saved cut identity, and
+`data$terminal_outcomes_version`. Verify the bytes at
+`artifacts$terminal_outcomes` against `data$file$byte_length` and
+`data$file$sha256` before parsing JSONL. Use `tools::sha256sum()` where
+available or another SHA-256 file reader. Parse each line with
+`jsonlite::fromJSON(..., simplifyVector = FALSE)` and check `data$row_count`.
+An empty file has a row count of zero.
+
+Join by character request and attempt IDs. Keep provider fields nullable.
+Provider codes are strings for OpenAI and Anthropic and integers for Gemini
+Developer. Present `judgmentllm_diagnostic` as a local label alongside the
+provider's structured code. Use the schedule or crosswalk for planned
+unresolved members and the retry inspector for eligibility.
+
 ## Reopen a settled direct rubric Batch audit from R
 
 For ordinary OpenAI Responses or Anthropic Messages rubric Batch, pass

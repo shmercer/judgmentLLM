@@ -1,5 +1,8 @@
 # Native Decisions lifecycle, PR B
 
+The current study execution, interruption, verified delivery and retry contracts
+are documented in [Saved Decisions runs](decisions-study-execution.md).
+
 ## PR C production Decisions addition
 
 [Native OpenAI Decisions](openai-decisions.md) now uses the ordinary V4 installed

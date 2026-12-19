@@ -276,6 +276,39 @@ successful cut verification. Two cuts may share the same crosswalk bytes
 and source seal while having different audit identities and result watermarks.
 A zero-result audit can prove an empty cut, including its prepared membership.
 
+## Original Batch terminal outcomes v1
+
+The [terminal outcomes command](cli-spec.md#export-original-batch-terminal-outcomes)
+returns `terminal_outcomes_version: 1`, `provider`, `bundle_id`,
+`audit_manifest_sha256`, `cut`, `row_schema: "batch-terminal-outcome-v1"`,
+`row_count` and a content-addressed `file` descriptor in `data`. The descriptor
+commits the SHA-256 and exact byte length of the JSONL named by
+`artifacts.terminal_outcomes`. The export allows up to 1,000,000 records,
+512 MiB total, and 4,096 bytes per record including the newline. A bound
+failure returns an error before publication. A verified empty result
+publishes a zero-byte file with zero rows.
+
+Join each record by the envelope's run ID and its `request_uid`, `attempt_id`,
+or audit `member_key`. Only attributable provider failures and confirmed
+cancellations for original attempts can produce a row. Pending, missing,
+withheld, and successful members and follow-up attempts have no row.
+
+| Field | Evidence |
+| --- | --- |
+| `outcome` | JudgmentLLM's label `provider_error`, `expired`, or `cancelled`. |
+| `provider_code` | OpenAI Responses `batch_expired` or `invalid_json_line` from an owned original category commitment. Anthropic Messages `api_error` or `invalid_request_error` from the exact bound category. Gemini Developer uses the integer RPC code in the screened result index. |
+| `provider_reason` | The Anthropic outer result token `errored`, `expired`, or `canceled` from the committed receipt. |
+| `provider_message` | Null. These original evidence paths retain no verified message for this public projection. |
+| `judgmentllm_diagnostic` | Fixed JudgmentLLM label `INTERNAL (13)` or `UNAVAILABLE (14)` derived from the verified Gemini RPC code. Null for other codes and providers. |
+
+Gemini Developer binds the result index to the pinned audit controls, exact
+terminal status bytes, accepted job, generated File and member receipt.
+Absent and unsupported categories stay null. A source or member conflict can
+withhold diagnostics when reopening the cut. A disputed private failure
+category can leave the retained terminal row available with a null code.
+Receipt and audit schemas, result companions, and named cut identities keep
+their existing versions. Eligibility uses the separate retry inspectors.
+
 ## Verified original rubric Batch schedule
 
 `batch rubric-schedule --json` uses CLI envelope version 1. The envelope

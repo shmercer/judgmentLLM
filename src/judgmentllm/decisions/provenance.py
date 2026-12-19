@@ -662,11 +662,17 @@ def physical_rows(
             else None
         )
         known = evidence is not None or fact is not None or ack is not None
+        locally_untouched = (
+            submission is not None
+            and repository.has_local_interruption(
+                run_id, submission.submission_id, state=submission.state
+            )
+        )
         invocation = (
             "known"
             if known
             else "unknown"
-            if submission and submission.state != "prepared"
+            if submission and submission.state != "prepared" and not locally_untouched
             else "not_started"
         )
         if evidence is not None and (
@@ -780,7 +786,8 @@ def decisions_status(
     totals = _Totals()
     artifacts = ArtifactStore(repository.run_directory(manifest.run_id), create=False)
     rows = repository.connection.execute(
-        "SELECT a.attempt_id,a.request_uid,a.payload_sha256,s.submission_id,s.state,s.certainty,"
+        "SELECT a.attempt_id,a.request_uid,a.payload_sha256,"
+        "s.submission_id,s.state,s.certainty,"
         "o.observation_id,e.receipt_sha256,u.usage_json,u.usage_sha256 "
         "FROM attempts a LEFT JOIN submissions s ON s.run_id=a.run_id AND s.attempt_id=a.attempt_id "
         "LEFT JOIN observations o ON o.run_id=s.run_id AND o.submission_id=s.submission_id "
@@ -858,10 +865,17 @@ def decisions_status(
                 )
                 raise IntegrityError(f"{provider} rejection lacks its evidence receipt")
             totals.record_rejection(evidence.rejection)
+        locally_untouched = row[
+            "submission_id"
+        ] is not None and repository.has_local_interruption(
+            manifest.run_id, row["submission_id"], state=row["state"]
+        )
         totals.record(
             usage,
             known=known,
-            unknown=not known and row["state"] not in (None, "prepared"),
+            unknown=not known
+            and not locally_untouched
+            and row["state"] not in (None, "prepared"),
             observed=row["observation_id"] is not None,
         )
     detail = totals.detail(manifest)
@@ -1450,6 +1464,7 @@ def export_decisions_provenance(
     max_companion_bytes: int | None = None,
     decisions_manifest_max_bytes: int | None = None,
     fault: Callable[[str], None] | None = None,
+    inspect_snapshot: Callable[[Repository], None] | None = None,
     verify_initial_membership: Callable[
         [Iterator[DecisionsCommitmentV1], ArtifactIdentity, ArtifactIdentity], None
     ]
@@ -1510,6 +1525,8 @@ def export_decisions_provenance(
         repository.connection.execute("BEGIN")
         try:
             cut = _decisions_cut(repository, run_id, version)
+            if inspect_snapshot is not None:
+                inspect_snapshot(repository)
             bundle_id = cut.bundle_id
             existing = None
             if artifacts.reference_path(_reference(bundle_id)).exists():

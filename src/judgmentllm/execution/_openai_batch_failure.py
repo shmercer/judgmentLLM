@@ -405,28 +405,43 @@ def inspect_member_failure_category(
         root, preserve_files=True, scratch_directory=scratch_directory
     ) as repository:
         repository.connection.execute("BEGIN")
-        category = read_member_failure_category(
-            repository, receipt, through_event=report.manifest.cut.event_high_water_mark
-        )
-        if category is None:
-            return None
-        source = latest(
+        return verified_member_failure_category(
             repository,
-            run_id,
-            "cursor",
-            "openai-admission:" + receipt.source_id,
-            OpenAIBatchAdmissionV1,
-            require_retained=True,
-            bounded_reads=True,
+            receipt,
+            report.manifest.cut.source_manifest_sha256,
+            through_event=report.manifest.cut.event_high_water_mark,
         )
-        if (
-            source is None
-            or (source.run_id, source.source_id) != (run_id, receipt.source_id)
-            or source.code == "source_conflict"
-            or not _verified_source(
-                repository, receipt, report.manifest.cut.source_manifest_sha256
-            )
-            or not _position_matches(repository, receipt)
-        ):
-            return None
-        return category
+
+
+def verified_member_failure_category(
+    repository: Repository,
+    receipt: BatchMemberReceiptV1,
+    manifest_sha256: str,
+    *,
+    through_event: int,
+) -> OpenAIBatchFailureCategory | None:
+    """Recheck a named original observation against its source and current disputes."""
+    run_id = receipt.identity.run_id
+    category = read_member_failure_category(
+        repository, receipt, through_event=through_event
+    )
+    if category is None:
+        return None
+    source = latest(
+        repository,
+        run_id,
+        "cursor",
+        "openai-admission:" + receipt.source_id,
+        OpenAIBatchAdmissionV1,
+        require_retained=True,
+        bounded_reads=True,
+    )
+    if (
+        source is None
+        or (source.run_id, source.source_id) != (run_id, receipt.source_id)
+        or source.code == "source_conflict"
+        or not _verified_source(repository, receipt, manifest_sha256)
+        or not _position_matches(repository, receipt)
+    ):
+        return None
+    return category

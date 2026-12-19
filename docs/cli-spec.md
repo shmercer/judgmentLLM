@@ -560,6 +560,26 @@ evidence in the original store. It can reopen an earlier cut after collection
 has advanced or the original config and inputs have been removed.
 The Python entry point is `export_batch_rubric_schedule`.
 
+## Export original Batch terminal outcomes
+
+```console
+judgmentllm batch terminal-outcomes --run RUN --store STORE \
+  --source-manifest-sha256 PREPARATION_SHA256 --bundle-id BUNDLE_ID \
+  --audit-manifest-sha256 AUDIT_SHA256 --destination DIRECTORY --json
+```
+
+Use the original preparation seal and the exact bundle ID and manifest digest
+of a published V2 OpenAI Responses, V3 Anthropic Messages, or V5 Gemini
+Developer audit. Supply an existing destination directory separate from the
+execution store. The command verifies the named cut in one read-only registry
+snapshot and streams the diagnostics into a bounded JSONL object. It publishes
+the content-addressed file after verification completes. The result envelope
+identifies the output at `artifacts.terminal_outcomes`. The Python entry point
+is `export_batch_terminal_outcomes`.
+
+See the [terminal outcome contract](data-contracts.md#original-batch-terminal-outcomes-v1)
+for the descriptor, limits and row fields.
+
 ## Verify a comparative Batch result cut
 
 ```console

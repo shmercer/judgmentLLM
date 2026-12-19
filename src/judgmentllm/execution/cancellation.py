@@ -28,9 +28,24 @@ def cancel_owned(
             submission = repository.get_submission_for_attempt(
                 run_id, attempt.attempt_id
             )
-            if current.state in {"prepared", "claimed"}:
+            interrupted = False
+            if current.state == "submitting" and submission is not None:
+                interrupted = repository.has_local_interruption(
+                    run_id, submission.submission_id
+                )
+                if interrupted:
+                    repository.transition(
+                        "submission",
+                        run_id,
+                        submission.submission_id,
+                        "confirmed_not_submitted",
+                    )
+            if current.state in {"prepared", "claimed"} or interrupted:
                 repository.transition(
-                    "attempt", run_id, attempt.attempt_id, "cancelled"
+                    "attempt",
+                    run_id,
+                    attempt.attempt_id,
+                    "not_submitted" if interrupted else "cancelled",
                 )
                 for task_id in repository.attempt_task_ids(run_id, attempt.attempt_id):
                     if repository.get_task(run_id, task_id).state in {

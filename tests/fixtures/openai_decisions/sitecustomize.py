@@ -3,9 +3,12 @@
 import asyncio
 import json
 import os
+import signal
 import socket
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -171,6 +174,20 @@ def mock_transport(**_kwargs: Any) -> httpx2.MockTransport:
 httpx2.AsyncHTTPTransport = mock_transport  # type: ignore[assignment]
 _original_checkpoint = ExecutionSession.checkpoint
 _seen_checkpoints = 0
+INTERRUPT_CHECKPOINT = os.environ.get("DECISIONS_FIXTURE_INTERRUPT")
+workers_cancelled = Event()
+
+if INTERRUPT_CHECKPOINT:
+    task_group_abort = "_abort"
+    abort_task_group: Callable[[asyncio.TaskGroup], None] = getattr(
+        asyncio.TaskGroup, task_group_abort
+    )
+
+    def observe_abort(group: asyncio.TaskGroup) -> None:
+        abort_task_group(group)
+        workers_cancelled.set()
+
+    setattr(asyncio.TaskGroup, task_group_abort, observe_abort)
 
 
 def detect_task_scan(statement: str) -> None:
@@ -188,6 +205,10 @@ def checkpoint(self: ExecutionSession, stage: str, *args: Any) -> None:
         ):
             os._exit(79)
     _original_checkpoint(self, stage, *args)
+    if stage == INTERRUPT_CHECKPOINT:
+        os.kill(os.getpid(), signal.SIGINT)
+        if not workers_cancelled.wait(15):
+            raise RuntimeError("executor did not stop the provider workers")
     if (
         ROTATE_CREDENTIAL_TO
         and stage == "after_submitting"
