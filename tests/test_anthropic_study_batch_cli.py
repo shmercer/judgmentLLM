@@ -34,6 +34,7 @@ def cli(
     fault: str = "",
     code: int = 0,
     progress: list[BatchProgressEventV1] | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
     python = Path(wheel or sys.executable)
@@ -76,7 +77,7 @@ def cli(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=3600 if resource_case else 60,
+        timeout=timeout if timeout is not None else (3600 if resource_case else 60),
     )
     assert not (root / "forbidden-io").exists()
     for marker in (

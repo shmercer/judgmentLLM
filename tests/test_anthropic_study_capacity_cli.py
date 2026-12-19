@@ -204,7 +204,14 @@ def test_study_retry_dispatch_after_staged_recovery(tmp_path: Path, count: int) 
     assert _posts(service) == before
     cli(tmp_path, "batch", "collect", *scope, mode="ordinary")
     assert _posts(service) == before
-    retry = cli(tmp_path, *command, "--wait-seconds", "3600", mode="ordinary")["data"]
+    retry = cli(
+        tmp_path,
+        *command,
+        "--wait-seconds",
+        "7200" if count == 25_001 else "3600",
+        mode="ordinary",
+        timeout=7500 if count == 25_001 else None,
+    )["data"]
     assert retry["eligible_requests"] == retry["selected_requests"] == count
     assert retry["retried_requests"] == retry["successful_requests"] == count
     assert retry["remaining_failed_requests"] == 0

@@ -2524,10 +2524,14 @@ async def _retry_anthropic_batch_pass(
                     "partial_completion",
                     "Anthropic Batch retry ended before attempt registration",
                 )
+            # Result keys are indexed by task before attempt. Use the attempt's
+            # sealed task membership to avoid scanning the run for each attempt.
             successes = repository.connection.execute(
-                "SELECT count(DISTINCT a.attempt_id) FROM attempts a WHERE a.run_id=? AND a.authorization_id=? "
-                "AND a.state='normalized' AND NOT EXISTS (SELECT 1 FROM results r "
-                "WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id AND r.status<>'complete')",
+                "SELECT count(*) FROM attempts a WHERE a.run_id=? AND a.authorization_id=? "
+                "AND a.state='normalized' AND NOT EXISTS ("
+                "SELECT 1 FROM attempt_tasks t CROSS JOIN results r "
+                "ON r.run_id=t.run_id AND r.task_id=t.task_id AND r.attempt_id=t.attempt_id "
+                "WHERE t.run_id=a.run_id AND t.attempt_id=a.attempt_id AND r.status<>'complete')",
                 (identifier, retry_id),
             ).fetchone()[0]
             retried = repository.connection.execute(
