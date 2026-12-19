@@ -126,7 +126,7 @@ def test_configured_rubric_schedule_reopens_original_plan(
             tmp_path,
             *args,
             *selection,
-            fixture=remote,
+            fixture=remote or args[:2] == ("batch", "prepare"),
             configured=remote,
             credential=("GEMINI_API_KEY", CONFIGURED_KEY) if remote else None,
             expected=expected,
