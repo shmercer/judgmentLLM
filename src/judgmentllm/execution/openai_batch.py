@@ -1471,7 +1471,9 @@ class OpenAIBatchSession(BatchSession):
                     self.repository, self.run_id, ready.status_sha256
                 )
             )
-        artifact = self.repository.get_artifact(self.run_id, ready.status_sha256)
+        artifact = self.repository.get_registered_artifact(
+            self.run_id, ready.status_sha256
+        )
         return OpenAIBatchStatusV1.model_validate_json(self.store.read(artifact))
 
     def verify_role(
