@@ -41,6 +41,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV20,
 )
 from judgmentllm.prepared_preview import (
+    PreparedRequestEntry,
     preview_prepared_request,
     private_preview_content,
 )
@@ -1634,6 +1635,66 @@ def test_openai_batch_preview_reports_token_estimates_that_straddle_floor(
     assert second_marker.warnings == ("near_minimum", "disagreement")
     assert second_marker.estimated_tokens == 1023
     assert second_marker.wire_block_estimated_tokens == 1024
+
+
+def test_explicit_batch_preview_bounds_logical_tasks_before_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _explicit_config(tmp_path, provider="openai")
+    data = json.loads(config.read_text(encoding="utf-8"))
+    traits = data["rubric"]["traits"]
+    traits.append({**traits[-1], "trait_id": "additional_trait"})
+    config.write_text(json.dumps(data), encoding="utf-8")
+    write_jsonl(
+        Path(data["input"]["path"]),
+        [
+            ResponseItem(item_id=f"{index:03}", text=f"Synthetic essay {index}.")
+            for index in range(60)
+        ],
+    )
+
+    def unexpected_render(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("An over-budget rubric plan reached rendering.")
+
+    monkeypatch.setattr(
+        "judgmentllm.prepared_preview.render_batch_request", unexpected_render
+    )
+    with pytest.raises(LifecycleError, match="768 rubric tasks") as error:
+        preview_prepared_request(config, item_id="000")
+    assert error.value.category == "validation"
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_explicit_batch_preview_bounds_repeated_ids_without_dumping_whole_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capture: str
+) -> None:
+    config = _explicit_config(tmp_path, provider="openai")
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["capture"] = capture
+    config.write_text(json.dumps(data), encoding="utf-8")
+    item_id = "😀" * 150_000
+    write_jsonl(
+        Path(data["input"]["path"]),
+        [ResponseItem(item_id=item_id, text="Synthetic essay.")],
+    )
+
+    model_dump = PreparedRequestEntry.model_dump
+
+    def only_bounded_metadata(
+        entry: PreparedRequestEntry, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        assert capture == "full", "minimal capture built a report entry"
+        assert {"tasks", "prompt_text", "payload_text"} <= kwargs.get("exclude", set())
+        return model_dump(entry, *args, **kwargs)
+
+    monkeypatch.setattr(PreparedRequestEntry, "model_dump", only_bounded_metadata)
+    if capture == "full":
+        with pytest.raises(LifecycleError, match="report read and output budget"):
+            preview_prepared_request(config, item_id=item_id)
+    else:
+        preview = preview_prepared_request(config, item_id=item_id)
+        assert preview.availability == "minimal_capture"
+        assert preview.requests == () and preview.preparation_run_id is None
 
 
 def _explicit_choice_config(directory: Path, provider: str) -> Path:

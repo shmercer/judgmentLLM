@@ -402,6 +402,7 @@ _REPORT_LIMIT = (
     "exceeds the budget, use a smaller request group or input."
 )
 _BATCH_LIMIT = "Prepared preview exceeds the 16 MiB Batch artifact budget."
+_BATCH_RUBRIC_LIMIT = "Prepared preview allows up to 64 requests and 768 rubric tasks."
 
 
 def _read_source(path: Path, limit: int, sources: dict[Path, FileSignature]) -> bytes:
@@ -493,6 +494,14 @@ def _validate_batch_templates(
         )
 
 
+def _rubric_response_limit(spec: RunSpecV3, plan: RunPlan, max_members: int) -> int:
+    assert spec.rubric is not None
+    return min(
+        min(64, max_members) // len(plan.trait_groups),
+        768 // len(spec.rubric.traits),
+    )
+
+
 def _openai_batch_preview(
     spec: RunSpecV3,
     source_bytes: int,
@@ -524,17 +533,12 @@ def _openai_batch_preview(
     plan = plan_run(spec, capabilities=profile)
     _bound_batch_schemas(spec, plan.trait_groups)
     assert spec.rubric is not None
-    max_records = min(
-        min(64, context.limits.max_members) // len(plan.trait_groups),
-        768 // len(spec.rubric.traits),
-    )
+    max_records = _rubric_response_limit(spec, plan, context.limits.max_members)
     responses: dict[str, ResponseItem] = {}
     with BytesIO(_read_source(spec.input.path, source_bytes, sources)) as stream:
         for located in iter_records(stream, spec.input, kind="response"):
             if len(responses) >= max_records:
-                raise _PreviewLimitError(
-                    "Prepared preview allows up to 64 requests and 768 rubric tasks."
-                )
+                raise _PreviewLimitError(_BATCH_RUBRIC_LIMIT)
             record = located.record
             assert isinstance(record, ResponseItem)
             if private_preview_content(record.model_dump(mode="json")):
@@ -712,6 +716,35 @@ def _openai_batch_preview(
     return report.model_copy(update={"requests": tuple(entries)})
 
 
+def _charge_cache_report_entry(entry: PreparedRequestEntry, remaining: int) -> int:
+    assert entry.cache is not None and entry.prompt_text is not None
+    # Reserve space for the separately counted fields, task separators,
+    # and cohort warnings and counts added to the marker records later.
+    remaining -= 64 + 2 * len(entry.tasks) + 32 * len(entry.cache.prefixes)
+    encoder = json.JSONEncoder()
+    metadata = entry.model_dump(
+        mode="json", exclude={"tasks", "prompt_text", "payload_text"}
+    )
+    # Count each task independently so repeated item IDs never materialize
+    # as a single serialized tasks array before the budget check.
+    for part in chain(
+        encoder.iterencode(metadata),
+        chain.from_iterable(
+            encoder.iterencode(task.model_dump(mode="json")) for task in entry.tasks
+        ),
+    ):
+        remaining -= len(part)
+        if remaining < 0:
+            raise _PreviewLimitError(_REPORT_LIMIT)
+    # Account for escaping in small pieces of the two potentially large fields.
+    for value in (entry.prompt_text, entry.payload_text):
+        for start in range(0, len(value), 4096):
+            remaining -= len(encoder.encode(value[start : start + 4096])) - 2
+            if remaining < 0:
+                raise _PreviewLimitError(_REPORT_LIMIT)
+    return remaining
+
+
 def _explicit_batch_preview(
     spec: RunSpecV3,
     source_bytes: int,
@@ -754,8 +787,10 @@ def _explicit_batch_preview(
     profile = adapter.capabilities(spec)
     plan = plan_run(spec, capabilities=profile)
     _validate_batch_templates(spec, template, plan)
+    max_responses = None
     if spec.rubric is not None:
         _bound_batch_schemas(spec, plan.trait_groups)
+        max_responses = _rubric_response_limit(spec, plan, context.limits.max_members)
 
     def records(
         source: InputSpec, kind: Literal["response", "pair"]
@@ -773,6 +808,8 @@ def _explicit_batch_preview(
     responses: dict[str, ResponseItem] = {}
     for response in records(spec.input, "response"):
         assert isinstance(response, ResponseItem)
+        if max_responses is not None and len(responses) >= max_responses:
+            raise _PreviewLimitError(_BATCH_RUBRIC_LIMIT)
         if response.item_id in responses:
             raise ValueError("Duplicate response ID.")
         responses[response.item_id] = response
@@ -802,7 +839,11 @@ def _explicit_batch_preview(
     report_remaining = (
         _PREVIEW_BYTE_LIMIT - 1024 - len(json.dumps(report.model_dump(mode="json")))
     )
-    _, estimate = _estimator() if spec.provider == "openai" else (None, None)
+    _, estimate = (
+        _estimator()
+        if spec.provider == "openai" and spec.capture == "full"
+        else (None, None)
+    )
     preview_warnings: dict[WarningCode, PreparedCacheWarning] = {
         "unknown": "unknown_tokens",
         "short": "below_minimum",
@@ -814,6 +855,7 @@ def _explicit_batch_preview(
     position = 0
     seen: set[str] = set()
     selected: list[PreparedRequestEntry] = []
+    found_selection = False
     inputs = responses.values() if spec.pairs is None else records(spec.pairs, "pair")
     for record in inputs:
         pair = record if isinstance(record, PairTask) else None
@@ -867,6 +909,17 @@ def _explicit_batch_preview(
                 parse_json(payload)
             ):
                 raise _Withheld
+
+            matches = (
+                isinstance(record, ResponseItem)
+                and record.item_id == item_id
+                or pair is not None
+                and pair.pair_uid == pair_uid
+            ) and (trait_id is None or trait_id in request.trait_ids)
+            found_selection |= matches
+            if spec.capture == "minimal":
+                position += 1
+                continue
 
             wire_blocks: tuple[str, ...] = ()
             if (
@@ -922,12 +975,6 @@ def _explicit_batch_preview(
                         ),
                     )
                 )
-            matches = (
-                isinstance(record, ResponseItem)
-                and record.item_id == item_id
-                or pair is not None
-                and pair.pair_uid == pair_uid
-            ) and (trait_id is None or trait_id in request.trait_ids)
             if matches:
                 entry = _entry(
                     dependency,
@@ -971,20 +1018,15 @@ def _explicit_batch_preview(
                         "cache": cache,
                     }
                 )
-                # Reserve the final cohort warning and larger count for each marker.
-                report_remaining -= (
-                    16
-                    + 32 * len(marks)
-                    + len(json.dumps(selected_entry.model_dump(mode="json")))
+                report_remaining = _charge_cache_report_entry(
+                    selected_entry, report_remaining
                 )
-                if report_remaining < 0:
-                    raise _PreviewLimitError(_REPORT_LIMIT)
                 selected.append(selected_entry)
             position += 1
 
     for path, generation in sources.items():
         require_signature(path, generation)
-    if not selected:
+    if not found_selection:
         raise LifecycleError(
             "not_found", "Selection is absent from prepared membership."
         )

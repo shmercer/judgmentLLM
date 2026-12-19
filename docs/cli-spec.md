@@ -440,17 +440,19 @@ artifact bounds and supports no provider traffic.
 See [cache configuration and privacy](prompt-caching.md#exact-prepared-preview-and-privacy).
 
 Prepared inspection bounds the root document at 16 MiB and bounds YAML
-expansion. The OpenAI Batch preview limits the combined configuration, reference,
-template and response source files to 1 MiB, and the full local plan to
-64 physical requests and 768 logical rubric tasks. It also requires
+expansion. The OpenAI Batch and explicit Anthropic Batch previews limit the
+combined configuration, reference, template and input files to 1 MiB, and the
+full local plan to 64 physical requests and 768 logical rubric tasks. They
+also require
 `prompt.limits.max_output_bytes` of at most 16 MiB and a conservative
-1 MiB pre-serialization bound for each neutral schema. Preparation stops before
-rendering if those limits fail. A 16 MiB cumulative budget for prompts, bodies
+1 MiB pre-serialization bound for each neutral rubric schema. Preparation
+checks the rubric plan and schema limits before rendering. A 16 MiB cumulative budget for prompts, bodies
 and framed rows bounds rendering and encoding as the remaining allowance
-shrinks. The preview hashes the framing and body without assembling a row.
-The 16 MiB report budget also bounds selected-body compilation, including
-allowance for displaying the prompt and repeated task identifiers. The source and
-preparation limits apply to the whole run even when selecting one trait.
+shrinks. The OpenAI cache-OFF view hashes the framing and body without
+assembling a row and budgets for selected-body compilation before encoding.
+The explicit-cache view uses the native compiler and checks the resulting row
+size against the artifact budget. Both enforce a 16 MiB report budget. The
+source and preparation limits apply to the whole run even when selecting one trait.
 Over-budget inputs return `validation` with exit 2. Use a smaller review
 configuration or source file for whole-run limits and `--trait` to narrow a
 report selection.
