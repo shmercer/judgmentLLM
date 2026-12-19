@@ -751,6 +751,49 @@ def _gemini_study_cursor_model(entity: str, tag: object) -> type[EvidenceModel]:
     )
 
 
+def _verify_study_developer_terminal_file(
+    proof: GeminiStudyMediaV1, create_raw: bytes, status_raw: bytes
+) -> None:
+    binding = proof.binding
+    create = GeminiStudyBatchCreateReceiptV1.model_validate_json(create_raw)
+    status = GeminiStudyBatchJobV1.model_validate_json(status_raw)
+    if (
+        bytes_digest(status_raw) != binding.status_sha256
+        or create.outcome != "accepted"
+        or status.provider_state != "succeeded"
+        or (
+            status.submission_id,
+            status.remote_id,
+            status.model,
+            status.input_file,
+            status.member_count,
+        )
+        != (
+            create.instance_id,
+            create.remote_id,
+            create.model,
+            create.input.file,
+            create.member_count,
+        )
+        or (binding.submission_id, binding.name)
+        != (create.instance_id, status.output_file)
+        or binding.source_id
+        != semantic_digest(
+            "gemini-batch-study-source-v1",
+            [binding.create_sha256, binding.status_sha256, binding.size],
+        )
+        or (binding.size is not None and binding.size != proof.wire_bytes)
+        or (
+            proof.provider_sha256 is not None
+            and proof.provider_sha256 != proof.wire_sha256
+        )
+        or proof.index.row_count > create.member_count
+    ):
+        raise IntegrityError(
+            "Gemini Developer study File differs from its terminal Job evidence"
+        )
+
+
 def _study_member_source(
     repository: Repository,
     store: ArtifactStore,
@@ -759,6 +802,7 @@ def _study_member_source(
     submission: str,
     *,
     vertex: bool,
+    verify_developer_terminal: bool = False,
 ) -> tuple[str, dict[str, tuple[int, str, int | None]]]:
     def retained(kind: str, entity: str) -> bytes:
         return _gemini_fact_at(repository, store, run_id, through, kind, entity)
@@ -807,11 +851,14 @@ def _study_member_source(
         or proof.observed_members != proof.index.row_count
     ):
         raise IntegrityError("Gemini Developer study audit File differs from its index")
-    retained("status", submission)
-    if bytes_digest(retained("operation", submission)) != proof.binding.create_sha256:
+    status_raw = retained("status", submission)
+    create_raw = retained("operation", submission)
+    if bytes_digest(create_raw) != proof.binding.create_sha256:
         raise IntegrityError(
             "Gemini Developer study audit File differs from its Job receipt"
         )
+    if verify_developer_terminal:
+        _verify_study_developer_terminal_file(proof, create_raw, status_raw)
     for position, row, _ in iter_result_index(store, proof.index):
         if row.key in positions:
             raise IntegrityError(
