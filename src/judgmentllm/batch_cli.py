@@ -43,6 +43,7 @@ from judgmentllm.native_batch import (
     collect_batch,
     export_batch_crosswalk,
     export_batch_rubric_schedule,
+    export_batch_terminal_outcomes,
     get_batch_create_proof,
     get_batch_crosswalk,
     get_batch_result_cut,
@@ -419,6 +420,40 @@ def register_commands(app: typer.Typer) -> None:
                 reader_sha256=reader_sha256,
                 audit_manifest_sha256=audit_manifest_sha256,
                 crosswalk_store=crosswalk_store,
+            ),
+            inspect_on_error=False,
+        )
+
+    @group.command("terminal-outcomes")
+    def terminal_outcomes(
+        run: Annotated[str, typer.Option("--run")],
+        store: Annotated[Path, typer.Option("--store")],
+        bundle_id: Annotated[
+            str, typer.Option(help="ID of the published Batch audit.")
+        ],
+        source_manifest_sha256: Annotated[
+            str, typer.Option(help="Exact original preparation seal.")
+        ],
+        audit_manifest_sha256: Annotated[
+            str, typer.Option(help="Exact audit manifest SHA-256.")
+        ],
+        destination: Annotated[
+            Path,
+            typer.Option(
+                help="Write verified JSONL to an existing directory outside the store."
+            ),
+        ],
+        json_output: Annotated[bool, typer.Option("--json")] = False,
+    ) -> None:
+        """Export screened original-member terminal diagnostics from a pinned Batch cut."""
+        perform(
+            lambda: export_batch_terminal_outcomes(
+                run,
+                store=store,
+                bundle_id=bundle_id,
+                source_manifest_sha256=source_manifest_sha256,
+                audit_manifest_sha256=audit_manifest_sha256,
+                destination=destination,
             ),
             inspect_on_error=False,
         )

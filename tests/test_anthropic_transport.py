@@ -527,7 +527,9 @@ def test_required_token_policy_and_exact_native_artifacts_are_not_forgeable(
 ) -> None:
     from judgmentllm.anthropic_transport import (
         AnthropicRequestPolicyV1,
+        OutputCommitmentV5,
         build_anthropic_request_body,
+        project_anthropic_schema,
     )
 
     wire, _, _, _ = wire_for(tmp_path, policy="native", probe=True)
@@ -556,6 +558,24 @@ def test_required_token_policy_and_exact_native_artifacts_are_not_forgeable(
         with pytest.raises(ValueError):
             TransportCommitmentV3.model_validate(
                 dict(wire.transport_commitment) | changed
+            )
+
+    output = wire.output_commitment
+    other_contract = output.contract.model_copy(
+        update={"explanations": not output.contract.explanations}
+    )
+    other_scope = output.scope.model_copy(update={"model": "claude-sonnet-4-6-alt"})
+    for projection in (
+        project_anthropic_schema(other_contract, scope=output.scope),
+        project_anthropic_schema(output.contract, scope=other_scope),
+    ):
+        with pytest.raises(ValueError):
+            OutputCommitmentV5.model_validate(
+                dict(output)
+                | {
+                    "projection": projection,
+                    "sdk_config_fragment_text": projection.format_fragment_text,
+                }
             )
 
 

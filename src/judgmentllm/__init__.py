@@ -214,6 +214,10 @@ from judgmentllm.execution.batch_rubric_schedule import (  # noqa: E402
     BatchRubricScheduleV2,
     BatchRubricTaskV1,
 )
+from judgmentllm.execution.batch_terminal_outcomes import (  # noqa: E402
+    BatchTerminalOutcomesV1,
+    BatchTerminalOutcomeV1,
+)
 from judgmentllm.native_batch import (  # noqa: E402
     acancel_batch,
     acollect_batch,
@@ -227,6 +231,7 @@ from judgmentllm.native_batch import (  # noqa: E402
     export_batch_crosswalk,
     export_batch_provenance,
     export_batch_rubric_schedule,
+    export_batch_terminal_outcomes,
     get_batch_create_proof,
     get_batch_crosswalk,
     get_batch_result_cut,
@@ -272,6 +277,9 @@ __all__ += [
     "get_batch_create_proof",
     "get_batch_crosswalk",
     "get_batch_result_cut",
+    "export_batch_terminal_outcomes",
+    "BatchTerminalOutcomeV1",
+    "BatchTerminalOutcomesV1",
     "export_batch_crosswalk",
     "export_batch_rubric_schedule",
     "BatchRubricScheduleV1",
