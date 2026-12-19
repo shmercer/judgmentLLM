@@ -117,7 +117,10 @@ def source_disputed(
 
 
 def read_binding(
-    repository: Repository, receipt: AnthropicBatchMemberReceiptV1
+    repository: Repository,
+    receipt: AnthropicBatchMemberReceiptV1,
+    *,
+    through_event: int | None = None,
 ) -> MemberFailureBinding | None:
     """Read a first-observation binding, withholding absent or disputed evidence."""
     run_id = receipt.identity.run_id
@@ -143,7 +146,8 @@ def read_binding(
                 "AND b.receipt_sha256=? AND o.kind='provider_error' AND o.raw_sha256=? "
                 "AND recorded.kind='observation_recorded' AND recorded.event_seq<? AND recorded.owner_token=? "
                 "AND saved.kind='transition' AND saved.new_state='response_saved' "
-                "AND saved.event_seq>? AND saved.owner_token=? LIMIT 1",
+                "AND saved.event_seq>? AND saved.owner_token=? "
+                "AND (? IS NULL OR saved.event_seq<=?) LIMIT 1",
                 (
                     run_id,
                     receipt.identity.observation_id,
@@ -155,6 +159,8 @@ def read_binding(
                     owner,
                     event_seq,
                     owner,
+                    through_event,
+                    through_event,
                 ),
             ).fetchone()
             is not None

@@ -29,7 +29,7 @@ from judgmentllm.config import (
     validate_run_spec,
 )
 from judgmentllm.models import PairTask, ResponseItem
-from judgmentllm.native_schema import NativeProjectionScopeV1
+from judgmentllm.native_schema import NativeProjectionScopeV1, snapshot_source
 from judgmentllm.native_schema_v2 import (
     NativeSchemaProjectionV2,
     project_native_schema_v2,
@@ -549,7 +549,10 @@ class OutputCommitmentV5(_TransportModel):
             if self.sdk_config_fragment_text is not None:
                 raise ValueError("text output cannot contain native configuration")
         elif (
-            self.projection != project_anthropic_schema(self.contract, scope=self.scope)
+            # The nested projection already revalidates its full representation.
+            # Bind its inputs to this commitment without building a second projection.
+            self.projection.source != snapshot_source(self.contract)
+            or self.projection.scope != self.scope
             or self.projection.mechanism != self.selection.mechanism
             or self.sdk_config_fragment_text != self.projection.format_fragment_text
         ):
