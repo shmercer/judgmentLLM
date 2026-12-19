@@ -42,7 +42,7 @@ from judgmentllm.planning import PlannedRequest
 from judgmentllm.preparation import PreparedRun, open_prepared_run, prepare_run
 from judgmentllm.preparation.freezing import PreparationError
 from judgmentllm.production_transport import (
-    ExplicitCacheLayoutV1,
+    CachePrefixV1,
     PreparedRequestV4,
     TransportCommitmentV2,
     production_context,
@@ -1213,7 +1213,7 @@ def test_failed_changed_subset_leaves_no_new_intent(
 
     files = receipt_files()
     original_render = production_prompts._render_text_v3
-    original_layout = production_prompts._cache_layout
+    original_layout = production_prompts.cache_prefixes
     changed: list[str] = []
     layout_failures: list[str] = []
 
@@ -1233,7 +1233,7 @@ def test_failed_changed_subset_leaves_no_new_intent(
 
     def observe_layout(
         text: str, spans: list[_ProtectedSpan], selectors: tuple[CacheBreakpoint, ...]
-    ) -> ExplicitCacheLayoutV1:
+    ) -> tuple[CachePrefixV1, ...]:
         try:
             return original_layout(text, spans, selectors)
         except PromptError as error:
@@ -1260,7 +1260,7 @@ def test_failed_changed_subset_leaves_no_new_intent(
     ]
     with monkeypatch.context() as invalid:
         invalid.setattr(production_prompts, "_render_text_v3", misplaced)
-        invalid.setattr(production_prompts, "_cache_layout", observe_layout)
+        invalid.setattr(production_prompts, "cache_prefixes", observe_layout)
         _cli(retry, expected=2)
     assert changed == [failed.request_uid]
     assert layout_failures == [

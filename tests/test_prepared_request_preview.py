@@ -1572,13 +1572,16 @@ def test_explicit_batch_preview_matches_each_sealed_row(
         "preview",
     )
     with open_prepared_run("preview", store=store) as frozen:
-        assert frozen.manifest.cache_policy_version == 3
-        ((_, members),) = iter_verified_batch_shards(frozen.repository, frozen.manifest)
-        if isinstance(frozen.manifest, ExecutableRunManifestV13):
-            adapter = OpenAIBatchAdapter(frozen.manifest.batch_context)
+        manifest = frozen.manifest
+        assert isinstance(
+            manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+        )
+        assert manifest.cache_policy_version == 3
+        ((_, members),) = iter_verified_batch_shards(frozen.repository, manifest)
+        if isinstance(manifest, ExecutableRunManifestV13):
+            adapter = OpenAIBatchAdapter(manifest.batch_context)
         else:
-            assert isinstance(frozen.manifest, ExecutableRunManifestV14)
-            adapter = AnthropicBatchAdapter(frozen.manifest.batch_context)
+            adapter = AnthropicBatchAdapter(manifest.batch_context)
         for entry, member in zip(entries, members, strict=True):
             _, reopened = reconstruct(frozen, adapter, member)
             assert reopened.payload == entry["payload_text"].encode()
