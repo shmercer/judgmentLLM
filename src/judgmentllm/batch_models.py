@@ -419,6 +419,9 @@ class BatchRunStatusV1(EvidenceModel):
     original_audit: BatchOriginalAuditV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    anthropic_capacity: AnthropicStudyCapacityV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     openai_capacity: OpenAIStudyCapacityV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -844,8 +847,22 @@ class OpenAIBatchCollectionV1(EvidenceModel):
     codes: tuple[str, ...] = ()
 
 
+class AnthropicStudyCapacityV1(EvidenceModel):
+    max_requests: int = Field(gt=0)
+    max_input_bytes: int = Field(gt=0)
+    result_record_bytes: int = Field(gt=0)
+    max_result_source_bytes: int = Field(gt=0)
+    original_job_count: int = Field(gt=0)
+    accepted_original_jobs: int = Field(ge=0)
+    next_job_ordinal: int | None
+
+
 class AnthropicOrdinaryPartitionV1(EvidenceModel):
     """Sealed per-job targets for serial original Messages Batch waves."""
+
+    envelope_version: Literal[1, 2] = Field(
+        default=1, exclude_if=lambda value: value == 1
+    )
 
     max_requests: int = Field(gt=0)
     max_input_bytes: int = Field(gt=0)

@@ -222,8 +222,8 @@ def register_commands(app: typer.Typer) -> None:
             float | None,
             typer.Option(
                 help=(
-                    "Wait and advance a registered multi-job Responses or Messages retry, "
-                    "or a registered one-job Anthropic Messages retry with explicit request "
+                    "Register, wait and advance a study Messages retry, or wait on an eligible registered "
+                    "Responses or historical Messages retry, including a one-job Messages selection with explicit request "
                     "UIDs on an original wave seal above 4 MiB per job. Maximum 86400 seconds."
                 )
             ),
@@ -231,7 +231,7 @@ def register_commands(app: typer.Typer) -> None:
         progress_jsonl: Annotated[bool, typer.Option("--progress-jsonl")] = False,
         json_output: Annotated[bool, typer.Option("--json")] = False,
     ) -> None:
-        """Inspect or retry verified expirations in an ordinary Responses or Messages Batch."""
+        """Inspect or retry verified failures in an ordinary Responses or Messages Batch."""
 
         def selected_request_uids() -> list[str] | None:
             if not request_uid_file:
@@ -492,15 +492,13 @@ def register_commands(app: typer.Typer) -> None:
         max_job_requests: Annotated[
             int | None,
             typer.Option(
-                min=1, max=50_000, help="Native Batch requests per job target."
+                min=1, max=100_000, help="Physical requests per provider job target."
             ),
         ] = None,
         max_job_input_bytes: Annotated[
             int | None,
             typer.Option(
-                min=1,
-                max=200_000_000,
-                help="Native Batch encoded bytes per job target.",
+                min=1, max=256_000_000, help="Encoded bytes per provider job target."
             ),
         ] = None,
         queue_input_tokens: Annotated[

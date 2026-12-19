@@ -1194,6 +1194,8 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
             PRACTICAL_MAX_INPUT_BYTES,
             PRACTICAL_MAX_REQUESTS,
             PRACTICAL_MAX_RESULT_BYTES,
+            STUDY_MAX_INPUT_BYTES,
+            STUDY_MAX_REQUESTS,
             pilot_member_limit,
         )
 
@@ -1201,8 +1203,12 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
         if partition is not None:
             source_bytes = partition.max_result_source_bytes
             if (
-                self.capture != "full"
-                or not 1 <= self.batch_shard_count <= ORDINARY_MAX_JOBS
+                (self.capture != "full" and partition.envelope_version == 1)
+                or self.batch_shard_count < 1
+                or (
+                    partition.envelope_version == 1
+                    and self.batch_shard_count > ORDINARY_MAX_JOBS
+                )
                 or not self.batch_shard_count
                 <= self.batch_member_count
                 <= self.batch_shard_count * partition.max_requests
@@ -1211,7 +1217,15 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
                 raise ValueError(
                     "Anthropic Batch seal has incompatible original partitions"
                 )
-            if source_bytes is None:
+            if partition.envelope_version == 2:
+                if (
+                    partition.max_requests > STUDY_MAX_REQUESTS
+                    or partition.max_input_bytes > STUDY_MAX_INPUT_BYTES
+                    or source_bytes
+                    != partition.max_requests * ORDINARY_RESULT_RECORD_BYTES
+                ):
+                    raise ValueError("Anthropic Batch job exceeds its study envelope")
+            elif source_bytes is None:
                 if (
                     self.batch_shard_count < 2
                     or partition.max_input_bytes > ORDINARY_MAX_INPUT_BYTES

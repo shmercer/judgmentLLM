@@ -223,9 +223,9 @@ def test_anthropic_exact_wrapper_comma_and_occurrence_boundaries(
         plan.provider_limits.max_input_bytes,
     ) == (100_000, 256_000_000)
     assert plan.effective_limits == BatchJobSizeV1(
-        max_requests=27, max_input_bytes=100_000
+        max_requests=5_000, max_input_bytes=32 * 1024**2
     )
-    assert plan.route_limits.max_result_source_bytes == 1_769_472
+    assert plan.route_limits.max_result_source_bytes == 5_000 * 65_536
     assert plan.route_limits.max_result_record_bytes == 65_536
     assert plan.queue is not None
     assert (

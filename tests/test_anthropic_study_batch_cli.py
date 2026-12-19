@@ -34,6 +34,7 @@ def cli(
     fault: str = "",
     code: int = 0,
     progress: list[BatchProgressEventV1] | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     wheel = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
     python = Path(wheel or sys.executable)
@@ -58,6 +59,17 @@ def cli(
             if mode == "ordinary"
             else "synthetic-anthropic-replaced-key"
         )
+    resource_case = bool(os.environ.get("JUDGMENTLLM_TEST_ANTHROPIC_STUDY_RESOURCE"))
+    if resource_case and shutil.which("time"):
+        command = [
+            "/usr/bin/time",
+            "--append",
+            "--output",
+            str(root / "study-times.log"),
+            "--format",
+            f"{' '.join(args[:2])} elapsed_seconds=%e peak_rss_kib=%M",
+            *command,
+        ]
     result = subprocess.run(
         command,
         cwd=root,
@@ -65,7 +77,7 @@ def cli(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=timeout if timeout is not None else (3600 if resource_case else 60),
     )
     assert not (root / "forbidden-io").exists()
     for marker in (

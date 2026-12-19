@@ -88,6 +88,7 @@ from judgmentllm.preparation.batch import (
 from judgmentllm.preparation.manifest import ExecutableRunManifestV13
 from judgmentllm.preparation.session import PreparedRun, RequestDependency
 from judgmentllm.providers.batch_protocol import (
+    BatchCreateBody,
     BatchEvidenceWithheld,
     BatchSourceOverrun,
     BatchUpload,
@@ -555,9 +556,11 @@ class OpenAIBatchSession(BatchSession):
         self,
         shard: BatchShardV1,
         kind: str,
-        payload: bytes | BatchUpload,
+        payload: bytes | BatchUpload | BatchCreateBody,
         remote_id: str | None = None,
     ) -> BatchOperationReceiptV1 | None:
+        if isinstance(payload, BatchCreateBody):
+            raise IntegrityError("Responses Batch has no direct create body")
         retry_send = (
             self.retry_forward is not None
             and self.retry_forward[0] == shard.shard_id

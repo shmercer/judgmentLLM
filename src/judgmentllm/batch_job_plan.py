@@ -466,11 +466,13 @@ def _plan_batch_jobs(
         if (
             isinstance(manifest, ExecutableRunManifestV14)
             and manifest.ordinary_partition is not None
-            and route_input.max_input_bytes > preparation.max_input_bytes
         ):
-            preparation = preparation.model_copy(
-                update={"max_input_bytes": route_input.max_input_bytes}
-            )
+            if manifest.ordinary_partition.envelope_version == 2:
+                preparation = route_input
+            elif route_input.max_input_bytes > preparation.max_input_bytes:
+                preparation = preparation.model_copy(
+                    update={"max_input_bytes": route_input.max_input_bytes}
+                )
         if (
             isinstance(manifest, ExecutableRunManifestV13)
             and manifest.ordinary_partition is not None

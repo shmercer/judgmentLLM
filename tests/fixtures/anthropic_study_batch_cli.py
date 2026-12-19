@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 import judgmentllm
 from judgmentllm import _auth, _gemini_batch_keyring, native_batch
+from judgmentllm.anthropic_batch_transport import BATCH_PATH
 from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
     AnthropicOrdinaryPartitionV1,
@@ -237,7 +238,33 @@ async def ordinary_forward(request: httpx2.Request) -> httpx2.Response:
 
 def ordinary_transport(*, retries: int, trust_env: bool) -> httpx2.MockTransport:
     assert retries == 0 and not trust_env
-    return httpx2.MockTransport(ordinary_forward)
+    transport = httpx2.MockTransport(ordinary_forward)
+    if (
+        service.get("study_create_witnesses")
+        or fault == "interrupt_during_create_stream"
+    ):
+        original = transport.handle_async_request
+
+        async def handle(request: httpx2.Request) -> httpx2.Response:
+            if request.method == "POST" and request.url.path == BATCH_PATH:
+                assert request.headers.get_list("authorization") == [
+                    "Bearer synthetic-anthropic-carrier-alpha-key"
+                ]
+                assert not request.headers.get_list("anthropic-workspace-id")
+                if fault == "interrupt_during_create_stream":
+                    service.record("POST", request.url.path)
+                    stream = request.stream
+                    assert isinstance(stream, httpx2.AsyncByteStream)
+                    async for chunk in stream:
+                        assert 0 < len(chunk) < int(request.headers["content-length"])
+                        service.record("CREATE_BYTES", str(len(chunk)))
+                        os._exit(77)
+                    raise AssertionError("the create yielded no bytes")
+                return await service.streamed_create(request)
+            return await original(request)
+
+        stack.enter_context(patch.object(transport, "handle_async_request", handle))
+    return transport
 
 
 original_operation_receipt = AnthropicBatchSession.operation_receipt
@@ -300,6 +327,20 @@ with ExitStack() as stack:
         patch.object(_gemini_batch_keyring, "_bounded_gemini_bus", keyring_bus)
     )
     stack.enter_context(patch.object(AnthropicBatchSession, "checkpoint", interrupt))
+    if fault == "deadline_during_create_reconstruction":
+        reconstruct = anthropic_batch.reconstruct
+
+        def expire_during_reconstruction(*args: Any, **kwargs: Any) -> Any:
+            result = reconstruct(*args, **kwargs)
+            loop = asyncio.get_running_loop()
+            now = loop.time
+            stack.enter_context(patch.object(loop, "time", lambda: now() + 60))
+            service.record("DEADLINE", "sealed-body")
+            return result
+
+        stack.enter_context(
+            patch.object(anthropic_batch, "reconstruct", expire_during_reconstruction)
+        )
     if fault == "before_wave_finish":
 
         def interrupt_wave_finish(session: AnthropicBatchSession) -> None:
@@ -324,29 +365,36 @@ with ExitStack() as stack:
                 anthropic_batch, "ordinary_result_limits", reduced_result_limits
             )
         )
-    if arguments[:2] == ["batch", "prepare"] and (
-        target := service.get("original_wave_requests")
-    ):
-        from judgmentllm import anthropic_batch_transport
+    if arguments[:2] == ["batch", "prepare"] and not service.get("study_capacity"):
+        from judgmentllm import anthropic_batch_transport as transport
 
-        partition = anthropic_batch_transport.ordinary_partition
+        partition = transport.ordinary_partition
 
-        def smaller_jobs(spec: RunSpecification) -> AnthropicOrdinaryPartitionV1 | None:
-            result = partition(spec)
-            assert result is not None and 0 < target < result.max_requests
-            changes: dict[str, int | None] = {"max_requests": target}
-            if input_limit := service.get("original_wave_input_bytes"):
-                assert 0 < input_limit < result.max_input_bytes
-                changes["max_input_bytes"] = input_limit
-            if service.get("original_wave_legacy"):
-                changes.update(
-                    max_input_bytes=anthropic_batch_transport.ORDINARY_MAX_INPUT_BYTES,
-                    max_result_source_bytes=None,
-                )
-            return result.model_copy(update=changes)
+        def historical_jobs(
+            spec: RunSpecification,
+        ) -> AnthropicOrdinaryPartitionV1 | None:
+            # Existing fixtures exercise historical pilot and original-wave seals.
+            # Study capacity tests use the public default and CLI targets.
+            if spec.capture != "full" or partition(spec) is None:
+                return None
+            legacy = service.get("original_wave_legacy")
+            targets = AnthropicOrdinaryPartitionV1(
+                max_requests=service.get("original_wave_requests")
+                or transport.PRACTICAL_MAX_REQUESTS,
+                max_input_bytes=(
+                    transport.ORDINARY_MAX_INPUT_BYTES
+                    if legacy
+                    else service.get("original_wave_input_bytes")
+                    or transport.PRACTICAL_MAX_INPUT_BYTES
+                ),
+                max_result_source_bytes=None
+                if legacy
+                else transport.PRACTICAL_MAX_RESULT_BYTES,
+            )
+            return targets
 
         stack.enter_context(
-            patch.object(anthropic_batch_transport, "ordinary_partition", smaller_jobs)
+            patch.object(transport, "ordinary_partition", historical_jobs)
         )
     if fault == "historical_named_receipt":
         stack.enter_context(

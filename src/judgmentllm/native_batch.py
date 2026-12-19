@@ -23,6 +23,7 @@ from judgmentllm.batch_models import (
     OPENAI_ORDINARY_RESULT_RECORD_BYTES,
     AnthropicBatchContextV1,
     AnthropicBatchCreateProofV1,
+    AnthropicStudyCapacityV1,
     BatchControlOptionsV1,
     BatchDiagnosticV1,
     BatchMockOptions,
@@ -274,8 +275,8 @@ def prepare_batch(
     enable_remote: bool = False,
     gemini_expanded_result_file: bool = False,
     gemini_stream_result_file: bool = False,
-    job_size: BatchJobSizeV1 | None = None,
     openai_job_options: OpenAIJobOptionsV1 | None = None,
+    job_size: BatchJobSizeV1 | None = None,
     progress: BatchProgress | None = None,
 ) -> BatchRunStatusV1:
     """Freeze all members and shards offline, with optional advisory progress."""
@@ -287,8 +288,8 @@ def prepare_batch(
         enable_remote=enable_remote,
         gemini_expanded_result_file=gemini_expanded_result_file,
         gemini_stream_result_file=gemini_stream_result_file,
-        job_size=job_size,
         openai_job_options=openai_job_options,
+        job_size=job_size,
         progress=progress,
     )
 
@@ -303,8 +304,8 @@ def _prepare_batch(
     gemini_expanded_result_file: bool = False,
     gemini_stream_result_file: bool = False,
     job_targets: BatchJobSizeV1 | None = None,
-    job_size: BatchJobSizeV1 | None = None,
     openai_job_options: OpenAIJobOptionsV1 | None = None,
+    job_size: BatchJobSizeV1 | None = None,
     progress: BatchProgress | None = None,
     _legacy_gemini_fixture: bool = False,
 ) -> BatchRunStatusV1:
@@ -321,6 +322,7 @@ def _prepare_batch(
         if gemini_study_capacity is not None:
             enable_remote = True
         if job_size is not None:
+            job_size = BatchJobSizeV1.model_validate(job_size)
             if openai_job_options is not None or job_targets is not None:
                 raise ValueError("Use one Batch job size option")
             if spec.provider in ("gemini", "vertex"):
@@ -330,13 +332,6 @@ def _prepare_batch(
                     max_input_bytes=job_size.max_input_bytes,
                 )
                 enable_remote = True
-            elif spec.provider == "openai":
-                openai_job_options = OpenAIJobOptionsV1(
-                    max_requests=job_size.max_requests,
-                    max_input_bytes=job_size.max_input_bytes,
-                )
-            else:
-                raise ValueError("Job size overrides require OpenAI or Gemini Batch")
         if (
             spec.provider == "gemini"
             and isinstance(spec, RunSpecV3)
@@ -364,6 +359,15 @@ def _prepare_batch(
             raise ValueError("only Gemini Batch accepts execution preparation intent")
         openai = spec.provider == "openai" and spec.schema_version == 3
         partition_override = None
+        if job_size is not None and spec.provider not in ("gemini", "vertex"):
+            if openai:
+                openai_job_options = OpenAIJobOptionsV1.model_validate(
+                    job_size.model_dump()
+                )
+            elif spec.provider != "anthropic":
+                raise ValueError(
+                    "Job size options require ordinary OpenAI, Anthropic or Gemini Batch"
+                )
         if openai_job_options is not None and (not openai or job_targets is not None):
             raise ValueError(
                 "OpenAI job options require ordinary OpenAI Batch preparation"
@@ -454,6 +458,7 @@ def _prepare_batch(
             _batch_job_targets=job_targets,
             _ordinary_openai_batch=openai and job_targets is None,
             _ordinary_anthropic_batch=spec.provider == "anthropic",
+            _anthropic_job_targets=job_size if spec.provider == "anthropic" else None,
             _openai_partition_override=partition_override,
             _gemini_execution=enable_remote,
             _gemini_study_capacity=gemini_study_capacity,
@@ -505,9 +510,10 @@ def _study_retry_selection_limit(  # pyright: ignore[reportUnusedFunction]
             return 0
         raise
     if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)) or (
-        isinstance(manifest, ExecutableRunManifestV13)
+        isinstance(manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14))
         and manifest.ordinary_partition is not None
-        and manifest.ordinary_partition.envelope_version == 3
+        and manifest.ordinary_partition.envelope_version
+        == (3 if isinstance(manifest, ExecutableRunManifestV13) else 2)
     ):
         return manifest.batch_member_count
     return 0
@@ -943,6 +949,7 @@ def _batch_status(
             original = None
             openai_capacity = None
             gemini_capacity = None
+            anthropic_capacity = None
             if isinstance(manifest, ExecutableRunManifestV13):
                 if manifest.ordinary_partition is not None:
                     from judgmentllm.execution._openai_original_waves import (
@@ -1000,14 +1007,43 @@ def _batch_status(
 
                 collection = anthropic_collection_summary(repository, identifier)
                 if manifest.ordinary_partition is not None:
+                    from judgmentllm.anthropic_batch_transport import (
+                        ORDINARY_RESULT_RECORD_BYTES,
+                    )
+                    from judgmentllm.execution._anthropic_original_waves import (
+                        STUDY_STATUS_PAGE_SIZE,
+                        original_job_page,
+                    )
                     from judgmentllm.execution._anthropic_original_waves import (
                         original_jobs as anthropic_original_jobs,
                     )
 
                     assert run.manifest_sha256 is not None
-                    original = anthropic_original_jobs(
-                        repository, manifest, run.manifest_sha256
-                    )
+                    partition = manifest.ordinary_partition
+                    if partition.envelope_version == 2:
+                        assert partition.max_result_source_bytes is not None
+                        original, accepted = original_job_page(
+                            repository,
+                            manifest,
+                            run.manifest_sha256,
+                            original_job_offset,
+                        )
+                        next_offset = original_job_offset + STUDY_STATUS_PAGE_SIZE
+                        anthropic_capacity = AnthropicStudyCapacityV1(
+                            max_requests=partition.max_requests,
+                            max_input_bytes=partition.max_input_bytes,
+                            result_record_bytes=ORDINARY_RESULT_RECORD_BYTES,
+                            max_result_source_bytes=partition.max_result_source_bytes,
+                            original_job_count=manifest.batch_shard_count,
+                            accepted_original_jobs=accepted,
+                            next_job_ordinal=next_offset
+                            if next_offset < manifest.batch_shard_count
+                            else None,
+                        )
+                    else:
+                        original = anthropic_original_jobs(
+                            repository, manifest, run.manifest_sha256
+                        )
             if isinstance(manifest, ExecutableRunManifestV16):
                 from judgmentllm.execution.gemini_batch import collection_summary
 
@@ -1057,6 +1093,7 @@ def _batch_status(
                 original_job_offset
                 and openai_capacity is None
                 and gemini_capacity is None
+                and anthropic_capacity is None
             ):
                 raise ValueError(
                     "Original job offset requires a nonnegative study Batch offset"
@@ -1069,6 +1106,7 @@ def _batch_status(
             original_jobs=original,
             openai_capacity=openai_capacity,
             gemini_capacity=gemini_capacity,
+            anthropic_capacity=anthropic_capacity,
             run_id=identifier,
             run_status=run.state,
             source_manifest_sha256=run.manifest_sha256,
@@ -1429,6 +1467,14 @@ async def _control(
                 "Advancing waves requires an ordinary Batch wave run",
             )
         if anthropic_wave is not None:
+            partition = anthropic_wave.ordinary_partition
+            assert partition is not None
+            if (
+                partition.envelope_version == 2
+                and scheduled is not None
+                and "deadline_seconds" not in budget.options.model_fields_set
+            ):
+                budget.deadline = scheduled.deadline
             from judgmentllm.execution._anthropic_original_waves import (
                 control_original_waves as control_messages_waves,
             )
@@ -2680,7 +2726,8 @@ async def _wait_for_batch(
         advance_waves=advance_waves,
         original_only=kwargs.get("original_only", False),
         study_seconds_remaining=study_seconds_remaining,
-        long_pass=long_gemini_pass,
+        long_pass=long_gemini_pass
+        or _allows_anthropic_study_pass(run_id, kwargs.get("store"), options),
     )
 
 
@@ -2693,6 +2740,29 @@ def _batch_wait_pending(status: BatchRunStatusV1, scheduled: CollectWaitPass) ->
             status.collection is None
             or "collection_budget_unfit" not in status.collection.codes
         )
+    )
+
+
+def _allows_anthropic_study_pass(
+    run_id: str | Path,
+    store: str | Path | None,
+    options: BatchControlOptionsV1 | None,
+) -> bool:
+    if options is None or options.deadline_seconds <= 30:
+        return False
+    try:
+        with _errors():
+            identifier, root = resolve_run_for_inspection(run_id, store)
+            with ReadOnlyRepository(root) as repository:
+                manifest = _load_manifest(repository, identifier, unsealed=False)
+    except LifecycleError as error:
+        if error.category == "not_found":
+            return False
+        raise
+    return (
+        isinstance(manifest, ExecutableRunManifestV14)
+        and manifest.ordinary_partition is not None
+        and manifest.ordinary_partition.envelope_version == 2
     )
 
 
@@ -2894,7 +2964,12 @@ async def aretry_anthropic_batch(
     if wait_seconds is None:
         return await retry_pass(None, options or BatchControlOptionsV1())
     return await _schedule_batch_wait(
-        retry_pass, wait_seconds, entered=entered, options=options, advance_retry=True
+        retry_pass,
+        wait_seconds,
+        entered=entered,
+        options=options,
+        advance_retry=True,
+        long_pass=_allows_anthropic_study_pass(run_id, store, options),
     )
 
 
@@ -2950,6 +3025,12 @@ async def _retry_anthropic_batch_pass(
         budget = InvocationBudget(options, waiting=scheduled is not None)
         if scheduled is not None:
             budget.schedule_pass(scheduled)
+            if (
+                manifest.ordinary_partition is not None
+                and manifest.ordinary_partition.envelope_version == 2
+                and "deadline_seconds" not in options.model_fields_set
+            ):
+                budget.deadline = scheduled.deadline
         spec = _checked_spec(spec) if spec is not None else None
         if manifest.ordinary_partition is not None:
             result = await control_original_waves(
@@ -2993,10 +3074,14 @@ async def _retry_anthropic_batch_pass(
                     "partial_completion",
                     "Anthropic Batch retry ended before attempt registration",
                 )
+            # Result keys are indexed by task before attempt. Use the attempt's
+            # sealed task membership to avoid scanning the run for each attempt.
             successes = repository.connection.execute(
-                "SELECT count(DISTINCT a.attempt_id) FROM attempts a WHERE a.run_id=? AND a.authorization_id=? "
-                "AND a.state='normalized' AND NOT EXISTS (SELECT 1 FROM results r "
-                "WHERE r.run_id=a.run_id AND r.attempt_id=a.attempt_id AND r.status<>'complete')",
+                "SELECT count(*) FROM attempts a WHERE a.run_id=? AND a.authorization_id=? "
+                "AND a.state='normalized' AND NOT EXISTS ("
+                "SELECT 1 FROM attempt_tasks t CROSS JOIN results r "
+                "ON r.run_id=t.run_id AND r.task_id=t.task_id AND r.attempt_id=t.attempt_id "
+                "WHERE t.run_id=a.run_id AND t.attempt_id=a.attempt_id AND r.status<>'complete')",
                 (identifier, retry_id),
             ).fetchone()[0]
             retried = repository.connection.execute(

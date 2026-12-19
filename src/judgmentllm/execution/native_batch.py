@@ -81,8 +81,10 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.session import PreparedRun, RequestDependency
 from judgmentllm.providers.batch_protocol import (
     BatchAdapter,
+    BatchCreateBody,
     BatchEvidenceWithheld,
     BatchUpload,
+    DirectCreateBatchAdapter,
     FileUploadBatchAdapter,
     NativeBatchAdapter,
     result_index_scope,
@@ -830,7 +832,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         self,
         shard: BatchShardV1,
         kind: str,
-        payload: bytes | BatchUpload,
+        payload: bytes | BatchUpload | BatchCreateBody,
         remote_id: str | None = None,
     ) -> BatchOperationReceiptV1 | None:
         if (self.block_mutations and kind != "cancel") or (
@@ -868,12 +870,20 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                 bytes_digest(canonical_bytes(receipt)),
                 prior.sequence + 1,
             )
-        if isinstance(payload, BatchUpload) and (
-            kind != "upload"
-            or self.manifest.capture != "full"
+        if isinstance(payload, (BatchUpload, BatchCreateBody)) and (
+            kind != ("upload" if isinstance(payload, BatchUpload) else "create")
+            or (isinstance(payload, BatchUpload) and self.manifest.capture != "full")
+            or (payload.identity.relative_path is not None)
+            != (self.manifest.capture == "full")
             or payload.identity != shard.input
+            or (
+                isinstance(payload, BatchCreateBody)
+                and payload.member_count != shard.member_count
+            )
         ):
-            raise IntegrityError("verified Batch payload differs from its upload")
+            raise IntegrityError(
+                "Verified Batch body differs from its sealed operation"
+            )
         intent = self.register_intent(
             shard, kind, payload, remote_id, logical, sequence, predecessor
         )
@@ -883,7 +893,13 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             def guard() -> None:
                 self.forward_guard(intent)
 
-            if isinstance(payload, BatchUpload):
+            if isinstance(payload, BatchCreateBody):
+                if not isinstance(self.adapter, DirectCreateBatchAdapter):
+                    raise IntegrityError(
+                        "Batch adapter cannot send a verified create body"
+                    )
+                raw = await self.adapter.invoke_direct_create(intent, payload, guard)
+            elif isinstance(payload, BatchUpload):
                 if not isinstance(self.adapter, FileUploadBatchAdapter):
                     raise IntegrityError("Batch adapter cannot send a verified upload")
                 raw = await self.adapter.invoke_file_upload(intent, payload, guard)
@@ -909,7 +925,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         self,
         shard: BatchShardV1,
         kind: str,
-        payload: bytes | BatchUpload,
+        payload: bytes | BatchUpload | BatchCreateBody,
         remote_id: str | None,
         logical: str,
         sequence: int,
@@ -927,7 +943,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             manifest_sha256=self.manifest_sha256,
             payload_sha256=(
                 payload.identity.sha256
-                if isinstance(payload, BatchUpload)
+                if isinstance(payload, (BatchUpload, BatchCreateBody))
                 else bytes_digest(payload)
             ),
             owner_token=self.token,
@@ -936,7 +952,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         )
         # Only SQL registration makes this immutable artifact a sender journal.
         artifact = put(self.repository, self.run_id, intent)
-        if isinstance(payload, BatchUpload):
+        if isinstance(payload, (BatchUpload, BatchCreateBody)):
             body = payload.identity
         elif self.manifest.capture == "full":
             body = self.store.put(payload, "application/json")
