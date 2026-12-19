@@ -22,10 +22,15 @@ from judgmentllm.lifecycle import (
     get_run,
     grouped_decisions_preparation_identity,
     prepare_grouped_decisions,
+    retry_decisions,
     run_live,
     start_grouped_decisions,
 )
 from judgmentllm.persistence.repository import Repository
+from judgmentllm.providers.decisions_mock import (
+    DecisionsScenarioV1,
+    MockDecisionsAdapter,
+)
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "decisions-offline"
 CLI = Path(sys.executable).with_name(
@@ -178,6 +183,53 @@ def test_public_bound_reference_and_cut_remain_pinned_after_completion(
         run_id, store=store, handoff_sha256=cut.handoff_sha256
     )
     assert delivery.jsonl == "" and delivery.coverage == cut.coverage
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="verified Decisions snapshot filesystem support"
+)
+def test_synthetic_retry_preserves_bound_start_seal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = tmp_path / "runs"
+    run_id = "bound-retry"
+    identity = grouped_decisions_preparation_identity(run_id, store=store)
+    status = prepare_grouped_decisions(
+        EXAMPLES / "rubric.yaml",
+        run_id=run_id,
+        store=store,
+        preparation_identity=identity.preparation_identity,
+    )
+    reference = status.saved_run
+    assert reference is not None
+    original_submit = MockDecisionsAdapter.submit
+
+    async def refuse(self: MockDecisionsAdapter, *args: Any, **kwargs: Any) -> Any:
+        self.scenario = DecisionsScenarioV1.model_validate(
+            {"members": {"support": {"outcome": "refusal"}}}
+        )
+        return await original_submit(self, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(MockDecisionsAdapter, "submit", refuse)
+        failed = start_grouped_decisions(
+            run_id,
+            store=store,
+            preparation_seal=reference.source_manifest_sha256,
+        )
+    assert failed.outcome == "partial" and accepted(store) == 2
+    cut = handoff.publish_decisions_handoff(run_id, store=store, snapshot=True)
+    retried = retry_decisions(
+        run_id,
+        store=store,
+        operation_id="bound-refusals",
+        handoff_sha256=cut.handoff_sha256,
+        all_eligible=True,
+    )
+    assert isinstance(retried, type(failed))
+    assert retried.saved_run == reference and retried.outcome == "ok"
+    assert accepted(store) == 4
 
 
 @pytest.mark.parametrize("terminal_stop", [False, True])

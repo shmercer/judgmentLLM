@@ -2008,6 +2008,16 @@ def retry_decisions(
                 "unsupported_capability",
                 "Production Decisions retry requires exact-route failure and original-account evidence.",
             )
+        bound_seal = (
+            status.saved_run.source_manifest_sha256
+            if status.saved_run.continuation == "start"
+            else None
+        )
+        if bound_seal is not None and spec is not None:
+            raise LifecycleError(
+                "validation",
+                "bound Decisions retry uses its original prepared configuration",
+            )
         adapter = _execution_adapter(
             status.provider,
             status.endpoint,
@@ -2063,6 +2073,7 @@ def retry_decisions(
                 adapter=adapter,
                 spec=spec,
                 expected_manifest_sha256=selection.source_manifest_sha256,
+                preparation_seal=bound_seal,
                 resumable_interrupt=True,
                 selected_retry_ids=selection.attempt_authorizations(),
             )
