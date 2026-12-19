@@ -1,0 +1,29 @@
+schema_version: 4
+task_kind: rubric
+input: responses.jsonl
+provider: mock
+endpoint: synthetic
+model: synthetic-decisions
+rubric:
+  rubric_id: market
+  name: Supporting a proposal
+  traits:
+    - trait_id: support
+      name: Support
+      description: Assess how concretely the response supports the proposal.
+      levels:
+        - {label: "00", description: No concrete support, numeric_value: 0}
+        - {label: "01", description: Some concrete support, numeric_value: 2}
+        - {label: "02", description: Specific support, numeric_value: 7}
+    - trait_id: clarity
+      name: Clarity
+      description: Assess how clearly the response presents its position.
+      levels:
+        - {label: "00", description: Position is unclear, numeric_value: 0}
+        - {label: "01", description: Position is clear, numeric_value: 2}
+execution:
+  mode: live
+  concurrency: 1
+  request_grouping:
+    mode: auto
+    max_questions_per_request: 2

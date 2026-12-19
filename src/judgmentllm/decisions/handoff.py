@@ -36,6 +36,9 @@ from judgmentllm.decisions.provenance import (
     export_decisions_provenance,
     project_comparative_provenance,
 )
+from judgmentllm.decisions.provenance import (
+    _parse_manifest as _parse_provenance,  # pyright: ignore[reportPrivateUsage]
+)
 from judgmentllm.decisions.transport import DecisionsCommitmentV1
 from judgmentllm.execution.exports import export_run
 from judgmentllm.io import write_results_jsonl
@@ -119,12 +122,28 @@ class DecisionsHandoffV4(DecisionsHandoffV3):
     handoff_version: Literal[4] = 4  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+class DecisionsCutCoverageV1(StrictModel):
+    """Coverage of the sealed denominator at one immutable result snapshot."""
+
+    planned_assessments: int = Field(ge=0)
+    planned_requests: int = Field(ge=0)
+    admitted_assessments: int = Field(ge=0)
+    unresolved_attempts: int = Field(ge=0)
+    execution_settled: bool
+
+
+class DecisionsHandoffV5(DecisionsHandoffV2):
+    handoff_version: Literal[5] = 5  # pyright: ignore[reportIncompatibleVariableOverride]
+    coverage: DecisionsCutCoverageV1
+
+
 _RECEIPT = TypeAdapter(
     Annotated[
         DecisionsHandoffV1
         | DecisionsHandoffV2
         | DecisionsHandoffV3
-        | DecisionsHandoffV4,
+        | DecisionsHandoffV4
+        | DecisionsHandoffV5,
         Field(discriminator="handoff_version"),
     ]
 )
@@ -149,11 +168,18 @@ class DecisionsHandoffReportV4(DecisionsHandoffReportV1):
     handoff_version: Literal[4] = 4  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
+class DecisionsHandoffReportV5(DecisionsHandoffReportV1):
+    handoff_version: Literal[5] = 5  # pyright: ignore[reportIncompatibleVariableOverride]
+    coverage: DecisionsCutCoverageV1
+    result_high_water_mark: int = Field(ge=0)
+
+
 DecisionsHandoffReport = (
     DecisionsHandoffReportV1
     | DecisionsHandoffReportV2
     | DecisionsHandoffReportV3
     | DecisionsHandoffReportV4
+    | DecisionsHandoffReportV5
 )
 
 
@@ -925,6 +951,14 @@ def _settled_rubric_provenance(
 def _report(
     directory: Path, receipt: DecisionsHandoffV1, digest: str
 ) -> DecisionsHandoffReport:
+    if isinstance(receipt, DecisionsHandoffV5):
+        return DecisionsHandoffReportV5(
+            run_id=receipt.run_id,
+            handoff_sha256=digest,
+            artifacts={"handoff": str(directory / _object_path(digest))},
+            coverage=receipt.coverage,
+            result_high_water_mark=receipt.result_high_water_mark,
+        )
     report_type = (
         DecisionsHandoffReportV4
         if isinstance(receipt, DecisionsHandoffV4)
@@ -957,12 +991,17 @@ def publish_decisions_handoff(
     store: Path,
     destination: Path | None = None,
     source_quiescent: bool = False,
+    snapshot: bool = False,
 ) -> DecisionsHandoffReport:
     """Explicitly publish canonical results and their matching Decisions cut."""
     if (destination is not None) != source_quiescent:
         raise LifecycleError(
             "validation",
             "separate publication requires both --destination and --source-quiescent",
+        )
+    if snapshot and destination is not None:
+        raise LifecycleError(
+            "validation", "a Decisions snapshot uses its original store"
         )
     root, directory = _location(store, run_id)
     try:
@@ -972,6 +1011,8 @@ def publish_decisions_handoff(
             "unsupported_capability",
             "Decisions handoff requires store creation identity",
         ) from None
+    if snapshot:
+        return _publish_snapshot(root, directory, run_id, store_identity)
     if destination is not None:
         with _outside_destination(store, root, destination) as (path, parent):
             return _publish_separate_cut(
@@ -1162,6 +1203,172 @@ def _provenance_identity(provenance: DecisionsProvenanceManifestV2) -> ArtifactI
         media_type="application/json",
         relative_path=_object_path(digest),
     )
+
+
+def _publish_snapshot(
+    root: Path, directory: Path, run_id: str, store_identity: PreparationIdentity
+) -> DecisionsHandoffReport:
+    with ReadOnlyRepository(root) as repository:
+        run = repository.get_run(run_id)
+        manifest = _load_manifest(
+            repository,
+            run_id,
+            unsealed=False,
+            registered_manifest=True,
+            max_manifest_bytes=_METADATA_LIMIT,
+        )
+    if not isinstance(manifest, ExecutableRunManifestV8) or run.manifest_sha256 is None:
+        raise LifecycleError("validation", "a Decisions snapshot requires a sealed run")
+    manifest.verify_bound_start_identity(root, run.created_at)
+
+    def capture(repository: Repository) -> None:
+        summary = repository.summary(run_id)
+        admitted = repository.connection.execute(
+            "SELECT COUNT(DISTINCT task_id) FROM results WHERE run_id=? AND status='complete'",
+            (run_id,),
+        ).fetchone()[0]
+        pending = repository.connection.execute(
+            "SELECT COUNT(*) FROM attempts WHERE run_id=? AND state IN "
+            "('prepared','claimed','submitting','acknowledged','response_saved','uncertain')",
+            (run_id,),
+        ).fetchone()[0]
+        coverage.append(
+            DecisionsCutCoverageV1(
+                planned_assessments=manifest.logical_task_count,
+                planned_requests=manifest.initial_transport_count,
+                admitted_assessments=admitted,
+                unresolved_attempts=summary.unresolved_submissions,
+                execution_settled=pending == 0
+                and summary.unresolved_submissions == 0
+                and summary.state in {"completed", "partial", "failed", "cancelled"},
+            )
+        )
+
+    coverage: list[DecisionsCutCoverageV1] = []
+    bundle = export_decisions_provenance(
+        run_id,
+        store=root,
+        include_occurrences=manifest.pair_presentations is not None,
+        verify_cached_snapshot=True,
+        max_companion_bytes=_ROWS_LIMIT,
+        decisions_manifest_max_bytes=_METADATA_LIMIT,
+        inspect_snapshot=capture,
+    ).manifest
+    exported = export_run(
+        run_id,
+        store=root,
+        high_water_mark=bundle.result_high_water_mark,
+        max_artifact_bytes=_ROWS_LIMIT,
+        decisions_manifest_max_bytes=_METADATA_LIMIT,
+    )
+    raw = canonical_bytes(bundle)
+    digest = bytes_digest(raw)
+    receipt = DecisionsHandoffV5(
+        run_id=run_id,
+        store_identity=store_identity,
+        source_manifest_sha256=run.manifest_sha256,
+        bundle_id=bundle.bundle_id,
+        provenance_manifest=ArtifactIdentity(
+            sha256=digest,
+            byte_length=len(raw),
+            media_type="application/json",
+            relative_path=_object_path(digest),
+        ),
+        result_high_water_mark=bundle.result_high_water_mark,
+        usage_high_water_mark=bundle.usage_high_water_mark,
+        event_high_water_mark=bundle.event_high_water_mark,
+        result_rows=exported.row_count,
+        results=exported.artifact,
+        coverage=coverage[0],
+    )
+    _verify_snapshot(directory, receipt, manifest)
+    return _publish_receipt(root, directory, receipt)
+
+
+def _verify_snapshot(
+    directory: Path, receipt: DecisionsHandoffV5, manifest: ExecutableRunManifestV8
+) -> None:
+    raw = _provenance_bytes(directory, receipt)
+    bundle = _parse_provenance(raw)
+    cut = [
+        receipt.run_id,
+        receipt.source_manifest_sha256,
+        receipt.result_high_water_mark,
+        receipt.usage_high_water_mark,
+        receipt.event_high_water_mark,
+    ]
+    names = ("questions.jsonl", "questions.csv", "physical.jsonl", "physical.csv")
+    if manifest.pair_presentations is not None:
+        names += ("occurrences.jsonl",)
+    if (
+        canonical_bytes(bundle) != raw
+        or bundle.bundle_id != receipt.bundle_id
+        or semantic_digest(
+            f"decisions-provenance-v{bundle.provenance_manifest_version}", cut
+        )
+        != bundle.bundle_id
+        or [
+            bundle.run_id,
+            bundle.source_manifest_sha256,
+            bundle.result_high_water_mark,
+            bundle.usage_high_water_mark,
+            bundle.event_high_water_mark,
+        ]
+        != cut
+        or manifest.run_id != receipt.run_id
+        or tuple(file.name for file in bundle.files) != names
+        or receipt.coverage.planned_assessments != manifest.logical_task_count
+        or receipt.coverage.planned_requests != manifest.initial_transport_count
+        or isinstance(bundle, DecisionsProvenanceManifestV5)
+        and bundle.files[-1].rows != manifest.logical_task_count
+        or receipt.coverage.execution_settled
+        and receipt.coverage.unresolved_attempts
+    ):
+        raise IntegrityError("Decisions snapshot provenance differs from its cut")
+
+    # Projections have already joined the sealed transport, per-attempt usage
+    # and named question evidence. Recheck every immutable companion and link
+    # canonical results to the exact projected question and result digest.
+    for file in bundle.files[1:]:
+        _read_object(directory, file.artifact, _ROWS_LIMIT)
+    outcomes: dict[tuple[str, str, str], tuple[str, str]] = {}
+    questions = bundle.files[0]
+    for line in BytesIO(_read_object(directory, questions.artifact, _ROWS_LIMIT)):
+        question = QuestionProvenanceV1.model_validate_json(line)
+        if question.identity.run_id != receipt.run_id:
+            raise IntegrityError("Decisions snapshot question belongs to another run")
+        if question.status is None and question.normalized_result_sha256 is None:
+            continue
+        key = (
+            question.identity.request_uid,
+            question.identity.attempt_id,
+            question.question.task_id,
+        )
+        if (
+            key in outcomes
+            or question.status is None
+            or question.normalized_result_sha256 is None
+        ):
+            raise IntegrityError("Decisions snapshot question outcome differs")
+        outcomes[key] = (question.status, question.normalized_result_sha256)
+    if len(outcomes) != receipt.result_rows:
+        raise IntegrityError("Decisions snapshot result count differs")
+    admitted: set[str] = set()
+    result_type = RubricResult if manifest.task_kind == "rubric" else PairwiseResult
+    for line in BytesIO(_read_object(directory, receipt.results, _ROWS_LIMIT)):
+        result = result_type.model_validate_json(line)
+        key = (result.request_uid, result.attempt_id, result.task_id)
+        if (
+            result.run_id != receipt.run_id
+            or result.manifest_sha256 != receipt.source_manifest_sha256
+            or outcomes.pop(key, None)
+            != (result.status, semantic_digest("normalized-result", result))
+        ):
+            raise IntegrityError("Decisions snapshot result link differs")
+        if result.status == "complete":
+            admitted.add(result.task_id)
+    if outcomes or len(admitted) != receipt.coverage.admitted_assessments:
+        raise IntegrityError("Decisions snapshot scientific coverage differs")
 
 
 def _publish_comparative_cut(
@@ -1637,7 +1844,14 @@ def open_decisions_handoff(
             _METADATA_LIMIT,
             length=len(seal),
         )
-    if isinstance(receipt, DecisionsHandoffV3):
+    if isinstance(receipt, DecisionsHandoffV5):
+        manifest = parse_executable_manifest(seal)
+        if not isinstance(manifest, ExecutableRunManifestV8):
+            raise IntegrityError("Decisions snapshot requires a Decisions run seal")
+        if manifest.preparation_identity is not None:
+            require_preparation_identity(root, run_id, manifest.preparation_identity)
+        _verify_snapshot(directory, receipt, manifest)
+    elif isinstance(receipt, DecisionsHandoffV3):
         manifest = parse_executable_manifest(seal)
         expected = (
             ExecutableRunManifestV10
@@ -1687,3 +1901,62 @@ def open_decisions_handoff(
             _read_object(directory, file, _ROWS_LIMIT)
     require_preparation_identity(root, run_id, receipt.store_identity)
     return _report(directory, receipt, digest)
+
+
+DecisionsDeliveryKind = Literal["results", "physical", "questions", "occurrences"]
+
+
+class DecisionsDeliveryV1(StrictModel):
+    delivery_version: Literal[1] = 1
+    run_id: ID
+    handoff_sha256: SHA256
+    kind: DecisionsDeliveryKind
+    artifact_sha256: SHA256
+    byte_length: int
+    coverage: DecisionsCutCoverageV1 | None
+    jsonl: str
+
+
+def read_decisions_delivery(
+    run_id: str,
+    *,
+    store: Path,
+    handoff_sha256: str,
+    kind: DecisionsDeliveryKind = "results",
+    max_bytes: int = _ROWS_LIMIT,
+) -> DecisionsDeliveryV1:
+    """Verify the pinned cut and return bytes from a digest-checked read handle."""
+    if type(max_bytes) is not int or not 1 <= max_bytes <= _ROWS_LIMIT:
+        raise LifecycleError("usage", "invalid Decisions delivery byte limit")
+    opened = open_decisions_handoff(run_id, store=store, handoff_sha256=handoff_sha256)
+    _, directory = _location(store, run_id)
+    receipt = _RECEIPT.validate_json(
+        _verified_bytes(
+            directory,
+            _object_path(opened.handoff_sha256),
+            opened.handoff_sha256,
+            _RECEIPT_LIMIT,
+        )
+    )
+    artifact = receipt.results
+    if kind != "results":
+        bundle = _parse_provenance(_provenance_bytes(directory, receipt))
+        file = next((f for f in bundle.files if f.name == f"{kind}.jsonl"), None)
+        if file is None:
+            raise LifecycleError(
+                "unsupported_capability", "the saved cut has no selected companion"
+            )
+        artifact = file.artifact
+    if artifact.byte_length > max_bytes:
+        raise LifecycleError(
+            "validation", "verified Decisions delivery exceeds the byte limit"
+        )
+    return DecisionsDeliveryV1(
+        run_id=run_id,
+        handoff_sha256=opened.handoff_sha256,
+        kind=kind,
+        artifact_sha256=artifact.sha256,
+        byte_length=artifact.byte_length,
+        coverage=receipt.coverage if isinstance(receipt, DecisionsHandoffV5) else None,
+        jsonl=_read_object(directory, artifact, max_bytes).decode("utf-8"),
+    )

@@ -439,6 +439,7 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         [
             "openai-decisions-grouped-rubric-scoring-receipt-progress-v1",
             "openai-decisions-grouped-rubric-bound-start-progress-v1",
+            "decisions-progress-v1",
         ]
         if os.name == "posix"
         else []
@@ -457,6 +458,9 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         "anthropic-messages-original-only-v1",
         "anthropic-messages-original-audit-v1",
         "batch-retry-request-uid-file-v1",
+        "decisions-saved-run-v1",
+        "decisions-verified-delivery-v1",
+        "decisions-retry-selection-v1",
     ]
     help_result = CliRunner().invoke(
         app, ["runs", "start", "--help"], terminal_width=120
@@ -464,6 +468,7 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
     assert help_result.exit_code == 0 and "--progress-jsonl" in strip_ansi(
         help_result.stdout
     )
+    assert "--decisions-progress" in strip_ansi(help_result.stdout)
     store = tmp_path / "absent"
     human = CliRunner().invoke(
         app,

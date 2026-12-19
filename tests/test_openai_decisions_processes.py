@@ -40,6 +40,7 @@ def cli(
     *args: str,
     crash: str = "",
     crash_on_occurrence: int = 1,
+    interrupt: str = "",
     filtered: bool = True,
     choice_confidence: bool = False,
     key: str | None = "synthetic-decisions-key",
@@ -73,6 +74,7 @@ def cli(
         DECISIONS_FIXTURE_FILTER="1" if filtered else "0",
         DECISIONS_FIXTURE_CRASH=crash,
         DECISIONS_FIXTURE_CRASH_ON_OCCURRENCE=str(crash_on_occurrence),
+        DECISIONS_FIXTURE_INTERRUPT=interrupt,
         DECISIONS_FIXTURE_DENY_CREDENTIAL_LOOKUP="1" if deny_credential_lookup else "0",
         DECISIONS_FIXTURE_OFFLINE_AUTH="1" if offline_auth else "0",
         DECISIONS_FIXTURE_ACCOUNT_PUBLICATION_FAULT=account_publication_fault,
@@ -508,6 +510,54 @@ def test_installed_same_executor_refuses_changed_credential(
     assert replay["data"]["retry_operations"] == 0
     assert forwards.read_bytes() == first_forward
     assert not (tmp_path / "unexpected-credential-lookup").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="real SIGINT to the SDK executor")
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+def test_installed_openai_rearms_interrupted_account_bound_attempt(
+    tmp_path: Path, mode: str
+) -> None:
+    store, start = prepare_account_boundary_run(tmp_path, mode)
+    original = "synthetic-initial-executor-key"
+    replacement = "synthetic-replacement-executor-key"
+    forwards = tmp_path / "forwarding.jsonl"
+    interrupted = cli(
+        tmp_path, *start, key=original, interrupt="after_decisions_account_commit"
+    )
+    assert interrupted.returncode == 130, (interrupted.stdout, interrupted.stderr)
+    assert not forwards.exists()
+    with ReadOnlyRepository(store) as repository:
+        first = next(repository.iter_submissions("001"))
+        artifacts = ArtifactStore(repository.run_directory("001"), create=False)
+        proof = read_account_proof(repository, artifacts, "001", first.submission_id)
+        assert proof is not None and proof.matches_credential(original)
+        assert repository.has_local_interruption("001", first.submission_id)
+
+    rejected = cli(tmp_path, *start, key=replacement)
+    assert rejected.returncode == 1, (rejected.stdout, rejected.stderr)
+    assert not forwards.exists()
+    with ReadOnlyRepository(store) as repository:
+        assert repository.has_local_interruption("001", first.submission_id)
+        assert repository.local_untouched_requests("001") == 1
+
+    resumed = control(cli(tmp_path, *start, key=original, filtered=False))
+    assert resumed["data"]["attempts"] == 2
+    assert resumed["data"]["successful_results"] == 6
+    assert resumed["data"]["decisions"]["known_invocations"] == 2
+    forward_rows = forwards.read_bytes().splitlines()
+    assert len(forward_rows) == len(set(forward_rows)) == 2
+    with ReadOnlyRepository(store) as repository:
+        assert (
+            repository.get_submission("001", first.submission_id).certainty
+            == "accepted"
+        )
+        assert (
+            read_account_proof(repository, artifacts, "001", first.submission_id)
+            == proof
+        )
+        assert all(
+            attempt.attempt_number == 1 for attempt in repository.iter_attempts("001")
+        )
 
 
 @pytest.mark.parametrize("mode", ["live", "bulk_live"])

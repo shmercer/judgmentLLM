@@ -79,6 +79,11 @@ _TABLES: dict[str, tuple[str, str]] = {
     "attempt": ("attempts", "attempt_id"),
     "submission": ("submissions", "submission_id"),
 }
+_LOCAL_UNTOUCHED = """s.state='submitting' AND s.certainty='unknown'
+    AND COALESCE((SELECT CASE WHEN owner_token IS NOT NULL THEN new_state END
+        FROM events WHERE run_id=s.run_id AND entity_kind='submission'
+          AND entity_id=s.submission_id AND kind='transition'
+        ORDER BY event_seq DESC LIMIT 1),'')='local_forward_not_started'"""
 
 
 def _checked(record: RecordT) -> RecordT:
@@ -1360,9 +1365,85 @@ class Repository:
         for row in cursor:
             yield ExecutionEvent.model_validate(dict(row))
 
+    def submission_boundary(
+        self, run_id: str, submission_id: str, *, before_terminal: bool = False
+    ) -> ExecutionEvent | None:
+        row = self.connection.execute(
+            """SELECT * FROM events WHERE run_id=? AND entity_kind='submission'
+                 AND entity_id=? AND kind='transition'
+                 ORDER BY event_seq DESC LIMIT 1 OFFSET ?""",
+            (run_id, submission_id, int(before_terminal)),
+        ).fetchone()
+        return ExecutionEvent.model_validate(dict(row)) if row is not None else None
+
+    def has_local_interruption(
+        self, run_id: str, submission_id: str, *, state: str = "submitting"
+    ) -> bool:
+        if state not in {"submitting", "confirmed_not_submitted"}:
+            return False
+        event = self.submission_boundary(
+            run_id, submission_id, before_terminal=state == "confirmed_not_submitted"
+        )
+        return (
+            event is not None
+            and event.owner_token is not None
+            and event.new_state == "local_forward_not_started"
+        )
+
+    def record_local_forwarding(
+        self, run_id: str, submission_id: str, *, rearm: bool
+    ) -> bool:
+        """Record a local boundary without changing an attempt or its bulk debit."""
+        owner = self._execution_owner
+        if owner is None or owner[0] != run_id:
+            raise OwnershipError("local forwarding requires an owned transaction")
+        submission = self.get_submission(run_id, submission_id)
+        if submission.state != "submitting" or submission.certainty != "unknown":
+            return False
+        boundary = self.submission_boundary(run_id, submission_id)
+        if boundary is None or boundary.owner_token is None:
+            return False
+        if rearm:
+            if boundary.new_state != "local_forward_not_started":
+                return False
+            target = "local_forward_armed"
+        else:
+            if boundary.owner_token != owner[1] or boundary.new_state not in {
+                "submitting",
+                "local_forward_armed",
+            }:
+                return False
+            target = "local_forward_not_started"
+        self._event(
+            run_id,
+            "transition",
+            "submission",
+            submission_id,
+            boundary.new_state,
+            target,
+        )
+        return True
+
+    def local_untouched_requests(self, run_id: str) -> int:
+        return int(
+            self.connection.execute(
+                f"SELECT COUNT(*) FROM submissions s WHERE s.run_id=? AND {_LOCAL_UNTOUCHED}",
+                (run_id,),
+            ).fetchone()[0]
+        )
+
     def summary(self, run_id: str) -> ExecutionSummary:
         row = self._one(
-            "SELECT r.state,(SELECT COUNT(*) FROM tasks WHERE run_id=r.run_id) AS tasks,(SELECT COUNT(*) FROM attempts WHERE run_id=r.run_id) AS attempts,(SELECT COUNT(*) FROM results WHERE run_id=r.run_id) AS results,(SELECT COUNT(*) FROM results WHERE run_id=r.run_id AND status='complete') AS successful_results,(SELECT COUNT(*) FROM submissions WHERE run_id=r.run_id AND state IN ('submitting','uncertain','acknowledged')) AS unresolved_submissions FROM runs r WHERE r.run_id=?",
+            f"""SELECT r.state,
+                  (SELECT COUNT(*) FROM tasks WHERE run_id=r.run_id) AS tasks,
+                  (SELECT COUNT(*) FROM attempts WHERE run_id=r.run_id) AS attempts,
+                  (SELECT COUNT(*) FROM results WHERE run_id=r.run_id) AS results,
+                  (SELECT COUNT(*) FROM results WHERE run_id=r.run_id AND status='complete')
+                    AS successful_results,
+                  (SELECT COUNT(*) FROM submissions s WHERE s.run_id=r.run_id
+                    AND s.state IN ('submitting','uncertain','acknowledged')
+                    AND NOT ({_LOCAL_UNTOUCHED})) AS unresolved_submissions
+                FROM runs r WHERE r.run_id=?""",
             (run_id,),
         )
         counts = self.connection.execute(

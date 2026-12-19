@@ -223,6 +223,12 @@ class OpenAIDecisionsAdapter:
     def validate_credentials(self) -> None:
         self._execution_credentials()
 
+    def validate_original_account(self, proof: OpenAIDecisionsAccountProofV1) -> None:
+        if not proof.matches_credential(self._execution_credentials()._api_key()):
+            raise ProviderIntegrityError(
+                "OpenAI Decisions credential differs from original"
+            )
+
     def prepare(self, *_args: Any, **_kwargs: Any) -> PreparedRequest:
         raise ProviderError("Decisions requires sealed preparation")
 
