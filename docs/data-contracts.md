@@ -1726,11 +1726,14 @@ inconsistent durable evidence. Both states return null for `acceptance` and
 
 ### Ordinary Anthropic original partition and cuts
 
-An ordinary full-capture V14 wave seal has an `ordinary_partition` with
-the encoded input byte and physical request limits per job. The existing
-shard index commits each original shard, the ordered member identities and
-its exact framed input. Single jobs within the pilot envelope omit the
-partition and keep the single-job proof.
+An ordinary V14 study seal has an `ordinary_partition` with
+`envelope_version: 2`, the encoded input byte and physical request limits per
+job, and the result source allowance. The existing shard index commits each
+original shard, its ordered member identities and exact framed input.
+Historical pilot seals omit the partition and keep the single-job proof.
+Historical wave partitions omit the envelope version and keep their own
+bounds. Study status advertises `anthropic_capacity` and copies the aggregate
+original and accepted job counts to each page of `original_jobs`.
 
 Each wave status under `original_jobs` reports its original ordinal and
 shard ID. An accepted wave carries the same version-1 Anthropic create
@@ -1754,8 +1757,11 @@ selection and status use `create_proof_sha256` for the semantic
 digest of the original create proofs in seal order, under domain
 `anthropic-original-retry-creates-v1`. Each entry is the individual
 original job's create proof digest. A later audit includes the registered
-child jobs and their parent-linked physical attempts. Jobs awaiting
-dispatch have null acceptance and their members have null result evidence.
+child jobs and their parent-linked physical attempts. A study retry keeps
+its staging pages outside the authorization record until all members and
+children can be registered together. The registered plan commits the
+retained plan body by exact artifact identity. Jobs awaiting dispatch have
+null acceptance and their members have null result evidence.
 An earlier named audit retains its original scope.
 
 ### Original OpenAI Batch create proof v1

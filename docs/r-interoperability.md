@@ -1429,8 +1429,14 @@ these joins in R/jsonlite for partial and settled original and combined cuts.
 
 ### Read Anthropic Messages Batch retry evidence
 
-Check for `anthropic-messages-expiration-retry-v1` in the installed CLI
-capabilities. The CLI retry workflow uses the original run and original
+Check for `anthropic-messages-study-capacity-v1` in an installed backend
+that supports the expanded contract. Follow `data.anthropic_capacity.next_job_ordinal`
+with `batch status --original-job-offset` and keep the aggregate counts
+from the status envelope. Reuse the original named cut and any selection file
+when restarting a study retry wait. `verified_expiration` and
+`verified_server_error` are eligible on study seals. The latter requires a
+screened, attributable provider server error.
+Check for `anthropic-messages-expiration-retry-v1` when reading older seals. The CLI retry workflow uses the original run and original
 V3 audit bundle, a stable retry ID, and an optional physical request UID
 [selection](#pass-explicit-batch-retry-selections-from-r). Ordinary collection
 reads the accepted follow-up job on that

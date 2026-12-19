@@ -8,8 +8,9 @@ import runpy
 import socket
 import sqlite3
 import sys
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Generator, Iterator
 from contextlib import closing, contextmanager, nullcontext
+from hashlib import sha256
 from inspect import currentframe
 from pathlib import Path
 from threading import local
@@ -19,7 +20,7 @@ from uuid import uuid4
 
 import httpx2
 
-from judgmentllm import native_batch
+from judgmentllm import anthropic_batch_transport, native_batch
 from judgmentllm.anthropic_batch_transport import BATCH_ORIGIN, BATCH_PATH
 from judgmentllm.batch_models import AnthropicBatchContextV1
 from judgmentllm.execution.anthropic_batch import FixtureServiceGrant
@@ -72,6 +73,7 @@ class Parts(httpx2.AsyncByteStream):
 class Service:
     def __init__(self, path: Path):
         self.path = path
+        self.settings_snapshot: dict[str, Any] | None = None
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript(
                 "CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY,body BLOB,canceled INTEGER DEFAULT 0);"
@@ -127,6 +129,8 @@ class Service:
             )
 
     def get(self, name: str, default: Any = None) -> Any:
+        if self.settings_snapshot is not None:
+            return self.settings_snapshot.get(name, default)
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute(
                 "SELECT value FROM settings WHERE name=?", (name,)
@@ -150,18 +154,22 @@ class Service:
                 db.execute("SELECT body FROM jobs WHERE id=?", (ordinal,)).fetchone()[0]
             )
 
-    def result_rows(
+    def iter_result_rows(
         self, ordinal: int, requests: list[dict[str, Any]], canceled: bool
-    ) -> list[dict[str, Any]]:
-        return [
-            {
+    ) -> Iterator[dict[str, Any]]:
+        for offset in range(len(requests) - 1, -1, -1):
+            member = requests[offset]
+            yield {
                 "custom_id": member["custom_id"],
                 "result": self.result(
                     ordinal, member["params"]["model"], offset, canceled
                 ),
             }
-            for offset, member in enumerate(requests)
-        ][::-1]
+
+    def result_rows(
+        self, ordinal: int, requests: list[dict[str, Any]], canceled: bool
+    ) -> list[dict[str, Any]]:
+        return list(self.iter_result_rows(ordinal, requests, canceled))
 
     def result(
         self, ordinal: int, model: str, position: int, canceled: bool
@@ -175,16 +183,24 @@ class Service:
         )
         if (
             kind == "expired"
+            or ordinal in self.get("expire_entire_jobs", [])
             or (ordinal == 1 and position in self.get("expire_original_positions", []))
             or position in self.get("expire_positions_by_job", {}).get(str(ordinal), [])
         ):
             return {"type": "expired"}
-        if kind == "errored":
+        if ordinal == 1 and position in self.get("invalid_positions", []):
+            kind = "errored"
+        if kind in ("errored", "server_error"):
             return {
                 "type": "errored",
                 "error": {
                     "type": "error",
-                    "error": {"type": "invalid_request_error", "message": PRIVATE},
+                    "error": {
+                        "type": "api_error"
+                        if kind == "server_error"
+                        else "invalid_request_error",
+                        "message": PRIVATE,
+                    },
                 },
             }
         text: dict[str, object] = (
@@ -220,12 +236,47 @@ class Service:
             },
         }
 
+    async def streamed_create(self, request: httpx2.Request) -> httpx2.Response:
+        """Measure the production create path without buffering the fixture's POST."""
+        with closing(sqlite3.connect(self.path)) as db, db:
+            ordinal = db.execute("SELECT count(*) + 1 FROM jobs").fetchone()[0]
+            expected = self.get("study_create_witnesses")[ordinal - 1]
+            size = expected["byte_length"]
+            assert request.headers.get_list("content-length") == [str(size)]
+            db.execute(
+                "INSERT INTO jobs(id,body) VALUES (?,zeroblob(?))", (ordinal, size)
+            )
+            digest = sha256()
+            length = 0
+            stream = request.stream
+            assert isinstance(stream, httpx2.AsyncByteStream)
+            with db.blobopen("jobs", "body", ordinal) as blob:
+                async for chunk in stream:
+                    digest.update(chunk)
+                    length += len(chunk)
+                    blob.write(chunk)
+            assert (length, digest.hexdigest()) == (size, expected["sha256"])
+            db.execute("INSERT INTO events VALUES (?,?)", ("POST", request.url.path))
+        return httpx2.Response(
+            200,
+            json=self.metadata(
+                ordinal, [{}] * expected["member_count"], "in_progress", False
+            ),
+            headers={"request-id": "req_fixture", "content-type": "application/json"},
+        )
+
     async def request(
         self,
         request: httpx2.Request,
         *,
         grant: tuple[str, _FixtureWorkspace, str] | None = None,
     ) -> httpx2.Response:
+        if self.get("study_capacity"):
+            with closing(sqlite3.connect(self.path)) as db:
+                self.settings_snapshot = {
+                    name: json.loads(value)
+                    for name, value in db.execute("SELECT name,value FROM settings")
+                }
         tag = None
         if grant is not None:
             bearer = f"Bearer synthetic-anthropic-carrier-{grant[1]}-key"
@@ -310,6 +361,22 @@ class Service:
                 return httpx2.Response(
                     200, stream=Parts(self, [], True), headers=headers
                 )
+            study_frame_bytes = self.get("study_frame_bytes")
+            if study_frame_bytes:
+                service = self
+
+                class StudyResultStream(httpx2.AsyncByteStream):
+                    async def __aiter__(self) -> AsyncIterator[bytes]:
+                        for row in service.iter_result_rows(
+                            ordinal, requests, canceled
+                        ):
+                            raw = json.dumps(row, separators=(",", ":")).encode()
+                            assert len(raw) < study_frame_bytes
+                            frame = raw.ljust(study_frame_bytes - 1) + b"\n"
+                            for offset in range(0, len(frame), 8192):
+                                yield frame[offset : offset + 8192]
+
+                return httpx2.Response(200, stream=StudyResultStream(), headers=headers)
             records = self.result_rows(ordinal, requests, canceled)
             if self.get("swap"):
                 records.reverse()
@@ -388,7 +455,7 @@ class Service:
         }
         if status == "ended":
             counts["processing"] = 0
-            for row in self.result_rows(ordinal, requests, canceled):
+            for row in self.iter_result_rows(ordinal, requests, canceled):
                 counts[row["result"]["type"]] += 1
         return dict(
             id=f"msgbatch_{ordinal}",
@@ -573,8 +640,11 @@ def create(root: Path) -> None:
 
 def main() -> None:
     command, directory, console, *arguments = sys.argv[1:]
-    if command not in ("cli", "ordinary-cli"):
+    if command not in ("cli", "ordinary-cli", "historical-prepare-cli"):
         raise SystemExit("unsupported synthetic fixture command")
+    historical = command == "historical-prepare-cli"
+    if historical and arguments[:2] != ["batch", "prepare"]:
+        raise SystemExit("historical fixture only prepares a pilot seal")
     ordinary = command == "ordinary-cli"
     service = Service(Path(directory) / "service.sqlite")
 
@@ -584,6 +654,9 @@ def main() -> None:
 
     with (
         installed(service, admit_legacy=not ordinary),
+        patch.object(anthropic_batch_transport, "ordinary_partition", return_value=None)
+        if historical
+        else nullcontext(),
         patch.object(httpx2, "AsyncHTTPTransport", transport)
         if ordinary
         else nullcontext(),

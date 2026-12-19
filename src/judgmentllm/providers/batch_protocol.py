@@ -44,6 +44,25 @@ class BatchUpload:
     stream: BinaryIO
 
 
+@dataclass(frozen=True)
+class BatchCreateBody:
+    """An owned, verified stream of the exact sealed direct-create body."""
+
+    identity: ArtifactIdentity
+    stream: BinaryIO
+    member_count: int
+
+
+@runtime_checkable
+class DirectCreateBatchAdapter(Protocol):
+    async def invoke_direct_create(
+        self,
+        intent: BatchOperationIntentV1,
+        payload: BatchCreateBody,
+        guard: Callable[[], None],
+    ) -> bytes: ...
+
+
 @runtime_checkable
 class FileUploadBatchAdapter(Protocol):
     async def invoke_file_upload(

@@ -110,6 +110,7 @@ def main(
                 "anthropic-messages-expiration-retry-v1",
                 "anthropic-messages-wave-retry-wait-v1",
                 "anthropic-messages-original-wave-wait-v1",
+                "anthropic-messages-study-capacity-v1",
                 "anthropic-messages-original-only-v1",
                 "anthropic-messages-original-audit-v1",
                 "batch-retry-request-uid-file-v1",
