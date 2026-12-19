@@ -2356,7 +2356,8 @@ def ordinary_batch_scope(
 ) -> OrdinaryBatchScope | None:
     settings = manifest.generation.settings
     if (
-        (manifest.batch_shard_count != 1 and manifest.ordinary_partition is None)
+        manifest.execution.cache_policy != "off"
+        or (manifest.batch_shard_count != 1 and manifest.ordinary_partition is None)
         or settings is None
         or settings.max_output_tokens is None
     ):

@@ -1401,6 +1401,19 @@ async def _control(
         if not isinstance(manifest, NativeBatchManifest):
             raise ValueError("run has no native batch manifest")
         if (
+            isinstance(manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14))
+            and manifest.cache_policy_version == 3
+        ):
+            provider = (
+                "OpenAI"
+                if isinstance(manifest, ExecutableRunManifestV13)
+                else "Anthropic"
+            )
+            raise LifecycleError(
+                "unsupported_capability",
+                f"{provider} explicit-cache Batch remote controls require separate qualification",
+            )
+        if (
             isinstance(manifest, ExecutableRunManifestV21)
             or gemini_vertex_seal is not None
         ):
@@ -1636,14 +1649,6 @@ async def _control(
                     "unsupported_capability",
                     "OpenAI study Batch supports only submit and read recovery",
                 )
-        if (
-            isinstance(manifest, ExecutableRunManifestV13)
-            and manifest.cache_policy_version == 3
-        ):
-            raise LifecycleError(
-                "unsupported_capability",
-                "OpenAI explicit-cache Batch remote controls require separate qualification",
-            )
         if gemini_keyring_seal is not None:
             _sealed_gemini_manifest(
                 repository, identifier, manifest, gemini_keyring_seal
@@ -2389,6 +2394,11 @@ def _require_anthropic_study_seal(
     ):
         raise LifecycleError(
             "validation", "Anthropic study Batch requires the exact V14 seal"
+        )
+    if manifest.cache_policy_version == 3:
+        raise LifecycleError(
+            "unsupported_capability",
+            "Anthropic explicit-cache Batch remote controls require separate qualification",
         )
 
 

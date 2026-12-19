@@ -181,7 +181,9 @@ class ExecutableRunManifest(ExecutionModel):
             or not (
                 isinstance(self, ExecutableRunManifestV4)
                 and self.execution.mode == "live"
-                or isinstance(self, ExecutableRunManifestV13)
+                or isinstance(
+                    self, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+                )
                 and self.execution.mode == "batch_native"
             )
         ):
@@ -1109,7 +1111,7 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
                     or self.batch_context.endpoint != "responses"
                     or self.batch_context.model
                     not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
-                    or self.cache_policy_version != 2
+                    or self.cache_policy_version not in (2, 3)
                     or self.allow_ties
                     or self.execution.explanations
                     or self.execution.grouping != "independent"
@@ -1118,8 +1120,7 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
             or (
                 self.cache_policy_version == 3
                 and (
-                    self.task_kind != "rubric"
-                    or self.template.advanced
+                    self.template.advanced
                     or (
                         self.generation.provider,
                         self.batch_context.endpoint,
@@ -1245,7 +1246,14 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
             (self.generation.provider, self.generation.endpoint, self.generation.model)
             != ("anthropic", self.batch_context.endpoint, self.batch_context.model)
             or self.execution.mode != "batch_native"
-            or self.execution.cache_policy != "off"
+            or self.execution.cache_policy
+            != ("explicit" if self.cache_policy_version == 3 else "off")
+            or self.cache_policy_version == 3
+            and (
+                self.batch_context.model not in ANTHROPIC_BATCH_NATIVE_MODELS
+                or self.template.advanced
+                or self.ordinary_partition is not None
+            )
             or self.execution.tier is not None
             or self.strict_capabilities
             or self.native_comparative

@@ -79,9 +79,13 @@ rubric or comparison criterion. `exemplar` cuts after a named configured
 exemplar, including its annotations and metadata. `output_instructions` cuts
 after the protected native output instructions. The final rendered order governs
 validity. Inspect static rubric, template and exemplar text, IDs, annotations and
-metadata for approved reusable content before opting in. Keep private student
-material out of those static source fields. Student inputs are structurally
-protected and appear after the final marker. A branch-dependent hook, advanced
+metadata for approved reusable content before opting in. A scored exemplar can
+itself contain sensitive student writing, identifiers, grades or personal
+details. Review the complete reusable prefix, including exemplar text,
+annotations and template boilerplate. Use approved, de-identified or synthetic
+material where appropriate. Use OFF when approval to cache that material is
+missing. Changing assessment inputs are structurally protected and appear
+after the final marker. A branch-dependent hook, advanced
 template or misplaced marker fails locally. The matching native schema, role
 and concatenated UTF-8 prompt are preserved.
 
@@ -92,15 +96,15 @@ qualification. [OpenAI prompt caching guide](https://developers.openai.com/api/d
 
 ### OpenAI Responses native Batch preparation
 
-RunSpec V3 supports offline explicit-cache rubric preparation on exact
-`gpt-6-luna` and `gpt-6.1-terra` Responses with the pinned OpenAI SDK 3.42.1.
+RunSpec V3 supports offline explicit-cache preparation on exact
+`gpt-6-luna` and `gpt-6.1-terra` Responses with OpenAI SDK 3.42.1.
 Use `execution.mode: batch_native`, `execution.cache_policy: explicit`,
 `prompt.structured_output: native`, and
-`prompt.native_mechanism: openai.responses.text.format`. Set
-`execution.grouping: grouped` with all 12 rubric traits in one request.
-Omit `execution.groups` or specify one group listing all 12 traits in rubric
-order. Omit the requested tier and use a simple template with this single
-semantic breakpoint:
+`prompt.native_mechanism: openai.responses.text.format`. Omit the requested
+tier. The same ordered semantic selectors apply to grouped and independent
+rubric requests and to independent forced-choice comparisons. Every configured
+marker must resolve in every prepared request before any changing writing.
+Existing Batch native output and control restrictions still apply.
 
 ```yaml
 prompt:
@@ -110,19 +114,113 @@ prompt:
     - after: output_instructions
 ```
 
-`batch prepare` seals the full original prompt and the exact keyed JSONL
-with one marked prefix and an unmarked suffix containing the changing essay.
-The strict native output schema and the concatenated prompt match OFF, which
-remains the default. `templates preview` uses the ordinary Batch item/trait
-selection and shows the exact prompt and layout; the live advisory report
-applies to ordinary live only. Remote controls for revision-3 Batch seals
-require separate qualification.
+`batch prepare` seals the full original prompt and exact keyed JSONL. The
+native output schema and concatenated prompt match OFF. The 1,024 visible-token
+minimum is a cache eligibility check. An unavailable or short local estimate
+does not establish a hit or invalidate an otherwise admissible request.
+Revision-3 remote controls require separate exact-route qualification.
 
 Across two synthetic essays per condition on both models, the grouped #39
 fixture shares a 7,042-byte marked prefix for scores only and a 7,319-byte
 marked prefix for scores and explanations. The fixture omits reasoning effort,
 temperature and top-p. These UTF-8 lengths establish the split. Batch token
 eligibility, cache activity and economics require separate evidence.
+
+### Anthropic Messages native Batch preparation
+
+Use `claude-haiku-5-5` or `claude-sonnet-5-5` on Messages with
+`execution.mode: batch_native`, `execution.cache_policy: explicit`,
+`prompt.structured_output: native`, and
+`prompt.native_mechanism: anthropic.messages.output_config.format`. The exact
+SDK probe uses Anthropic 2.3.0, httpx2 2.16.0 and API version 2026-10-21.
+Selected cumulative text boundaries carry ephemeral block annotations. The
+student suffix is unmarked. The native format, eligible generation controls
+and provider defaults retain their existing behavior.
+
+```yaml
+prompt:
+  structured_output: native
+  native_mechanism: anthropic.messages.output_config.format
+  anthropic_cache_ttl: "1h"
+  cache_breakpoints:
+    - after: assessment
+    - after: output_instructions
+```
+
+Use `"5m"` (the default) or `"1h"` for all markers in one run. Both models
+document a 512-token eligibility floor. Below-floor prompts can still run
+without caching. The one-hour class can help when native Batch processing
+spans more than five minutes. Scheduling and cache reuse are best effort.
+Preparation never adds a prewarming call or changes the Batch schedule.
+[Batch processing](https://platform.claude.com/docs/en/build-with-claude/batch-processing#using-prompt-caching-with-message-batches) ·
+[Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#cache-limitations)
+
+Compare each exact full-prefix cohort against OFF. As an illustration, for
+Sonnet 5.5 Batch, 1,000 prefix tokens cost $0.001 uncached, $0.00125 for a
+5-minute write, $0.002 for a 1-hour write, and $0.00005 for a read at the
+documented rates. For one write, the 5-minute class needs one later full read
+to beat OFF. The 1-hour class needs two. Haiku 5.5 has the same write
+multipliers, a 0.10 read multiplier and a different base rate. The cohort
+conclusion is the same for a single write. Compare actual write frequency
+as well as reads. One hour can beat five minutes when a wider processing
+window prevents at least one otherwise full rewrite per one-hour write in
+this simplified case. Use reported usage and exact tier and prompt-length
+rates to estimate actual costs. The SDK tests establish only offline
+serialization. Explicit Batch activity remains gated.
+[Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing#batch-processing)
+
+### Exact prepared preview and privacy
+
+Use `judgmentllm templates preview --prepared --config run.yaml --item-id 001`
+or select an exact pair with `--pair-uid`. The version-1 cache object contains
+each marker, its cumulative UTF-8 byte count and digest, a cohort digest,
+the matching request count within the bounded preview, the effective TTL,
+the route reference minimum and optional estimated tokens. A cohort binds
+the marked bytes and previous boundaries, exact route, lifetime, native
+format and requested generation controls, rather than just the marker name. Compare the cohort digests across
+preview selections. A marker reports `multiple_cohorts` when its name
+covers more than one verified cohort, which can be expected across different
+traits or exemplar projections. The preview admits up to 64 requests and
+counts only the inspected cohort members. Matching cohorts describe intentional
+local reuse. Only provider-reported counters establish cache activity.
+Anthropic token estimates remain unknown in offline preparation. OpenAI uses
+only a verified optional local estimator, with no provider request.
+
+Review the full prepared preview in an approved environment because it can
+contain student writing and reusable confidential examples. The cache
+metadata contains digests and selected markers separately. Full and minimal
+capture settings govern application artifacts. Review provider cache,
+Batch-object and logging retention separately for the exact authorized
+account and region. A cache TTL is not a deletion deadline for request
+logs, uploaded Batch files or results. For example, Anthropic documents
+separate asynchronous Batch storage, and OpenAI's cache lifetime is a
+minimum for the scoped models. Keep OFF when you cannot approve the
+provider's use of reusable content.
+[Anthropic Batch data handling](https://platform.claude.com/docs/en/build-with-claude/batch-processing#data-handling) ·
+[OpenAI cache data retention](https://developers.openai.com/api/docs/guides/prompt-caching#data-retention)
+
+### Study disposition at this revision
+
+| Model and exact endpoint | Applicable study conditions | Explicit cache disposition |
+| --- | --- | --- |
+| `gpt-6-luna` and `gpt-6.1-terra` · Responses native Batch | Grouped and independent rubric, eligible selected traits and exemplars, score and explanation orders, independent native winner-only comparisons | Implemented for offline preparation on these exact routes. Confirm each proposed study prefix, schema, settings, and expected reuse before approval. No accepted cache-on Batch study witness. |
+| `claude-haiku-5-5` and `claude-sonnet-5-5` · Messages native Batch | Same task families within the existing provider-specific native schema and control scope | Documented explicit cache support. New offline projection with five-minute and one-hour classes. Acceptable study cost and native cache-on outcomes still require exact evidence. |
+| `gemini-3.8-flash` and `gemini-3.5-flash-lite` · Developer native Batch | Grouped score and explanation first. Independent and comparative prefixes need their own eligibility and cost evaluation. | Named-resource caching is documented. Exact resource token floors, prompt framing, lifetime and study eligibility are unresolved. Resource implementation and activation require separate approval. OFF can still report provider-managed implicit reads. |
+| `gpt-6-luna` · OpenAI Decisions in the approved ordinary and managed modes | Current native direct scoring and comparative study layouts | Ineligible with current prompts. Only shared input can carry an explicit mark. It contains the essay or ordered pair. The stable rubric or criterion lives in questions, outside the reusable prefix and token calculation. |
+| `gemini-decision-1` · Gemini Decisions and `jev-1.14.0` · TypeSafe Jev Decisions | Approved native Decisions modes and shapes | No verified explicit request control in the exact route. Preserve existing requests and provider-reported usage where available. |
+
+Keep each trait, criterion, exemplar selection, explanation form and native
+schema in its own cohort whenever its verified full prefix or wire context
+changes. Across the grouped archived original study, 9,750 and 10,747 are
+UTF-8 byte measurements for score-only and explanation prefixes. The newer
+OpenAI fixture above measures a different synthetic input. These figures
+do not establish provider-visible token eligibility. Earlier OFF results
+qualify only their observed combinations, and the separate scoped ordinary
+OpenAI live evidence does not qualify native Batch. The gating check for
+the exact requested route remains in force for every public dispatch.
+[Study matrix](https://github.com/shmercer/judgmentLLM/issues/112) ·
+[OpenAI Decisions caching](https://developers.openai.com/api/docs/guides/decisions#reuse-shared-input-with-prompt-caching) ·
+[Gemini Batch resource references](https://aistudio.google.com/docs/batch-api#technical-details)
 
 ### Scoped transport report and offline verification
 

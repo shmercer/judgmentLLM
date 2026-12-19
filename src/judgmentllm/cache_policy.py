@@ -28,6 +28,9 @@ OPENAI_EXPLICIT_BATCH_ROUTES = frozenset(
 )
 OPENAI_CACHE_MECHANISM = "openai.responses.text.format"
 OPENAI_CACHE_TTL = "30m"
+ANTHROPIC_CACHE_MECHANISM = "anthropic.messages.output_config.format"
+ANTHROPIC_EXPLICIT_BATCH_MODELS = frozenset({"claude-haiku-5-5", "claude-sonnet-5-5"})
+AnthropicCacheTTL = Literal["5m", "1h"]
 
 
 class CacheBreakpoint(StrictModel):
@@ -44,9 +47,6 @@ class CacheBreakpoint(StrictModel):
         if (self.after == "exemplar") != (self.exemplar_id is not None):
             raise ValueError("exactly exemplar breakpoints require exemplar_id")
         return self
-
-
-OPENAI_BATCH_CACHE_BREAKPOINTS = (CacheBreakpoint(after="output_instructions"),)
 
 
 # Exact documented scopes, independently exercised through the pinned SDK.

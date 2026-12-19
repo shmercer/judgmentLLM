@@ -22,6 +22,11 @@ from judgmentllm.anthropic_registry import (
     production_generation_capabilities,
 )
 from judgmentllm.batch_models import AnthropicBatchContextV1
+from judgmentllm.cache_policy import (
+    ANTHROPIC_EXPLICIT_BATCH_MODELS,
+    AnthropicCacheTTL,
+    CacheBreakpoint,
+)
 from judgmentllm.config import (
     GenerationSpec,
     NativeTransportMechanism,
@@ -56,6 +61,7 @@ from judgmentllm.persistence.models import SHA256
 from judgmentllm.planning import PlannedRequest, validate_generation
 from judgmentllm.preparation.session import RequestDependency
 from judgmentllm.presentation import PresentationVersion
+from judgmentllm.production_transport import CachePrefixV1, split_cache_blocks
 from judgmentllm.providers.anthropic_schema import ANTHROPIC_API_VERSION
 from judgmentllm.providers.protocol import PreparedRequest
 from judgmentllm.providers.reasoning import (
@@ -435,7 +441,12 @@ class AnthropicRequestPolicyV1(_TransportModel):
     max_tokens_source: Literal["requested", "adapter_default_4096"]
     effective_max_tokens: int = Field(gt=0)
     service_tier: Literal["auto", "standard_only"] | None = None
-    cache: Literal["off", "auto_uncached", "explicit_whole_text_5m"]
+    cache: Literal[
+        "off", "auto_uncached", "explicit_whole_text_5m", "explicit_semantic"
+    ]
+    cache_ttl: AnthropicCacheTTL | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def consistent(self) -> AnthropicRequestPolicyV1:
@@ -444,6 +455,8 @@ class AnthropicRequestPolicyV1(_TransportModel):
             and self.effective_max_tokens != 4096
         ):
             raise ValueError("Anthropic token default differs")
+        if (self.cache == "explicit_semantic") != (self.cache_ttl is not None):
+            raise ValueError("Anthropic semantic cache lifetime differs")
         return self
 
 
@@ -495,6 +508,9 @@ class OutputCommitmentV5(_TransportModel):
     contract: AssessmentOutputContract = Field(repr=False)
     selection: AnthropicSelectionV1
     request_policy: AnthropicRequestPolicyV1
+    cache_breakpoints: tuple[CacheBreakpoint, ...] | None = Field(
+        default=None, min_length=1, max_length=4, exclude_if=lambda value: value is None
+    )
     schema_text: str = Field(repr=False)
     schema_sha256: SHA256
     neutral_semantic_sha256: SHA256
@@ -514,6 +530,18 @@ class OutputCommitmentV5(_TransportModel):
         is_batch = self.context_sha256 == batch_authority
         if is_batch != (self.selection.authority_sha256 == batch_authority):
             raise ValueError("Anthropic Batch output identities differ")
+        semantic = self.request_policy.cache == "explicit_semantic"
+        if (
+            semantic != (self.cache_breakpoints is not None)
+            or semantic
+            and (
+                not is_batch
+                or self.scope.model not in ANTHROPIC_EXPLICIT_BATCH_MODELS
+                or self.selection.policy != "native"
+                or self.selection.authority_kind != "qualification_probe"
+            )
+        ):
+            raise ValueError("Anthropic semantic cache scope differs")
         verify_policy_scope(
             self.reasoning_policy,
             self.scope,
@@ -665,6 +693,7 @@ def build_anthropic_request_body(
     prompt: str,
     output: OutputCommitmentV5,
     generation: object = None,
+    cache_prefixes: tuple[CachePrefixV1, ...] = (),
 ) -> bytes:
     """Complete body in pinned SDK order; never accept caller provider JSON.
 
@@ -695,8 +724,25 @@ def build_anthropic_request_body(
         or (requested is not None and requested != policy.effective_max_tokens)
     ):
         raise TransportIntegrityError()
+    if tuple(prefix.anchor for prefix in cache_prefixes) != tuple(
+        selector.after for selector in output.cache_breakpoints or ()
+    ):
+        raise TransportIntegrityError()
     content: object = prompt
-    if policy.cache == "explicit_whole_text_5m":
+    if cache_prefixes:
+        blocks = split_cache_blocks(prompt, cache_prefixes)
+        content = [
+            {
+                "type": "text",
+                "text": block,
+                "cache_control": {
+                    "type": "ephemeral",
+                    "ttl": policy.cache_ttl,
+                },
+            }
+            for block in blocks[:-1]
+        ] + [{"type": "text", "text": blocks[-1]}]
+    elif policy.cache == "explicit_whole_text_5m":
         content = [
             {
                 "type": "text",

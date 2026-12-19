@@ -732,16 +732,52 @@ def reconstruct(
         and rendered.output_commitment.selection.policy == "native"
     )
     if (
-        (openai_direct or anthropic_direct)
+        (openai_direct or anthropic_direct or manifest.cache_policy_version == 3)
         and manifest.capture == "full"
         and prepared.spec.exemplars
         and bytes_digest(rendered.text.encode("utf-8")) != member.prompt.sha256
     ):
-        # The canonical RunSpec sorts exemplar mapping keys. Use the verified
-        # original prompt so a reopen preserves the provider-facing key order.
-        rendered = rendered.model_copy(
-            update={"text": prepared.store.read(member.prompt).decode("utf-8")}
-        )
+        # Canonical RunSpec snapshots can reorder exemplar mapping keys. Reuse the
+        # verified original bytes at the structurally rederived marker offsets.
+        # The exact payload and row are checked below, including marker placement.
+        original = prepared.store.read(member.prompt)
+        update: dict[str, object] = {"text": original.decode("utf-8")}
+        if manifest.cache_policy_version == 3:
+            if len(original) != len(rendered.text.encode("utf-8")):
+                raise IntegrityError(
+                    "Reopened cache prompt length differs from its seal"
+                )
+            if (
+                isinstance(rendered, RenderedProductionPromptV1)
+                and rendered.explicit_cache
+            ):
+                cache = rendered.explicit_cache
+                update["explicit_cache"] = cache.model_copy(
+                    update={
+                        "prefixes": tuple(
+                            marker.model_copy(
+                                update={
+                                    "prefix_sha256": bytes_digest(
+                                        original[: marker.prefix_bytes]
+                                    )
+                                }
+                            )
+                            for marker in cache.prefixes
+                        )
+                    }
+                )
+            elif isinstance(rendered, RenderedAnthropicPromptV1):
+                update["cache_prefixes"] = tuple(
+                    marker.model_copy(
+                        update={
+                            "prefix_sha256": bytes_digest(
+                                original[: marker.prefix_bytes]
+                            )
+                        }
+                    )
+                    for marker in rendered.cache_prefixes
+                )
+        rendered = rendered.model_copy(update=update)
     wire = adapter.prepare(prepared.spec, dependency, rendered)
     if not batch_wire(wire) or (  # pyright: ignore[reportUnnecessaryIsInstance]
         wire.payload_sha256 != member.payload.sha256

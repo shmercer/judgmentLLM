@@ -480,21 +480,28 @@ def validate_run(
             )
 
     if spec.cache_policy_version == 3:
-        try:
-            if version("openai") != "3.42.1":
-                raise ValueError("wrong SDK")
-        except (ValueError, PackageNotFoundError):
-            issue(
-                "unsupported_cache_policy",
-                "execution.cache_policy",
-                "explicit caching requires installed OpenAI SDK 3.42.1",
-            )
+        pins = (
+            (("anthropic", "2.3.0"), ("httpx2", "2.16.0"))
+            if spec.provider == "anthropic"
+            else (("openai", "3.42.1"),)
+        )
+        for package, pinned in pins:
+            try:
+                installed = version(package)
+            except PackageNotFoundError:
+                installed = None
+            if installed != pinned:
+                issue(
+                    "unsupported_cache_policy",
+                    "execution.cache_policy",
+                    f"explicit caching requires installed {package} SDK {pinned}",
+                )
     elif spec.cache_policy_version == 2:
         if spec.execution.cache_policy == "explicit":
             issue(
                 "unsupported_cache_policy",
                 "execution.cache_policy",
-                "explicit prompt caching requires the version-3 Responses breakpoint configuration",
+                "explicit prompt caching requires the version-3 semantic breakpoint configuration",
             )
         elif spec.provider == "openai" and spec.model not in {
             # These private protocol fixtures cannot enter production transport.
@@ -771,7 +778,11 @@ def request_context_fingerprint(
                 {
                     "cache_policy_version": 3,
                     "cache_identity_version": 1,
-                    "effective_ttl": OPENAI_CACHE_TTL,
+                    "effective_ttl": (
+                        spec.prompt.anthropic_cache_ttl or "5m"
+                        if spec.provider == "anthropic"
+                        else OPENAI_CACHE_TTL
+                    ),
                     "breakpoints": [
                         selector.model_dump(mode="json")
                         for selector in spec.prompt.cache_breakpoints

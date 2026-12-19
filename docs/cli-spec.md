@@ -423,11 +423,21 @@ The OpenAI Batch preview supports RunSpec V3 with `openai`, `responses`,
 `gpt-6.1-terra` or `gpt-6-luna`, `batch_native`, and direct rubric scoring through
 `openai.responses.text.format` with `structured_output: native`. It uses the
 installed OpenAI SDK 3.42.1 version check and the ordinary Batch preparation
-guards. The scope is cache OFF, no requested tier, and a built-in or simple
-template. Route and scope are checked from the root before opening external
-references. Grouping, exemplars, output order and generation settings follow the
-validated configuration. OpenAI comparative Batch, other models and endpoints,
-and explicit cache preparation are outside this view.
+guards. The OFF view covers direct rubric scoring with no requested tier
+and a built-in or simple template. Route and scope are checked from the root
+before opening external references. Grouping, exemplars, output order and
+generation settings follow the validated configuration.
+
+The explicit-cache view also covers independent native forced choices on
+these same Responses models, plus native rubric and forced choices on
+Anthropic Messages Batch for `claude-haiku-5-5` and `claude-sonnet-5-5`.
+Use the exact scheduled `--pair-uid` for a comparative occurrence. Inspect
+the optional `cache` metadata for protected markers, cohort commitments,
+matching request counts, estimates, warnings and offline qualification
+status. Its counts apply to the bounded preview, which can inspect up to
+64 physical requests. The command follows the same source and aggregate
+artifact bounds and supports no provider traffic.
+See [cache configuration and privacy](prompt-caching.md#exact-prepared-preview-and-privacy).
 
 Prepared inspection bounds the root document at 16 MiB and bounds YAML
 expansion. The OpenAI Batch preview limits the combined configuration, reference,

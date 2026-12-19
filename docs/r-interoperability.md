@@ -1567,6 +1567,15 @@ supplied order and map the aliases in `batch_choice$choice_aliases` by
 presented position. The exact `pair_uid` identifies the scheduled occurrence.
 [CLI contract](cli-spec.md#offline-prepared-request-preview)
 
+For explicit OpenAI Responses or Anthropic Messages Batch preview, read the
+optional request `cache` object only after checking its version and exact
+preview availability. Preserve the character cohort and prefix digests and
+keep missing token estimates as null. `matching_requests` counts physical
+requests in this bounded preview. Use only the actual usage records for
+cache read, write or inferred cost interpretation. Comparative native
+preview keeps the original and presented choice positions distinct. See
+[the cache preview contract](data-contracts.md#prepared-request-preview-v1).
+
 ## RubricLLM M6A study handoff (2026-12-04)
 
 R scripts use the same explicit scoring, start, submit and eligible resume

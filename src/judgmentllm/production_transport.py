@@ -17,7 +17,6 @@ from typing import Literal, cast
 from pydantic import Field, field_validator, model_validator
 
 from judgmentllm.cache_policy import (
-    OPENAI_BATCH_CACHE_BREAKPOINTS,
     OPENAI_CACHE_MECHANISM,
     OPENAI_CACHE_TTL,
     OPENAI_EXPLICIT_BATCH_ROUTES,
@@ -463,16 +462,25 @@ class ExplicitCacheLayoutV1(_TransportModel):
         return self
 
     def blocks(self, prompt: str) -> tuple[str, ...]:
-        raw = prompt.encode("utf-8")
-        blocks: list[str] = []
-        start = 0
-        for prefix in self.prefixes:
-            end = prefix.prefix_bytes
-            if end >= len(raw) or bytes_digest(raw[:end]) != prefix.prefix_sha256:
-                raise TransportIntegrityError()
-            blocks.append(raw[start:end].decode("utf-8"))
-            start = end
-        return (*blocks, raw[start:].decode("utf-8"))
+        return split_cache_blocks(prompt, self.prefixes)
+
+
+def split_cache_blocks(
+    prompt: str, prefixes: tuple[CachePrefixV1, ...]
+) -> tuple[str, ...]:
+    raw = prompt.encode("utf-8")
+    blocks: list[str] = []
+    start = 0
+    for prefix in prefixes:
+        end = prefix.prefix_bytes
+        if (
+            not start < end < len(raw)
+            or bytes_digest(raw[:end]) != prefix.prefix_sha256
+        ):
+            raise TransportIntegrityError()
+        blocks.append(raw[start:end].decode("utf-8"))
+        start = end
+    return (*blocks, raw[start:].decode("utf-8"))
 
 
 class OutputCommitmentV4(_TransportModel):
@@ -542,14 +550,7 @@ class OutputCommitmentV4(_TransportModel):
                 or self.service_policy is None
                 or self.service_policy.wire_tier != "default"
                 or self.selection.authority_kind != "qualification_probe"
-                or (
-                    batch
-                    and (
-                        self.contract.task_kind != "rubric"
-                        or self.cache_breakpoints != OPENAI_BATCH_CACHE_BREAKPOINTS
-                        or self.service_policy.requested_tier is not None
-                    )
-                )
+                or (batch and self.service_policy.requested_tier is not None)
             ):
                 raise ValueError("explicit cache candidate scope differs")
         verify_policy_scope(

@@ -27,6 +27,7 @@ from judgmentllm.evidence.usage import (
     extract_anthropic_messages_usage,
     extract_openai_chat_usage,
     extract_provider_usage,
+    interpret_anthropic_messages_usage,
 )
 
 
@@ -157,6 +158,62 @@ def test_nested_anthropic_cache_counts_not_added() -> None:
     assert all(
         row.related_counter == "cache_write_tokens" for row in record.breakdown[-2:]
     )
+
+
+@pytest.mark.parametrize(
+    ("short", "long", "amount"),
+    [(1_000, 0, Decimal("0.00125")), (0, 1_000, Decimal("0.002"))],
+)
+def test_synthetic_sonnet_batch_ttl_cost_uses_disjoint_writes(
+    short: int, long: int, amount: Decimal
+) -> None:
+    usage = interpret_anthropic_messages_usage(
+        AnthropicMessagesUsageInput(
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_input_tokens=0,
+            cache_creation_input_tokens=1_000,
+            cache_creation=AnthropicCacheCreationInput(
+                ephemeral_5m_input_tokens=short, ephemeral_1h_input_tokens=long
+            ),
+        )
+    )
+    rates = {
+        "cache_creation.ephemeral_5m_input_tokens": Decimal("1.25"),
+        "cache_creation.ephemeral_1h_input_tokens": Decimal("2"),
+    }
+    estimated = (
+        sum(
+            (
+                row.value * rates[row.field]
+                for row in usage.breakdown
+                if row.field in rates
+            ),
+            Decimal(0),
+        )
+        / 1_000_000
+    )
+    record = extract_provider_usage(
+        identity(),
+        context(
+            provider="anthropic",
+            endpoint="messages",
+            requested_model="claude-sonnet-5-5",
+            invocation_kind="native_batch",
+        ),
+        usage,
+        estimated_cost=EstimatedCost(
+            amount=estimated,
+            currency="USD",
+            pricing_date=date(2026, 12, 19),
+            pricing_source="synthetic.price_fixture",
+            assumptions=("caller_supplied_rates", "excludes_taxes"),
+        ),
+    )
+    assert record.reported_cost is None and record.estimated_cost is not None
+    assert record.estimated_cost.amount == amount
+    assert record.cache_read_tokens == 0 and record.cache_write_tokens == 1_000
+    assert ProviderUsage.model_validate_json(record.model_dump_json()) == record
 
 
 def test_nested_counts_without_parent_do_not_invent_aggregate() -> None:
