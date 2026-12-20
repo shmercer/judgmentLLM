@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+from typing import Literal
 
 import httpx2
 import pytest
@@ -18,14 +22,16 @@ from judgmentllm.execution import managed_decisions
 from judgmentllm.execution.managed_decisions import (
     claim_managed_decisions_work,
     forward_managed_decisions,
-    retain_decisions_response,
 )
 from judgmentllm.execution.session import ExecutionWork
 from judgmentllm.persistence import authority
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import AuthorityNotReady, ManagedCatalog
 from judgmentllm.persistence.authority_execution import managed_executor
-from judgmentllm.persistence.authority_repository import authority_repository
+from judgmentllm.persistence.authority_repository import (
+    AuthorityRepository,
+    authority_repository,
+)
 from judgmentllm.persistence.decisions_account import (
     OpenAIDecisionsAccountProofV1,
     read_account_proof,
@@ -33,19 +39,31 @@ from judgmentllm.persistence.decisions_account import (
 )
 from judgmentllm.persistence.evidence import DecisionsEvidenceReceiptV3
 from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.receipts import read_acknowledgment
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation.decisions import prepare_managed_decisions_run
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
 from judgmentllm.transport import physical_identity
 
 
-@pytest.mark.parametrize("fail_account_barrier", [False, True])
+@pytest.mark.parametrize(
+    ("capture", "interruption"),
+    [
+        ("full", "after"),
+        ("minimal", "after"),
+        ("full", "account"),
+        ("minimal", "admission"),
+    ],
+)
 def test_openai_sdk_forward_follows_the_checked_original_account(
     private_directory: Path,
-    fail_account_barrier: bool,
+    capture: str,
+    interruption: Literal["account", "admission", "after"],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    spec = spec_for(private_directory / "inputs")
+    spec = spec_for(private_directory / "inputs").model_copy(
+        update={"capture": capture}
+    )
     configuration = private_directory / "spec.json"
     configuration.write_text(spec.model_dump_json(), encoding="utf-8")
     catalog = ManagedCatalog(private_directory / "active")
@@ -105,10 +123,21 @@ def test_openai_sdk_forward_follows_the_checked_original_account(
             fault.setattr(authority, "sync_file", fail_barrier)
             register_account_proof(repository, store, proof, owner_token=owner_token)
 
-    if fail_account_barrier:
+    def interrupt_admission(*_args: object) -> None:
+        raise RuntimeError("synthetic interruption during atomic result admission")
+
+    if interruption == "account":
         monkeypatch.setattr(
             managed_decisions, "register_account_proof", register_then_fail
         )
+    elif interruption == "admission":
+        monkeypatch.setattr(
+            AuthorityRepository, "_admit_decisions_group", interrupt_admission
+        )
+
+    def interrupt_after_result(stage: str, _identity: str) -> None:
+        if stage == "after_result":
+            raise RuntimeError("synthetic interruption after checked result")
 
     async def execute() -> None:
         try:
@@ -119,14 +148,16 @@ def test_openai_sdk_forward_follows_the_checked_original_account(
                 forward = forward_managed_decisions(
                     owner,
                     adapter,
+                    spec,
                     work,
                     submission,
                     evidence_bytes=1024**2,
                     admission_limit=4 * 1024**2,
                     free_space_floor=0,
                     preparation_seal=seal,
+                    fault=interrupt_after_result,
                 )
-                if fail_account_barrier:
+                if interruption == "account":
                     with pytest.raises(
                         AuthorityNotReady, match="storage barrier failed"
                     ):
@@ -141,17 +172,74 @@ def test_openai_sdk_forward_follows_the_checked_original_account(
                             free_space_floor=0,
                         )
                     return
-                await forward
-                response = await adapter.retrieve(
-                    request,
-                    submission_id=physical.submission_id,
-                    correlation_id=physical.correlation_id,
+                message = (
+                    "during atomic result admission"
+                    if interruption == "admission"
+                    else "after checked result"
                 )
-                evidence = retain_decisions_response(owner, spec, work, response)
-                assert isinstance(evidence, DecisionsEvidenceReceiptV3)
-                assert evidence.usage.input_tokens == 120
+                with pytest.raises(RuntimeError, match=message):
+                    await forward
         finally:
             await adapter.aclose()
 
     asyncio.run(execute())
-    assert calls == adapter.actual_call_count == int(not fail_account_barrier)
+    assert calls == adapter.actual_call_count == int(interruption != "account")
+    if interruption == "admission":
+        with authority_repository(catalog, read_only=True) as repository:
+            assert repository.get_submission(run_id, physical.submission_id).state == (
+                "submitting"
+            )
+            assert (
+                read_acknowledgment(
+                    repository.receipt_store(run_id), physical.submission_id
+                )
+                is None
+            )
+            assert (
+                repository.get_evidence_for_submission(run_id, physical.submission_id)
+                is None
+            )
+            assert not repository.get_results_for_attempt(run_id, physical.attempt_id)
+    elif interruption == "after":
+        with authority_repository(catalog, read_only=True) as repository:
+            evidence = repository.get_evidence_for_submission(
+                run_id, physical.submission_id
+            )
+            assert isinstance(evidence, DecisionsEvidenceReceiptV3)
+            assert evidence.usage.input_tokens == 120
+            assert evidence.retained is not None
+            assert (evidence.retained.relative_path is not None) == (capture == "full")
+            rows = repository.get_results_for_attempt(run_id, physical.attempt_id)
+            assert tuple(row.task_id for row in rows) == request.task_ids
+            assert len(rows) == 3 and all(row.status == "complete" for row in rows)
+            assert repository.get_submission(run_id, physical.submission_id).state == (
+                "resolved"
+            )
+        published = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "from judgmentllm.cli import app; app()",
+                "results",
+                "publish-decisions",
+                "--run",
+                run_id,
+                "--store",
+                str(catalog.root),
+                "--destination",
+                str(private_directory / "export"),
+                "--snapshot",
+                "--json",
+            ],
+            env={
+                name: value
+                for name, value in os.environ.items()
+                if not name.startswith("OPENAI_")
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        assert json.loads(published.stdout)["status"] == "ok"

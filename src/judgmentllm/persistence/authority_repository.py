@@ -287,6 +287,8 @@ class AuthorityRepository(Repository):
         owner_token: str,
         capacity_charge: int,
         retained_bytes: bytes | None = None,
+        acknowledgment: AcknowledgmentReceipt | None = None,
+        decisions: tuple[DecisionsOutcomeVectorV1, Sequence[Result]] | None = None,
     ) -> bool:
         """Admit a retained, already accepted response and its once-only usage."""
         response = receipt.response_receipt
@@ -304,12 +306,36 @@ class AuthorityRepository(Repository):
             ):
                 raise IntegrityError("Received bytes differ from the admitted capture.")
             capacity_charge += 4096 + 2 * len(retained_bytes)
-        fact = ReservedEvidence(
-            run_id, operation, evidence_digest(receipt), capacity_charge
-        )
+        fact_id = evidence_digest(receipt)
+        if acknowledgment is not None:
+            encoded = canonical_bytes(acknowledgment)
+            if (acknowledgment.run_id, acknowledgment.submission_id) != (
+                run_id,
+                operation,
+            ) or getattr(receipt, "acknowledgment_sha256", None) != bytes_digest(
+                encoded
+            ):
+                raise IntegrityError("Managed response differs from its acceptance.")
+            capacity_charge += 64 * 1024 + 4 * len(encoded)
+        if decisions is not None:
+            vector, results = decisions
+            if (vector.identity.run_id, vector.identity.submission_id) != (
+                run_id,
+                operation,
+            ):
+                raise IntegrityError("Managed results belong to another response.")
+            self._validate_decisions_group(vector, results, receipt)
+            fact_id = semantic_digest(
+                "managed-decisions-received-group-v1", [fact_id, vector]
+            )
+            capacity_charge += self._decisions_group_charge(vector, results)
+        fact = ReservedEvidence(run_id, operation, fact_id, capacity_charge)
 
         def admit() -> None:
             store = self.receipt_store(run_id)
+            if acknowledgment is not None:
+                publish_acknowledgment(store, acknowledgment)
+                apply_acknowledgment(self, acknowledgment, owner_token=owner_token)
             if retained_bytes is not None:
                 assert receipt.retained is not None
                 if (
@@ -324,6 +350,8 @@ class AuthorityRepository(Repository):
             commit_received_observation(
                 self, response, owner_token=owner_token, evidence=receipt
             )
+            if decisions is not None:
+                self._admit_decisions_group(*decisions)
 
         return self.record_reserved_fact(fact, owner_token, admit)
 
@@ -364,10 +392,30 @@ class AuthorityRepository(Repository):
         """Bind attribution to a committed observation and admit its exact group."""
         identity = vector.identity
         run_id = identity.run_id
-        store = self.receipt_store(run_id)
-        manifest = self.get_manifest(run_id).artifact.sha256
-        commitment = read_transport_commitment(store, identity.attempt_id)
         evidence = self.get_evidence_for_observation(run_id, vector.observation_id)
+        self._validate_decisions_group(vector, results, evidence)
+        reserved = ReservedEvidence(
+            run_id,
+            identity.submission_id,
+            semantic_digest("managed-decisions-result-vector-v1", vector),
+            self._decisions_group_charge(vector, results),
+        )
+        return self.record_reserved_fact(
+            reserved, owner_token, lambda: self._admit_decisions_group(vector, results)
+        )
+
+    def _validate_decisions_group(
+        self,
+        vector: DecisionsOutcomeVectorV1,
+        results: Sequence[Result],
+        evidence: EvidenceReceipt | None,
+    ) -> None:
+        identity = vector.identity
+        run_id = identity.run_id
+        manifest = self.get_manifest(run_id).artifact.sha256
+        commitment = read_transport_commitment(
+            self.receipt_store(run_id), identity.attempt_id
+        )
         if (
             not isinstance(commitment, DecisionsCommitmentV1)
             or commitment.identity != identity
@@ -375,6 +423,7 @@ class AuthorityRepository(Repository):
             or tuple(answer.key for answer in vector.answers)
             != tuple(question.key for question in commitment.questions)
             or not isinstance(evidence, DecisionsEvidenceReceiptV2)
+            or evidence.identity.observation_id != vector.observation_id
             or evidence.identity.submission_id != identity.submission_id
             or evidence.identity.attempt_id != identity.attempt_id
             or evidence.correlation_id != identity.correlation_id
@@ -387,29 +436,31 @@ class AuthorityRepository(Repository):
             raise IntegrityError(
                 "Managed Decisions results differ from accepted evidence."
             )
+
+    @staticmethod
+    def _decisions_group_charge(
+        vector: DecisionsOutcomeVectorV1, results: Sequence[Result]
+    ) -> int:
         encoded_size = len(canonical_bytes(vector)) + sum(
             len(canonical_bytes(row)) for row in results
         )
-        reserved = ReservedEvidence(
+        return 32 * 1024 * (1 + len(results)) + 4 * encoded_size
+
+    def _admit_decisions_group(
+        self, vector: DecisionsOutcomeVectorV1, results: Sequence[Result]
+    ) -> None:
+        identity = vector.identity
+        run_id = identity.run_id
+        artifact = publish_outcomes(self.receipt_store(run_id), vector)
+        self.register_artifact(run_id, artifact)
+        self.commit_results(
             run_id,
-            identity.submission_id,
-            semantic_digest("managed-decisions-result-vector-v1", vector),
-            32 * 1024 * (1 + len(results)) + 4 * encoded_size,
+            identity.attempt_id,
+            results,
+            observation_id=vector.observation_id,
+            unexpected_members=vector.unexpected_members,
+            unattributable_members=vector.unattributable_members,
         )
-
-        def admit() -> None:
-            artifact = publish_outcomes(store, vector)
-            self.register_artifact(run_id, artifact)
-            self.commit_results(
-                run_id,
-                identity.attempt_id,
-                results,
-                observation_id=vector.observation_id,
-                unexpected_members=vector.unexpected_members,
-                unattributable_members=vector.unattributable_members,
-            )
-
-        return self.record_reserved_fact(reserved, owner_token, admit)
 
     def commit_accepted_acknowledgment(
         self,

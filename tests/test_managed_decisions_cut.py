@@ -120,6 +120,7 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
                 forward_managed_decisions(
                     owner,
                     adapter,
+                    spec,
                     work,
                     submission,
                     evidence_bytes=512 * 1024,
@@ -394,6 +395,7 @@ def test_managed_nonacceptance_requires_original_reconciliation(
                 forward_managed_decisions(
                     owner,
                     adapter,
+                    spec,
                     work,
                     submission,
                     evidence_bytes=512 * 1024,

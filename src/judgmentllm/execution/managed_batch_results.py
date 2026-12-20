@@ -35,7 +35,15 @@ from judgmentllm.persistence.models import (
     ObservationRecord,
     SubmissionRecord,
 )
-from judgmentllm.persistence.native_batch import detail, fact, latest, put, register
+from judgmentllm.persistence.native_batch import (
+    BATCH_METADATA_MAX_BYTES,
+    detail,
+    fact,
+    latest,
+    put,
+    read_reference,
+    register,
+)
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV12,
     configuration_digest,
@@ -83,9 +91,8 @@ def retain_managed_batch_source(
     raw_index: bytes,
 ) -> ManagedBatchSource:
     """Retain terminal status, the source proof and its initial cursor together."""
-    if (
-        label not in {"output", "error"}
-        or len(raw_index) > shard.context.limits.max_record_bytes
+    if label not in {"output", "error"} or len(raw_index) > min(
+        shard.context.limits.max_record_bytes, BATCH_METADATA_MAX_BYTES
     ):
         raise IntegrityError("Managed Batch source exceeds its sealed bounds.")
     run_id, job = executor.run_id, status.submission_id
@@ -151,6 +158,49 @@ def retain_managed_batch_source(
             register_source,
         )
     return ManagedBatchSource(submission, label, commitment, index)
+
+
+def reopen_managed_batch_source(
+    executor: ManagedExecutor,
+    shard: BatchShardV1,
+    job: str,
+    label: Literal["output", "error"],
+) -> tuple[ManagedBatchSource, BatchCursorV1] | None:
+    """Recover a checked source and its exact cursor without reacquiring its index."""
+    run_id = executor.run_id
+    if shard.run_id != run_id or label not in {"output", "error"}:
+        raise IntegrityError("Managed Batch source requires its original job.")
+    source_id = _source_id(job, label, shard)
+    reference = f"batch/sources/{source_id}"
+    with executor.repository(read_only=True) as repository:
+        submission = repository.get_submission(run_id, job)
+        commitment = read_reference(
+            repository, run_id, f"{reference}/proof.json", BatchSourceCommitmentV1
+        )
+        index = read_reference(
+            repository, run_id, f"{reference}/index.json", BatchSourceIndexV1
+        )
+        cursor = latest(repository, run_id, "cursor", source_id, BatchCursorV1)
+        if commitment is None and index is None and cursor is None:
+            return None
+        if (
+            commitment is None
+            or index is None
+            or cursor is None
+            or submission.batch_uid != shard.shard_id
+            or submission.certainty != "accepted"
+            or commitment.source_id != source_id
+            or cursor.source_id != source_id
+            or cursor.submission_id != job
+            or cursor.index_sha256 != commitment.index_sha256
+            or not 0 <= cursor.position < len(index.prefix_sha256)
+            or cursor.prefix_sha256 != index.prefix_sha256[cursor.position]
+            or (cursor.exhausted and cursor.position != len(index.prefix_sha256) - 1)
+        ):
+            raise IntegrityError(
+                "Managed Batch source differs from its checked cursor."
+            )
+        return ManagedBatchSource(submission, label, commitment, index), cursor
 
 
 def commit_managed_batch_member(

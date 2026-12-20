@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from judgmentllm.config import RunSpecV4
+from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
 from judgmentllm.decisions.transport import (
+    DecisionsDependencyV1,
     PreparedDecisionsRequestV1,
     PreparedDecisionsRequestV2,
 )
@@ -13,7 +15,12 @@ from judgmentllm.execution.evidence import (
     received_evidence_receipt,
 )
 from judgmentllm.execution.retry import require_explicit_retry_account
-from judgmentllm.execution.session import ExecutionWork, Fault, acknowledgment_receipt
+from judgmentllm.execution.session import (
+    ExecutionWork,
+    Fault,
+    acknowledgment_receipt,
+    result_provenance,
+)
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ReservedEvidence
 from judgmentllm.persistence.authority_content import CONTENT_CHUNK_BYTES
@@ -225,6 +232,7 @@ def claim_managed_decisions_work(
 async def forward_managed_decisions(
     executor: ManagedExecutor,
     adapter: ProviderAdapter,
+    spec: RunSpecV4,
     work: ExecutionWork,
     submission: SubmissionRecord,
     *,
@@ -265,6 +273,7 @@ async def forward_managed_decisions(
         if (
             authorization is None
             or authorization.manifest_sha256 != manifest_sha256
+            or manifest.configuration_sha256 != configuration_digest(spec)
             or read_transport_commitment(store, work.attempt_id)
             != wire.transport_commitment
         ):
@@ -316,7 +325,21 @@ async def forward_managed_decisions(
         accepted = await submit()
     if fault is not None:
         fault("after_submit", wire.request_uid)
-    _commit_acknowledgment(executor, work, accepted)
+    if isinstance(adapter, OpenAIDecisionsAdapter):
+        response = await adapter.retrieve(
+            wire, submission_id=work.submission_id, correlation_id=work.correlation_id
+        )
+        retain_decisions_response(
+            executor,
+            spec,
+            work,
+            response,
+            acceptance=(adapter, accepted),
+        )
+        if fault is not None:
+            fault("after_result", wire.request_uid)
+    else:
+        _commit_acknowledgment(executor, work, accepted)
 
 
 async def recover_managed_decisions_response(
@@ -422,6 +445,8 @@ def retain_decisions_response(
     spec: RunSpecV4,
     work: ExecutionWork,
     response: ProviderResponse,
+    *,
+    acceptance: tuple[OpenAIDecisionsAdapter, ProviderAcknowledgmentV2] | None = None,
 ) -> DecisionsEvidenceReceiptV2:
     """Record an accepted response from approved bytes with no transport under a fence."""
     wire = work.prepared
@@ -444,18 +469,24 @@ def retain_decisions_response(
             "Managed Decisions capture belongs to another physical operation."
         )
     original_sha256 = bytes_digest(response.raw)
+    new_acknowledgment = (
+        acknowledgment_receipt(run_id, work, acceptance[1])
+        if acceptance is not None
+        else None
+    )
     with executor.repository(read_only=True) as repository:
         store = repository.receipt_store(run_id)
         manifest = _load_manifest(repository, run_id, unsealed=False)
         authorization = read_authorization(store)
-        acknowledgment = read_acknowledgment(store, submission_id)
+        saved_acknowledgment = read_acknowledgment(store, submission_id)
+        acknowledgment = new_acknowledgment or saved_acknowledgment
+        manifest_sha256 = repository.get_manifest(run_id).artifact.sha256
         prior = repository.get_evidence_for_submission(run_id, submission_id)
         if (
             not isinstance(manifest, ExecutableRunManifestV8)
             or manifest.configuration_sha256 != configuration_digest(spec)
             or authorization is None
-            or authorization.manifest_sha256
-            != repository.get_manifest(run_id).artifact.sha256
+            or authorization.manifest_sha256 != manifest_sha256
             or authorization.authorization.capture != spec.capture
             or not isinstance(acknowledgment, AcknowledgmentReceiptV2)
             or read_transport_commitment(store, work.attempt_id)
@@ -465,12 +496,21 @@ def retain_decisions_response(
             or acknowledgment.response_evidence.response_sha256 != original_sha256
             or acknowledgment.response_evidence.response_byte_length
             != len(response.raw)
+            or (
+                saved_acknowledgment is not None
+                and saved_acknowledgment != acknowledgment
+            )
         ):
             raise IntegrityError(
                 "Managed Decisions capture differs from accepted evidence."
             )
         acknowledgment.verify_submission(
             repository.get_submission(run_id, submission_id)
+        )
+        prompt = (
+            repository.get_registered_artifact(run_id, wire.prompt_sha256)
+            if acceptance is not None
+            else None
         )
     receipt_type = _RECEIPTS.get(type(acknowledgment))
     if receipt_type is None:
@@ -550,6 +590,45 @@ def retain_decisions_response(
                 "Reopened Decisions capture differs from committed evidence."
             )
         return evidence
+    group = None
+    if acceptance is not None:
+        if (
+            not isinstance(wire, PreparedDecisionsRequestV2)
+            or not isinstance(work.dependency, DecisionsDependencyV1)
+            or not isinstance(evidence, DecisionsEvidenceReceiptV3)
+            or prompt is None
+        ):
+            raise IntegrityError(
+                "Managed OpenAI results require their exact preparation."
+            )
+        parsed = acceptance[0].parse_decisions(response, wire)
+        if parsed.response_sha256 != original_sha256:
+            raise IntegrityError("Managed parser lost its original response binding.")
+        interpreted = interpret_decisions(parsed, spec, work.dependency, wire)
+        results = tuple(
+            result_provenance(
+                result,
+                spec,
+                manifest_sha256=manifest_sha256,
+                prompt_path=prompt.relative_path,
+                raw_path=raw.relative_path
+                if evidence.retained_kind != "filtered_replay"
+                and evidence.response_retention != "omitted"
+                and raw.byte_length
+                else None,
+            )
+            for result in interpreted.results
+        )
+        group = (
+            outcome_vector(
+                interpreted,
+                results,
+                wire,
+                observation_id=observation_id,
+                response_sha256=original_sha256,
+            ),
+            results,
+        )
     inline = None
     if raw.relative_path is not None and len(retained) <= CONTENT_CHUNK_BYTES:
         inline = retained
@@ -561,5 +640,7 @@ def retain_decisions_response(
             owner_token=executor.owner.token,
             capacity_charge=64 * 1024 + 4 * len(canonical_bytes(evidence)),
             retained_bytes=inline,
+            acknowledgment=new_acknowledgment,
+            decisions=group,
         )
     return evidence

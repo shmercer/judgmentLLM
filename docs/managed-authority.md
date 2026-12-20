@@ -148,12 +148,27 @@ accepted acknowledgments, observations, initial usage and selected Batch facts
 share the managed read and write primitives. The shared observation commit
 binds retained response and evidence metadata atomically. Managed Decisions
 result admission binds the retained response, transport, named answers and
-exact normalized group before using reserved capacity. A selected cut retains
-canonical scientific provenance and coverage. It replays exact normalized
+exact normalized group before using reserved capacity. The internal OpenAI
+Decisions path checks the registered credential proof before transport. It
+admits complete responses, acknowledgment, initial usage and the normalized
+group in one checked transaction. This lets a restart recover an admitted
+minimal-capture result after the adapter's response buffer is gone. A process
+interruption before local admission can leave the original OpenAI operation
+unresolved. That operation does not regain permission to dispatch. A selected
+cut retains canonical scientific provenance and coverage. It replays exact normalized
 results through its result watermark, even after new results or usage revisions
 arrive. The CLI can regenerate an earlier export and reopen it without the
 active catalog. Public managed preparation, provider execution, retry and
 original-run continuation remain integration gates, as do both R clients.
+
+The internal synthetic native Batch path preserves the exact existing
+preparation seal and membership for full and minimal capture. It captures
+original operation intent and verified receipts and retains the typed result
+sources. After a create acknowledgment is lost, reconciliation can restore the
+original accepted job. Verified member admission advances the respective
+source cursor in the same checked transaction as its retained evidence,
+normalized group and reported usage. Capacity remains reserved until both
+sources are exhausted and the exact membership is settled.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

@@ -1019,7 +1019,6 @@ def test_managed_native_batch_preparation_preserves_exact_members(
 
     from judgmentllm.batch_models import (
         BatchControlOptionsV1,
-        BatchCursorV1,
         BatchMemberReceiptV1,
         BatchMemberV1,
         BatchOperationIntentV1,
@@ -1027,6 +1026,7 @@ def test_managed_native_batch_preparation_preserves_exact_members(
     from judgmentllm.execution.managed_batch_results import (
         commit_managed_batch_member,
         finish_managed_batch_source,
+        reopen_managed_batch_source,
         retain_managed_batch_source,
     )
     from judgmentllm.execution.native_batch import (
@@ -1038,7 +1038,6 @@ def test_managed_native_batch_preparation_preserves_exact_members(
     from judgmentllm.persistence.artifacts import ArtifactStore
     from judgmentllm.persistence.authority_execution import managed_executor
     from judgmentllm.persistence.hashing import semantic_digest
-    from judgmentllm.persistence.native_batch import latest
     from judgmentllm.preparation import prepare_managed_batch_run, prepare_run
     from judgmentllm.preparation.batch import (
         encode_row,
@@ -1203,17 +1202,24 @@ def test_managed_native_batch_preparation_preserves_exact_members(
             ]
             expected = {key: request for key, (_, _, request) in compiled.items()}
             for label in ("output", "error"):
+                assert (
+                    reopen_managed_batch_source(
+                        recovery, shard, create.instance_id, label
+                    )
+                    is None
+                )
                 proof, raw_index = await original.result_index(
                     create.instance_id, remote_id, label, requests
                 )
                 source = retain_managed_batch_source(
                     recovery, shard, status, label, proof, raw_index
                 )
-                with recovery.repository(read_only=True) as repository:
-                    cursor = latest(
-                        repository, "batch", "cursor", proof.source_id, BatchCursorV1
-                    )
-                assert cursor is not None
+                reopened = reopen_managed_batch_source(
+                    recovery, shard, create.instance_id, label
+                )
+                assert reopened is not None
+                reopened_source, cursor = reopened
+                assert reopened_source == source and cursor.position == 0
                 raw_rows = b"".join(
                     [
                         chunk
@@ -1250,6 +1256,12 @@ def test_managed_native_batch_preparation_preserves_exact_members(
                         position,
                         raw_row,
                     )
+                    reopened = reopen_managed_batch_source(
+                        recovery, shard, create.instance_id, label
+                    )
+                    assert reopened is not None
+                    source, cursor = reopened
+                    assert cursor.position == position + 1 and not cursor.exhausted
                 assert finish_managed_batch_source(recovery, shard, source)
                 assert not finish_managed_batch_source(recovery, shard, source)
 
@@ -1275,6 +1287,16 @@ def test_managed_native_batch_preparation_preserves_exact_members(
                     (create.instance_id,),
                 ).fetchone()[0]
                 == 0
+            )
+    with managed_executor(catalog, "batch") as reopened:
+        for label in ("output", "error"):
+            terminal = reopen_managed_batch_source(
+                reopened, shard, create.instance_id, label
+            )
+            assert terminal is not None
+            _, cursor = terminal
+            assert cursor.exhausted and cursor.position == (
+                2 if label == "output" else 0
             )
     with closing(adapter.connect()) as connection:
         assert (
