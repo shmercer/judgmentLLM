@@ -281,6 +281,27 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
     assert adapter.ledger.acceptance_count() == 1
     assert adapter.submit_calls == adapter.forward_entries == 1
     assert recovered_adapter.submit_calls == recovered_adapter.forward_entries == 0
+    resumed = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "from judgmentllm.cli import app; app()",
+            "runs",
+            "resume",
+            "--run",
+            run_id,
+            "--store",
+            str(catalog.root),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert ControlEnvelope.model_validate_json(resumed.stdout).run_status == "completed"
+    assert adapter.ledger.acceptance_count() == 1
     status = get_run(run_id, store=catalog.root)
     assert status.decisions is not None and status.attempts == 1 and status.results == 3
     assert list_runs(store=catalog.root).runs == (status,)

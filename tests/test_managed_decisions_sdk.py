@@ -113,6 +113,9 @@ def test_managed_preparation_identity_and_seal_through_public_commands(
     assert envelope["data"]["source_manifest_sha256"] == seal
     assert envelope["data"]["preparation_identity"] == identity
     assert envelope["artifacts"]["manifest"] is None
+    held = runner.invoke(app, ["runs", "start", *args, "--preparation-seal", seal])
+    assert held.exit_code != 0
+    assert "outstanding work" in held.stdout
     with authority_repository(catalog, read_only=True) as repository:
         assert tuple(repository.iter_submissions(run_id)) == ()
 
@@ -286,12 +289,33 @@ def test_openai_sdk_forward_follows_the_checked_original_account(
             assert repository.get_submission(run_id, physical.submission_id).state == (
                 "resolved"
             )
+        cli = [sys.executable, "-I", "-c", "from judgmentllm.cli import app; app()"]
+        env = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.startswith("OPENAI_")
+        }
+        reopened = subprocess.run(
+            [
+                *cli,
+                "runs",
+                "resume",
+                "--run",
+                run_id,
+                "--store",
+                str(catalog.root),
+                "--json",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        assert json.loads(reopened.stdout)["run_status"] == "completed"
         published = subprocess.run(
             [
-                sys.executable,
-                "-I",
-                "-c",
-                "from judgmentllm.cli import app; app()",
+                *cli,
                 "results",
                 "publish-decisions",
                 "--run",
@@ -303,11 +327,7 @@ def test_openai_sdk_forward_follows_the_checked_original_account(
                 "--snapshot",
                 "--json",
             ],
-            env={
-                name: value
-                for name, value in os.environ.items()
-                if not name.startswith("OPENAI_")
-            },
+            env=env,
             capture_output=True,
             text=True,
             check=True,

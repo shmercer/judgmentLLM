@@ -1669,6 +1669,32 @@ async def aresume_run(
 ) -> RunSummary:
     """Recover original work and optionally authorize one exact retry subset."""
     start_prepared = _start_prepared or _preparation_seal is not None
+    managed_root = discover_store(store, spec)
+    if not (start_prepared and store is None) and directory_uses_authority(
+        managed_root
+    ):
+        from judgmentllm.execution.managed_decisions import settle_managed_decisions
+
+        identifier = str(run_id)
+        with _errors(identifier, managed_root):
+            if retry is not None or mock is not None or use_frozen_snapshot:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Managed local recovery uses the original store and saved evidence.",
+                )
+            _progress(progress, "started", identifier, managed_root)
+            await asyncio.to_thread(
+                settle_managed_decisions,
+                managed_root,
+                identifier,
+                spec=spec,
+                expected_manifest_sha256=expected_manifest_sha256,
+                preparation_seal=_preparation_seal,
+                start_prepared=start_prepared,
+            )
+            result = _summary(identifier, managed_root)
+            _progress(progress, "finished", identifier, managed_root)
+            return result
     with _errors():
         if start_prepared:
             if store is None:

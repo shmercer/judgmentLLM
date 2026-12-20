@@ -171,8 +171,11 @@ normalized results through its result watermark, even after new results or
 usage revisions arrive. The CLI can regenerate an earlier export and reopen
 it without the active catalog. An initialized managed catalog supports the
 offline Decisions preparation identity, seal and proof commands. Public
-provider execution, retry and original-run continuation remain integration
-gates, as do both R clients.
+`runs resume` can also derive final local status from a fully admitted
+Decisions run, using its original catalog and no provider credentials.
+Operations with outstanding work still require managed provider continuation.
+Public provider execution and retry remain integration gates, as do both R
+clients.
 
 The internal TypeSafe and Gemini Decisions routes use the same atomic
 admission and the existing typed provider gates. The checked store can also

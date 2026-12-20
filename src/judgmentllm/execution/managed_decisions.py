@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from judgmentllm.config import RunSpecV4
+from pathlib import Path
+
+from judgmentllm.config import RunSpecification, RunSpecV4
 from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
 from judgmentllm.decisions.transport import (
     DecisionsDependencyV1,
@@ -28,10 +30,14 @@ from judgmentllm.execution.session import (
     acknowledgment_receipt,
     result_provenance,
 )
+from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ReservedEvidence
 from judgmentllm.persistence.authority_content import CONTENT_CHUNK_BYTES
-from judgmentllm.persistence.authority_execution import ManagedExecutor
+from judgmentllm.persistence.authority_execution import (
+    ManagedExecutor,
+    managed_executor,
+)
 from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.decisions_account import (
     OpenAIDecisionsAccountProofV1,
@@ -107,6 +113,89 @@ _RECEIPTS = {
     AcknowledgmentReceiptV4: DecisionsEvidenceReceiptV4,
     AcknowledgmentReceiptV5: DecisionsEvidenceReceiptV5,
 }
+
+
+def settle_managed_decisions(
+    root: str | Path,
+    run_id: str,
+    *,
+    spec: RunSpecification | None,
+    expected_manifest_sha256: str | None,
+    preparation_seal: str | None,
+    start_prepared: bool,
+) -> None:
+    """Finish an already admitted Decisions run using only its original catalog."""
+    with (
+        managed_executor(root, run_id) as executor,
+        executor.repository() as repository,
+    ):
+        run = repository.get_run(run_id)
+        if run.manifest_sha256 is None:
+            raise LifecycleError(
+                "validation", "Managed recovery requires a committed seal"
+            )
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if not isinstance(manifest, ExecutableRunManifestV8):
+            raise LifecycleError(
+                "unsupported_capability", "Use the native Batch controls for this run"
+            )
+        if (
+            expected_manifest_sha256 is not None
+            and expected_manifest_sha256 != run.manifest_sha256
+        ) or (preparation_seal is not None and preparation_seal != run.manifest_sha256):
+            raise LifecycleError("validation", "Saved Decisions run seal differs")
+        if start_prepared and manifest.bound_start_identity_sha256 is None:
+            raise LifecycleError(
+                "validation", "Bound start requires its original preparation"
+            )
+        if manifest.requires_bound_seal and preparation_seal is None:
+            raise LifecycleError(
+                "validation", "Use runs start with the original preparation seal"
+            )
+        if spec is not None and (
+            not isinstance(spec, RunSpecV4)
+            or configuration_digest(spec) != manifest.configuration_sha256
+        ):
+            raise LifecycleError(
+                "validation", "Configuration differs from the original run"
+            )
+        manifest.verify_bound_start_identity(repository.root, run.created_at)
+        if run.state == "cancelled":
+            return
+        summary = repository.summary(run_id)
+        pending = repository.connection.execute(
+            "SELECT 1 FROM attempts WHERE run_id=? AND state IN "
+            "('prepared','claimed','submitting','uncertain','acknowledged','response_saved') "
+            "LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        missing = repository.connection.execute(
+            "SELECT 1 FROM tasks AS task WHERE run_id=? AND NOT EXISTS "
+            "(SELECT 1 FROM results AS result "
+            "WHERE result.run_id=task.run_id AND result.task_id=task.task_id) LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if (
+            pending is not None
+            or missing is not None
+            or summary.unresolved_submissions
+            or summary.tasks != manifest.logical_task_count
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Managed provider continuation is unavailable for outstanding work. "
+                "Keep the original store for reconciliation.",
+            )
+        target = (
+            "completed"
+            if summary.logical_completed_tasks == summary.tasks
+            else "partial"
+        )
+        if summary.state != target:
+            with repository.execution_transaction(run_id, executor.owner.token):
+                if summary.state != "running":
+                    repository.transition("run", run_id, run_id, "running")
+                repository.transition("run", run_id, run_id, target)
 
 
 def _require_live_route(
