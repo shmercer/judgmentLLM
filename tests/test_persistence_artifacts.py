@@ -2,7 +2,12 @@
 
 import errno
 import os
+import stat
+import sys
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from io import BufferedReader
 from pathlib import Path
 from typing import Any
 
@@ -12,10 +17,10 @@ from judgmentllm.persistence import artifacts
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import (
-    ArtifactIdentity,
     ArtifactIntegrityError,
     PersistenceError,
 )
+from judgmentllm.persistence.namespace import rename_directory_exclusive
 
 
 def test_publish_reopen_read_and_reuse_exact_bytes(tmp_path: Path) -> None:
@@ -238,56 +243,169 @@ def test_temporary_corruption_never_published(
     assert list(tmp_path.rglob(bytes_digest(b"original"))) == []
 
 
-def test_change_between_verify_and_read_is_detected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_same_length_change_before_open_is_detected(tmp_path: Path) -> None:
     store = ArtifactStore(tmp_path)
     identity = store.put(b"original")
-    verify = store.verify
-    target = verify(identity)
+    target = store.verify(identity)
     assert target is not None and store.read(identity) == b"original"
     changes: list[Path] = []
 
-    def change_after_verify(checked: ArtifactIdentity) -> Path | None:
-        path = verify(checked)
-        if checked == identity:
-            assert path is not None and path == target
-            # A same-length replacement requires the digest check to catch it.
-            assert path.write_bytes(b"modified") == identity.byte_length
-            changes.append(path)
-        return path
+    def change_before_open(path: Path, length: int) -> Any:
+        assert path == target
+        assert path.write_bytes(b"modified") == length
+        changes.append(path)
+        return artifacts.open_regular_file(path, byte_length=length)
 
-    monkeypatch.setattr(store, "verify", change_after_verify)
+    reader = ArtifactStore(tmp_path, create=False, verify_open=change_before_open)
     with pytest.raises(ArtifactIntegrityError, match="changed while being read"):
-        store.read(identity)
+        reader.read(identity)
     assert changes == [target] and target.read_bytes() == b"modified"
 
 
-def test_disappearance_between_verify_and_read_is_detected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_disappearance_before_open_is_detected(tmp_path: Path) -> None:
     store = ArtifactStore(tmp_path)
     identity = store.put(b"original")
-    verify = store.verify
-    target = verify(identity)
+    target = store.verify(identity)
     assert target is not None and store.read(identity) == b"original"
     removals: list[Path] = []
 
-    def remove_after_verify(checked: ArtifactIdentity) -> Path | None:
-        path = verify(checked)
-        if checked == identity:
-            assert path is not None and path == target
-            path.unlink()
-            removals.append(path)
-        return path
+    def remove_before_open(path: Path, length: int) -> Any:
+        assert path == target
+        path.unlink()
+        removals.append(path)
+        return artifacts.open_regular_file(path, byte_length=length)
 
-    monkeypatch.setattr(store, "verify", remove_after_verify)
+    reader = ArtifactStore(tmp_path, create=False, verify_open=remove_before_open)
     with pytest.raises(ArtifactIntegrityError, match="unreadable") as error:
-        store.read(identity)
+        reader.read(identity)
     assert removals == [target] and not target.exists()
     cause = error.value.__context__
     assert isinstance(cause, FileNotFoundError) and cause.filename == str(target)
     assert str(error.value) == "retained artifact is missing or unreadable"
+
+
+def test_read_rejects_same_bytes_at_replaced_name(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path)
+    identity = store.put(b"original")
+    replacement = tmp_path / "another-file"
+    replacement.write_bytes(b"original")
+
+    @contextmanager
+    def replace_after_read(path: Path, length: int) -> Generator[BufferedReader]:
+        with artifacts.open_regular_file(path, byte_length=length) as stream:
+            yield stream
+        replacement.replace(path)
+
+    reader = ArtifactStore(tmp_path, create=False, verify_open=replace_after_read)
+    with pytest.raises(ArtifactIntegrityError, match="changed while being read"):
+        reader.read(identity)
+
+
+def test_read_rejects_other_file_with_same_bytes_from_custom_reader(
+    tmp_path: Path,
+) -> None:
+    store = ArtifactStore(tmp_path)
+    identity = store.put(b"original")
+    alternate = tmp_path / "another-file"
+    alternate.write_bytes(b"original")
+    events = []
+
+    @contextmanager
+    def other_file(path: Path, length: int) -> Generator[BufferedReader]:
+        assert path == store.root / identity.relative_path  # type: ignore[operator]
+        assert length == identity.byte_length
+        events.append("enter")
+        try:
+            with alternate.open("rb") as stream:
+                yield stream
+        finally:
+            events.append("exit")
+
+    reader = ArtifactStore(tmp_path, create=False, verify_open=other_file)
+    with pytest.raises(ArtifactIntegrityError, match="changed while being read"):
+        reader.read(identity)
+    assert events == ["enter", "exit"]
+    assert store.read(identity) == b"original"
+
+
+def test_read_keeps_custom_readers_post_read_verification(tmp_path: Path) -> None:
+    store = ArtifactStore(tmp_path)
+    identity = store.put(b"original")
+
+    @contextmanager
+    def verified_reader(path: Path, length: int) -> Generator[BufferedReader]:
+        with artifacts.open_regular_file(path, byte_length=length) as stream:
+            yield stream
+        raise ArtifactIntegrityError("custom proof failed")
+
+    reader = ArtifactStore(tmp_path, create=False, verify_open=verified_reader)
+    with pytest.raises(ArtifactIntegrityError, match="custom proof failed"):
+        reader.read(identity)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux strict directory sync")
+def test_strict_reference_reports_sync_failure_after_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ArtifactStore(tmp_path, require_namespace_sync=True)
+    identity = store.put(b"original")
+    reference = "receipts/attempt.json"
+    target = tmp_path / reference
+    original_sync = os.fsync
+
+    def fail_after_publication(descriptor: int) -> None:
+        if target.exists() and stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError(errno.ENOTSUP, "directory sync unavailable")
+        original_sync(descriptor)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "fsync", fail_after_publication)
+        with pytest.raises(PersistenceError, match="could not be durably published"):
+            store.publish_reference(identity, reference)
+    assert target.read_bytes() == b"original"
+    assert store.publish_reference(identity, reference) == target
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux strict directory sync")
+def test_strict_reference_syncs_entire_namespace_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ArtifactStore(tmp_path, require_namespace_sync=True)
+    identity = store.put(b"original")
+    reference = "receipts/group/part/attempt.json"
+    expected = store.root / reference
+    synced: list[Path] = []
+    real_sync = artifacts.sync_directory_path
+
+    def observe(directory: Path) -> None:
+        assert expected.read_bytes() == b"original"
+        real_sync(directory)
+        synced.append(directory)
+
+    monkeypatch.setattr(artifacts, "sync_directory_path", observe)
+    assert store.publish_reference(identity, reference) == expected
+    assert synced == list(expected.parents)[:4]
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "darwin"}, reason="native exclusive directory rename"
+)
+def test_exclusive_directory_rename_does_not_replace_empty_target(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "staged"
+    source.mkdir()
+    (source / "receipt").write_bytes(b"original")
+    (tmp_path / "existing").mkdir()
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(FileExistsError):
+            rename_directory_exclusive(parent, "staged", "existing")
+        assert list((tmp_path / "existing").iterdir()) == []
+        rename_directory_exclusive(parent, "staged", "cut")
+        assert (tmp_path / "cut" / "receipt").read_bytes() == b"original"
+    finally:
+        os.close(parent)
 
 
 def test_cleanup_failure_is_safe_and_published_object_is_complete(

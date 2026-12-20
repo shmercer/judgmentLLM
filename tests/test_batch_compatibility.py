@@ -6,11 +6,12 @@ import io
 import json
 import sqlite3
 import tarfile
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from functools import partial
+from io import BufferedReader
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import IO, Any, Literal, get_args
+from typing import Any, Literal, get_args
 
 import pytest
 from pydantic import BaseModel
@@ -1388,25 +1389,26 @@ def test_v12_named_audit_requires_original_seal_and_retained_companions(
     object_opens = 0
     missing = FileNotFoundError("private-bundle-open-sentinel")
     read = ArtifactStore.read
-    path_open = Path.open
+    from judgmentllm.persistence import artifacts as stored_artifacts
+
+    open_regular = stored_artifacts.open_regular_file
 
     def open_bundle_object(
-        path: Path, mode: str = "r", *args: Any, **kwargs: Any
-    ) -> IO[Any]:
+        path: Path, *, byte_length: int | None = None, max_bytes: int | None = None
+    ) -> AbstractContextManager[BufferedReader]:
         nonlocal object_opens
-        if path == bundle_object and mode == "rb":
+        if path == bundle_object:
             object_opens += 1
-            if object_opens == 2:
-                raise missing
-        return path_open(path, mode, *args, **kwargs)
+            raise missing
+        return open_regular(path, byte_length=byte_length, max_bytes=max_bytes)
 
     def read_bundle_object(current: ArtifactStore, checked: ArtifactIdentity) -> bytes:
         if current.root != store.root or checked != bundle_identity:
             return read(current, checked)
-        # Arm only inside the registered object's read. Named-reference
-        # validation separately verifies the same object before reaching here.
+        # Named-reference validation has already succeeded. Fail the single
+        # subsequent open of the registered object inside the retained read.
         with monkeypatch.context() as reopening:
-            reopening.setattr(Path, "open", open_bundle_object)
+            reopening.setattr(stored_artifacts, "open_regular_file", open_bundle_object)
             return read(current, checked)
 
     before = snapshot()
@@ -1424,7 +1426,7 @@ def test_v12_named_audit_requires_original_seal_and_retained_companions(
     else:
         assert reason in str(failure)
     if bundle_object is not None:
-        assert object_opens == 2
+        assert object_opens == 1
         assert isinstance(failure, ArtifactIntegrityError)
         assert failure.__context__ is missing
         assert str(failure) == reason
