@@ -8,13 +8,11 @@ binding it to an accepted submission in the registry.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Literal, cast
 
 from pydantic import Field, field_validator, model_validator
 
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -23,6 +21,11 @@ from judgmentllm.persistence.models import (
     ExecutionModel,
     ObservationRecord,
     SubmissionRecord,
+)
+from judgmentllm.persistence.receipt_store import (
+    PublicationT,
+    ReceiptReader,
+    ReceiptWriter,
 )
 
 
@@ -291,8 +294,8 @@ def _acknowledgment_path(submission_id: str) -> str:
 
 
 def publish_acknowledgment(
-    store: ArtifactStore, receipt: AcknowledgmentReceipt
-) -> Path:
+    store: ReceiptWriter[PublicationT], receipt: AcknowledgmentReceipt
+) -> PublicationT:
     """Durably bind accepted identities before the registry acknowledgment."""
     try:
         receipt_type = (
@@ -316,13 +319,13 @@ def publish_acknowledgment(
 
 
 def read_acknowledgment(
-    store: ArtifactStore, submission_id: str
+    store: ReceiptReader, submission_id: str
 ) -> AcknowledgmentReceipt | AcknowledgmentReceiptV2 | None:
     """Read verified immutable acknowledged identities for conservative recovery."""
-    path = store.reference_path(_acknowledgment_path(submission_id))
     try:
-        with open_regular_file(path, max_bytes=65536) as stream:
-            encoded = stream.read(65537)
+        encoded = store.read_reference(
+            _acknowledgment_path(submission_id), max_bytes=65536
+        )
     except FileNotFoundError:
         return None
     except OSError:
@@ -373,7 +376,9 @@ def _relative_path(submission_id: str) -> str:
     return f"receipts/{bytes_digest(submission_id.encode('utf-8'))}.json"
 
 
-def publish_receipt(store: ArtifactStore, receipt: ResponseReceipt) -> Path:
+def publish_receipt(
+    store: ReceiptWriter[PublicationT], receipt: ResponseReceipt
+) -> PublicationT:
     """Publish identifiable evidence before its observation transaction commits."""
     try:
         receipt = ResponseReceipt.model_validate_json(canonical_bytes(receipt))
@@ -384,14 +389,10 @@ def publish_receipt(store: ArtifactStore, receipt: ResponseReceipt) -> Path:
     return store.publish_reference(identity, _relative_path(receipt.submission_id))
 
 
-def read_receipt(store: ArtifactStore, submission_id: str) -> ResponseReceipt | None:
+def read_receipt(store: ReceiptReader, submission_id: str) -> ResponseReceipt | None:
     """Verify an existing named receipt and retained bytes; absent means absent."""
-    path = store.reference_path(_relative_path(submission_id))
     try:
-        with open_regular_file(path, max_bytes=65536) as stream:
-            # Metadata is intentionally bounded, including when a sidecar was
-            # corrupted. No response bytes occur inside this representation.
-            encoded = stream.read(65537)
+        encoded = store.read_reference(_relative_path(submission_id), max_bytes=65536)
     except FileNotFoundError:
         return None
     except OSError:

@@ -1,0 +1,101 @@
+# Managed execution authority
+
+Package E uses one versioned transactional store for new managed runs. The
+connection layer is internal to JudgmentLLM. Provider handlers supply verified
+facts and perform transport. The R packages use the versioned backend CLI and
+verified exports.
+
+## Store and runtime
+
+Managed format v1 expects a private, local researcher-owned directory and
+the approved standalone CPython 3.12.16 / SQLite 3.55.0 distribution. The
+runtime allowlist binds the executable, SQLite source and platform library.
+Use the exact architecture archive recorded in `authority_runtime.py`. Linux
+ext4, Intel macOS APFS and fixed local Windows NTFS are the initial native
+qualification targets. Do not advertise Apple Silicon or Windows ARM64 on
+the basis of an x86-64 result. A user's project, cloud or institution storage
+and verified exports can be separate from the active local run location.
+
+The managed SQLite file is `authority.sqlite3`. Bootstrap exclusively creates
+the stable owner lock, DB, retained WAL and activation marker. It checks
+native file and namespace barriers, then records the activation marker's
+digest in a checked database transaction. A marker left visible by an
+interruption cannot activate the catalog on its own. The original canonical
+location, directory, lock, database and WAL identities must match at reopen.
+The reserved historical registry filename is a directory in a managed store,
+which prevents older releases from initializing a second registry there.
+
+Historical schema 1–4 readers continue on their existing runtime and
+connections. Schema 5 adds managed authority tables and has a separate
+checksum. An existing historical store is never migrated by opening it.
+Copies of managed authority are not executable catalogs. A verified research
+backup or export must have its own read contract independent of activation.
+
+## Connection and execution rules
+
+- Open managed stores only with the authority connection factory. Configure
+  the stock SQLite WAL policy before the first authority read. Set
+  `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, disable automatic checkpoints and
+  extension loading, and enforce the checked journal and synchronous modes
+  for every connection, including readers.
+- Keep the native descriptors open until after the SQLite connection closes.
+  The same process must not open another managed handle set for that DB
+  generation. On POSIX an unrelated close on the inode can release SQLite's
+  process-owned locks. Never unlink the permanent owner lock, WAL or catalog.
+- Use short local write scopes. A checked commit includes an explicit
+  barrier on the verified WAL descriptor. On Darwin the managed layer checks
+  `F_FULLFSYNC` directly. SQLite's fallback to ordinary sync must not satisfy
+  that barrier. A failed transition poisons the scope. Opening a visible row
+  later does not give permission to repeat an earlier physical send.
+- Preserve the per-run executor lock and owner token across transport, with no
+  network call inside a managed database scope. Bind the original executor lock
+  identity in the catalog. Grant a live, one-use send permit after the checked
+  intent and capacity commit. A later checked reopen can see an unsettled intent
+  for recovery, but cannot reconstruct its permit. Report uncertain operations
+  under the existing provider and retry contracts. Collection, recovery and
+  export never authorize a replacement send.
+- Check the WAL before backfill and the DB after backfill. At the admission
+  threshold require a bounded non-truncating restart checkpoint. A passive
+  checkpoint can copy every frame while a reader still pins the WAL
+  generation. Open after interruption only through checked recovery.
+- Before new dispatch, reserve storage using the route's bounded evidence
+  and result requirements in the same transaction as intent. Reserved
+  evidence can be recorded under reader pressure while new admissions wait.
+  Charge an immutable local evidence write once and release unused capacity
+  only with the verified disposition. The capacity calculation must include
+  staged fragments, journal headroom and existing reservations.
+- Store approved, retained authority content as sealed exact digests over
+  bounded chunks. Stage from a local validated source. A stage provides no
+  authority until it is sealed and a checked reference binds the exact
+  content. Apply the existing provider and capture privacy rules first.
+  Optional artifacts, published exports and research archives are projections
+  and do not grant execution authority.
+
+## Integration and acceptance
+
+The internal catalog, content and scoped repository APIs are the starting
+implementation. Registered Decisions seal preflight, bounded account and
+invocation facts, usage receipts, and selected Batch facts share the managed
+read and write primitives. Public preparation, execution, retry, handoff
+publication and original-run recovery still require integration before any
+route can use the managed store. Neither R client should manage, repair or
+open the active SQLite database.
+
+Requalification uses the same focused suite on the exact candidate build
+and supported filesystem under an ordinary user. Exercise missing and
+replaced names, unconfirmed activation/commit, real process interruption at
+checkpoint, clean close, checked WAL reuse, reader contention, evidence
+backpressure, historical compatibility and a complete checked backup. The
+coordinated release additionally requires the A1–A11 installed public R and
+RStudio workflows, exact common artifact and native runtime, immutable
+science and usage comparisons, no-extra-attempt recovery and independent
+review. Native process interruption does not establish actual
+power-interruption behavior.
+
+The managed architecture PR starts from the reviewed main baseline and
+reuses the native namespace and retained-content safeguards from draft
+PR #291. PR #291 remains the separate checkpoint at `1701d6e`.
+Its failed Standard shard exposed a changed retained-length diagnostic and a
+test that injected a failure on a redundant second open. The architecture
+branch restores the diagnostic and injects at the single open. Review the draft
+checkpoint's hosted status and disposition separately before any integration.

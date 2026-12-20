@@ -31,6 +31,10 @@ from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.io import Result, revalidate_result
 from judgmentllm.persistence import evidence as evidence_store
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.authority import (
+    AuthorityNotReady,
+    directory_uses_authority,
+)
 from judgmentllm.persistence.evidence import (
     EvidenceReceipt,
     UsageRevision,
@@ -66,7 +70,8 @@ from judgmentllm.persistence.models import (
     utc_now,
     validate_transition,
 )
-from judgmentllm.persistence.schema import initialize, verify
+from judgmentllm.persistence.receipt_store import ReceiptWriter
+from judgmentllm.persistence.schema import AUTHORITY_SCHEMA_VERSION, initialize, verify
 from judgmentllm.persistence.sources import InputRecord, SourceRecord
 from judgmentllm.results import PairwiseResult, RubricResult
 
@@ -111,6 +116,10 @@ class Repository:
         if type(busy_timeout_ms) is not int or busy_timeout_ms < 0:
             raise ValueError("busy timeout must be a nonnegative integer")
         self.root = Path(root).resolve()
+        if directory_uses_authority(self.root):
+            raise AuthorityNotReady(
+                "Open this managed store through the qualified authority reader."
+            )
         self.root.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(
             self.root / "registry.sqlite3",
@@ -133,17 +142,28 @@ class Repository:
             raise
 
     @property
+    def schema_version(self) -> int:
+        (version,) = self.connection.execute("PRAGMA user_version").fetchone()
+        if type(version) is not int:
+            raise IntegrityError("Registry schema version is invalid.")
+        return version
+
+    @property
     def evidence_supported(self) -> bool:
         """Historical schema-1 executions have no fabricated evidence."""
-        return self.connection.execute("PRAGMA user_version").fetchone()[0] in (2, 3, 4)
+        return self.schema_version in (2, 3, 4, AUTHORITY_SCHEMA_VERSION)
+
+    @property
+    def native_batch_supported(self) -> bool:
+        return self.schema_version in (4, AUTHORITY_SCHEMA_VERSION)
 
     def require_decisions_storage(self) -> None:
         """Never migrate historical stores merely to prepare a new native run."""
-        if self.connection.execute("PRAGMA user_version").fetchone()[0] not in (3, 4):
+        if self.schema_version not in (3, 4, AUTHORITY_SCHEMA_VERSION):
             raise IntegrityError("Decisions V4 requires a fresh schema-3 store")
 
     def require_bulk_storage(self) -> None:
-        if self.connection.execute("PRAGMA user_version").fetchone()[0] not in (3, 4):
+        if self.schema_version not in (3, 4, AUTHORITY_SCHEMA_VERSION):
             raise IntegrityError("Managed bulk-live requires a schema-3 store")
 
     def prepare_evidence_commit(
@@ -368,7 +388,7 @@ class Repository:
 
     def require_preparation_root(self, *, gemini_execution: bool) -> None:
         """Keep V16 runs, including incomplete preparations, in their own root."""
-        if self.connection.execute("PRAGMA user_version").fetchone()[0] != 4:
+        if not self.native_batch_supported:
             if gemini_execution:
                 raise IntegrityError("Gemini Batch execution requires a schema-4 store")
             return
@@ -445,7 +465,7 @@ class Repository:
 
     def decisions_version(self, run_id: str) -> int | None:
         self.get_run(run_id)
-        if self.connection.execute("PRAGMA user_version").fetchone()[0] not in (3, 4):
+        if self.schema_version not in (3, 4, AUTHORITY_SCHEMA_VERSION):
             return None
         return self.connection.execute(
             "SELECT decisions_version FROM runs WHERE run_id=?", (run_id,)
@@ -507,8 +527,7 @@ class Repository:
     ) -> None:
         """Seal once; native runs also bind their exact frozen specification."""
         manifest = _checked(manifest)
-        store = ArtifactStore(self.run_directory(run_id))
-        raw = store.read(manifest.artifact)
+        raw = self.read_retained_artifact(run_id, manifest.artifact)
         from judgmentllm.config import parse_json
 
         try:
@@ -586,7 +605,8 @@ class Repository:
                 raise IntegrityError("Decisions run differs from frozen RunSpec V4")
             if (
                 checked_spec.capture == "full"
-                and store.read(checked_manifest.specification) != specification
+                and self.read_retained_artifact(run_id, checked_manifest.specification)
+                != specification
             ):
                 raise IntegrityError("Decisions frozen specification bytes differ")
         elif decisions_spec is not None:
@@ -598,6 +618,7 @@ class Repository:
                     "manifest can only be sealed once on a created run"
                 )
             self._register_artifact(run_id, manifest.artifact)
+            self.bind_sealed_manifest(run_id, manifest.artifact)
             self.connection.execute(
                 "UPDATE runs SET state='submitted',manifest_sha256=? WHERE run_id=?",
                 (manifest.artifact.sha256, run_id),
@@ -605,6 +626,25 @@ class Repository:
             self._event(
                 run_id, "manifest_sealed", "run", run_id, "created", "submitted"
             )
+
+    @property
+    def managed_authority(self) -> bool:
+        return False
+
+    def receipt_store(self, run_id: str) -> ReceiptWriter[object]:
+        return ArtifactStore(
+            self.run_directory(run_id), create=False, bounded_reads=True
+        )
+
+    def read_retained_artifact(
+        self, run_id: str, artifact: ArtifactIdentity, *, max_bytes: int | None = None
+    ) -> bytes:
+        return ArtifactStore(self.run_directory(run_id)).read(
+            artifact, max_bytes=max_bytes
+        )
+
+    def bind_sealed_manifest(self, run_id: str, artifact: ArtifactIdentity) -> None:
+        """The historical preparation path already publishes the immutable name."""
 
     def get_artifact(self, run_id: str, sha256: str) -> ArtifactIdentity:
         """Load an immutable identity and verify any bytes promised retained."""
@@ -834,10 +874,7 @@ class Repository:
             "SELECT submission_id FROM submissions WHERE run_id=? AND attempt_id=?",
             (run_id, attempt_id),
         ).fetchone()
-        if (
-            row is None
-            and self.connection.execute("PRAGMA user_version").fetchone()[0] == 4
-        ):
+        if row is None and self.native_batch_supported:
             row = self.connection.execute(
                 "SELECT s.submission_id FROM submissions s JOIN batch_members m "
                 "ON m.run_id=s.run_id AND m.batch_uid=s.batch_uid "
@@ -1629,6 +1666,10 @@ class ReadOnlyRepository(Repository):
                 "checkpointed registry reads require in-place file preservation"
             )
         self.root = Path(root).resolve()
+        if directory_uses_authority(self.root):
+            raise AuthorityNotReady(
+                "Open this managed store through the qualified authority reader."
+            )
         database = self.root / "registry.sqlite3"
         self._checkpointed_signature: tuple[int, int, int, int, int] | None = None
         self._inspection_snapshot: tempfile.TemporaryDirectory[str] | None = None

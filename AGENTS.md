@@ -67,6 +67,17 @@ Keep JudgmentLLM standalone: Python library plus CLI, with canonical JSONL and d
 
 No continuous-scoring scales; ordinal categories only. No statistical Bradley-Terry fitting, adaptive pair selection, linking, or rubric calibration in the Python core (these remain in `pairwiseLLM`). No general multi-user server, web application, desktop UI, arbitrary JSON pass-through, or remote public HTTP deployment. Local FastAPI belongs in Milestone 7, not earlier milestones.
 
+## Managed execution authority
+
+Read [the managed authority contract](docs/managed-authority.md) before
+changing new-store preparation, execution, recovery, exports or R selectors.
+Use JudgmentLLM's shared authority connection, lock, checked commit, capacity
+and recovery boundaries. Providers and R clients must not open active
+managed SQLite files, alter journal settings or use visible staged data as
+dispatch authority. Preserve historical readers and original-store checks.
+Qualify each new runtime or filesystem profile with the focused native suite
+before adding it to the allowlist.
+
 ## Public API governance
 
 The names in `docs/cli-spec.md` and `docs/data-contracts.md` are draft contracts. Introduce or change public names deliberately, with tests and doc updates; do not silently diverge from the approved design.

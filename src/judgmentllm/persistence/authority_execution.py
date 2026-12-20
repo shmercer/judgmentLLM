@@ -1,0 +1,195 @@
+"""Process-lifetime execution fencing with short managed storage scopes."""
+
+from __future__ import annotations
+
+import os
+import socket
+import uuid
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from pathlib import Path
+
+from judgmentllm.persistence._authority_io import (
+    FileIdentity,
+    catalog_lock,
+    identity,
+    named_identity,
+    sync_file,
+    verified_descriptor,
+    verify_trusted_directory,
+)
+from judgmentllm.persistence.authority_repository import (
+    AuthorityRepository,
+    authority_repository,
+)
+from judgmentllm.persistence.models import (
+    OwnerInfo,
+    OwnershipError,
+    SubmissionRecord,
+    utc_now,
+)
+from judgmentllm.persistence.namespace import sync_directory_path
+from judgmentllm.persistence.repository import run_directory_path
+
+
+def _require_lock(path: Path, descriptor: int, generation: FileIdentity) -> None:
+    verify_trusted_directory(path.parent)
+    if (
+        named_identity(path) != generation
+        or identity(os.fstat(descriptor)) != generation
+    ):
+        raise OwnershipError("Managed run requires its original executor lock.")
+
+
+class DispatchPermit:
+    """One live crossing of the committed provider scoring boundary."""
+
+    def __init__(self, lease: ManagedExecutor, submission_id: str) -> None:
+        self._lease = lease
+        self._submission_id = submission_id
+        self._spent = False
+
+    def consume(self, submission_id: str) -> None:
+        if self._spent or submission_id != self._submission_id:
+            raise OwnershipError(
+                "Managed send permit is spent or differs from the work."
+            )
+        # Even an unsuccessful boundary crossing consumes this object. A
+        # recovered intent can never manufacture or retry a dispatch permit.
+        self._spent = True
+        self._lease.require_live()
+
+
+class ManagedExecutor:
+    """A live run lock that can be held across remote interaction."""
+
+    def __init__(
+        self,
+        root: Path,
+        run_id: str,
+        owner: OwnerInfo,
+        path: Path,
+        descriptor: int,
+        generation: FileIdentity,
+    ) -> None:
+        self.root = root
+        self.run_id = run_id
+        self.owner = owner
+        self._path = path
+        self._descriptor = descriptor
+        self._generation = generation
+        self._active = True
+
+    def require_live(self) -> None:
+        if not self._active or self.owner.pid != os.getpid():
+            raise OwnershipError("Managed execution ownership was lost.")
+        _require_lock(self._path, self._descriptor, self._generation)
+
+    @contextmanager
+    def repository(self, *, read_only: bool = False) -> Generator[AuthorityRepository]:
+        """Borrow the checked registry for a bounded local step."""
+        self.require_live()
+        with authority_repository(self.root, read_only=read_only) as repository:
+            repository.require_owner(self.run_id, self.owner.token)
+            yield repository
+
+    def commit_scoring_intent(
+        self,
+        prepared: SubmissionRecord,
+        *,
+        evidence_bytes: int,
+        admission_limit: int,
+        free_space_floor: int,
+    ) -> DispatchPermit:
+        """Issue a live permit only after reserving capacity and checking commit."""
+        if prepared.run_id != self.run_id:
+            raise OwnershipError("Managed scoring intent belongs to another run.")
+        with self.repository() as repository:
+            repository._commit_scoring_intent(  # pyright: ignore[reportPrivateUsage]
+                prepared,
+                owner_token=self.owner.token,
+                evidence_bytes=evidence_bytes,
+                admission_limit=admission_limit,
+                free_space_floor=free_space_floor,
+            )
+        self.require_live()
+        return DispatchPermit(self, prepared.submission_id)
+
+    def close(self) -> None:
+        self.require_live()
+        self._active = False
+        with authority_repository(self.root) as repository:
+            repository.clear_owner(self.run_id, self.owner.token)
+
+
+@contextmanager
+def managed_executor(
+    root: str | Path,
+    run_id: str,
+    *,
+    admit: Callable[[AuthorityRepository], None] | None = None,
+) -> Generator[ManagedExecutor]:
+    """Bind the permanent run-lock name before committing an owner epoch."""
+    root = Path(root).absolute()
+    path = run_directory_path(root, run_id) / "executor.lock"
+    with authority_repository(root) as repository:
+        repository.get_run(run_id)
+        prior = repository.connection.execute(
+            "SELECT device,inode FROM authority_executor_locks WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        if prior is None:
+            for parent in (path.parent.parent, path.parent):
+                parent.mkdir(mode=0o700, exist_ok=True)
+                verify_trusted_directory(parent)
+            try:
+                with path.open("xb") as stream:
+                    stream.write(b"\0")
+            except FileExistsError:
+                # A failed first acquisition may leave an unbound lock. No
+                # earlier owner was committed against it.
+                pass
+        else:
+            verify_trusted_directory(path.parent)
+        opened = verified_descriptor(path)
+        with opened as descriptor:
+            generation = identity(os.fstat(descriptor))
+            if prior is not None and tuple(prior) != tuple(map(str, generation)):
+                raise OwnershipError("Managed run requires its original executor lock.")
+    # Always acquire the per-run fence before returning to the catalog. Holding
+    # the catalog fence while waiting for another executor would invert locks.
+    with verified_descriptor(path, generation) as descriptor, catalog_lock(descriptor):
+        with authority_repository(root) as repository:
+            _require_lock(path, descriptor, generation)
+            bound = repository.connection.execute(
+                "SELECT device,inode FROM authority_executor_locks WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if bound is not None and tuple(bound) != tuple(map(str, generation)):
+                raise OwnershipError("Managed run requires its original executor lock.")
+            if admit is not None:
+                admit(repository)
+            if bound is None:
+                sync_file(descriptor)
+                for directory in (path.parent, path.parent.parent, root):
+                    sync_directory_path(directory)
+            now = utc_now()
+            owner = OwnerInfo(
+                token=uuid.uuid4().hex,
+                pid=os.getpid(),
+                host=socket.gethostname(),
+                acquired_at=now,
+                heartbeat_at=now,
+            )
+            with repository.transaction():
+                if bound is None:
+                    repository.connection.execute(
+                        "INSERT INTO authority_executor_locks VALUES (?,?,?)",
+                        (run_id, *map(str, generation)),
+                    )
+                repository.set_owner(run_id, owner)
+        executor = ManagedExecutor(root, run_id, owner, path, descriptor, generation)
+        try:
+            yield executor
+        finally:
+            executor.close()

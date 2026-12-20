@@ -28,7 +28,7 @@ T = TypeVar("T", bound=EvidenceModel)
 
 
 def require_storage(repository: Repository) -> None:
-    if repository.connection.execute("PRAGMA user_version").fetchone()[0] != 4:
+    if not repository.native_batch_supported:
         raise IntegrityError("native batch requires a fresh schema-4 store")
 
 
@@ -41,6 +41,13 @@ def put(
 ) -> ArtifactIdentity:
     """Only already authorized typed facts reach this boundary."""
     model = type(model).model_validate_json(canonical_bytes(model))
+    if repository.managed_authority:
+        with repository.transaction():
+            store = repository.receipt_store(run_id)
+            identity = store.put(canonical_bytes(model), "application/json")
+            if reference is not None:
+                store.publish_reference(identity, reference)
+            return identity
     store = ArtifactStore(repository.run_directory(run_id), create=False)
     identity = store.put(canonical_bytes(model), "application/json")
     if reference is not None:
@@ -65,6 +72,12 @@ BATCH_METADATA_MAX_BYTES = 4_194_304
 
 def read_registered_metadata(repository: Repository, run_id: str, digest: str) -> bytes:
     """Read a retained Batch record through the guarded metadata boundary."""
+    if repository.managed_authority:
+        return repository.read_retained_artifact(
+            run_id,
+            repository.get_registered_artifact(run_id, digest),
+            max_bytes=BATCH_METADATA_MAX_BYTES,
+        )
     store = ArtifactStore(
         repository.run_directory(run_id), create=False, bounded_reads=True
     )
@@ -83,21 +96,28 @@ def read_reference(
     registered: bool = False,
     bounded_reads: bool = False,
 ) -> T | None:
-    bounded = registered or bounded_reads
-    store = ArtifactStore(
-        repository.run_directory(run_id), create=False, bounded_reads=bounded
-    )
-    path = store.reference_path(reference)
-    if not path.exists():
-        return None
-    if path.is_symlink():
-        raise IntegrityError("batch receipt reference is invalid")
-    with (
-        open_regular_file(path, max_bytes=BATCH_METADATA_MAX_BYTES)
-        if bounded
-        else path.open("rb")
-    ) as stream:
-        raw = stream.read(BATCH_METADATA_MAX_BYTES + 1)
+    if repository.managed_authority:
+        store = repository.receipt_store(run_id)
+        try:
+            raw = store.read_reference(reference, max_bytes=BATCH_METADATA_MAX_BYTES)
+        except FileNotFoundError:
+            return None
+    else:
+        bounded = registered or bounded_reads
+        store = legacy_store = ArtifactStore(
+            repository.run_directory(run_id), create=False, bounded_reads=bounded
+        )
+        path = legacy_store.reference_path(reference)
+        if not path.exists():
+            return None
+        if path.is_symlink():
+            raise IntegrityError("batch receipt reference is invalid")
+        with (
+            open_regular_file(path, max_bytes=BATCH_METADATA_MAX_BYTES)
+            if bounded
+            else path.open("rb")
+        ) as stream:
+            raw = stream.read(BATCH_METADATA_MAX_BYTES + 1)
     if len(raw) > BATCH_METADATA_MAX_BYTES:
         raise IntegrityError("batch metadata receipt exceeds its bound")
     digest = bytes_digest(raw)
@@ -143,8 +163,14 @@ def fact(
 ) -> str:
     if settle is not None:
         settle()
-    artifact = put(repository, run_id, model, reference=reference)
+    artifact = (
+        None
+        if repository.managed_authority
+        else put(repository, run_id, model, reference=reference)
+    )
     with repository.execution_transaction(run_id, token):
+        if artifact is None:
+            artifact = put(repository, run_id, model, reference=reference)
         if settle is not None:
             settle()
         register(repository, run_id, artifact)

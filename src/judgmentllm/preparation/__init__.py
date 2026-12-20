@@ -1062,46 +1062,70 @@ def _load_manifest(
     artifacts: ArtifactStore | None = None,
     published_raw: bytes | None = None,
 ) -> ExecutableManifest:
-    directory = repository.run_directory(run_id)
-    fixed = directory / "manifest.json"
-    if fixed.is_symlink() or not fixed.is_file():
-        raise PreparationError(
-            "no complete published manifest; incomplete preparation requires a new run"
-        )
-    store = artifacts or ArtifactStore(
-        directory, create=False, bounded_reads=registered_manifest
-    )
+    run = repository.get_run(run_id)
+    store: ArtifactStore | None = None
     try:
-        if registered_manifest:
+        if repository.managed_authority:
+            if unsealed or run.manifest_sha256 is None or published_raw is not None:
+                raise PreparationError(
+                    "managed preparation requires its sealed manifest"
+                )
             from judgmentllm.persistence.native_batch import BATCH_METADATA_MAX_BYTES
 
-            sealed = repository.get_run(run_id).manifest_sha256
-            if sealed is None:
-                raise PreparationError("run has no sealed manifest")
-            identity = repository.get_registered_artifact(run_id, sealed)
-            with open_regular_file(
-                fixed,
-                byte_length=identity.byte_length,
-                max_bytes=(
-                    BATCH_METADATA_MAX_BYTES
-                    if max_manifest_bytes is None
-                    else min(max_manifest_bytes, BATCH_METADATA_MAX_BYTES)
-                ),
-            ) as stream:
-                raw = stream.read(identity.byte_length + 1)
-            if len(raw) != identity.byte_length or bytes_digest(raw) != sealed:
+            limit = BATCH_METADATA_MAX_BYTES
+            if max_manifest_bytes is not None:
+                limit = min(limit, max_manifest_bytes)
+            identity = repository.get_manifest(run_id).artifact
+            raw = repository.receipt_store(run_id).read_reference(
+                "manifest.json", max_bytes=limit
+            )
+            if len(raw) != identity.byte_length or bytes_digest(raw) != identity.sha256:
                 raise PreparationError(
-                    "published manifest differs from its registered identity"
+                    "managed manifest differs from its committed seal"
                 )
-            if store.verify(identity) is None:
-                raise PreparationError("published manifest lacks its retained object")
         else:
-            raw = fixed.read_bytes() if published_raw is None else published_raw
+            directory = repository.run_directory(run_id)
+            fixed = directory / "manifest.json"
+            if fixed.is_symlink() or not fixed.is_file():
+                raise PreparationError(
+                    "no complete published manifest; incomplete preparation requires a new run"
+                )
+            store = artifacts or ArtifactStore(
+                directory, create=False, bounded_reads=registered_manifest
+            )
+            if registered_manifest:
+                from judgmentllm.persistence.native_batch import (
+                    BATCH_METADATA_MAX_BYTES,
+                )
+
+                sealed = run.manifest_sha256
+                if sealed is None:
+                    raise PreparationError("run has no sealed manifest")
+                identity = repository.get_registered_artifact(run_id, sealed)
+                with open_regular_file(
+                    fixed,
+                    byte_length=identity.byte_length,
+                    max_bytes=(
+                        BATCH_METADATA_MAX_BYTES
+                        if max_manifest_bytes is None
+                        else min(max_manifest_bytes, BATCH_METADATA_MAX_BYTES)
+                    ),
+                ) as stream:
+                    raw = stream.read(identity.byte_length + 1)
+                if len(raw) != identity.byte_length or bytes_digest(raw) != sealed:
+                    raise PreparationError(
+                        "published manifest differs from its registered identity"
+                    )
+                if store.verify(identity) is None:
+                    raise PreparationError(
+                        "published manifest lacks its retained object"
+                    )
+            else:
+                raw = fixed.read_bytes() if published_raw is None else published_raw
         manifest = parse_executable_manifest(raw)
     except (ValueError, OSError):
         raise PreparationError("published manifest is invalid or incomplete") from None
     encoding = canonical_bytes(manifest)
-    run = repository.get_run(run_id)
     storage_schema = repository.connection.execute("PRAGMA user_version").fetchone()[0]
     if encoding != raw and (
         not unsealed
@@ -1125,7 +1149,7 @@ def _load_manifest(
         raise PreparationError(
             "published manifest identity or encoding is inconsistent"
         )
-    if not registered_manifest:
+    if store is not None and not registered_manifest:
         identity = repository.get_artifact(run_id, bytes_digest(raw))
         if store.read(identity) != raw:
             raise PreparationError(
@@ -1137,9 +1161,12 @@ def _load_manifest(
             )
     if isinstance(manifest, ExecutableRunManifestV8):
         manifest.verify_bound_start_identity(repository.root, run.created_at)
-    if isinstance(manifest, ExecutableRunManifestV15) and storage_schema != 4:
+    if (
+        isinstance(manifest, ExecutableRunManifestV15)
+        and not repository.native_batch_supported
+    ):
         raise PreparationError("Gemini Batch preparation requires schema 4")
-    if storage_schema == 4:
+    if repository.native_batch_supported:
         marker = repository.connection.execute(
             "SELECT context_json FROM batch_runs WHERE run_id=?", (run_id,)
         ).fetchone()

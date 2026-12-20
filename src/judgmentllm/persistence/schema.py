@@ -13,6 +13,7 @@ import sqlite3
 from judgmentllm.persistence.models import TRANSITIONS, SchemaVersionError, utc_now
 
 SCHEMA_VERSION = 4
+AUTHORITY_SCHEMA_VERSION = 5
 
 
 def _choices(values: tuple[str, ...] | list[str]) -> str:
@@ -952,6 +953,96 @@ _CHECKSUMS = {
     4: SCHEMA_CHECKSUM,
 }
 
+# The historical registry checksums and DDL remain byte-for-byte identical.
+# The activation row is installed by ManagedCatalog after namespace barriers.
+_AUTHORITY_EXTENSIONS = (
+    """CREATE TABLE authority_executor_locks (
+        run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+        device TEXT NOT NULL,
+        inode TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID""",
+    """CREATE TABLE authority_content_stages (
+        stage_id TEXT PRIMARY KEY,
+        sealed_sha256 TEXT CHECK(sealed_sha256 IS NULL OR length(sealed_sha256)=64)
+    ) STRICT""",
+    """CREATE TABLE authority_content_chunks (
+        stage_id TEXT NOT NULL REFERENCES authority_content_stages(stage_id),
+        ordinal INTEGER NOT NULL CHECK(ordinal>=0),
+        body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 262144),
+        PRIMARY KEY(stage_id, ordinal)
+    ) STRICT, WITHOUT ROWID""",
+    """CREATE TABLE authority_objects (
+        sha256 TEXT PRIMARY KEY CHECK(length(sha256)=64),
+        byte_length INTEGER NOT NULL CHECK(byte_length>=0),
+        stage_id TEXT NOT NULL UNIQUE REFERENCES authority_content_stages(stage_id)
+    ) STRICT""",
+    """CREATE TABLE authority_references (
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        relative_name TEXT NOT NULL,
+        sha256 TEXT NOT NULL REFERENCES authority_objects(sha256),
+        PRIMARY KEY(run_id, relative_name)
+    ) STRICT, WITHOUT ROWID""",
+    """CREATE TABLE authority_reservations (
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        operation_id TEXT NOT NULL,
+        remaining INTEGER NOT NULL CHECK(remaining>=0),
+        byte_limit INTEGER NOT NULL CHECK(byte_limit>0 AND remaining<=byte_limit),
+        PRIMARY KEY(run_id, operation_id)
+    ) STRICT, WITHOUT ROWID""",
+    """CREATE TABLE authority_reservation_charges (
+        run_id TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        fact_sha256 TEXT NOT NULL CHECK(length(fact_sha256)=64),
+        charge INTEGER NOT NULL CHECK(charge>0),
+        PRIMARY KEY(run_id, operation_id, fact_sha256),
+        FOREIGN KEY(run_id, operation_id) REFERENCES authority_reservations(run_id, operation_id)
+    ) STRICT, WITHOUT ROWID""",
+    """CREATE TABLE authority_cuts (
+        run_id TEXT NOT NULL REFERENCES runs(run_id),
+        cut_id TEXT NOT NULL CHECK(length(cut_id)=64),
+        cut_json TEXT NOT NULL CHECK(json_valid(cut_json)),
+        PRIMARY KEY(run_id, cut_id)
+    ) STRICT, WITHOUT ROWID""",
+    """CREATE TRIGGER authority_chunks_sealed_insert BEFORE INSERT ON authority_content_chunks
+        WHEN EXISTS(SELECT 1 FROM authority_content_stages WHERE stage_id=NEW.stage_id AND sealed_sha256 IS NOT NULL)
+          OR EXISTS(SELECT 1 FROM authority_objects WHERE stage_id=NEW.stage_id)
+        BEGIN SELECT RAISE(ABORT,'authority content is sealed'); END""",
+    """CREATE TRIGGER authority_sealed_stage_no_rewrite BEFORE UPDATE ON authority_content_stages
+        WHEN OLD.sealed_sha256 IS NOT NULL AND OLD.sealed_sha256 IS NOT NEW.sealed_sha256
+        BEGIN SELECT RAISE(ABORT,'authority stage is sealed'); END""",
+    """CREATE TRIGGER authority_chunks_no_update BEFORE UPDATE ON authority_content_chunks
+        BEGIN SELECT RAISE(ABORT,'authority content is immutable'); END""",
+    """CREATE TRIGGER authority_chunks_sealed_delete BEFORE DELETE ON authority_content_chunks
+        WHEN EXISTS(SELECT 1 FROM authority_objects WHERE stage_id=OLD.stage_id)
+        BEGIN SELECT RAISE(ABORT,'authority content is sealed'); END""",
+    *(
+        f"""CREATE TRIGGER {table}_no_{action.lower()} BEFORE {action} ON {table}
+            BEGIN SELECT RAISE(ABORT,'authority record is immutable'); END"""
+        for table in (
+            "authority_executor_locks",
+            "authority_objects",
+            "authority_references",
+            "authority_cuts",
+            "authority_reservation_charges",
+        )
+        for action in ("UPDATE", "DELETE")
+    ),
+)
+_AUTHORITY_STATEMENTS = _STATEMENTS + _AUTHORITY_EXTENSIONS
+_AUTHORITY_CHECKSUM = hashlib.sha256(
+    "\n".join(_AUTHORITY_STATEMENTS).encode("utf-8")
+).hexdigest()
+
+
+def verify_authority_schema(connection: sqlite3.Connection) -> None:
+    """Verify the managed schema only through a checked authority connection."""
+    _verify(connection, {AUTHORITY_SCHEMA_VERSION: _AUTHORITY_CHECKSUM})
+
+
+def initialize_authority_schema(connection: sqlite3.Connection) -> None:
+    """Called only by managed bootstrap. Never upgrades a historical database."""
+    _initialize(connection, authority=True)
+
 
 def _schema_digest(connection: sqlite3.Connection) -> str:
     objects = connection.execute(
@@ -968,15 +1059,19 @@ def verify(connection: sqlite3.Connection) -> None:
     The caller supplies its read transaction, so version, migration evidence and
     actual structure are checked against the same committed database snapshot.
     """
+    _verify(connection, _CHECKSUMS)
+
+
+def _verify(connection: sqlite3.Connection, checksums: dict[int, str]) -> None:
     version = connection.execute("PRAGMA user_version").fetchone()[0]
-    if version not in _CHECKSUMS:
+    if version not in checksums:
         raise SchemaVersionError("unsupported database schema version")
     migrations = connection.execute(
         "SELECT version,checksum,schema_sha256 FROM schema_migrations ORDER BY version"
     ).fetchall()
     if len(migrations) != 1 or tuple(migrations[0][:2]) != (
         version,
-        _CHECKSUMS[version],
+        checksums[version],
     ):
         raise SchemaVersionError("database migration checksum is inconsistent")
     if migrations[0][2] != _schema_digest(connection):
@@ -990,37 +1085,47 @@ def initialize(connection: sqlite3.Connection) -> None:
     connection WAL/synchronous/busy-timeout configuration. Foreign keys are
     enabled here as well so direct schema users cannot omit them accidentally.
     """
+    _initialize(connection, authority=False)
+
+
+def _initialize(connection: sqlite3.Connection, *, authority: bool) -> None:
     if connection.in_transaction:
         raise SchemaVersionError("schema initialization needs an idle connection")
+    target = AUTHORITY_SCHEMA_VERSION if authority else SCHEMA_VERSION
+    checksums = (
+        {AUTHORITY_SCHEMA_VERSION: _AUTHORITY_CHECKSUM} if authority else _CHECKSUMS
+    )
+    statements = _AUTHORITY_STATEMENTS if authority else _STATEMENTS
     try:
         connection.execute("PRAGMA foreign_keys=ON")
         initial_version = connection.execute("PRAGMA user_version").fetchone()[0]
         connection.execute("BEGIN IMMEDIATE" if initial_version == 0 else "BEGIN")
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version != 0 and version not in _CHECKSUMS:
+        if version != 0 and version not in checksums:
             raise SchemaVersionError("unsupported database schema version")
         if version == 0:
             if connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+                "SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name != ?",
+                ("_authority_activation" if authority else "",),
             ).fetchone():
                 raise SchemaVersionError(
                     "unversioned database already contains a schema"
                 )
-            for statement in _STATEMENTS:
+            for statement in statements:
                 connection.execute(statement)
             connection.execute(
                 "INSERT INTO schema_migrations(version,name,checksum,schema_sha256,applied_at) VALUES (?,?,?,?,?)",
                 (
-                    SCHEMA_VERSION,
-                    "durable_foundation",
-                    SCHEMA_CHECKSUM,
+                    target,
+                    "managed_authority" if authority else "durable_foundation",
+                    checksums[target],
                     _schema_digest(connection),
                     utc_now(),
                 ),
             )
-            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            connection.execute(f"PRAGMA user_version={target}")
         else:
-            verify(connection)
+            _verify(connection, checksums)
         connection.commit()
     except sqlite3.DatabaseError as exc:
         connection.rollback()

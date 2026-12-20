@@ -533,11 +533,13 @@ def test_seal_checks_typed_run_and_retained_specification_authorities(
         else:
             original_read = ArtifactStore.read
 
-            def changed(self: ArtifactStore, identity: Any) -> bytes:
+            def changed(
+                self: ArtifactStore, identity: Any, *, max_bytes: int | None = None
+            ) -> bytes:
                 return (
                     b"different"
                     if identity.sha256 == manifest.specification.sha256
-                    else original_read(self, identity)
+                    else original_read(self, identity, max_bytes=max_bytes)
                 )
 
             monkeypatch.setattr(ArtifactStore, "read", changed)

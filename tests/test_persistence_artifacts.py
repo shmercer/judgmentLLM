@@ -308,7 +308,7 @@ def test_read_rejects_other_file_with_same_bytes_from_custom_reader(
     identity = store.put(b"original")
     alternate = tmp_path / "another-file"
     alternate.write_bytes(b"original")
-    events = []
+    events: list[str] = []
 
     @contextmanager
     def other_file(path: Path, length: int) -> Generator[BufferedReader]:
