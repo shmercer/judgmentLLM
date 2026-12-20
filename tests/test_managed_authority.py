@@ -755,6 +755,108 @@ def test_managed_executor_cannot_follow_a_replaced_lock(managed_parent: Path) ->
             pytest.fail("A replacement executor lock acquired authority")
 
 
+def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
+    managed_parent: Path,
+) -> None:
+    from judgmentllm.batch_models import (
+        BatchContextV1,
+        BatchLimitsV1,
+        BatchOperationIntentV1,
+        BatchShardV1,
+    )
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import authority_repository
+    from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
+    from judgmentllm.persistence.models import ManifestReference
+    from judgmentllm.persistence.native_batch import put
+
+    catalog = ManagedCatalog(managed_parent / "active")
+    catalog.bootstrap()
+    logical = semantic_digest(
+        "batch-logical-operation-v1", ["batch", "shard", "upload", None]
+    )
+    instance = semantic_digest("batch-operation-instance-v1", [logical, 1])
+    with authority_repository(catalog) as repository, repository.transaction():
+        repository.connection.execute(_RUN_FIELDS, ("batch",))
+        store = repository.receipt_store("batch")
+        manifest = store.put(b"synthetic Batch seal")
+        body = store.put(b'{"synthetic":"batch-row"}\n', "application/x-ndjson")
+        repository.seal_run("batch", ManifestReference(artifact=manifest))
+        shard = BatchShardV1(
+            run_id="batch",
+            shard_id="shard",
+            ordinal=0,
+            member_count=1,
+            membership_sha256="a" * 64,
+            input=body,
+            context=BatchContextV1(
+                service_id="fixture", fixture_sha256="b" * 64, limits=BatchLimitsV1()
+            ),
+        )
+        artifact = put(repository, "batch", shard)
+        repository.register_artifact("batch", artifact)
+        repository.connection.execute(
+            "INSERT INTO batches (run_id,batch_uid,provider,mode,membership_sha256,created_at) "
+            "VALUES ('batch','shard','mock','batch_native',?,?)",
+            (shard.membership_sha256, "2026-12-20"),
+        )
+        repository.connection.execute(
+            "INSERT INTO batch_preparations VALUES ('batch','shard',0,?,?)",
+            (artifact.sha256, canonical_bytes(shard).decode()),
+        )
+    with managed_executor(catalog, "batch") as executor:
+        intent = BatchOperationIntentV1(
+            run_id="batch",
+            shard_id="shard",
+            logical_id=logical,
+            instance_id=instance,
+            sequence=1,
+            kind="upload",
+            service_id="fixture",
+            manifest_sha256=manifest.sha256,
+            payload_sha256=body.sha256,
+            owner_token=executor.owner.token,
+        )
+        permit = executor.commit_batch_intent(
+            intent,
+            body,
+            evidence_bytes=128 * 1024,
+            admission_limit=512 * 1024,
+            free_space_floor=0,
+            bind=lambda _: None,
+        )
+        permit.consume(instance)
+        with pytest.raises(OwnershipError, match="spent"):
+            permit.consume(instance)
+    with managed_executor(catalog, "batch", recovery_operation=instance) as recovery:
+        with pytest.raises(OwnershipError, match="cannot authorize new dispatch"):
+            recovery.commit_batch_intent(
+                intent.model_copy(update={"owner_token": recovery.owner.token}),
+                body,
+                evidence_bytes=128 * 1024,
+                admission_limit=512 * 1024,
+                free_space_floor=0,
+                bind=lambda _: pytest.fail("recovery reached a send binding"),
+            )
+    with managed_executor(catalog, "batch") as successor:
+        with pytest.raises(IntegrityError, match="constraint rejected"):
+            successor.commit_batch_intent(
+                intent.model_copy(update={"owner_token": successor.owner.token}),
+                body,
+                evidence_bytes=128 * 1024,
+                admission_limit=512 * 1024,
+                free_space_floor=0,
+                bind=lambda _: pytest.fail("duplicate intent reached binding"),
+            )
+        with successor.repository(read_only=True) as repository:
+            assert (
+                repository.connection.execute(
+                    "SELECT count(*) FROM batch_operations"
+                ).fetchone()[0]
+                == 1
+            )
+
+
 @pytest.mark.parametrize("case", ["rubric_full", "rubric_minimal", "pairwise_full"])
 def test_decisions_preflight_uses_the_managed_seal(
     managed_parent: Path, tmp_path: Path, case: str

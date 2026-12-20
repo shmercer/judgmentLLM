@@ -53,6 +53,7 @@ from judgmentllm.persistence.native_batch import (
     latest,
     put,
     read_reference,
+    record_operation_intent,
     record_stop,
     register,
     require_storage,
@@ -960,35 +961,14 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             body = self.store.hash_only(
                 intent.payload_sha256, len(payload), "application/json"
             )
-        with self.repository.execution_transaction(self.run_id, self.token):
-            register(self.repository, self.run_id, artifact)
-            register(self.repository, self.run_id, body)
-            self.repository.connection.execute(
-                "INSERT INTO batch_operations VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    self.run_id,
-                    logical,
-                    instance,
-                    sequence,
-                    kind,
-                    shard.shard_id,
-                    artifact.sha256,
-                    canonical_bytes(intent).decode(),
-                ),
-            )
-            if kind == "create":
-                record = SubmissionRecord(
-                    run_id=self.run_id,
-                    submission_id=instance,
-                    correlation_id=instance,
-                    payload_sha256=intent.payload_sha256,
-                    batch_uid=shard.shard_id,
-                )
-                self.repository._insert("submissions", record)  # pyright: ignore[reportPrivateUsage]
-                self.repository.transition(
-                    "submission", self.run_id, instance, "submitting"
-                )
-            self.bind_intent(intent)
+        record_operation_intent(
+            self.repository,
+            intent,
+            artifact,
+            body,
+            owner_token=self.token,
+            bind=self.bind_intent,
+        )
         self.checkpoint("after_batch_intent", instance)
         return intent
 

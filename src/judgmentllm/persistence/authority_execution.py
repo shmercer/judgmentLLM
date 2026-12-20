@@ -10,6 +10,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 
+from judgmentllm.batch_models import BatchOperationIntentV1
 from judgmentllm.persistence._authority_io import (
     FileIdentity,
     catalog_lock,
@@ -29,6 +30,7 @@ from judgmentllm.persistence.authority_repository import (
     authority_repository,
 )
 from judgmentllm.persistence.models import (
+    ArtifactIdentity,
     OwnerInfo,
     OwnershipError,
     SubmissionRecord,
@@ -133,6 +135,34 @@ class ManagedExecutor:
             )
         self.require_live()
         return _DispatchPermit(self, prepared.submission_id)
+
+    def commit_batch_intent(
+        self,
+        intent: BatchOperationIntentV1,
+        body: ArtifactIdentity,
+        *,
+        evidence_bytes: int,
+        admission_limit: int,
+        free_space_floor: int,
+        bind: Callable[[BatchOperationIntentV1], None],
+    ) -> _DispatchPermit:
+        """Issue one checked permit for an existing controller's Batch admission."""
+        if self._recovery_only:
+            raise OwnershipError("A recovery owner cannot authorize new dispatch.")
+        if intent.run_id != self.run_id:
+            raise OwnershipError("Managed Batch intent belongs to another run.")
+        with self.repository() as repository:
+            repository._commit_batch_intent(  # pyright: ignore[reportPrivateUsage]
+                intent,
+                body,
+                owner_token=self.owner.token,
+                evidence_bytes=evidence_bytes,
+                admission_limit=admission_limit,
+                free_space_floor=free_space_floor,
+                bind=bind,
+            )
+        self.require_live()
+        return _DispatchPermit(self, intent.instance_id)
 
     def close(self) -> None:
         if not self._active:

@@ -10,17 +10,23 @@ from judgmentllm.batch_models import (
     GEMINI_BATCH_PREPARATION,
     VERTEX_BATCH_EXECUTION,
     BatchDetailV1,
+    BatchOperationIntentV1,
     BatchShardV1,
     BatchStopV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
-from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
     ArtifactIntegrityError,
     IntegrityError,
     NotFoundError,
+    SubmissionRecord,
 )
 from judgmentllm.persistence.repository import Repository
 
@@ -65,6 +71,62 @@ def register(repository: Repository, run_id: str, identity: ArtifactIdentity) ->
         # type; its publication never rewrites the original artifact metadata.
         if old.byte_length != identity.byte_length:
             raise IntegrityError("batch artifact registration conflicts")
+
+
+def record_operation_intent(
+    repository: Repository,
+    intent: BatchOperationIntentV1,
+    metadata: ArtifactIdentity,
+    body: ArtifactIdentity,
+    *,
+    owner_token: str,
+    bind: Callable[[BatchOperationIntentV1], None],
+) -> None:
+    """Persist the sender journal and its route-specific bindings together."""
+    run_id = intent.run_id
+    raw = canonical_bytes(intent)
+    if (
+        intent.owner_token != owner_token
+        or intent.instance_id
+        != semantic_digest(
+            "batch-operation-instance-v1", [intent.logical_id, intent.sequence]
+        )
+        or intent.manifest_sha256 != repository.get_manifest(run_id).artifact.sha256
+        or (metadata.sha256, metadata.byte_length) != (bytes_digest(raw), len(raw))
+        or body.sha256 != intent.payload_sha256
+    ):
+        raise IntegrityError("Batch operation intent differs from its committed work.")
+    with repository.execution_transaction(run_id, owner_token):
+        register(repository, run_id, metadata)
+        register(repository, run_id, body)
+        repository.connection.execute(
+            "INSERT INTO batch_operations VALUES (?,?,?,?,?,?,?,?)",
+            (
+                run_id,
+                intent.logical_id,
+                intent.instance_id,
+                intent.sequence,
+                intent.kind,
+                intent.shard_id,
+                metadata.sha256,
+                raw.decode(),
+            ),
+        )
+        if intent.kind == "create":
+            repository._insert(  # pyright: ignore[reportPrivateUsage]
+                "submissions",
+                SubmissionRecord(
+                    run_id=run_id,
+                    submission_id=intent.instance_id,
+                    correlation_id=intent.instance_id,
+                    payload_sha256=intent.payload_sha256,
+                    batch_uid=intent.shard_id,
+                ),
+            )
+            repository.transition(
+                "submission", run_id, intent.instance_id, "submitting"
+            )
+        bind(intent)
 
 
 BATCH_METADATA_MAX_BYTES = 4_194_304

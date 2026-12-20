@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
+from judgmentllm.batch_models import BatchOperationIntentV1
 from judgmentllm.persistence.authority import (
     AuthorityBackpressure,
     ManagedCatalog,
@@ -41,10 +42,12 @@ from judgmentllm.persistence.hashing import (
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
     IntegrityError,
+    NotFoundError,
     OwnerInfo,
     PersistenceError,
     SubmissionRecord,
 )
+from judgmentllm.persistence.native_batch import put, record_operation_intent
 from judgmentllm.persistence.receipts import (
     AcknowledgmentReceipt,
     apply_acknowledgment,
@@ -145,6 +148,43 @@ class AuthorityRepository(Repository):
 
         return self._record_reserved_write(evidence, commit)
 
+    def _commit_batch_intent(
+        self,
+        intent: BatchOperationIntentV1,
+        body: ArtifactIdentity,
+        *,
+        owner_token: str,
+        evidence_bytes: int,
+        admission_limit: int,
+        free_space_floor: int,
+        bind: Callable[[BatchOperationIntentV1], None],
+    ) -> None:
+        """Commit a previously admitted Batch mutation before provider contact."""
+        if self._depth or self.connection.in_transaction:
+            raise IntegrityError(
+                "Managed Batch dispatch requires its own checked outer transaction."
+            )
+        with self.execution_transaction(intent.run_id, owner_token):
+            reserve_evidence_capacity(
+                self.connection,
+                self.root,
+                intent.run_id,
+                intent.instance_id,
+                byte_limit=evidence_bytes,
+                admission_limit=admission_limit,
+                free_space_floor=free_space_floor,
+                recovery_ownership=True,
+            )
+            metadata = put(self, intent.run_id, intent)
+            record_operation_intent(
+                self,
+                intent,
+                metadata,
+                body,
+                owner_token=owner_token,
+                bind=bind,
+            )
+
     def record_recovery_owner(
         self, run_id: str, operation_id: str, owner: OwnerInfo
     ) -> None:
@@ -157,10 +197,33 @@ class AuthorityRepository(Repository):
         )
 
         def claim() -> None:
-            submission = self.get_submission(run_id, operation_id)
-            if submission.state not in {"submitting", "uncertain", "acknowledged"}:
+            try:
+                submission = self.get_submission(run_id, operation_id)
+            except NotFoundError:
+                unsettled = (
+                    self.connection.execute(
+                        """
+                    SELECT 1 FROM batch_operations AS operation
+                    WHERE operation.run_id=? AND operation.instance_id=?
+                      AND NOT EXISTS (
+                        SELECT 1 FROM batch_facts AS fact WHERE fact.run_id=operation.run_id
+                          AND fact.entity_id=operation.instance_id AND fact.kind='operation'
+                          AND json_extract(fact.record_json, '$.outcome') IN ('accepted','not_accepted')
+                      )
+                    """,
+                        (run_id, operation_id),
+                    ).fetchone()
+                    is not None
+                )
+            else:
+                unsettled = submission.state in {
+                    "submitting",
+                    "uncertain",
+                    "acknowledged",
+                }
+            if not unsettled:
                 raise IntegrityError(
-                    "Recovery requires an unsettled physical submission."
+                    "Recovery requires an unsettled provider operation."
                 )
             reservation = self.connection.execute(
                 "SELECT 1 FROM authority_reservations WHERE run_id=? AND operation_id=?",
