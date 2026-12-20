@@ -72,7 +72,7 @@ def reserve_evidence_capacity(
         return
     added = sum(size for _, size in needed)
     outstanding = database.execute(
-        "SELECT coalesce(sum(remaining), 0) FROM authority_reservations"
+        "SELECT coalesce(sum(remaining), 0) FROM authority_reservations WHERE remaining>0"
     ).fetchone()[0]
     if (
         outstanding + added > admission_limit

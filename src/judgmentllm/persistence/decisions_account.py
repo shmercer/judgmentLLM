@@ -13,7 +13,11 @@ from pydantic import Field
 
 from judgmentllm.decisions._base import DecisionsModel
 from judgmentllm.persistence.artifacts import ArtifactStore
-from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.persistence.models import SHA256, IntegrityError, NotFoundError
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.transport import PhysicalRequestIdentityV1, physical_identity
@@ -150,16 +154,33 @@ def register_account_proof(
     run_id = proof.identity.run_id
     repository.require_owner(run_id, owner_token)
     if repository.managed_authority:
-        with repository.execution_transaction(run_id, owner_token):
+        from judgmentllm.persistence.authority import ReservedEvidence
+        from judgmentllm.persistence.authority_repository import AuthorityRepository
+
+        assert isinstance(repository, AuthorityRepository)
+        data = canonical_bytes(proof)
+
+        def register() -> None:
             _verify_original(repository, proof, sending=True)
             receipts = repository.receipt_store(run_id)
-            artifact = receipts.put(canonical_bytes(proof), _MEDIA)
+            artifact = receipts.put(data, _MEDIA)
             receipts.publish_reference(
                 artifact, account_proof_reference(proof.identity.submission_id)
             )
             repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
                 run_id, artifact, event_state=_DOMAIN
             )
+
+        repository.record_reserved_fact(
+            ReservedEvidence(
+                run_id,
+                proof.identity.submission_id,
+                semantic_digest("managed-openai-account-proof-v1", proof),
+                32 * 1024 + 4 * len(data),
+            ),
+            owner_token,
+            register,
+        )
         return
     if store is None:
         raise IntegrityError("Historical credential proof requires its original store.")

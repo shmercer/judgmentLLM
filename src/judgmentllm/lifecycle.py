@@ -27,6 +27,7 @@ from judgmentllm._lifecycle_store import (
     require_store,
     resolve_control_run,
     resolve_run,
+    status_repository,
 )
 from judgmentllm._live_progress import DecisionsProgressReporter, LiveProgressReporter
 from judgmentllm.config import (
@@ -2188,7 +2189,10 @@ def _get_run_status(
     run_id: str | Path, *, store: str | Path | None, control_preflight: bool
 ) -> RunStatus:
     with _errors():
-        if control_preflight:
+        selected = discover_store(store)
+        if directory_uses_authority(selected):
+            identifier, root, preserve = str(run_id), selected, False
+        elif control_preflight:
             identifier, root, preserve = resolve_control_run(
                 run_id, store, allow_v12_posix_read=True
             )
@@ -2197,9 +2201,7 @@ def _get_run_status(
             preserve = False
     with (
         _errors(identifier, root),
-        ReadOnlyRepository(
-            root, preserve_files=preserve, allow_wal_appends=preserve
-        ) as repository,
+        status_repository(root, preserve=preserve) as repository,
     ):
         return inspect_run(repository, identifier, allow_v12_posix_read=True)
 
@@ -2213,10 +2215,11 @@ def list_runs(
             raise LifecycleError("usage", "limit must be an integer between 1 and 1000")
         root = discover_store(store)
         boundary = decode_cursor(cursor, root) if cursor is not None else None
-        if not (root / "registry.sqlite3").exists():
-            return RunPage(runs=(), next_cursor=None)
-        require_store(root)
-        with ReadOnlyRepository(root) as repository:
+        if not directory_uses_authority(root):
+            if not (root / "registry.sqlite3").exists():
+                return RunPage(runs=(), next_cursor=None)
+            require_store(root)
+        with status_repository(root) as repository:
             rows = repository.connection.execute(
                 "SELECT run_id,created_at FROM runs "
                 + ("WHERE (created_at,run_id)<(?,?) " if boundary else "")

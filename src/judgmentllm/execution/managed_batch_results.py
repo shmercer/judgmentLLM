@@ -1,0 +1,428 @@
+"""Checked source and scientific admission for bounded managed Batch collection."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from judgmentllm.batch_models import (
+    BatchCursorV1,
+    BatchMemberReceiptV1,
+    BatchMemberV1,
+    BatchShardV1,
+    BatchSourceCommitmentV1,
+    BatchSourceIndexV1,
+    BatchStatusEvidenceV1,
+)
+from judgmentllm.config import RunSpecification
+from judgmentllm.execution.native_batch import (
+    project_batch_finish,
+    screened_batch_facts,
+)
+from judgmentllm.execution.processing import interpret
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import ReservedEvidence
+from judgmentllm.persistence.authority_content import CONTENT_CHUNK_BYTES
+from judgmentllm.persistence.authority_execution import ManagedExecutor
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import (
+    ArtifactIdentity,
+    IntegrityError,
+    ObservationRecord,
+    SubmissionRecord,
+)
+from judgmentllm.persistence.native_batch import detail, fact, latest, put, register
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV12,
+    configuration_digest,
+)
+from judgmentllm.preparation.session import RequestDependency
+from judgmentllm.providers.batch_protocol import BatchAdapter
+from judgmentllm.providers.protocol import PreparedRequestV2
+
+_EMPTY_PREFIX = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
+
+
+def _source_id(job: str, label: str, shard: BatchShardV1) -> str:
+    return semantic_digest(
+        "batch-result-source-v1", [job, label, shard.context.fixture_sha256]
+    )
+
+
+@dataclass(frozen=True)
+class ManagedBatchSource:
+    submission: SubmissionRecord
+    label: Literal["output", "error"]
+    commitment: BatchSourceCommitmentV1
+    index: BatchSourceIndexV1
+
+    def __post_init__(self) -> None:
+        if (
+            self.index.scope_sha256 != self.commitment.scope_sha256
+            or bytes_digest(canonical_bytes(self.index)) != self.commitment.index_sha256
+        ):
+            raise IntegrityError(
+                "Managed Batch source index differs from its commitment."
+            )
+
+    @property
+    def job(self) -> str:
+        return self.submission.submission_id
+
+
+def retain_managed_batch_source(
+    executor: ManagedExecutor,
+    shard: BatchShardV1,
+    status: BatchStatusEvidenceV1,
+    label: Literal["output", "error"],
+    commitment: BatchSourceCommitmentV1,
+    raw_index: bytes,
+) -> ManagedBatchSource:
+    """Retain terminal status, the source proof and its initial cursor together."""
+    if (
+        label not in {"output", "error"}
+        or len(raw_index) > shard.context.limits.max_record_bytes
+    ):
+        raise IntegrityError("Managed Batch source exceeds its sealed bounds.")
+    run_id, job = executor.run_id, status.submission_id
+    index = BatchSourceIndexV1.model_validate_json(raw_index)
+    if (
+        status.state == "running"
+        or commitment.source_id != _source_id(job, label, shard)
+        or commitment.scope_sha256 != index.scope_sha256
+        or commitment.index_sha256 != bytes_digest(raw_index)
+        or raw_index != canonical_bytes(index)
+        or index.prefix_sha256[0] != _EMPTY_PREFIX
+    ):
+        raise IntegrityError(
+            "Managed Batch source differs from its terminal commitment."
+        )
+    reference = f"batch/sources/{commitment.source_id}"
+    with executor.repository() as repository:
+        submission = repository.get_submission(run_id, job)
+        previous = latest(repository, run_id, "status", job, BatchStatusEvidenceV1)
+        registered = repository.connection.execute(
+            "SELECT record_json FROM batch_preparations WHERE run_id=? AND shard_id=?",
+            (run_id, shard.shard_id),
+        ).fetchone()
+        if (
+            registered is None
+            or registered[0] != canonical_bytes(shard).decode()
+            or shard.run_id != run_id
+            or submission.certainty != "accepted"
+            or submission.batch_uid != shard.shard_id
+            or submission.remote_id != status.remote_id
+            or (previous is not None and previous.state != status.state)
+        ):
+            raise IntegrityError("Managed Batch source differs from its accepted job.")
+
+        def register_source() -> None:
+            fact(repository, run_id, executor.owner.token, "status", job, status)
+            put(repository, run_id, commitment, reference=f"{reference}/proof.json")
+            put(repository, run_id, index, reference=f"{reference}/index.json")
+            fact(
+                repository,
+                run_id,
+                executor.owner.token,
+                "cursor",
+                commitment.source_id,
+                BatchCursorV1(
+                    run_id=run_id,
+                    submission_id=job,
+                    source_id=commitment.source_id,
+                    position=0,
+                    prefix_sha256=_EMPTY_PREFIX,
+                    index_sha256=commitment.index_sha256,
+                ),
+            )
+
+        repository.record_reserved_fact(
+            ReservedEvidence(
+                run_id,
+                job,
+                semantic_digest("managed-batch-source-v1", [status, commitment]),
+                64 * 1024 + 4 * len(raw_index),
+            ),
+            executor.owner.token,
+            register_source,
+        )
+    return ManagedBatchSource(submission, label, commitment, index)
+
+
+def commit_managed_batch_member(
+    executor: ManagedExecutor,
+    manifest: ExecutableRunManifestV12,
+    spec: RunSpecification,
+    adapter: BatchAdapter,
+    member: BatchMemberV1,
+    dependency: RequestDependency,
+    wire: PreparedRequestV2,
+    source: ManagedBatchSource,
+    position: int,
+    original: bytes,
+) -> bool:
+    """Advance a verified source cursor with the exact member receipt and results."""
+    run_id, commitment = executor.run_id, source.commitment
+    if len(original) > manifest.batch_context.limits.max_record_bytes:
+        raise IntegrityError("Managed Batch member exceeds its sealed record bound.")
+    screened = adapter.screen_result(original, {member.member_key: wire})
+    if screened is None:
+        raise IntegrityError("Managed Batch member lacks approved screened evidence.")
+    key, response, reported, safe, exact = screened
+    if (
+        type(manifest) is not ExecutableRunManifestV12
+        or (spec.provider, spec.execution.mode) != ("mock", "batch_native")
+        or adapter.identity != manifest.batch_context.service_id
+        or configuration_digest(spec) != manifest.configuration_sha256
+        or (wire.request_uid, wire.payload_sha256, wire.prompt_sha256)
+        != (member.request_uid, member.payload.sha256, member.prompt.sha256)
+        or dependency.dependency_sha256 != member.dependency_sha256
+        or (member.run_id, manifest.run_id, key) != (run_id, run_id, member.member_key)
+        or not 0 <= position < len(source.index.prefix_sha256) - 1
+        or source.index.prefix_sha256[position + 1]
+        != semantic_digest(
+            "batch-result-prefix-step-v1",
+            [source.index.prefix_sha256[position], position, bytes_digest(safe)],
+        )
+    ):
+        raise IntegrityError("Managed Batch member differs from its original source.")
+    submission = source.submission
+    manifest_sha256 = bytes_digest(canonical_bytes(manifest))
+    identity, usage = screened_batch_facts(
+        manifest, member, submission, response, reported
+    )
+    assert identity.observation_id is not None
+    digest = bytes_digest(safe)
+    retained = (
+        ArtifactIdentity(
+            sha256=digest,
+            byte_length=len(safe),
+            media_type="application/json",
+            relative_path=f"objects/{digest[:2]}/{digest}",
+        )
+        if manifest.capture == "full"
+        else ArtifactStore.hash_only(digest, len(safe), "application/json")
+    )
+    receipt = BatchMemberReceiptV1(
+        identity=identity,
+        member_key=key,
+        source_id=commitment.source_id,
+        source_position=position,
+        observation_key=response.observation_key,
+        kind=response.kind,
+        capture=manifest.capture,
+        original=ArtifactStore.hash_only(
+            bytes_digest(original), len(original), "application/json"
+        )
+        if exact
+        else None,
+        retained=retained,
+        disposition="exact" if exact else "redacted",
+        usage=usage,
+    )
+    inline = retained.relative_path is not None and len(safe) <= CONTENT_CHUNK_BYTES
+    if retained.relative_path is not None and not inline:
+        executor.stage_retained_evidence(source.job, f"member/{key}", retained, (safe,))
+    interpreted = interpret(
+        adapter.parse(response, strict_output=True),
+        spec,
+        dependency,
+        run_id,
+        member.attempt_id,
+        contract=wire.output_commitment.contract,
+    )
+    results = tuple(
+        row.model_copy(
+            update={
+                "mode": "batch_native",
+                "manifest_sha256": manifest_sha256,
+                "prompt_path": member.prompt.relative_path,
+                "raw_response_path": retained.relative_path,
+            }
+        )
+        for row in interpreted.results
+    )
+    observation = ObservationRecord(
+        run_id=run_id,
+        observation_id=identity.observation_id,
+        submission_id=submission.submission_id,
+        attempt_id=member.attempt_id,
+        observation_key=receipt.observation_key,
+        kind=receipt.kind,
+        raw_sha256=retained.sha256,
+    )
+    charged = ReservedEvidence(
+        run_id,
+        source.job,
+        semantic_digest("managed-batch-member-v1", [receipt, list(results)]),
+        64 * 1024
+        + 32 * 1024 * len(results)
+        + 4
+        * (
+            len(canonical_bytes(receipt))
+            + sum(len(canonical_bytes(row)) for row in results)
+        )
+        + (4096 + 2 * len(safe) if inline else 0),
+    )
+    with executor.repository() as repository:
+        current = repository.get_submission(run_id, source.job)
+        registered = repository.connection.execute(
+            "SELECT record_json FROM batch_prepared_members WHERE run_id=? AND shard_id=? AND member_key=?",
+            (run_id, member.shard_id, member.member_key),
+        ).fetchone()
+        if (
+            current.certainty != "accepted"
+            or current.batch_uid != member.shard_id
+            or current.remote_id != submission.remote_id
+            or repository.get_manifest(run_id).artifact.sha256 != manifest_sha256
+            or registered is None
+            or registered[0] != canonical_bytes(member).decode()
+        ):
+            raise IntegrityError("Managed Batch member differs from its checked job.")
+
+        def admit() -> None:
+            cursor = latest(
+                repository, run_id, "cursor", commitment.source_id, BatchCursorV1
+            )
+            if (
+                cursor is None
+                or cursor.submission_id != submission.submission_id
+                or cursor.index_sha256 != commitment.index_sha256
+                or cursor.exhausted
+                or cursor.position != position
+                or cursor.prefix_sha256 != source.index.prefix_sha256[position]
+            ):
+                raise IntegrityError(
+                    "Managed Batch member differs from its checked cursor."
+                )
+            if (
+                inline
+                and repository.receipt_store(run_id).put(safe, retained.media_type)
+                != retained
+            ):
+                raise IntegrityError(
+                    "Managed Batch member bytes differ from their receipt."
+                )
+            artifact = put(
+                repository, run_id, receipt, reference=f"batch/members/{key}.json"
+            )
+            register(repository, run_id, retained)
+            register(repository, run_id, artifact)
+            repository.connection.execute(
+                "INSERT INTO batch_member_receipts VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    submission.submission_id,
+                    member.shard_id,
+                    key,
+                    member.attempt_id,
+                    observation.observation_id,
+                    observation.observation_key,
+                    artifact.sha256,
+                    canonical_bytes(receipt).decode(),
+                ),
+            )
+            repository.record_observation(observation)
+            repository.transition(
+                "attempt", run_id, member.attempt_id, "response_saved"
+            )
+            repository.commit_results(
+                run_id,
+                member.attempt_id,
+                results,
+                observation_id=observation.observation_id,
+            )
+            fact(
+                repository,
+                run_id,
+                executor.owner.token,
+                "cursor",
+                commitment.source_id,
+                cursor.model_copy(
+                    update={
+                        "position": position + 1,
+                        "prefix_sha256": source.index.prefix_sha256[position + 1],
+                    }
+                ),
+            )
+
+        return repository.record_reserved_fact(charged, executor.owner.token, admit)
+
+
+def finish_managed_batch_source(
+    executor: ManagedExecutor, shard: BatchShardV1, source: ManagedBatchSource
+) -> bool:
+    """Record verified EOF and release capacity only after the entire job settles."""
+    run_id, commitment = executor.run_id, source.commitment
+    if commitment.source_id != _source_id(source.job, source.label, shard):
+        raise IntegrityError(
+            "Managed Batch end of source differs from its checked job."
+        )
+    with executor.repository() as repository:
+        submission = repository.get_submission(run_id, source.job)
+        cursor = latest(
+            repository, run_id, "cursor", commitment.source_id, BatchCursorV1
+        )
+        if (
+            submission.batch_uid != shard.shard_id
+            or submission.certainty != "accepted"
+            or cursor is None
+            or cursor.submission_id != source.job
+            or cursor.index_sha256 != commitment.index_sha256
+            or cursor.position != len(source.index.prefix_sha256) - 1
+            or cursor.prefix_sha256 != source.index.prefix_sha256[-1]
+        ):
+            raise IntegrityError(
+                "Managed Batch end of source lacks its checked cursor."
+            )
+        if cursor.exhausted:
+            return False
+
+        def finish() -> None:
+            fact(
+                repository,
+                run_id,
+                executor.owner.token,
+                "cursor",
+                commitment.source_id,
+                cursor.model_copy(update={"exhausted": True}),
+            )
+            for label in ("output", "error"):
+                terminal = latest(
+                    repository,
+                    run_id,
+                    "cursor",
+                    _source_id(source.job, label, shard),
+                    BatchCursorV1,
+                )
+                if (
+                    terminal is None
+                    or not terminal.exhausted
+                    or terminal.submission_id != source.job
+                ):
+                    return
+            missing = repository.connection.execute(
+                "SELECT 1 FROM batch_members m WHERE m.run_id=? AND m.batch_uid=? "
+                "AND NOT EXISTS (SELECT 1 FROM results r WHERE r.run_id=m.run_id "
+                "AND r.attempt_id=m.attempt_id) LIMIT 1",
+                (run_id, shard.shard_id),
+            ).fetchone()
+            if missing is None:
+                repository.release_operation_capacity(run_id, source.job)
+                if not detail(repository, run_id, 0).recovery_required:
+                    project_batch_finish(repository, run_id, executor.owner.token)
+
+        return repository.record_reserved_fact(
+            ReservedEvidence(
+                run_id,
+                source.job,
+                semantic_digest("managed-batch-source-eof-v1", cursor),
+                40 * 1024,
+            ),
+            executor.owner.token,
+            finish,
+        )

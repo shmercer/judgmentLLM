@@ -26,6 +26,7 @@ from judgmentllm.persistence.authority_capacity import (
     reserve_evidence_capacity,
 )
 from judgmentllm.persistence.authority_content import (
+    CONTENT_CHUNK_BYTES,
     ManagedContent,
     ManagedReceiptStore,
     ReservedCapture,
@@ -223,13 +224,14 @@ class AuthorityRepository(Repository):
                     is not None
                 )
             else:
-                unsettled = (
-                    submission.state in {"submitting", "uncertain", "acknowledged"}
-                    or (
-                        submission.batch_uid is not None
-                        and submission.state == "resolved"
-                        and submission.certainty == "accepted"
-                    )
+                unsettled = submission.state in {
+                    "submitting",
+                    "uncertain",
+                    "acknowledged",
+                } or (
+                    submission.batch_uid is not None
+                    and submission.state == "resolved"
+                    and submission.certainty == "accepted"
                 )
             if not unsettled:
                 raise IntegrityError(
@@ -279,19 +281,44 @@ class AuthorityRepository(Repository):
         return self._session.record_reserved_evidence(evidence, commit)
 
     def commit_received_evidence(
-        self, receipt: EvidenceReceipt, *, owner_token: str, capacity_charge: int
+        self,
+        receipt: EvidenceReceipt,
+        *,
+        owner_token: str,
+        capacity_charge: int,
+        retained_bytes: bytes | None = None,
     ) -> bool:
         """Admit a retained, already accepted response and its once-only usage."""
         response = receipt.response_receipt
         if response is None:
             raise IntegrityError("Received evidence requires its response receipt.")
         run_id, operation = receipt.identity.run_id, receipt.identity.submission_id
+        if retained_bytes is not None:
+            retained = receipt.retained
+            if (
+                retained is None
+                or retained.relative_path is None
+                or len(retained_bytes) > CONTENT_CHUNK_BYTES
+                or (bytes_digest(retained_bytes), len(retained_bytes))
+                != (retained.sha256, retained.byte_length)
+            ):
+                raise IntegrityError("Received bytes differ from the admitted capture.")
+            capacity_charge += 4096 + 2 * len(retained_bytes)
         fact = ReservedEvidence(
             run_id, operation, evidence_digest(receipt), capacity_charge
         )
 
         def admit() -> None:
             store = self.receipt_store(run_id)
+            if retained_bytes is not None:
+                assert receipt.retained is not None
+                if (
+                    store.put(retained_bytes, receipt.retained.media_type)
+                    != receipt.retained
+                ):
+                    raise IntegrityError(
+                        "Managed response capture differs from its receipt."
+                    )
             publish_receipt(store, response)
             publish_evidence_receipt(store, receipt)
             commit_received_observation(
@@ -493,10 +520,13 @@ class AuthorityRepository(Repository):
             # A normalized member can leave other accepted job members and
             # source cursors outstanding. Job settlement owns that reservation.
             return
-        run_id, submission_id = submission.run_id, submission.submission_id
-        release_evidence_capacity(self.connection, run_id, submission_id)
+        self.release_operation_capacity(submission.run_id, submission.submission_id)
+
+    def release_operation_capacity(self, run_id: str, operation_id: str) -> None:
+        """Release the operation's headroom within its checked disposition."""
+        release_evidence_capacity(self.connection, run_id, operation_id)
         release_evidence_capacity(
-            self.connection, run_id, recovery_reservation_id(submission_id)
+            self.connection, run_id, recovery_reservation_id(operation_id)
         )
 
 

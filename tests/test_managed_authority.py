@@ -350,7 +350,7 @@ def test_provider_modules_cannot_open_managed_catalogs() -> None:
 
 
 def test_pinned_reader_blocks_new_work_but_preserves_reserved_evidence(
-    managed_parent: Path,
+    managed_parent: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import time
 
@@ -454,11 +454,17 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
                     owner_token=recovery.owner.token,
                     capacity_charge=32 * 1024,
                 )
-                assert not repository.commit_accepted_acknowledgment(
-                    acknowledgment,
-                    owner_token=recovery.owner.token,
-                    capacity_charge=32 * 1024,
-                )
+
+                def unexpected_flush(_descriptor: int) -> None:
+                    pytest.fail("read-only replay performed a flush")
+
+                with monkeypatch.context() as replay:
+                    replay.setattr(authority, "sync_file", unexpected_flush)
+                    assert not repository.commit_accepted_acknowledgment(
+                        acknowledgment,
+                        owner_token=recovery.owner.token,
+                        capacity_charge=32 * 1024,
+                    )
         content = ManagedContent(store)
         response = b"accepted synthetic response" * 800
         digest = hashlib.sha256(response).hexdigest()
@@ -1003,6 +1009,279 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 ).fetchone()[0]
                 == 2
             )
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_managed_native_batch_preparation_preserves_exact_members(
+    managed_parent: Path, capture: str
+) -> None:
+    from test_native_batch import batch_spec, mock_fixture
+
+    from judgmentllm.batch_models import (
+        BatchControlOptionsV1,
+        BatchCursorV1,
+        BatchMemberReceiptV1,
+        BatchMemberV1,
+        BatchOperationIntentV1,
+    )
+    from judgmentllm.execution.managed_batch_results import (
+        commit_managed_batch_member,
+        finish_managed_batch_source,
+        retain_managed_batch_source,
+    )
+    from judgmentllm.execution.native_batch import (
+        InvocationBudget,
+        commit_managed_operation_receipt,
+        invoke_managed_batch_operation,
+    )
+    from judgmentllm.lifecycle import get_run
+    from judgmentllm.persistence.artifacts import ArtifactStore
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.hashing import semantic_digest
+    from judgmentllm.persistence.native_batch import latest
+    from judgmentllm.preparation import prepare_managed_batch_run, prepare_run
+    from judgmentllm.preparation.batch import (
+        encode_row,
+        frame_shard,
+        iter_verified_batch_shards,
+        reconstruct,
+    )
+    from judgmentllm.preparation.manifest import ExecutableRunManifestV12
+    from judgmentllm.preparation.session import RequestDependency
+    from judgmentllm.providers.batch_mock import MockBatchAdapter
+    from judgmentllm.providers.protocol import PreparedRequestV2
+
+    spec = batch_spec(managed_parent, capture=capture, grouped=True, traits=2)
+    options = mock_fixture(managed_parent, input_tokens=7, output_tokens=3)
+    adapter = MockBatchAdapter(managed_parent / "service.sqlite3", options, create=True)
+    with prepare_run(
+        spec,
+        store=managed_parent / "historical",
+        run_id="batch",
+        capabilities=adapter.capabilities(spec),
+        _batch_adapter=adapter,
+    ) as historical:
+        baseline = historical.manifest
+        assert isinstance(baseline, ExecutableRunManifestV12)
+        members = tuple(iter_verified_batch_shards(historical.repository, baseline))
+    catalog = ManagedCatalog(managed_parent / "active")
+    catalog.bootstrap()
+    with prepare_managed_batch_run(
+        spec, store=catalog.root, run_id="batch", adapter=adapter
+    ) as managed:
+        manifest = managed.manifest
+        assert isinstance(manifest, ExecutableRunManifestV12) and manifest == baseline
+        assert (
+            tuple(iter_verified_batch_shards(managed.repository, manifest)) == members
+        )
+        assert sum(len(group) for _, group in members) == 2
+        ((shard, group),) = members
+        compiled: dict[
+            str, tuple[BatchMemberV1, RequestDependency, PreparedRequestV2]
+        ] = {}
+        for member in group:
+            dependency, request = reconstruct(managed, adapter, member)
+            assert isinstance(request, PreparedRequestV2)
+            compiled[member.member_key] = (member, dependency, request)
+        payload, _ = frame_shard(
+            shard.context,
+            (encode_row(key, request) for key, (_, _, request) in compiled.items()),
+        )
+        manifest_sha256 = managed.manifest_sha256
+    with closing(adapter.connect()) as connection:
+        assert connection.execute("SELECT count(*) FROM operations").fetchone()[0] == 0
+
+    def lose_receipt(_stage: str, _identity: str) -> None:
+        raise TimeoutError("synthetic interruption after accepted create")
+
+    async def submit_original() -> BatchOperationIntentV1:
+        with managed_executor(catalog, "batch") as executor:
+            budget = InvocationBudget(BatchControlOptionsV1())
+            logical = semantic_digest(
+                "batch-logical-operation-v1", ["batch", shard.shard_id, "upload", None]
+            )
+            upload = BatchOperationIntentV1(
+                run_id="batch",
+                shard_id=shard.shard_id,
+                logical_id=logical,
+                instance_id=semantic_digest(
+                    "batch-operation-instance-v1", [logical, 1]
+                ),
+                sequence=1,
+                kind="upload",
+                service_id=adapter.identity,
+                manifest_sha256=manifest_sha256,
+                payload_sha256=shard.input.sha256,
+                owner_token=executor.owner.token,
+            )
+            uploaded = await invoke_managed_batch_operation(
+                executor,
+                adapter,
+                budget,
+                upload,
+                shard.input,
+                payload,
+                bind=lambda _: None,
+                evidence_bytes=1024**2,
+                admission_limit=4 * 1024**2,
+                free_space_floor=0,
+            )
+            assert uploaded is not None and uploaded.outcome == "accepted"
+            assert uploaded.remote_id is not None
+            create_payload = adapter.create_payload(manifest_sha256, shard, uploaded)
+            if capture == "full":
+                with executor.repository() as repository, repository.transaction():
+                    body = repository.receipt_store("batch").put(
+                        create_payload, "application/json"
+                    )
+            else:
+                body = ArtifactStore.hash_only(
+                    hashlib.sha256(create_payload).hexdigest(),
+                    len(create_payload),
+                    "application/json",
+                )
+            logical = semantic_digest(
+                "batch-logical-operation-v1",
+                ["batch", shard.shard_id, "create", uploaded.remote_id],
+            )
+            create = upload.model_copy(
+                update={
+                    "logical_id": logical,
+                    "instance_id": semantic_digest(
+                        "batch-operation-instance-v1", [logical, 1]
+                    ),
+                    "kind": "create",
+                    "payload_sha256": body.sha256,
+                    "remote_id": uploaded.remote_id,
+                }
+            )
+            assert (
+                await invoke_managed_batch_operation(
+                    executor,
+                    adapter,
+                    budget,
+                    create,
+                    body,
+                    create_payload,
+                    bind=lambda _: None,
+                    fault=lose_receipt,
+                    evidence_bytes=1024**2,
+                    admission_limit=4 * 1024**2,
+                    free_space_floor=0,
+                )
+                is None
+            )
+            return create
+
+    create = asyncio.run(submit_original())
+    with managed_executor(
+        catalog, "batch", recovery_operation=create.instance_id
+    ) as recovery:
+        original = MockBatchAdapter(managed_parent / "service.sqlite3", options)
+        raw = asyncio.run(original.reconcile_operation(create))
+        assert raw is not None
+        receipt = original.decode_receipt(raw, create)
+        assert commit_managed_operation_receipt(recovery, original, create, receipt)
+        with recovery.repository(read_only=True) as repository:
+            assert (
+                repository.get_submission("batch", create.instance_id).certainty
+                == "accepted"
+            )
+            assert all(
+                attempt.state == "acknowledged"
+                for attempt in repository.iter_attempts("batch")
+            )
+        remote_id = receipt.remote_id
+        assert remote_id is not None
+
+        async def collect_original() -> None:
+            status = await original.status(create.instance_id, remote_id)
+            assert status.state == "completed"
+            requests = [
+                (key, member.position, request)
+                for key, (member, _, request) in compiled.items()
+            ]
+            expected = {key: request for key, (_, _, request) in compiled.items()}
+            for label in ("output", "error"):
+                proof, raw_index = await original.result_index(
+                    create.instance_id, remote_id, label, requests
+                )
+                source = retain_managed_batch_source(
+                    recovery, shard, status, label, proof, raw_index
+                )
+                with recovery.repository(read_only=True) as repository:
+                    cursor = latest(
+                        repository, "batch", "cursor", proof.source_id, BatchCursorV1
+                    )
+                assert cursor is not None
+                raw_rows = b"".join(
+                    [
+                        chunk
+                        async for chunk in original.results(
+                            create.instance_id, remote_id, label, requests, cursor
+                        )
+                    ]
+                ).splitlines()
+                for position, raw_row in enumerate(raw_rows):
+                    screened = original.screen_result(raw_row, expected)
+                    assert screened is not None
+                    member, dependency, request = compiled[screened[0]]
+                    assert commit_managed_batch_member(
+                        recovery,
+                        manifest,
+                        spec,
+                        original,
+                        member,
+                        dependency,
+                        request,
+                        source,
+                        position,
+                        raw_row,
+                    )
+                    assert not commit_managed_batch_member(
+                        recovery,
+                        manifest,
+                        spec,
+                        original,
+                        member,
+                        dependency,
+                        request,
+                        source,
+                        position,
+                        raw_row,
+                    )
+                assert finish_managed_batch_source(recovery, shard, source)
+                assert not finish_managed_batch_source(recovery, shard, source)
+
+        asyncio.run(collect_original())
+        status = get_run("batch", store=catalog.root)
+        assert status.executor_active and status.run_status == "completed"
+        assert status.batch is not None and not status.batch.recovery_required
+        with recovery.repository(read_only=True) as repository:
+            results = tuple(repository.iter_results("batch"))
+            assert len(results) == 4 and {row.status for row in results} == {"complete"}
+            receipts = [
+                BatchMemberReceiptV1.model_validate_json(row[0])
+                for row in repository.connection.execute(
+                    "SELECT record_json FROM batch_member_receipts"
+                )
+            ]
+            assert len(receipts) == 2
+            assert sum(row.usage.input_tokens or 0 for row in receipts) == 14
+            assert sum(row.usage.output_tokens or 0 for row in receipts) == 6
+            assert (
+                repository.connection.execute(
+                    "SELECT remaining FROM authority_reservations WHERE operation_id=?",
+                    (create.instance_id,),
+                ).fetchone()[0]
+                == 0
+            )
+    with closing(adapter.connect()) as connection:
+        assert (
+            connection.execute("SELECT sum(forwards) FROM operations").fetchone()[0]
+            == 2
+        )
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("case", ["rubric_full", "rubric_minimal", "pairwise_full"])

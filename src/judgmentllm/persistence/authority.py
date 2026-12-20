@@ -93,19 +93,20 @@ class ReservedEvidence:
                 "An evidence charge requires an exact operation, digest and size."
             )
 
-    def apply(self, connection: sqlite3.Connection) -> bool:
-        key = (self.run_id, self.operation_id)
+    def already_recorded(self, connection: sqlite3.Connection) -> bool:
         prior = connection.execute(
             "SELECT charge FROM authority_reservation_charges "
             "WHERE run_id=? AND operation_id=? AND fact_sha256=?",
-            (*key, self.sha256),
+            (self.run_id, self.operation_id, self.sha256),
         ).fetchone()
-        if prior is not None:
-            if prior[0] != self.charge:
-                raise IntegrityError(
-                    "Recorded evidence has a different capacity charge."
-                )
+        if prior is None:
             return False
+        if prior[0] != self.charge:
+            raise IntegrityError("Recorded evidence has a different capacity charge.")
+        return True
+
+    def debit(self, connection: sqlite3.Connection) -> None:
+        key = (self.run_id, self.operation_id)
         changed = connection.execute(
             "UPDATE authority_reservations SET remaining=remaining-? "
             "WHERE run_id=? AND operation_id=? AND remaining>=?",
@@ -121,7 +122,6 @@ class ReservedEvidence:
             "INSERT INTO authority_reservation_charges VALUES (?,?,?,?)",
             (*key, self.sha256, self.charge),
         )
-        return True
 
 
 def directory_uses_authority(root: Path) -> bool:
@@ -602,11 +602,22 @@ class ManagedSession:
         The digest identifies one immutable local write. Replaying the same
         charge does not rerun the callback or provide unmetered write capacity.
         """
+        self._require_active()
+        if self._read_only or self._connection.in_transaction:
+            raise OwnershipError("Managed transaction requires an idle writer.")
+        try:
+            if evidence.already_recorded(self._connection):
+                # The catalog lock still fences the checked opening and each
+                # checked write in this scope. A replay has no writes to flush.
+                self._check_names()
+                return False
+        except BaseException:
+            self.close()
+            raise
         with self._transaction(reserved=True) as connection:
-            recorded = evidence.apply(connection)
-            if recorded:
-                record(connection)
-        return recorded
+            evidence.debit(connection)
+            record(connection)
+        return True
 
     @contextmanager
     def _transaction(self, *, reserved: bool) -> Generator[sqlite3.Connection]:

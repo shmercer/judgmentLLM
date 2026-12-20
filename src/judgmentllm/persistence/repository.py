@@ -72,7 +72,7 @@ from judgmentllm.persistence.models import (
     validate_transition,
 )
 from judgmentllm.persistence.receipt_store import ReceiptWriter
-from judgmentllm.persistence.schema import AUTHORITY_SCHEMA_VERSION, initialize, verify
+from judgmentllm.persistence.schema import initialize, verify
 from judgmentllm.persistence.sources import InputRecord, SourceRecord
 from judgmentllm.results import PairwiseResult, RubricResult
 
@@ -152,19 +152,19 @@ class Repository:
     @property
     def evidence_supported(self) -> bool:
         """Historical schema-1 executions have no fabricated evidence."""
-        return self.schema_version in (2, 3, 4, AUTHORITY_SCHEMA_VERSION)
+        return self.managed_authority or self.schema_version in (2, 3, 4)
 
     @property
     def native_batch_supported(self) -> bool:
-        return self.schema_version in (4, AUTHORITY_SCHEMA_VERSION)
+        return self.managed_authority or self.schema_version == 4
 
     def require_decisions_storage(self) -> None:
         """Never migrate historical stores merely to prepare a new native run."""
-        if self.schema_version not in (3, 4, AUTHORITY_SCHEMA_VERSION):
+        if not self.managed_authority and self.schema_version not in (3, 4):
             raise IntegrityError("Decisions V4 requires a fresh schema-3 store")
 
     def require_bulk_storage(self) -> None:
-        if self.schema_version not in (3, 4, AUTHORITY_SCHEMA_VERSION):
+        if not self.managed_authority and self.schema_version not in (3, 4):
             raise IntegrityError("Managed bulk-live requires a schema-3 store")
 
     def prepare_evidence_commit(
@@ -466,7 +466,7 @@ class Repository:
 
     def decisions_version(self, run_id: str) -> int | None:
         self.get_run(run_id)
-        if self.schema_version not in (3, 4, AUTHORITY_SCHEMA_VERSION):
+        if not self.managed_authority and self.schema_version not in (3, 4):
             return None
         return self.connection.execute(
             "SELECT decisions_version FROM runs WHERE run_id=?", (run_id,)

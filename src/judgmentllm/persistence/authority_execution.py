@@ -49,6 +49,24 @@ def _require_lock(path: Path, descriptor: int, generation: FileIdentity) -> None
         raise OwnershipError("Managed run requires its original executor lock.")
 
 
+def managed_executor_is_active(repository: AuthorityRepository, run_id: str) -> bool:
+    """Probe the original executor lock without changing run ownership."""
+    recorded = repository.connection.execute(
+        "SELECT device,inode FROM authority_executor_locks WHERE run_id=?", (run_id,)
+    ).fetchone()
+    if recorded is None:
+        return False
+    generation = (int(recorded[0]), int(recorded[1]))
+    path = run_directory_path(repository.root, run_id) / "executor.lock"
+    with verified_descriptor(path, generation) as descriptor:
+        _require_lock(path, descriptor, generation)
+        try:
+            with catalog_lock(descriptor):
+                return False
+        except OwnershipError:
+            return True
+
+
 class _DispatchPermit:
     """One live crossing of the committed provider scoring boundary."""
 
@@ -121,8 +139,7 @@ class ManagedExecutor:
         free_space_floor: int,
     ) -> _DispatchPermit:
         """Issue a live permit only after reserving capacity and checking commit."""
-        if self._recovery_only:
-            raise OwnershipError("A recovery owner cannot authorize new dispatch.")
+        self.require_dispatch_scope()
         if prepared.run_id != self.run_id:
             raise OwnershipError("Managed scoring intent belongs to another run.")
         with self.repository() as repository:
@@ -147,8 +164,7 @@ class ManagedExecutor:
         bind: Callable[[BatchOperationIntentV1], None],
     ) -> _DispatchPermit:
         """Issue one checked permit for an existing controller's Batch admission."""
-        if self._recovery_only:
-            raise OwnershipError("A recovery owner cannot authorize new dispatch.")
+        self.require_dispatch_scope()
         if intent.run_id != self.run_id:
             raise OwnershipError("Managed Batch intent belongs to another run.")
         with self.repository() as repository:
@@ -163,6 +179,10 @@ class ManagedExecutor:
             )
         self.require_live()
         return _DispatchPermit(self, intent.instance_id)
+
+    def require_dispatch_scope(self) -> None:
+        if self._recovery_only:
+            raise OwnershipError("A recovery owner cannot authorize new dispatch.")
 
     def stage_retained_evidence(
         self,

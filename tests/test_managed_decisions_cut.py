@@ -19,15 +19,24 @@ from judgmentllm.decisions.managed_cuts import (
     freeze_decisions_cut,
     materialize_decisions_cut,
 )
-from judgmentllm.execution.evidence import committed_authorization
-from judgmentllm.execution.managed_decisions import retain_decisions_response
+from judgmentllm.execution.managed_decisions import (
+    claim_managed_decisions_work,
+    forward_managed_decisions,
+    recover_managed_decisions_response,
+    retain_decisions_response,
+)
+from judgmentllm.execution.retry import authorize_subset_retry
 from judgmentllm.execution.session import (
     ExecutionWork,
-    acknowledgment_receipt,
     result_provenance,
 )
 from judgmentllm.io import write_results_jsonl
-from judgmentllm.lifecycle import publish_decisions_results, read_decisions_results
+from judgmentllm.lifecycle import (
+    get_run,
+    list_runs,
+    publish_decisions_results,
+    read_decisions_results,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ManagedCatalog
@@ -45,14 +54,22 @@ from judgmentllm.persistence.evidence import (
     UsageRevision,
     publish_usage_revision,
 )
-from judgmentllm.persistence.hashing import bytes_digest
-from judgmentllm.persistence.models import IntegrityError, SubmissionRecord
+from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
+from judgmentllm.persistence.models import (
+    AttemptRecord,
+    IntegrityError,
+    RetryAuthorizationError,
+)
+from judgmentllm.persistence.transport_receipts import read_transport_commitment
 from judgmentllm.preparation.decisions import (
     DecisionsPreparedRun,
     prepare_managed_decisions_run,
 )
-from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
-from judgmentllm.providers.protocol import DecisionsReconciliationEvidenceV1
+from judgmentllm.providers.decisions_mock import (
+    DecisionsScenarioV1,
+    MockDecisionsAdapter,
+)
+from judgmentllm.providers.protocol import TransportNotSubmitted
 from judgmentllm.transport import physical_identity
 
 
@@ -92,45 +109,25 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
         physical.submission_id,
         physical.correlation_id,
     )
-    submission = SubmissionRecord(
-        run_id=run_id,
-        submission_id=physical.submission_id,
-        correlation_id=physical.correlation_id,
-        payload_sha256=wire.payload_sha256,
-        attempt_id=attempt.attempt_id,
-    )
     with managed_executor(catalog, run_id) as owner:
-        with (
-            owner.repository() as repository,
-            repository.execution_transaction(run_id, owner.owner.token),
-        ):
-            repository.create_submission(submission)
-            repository.transition("attempt", run_id, attempt.attempt_id, "claimed")
-            repository.transition("request", run_id, wire.request_uid, "active")
-            for task_id in wire.task_ids:
-                repository.transition("task", run_id, task_id, "active")
-            committed_authorization(
-                repository.receipt_store(run_id),
-                run_id=run_id,
-                manifest_sha256=manifest_sha256,
-                provider=spec.provider,
-                capture=spec.capture,
-                adapter=adapter,
-            )
-        owner.commit_scoring_intent(
-            submission,
-            evidence_bytes=512 * 1024,
-            admission_limit=1024**2,
-            free_space_floor=0,
-        ).consume(submission.submission_id)
+        submission = claim_managed_decisions_work(owner, adapter, spec, work)
 
-        asyncio.run(
-            adapter.submit(
-                wire,
-                submission_id=physical.submission_id,
-                correlation_id=physical.correlation_id,
+        def lose_acknowledgment(_stage: str, _identity: str) -> None:
+            raise TimeoutError("synthetic interruption before local acceptance")
+
+        with pytest.raises(TimeoutError, match="before local acceptance"):
+            asyncio.run(
+                forward_managed_decisions(
+                    owner,
+                    adapter,
+                    work,
+                    submission,
+                    evidence_bytes=512 * 1024,
+                    admission_limit=1024**2,
+                    free_space_floor=0,
+                    fault=lose_acknowledgment,
+                )
             )
-        )
 
     # The first owner exits after the synthetic service accepts the request,
     # before any local acknowledgment is committed. Reconcile from its ledger.
@@ -138,27 +135,10 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
     with managed_executor(
         catalog, run_id, recovery_operation=physical.submission_id
     ) as owner:
-        reconciliation = asyncio.run(
-            recovered_adapter.reconcile(
-                wire,
-                submission_id=physical.submission_id,
-                correlation_id=physical.correlation_id,
-            )
-        )
-        assert isinstance(reconciliation, DecisionsReconciliationEvidenceV1)
-        assert reconciliation.acknowledgment is not None
-        ack = acknowledgment_receipt(run_id, work, reconciliation.acknowledgment)
-        with owner.repository() as repository:
-            assert repository.commit_accepted_acknowledgment(
-                ack, owner_token=owner.owner.token, capacity_charge=64 * 1024
-            )
         response = asyncio.run(
-            recovered_adapter.retrieve(
-                wire,
-                submission_id=physical.submission_id,
-                correlation_id=physical.correlation_id,
-            )
+            recover_managed_decisions_response(owner, recovered_adapter, work)
         )
+        assert response is not None
         receipt = retain_decisions_response(owner, spec, work, response)
         assert receipt.response_receipt is not None and receipt.retained is not None
         assert retain_decisions_response(owner, spec, work, response) == receipt
@@ -300,6 +280,39 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
     assert adapter.ledger.acceptance_count() == 1
     assert adapter.submit_calls == adapter.forward_entries == 1
     assert recovered_adapter.submit_calls == recovered_adapter.forward_entries == 0
+    status = get_run(run_id, store=catalog.root)
+    assert status.decisions is not None and status.attempts == 1 and status.results == 3
+    assert list_runs(store=catalog.root).runs == (status,)
+
+    def authorize(*, allow_completed: bool = False) -> AttemptRecord:
+        return authorize_subset_retry(
+            run_id,
+            store=catalog.root,
+            adapter=recovered_adapter,
+            task_ids=(results[0].task_id,),
+            operation_id="explicit-retry-001",
+            spec=spec,
+            allow_completed=allow_completed,
+        )
+
+    with pytest.raises(RetryAuthorizationError, match="requires explicit permission"):
+        authorize()
+    authorized = authorize(allow_completed=True)
+    assert authorize(allow_completed=True) == authorized
+    assert authorized.attempt_number == 2 and authorized.state == "prepared"
+    with authority_repository(catalog, read_only=True) as repository:
+        retry_transport = read_transport_commitment(
+            repository.receipt_store(run_id), authorized.attempt_id
+        )
+        assert retry_transport is not None
+        assert (
+            retry_transport.parent_commitment_sha256
+            == wire.transport_commitment.commitment_sha256
+        )
+        assert repository.attempt_task_ids(run_id, authorized.attempt_id) == (
+            results[0].task_id,
+        )
+    assert recovered_adapter.submit_calls == 0
     backup_path = root / "backup"
     backup = create_verified_backup(catalog, backup_path)
     assert backup.backup.run_count == 1 and backup.backup.retained_objects > 0
@@ -348,3 +361,65 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
         database.write(b"tampered")
     with pytest.raises(IntegrityError, match="committed database"):
         verify_detached_backup(backup_path, backup.receipt_sha256)
+
+
+def test_managed_nonacceptance_requires_original_reconciliation(
+    private_directory: Path,
+) -> None:
+    spec = native_spec(private_directory / "inputs")
+    ledger = private_directory / "mock-service.sqlite3"
+    scenario = DecisionsScenarioV1(transport="not_submitted")
+    adapter = MockDecisionsAdapter(ledger, scenario=scenario)
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    run_id = "not-accepted"
+    with prepare_managed_decisions_run(
+        spec, store=catalog.root, run_id=run_id, context=adapter.transport_context
+    ) as prepared:
+        (attempt,) = prepared.repository.iter_attempts(run_id)
+        physical = physical_identity(run_id, attempt.request_uid, attempt.attempt_id)
+        dependency = prepared.dependency_for_request(attempt.request_uid)
+        wire = prepared.prepare_transport_attempt(dependency, physical)
+    work = ExecutionWork(
+        dependency,
+        wire,
+        attempt.attempt_id,
+        physical.submission_id,
+        physical.correlation_id,
+    )
+    with managed_executor(catalog, run_id) as owner:
+        submission = claim_managed_decisions_work(owner, adapter, spec, work)
+        with pytest.raises(TransportNotSubmitted):
+            asyncio.run(
+                forward_managed_decisions(
+                    owner,
+                    adapter,
+                    work,
+                    submission,
+                    evidence_bytes=512 * 1024,
+                    admission_limit=1024**2,
+                    free_space_floor=0,
+                )
+            )
+    assert get_run(run_id, store=catalog.root).unresolved_submissions == 1
+    recovered = MockDecisionsAdapter(ledger, scenario=scenario)
+    with managed_executor(
+        catalog, run_id, recovery_operation=work.submission_id
+    ) as owner:
+        assert (
+            asyncio.run(recover_managed_decisions_response(owner, recovered, work))
+            is None
+        )
+        with owner.repository(read_only=True) as repository:
+            assert (
+                repository.get_attempt(run_id, work.attempt_id).state == "not_submitted"
+            )
+            name = semantic_digest(
+                "managed-decisions-nonacceptance-v1", submission.submission_id
+            )
+            proof = repository.receipt_store(run_id).read_reference(
+                f"decisions-nonacceptance/{name}.json", max_bytes=4096
+            )
+            assert b'"outcome":"not_submitted"' in proof
+    assert get_run(run_id, store=catalog.root).unresolved_submissions == 0
+    assert adapter.forward_entries == 1 and recovered.forward_entries == 0

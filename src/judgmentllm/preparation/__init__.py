@@ -192,7 +192,7 @@ def _manifest(
     else:
         raw = canonical_bytes(spec)
     identity = (
-        builder.store.put(raw)
+        builder.retain_bytes(raw)
         if spec.capture == "full"
         else ArtifactStore.hash_only(bytes_digest(raw), len(raw))
     )
@@ -481,6 +481,7 @@ def prepare_run(
     _gemini_stream_result_file: bool = False,
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
     | None = None,
+    _managed_scope: ExitStack | None = None,
 ) -> PreparedRun:
     """Freeze, validate, index and seal a new run under exclusive OS ownership.
 
@@ -515,6 +516,10 @@ def prepare_run(
             "The expanded Gemini File requires configured Batch preparation"
         )
     if isinstance(spec_or_path, RunSpecV4):
+        if _managed_scope is not None:
+            raise PreparationError(
+                "Managed Batch preparation requires a Batch configuration."
+            )
         if configured_file:
             raise PreparationError(
                 "The expanded Gemini File requires native JSON Schema Batch"
@@ -558,6 +563,10 @@ def prepare_run(
                 raise PreparationError("configuration must contain an object")
             version = cast(dict[str, object], data).get("schema_version")
             if type(version) is int and version == 4:
+                if _managed_scope is not None:
+                    raise PreparationError(
+                        "Managed Batch preparation requires a Batch configuration."
+                    )
                 if _batch_job_targets is not None:
                     raise PreparationError(
                         "Decisions cannot acquire staged Batch targets"
@@ -589,6 +598,17 @@ def prepare_run(
         # builder later verifies these discovered bytes during capture.
         if _batch_job_targets is not None:
             _require_staged_batch_scope(spec)
+        if _managed_scope is not None and (
+            (spec.provider, spec.execution.mode) != ("mock", "batch_native")
+            or _batch_adapter is None
+            or _gemini_execution
+        ):
+            raise PreparationError(
+                "Managed Batch preparation requires a synthetic Batch adapter."
+            )
+        if _managed_scope is not None:
+            assert _batch_adapter is not None
+            capabilities = _batch_adapter.capabilities(spec)
         gemini_batch = None
         if _gemini_execution or (
             spec.provider == "gemini" and spec.execution.mode == "batch_native"
@@ -650,14 +670,15 @@ def prepare_run(
                 raise PreparationError(
                     "Gemini Batch preparation cannot acquire execution authority"
                 )
-        _preflight_prepare_destination(
-            store,
-            run_id,
-            only_gemini_batch=gemini_batch is None,
-            gemini_execution=_gemini_execution,
-        )
-        repository = Repository(store)
-        _require_new_run(repository, run_id)
+        if _managed_scope is None:
+            _preflight_prepare_destination(
+                store,
+                run_id,
+                only_gemini_batch=gemini_batch is None,
+                gemini_execution=_gemini_execution,
+            )
+            repository = Repository(store)
+            _require_new_run(repository, run_id)
         profile = _revalidate_record(capabilities) if capabilities else None
         if spec.execution.mode == "batch_native":
             from judgmentllm.persistence.native_batch import require_storage
@@ -675,12 +696,14 @@ def prepare_run(
                 require_anthropic_batch(spec)
             elif gemini_batch is None:
                 require_mock_batch(spec)
-            require_storage(repository)
+            if repository is not None:
+                require_storage(repository)
             if _batch_adapter is None and gemini_batch is None:
                 raise PreparationError(
                     "native batch requires explicit batch preparation"
                 )
         if spec.execution.mode == "bulk_live":
+            assert repository is not None
             repository.require_bulk_storage()
             if transport_context is not None and getattr(
                 transport_context, "kind", ""
@@ -734,27 +757,44 @@ def prepare_run(
             model=spec.model,
             capture=spec.capture,
         )
-        if isinstance(
-            gemini_batch, (GeminiBatchExecutionContextV1, VertexStudyExecutionContextV1)
-        ):
-            repository.create_run(record, _gemini_batch_execution=gemini_batch)
-        elif gemini_batch is None:
-            repository.create_run(record)
-        else:
-            # Generic controls must see the preparation marker even after an interruption.
-            with repository.transaction():
-                repository.create_run(record)
-                repository.connection.execute(
-                    "INSERT INTO batch_runs VALUES (?,?)",
-                    (run_id, canonical_bytes(gemini_batch).decode()),
+        with ExitStack() as stack:
+            if _managed_scope is not None:
+                from judgmentllm.persistence.authority_execution import managed_executor
+                from judgmentllm.persistence.authority_repository import (
+                    authority_repository,
                 )
-        with ExecutorOwnership(repository, run_id) as ownership, ExitStack() as stack:
-            assert ownership.owner is not None
+
+                with authority_repository(store) as catalog:
+                    _require_new_run(catalog, run_id)
+                    catalog.create_run(record)
+                executor = _managed_scope.enter_context(managed_executor(store, run_id))
+                repository = _managed_scope.enter_context(executor.repository())
+                token = executor.owner.token
+            else:
+                assert repository is not None
+                if isinstance(
+                    gemini_batch,
+                    (GeminiBatchExecutionContextV1, VertexStudyExecutionContextV1),
+                ):
+                    repository.create_run(record, _gemini_batch_execution=gemini_batch)
+                elif gemini_batch is None:
+                    repository.create_run(record)
+                else:
+                    # Generic controls see the marker even after an interruption.
+                    with repository.transaction():
+                        repository.create_run(record)
+                        repository.connection.execute(
+                            "INSERT INTO batch_runs VALUES (?,?)",
+                            (run_id, canonical_bytes(gemini_batch).decode()),
+                        )
+                ownership = stack.enter_context(ExecutorOwnership(repository, run_id))
+                assert ownership.owner is not None
+                token = ownership.owner.token
             builder = _Builder(
                 repository,
                 run_id,
                 spec.capture,
-                ownership.owner.token,
+                token,
                 stack,
                 checkpoint=_checkpoint,
                 memory_source=_memory_source,
@@ -991,10 +1031,24 @@ def prepare_run(
                 )
                 prepared.verify_compatibility(capabilities=profile)
                 prepared.verify_transport_index()
-            artifact = builder.store.put(canonical_bytes(manifest), "application/json")
-            repository.register_artifact(run_id, artifact)
-            builder.store.publish_manifest(artifact)
-            _checkpoint("manifest_published")
+            if repository.managed_authority:
+                prepared = PreparedRun(
+                    repository,
+                    manifest,
+                    spec,
+                    template,
+                    profile,
+                    record_reader=_read_record,
+                )
+                prepared.verify_compatibility(capabilities=profile)
+                prepared.verify_transport_index()
+            artifact = builder.retain_bytes(
+                canonical_bytes(manifest), "application/json"
+            )
+            if not repository.managed_authority:
+                repository.register_artifact(run_id, artifact)
+                builder.store.publish_manifest(artifact)
+                _checkpoint("manifest_published")
             _checkpoint("before_seal")
             # Hashes were checked across the complete source set. Close the
             # publication window with a final generation sweep immediately
@@ -1013,7 +1067,9 @@ def prepare_run(
                 record_reader=_read_record,
                 transport_context=transport_context,
             )
-        if not isinstance(prepared.manifest, ExecutableRunManifestV15):
+        if not repository.managed_authority and not isinstance(
+            prepared.manifest, ExecutableRunManifestV15
+        ):
             prepared.verify_compatibility(capabilities=profile)
             prepared.verify_transport_index()
         if (
@@ -1034,6 +1090,28 @@ def prepare_run(
                 "source/configuration validation failed during preparation"
             ) from None
         raise
+
+
+@contextmanager
+def prepare_managed_batch_run(
+    spec: RunSpecification | str | Path,
+    *,
+    store: str | Path,
+    run_id: str,
+    adapter: BatchAdapter,
+) -> Generator[PreparedRun]:
+    """Verify and seal a synthetic native Batch preparation in its original catalog."""
+    with (
+        ExitStack() as scope,
+        prepare_run(
+            spec,
+            store=store,
+            run_id=run_id,
+            _batch_adapter=adapter,
+            _managed_scope=scope,
+        ) as prepared,
+    ):
+        yield prepared
 
 
 def _compatible_package_version(producer: str, consumer: str) -> bool:

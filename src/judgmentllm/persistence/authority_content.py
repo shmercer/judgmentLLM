@@ -25,7 +25,7 @@ from judgmentllm.persistence.models import ArtifactIdentity, ArtifactIntegrityEr
 if TYPE_CHECKING:
     from typing_extensions import Buffer
 
-_CHUNK_BYTES = 256 * 1024
+CONTENT_CHUNK_BYTES = 256 * 1024
 _CHUNKS_PER_COMMIT = 8
 _METADATA_BOUND = 4 * 1024**2
 
@@ -60,10 +60,10 @@ def _chunked(pieces: Iterable[bytes]) -> Iterator[bytes]:
             raise TypeError("Managed content requires exact bytes.")
         view = memoryview(piece)
         while view:
-            take = min(len(view), _CHUNK_BYTES - len(pending))
+            take = min(len(view), CONTENT_CHUNK_BYTES - len(pending))
             pending.extend(view[:take])
             view = view[take:]
-            if len(pending) == _CHUNK_BYTES:
+            if len(pending) == CONTENT_CHUNK_BYTES:
                 yield bytes(pending)
                 pending.clear()
     if pending:
@@ -312,7 +312,7 @@ def copy_verified(
         if (
             index != ordinal
             or type(part) is not bytes
-            or len(part) != min(_CHUNK_BYTES, checked.byte_length - length)
+            or len(part) != min(CONTENT_CHUNK_BYTES, checked.byte_length - length)
         ):
             raise ArtifactIntegrityError("Managed content chunk sequence changed.")
         length += len(part)
@@ -364,7 +364,7 @@ class _ChunkReader(io.RawIOBase):
         output = memoryview(buffer).cast("B")
         if self._position >= self._length or not output:
             return 0
-        ordinal, offset = divmod(self._position, _CHUNK_BYTES)
+        ordinal, offset = divmod(self._position, CONTENT_CHUNK_BYTES)
         if ordinal != self._ordinal:
             row = self._database.execute(
                 "SELECT body FROM authority_content_chunks WHERE stage_id=? AND ordinal=?",
@@ -374,7 +374,9 @@ class _ChunkReader(io.RawIOBase):
                 row is None
                 or type(row[0]) is not bytes
                 or len(row[0])
-                != min(_CHUNK_BYTES, self._length - ordinal * _CHUNK_BYTES)
+                != min(
+                    CONTENT_CHUNK_BYTES, self._length - ordinal * CONTENT_CHUNK_BYTES
+                )
             ):
                 raise ArtifactIntegrityError(
                     "Verified managed content chunk is unavailable."
@@ -453,8 +455,10 @@ class ManagedReceiptStore:
         self._database.executemany(
             "INSERT INTO authority_content_chunks VALUES (?,?,?)",
             (
-                (stage, ordinal, data[offset : offset + _CHUNK_BYTES])
-                for ordinal, offset in enumerate(range(0, len(data), _CHUNK_BYTES))
+                (stage, ordinal, data[offset : offset + CONTENT_CHUNK_BYTES])
+                for ordinal, offset in enumerate(
+                    range(0, len(data), CONTENT_CHUNK_BYTES)
+                )
             ),
         )
         self._database.execute(

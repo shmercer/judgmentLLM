@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import BinaryIO, Literal, cast
@@ -19,9 +20,11 @@ from judgmentllm.config import (
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.persistence.artifacts import ArtifactStore, StagedArtifact
 from judgmentllm.persistence.hashing import (
+    bytes_digest,
     semantic_digest,
 )
 from judgmentllm.persistence.models import (
+    ArtifactIdentity,
     NotFoundError,
 )
 from judgmentllm.persistence.repository import Repository
@@ -111,6 +114,23 @@ class SourceBuilder:
         self.sources: list[_Frozen] = []
         self.initial_root: tuple[FileSignature, str] | None = None
         self.discovered: dict[str, tuple[FileSignature, str]] = {}
+
+    def retain_bytes(
+        self, data: bytes, media_type: str = "application/octet-stream"
+    ) -> ArtifactIdentity:
+        if not self.repository.managed_authority:
+            return self.store.put(data, media_type)
+        digest = bytes_digest(data)
+        return self.repository.retain_prepared_content(
+            self.run_id,
+            ArtifactIdentity(
+                sha256=digest,
+                byte_length=len(data),
+                media_type=media_type,
+                relative_path=f"objects/{digest[:2]}/{digest}",
+            ),
+            BytesIO(data),
+        )
 
     def freeze(
         self,

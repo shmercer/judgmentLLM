@@ -13,7 +13,7 @@ import sqlite3
 from judgmentllm.persistence.models import TRANSITIONS, SchemaVersionError, utc_now
 
 SCHEMA_VERSION = 4
-AUTHORITY_SCHEMA_VERSION = 5
+AUTHORITY_SCHEMA_VERSION = 6
 
 
 def _choices(values: tuple[str, ...] | list[str]) -> str:
@@ -1028,15 +1028,23 @@ _AUTHORITY_EXTENSIONS = (
         for action in ("UPDATE", "DELETE")
     ),
 )
-_AUTHORITY_STATEMENTS = _STATEMENTS + _AUTHORITY_EXTENSIONS
+_AUTHORITY_V5_STATEMENTS = _STATEMENTS + _AUTHORITY_EXTENSIONS
+_AUTHORITY_STATEMENTS = _AUTHORITY_V5_STATEMENTS + (
+    "CREATE INDEX authority_open_reservations ON authority_reservations(remaining) "
+    "WHERE remaining>0",
+)
 _AUTHORITY_CHECKSUM = hashlib.sha256(
     "\n".join(_AUTHORITY_STATEMENTS).encode("utf-8")
 ).hexdigest()
+_AUTHORITY_CHECKSUMS = {
+    5: hashlib.sha256("\n".join(_AUTHORITY_V5_STATEMENTS).encode("utf-8")).hexdigest(),
+    AUTHORITY_SCHEMA_VERSION: _AUTHORITY_CHECKSUM,
+}
 
 
 def verify_authority_schema(connection: sqlite3.Connection) -> None:
     """Verify the managed schema only through a checked authority connection."""
-    _verify(connection, {AUTHORITY_SCHEMA_VERSION: _AUTHORITY_CHECKSUM})
+    _verify(connection, _AUTHORITY_CHECKSUMS)
 
 
 def initialize_authority_schema(connection: sqlite3.Connection) -> None:
@@ -1092,9 +1100,7 @@ def _initialize(connection: sqlite3.Connection, *, authority: bool) -> None:
     if connection.in_transaction:
         raise SchemaVersionError("schema initialization needs an idle connection")
     target = AUTHORITY_SCHEMA_VERSION if authority else SCHEMA_VERSION
-    checksums = (
-        {AUTHORITY_SCHEMA_VERSION: _AUTHORITY_CHECKSUM} if authority else _CHECKSUMS
-    )
+    checksums = _AUTHORITY_CHECKSUMS if authority else _CHECKSUMS
     statements = _AUTHORITY_STATEMENTS if authority else _STATEMENTS
     try:
         connection.execute("PRAGMA foreign_keys=ON")

@@ -784,7 +784,7 @@ def decisions_status(
         else 0
     )
     totals = _Totals()
-    artifacts = ArtifactStore(repository.run_directory(manifest.run_id), create=False)
+    artifacts = repository.receipt_store(manifest.run_id)
     rows = repository.connection.execute(
         "SELECT a.attempt_id,a.request_uid,a.payload_sha256,"
         "s.submission_id,s.state,s.certainty,"
@@ -879,7 +879,14 @@ def decisions_status(
             observed=row["observation_id"] is not None,
         )
     detail = totals.detail(manifest)
-    directory = artifacts.root / "decisions-provenance"
+    if repository.managed_authority:
+        return detail.model_copy(
+            update={"held_account_unverified_retries": held or None}
+        )
+    directory = repository.run_directory(manifest.run_id) / "decisions-provenance"
+    file_artifacts = ArtifactStore(
+        repository.run_directory(manifest.run_id), create=False
+    )
     latest: tuple[int, int, int, int, str] | None = None
     if directory.is_dir():
         with os.scandir(directory) as entries:
@@ -888,7 +895,7 @@ def decisions_status(
                     follow_symlinks=False
                 ):
                     raise IntegrityError("Decisions provenance reference is invalid")
-                with artifacts.reference_path(
+                with file_artifacts.reference_path(
                     f"decisions-provenance/{entry.name}"
                 ).open("rb") as stream:
                     raw = stream.read(1_048_577)

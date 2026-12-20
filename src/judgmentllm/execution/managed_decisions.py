@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 from judgmentllm.config import RunSpecV4
-from judgmentllm.decisions.transport import PreparedDecisionsRequestV1
+from judgmentllm.decisions.transport import (
+    PreparedDecisionsRequestV1,
+    PreparedDecisionsRequestV2,
+)
 from judgmentllm.evidence import EvidenceIdentity, UsageContext
-from judgmentllm.execution.evidence import received_evidence_receipt
-from judgmentllm.execution.session import ExecutionWork
+from judgmentllm.execution.evidence import (
+    committed_authorization,
+    received_evidence_receipt,
+)
+from judgmentllm.execution.retry import require_explicit_retry_account
+from judgmentllm.execution.session import ExecutionWork, Fault, acknowledgment_receipt
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import ReservedEvidence
+from judgmentllm.persistence.authority_content import CONTENT_CHUNK_BYTES
 from judgmentllm.persistence.authority_execution import ManagedExecutor
+from judgmentllm.persistence.authority_repository import AuthorityRepository
+from judgmentllm.persistence.decisions_account import (
+    OpenAIDecisionsAccountProofV1,
+    recording_decisions_account,
+    register_account_proof,
+)
 from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV2,
     DecisionsEvidenceReceiptV3,
@@ -16,9 +31,19 @@ from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV5,
     read_authorization,
 )
-from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
-from judgmentllm.persistence.models import ArtifactIdentity, IntegrityError, utc_now
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import (
+    ArtifactIdentity,
+    IntegrityError,
+    SubmissionRecord,
+    utc_now,
+)
 from judgmentllm.persistence.receipts import (
+    AcknowledgmentReceipt,
     AcknowledgmentReceiptV2,
     AcknowledgmentReceiptV3,
     AcknowledgmentReceiptV4,
@@ -30,11 +55,19 @@ from judgmentllm.persistence.transport_receipts import read_transport_commitment
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.manifest import (
+    ExecutableManifest,
     ExecutableRunManifestV8,
+    ExecutableRunManifestV9,
     configuration_digest,
 )
-from judgmentllm.providers import ProviderResponse
+from judgmentllm.providers import ProviderAdapter, ProviderResponse
+from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
 from judgmentllm.providers.evidence import prepare_evidence
+from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
+from judgmentllm.providers.protocol import (
+    DecisionsReconciliationEvidenceV1,
+    ProviderAcknowledgmentV2,
+)
 
 _RECEIPTS = {
     AcknowledgmentReceiptV2: DecisionsEvidenceReceiptV2,
@@ -42,6 +75,346 @@ _RECEIPTS = {
     AcknowledgmentReceiptV4: DecisionsEvidenceReceiptV4,
     AcknowledgmentReceiptV5: DecisionsEvidenceReceiptV5,
 }
+
+
+def _require_live_route(
+    repository: AuthorityRepository,
+    manifest: ExecutableManifest,
+    adapter: ProviderAdapter,
+    wire: PreparedDecisionsRequestV1,
+    preparation_seal: str | None,
+) -> None:
+    if (
+        not (
+            type(manifest) is ExecutableRunManifestV8
+            and type(wire) is PreparedDecisionsRequestV1
+            and isinstance(adapter, MockDecisionsAdapter)
+            and manifest.service_identity == adapter.transport_context.service_identity
+            or type(manifest) is ExecutableRunManifestV9
+            and type(wire) is PreparedDecisionsRequestV2
+            and isinstance(adapter, OpenAIDecisionsAdapter)
+            and manifest.production_context == adapter.transport_context
+        )
+        or manifest.execution.mode != "live"
+    ):
+        raise IntegrityError(
+            "Managed Decisions work requires its supported live route."
+        )
+    run = repository.get_run(manifest.run_id)
+    if (
+        manifest.bound_start_identity_sha256 is not None
+        and preparation_seal != run.manifest_sha256
+    ):
+        raise IntegrityError(
+            "Managed Decisions work requires its original preparation seal."
+        )
+    manifest.verify_bound_start_identity(repository.root, run.created_at)
+    if (
+        repository.get_attempt(
+            run.run_id, wire.transport_commitment.identity.attempt_id
+        ).attempt_number
+        > 1
+    ):
+        require_explicit_retry_account(manifest)
+
+
+def claim_managed_decisions_work(
+    executor: ManagedExecutor,
+    adapter: ProviderAdapter,
+    spec: RunSpecV4,
+    work: ExecutionWork,
+    *,
+    preparation_seal: str | None = None,
+) -> SubmissionRecord:
+    """Claim exact authorized work and bind its capture policy before dispatch."""
+    executor.require_dispatch_scope()
+    wire = work.prepared
+    run_id = executor.run_id
+    if not isinstance(wire, PreparedDecisionsRequestV1):
+        raise IntegrityError("Managed Decisions claim requires its sealed transport.")
+    physical = wire.transport_commitment.identity
+    if (
+        physical.run_id,
+        physical.attempt_id,
+        physical.submission_id,
+        physical.correlation_id,
+    ) != (run_id, work.attempt_id, work.submission_id, work.correlation_id):
+        raise IntegrityError(
+            "Managed Decisions claim differs from its physical identity."
+        )
+    submission = SubmissionRecord(
+        run_id=run_id,
+        attempt_id=work.attempt_id,
+        submission_id=work.submission_id,
+        correlation_id=work.correlation_id,
+        payload_sha256=wire.payload_sha256,
+    )
+    adapter.validate(spec)
+    owner_token = executor.owner.token
+    with executor.repository() as repository:
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        _require_live_route(repository, manifest, adapter, wire, preparation_seal)
+        attempt = repository.get_attempt(run_id, work.attempt_id)
+        store = repository.receipt_store(run_id)
+        if (
+            manifest.configuration_sha256 != configuration_digest(spec)
+            or repository.get_run(run_id).state == "cancelled"
+            or attempt.state not in {"prepared", "claimed"}
+            or attempt.payload_sha256 != wire.payload_sha256
+            or repository.attempt_task_ids(run_id, work.attempt_id) != wire.task_ids
+            or read_transport_commitment(store, work.attempt_id)
+            != wire.transport_commitment
+        ):
+            raise IntegrityError(
+                "Managed Decisions claim lacks its original preparation."
+            )
+        existing = repository.get_submission_for_attempt(run_id, work.attempt_id)
+        if existing is not None and existing != submission:
+            raise IntegrityError(
+                "Managed Decisions claim conflicts with earlier dispatch."
+            )
+        if (
+            read_authorization(store) is None
+            and repository.connection.execute(
+                "SELECT 1 FROM submissions WHERE run_id=? AND state!='prepared' LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            is not None
+        ):
+            raise IntegrityError(
+                "Managed Decisions claim lacks prior capture authorization."
+            )
+        with repository.execution_transaction(run_id, owner_token):
+            if existing is None:
+                if attempt.attempt_number != 1 or attempt.authorization_id is not None:
+                    raise IntegrityError(
+                        "Managed Decisions retry lacks its checked authorization."
+                    )
+                repository.create_submission(submission)
+            committed_authorization(
+                store,
+                run_id=run_id,
+                manifest_sha256=repository.get_manifest(run_id).artifact.sha256,
+                provider=spec.provider,
+                capture=spec.capture,
+                adapter=adapter,
+            )
+            if attempt.state == "prepared":
+                repository.transition("attempt", run_id, work.attempt_id, "claimed")
+            request = repository.get_request(run_id, wire.request_uid)
+            if request.state != "active":
+                repository.transition(
+                    "request",
+                    run_id,
+                    wire.request_uid,
+                    "active",
+                    authorization_id=attempt.authorization_id,
+                )
+            for task_id in wire.task_ids:
+                if repository.get_task(run_id, task_id).state != "active":
+                    repository.transition(
+                        "task",
+                        run_id,
+                        task_id,
+                        "active",
+                        authorization_id=attempt.authorization_id,
+                    )
+    return submission
+
+
+async def forward_managed_decisions(
+    executor: ManagedExecutor,
+    adapter: ProviderAdapter,
+    work: ExecutionWork,
+    submission: SubmissionRecord,
+    *,
+    evidence_bytes: int,
+    admission_limit: int,
+    free_space_floor: int,
+    fault: Fault | None = None,
+    preparation_seal: str | None = None,
+) -> None:
+    """Forward a route-admitted live Decisions request after its checked intent."""
+    wire = work.prepared
+    if not isinstance(wire, PreparedDecisionsRequestV1):
+        raise IntegrityError(
+            "Managed Decisions dispatch requires its original sealed transport."
+        )
+    physical = wire.transport_commitment.identity
+    if (
+        physical.run_id,
+        physical.attempt_id,
+        physical.submission_id,
+        physical.correlation_id,
+    ) != (
+        executor.run_id,
+        submission.attempt_id,
+        submission.submission_id,
+        submission.correlation_id,
+    ) or submission.payload_sha256 != wire.payload_sha256:
+        raise IntegrityError(
+            "Managed Decisions dispatch differs from its sealed submission."
+        )
+    with executor.repository(read_only=True) as repository:
+        run_id = executor.run_id
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        _require_live_route(repository, manifest, adapter, wire, preparation_seal)
+        store = repository.receipt_store(run_id)
+        authorization = read_authorization(store)
+        manifest_sha256 = repository.get_manifest(run_id).artifact.sha256
+        if (
+            authorization is None
+            or authorization.manifest_sha256 != manifest_sha256
+            or read_transport_commitment(store, work.attempt_id)
+            != wire.transport_commitment
+        ):
+            raise IntegrityError(
+                "Managed Decisions dispatch lacks its original approval."
+            )
+    if isinstance(adapter, OpenAIDecisionsAdapter):
+        adapter.validate_credentials()
+    permit = executor.commit_scoring_intent(
+        submission,
+        evidence_bytes=evidence_bytes,
+        admission_limit=admission_limit,
+        free_space_floor=free_space_floor,
+    )
+    permit.consume(work.submission_id)
+
+    async def submit() -> ProviderAcknowledgmentV2:
+        accepted = await adapter.submit(
+            wire, submission_id=work.submission_id, correlation_id=work.correlation_id
+        )
+        if not isinstance(accepted, ProviderAcknowledgmentV2):
+            raise IntegrityError(
+                "Managed Decisions work lacks an invocation acknowledgment."
+            )
+        return accepted
+
+    if isinstance(adapter, OpenAIDecisionsAdapter):
+
+        async def bind(
+            proof: OpenAIDecisionsAccountProofV1,
+        ) -> OpenAIDecisionsAccountProofV1:
+            if (
+                proof.manifest_sha256 != manifest_sha256
+                or proof.identity != physical
+                or proof.payload_sha256 != wire.payload_sha256
+            ):
+                raise IntegrityError(
+                    "Managed credential proof differs from the sealed invocation."
+                )
+            with executor.repository() as repository:
+                register_account_proof(
+                    repository, None, proof, owner_token=executor.owner.token
+                )
+            return proof
+
+        with recording_decisions_account(manifest_sha256, bind):
+            accepted = await submit()
+    else:
+        accepted = await submit()
+    if fault is not None:
+        fault("after_submit", wire.request_uid)
+    _commit_acknowledgment(executor, work, accepted)
+
+
+async def recover_managed_decisions_response(
+    executor: ManagedExecutor,
+    adapter: MockDecisionsAdapter,
+    work: ExecutionWork,
+) -> ProviderResponse | None:
+    """Reconcile accepted synthetic work using its original service, without forwarding."""
+    with executor.repository(read_only=True) as repository:
+        store = repository.receipt_store(executor.run_id)
+        accepted = read_acknowledgment(store, work.submission_id)
+        current = repository.get_submission(executor.run_id, work.submission_id)
+        if current.state not in {"submitting", "uncertain", "acknowledged", "resolved"}:
+            raise IntegrityError(
+                "Managed Decisions recovery lacks an earlier dispatch."
+            )
+        if accepted is not None:
+            accepted.verify_submission(current)
+    if accepted is None:
+        reconciliation = await adapter.reconcile(
+            work.prepared,
+            submission_id=work.submission_id,
+            correlation_id=work.correlation_id,
+        )
+        if reconciliation.outcome == "not_submitted":
+            _retain_confirmed_nonacceptance(executor, adapter, work, reconciliation)
+        if reconciliation.acknowledgment is None:
+            return None
+        accepted = _commit_acknowledgment(executor, work, reconciliation.acknowledgment)
+    response = await adapter.retrieve(
+        work.prepared,
+        submission_id=work.submission_id,
+        correlation_id=work.correlation_id,
+    )
+    if response.observation_key != accepted.observation_key:
+        raise IntegrityError(
+            "Managed Decisions retrieval differs from accepted evidence."
+        )
+    return response
+
+
+def _retain_confirmed_nonacceptance(
+    executor: ManagedExecutor,
+    adapter: MockDecisionsAdapter,
+    work: ExecutionWork,
+    reconciliation: DecisionsReconciliationEvidenceV1,
+) -> None:
+    """Hold the original physical operation with its exact service disposition."""
+    run_id = executor.run_id
+    operation = work.submission_id
+    encoded = canonical_bytes(
+        {
+            "run_id": run_id,
+            "attempt_id": work.attempt_id,
+            "submission_id": operation,
+            "correlation_id": work.correlation_id,
+            "payload_sha256": work.prepared.payload_sha256,
+            "service_identity": adapter.transport_context.service_identity,
+            "reconciliation": reconciliation,
+        }
+    )
+    charge = ReservedEvidence(run_id, operation, bytes_digest(encoded), 64 * 1024)
+    with executor.repository() as repository:
+
+        def admit() -> None:
+            store = repository.receipt_store(run_id)
+            artifact = store.put(encoded, "application/json")
+            name = semantic_digest("managed-decisions-nonacceptance-v1", operation)
+            store.publish_reference(artifact, f"decisions-nonacceptance/{name}.json")
+            repository.register_artifact(run_id, artifact)
+            repository.transition(
+                "submission", run_id, operation, "confirmed_not_submitted"
+            )
+            repository.transition("attempt", run_id, work.attempt_id, "not_submitted")
+            for task_id in work.prepared.task_ids:
+                if repository.get_task(run_id, task_id).state == "active":
+                    repository.transition("task", run_id, task_id, "blocked")
+            request = repository.get_request(run_id, work.prepared.request_uid)
+            if request.state == "active":
+                repository.transition("request", run_id, request.request_uid, "blocked")
+            repository.release_operation_capacity(run_id, operation)
+
+        repository.record_reserved_fact(charge, executor.owner.token, admit)
+
+
+def _commit_acknowledgment(
+    executor: ManagedExecutor,
+    work: ExecutionWork,
+    accepted: ProviderAcknowledgmentV2,
+) -> AcknowledgmentReceipt:
+    acknowledgment = acknowledgment_receipt(executor.run_id, work, accepted)
+    with executor.repository() as repository:
+        repository.commit_accepted_acknowledgment(
+            acknowledgment,
+            owner_token=executor.owner.token,
+            capacity_charge=64 * 1024 + 4 * len(canonical_bytes(acknowledgment)),
+        )
+    return acknowledgment
 
 
 def retain_decisions_response(
@@ -177,12 +550,16 @@ def retain_decisions_response(
                 "Reopened Decisions capture differs from committed evidence."
             )
         return evidence
-    if raw.relative_path is not None:
+    inline = None
+    if raw.relative_path is not None and len(retained) <= CONTENT_CHUNK_BYTES:
+        inline = retained
+    elif raw.relative_path is not None:
         executor.stage_retained_evidence(submission_id, "response", raw, (retained,))
     with executor.repository() as repository:
         repository.commit_received_evidence(
             evidence,
             owner_token=executor.owner.token,
             capacity_charge=64 * 1024 + 4 * len(canonical_bytes(evidence)),
+            retained_bytes=inline,
         )
     return evidence

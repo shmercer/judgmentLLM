@@ -30,7 +30,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.evidence._base import EvidenceIdentity
-from judgmentllm.evidence.usage import ProviderUsage
+from judgmentllm.evidence.usage import ProviderUsage, ReportedUsageInput
 from judgmentllm.execution.processing import interpret
 from judgmentllm.gemini_batch_models import ScreenedBatchRow
 from judgmentllm.lifecycle_models import LifecycleError
@@ -54,6 +54,7 @@ from judgmentllm.persistence.native_batch import (
     latest,
     put,
     read_reference,
+    read_registered_metadata,
     record_operation_intent,
     record_stop,
     register,
@@ -813,20 +814,9 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             def guard() -> None:
                 self.forward_guard(intent)
 
-            if isinstance(payload, BatchCreateBody):
-                if not isinstance(self.adapter, DirectCreateBatchAdapter):
-                    raise IntegrityError(
-                        "Batch adapter cannot send a verified create body"
-                    )
-                raw = await self.adapter.invoke_direct_create(intent, payload, guard)
-            elif isinstance(payload, BatchUpload):
-                if not isinstance(self.adapter, FileUploadBatchAdapter):
-                    raise IntegrityError("Batch adapter cannot send a verified upload")
-                raw = await self.adapter.invoke_file_upload(intent, payload, guard)
-            else:
-                raw = await self.adapter.invoke(
-                    intent, self.budget.payload(payload), guard
-                )
+            raw = await invoke_prepared_operation(
+                self.adapter, intent, payload, self.budget, guard
+            )
             self.checkpoint("after_batch_forward", instance)
             receipt = self.adapter.decode_receipt(raw, intent)
             self.accept_receipt(intent, receipt)
@@ -1238,43 +1228,11 @@ class BatchSession(AbstractContextManager["BatchSession"]):
     ) -> str:
         assert self.prepared is not None
         _, response, reported, safe, exact = screened
-        expected_key = semantic_digest(
-            "batch-observation-v1",
-            [member.member_key, "error" if response.kind != "response" else "output"],
+        identity, usage = screened_batch_facts(
+            self.manifest, member, submission, response, reported
         )
-        if response.observation_key != expected_key:
-            raise IntegrityError(
-                "batch observation key differs from sealed attribution"
-            )
-        observation_id = semantic_digest(
-            "batch-observation-id-v1", [submission.submission_id, member.member_key]
-        )
-        identity = EvidenceIdentity(
-            run_id=self.run_id,
-            request_uid=member.request_uid,
-            attempt_id=member.attempt_id,
-            submission_id=submission.submission_id,
-            observation_id=observation_id,
-        )
-        usage = ProviderUsage.model_validate(
-            {
-                **identity.model_dump(exclude={"schema_version"}),
-                **reported.model_dump(exclude={"schema_version"}),
-                "provider": self.manifest.generation.provider,
-                "endpoint": self.manifest.generation.endpoint,
-                "requested_model": self.manifest.generation.model,
-                "observation_kind": response.kind,
-                "invocation_kind": "native_batch",
-                **(
-                    response.evidence.observation_context.model_dump(
-                        exclude={"schema_version"}
-                    )
-                    if response.evidence is not None
-                    and response.evidence.observation_context is not None
-                    else {}
-                ),
-            }
-        )
+        observation_id = identity.observation_id
+        assert observation_id is not None
         prior = read_reference(
             self.repository,
             self.run_id,
@@ -1785,24 +1743,26 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                     return
 
     def finish(self) -> None:
-        if stopped(self.repository, self.run_id):
-            return
-        summary = self.repository.summary(self.run_id)
-        if summary.results:
-            target = (
-                "completed"
-                if summary.logical_completed_tasks == summary.tasks
-                else "partial"
-            )
-            with self.repository.execution_transaction(self.run_id, self.token):
-                state = self.repository.get_run(self.run_id).state
-                if state in ("submitted", "partial", "failed"):
-                    self.repository.transition(
-                        "run", self.run_id, self.run_id, "running"
-                    )
-                    state = "running"
-                if state == "running":
-                    self.repository.transition("run", self.run_id, self.run_id, target)
+        project_batch_finish(self.repository, self.run_id, self.token)
+
+
+def project_batch_finish(repository: Repository, run_id: str, owner_token: str) -> None:
+    if stopped(repository, run_id):
+        return
+    summary = repository.summary(run_id)
+    if summary.results:
+        target = (
+            "completed"
+            if summary.logical_completed_tasks == summary.tasks
+            else "partial"
+        )
+        with repository.execution_transaction(run_id, owner_token):
+            state = repository.get_run(run_id).state
+            if state in ("submitted", "partial", "failed"):
+                repository.transition("run", run_id, run_id, "running")
+                state = "running"
+            if state == "running":
+                repository.transition("run", run_id, run_id, target)
 
 
 def members_for_manifest(
@@ -1813,6 +1773,52 @@ def members_for_manifest(
         (run_id, shard_id),
     ):
         yield BatchMemberV1.model_validate_json(row[0])
+
+
+def screened_batch_facts(
+    manifest: NativeBatchManifest,
+    member: BatchMemberV1,
+    submission: SubmissionRecord,
+    response: ProviderResponse,
+    reported: ReportedUsageInput,
+) -> tuple[EvidenceIdentity, ProviderUsage]:
+    """Bind screened usage and observation to the original scientific member."""
+    expected_key = semantic_digest(
+        "batch-observation-v1",
+        [member.member_key, "error" if response.kind != "response" else "output"],
+    )
+    if response.observation_key != expected_key:
+        raise IntegrityError("batch observation key differs from sealed attribution")
+    observation_id = semantic_digest(
+        "batch-observation-id-v1", [submission.submission_id, member.member_key]
+    )
+    identity = EvidenceIdentity(
+        run_id=member.run_id,
+        request_uid=member.request_uid,
+        attempt_id=member.attempt_id,
+        submission_id=submission.submission_id,
+        observation_id=observation_id,
+    )
+    usage = ProviderUsage.model_validate(
+        {
+            **identity.model_dump(exclude={"schema_version"}),
+            **reported.model_dump(exclude={"schema_version"}),
+            "provider": manifest.generation.provider,
+            "endpoint": manifest.generation.endpoint,
+            "requested_model": manifest.generation.model,
+            "observation_kind": response.kind,
+            "invocation_kind": "native_batch",
+            **(
+                response.evidence.observation_context.model_dump(
+                    exclude={"schema_version"}
+                )
+                if response.evidence is not None
+                and response.evidence.observation_context is not None
+                else {}
+            ),
+        }
+    )
+    return identity, usage
 
 
 def project_operation_receipt(
@@ -1919,6 +1925,73 @@ def verify_operation_receipt(
     return checked
 
 
+async def invoke_prepared_operation(
+    adapter: BatchAdapter,
+    intent: BatchOperationIntentV1,
+    payload: bytes | BatchUpload | BatchCreateBody,
+    budget: InvocationBudget,
+    guard: Callable[[], None],
+) -> bytes:
+    """Use the existing provider-specific forwarding boundary."""
+    if isinstance(payload, BatchCreateBody):
+        if not isinstance(adapter, DirectCreateBatchAdapter):
+            raise IntegrityError("Batch adapter cannot send a verified create body")
+        return await adapter.invoke_direct_create(intent, payload, guard)
+    if isinstance(payload, BatchUpload):
+        if not isinstance(adapter, FileUploadBatchAdapter):
+            raise IntegrityError("Batch adapter cannot send a verified upload")
+        return await adapter.invoke_file_upload(intent, payload, guard)
+    return await adapter.invoke(intent, budget.payload(payload), guard)
+
+
+async def invoke_managed_batch_operation(
+    executor: ManagedExecutor,
+    adapter: BatchAdapter,
+    budget: InvocationBudget,
+    intent: BatchOperationIntentV1,
+    body: ArtifactIdentity,
+    payload: bytes | BatchUpload | BatchCreateBody,
+    *,
+    evidence_bytes: int,
+    admission_limit: int,
+    free_space_floor: int,
+    bind: Callable[[BatchOperationIntentV1], None],
+    fault: Fault | None = None,
+) -> BatchOperationReceiptV1 | None:
+    """Forward a route-admitted operation using its checked, one-use authority."""
+    if intent.service_id != adapter.identity or (
+        payload.identity != body
+        if isinstance(payload, (BatchUpload, BatchCreateBody))
+        else (bytes_digest(payload), len(payload)) != (body.sha256, body.byte_length)
+    ):
+        raise IntegrityError(
+            "Managed Batch transport differs from the admitted intent."
+        )
+    permit = executor.commit_batch_intent(
+        intent,
+        body,
+        evidence_bytes=evidence_bytes,
+        admission_limit=admission_limit,
+        free_space_floor=free_space_floor,
+        bind=bind,
+    )
+
+    async def record() -> BatchOperationReceiptV1:
+        raw = await invoke_prepared_operation(
+            adapter, intent, payload, budget, lambda: permit.consume(intent.instance_id)
+        )
+        if fault is not None:
+            fault("after_batch_forward", intent.instance_id)
+        receipt = adapter.decode_receipt(raw, intent)
+        commit_managed_operation_receipt(executor, adapter, intent, receipt)
+        return receipt
+
+    try:
+        return await budget.call(record)
+    except (TimeoutError, OSError):
+        return None
+
+
 def commit_managed_operation_receipt(
     executor: ManagedExecutor,
     adapter: BatchAdapter,
@@ -1945,6 +2018,10 @@ def commit_managed_operation_receipt(
             raise IntegrityError(
                 "Managed Batch receipt lacks its exact checked intent."
             )
+        if read_registered_metadata(repository, run_id, record[0]) != encoded:
+            raise IntegrityError(
+                "Managed Batch receipt differs from its retained intent."
+            )
         members = 0
         if intent.kind == "create" and receipt.outcome == "accepted":
             (members,) = repository.connection.execute(
@@ -1968,5 +2045,7 @@ def commit_managed_operation_receipt(
             project_operation_receipt(
                 repository, intent, receipt, artifact, owner_token=executor.owner.token
             )
+            if intent.kind != "create" or receipt.outcome == "not_accepted":
+                repository.release_operation_capacity(run_id, intent.instance_id)
 
         return repository.record_reserved_fact(charged, executor.owner.token, project)

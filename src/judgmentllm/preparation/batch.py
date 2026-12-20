@@ -49,6 +49,7 @@ from judgmentllm.persistence.models import (
 )
 from judgmentllm.persistence.native_batch import put, read_reference, register, rows
 from judgmentllm.planning import PlannedRequest, plan_record, stable_id
+from judgmentllm.preparation.freezing import hash_stream
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
@@ -213,7 +214,7 @@ def verified_shard_rows(
 
 def content(builder: SourceBuilder, raw: bytes, media: str) -> ArtifactIdentity:
     identity = (
-        builder.store.put(raw, media)
+        builder.retain_bytes(raw, media)
         if builder.capture == "full"
         else builder.store.hash_only(bytes_digest(raw), len(raw), media)
     )
@@ -285,7 +286,8 @@ def preseal_batches(
     | None = None,
 ) -> tuple[int, int, str]:
     spill = (
-        (
+        builder.repository.managed_authority
+        or (
             isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
             and ordinary_partition.envelope_version == 3
         )
@@ -412,7 +414,25 @@ def _preseal_batches(
         if spill:
             chunks = iter(lambda: spool.read(65_536), b"")
             if builder.capture == "full":
-                source = builder.store.put_stream(chunks, media, expected_length=size)
+                if repository.managed_authority:
+                    digest, length = hash_stream(spool)
+                    if length != size:
+                        raise IntegrityError("Managed Batch spool changed length.")
+                    spool.seek(0)
+                    source = repository.retain_prepared_content(
+                        run_id,
+                        ArtifactIdentity(
+                            sha256=digest,
+                            byte_length=length,
+                            media_type=media,
+                            relative_path=f"objects/{digest[:2]}/{digest}",
+                        ),
+                        spool,
+                    )
+                else:
+                    source = builder.store.put_stream(
+                        chunks, media, expected_length=size
+                    )
             else:
                 digest = sha256()
                 for chunk in chunks:
@@ -671,8 +691,10 @@ def members_for(prepared: PreparedRun, shard_id: str) -> Iterator[BatchMemberV1]
             member.position,
         ) != (row["member_key"], row["attempt_id"], row["position"]):
             raise IntegrityError("Gemini Batch member index differs from its receipt")
-        prepared.store.verify(
-            prepared.repository.get_artifact(prepared.manifest.run_id, row[1])
+        prepared.retained_content.verify(
+            prepared.repository.get_registered_artifact(
+                prepared.manifest.run_id, row[1]
+            )
         )
         yield member
 
@@ -1244,7 +1266,7 @@ def verify_batches(
                     "Gemini Batch shard crosswalk differs from its members"
                 )
         else:
-            prepared.store.verify(shard.input)
+            prepared.retained_content.verify(shard.input)
             members = tuple(stored_members)
         if (
             len(members) != shard.member_count
@@ -1352,8 +1374,8 @@ def verify_batches(
                     "application/json",
                 )
             else:
-                prepared.store.verify(member.prompt)
-                prepared.store.verify(member.payload)
+                prepared.retained_content.verify(member.prompt)
+                prepared.retained_content.verify(member.payload)
             count += 1
         if gemini:
             _verify_gemini_artifact(

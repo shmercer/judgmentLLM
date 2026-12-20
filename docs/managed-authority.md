@@ -41,8 +41,10 @@ The reserved historical registry filename is a directory in a managed store,
 which prevents older releases from initializing a second registry there.
 
 Historical schema 1–4 readers continue on their existing runtime and
-connections. Schema 5 adds managed authority tables and has a separate
-checksum. An existing historical store is never migrated by opening it.
+connections. Managed schema 5 introduced the authority tables. New stores use
+schema 6, which indexes outstanding reservations so admission work scales with
+unsettled operations. The original managed schema remains readable through its
+exact checks. Opening an existing store performs no schema migration.
 Copies of managed authority are not executable catalogs. A verified research
 backup or export must have its own read contract independent of activation.
 
