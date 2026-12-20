@@ -1218,6 +1218,90 @@ def _sealed_gemini_manifest(
     return manifest
 
 
+async def _control_managed_openai_study(
+    action: str,
+    identifier: str,
+    root: Path,
+    seal: str | None,
+    budget: InvocationBudget,
+    *,
+    spec: RunSpecification | None,
+    keyring: bool,
+    other_scope: bool,
+    fault: Fault | None,
+) -> BatchRunStatusV1:
+    if (
+        seal is None
+        or other_scope
+        or action not in ("submit", "poll", "collect", "resume")
+    ):
+        raise LifecycleError(
+            "unsupported_capability",
+            "Managed remote Batch controls require the qualified provider controller",
+        )
+    from judgmentllm.execution._managed_openai_study import (
+        run_managed_openai_study,
+    )
+
+    with _errors(identifier, root):
+        interrupted = False
+        try:
+            await run_managed_openai_study(
+                root,
+                identifier,
+                seal,
+                budget,
+                spec=spec,
+                submitting=action == "submit",
+                keyring=keyring,
+                poll=action == "poll",
+                collect=action in ("collect", "resume"),
+                fault=fault,
+            )
+        except (BudgetExhausted, OSError, BatchEvidenceWithheld):
+            interrupted = True
+        status = _batch_status(identifier, root)
+        if status.outcome == "ok" and (
+            interrupted
+            or status.batch.unresolved_operations
+            or action == "submit"
+            and status.batch.accepted_jobs < status.batch.jobs
+            or action in ("collect", "resume")
+            and status.batch.recovery_required
+        ):
+            return status.model_copy(update={"outcome": "partial"})
+        return status
+
+
+def _control_budget(
+    action: str,
+    options: BatchControlOptionsV1 | None,
+    entered: float,
+    collection_entered: float | None,
+    retry: RetrySelection | None,
+    anthropic_study_seal: str | None,
+    scheduled: CollectWaitPass | None,
+) -> InvocationBudget:
+    settings = options or BatchControlOptionsV1()
+    if anthropic_study_seal is not None and action in ("collect", "resume"):
+        budget = InvocationBudget(
+            settings.model_copy(update={"max_polls": 1}), waiting=True
+        )
+    elif action == "wait":
+        if retry is not None:
+            raise ValueError("batch wait cannot accept a retry selection")
+        budget = InvocationBudget(settings, waiting=True)
+        if scheduled is not None:
+            budget.schedule_pass(scheduled)
+    else:
+        budget = InvocationBudget(settings)
+    if collection_entered is not None:
+        budget.deadline = min(
+            budget.deadline, entered + budget.options.deadline_seconds
+        )
+    return budget
+
+
 async def _control(
     action: Literal["submit", "poll", "collect", "wait", "resume", "cancel", "stop"],
     run_id: str | Path,
@@ -1261,11 +1345,7 @@ async def _control(
     )
     waiting = action == "wait"
     with _errors():
-        if directory_uses_authority(discover_store(store)):
-            raise LifecycleError(
-                "unsupported_capability",
-                "Managed remote Batch controls require the qualified provider controller",
-            )
+        selected_store = discover_store(store)
         if gemini_vertex_seal is not None:
             _require_sha256(gemini_vertex_seal, "Vertex Gemini manifest")
             if (
@@ -1406,25 +1486,44 @@ async def _control(
             raise ValueError(
                 "Gemini keyring Batch requires an explicit store and exact manifest SHA-256"
             )
-        budget = None
-        if anthropic_study_seal is not None and action in ("collect", "resume"):
-            single_poll = (options or BatchControlOptionsV1()).model_copy(
-                update={"max_polls": 1}
+        budget = _control_budget(
+            action,
+            options,
+            entered,
+            collection_entered,
+            retry,
+            anthropic_study_seal,
+            scheduled,
+        )
+        if directory_uses_authority(selected_store):
+            return await _control_managed_openai_study(
+                action,
+                str(run_id),
+                selected_store,
+                openai_study_seal,
+                budget,
+                spec=spec,
+                keyring=openai_keyring_seal is not None,
+                fault=_fault,
+                other_scope=bool(
+                    original_only
+                    or publish_settled_cut
+                    or gemini_retry_download
+                    or any(
+                        value is not None
+                        for value in (
+                            retry,
+                            gemini_keyring_seal,
+                            gemini_developer_seal,
+                            gemini_vertex_seal,
+                            anthropic_study_seal,
+                            expected_create_proof_sha256,
+                            submit_limits,
+                        )
+                    )
+                ),
             )
-            budget = InvocationBudget(single_poll, waiting=True)
-        elif waiting:
-            if retry is not None:
-                raise ValueError("batch wait cannot accept a retry selection")
-            budget = InvocationBudget(options or BatchControlOptionsV1(), waiting=True)
-            if scheduled is not None:
-                budget.schedule_pass(scheduled)
         identifier, root, preserve = resolve_run(run_id, store)
-        if budget is None:
-            budget = InvocationBudget(options or BatchControlOptionsV1())
-        if collection_entered is not None:
-            budget.deadline = min(
-                budget.deadline, entered + budget.options.deadline_seconds
-            )
     with _errors(identifier, root), ExitStack() as inspection:
         repository = inspection.enter_context(
             ReadOnlyRepository(
@@ -2516,6 +2615,7 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
         KEYRING_SELECTOR,
         SELECTOR,
         admit_study,
+        approve_managed_study,
     )
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.openai_batch_transport import require_sdk
@@ -2531,6 +2631,28 @@ def _approve_openai_study_submit(  # pyright: ignore[reportUnusedFunction]
                 "validation",
                 "OpenAI study Batch approval requires the exact seal and an approved credential selector",
             )
+        root = discover_store(store)
+        if directory_uses_authority(root):
+            spec = _checked_spec(config) if config is not None else None
+
+            async def approve() -> None:
+                approve_managed_study(
+                    root,
+                    run_id,
+                    seal,
+                    limits,
+                    spec,
+                    keyring=selector == KEYRING_SELECTOR,
+                )
+
+            with _errors(run_id, root):
+                try:
+                    asyncio.run(approve())
+                except BudgetExhausted:
+                    raise LifecycleError(
+                        "execution", "OpenAI study Batch approval exceeded its deadline"
+                    ) from None
+            return run_id
         identifier, root, preserve = resolve_run(run_id, store)
         spec = _checked_spec(config) if config is not None else None
     with (

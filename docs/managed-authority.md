@@ -109,6 +109,14 @@ backup or export must have its own read contract independent of activation.
   Optional artifacts, published exports and research archives are projections
   and do not grant execution authority.
 
+Managed `results export` serializes canonical or R-compatible rows from one
+pinned result high-water mark. The checked publication records the exact digest
+and row count after the projected file has been verified. Reopening an export
+checks its file against that identity. Backups reconcile the original scientific
+rows, attempts, usage revisions, Batch operation and member evidence, and
+historical selections against their pinned snapshot. Projected export files
+travel separately from the detached catalog copy.
+
 ## Staging and detached files
 
 - A reserved stage belongs to one admitted physical operation and one
@@ -207,10 +215,25 @@ original accepted job. Verified member admission advances the respective
 source cursor in the same checked transaction as its retained evidence,
 normalized group and reported usage. Capacity remains reserved until both
 sources are exhausted and the exact membership is settled.
+
 Managed OpenAI and Anthropic `batch prepare`, local `batch status` and local
-stop use their existing scoped adapters and scientific indexes. Local stop
-records a checked scheduling stop and retains the original seal. Production
-remote Batch controls require the provider-specific managed controllers.
+stop use their scoped adapters and scientific indexes. Local stop records a
+checked scheduling stop and retains the original seal.
+
+The Linux single-shard OpenAI Responses study route uses the existing
+`batch approve-openai-submit` control. Approval retains the original provider
+proof and adds a versioned binding to the verified managed catalog generation.
+The checked transaction records each explicit send intent and its evidence
+reserve before the SDK may upload or create. Established historical approvals
+retain their original registry scope.
+
+For this route, public poll, collect and resume reconcile existing intents and
+can admit results for the original accepted job. Collection checks the pinned
+terminal file roles, commits each result with its usage and cursor, and keeps
+capacity reserved until verified exhaustion. An interrupted upload by itself
+can recover the original remote file. Recovery leaves the create step
+undispatched. Provider wait, cancellation, multi-job progression, selected
+retry, and the other production managed Batch routes remain gated.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

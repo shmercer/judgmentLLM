@@ -2394,7 +2394,11 @@ def export_run_results(
 ) -> ResultManifest:
     """Publish all recorded attempts via existing immutable export serializers."""
     with _errors():
-        identifier, root = resolve_run(run_id, store)
+        selected = discover_store(store)
+        if directory_uses_authority(selected):
+            identifier, root = str(run_id), selected
+        else:
+            identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):
         report = export_run(
             identifier,

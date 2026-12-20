@@ -37,6 +37,10 @@ from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.output_contracts import AssessmentOutputContract
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ReservedEvidence
+from judgmentllm.persistence.authority_batch import (
+    ManagedBatchDispatchV1,
+    read_batch_dispatch,
+)
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -96,6 +100,7 @@ from judgmentllm.providers.protocol import ProviderResponse
 
 if TYPE_CHECKING:
     from judgmentllm.persistence.authority_execution import ManagedExecutor
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
 
 T = TypeVar("T")
 Fault = Callable[[str, str], None]
@@ -903,25 +908,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
 
     def shard_payload(self, shard: BatchShardV1) -> bytes:
         assert self.prepared is not None
-        if shard.context != self.adapter.context():
-            raise IntegrityError("unfinished shard requires its original fixture")
-        payload, media = frame_shard(
-            self.manifest.batch_context,
-            (
-                encode_row(
-                    member.member_key,
-                    reconstruct(self.prepared, self.adapter, member)[1],
-                )
-                for member in members_for(self.prepared, shard.shard_id)
-            ),
-        )
-        if (bytes_digest(payload), len(payload), media) != (
-            shard.input.sha256,
-            shard.input.byte_length,
-            shard.input.media_type,
-        ):
-            raise IntegrityError("batch shard bytes differ from seal")
-        return payload
+        return verified_batch_payload(self.prepared, self.adapter, shard)
 
     async def submit_shard(
         self, shard: BatchShardV1, payload: bytes
@@ -1925,6 +1912,32 @@ def verify_operation_receipt(
     return checked
 
 
+def verified_batch_payload(
+    prepared: PreparedRun, adapter: BatchAdapter, shard: BatchShardV1
+) -> bytes:
+    """Reconstruct sealed outbound bytes under the owning local read scope."""
+    manifest = prepared.manifest
+    if (
+        not isinstance(manifest, NativeBatchManifest)
+        or shard.context != adapter.context()
+    ):
+        raise IntegrityError("unfinished shard requires its original fixture")
+    payload, media = frame_shard(
+        manifest.batch_context,
+        (
+            encode_row(member.member_key, reconstruct(prepared, adapter, member)[1])
+            for member in members_for(prepared, shard.shard_id)
+        ),
+    )
+    if (bytes_digest(payload), len(payload), media) != (
+        shard.input.sha256,
+        shard.input.byte_length,
+        shard.input.media_type,
+    ):
+        raise IntegrityError("batch shard bytes differ from seal")
+    return payload
+
+
 async def invoke_prepared_operation(
     adapter: BatchAdapter,
     intent: BatchOperationIntentV1,
@@ -1955,13 +1968,21 @@ async def invoke_managed_batch_operation(
     evidence_bytes: int,
     admission_limit: int,
     free_space_floor: int,
-    bind: Callable[[BatchOperationIntentV1], None],
+    bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
     fault: Fault | None = None,
+    dispatch: ManagedBatchDispatchV1 | None = None,
 ) -> BatchOperationReceiptV1 | None:
     """Forward a route-admitted operation using its checked, one-use authority."""
     from judgmentllm.providers.batch_mock import MockBatchAdapter
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
-    if not isinstance(adapter, MockBatchAdapter):
+    if not (
+        isinstance(adapter, MockBatchAdapter)
+        or isinstance(adapter, OpenAIBatchAdapter)
+        and dispatch is not None
+        and dispatch.action == "submit"
+        and intent.kind in ("upload", "create")
+    ):
         raise LifecycleError(
             "unsupported_capability",
             "Managed production Batch operations require their qualified provider controller.",
@@ -1981,6 +2002,7 @@ async def invoke_managed_batch_operation(
         admission_limit=admission_limit,
         free_space_floor=free_space_floor,
         bind=bind,
+        dispatch=dispatch,
     )
 
     async def record() -> BatchOperationReceiptV1:
@@ -2016,6 +2038,8 @@ def commit_managed_operation_receipt(
     run_id = executor.run_id
     raw = canonical_bytes(receipt)
     with executor.repository() as repository:
+        if repository.get_run(run_id).provider != "mock":
+            read_batch_dispatch(repository, intent)
         record = repository.connection.execute(
             "SELECT intent_sha256, record_json FROM batch_operations WHERE run_id=? AND instance_id=?",
             (run_id, intent.instance_id),

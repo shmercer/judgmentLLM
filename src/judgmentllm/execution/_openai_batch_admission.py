@@ -7,7 +7,9 @@ import os
 import secrets
 import stat
 import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import AwareDatetime, Field, ValidationError, model_validator
@@ -29,6 +31,12 @@ from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.openai_batch_transport import BATCH_FILES_EXPIRY_SECONDS
+from judgmentllm.persistence.authority_batch import (
+    ManagedBatchApprovalV1,
+    register_batch_approval,
+    require_registered_batch_approval,
+)
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -41,6 +49,7 @@ from judgmentllm.persistence.native_batch import (
     put,
     read_reference,
     read_registered_metadata,
+    register,
     require_storage,
     rows,
     stopped,
@@ -53,8 +62,10 @@ from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 from judgmentllm.providers.protocol import ProviderIntegrityError
 
 if TYPE_CHECKING:
+    from judgmentllm.execution.native_batch import InvocationBudget
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+    from judgmentllm.preparation import PreparedRun
     from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
 # pyright: reportPrivateUsage=false
@@ -151,6 +162,27 @@ class StudySender(StudyAnchor):
 
 class DirectSender(ComparativeSender):
     store_sha256: SHA256
+
+
+@dataclass
+class ManagedStudyAdmission:
+    """Owned local verification inputs for the existing OpenAI study controls."""
+
+    repository: AuthorityRepository
+    run_id: str
+    manifest: ExecutableRunManifestV13
+    manifest_sha256: str
+    prepared: PreparedRun
+    budget: InvocationBudget
+    token: str
+    adapter: OpenAIBatchAdapter
+    checked_approval: ManagedBatchApprovalV1 | None = None
+    sender_to_commit: StudySender | None = None
+
+    def shard_payload(self, shard: OpenAIBatchShardV1) -> bytes:
+        from judgmentllm.execution.native_batch import verified_batch_payload
+
+        return verified_batch_payload(self.prepared, self.adapter, shard)
 
 
 def has_study_approval(
@@ -281,6 +313,11 @@ def _verified_direct_shard(
 
 
 def _direct_store_identity(repository: Repository) -> str:
+    if isinstance(repository, AuthorityRepository):
+        return semantic_digest(
+            "openai-direct-batch-managed-store-v1",
+            bytes_digest(repository.original_generation),
+        )
     root = repository.root
     directory = root.stat(follow_symlinks=False)
     registry = regular_file_stat(root / "registry.sqlite3")
@@ -299,6 +336,16 @@ def _direct_store_identity(repository: Repository) -> str:
 
 
 def _store_identity(repository: Repository) -> str:
+    if isinstance(repository, AuthorityRepository):
+        if sys.platform != "linux":
+            raise LifecycleError(
+                "validation",
+                "OpenAI study Batch requires its qualified Linux approval workflow",
+            )
+        return semantic_digest(
+            "openai-study-batch-managed-store-v1",
+            bytes_digest(repository.original_generation),
+        )
     root = repository.root
     directory, registry = root.lstat(), (root / "registry.sqlite3").lstat()
     if (
@@ -424,7 +471,7 @@ def _require_comparative_budget(
 
 
 def _original_create_receipt(
-    session: OpenAIBatchSession,
+    session: OpenAIBatchSession | ManagedStudyAdmission,
     shard: OpenAIBatchShardV1,
     intents: list[BatchOperationIntentV1],
     *,
@@ -1013,8 +1060,81 @@ async def control_ordinary_responses(
     return receipt
 
 
+def _managed_study_binding(
+    session: ManagedStudyAdmission, approval: StudyApproval
+) -> ManagedBatchApprovalV1:
+    manifest = session.manifest
+    return ManagedBatchApprovalV1(
+        run_id=session.run_id,
+        catalog_generation_sha256=bytes_digest(session.repository.original_generation),
+        manifest_sha256=session.manifest_sha256,
+        provider=manifest.generation.provider,
+        endpoint=manifest.generation.endpoint,
+        model=manifest.generation.model,
+        service_id=manifest.batch_context.service_id,
+        provider_approval_sha256=bytes_digest(canonical_bytes(approval)),
+        expires_at=approval.limits.expires_at,
+    )
+
+
+def approve_managed_study(
+    root: Path,
+    run_id: str,
+    seal: str,
+    limits: StudyLimits,
+    spec: RunSpecification | None,
+    *,
+    keyring: bool,
+) -> None:
+    from judgmentllm.batch_models import BatchControlOptionsV1
+    from judgmentllm.execution.native_batch import InvocationBudget
+    from judgmentllm.openai_batch_transport import require_sdk
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.preparation import _reopen_prepared_run
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+    with managed_executor(root, run_id) as owner, owner.repository() as repository:
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if (
+            not isinstance(manifest, ExecutableRunManifestV13)
+            or manifest.staged_partition
+            or manifest.ordinary_partition is not None
+            or seal != repository.get_manifest(run_id).artifact.sha256
+        ):
+            raise LifecycleError(
+                "validation", "OpenAI study Batch requires its exact V13 seal"
+            )
+        _store_identity(repository)
+        require_sdk()
+        budget = InvocationBudget(BatchControlOptionsV1())
+        adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
+        with _reopen_prepared_run(
+            repository,
+            run_id,
+            scope=None,
+            spec=spec,
+            capability_resolver=adapter.capabilities,
+            owner_token=owner.owner.token,
+        ) as prepared:
+            admit_study(
+                ManagedStudyAdmission(
+                    repository,
+                    run_id,
+                    manifest,
+                    seal,
+                    prepared,
+                    budget,
+                    owner.owner.token,
+                    adapter,
+                ),
+                seal,
+                approving=limits,
+                keyring=keyring,
+            )
+
+
 def admit_study(
-    session: OpenAIBatchSession,
+    session: OpenAIBatchSession | ManagedStudyAdmission,
     seal: str,
     *,
     submitting: bool = False,
@@ -1172,6 +1292,10 @@ def admit_study(
         raise LifecycleError(
             "validation", "OpenAI study Batch approval differs from its sealed scope"
         )
+    if prior is not None and isinstance(session, ManagedStudyAdmission):
+        binding = _managed_study_binding(session, prior)
+        require_registered_batch_approval(session.repository, binding)
+        session.checked_approval = binding
     if recover_only:
         return _original_create_receipt(session, shard, intents, allow_missing=True)
     if manifest.native_comparative and (approving is not None or submitting):
@@ -1253,18 +1377,38 @@ def admit_study(
             comparative_budget_sha256=budget_sha,
             item=item,
         )
-        artifact = put(repository, run_id, grant, reference=REFERENCE)
-        fact(
-            repository,
-            run_id,
-            session.token,
-            "cursor",
-            APPROVAL,
-            StudyAnchor(approval_sha256=artifact.sha256),
-        )
+
+        def record_approval() -> str:
+            artifact = put(repository, run_id, grant, reference=REFERENCE)
+            if repository.managed_authority:
+                register(repository, run_id, artifact)
+            fact(
+                repository,
+                run_id,
+                session.token,
+                "cursor",
+                APPROVAL,
+                StudyAnchor(approval_sha256=artifact.sha256),
+            )
+            return artifact.sha256
+
+        if isinstance(session, ManagedStudyAdmission):
+            with repository.execution_transaction(run_id, session.token):
+                record_approval()
+                register_batch_approval(
+                    session.repository, _managed_study_binding(session, grant)
+                )
+        else:
+            record_approval()
         return None
     assert committed is not None
     session.adapter.bind_key(key)
+    if isinstance(session, ManagedStudyAdmission):
+        if sender is None and submitting:
+            session.sender_to_commit = StudySender(
+                approval_sha256=committed.approval_sha256, owner_token=session.token
+            )
+        return None
     if sender is None:
         fact(
             repository,

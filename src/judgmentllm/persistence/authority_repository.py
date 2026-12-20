@@ -19,6 +19,10 @@ from judgmentllm.persistence.authority import (
     ReservedCapacityExhausted,
     ReservedEvidence,
 )
+from judgmentllm.persistence.authority_batch import (
+    ManagedBatchDispatchV1,
+    register_batch_dispatch,
+)
 from judgmentllm.persistence.authority_capacity import (
     RECOVERY_OWNER_CHARGE,
     recovery_reservation_id,
@@ -185,7 +189,8 @@ class AuthorityRepository(Repository):
         evidence_bytes: int,
         admission_limit: int,
         free_space_floor: int,
-        bind: Callable[[BatchOperationIntentV1], None],
+        bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
+        dispatch: ManagedBatchDispatchV1 | None = None,
     ) -> None:
         """Commit a previously admitted Batch mutation before provider contact."""
         if self._depth or self.connection.in_transaction:
@@ -193,6 +198,10 @@ class AuthorityRepository(Repository):
                 "Managed Batch dispatch requires its own checked outer transaction."
             )
         with self.execution_transaction(intent.run_id, owner_token):
+            if dispatch is None and self.get_run(intent.run_id).provider != "mock":
+                raise IntegrityError(
+                    "Managed production Batch requires checked dispatch approval."
+                )
             reserve_evidence_capacity(
                 self.connection,
                 self.root,
@@ -210,8 +219,10 @@ class AuthorityRepository(Repository):
                 metadata,
                 body,
                 owner_token=owner_token,
-                bind=bind,
+                bind=lambda admitted: bind(self, admitted),
             )
+            if dispatch is not None:
+                register_batch_dispatch(self, intent, dispatch)
 
     def record_recovery_owner(
         self, run_id: str, operation_id: str, owner: OwnerInfo

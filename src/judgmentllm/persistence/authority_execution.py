@@ -25,6 +25,11 @@ from judgmentllm.persistence.authority import (
     AuthorityNotReady,
     ManagedCatalog,
 )
+from judgmentllm.persistence.authority_batch import (
+    ManagedBatchApprovalV1,
+    ManagedBatchDispatchV1,
+    require_current_batch_approval,
+)
 from judgmentllm.persistence.authority_repository import (
     AuthorityRepository,
     authority_repository,
@@ -71,11 +76,17 @@ def managed_executor_is_active(repository: AuthorityRepository, run_id: str) -> 
 class _DispatchPermit:
     """One live crossing of the committed provider scoring boundary."""
 
-    def __init__(self, lease: ManagedExecutor, submission_id: str) -> None:
+    def __init__(
+        self,
+        lease: ManagedExecutor,
+        submission_id: str,
+        approval: ManagedBatchApprovalV1 | None = None,
+    ) -> None:
         self._lease = lease
         self._submission_id = submission_id
         self._spent = False
         self._lock = threading.Lock()
+        self._approval = approval
 
     def consume(self, submission_id: str) -> None:
         with self._lock:
@@ -86,6 +97,8 @@ class _DispatchPermit:
             # A failed crossing also consumes the original capability.
             self._spent = True
         self._lease.require_live()
+        if self._approval is not None:
+            require_current_batch_approval(self._approval)
 
 
 class ManagedExecutor:
@@ -165,7 +178,8 @@ class ManagedExecutor:
         evidence_bytes: int,
         admission_limit: int,
         free_space_floor: int,
-        bind: Callable[[BatchOperationIntentV1], None],
+        bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
+        dispatch: ManagedBatchDispatchV1 | None = None,
     ) -> _DispatchPermit:
         """Issue one checked permit for an existing controller's Batch admission."""
         self.require_dispatch_scope()
@@ -180,9 +194,12 @@ class ManagedExecutor:
                 admission_limit=admission_limit,
                 free_space_floor=free_space_floor,
                 bind=bind,
+                dispatch=dispatch,
             )
         self.require_live()
-        return _DispatchPermit(self, intent.instance_id)
+        return _DispatchPermit(
+            self, intent.instance_id, dispatch.approval if dispatch else None
+        )
 
     def require_dispatch_scope(self) -> None:
         if self._recovery_only:

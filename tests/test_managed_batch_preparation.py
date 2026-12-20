@@ -131,7 +131,9 @@ def test_managed_batch_preparation_preserves_production_seal(
                     intent,
                     shard.input,
                     b"",
-                    bind=lambda _: pytest.fail("Unexpected provider intent"),
+                    bind=lambda _repository, _intent: pytest.fail(
+                        "Unexpected provider intent"
+                    ),
                     evidence_bytes=1024**2,
                     admission_limit=2 * 1024**2,
                     free_space_floor=0,

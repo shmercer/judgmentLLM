@@ -908,7 +908,7 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
             evidence_bytes=16 * 1024**2,
             admission_limit=20 * 1024**2,
             free_space_floor=0,
-            bind=lambda _: None,
+            bind=lambda _repository, _intent: None,
         )
         asyncio.run(
             adapter.invoke(intent, input_body(), lambda: permit.consume(instance))
@@ -928,7 +928,7 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
             evidence_bytes=128 * 1024,
             admission_limit=20 * 1024**2,
             free_space_floor=0,
-            bind=lambda _: None,
+            bind=lambda _repository, _intent: None,
         )
         asyncio.run(
             adapter.invoke(
@@ -953,7 +953,9 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 evidence_bytes=128 * 1024,
                 admission_limit=512 * 1024,
                 free_space_floor=0,
-                bind=lambda _: pytest.fail("recovery reached a send binding"),
+                bind=lambda _repository, _intent: pytest.fail(
+                    "recovery reached a send binding"
+                ),
             )
     with managed_executor(catalog, "batch", recovery_operation=instance) as recovery:
         with pytest.raises(ArtifactIntegrityError, match="expected identity"):
@@ -1005,7 +1007,9 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 evidence_bytes=16 * 1024**2,
                 admission_limit=20 * 1024**2,
                 free_space_floor=0,
-                bind=lambda _: pytest.fail("duplicate intent reached binding"),
+                bind=lambda _repository, _intent: pytest.fail(
+                    "duplicate intent reached binding"
+                ),
             )
         with successor.repository(read_only=True) as repository:
             assert (
@@ -1125,7 +1129,7 @@ def test_managed_native_batch_preparation_preserves_exact_members(
                 upload,
                 shard.input,
                 payload,
-                bind=lambda _: None,
+                bind=lambda _repository, _intent: None,
                 evidence_bytes=1024**2,
                 admission_limit=4 * 1024**2,
                 free_space_floor=0,
@@ -1167,7 +1171,7 @@ def test_managed_native_batch_preparation_preserves_exact_members(
                     create,
                     body,
                     create_payload,
-                    bind=lambda _: None,
+                    bind=lambda _repository, _intent: None,
                     fault=lose_receipt,
                     evidence_bytes=1024**2,
                     admission_limit=4 * 1024**2,

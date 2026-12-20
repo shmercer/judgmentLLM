@@ -12,6 +12,11 @@ from pydantic import Field
 
 from judgmentllm.io import Result, export_results_csv, write_results_jsonl
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.authority import ManagedCatalog, directory_uses_authority
+from judgmentllm.persistence.authority_repository import (
+    AuthorityRepository,
+    authority_repository,
+)
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
@@ -103,6 +108,19 @@ def export_run(
         if fault is not None:
             fault(stage)
 
+    if directory_uses_authority(Path(store)):
+        return _export_managed(
+            ManagedCatalog(store, wait_for_scope=True),
+            run_id,
+            format=format,
+            view=view,
+            high_water_mark=high_water_mark,
+            page_size=page_size,
+            na_string=na_string,
+            checkpoint=checkpoint,
+            max_artifact_bytes=max_artifact_bytes,
+        )
+
     with ReadOnlyRepository(store) as inspection:
         preflight_run_write(
             inspection,
@@ -152,18 +170,9 @@ def export_run(
             # Temporary bytes contain only authorized normalized result data.
             with tempfile.TemporaryDirectory(prefix=".export-", dir=root) as temporary:
                 path = Path(temporary) / "results"
-                if format == "jsonl":
-                    count = write_results_jsonl(path, records())
-                elif view == "canonical":
-                    count = export_results_csv(path, records())
-                elif run.task_kind == "rubric":
-                    count = export_rubric_r_csv(
-                        path, _rubric(records()), na_string=na_string
-                    )
-                else:
-                    count = export_pairwise_r_csv(
-                        path, _pairwise(records()), na_string=na_string
-                    )
+                count = _serialize(
+                    path, records(), format, view, run.task_kind, na_string
+                )
                 if count != expected[0]:
                     raise IntegrityError(
                         "export row count differs from selected snapshot"
@@ -278,3 +287,179 @@ def export_run(
             run_complete=current.state == "completed"
             and not current.unresolved_submissions,
         )
+
+
+def _serialize(
+    path: Path,
+    records: Iterator[Result],
+    format: str,
+    view: str,
+    task_kind: str,
+    na_string: str,
+) -> int:
+    if format == "jsonl":
+        return write_results_jsonl(path, records)
+    if view == "canonical":
+        return export_results_csv(path, records)
+    if task_kind == "rubric":
+        return export_rubric_r_csv(path, _rubric(records), na_string=na_string)
+    return export_pairwise_r_csv(path, _pairwise(records), na_string=na_string)
+
+
+def _export_managed(
+    catalog: ManagedCatalog,
+    run_id: str,
+    *,
+    format: Literal["jsonl", "csv"],
+    view: Literal["canonical", "r"],
+    high_water_mark: int | None,
+    page_size: int,
+    na_string: str,
+    checkpoint: ExportFault,
+    max_artifact_bytes: int | None,
+) -> ExportReport:
+    """Publish normalized bytes from one pinned read without acquiring execution authority."""
+    with catalog.snapshot_session() as scoped:
+        reader = AuthorityRepository(scoped)
+        generation = reader.original_generation
+        run = reader.get_run(run_id)
+        total, maximum = reader.connection.execute(
+            "SELECT COUNT(*),COALESCE(MAX(result_seq),0) FROM results WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        selected = maximum if high_water_mark is None else high_water_mark
+        if type(selected) is not int or not 0 <= selected <= maximum:
+            raise ValueError("high-water mark must select an existing result snapshot")
+        expected = (
+            total
+            if selected == maximum
+            else reader.connection.execute(
+                "SELECT COUNT(*) FROM results WHERE run_id=? AND result_seq<=?",
+                (run_id, selected),
+            ).fetchone()[0]
+        )
+        export_id = semantic_digest(
+            "result-export",
+            [run_id, format, view, selected, na_string if view == "r" else None],
+        )
+        projection = ArtifactStore(reader.run_directory(run_id), bounded_reads=True)
+        media = "application/x-ndjson" if format == "jsonl" else "text/csv"
+        checkpoint("after_export_snapshot")
+        published = reader.connection.execute(
+            "SELECT artifact_sha256,row_count,format,view,result_high_water_mark,state "
+            "FROM exports WHERE run_id=? AND export_id=?",
+            (run_id, export_id),
+        ).fetchone()
+        if published is None:
+
+            def records() -> Iterator[Result]:
+                for index, row in enumerate(
+                    reader.iter_results(
+                        run_id, page_size=page_size, high_water_mark=selected
+                    )
+                ):
+                    if index % page_size == 0:
+                        checkpoint("during_export_page")
+                    yield row
+
+            with tempfile.TemporaryDirectory(
+                prefix=".export-", dir=projection.root
+            ) as staging:
+                path = Path(staging) / "results"
+                if (
+                    _serialize(path, records(), format, view, run.task_kind, na_string)
+                    != expected
+                ):
+                    raise IntegrityError(
+                        "export row count differs from selected snapshot"
+                    )
+                checkpoint("after_export_serialization")
+                artifact = projection.put_stream(
+                    _chunks(path, max_artifact_bytes), media
+                )
+        else:
+            digest = published[0]
+            if tuple(published)[1:] != (expected, format, view, selected, "published"):
+                raise IntegrityError("published export differs from selected snapshot")
+            registered = reader.get_registered_artifact(run_id, digest)
+            artifact = ArtifactIdentity(
+                sha256=digest,
+                byte_length=registered.byte_length,
+                media_type=media,
+                relative_path=f"objects/{digest[:2]}/{digest}",
+            )
+        if max_artifact_bytes is not None and artifact.byte_length > max_artifact_bytes:
+            raise IntegrityError(
+                "canonical result export exceeds its handoff byte limit"
+            )
+    verified = projection.verify(artifact)
+    if verified is None:
+        raise IntegrityError("published export requires retained bytes")
+    if published is None:
+        checkpoint("after_export_artifact")
+        with authority_repository(catalog) as writer, writer.transaction():
+            if (
+                writer.original_generation != generation
+                or writer.get_run(run_id).manifest_sha256 != run.manifest_sha256
+            ):
+                raise IntegrityError("Managed export differs from its pinned run")
+            registered = writer.connection.execute(
+                "SELECT byte_length FROM artifacts WHERE run_id=? AND sha256=?",
+                (run_id, artifact.sha256),
+            ).fetchone()
+            if registered is None:
+                writer.register_artifact(
+                    run_id,
+                    ArtifactStore.hash_only(
+                        artifact.sha256, artifact.byte_length, media
+                    ),
+                )
+            elif registered[0] != artifact.byte_length:
+                raise IntegrityError("export hash has conflicting byte length")
+            writer.connection.execute(
+                "INSERT INTO exports(run_id,export_id,format,view,result_high_water_mark,row_count,artifact_sha256,state,created_at) "
+                "VALUES (?,?,?,?,?,?,?,'published',?) ON CONFLICT(run_id,export_id) DO NOTHING",
+                (
+                    run_id,
+                    export_id,
+                    format,
+                    view,
+                    selected,
+                    expected,
+                    artifact.sha256,
+                    utc_now(),
+                ),
+            )
+            stored = writer.connection.execute(
+                "SELECT format,view,result_high_water_mark,row_count,artifact_sha256,state FROM exports WHERE run_id=? AND export_id=?",
+                (run_id, export_id),
+            ).fetchone()
+            if stored is None or tuple(stored) != (
+                format,
+                view,
+                selected,
+                expected,
+                artifact.sha256,
+                "published",
+            ):
+                raise IntegrityError("export identity conflicts with published bytes")
+            checkpoint("during_export_transaction")
+        checkpoint("after_export_commit")
+    with catalog.snapshot_session() as scoped:
+        reader = AuthorityRepository(scoped)
+        if reader.original_generation != generation:
+            raise IntegrityError("Managed export lost its pinned catalog")
+        current = reader.summary(run_id)
+    return ExportReport(
+        run_id=run_id,
+        export_id=export_id,
+        format=format,
+        view=view,
+        result_high_water_mark=selected,
+        row_count=expected,
+        artifact=artifact,
+        artifact_path=str(verified),
+        run_state=current.state,
+        run_complete=current.state == "completed"
+        and not current.unresolved_submissions,
+    )

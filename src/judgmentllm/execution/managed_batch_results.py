@@ -15,7 +15,9 @@ from judgmentllm.batch_models import (
     BatchStatusEvidenceV1,
 )
 from judgmentllm.config import RunSpecification
+from judgmentllm.execution import _openai_batch_failure
 from judgmentllm.execution.native_batch import (
+    ScreenedBatchRow,
     project_batch_finish,
     screened_batch_facts,
 )
@@ -46,10 +48,12 @@ from judgmentllm.persistence.native_batch import (
 )
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV12,
+    NativeBatchManifest,
     configuration_digest,
 )
 from judgmentllm.preparation.session import RequestDependency
-from judgmentllm.providers.batch_protocol import BatchAdapter
+from judgmentllm.providers.batch_protocol import BatchAdapter, BatchPreparedRequest
+from judgmentllm.providers.openai_batch_response import OpenAIBatchResponse
 from judgmentllm.providers.protocol import PreparedRequestV2
 
 _EMPTY_PREFIX = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
@@ -222,7 +226,7 @@ def commit_managed_batch_member(
     screened = adapter.screen_result(original, {member.member_key: wire})
     if screened is None:
         raise IntegrityError("Managed Batch member lacks approved screened evidence.")
-    key, response, reported, safe, exact = screened
+    key, _, _, safe, _ = screened
     if (
         type(manifest) is not ExecutableRunManifestV12
         or (spec.provider, spec.execution.mode) != ("mock", "batch_native")
@@ -240,7 +244,61 @@ def commit_managed_batch_member(
         )
     ):
         raise IntegrityError("Managed Batch member differs from its original source.")
-    submission = source.submission
+    cursor = BatchCursorV1(
+        run_id=run_id,
+        submission_id=source.job,
+        source_id=commitment.source_id,
+        position=position,
+        prefix_sha256=source.index.prefix_sha256[position],
+        index_sha256=commitment.index_sha256,
+    )
+    return commit_managed_batch_row(
+        executor,
+        manifest,
+        spec,
+        adapter,
+        member,
+        dependency,
+        wire,
+        source.submission,
+        cursor,
+        source.index.prefix_sha256[position + 1],
+        original,
+        screened,
+    )
+
+
+def commit_managed_batch_row(
+    executor: ManagedExecutor,
+    manifest: NativeBatchManifest,
+    spec: RunSpecification,
+    adapter: BatchAdapter,
+    member: BatchMemberV1,
+    dependency: RequestDependency,
+    wire: BatchPreparedRequest,
+    submission: SubmissionRecord,
+    expected_cursor: BatchCursorV1,
+    next_prefix: str,
+    original: bytes,
+    screened: ScreenedBatchRow,
+) -> bool:
+    """Atomically advance a provider-verified cursor with screened scientific evidence."""
+    run_id = executor.run_id
+    job = submission.submission_id
+    key, response, reported, safe, exact = screened
+    if (
+        (expected_cursor.run_id, expected_cursor.submission_id) != (run_id, job)
+        or expected_cursor.exhausted
+        or adapter.identity != manifest.batch_context.service_id
+        or configuration_digest(spec) != manifest.configuration_sha256
+        or (wire.request_uid, wire.payload_sha256, wire.prompt_sha256)
+        != (member.request_uid, member.payload.sha256, member.prompt.sha256)
+        or dependency.dependency_sha256 != member.dependency_sha256
+        or (member.run_id, manifest.run_id, key) != (run_id, run_id, member.member_key)
+    ):
+        raise IntegrityError(
+            "Managed Batch member differs from its original committed request."
+        )
     manifest_sha256 = bytes_digest(canonical_bytes(manifest))
     identity, usage = screened_batch_facts(
         manifest, member, submission, response, reported
@@ -260,8 +318,8 @@ def commit_managed_batch_member(
     receipt = BatchMemberReceiptV1(
         identity=identity,
         member_key=key,
-        source_id=commitment.source_id,
-        source_position=position,
+        source_id=expected_cursor.source_id,
+        source_position=expected_cursor.position,
         observation_key=response.observation_key,
         kind=response.kind,
         capture=manifest.capture,
@@ -276,7 +334,7 @@ def commit_managed_batch_member(
     )
     inline = retained.relative_path is not None and len(safe) <= CONTENT_CHUNK_BYTES
     if retained.relative_path is not None and not inline:
-        executor.stage_retained_evidence(source.job, f"member/{key}", retained, (safe,))
+        executor.stage_retained_evidence(job, f"member/{key}", retained, (safe,))
     interpreted = interpret(
         adapter.parse(response, strict_output=True),
         spec,
@@ -307,7 +365,7 @@ def commit_managed_batch_member(
     )
     charged = ReservedEvidence(
         run_id,
-        source.job,
+        job,
         semantic_digest("managed-batch-member-v1", [receipt, list(results)]),
         64 * 1024
         + 32 * 1024 * len(results)
@@ -319,7 +377,7 @@ def commit_managed_batch_member(
         + (4096 + 2 * len(safe) if inline else 0),
     )
     with executor.repository() as repository:
-        current = repository.get_submission(run_id, source.job)
+        current = repository.get_submission(run_id, job)
         registered = repository.connection.execute(
             "SELECT record_json FROM batch_prepared_members WHERE run_id=? AND shard_id=? AND member_key=?",
             (run_id, member.shard_id, member.member_key),
@@ -336,19 +394,53 @@ def commit_managed_batch_member(
 
         def admit() -> None:
             cursor = latest(
-                repository, run_id, "cursor", commitment.source_id, BatchCursorV1
+                repository, run_id, "cursor", expected_cursor.source_id, BatchCursorV1
             )
-            if (
-                cursor is None
-                or cursor.submission_id != submission.submission_id
-                or cursor.index_sha256 != commitment.index_sha256
-                or cursor.exhausted
-                or cursor.position != position
-                or cursor.prefix_sha256 != source.index.prefix_sha256[position]
-            ):
+            if cursor != expected_cursor:
                 raise IntegrityError(
                     "Managed Batch member differs from its checked cursor."
                 )
+            prior = read_reference(
+                repository,
+                run_id,
+                f"batch/members/{key}.json",
+                BatchMemberReceiptV1,
+                registered=True,
+            )
+            if prior is None:
+                commit_member()
+            else:
+                if (prior.identity, prior.retained, prior.usage, prior.kind) != (
+                    receipt.identity,
+                    receipt.retained,
+                    receipt.usage,
+                    receipt.kind,
+                ):
+                    raise IntegrityError(
+                        "Managed Batch duplicate member evidence conflicts."
+                    )
+                if isinstance(response, OpenAIBatchResponse):
+                    _openai_batch_failure.compare_replay(
+                        repository,
+                        executor.owner.token,
+                        prior,
+                        response.failure_category,
+                    )
+            fact(
+                repository,
+                run_id,
+                executor.owner.token,
+                "cursor",
+                expected_cursor.source_id,
+                expected_cursor.model_copy(
+                    update={
+                        "position": expected_cursor.position + 1,
+                        "prefix_sha256": next_prefix,
+                    }
+                ),
+            )
+
+        def commit_member() -> None:
             if (
                 inline
                 and repository.receipt_store(run_id).put(safe, retained.media_type)
@@ -377,6 +469,13 @@ def commit_managed_batch_member(
                 ),
             )
             repository.record_observation(observation)
+            if (
+                isinstance(response, OpenAIBatchResponse)
+                and response.failure_category is not None
+            ):
+                _openai_batch_failure.bind_initial(
+                    repository, receipt, response.failure_category
+                )
             repository.transition(
                 "attempt", run_id, member.attempt_id, "response_saved"
             )
@@ -385,19 +484,6 @@ def commit_managed_batch_member(
                 member.attempt_id,
                 results,
                 observation_id=observation.observation_id,
-            )
-            fact(
-                repository,
-                run_id,
-                executor.owner.token,
-                "cursor",
-                commitment.source_id,
-                cursor.model_copy(
-                    update={
-                        "position": position + 1,
-                        "prefix_sha256": source.index.prefix_sha256[position + 1],
-                    }
-                ),
             )
 
         return repository.record_reserved_fact(charged, executor.owner.token, admit)
