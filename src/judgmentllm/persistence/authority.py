@@ -410,6 +410,13 @@ class ManagedCatalog:
     def snapshot(
         self, *, before_pin: Callable[[ManagedSession], None] | None = None
     ) -> Generator[sqlite3.Connection]:
+        with self.snapshot_session(before_pin=before_pin) as session:
+            yield session.connection
+
+    @contextmanager
+    def snapshot_session(
+        self, *, before_pin: Callable[[ManagedSession], None] | None = None
+    ) -> Generator[ManagedSession]:
         """Pin checked read state, then release the writer fence for other processes."""
         runtime = require_authority_runtime()
         qualify_volume(self.root)
@@ -445,7 +452,10 @@ class ManagedCatalog:
                     )
                     try:
                         before_pin(session)
-                        session._require_active()
+                        if session.binding != binding:
+                            raise AuthorityNotReady(
+                                "Managed cut binding changed during selection."
+                            )
                     finally:
                         session.close()
                     connection.set_authorizer(None)
@@ -455,7 +465,11 @@ class ManagedCatalog:
                     connection.execute("BEGIN")
                     self._require_activation(connection, binding)
                 connection.set_authorizer(_authorize)
-            yield connection
+            view = ManagedSession(self, connection, binding, lock, database, wal, True)
+            try:
+                yield view
+            finally:
+                view.close()
 
     def require_open_names(
         self, binding: bytes, lock: int, database: int, wal: int

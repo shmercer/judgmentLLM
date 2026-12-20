@@ -596,11 +596,24 @@ def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
         assert native_batch.read_registered_metadata(repository, "r", digest)
         assert not (repository.run_directory("r") / "objects").exists()
         assert not (repository.run_directory("r") / "manifest.json").exists()
-    with snapshot_result_cut(store, "r", role="native_batch") as (selection, database):
+    with snapshot_result_cut(store, "r", role="native_batch") as (
+        selection,
+        projection,
+    ):
+        database = projection.connection
         assert selection.result_high_water == cut.result_high_water
         assert selection.usage_high_water == cut.usage_high_water
         assert selection.batch_fact_high_water == cut.batch_fact_high_water
         assert selection.event_high_water >= cut.event_high_water
+        assert tuple(
+            projection.iter_results("r", high_water_mark=selection.result_high_water)
+        ) == (result,)
+        assert (
+            tuple(
+                projection.iter_results("r", high_water_mark=before.result_high_water)
+            )
+            == ()
+        )
         with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
             database.execute(_RUN_FIELDS, ("unapproved",))
         with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
@@ -749,6 +762,12 @@ def test_decisions_preflight_uses_the_managed_seal(
     from test_decisions_contracts import pair_spec
     from test_decisions_lifecycle import native_spec
 
+    from judgmentllm.decisions.provenance import (
+        export_decisions_provenance,
+        project_managed_decisions_provenance,
+    )
+    from judgmentllm.persistence.artifacts import ArtifactStore
+    from judgmentllm.persistence.authority_cuts import snapshot_result_cut
     from judgmentllm.persistence.authority_repository import authority_repository
     from judgmentllm.preparation import (
         _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
@@ -759,6 +778,7 @@ def test_decisions_preflight_uses_the_managed_seal(
         DecisionsPreparedRun,
         prepare_managed_decisions_run,
     )
+    from judgmentllm.preparation.manifest import ExecutableRunManifestV8
 
     spec = (
         pair_spec(tmp_path)
@@ -769,7 +789,8 @@ def test_decisions_preflight_uses_the_managed_seal(
     )
     catalog = ManagedCatalog(managed_parent / "active")
     catalog.bootstrap()
-    with prepare_run(spec, store=managed_parent / "legacy", run_id="r") as fixture:
+    legacy_store = managed_parent / "legacy"
+    with prepare_run(spec, store=legacy_store, run_id="r") as fixture:
         assert isinstance(fixture, DecisionsPreparedRun)
         attempts = tuple(fixture.repository.iter_attempts("r"))
         commitments = tuple(
@@ -779,6 +800,8 @@ def test_decisions_preflight_uses_the_managed_seal(
         dependencies = tuple(fixture.iter_request_dependencies())
         seal = fixture.manifest_sha256
         context = fixture.context()
+        manifest = fixture.manifest
+        assert isinstance(manifest, ExecutableRunManifestV8)
     with prepare_managed_decisions_run(
         spec, store=catalog.root, run_id="r", context=context
     ) as prepared:
@@ -815,6 +838,38 @@ def test_decisions_preflight_uses_the_managed_seal(
                 tuple(reopened.transport_for_attempt(a.attempt_id) for a in attempts)
                 == commitments
             )
+    expected_provenance = export_decisions_provenance(
+        "r", store=legacy_store, include_occurrences=spec.pair_presentations is not None
+    ).manifest
+    projection_store = ArtifactStore(managed_parent / "projection")
+    with snapshot_result_cut(catalog, "r", role="decisions") as (cut, repository):
+
+        def interrupt(stage: str) -> None:
+            if stage == "after_provenance_serialization":
+                raise OSError("synthetic projection interruption")
+
+        with pytest.raises(OSError, match="synthetic projection interruption"):
+            project_managed_decisions_provenance(
+                repository,
+                manifest,
+                projection_store,
+                cut,
+                max_companion_bytes=1024**2,
+                fault=interrupt,
+            )
+        projected = project_managed_decisions_provenance(
+            repository, manifest, projection_store, cut, max_companion_bytes=1024**2
+        )
+        assert (
+            projected.source_manifest_sha256
+            == expected_provenance.source_manifest_sha256
+        )
+        assert projected.totals == expected_provenance.totals
+        assert projected.files == expected_provenance.files
+        for companion in projected.files:
+            assert projection_store.verify(companion.artifact) is not None
+        assert tuple(repository.iter_attempts("r")) == attempts
+        assert tuple(repository.iter_submissions("r")) == ()
     spec.input.path.write_text('{"item_id":"000","text":"changed"}\n')
     with authority_repository(catalog.root, read_only=True) as repository:
         from judgmentllm.preparation import PreparationError

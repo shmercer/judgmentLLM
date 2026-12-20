@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Annotated, Literal
@@ -110,7 +109,7 @@ def snapshot_result_cut(
     run_id: str,
     *,
     role: Literal["decisions", "native_batch"],
-) -> Generator[tuple[LogicalCutV1, sqlite3.Connection]]:
+) -> Generator[tuple[LogicalCutV1, AuthorityRepository]]:
     """Freeze a cut and pin its relational state before releasing the writer."""
     selected: LogicalCutV1 | None = None
 
@@ -118,6 +117,6 @@ def snapshot_result_cut(
         nonlocal selected
         selected = pin_result_cut(AuthorityRepository(session), run_id, role=role)
 
-    with catalog.snapshot(before_pin=select) as database:
+    with catalog.snapshot_session(before_pin=select) as session:
         assert selected is not None
-        yield selected, database
+        yield selected, AuthorityRepository(session)
