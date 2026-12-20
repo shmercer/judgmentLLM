@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import os
 import re
@@ -56,6 +55,7 @@ from judgmentllm.persistence.models import (
     IntegrityError,
     RunRecord,
 )
+from judgmentllm.persistence.namespace import rename_directory_exclusive, sync_directory
 from judgmentllm.persistence.ownership import _lock  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.persistence.receipts import (
     CompleteResponseEvidenceV2,
@@ -1186,7 +1186,9 @@ def _publish_receipt(
     receipt_bytes = canonical_bytes(receipt)
     if len(receipt_bytes) > _RECEIPT_LIMIT:
         raise IntegrityError("Decisions handoff metadata exceeds its limit")
-    artifacts = ArtifactStore(directory, create=False, bounded_reads=True)
+    artifacts = ArtifactStore(
+        directory, create=False, bounded_reads=True, require_namespace_sync=True
+    )
     identity = artifacts.put(receipt_bytes, "application/json")
     if recovery_reference:
         artifacts.publish_reference(identity, _RECOVERY_REFERENCE)
@@ -1485,35 +1487,19 @@ def _outside_destination(
 
 
 def _rename_directory(parent: int, source: str, destination: str) -> None:
-    # A normal rename can replace an existing empty directory. Publish the
-    # complete private tree with Linux's atomic no-replace operation instead.
     try:
-        rename = ctypes.CDLL(None, use_errno=True).renameat2
-    except AttributeError:
+        rename_directory_exclusive(parent, source, destination)
+    except FileExistsError:
         raise LifecycleError(
-            "unsupported_capability",
-            "Decisions destination requires atomic no-replace rename",
+            "validation", "Decisions destination already exists"
         ) from None
-    rename.argtypes = [
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_int,
-        ctypes.c_char_p,
-        ctypes.c_uint,
-    ]
-    rename_noreplace = 1
-    if rename(
-        parent, os.fsencode(source), parent, os.fsencode(destination), rename_noreplace
-    ):
-        code = ctypes.get_errno()
-        if code == errno.EEXIST:
-            raise LifecycleError("validation", "Decisions destination already exists")
-        if code in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+    except OSError as error:
+        if error.errno in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
             raise LifecycleError(
                 "unsupported_capability",
                 "Decisions destination requires atomic no-replace rename",
-            )
-        raise OSError(code, os.strerror(code))
+            ) from None
+        raise
 
 
 def _require_trusted_parent(path: Path, descriptor: int) -> None:
@@ -1654,7 +1640,7 @@ def _publish_separate_cut(
                     "Decisions destination parent changed before publication"
                 )
             # Check the real sync handle before staging or touching the final name.
-            os.fsync(sync_parent)
+            sync_directory(sync_parent)
 
             verify_source = staged.enter_context(_hold_publication_source(directory))
             _check_source_sqlite_files(root)
@@ -1713,7 +1699,12 @@ def _publish_separate_cut(
                     raise IntegrityError(
                         "Decisions destination parent changed during publication"
                     )
-                output = ArtifactStore(staging, create=False, bounded_reads=True)
+                output = ArtifactStore(
+                    staging,
+                    create=False,
+                    bounded_reads=True,
+                    require_namespace_sync=True,
+                )
                 with tempfile.TemporaryDirectory(
                     prefix=".results-", dir=staging
                 ) as scratch:
@@ -1767,7 +1758,7 @@ def _publish_separate_cut(
                 dir_fd=parent,
             )
             staged.callback(os.close, sync_cut)
-            os.fsync(sync_cut)
+            sync_directory(sync_cut)
             if not os.path.samestat(parent_identity, destination.parent.stat()):
                 raise IntegrityError(
                     "Decisions destination parent changed during publication"
@@ -1776,7 +1767,7 @@ def _publish_separate_cut(
             require_preparation_identity(root, run_id, store_identity)
             _rename_directory(parent, staging.name, destination.name)
             renamed = True
-            os.fsync(sync_parent)
+            sync_directory(sync_parent)
             if not os.path.samestat(
                 os.fstat(sync_cut), destination.stat(follow_symlinks=False)
             ):

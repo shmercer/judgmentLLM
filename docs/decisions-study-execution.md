@@ -64,6 +64,27 @@ promise. See [public execution](public-execution.md) for route controls.
 
 ## Save and continue the original execution
 
+### Choose where to keep active state
+
+Keep the active run and its saved execution reference in a private directory on
+a supported local filesystem. In rubricLLM, supply that directory as `run_dir`
+to `score_responses()` or `prepare_scoring_batch()`. In pairwiseLLM, supply the
+local store as `store` when preparing the run and keep its recovery reference
+with the active state. Select a fresh run location before preparation. Resume
+from the original location after an interruption.
+
+The RStudio project, source material, and configuration can stay in their
+usual locations, including synced folders or network storage. You can copy
+completed verified exports there for analysis. Moving the active store or
+substituting a copied export does not preserve its authority to continue or
+retry execution.
+
+If the backend reports that it cannot establish local publication or receipt
+durability, keep the saved reference and any existing results. For a new run,
+select another supported local directory. For an existing run, use its original
+reference and the applicable local recovery operation before deciding how to
+proceed.
+
 Both ordinary scoring and explicit prepare/start commit the original preparation
 before dispatch. `runs status` and bounded `runs list` return an additive
 `data.saved_run` on verified sealed Decisions runs. It contains
