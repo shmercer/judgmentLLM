@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -246,19 +246,47 @@ class PreparedRun:
                     raise PreparationError("foreign original source is unavailable")
                 require_signature(Path(source.original_location), source.generation)
 
+    def _close_source_handles(self) -> None:
+        handles = tuple(self._handles.values())
+        self._handles.clear()
+        with ExitStack() as cleanup:
+            for handle in handles:
+                cleanup.callback(handle.close)
+
+    @contextmanager
+    def use_managed_repository(self, repository: Repository) -> Generator[None]:
+        """Borrow a verified scope without carrying its chunk readers into transport."""
+        run_id = self.manifest.run_id
+        if (
+            self._closed
+            or not self.repository.managed_authority
+            or not repository.managed_authority
+            or self.repository.root != repository.root
+            or repository.get_manifest(run_id).artifact.sha256 != self.manifest_sha256
+        ):
+            raise PreparationError(
+                "Managed source scope differs from its sealed preparation."
+            )
+        self._close_source_handles()
+        prior = self.repository, self.retained_content
+        self.repository = repository
+        self.retained_content = repository.receipt_store(run_id)
+        try:
+            yield
+        finally:
+            self.repository, self.retained_content = prior
+            self._close_source_handles()
+
     def close(self) -> None:
         if self._closed:
             return
-        handles = tuple(self._handles.values())
-        self._handles.clear()
         self._context = None
         self._closed = True
         # ExitStack runs every closer even when an earlier descriptor close
         # fails. The repository must outlive, then close after, all source files.
         with ExitStack() as cleanup:
             cleanup.callback(self.repository.close)
-            for handle in handles:
-                cleanup.callback(handle.close)
+            self._close_source_handles()
 
     def __enter__(self) -> PreparedRun:
         return self

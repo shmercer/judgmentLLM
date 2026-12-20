@@ -1159,6 +1159,16 @@ async def _arun(
             _production_context(spec)
         _require_presentation(spec)
         root = discover_store(store, spec)
+        managed = directory_uses_authority(root)
+        if managed and not (
+            isinstance(spec, RunSpecV4)
+            and (spec.provider, spec.endpoint)
+            in {("openai", "decisions"), TYPESAFE_ROUTE, GEMINI_DECISIONS_ROUTE}
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Use the managed controls for this execution route",
+            )
         adapter = _execution_adapter(
             spec.provider,
             spec.endpoint,
@@ -1268,18 +1278,28 @@ async def _arun(
             if decisions_reporter is not None:
                 decisions_reporter.emit("prepared", await decisions_reporter.read())
                 decisions_reporter.emit("executing")
-            if live_progress is not None and not bulk:
+            if live_progress is not None and (managed or not bulk):
                 live_progress.emit("executing")
-            executor_closes = bulk
-            await execute_run(
-                run_id,
-                store=root,
-                adapter=adapter,
-                spec=spec,
-                bulk_progress=live_progress if bulk else None,
-                expected_manifest_sha256=manifest_sha256,
-                resumable_interrupt=isinstance(spec, RunSpecV4),
-            )
+            if managed:
+                from judgmentllm.execution.managed_decisions import (
+                    execute_managed_decisions,
+                )
+
+                assert manifest_sha256 is not None
+                await execute_managed_decisions(
+                    root, run_id, adapter, expected_seal=manifest_sha256, spec=spec
+                )
+            else:
+                executor_closes = bulk
+                await execute_run(
+                    run_id,
+                    store=root,
+                    adapter=adapter,
+                    spec=spec,
+                    bulk_progress=live_progress if bulk else None,
+                    expected_manifest_sha256=manifest_sha256,
+                    resumable_interrupt=isinstance(spec, RunSpecV4),
+                )
             result = _summary(run_id, root)
             _progress(progress, "finished", run_id, root)
             return result
@@ -1303,7 +1323,10 @@ def _prepare(
     if decisions_context is not None:
         from judgmentllm.decisions.records import OpenAIDecisionsContextV1
         from judgmentllm.decisions.transport import DecisionsContextV1
-        from judgmentllm.preparation.decisions import prepare_decisions_run
+        from judgmentllm.preparation.decisions import (
+            prepare_decisions_run,
+            prepare_managed_decisions_run,
+        )
 
         assert isinstance(
             decisions_context,
@@ -1314,6 +1337,14 @@ def _prepare(
                 GeminiDecisionsContextV1,
             ),
         )
+        if directory_uses_authority(root):
+            with prepare_managed_decisions_run(
+                cast(RunSpecV4 | str | Path, spec_or_path),
+                store=root,
+                run_id=run_id,
+                context=decisions_context,
+            ) as prepared:
+                return prepared.manifest_sha256
         with prepare_decisions_run(
             cast(RunSpecV4 | str | Path, spec_or_path),
             store=root,
@@ -1677,7 +1708,10 @@ async def aresume_run(
     if not (start_prepared and store is None) and directory_uses_authority(
         managed_root
     ):
-        from judgmentllm.execution.managed_decisions import settle_managed_decisions
+        from judgmentllm.execution.managed_decisions import (
+            execute_managed_decisions,
+            settle_managed_decisions,
+        )
 
         identifier = str(run_id)
         with _errors(identifier, managed_root):
@@ -1698,7 +1732,7 @@ async def aresume_run(
                         local=status.decisions_progress,
                     )
             _progress(progress, "started", identifier, managed_root)
-            await asyncio.to_thread(
+            pending = await asyncio.to_thread(
                 settle_managed_decisions,
                 managed_root,
                 identifier,
@@ -1707,6 +1741,31 @@ async def aresume_run(
                 preparation_seal=_preparation_seal,
                 start_prepared=start_prepared,
             )
+            if pending is not None:
+                manifest, run = pending
+                assert run.manifest_sha256 is not None
+                adapter = _execution_adapter(
+                    run.provider,
+                    run.endpoint,
+                    run.model,
+                    managed_root,
+                    None,
+                    resume=True,
+                    concurrency=manifest.execution.concurrency,
+                    decisions=True,
+                )
+                try:
+                    if _decisions_reporter is not None:
+                        _decisions_reporter.emit("executing")
+                    await execute_managed_decisions(
+                        managed_root,
+                        identifier,
+                        adapter,
+                        expected_seal=run.manifest_sha256,
+                        spec=spec,
+                    )
+                finally:
+                    await _close_adapter(adapter)
             result = _summary(identifier, managed_root)
             _progress(progress, "finished", identifier, managed_root)
             return result
@@ -2237,7 +2296,12 @@ def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunSta
 
         identifier = str(run_id)
         with _errors(identifier, selected):
-            cancel_managed_decisions(selected, identifier)
+            if get_run(identifier, store=selected).batch is not None:
+                from judgmentllm.native_batch import stop_batch
+
+                stop_batch(identifier, store=selected)
+            else:
+                cancel_managed_decisions(selected, identifier)
             return get_run(identifier, store=selected)
     with _errors():
         identifier, root = resolve_run(run_id, store)

@@ -13,6 +13,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from time import monotonic
 from typing import Literal, TypeAlias, cast
 
 from judgmentllm.persistence._authority_io import (
@@ -51,8 +52,8 @@ _CHECKPOINTS = {
     "PASSIVE": "PRAGMA main.wal_checkpoint(PASSIVE)",
     "RESTART": "PRAGMA main.wal_checkpoint(RESTART)",
 }
-_ACTIVE: set[tuple[int, FileIdentity]] = set()
-_ACTIVE_LOCK = threading.Lock()
+_ACTIVE: dict[tuple[int, FileIdentity], int] = {}
+_ACTIVE_LOCK = threading.Condition()
 
 Checkpoint: TypeAlias = tuple[int, int, int]
 ConnectionMode: TypeAlias = Literal["ro", "rw", "rwc"]
@@ -177,20 +178,30 @@ def _deny_access(*_: object) -> int:
 
 
 @contextmanager
-def _process_slot(generation: FileIdentity) -> Generator[None]:
+def _process_slot(
+    generation: FileIdentity, *, wait_seconds: float = 0
+) -> Generator[None]:
     # SQLite's POSIX locks can disappear if this process closes an unrelated
     # descriptor for the same inode. A local snapshot excludes a second open.
     key = (os.getpid(), generation)
+    thread = threading.get_ident()
+    deadline = monotonic() + wait_seconds
     with _ACTIVE_LOCK:
-        if key in _ACTIVE:
-            raise OwnershipError("This process already has a managed store connection.")
-        _ACTIVE.add(key)
+        while key in _ACTIVE:
+            remaining = deadline - monotonic()
+            if _ACTIVE[key] == thread or remaining <= 0:
+                raise OwnershipError(
+                    "This process already has a managed store connection."
+                )
+            _ACTIVE_LOCK.wait(remaining)
+        _ACTIVE[key] = thread
     try:
         yield
     finally:
         if key[0] == os.getpid():
             with _ACTIVE_LOCK:
-                _ACTIVE.remove(key)
+                del _ACTIVE[key]
+                _ACTIVE_LOCK.notify_all()
 
 
 def _digest(data: bytes) -> str:
@@ -206,6 +217,7 @@ class ManagedCatalog:
         *,
         wal_threshold: int = 16 * 1024**2,
         busy_timeout_ms: int = 100,
+        wait_for_scope: bool = False,
     ) -> None:
         if type(wal_threshold) is not int or wal_threshold < 4096:
             raise ValueError("WAL admission threshold must be at least one page")
@@ -214,6 +226,7 @@ class ManagedCatalog:
         self.root = Path(root).absolute()
         self.wal_threshold = wal_threshold
         self._timeout = busy_timeout_ms / 1000
+        self._scope_wait = self._timeout if wait_for_scope else 0
         self._database = self.root / _DATABASE
 
     def _connect(
@@ -373,9 +386,9 @@ class ManagedCatalog:
         binding = self._read_binding()
         initial = named_identity(self._database)
         with (
-            _process_slot(initial),
+            _process_slot(initial, wait_seconds=self._scope_wait),
             verified_descriptor(self.root / _LOCK) as lock,
-            catalog_lock(lock),
+            catalog_lock(lock, wait_seconds=self._scope_wait),
             verified_descriptor(self._database, initial) as database,
             verified_descriptor(self.root / _WAL) as wal,
         ):
@@ -429,9 +442,12 @@ class ManagedCatalog:
         qualify_volume(self.root)
         binding = self._read_binding()
         initial = named_identity(self._database)
-        with _process_slot(initial), ExitStack() as opened:
+        with (
+            _process_slot(initial, wait_seconds=self._scope_wait),
+            ExitStack() as opened,
+        ):
             lock = opened.enter_context(verified_descriptor(self.root / _LOCK))
-            with catalog_lock(lock):
+            with catalog_lock(lock, wait_seconds=self._scope_wait):
                 database = opened.enter_context(
                     verified_descriptor(self._database, initial)
                 )

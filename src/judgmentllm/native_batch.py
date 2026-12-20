@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, Unpack
 
 from judgmentllm._batch_progress import BatchProgressReporter, preparation_progress
-from judgmentllm._lifecycle_store import discover_store
+from judgmentllm._lifecycle_store import discover_store, status_repository
 from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
 from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
 from judgmentllm.batch_job_plan import BatchJobSizeV1
@@ -86,6 +86,7 @@ from judgmentllm.lifecycle import (
     _no_event_loop,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySelection
+from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError, NotFoundError
 from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
@@ -314,7 +315,7 @@ def _prepare_batch(
     _legacy_gemini_fixture: bool = False,
 ) -> BatchRunStatusV1:
     """Allow targeted partitions only for developer-staged preparation."""
-    with _errors(), preparation_progress(progress) as report:
+    with _errors(), preparation_progress(progress) as report, ExitStack() as scope:
         spec = _checked_spec(spec_or_path)
         from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
 
@@ -423,8 +424,14 @@ def _prepare_batch(
         else:
             require_mock_batch(spec)
         root = discover_store(store, spec)
+        managed = directory_uses_authority(root)
+        if managed and spec.provider in ("gemini", "vertex"):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Managed Gemini and Vertex Batch preparation is unavailable",
+            )
         identifier = run_id or uuid.uuid4().hex
-        if (root / "registry.sqlite3").exists():
+        if not managed and (root / "registry.sqlite3").exists():
             with ReadOnlyRepository(root) as repository:
                 require_storage(repository)
                 _require_new_run(
@@ -469,8 +476,10 @@ def _prepare_batch(
             _gemini_expanded_result_file=gemini_expanded_result_file,
             _gemini_stream_result_file=gemini_stream_result_file,
             _batch_phase=(lambda stage: report(stage, None)) if report else None,
+            _managed_scope=scope if managed else None,
         ):
             pass
+        scope.close()
         status = get_batch_status(identifier, store=root)
         if report is not None:
             report("prepared", status)
@@ -482,9 +491,13 @@ def get_batch_status(
 ) -> BatchRunStatusV1:
     """Read status and its verified manifest seal from one local snapshot."""
     with _errors():
-        identifier, root = resolve_run_for_inspection(
-            run_id, store, allow_v12_posix_read=True
-        )
+        selected = discover_store(store)
+        if directory_uses_authority(selected):
+            identifier, root = str(run_id), selected
+        else:
+            identifier, root = resolve_run_for_inspection(
+                run_id, store, allow_v12_posix_read=True
+            )
     return _batch_status(
         identifier,
         root,
@@ -963,13 +976,13 @@ def _batch_status(
 ) -> BatchRunStatusV1:
     with (
         _errors(identifier, root),
-        ReadOnlyRepository(
-            root, preserve_files=preserve_files, allow_wal_appends=preserve_files
-        ) as repository,
+        status_repository(root, preserve=preserve_files) as repository,
     ):
-        repository.connection.execute("BEGIN")
+        managed = repository.managed_authority
+        if not managed:
+            repository.connection.execute("BEGIN")
         try:
-            if not allow_v12_posix_read:
+            if not allow_v12_posix_read and not managed:
                 _preflight_v12_write(repository, identifier)
             manifest = _load_manifest(
                 repository,
@@ -1144,7 +1157,8 @@ def _batch_status(
                     "Original job offset requires a nonnegative study Batch offset"
                 )
         finally:
-            repository.connection.execute("ROLLBACK")
+            if not managed:
+                repository.connection.execute("ROLLBACK")
         directory = repository.run_directory(identifier)
         return BatchRunStatusV1(
             collection=collection,
@@ -1172,8 +1186,8 @@ def _batch_status(
             artifacts={
                 "store": str(root),
                 "run_directory": str(directory),
-                "registry": str(root / "registry.sqlite3"),
-                "manifest": str(directory / "manifest.json"),
+                "registry": None if managed else str(root / "registry.sqlite3"),
+                "manifest": None if managed else str(directory / "manifest.json"),
             },
         )
 
@@ -1247,6 +1261,11 @@ async def _control(
     )
     waiting = action == "wait"
     with _errors():
+        if directory_uses_authority(discover_store(store)):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Managed remote Batch controls require the qualified provider controller",
+            )
         if gemini_vertex_seal is not None:
             _require_sha256(gemini_vertex_seal, "Vertex Gemini manifest")
             if (
@@ -3581,6 +3600,19 @@ def cancel_batch(
 def stop_batch(
     run_id: str | Path, *, store: str | Path | None = None
 ) -> BatchRunStatusV1:
+    selected = discover_store(store)
+    if directory_uses_authority(selected):
+        from judgmentllm.persistence.authority_execution import managed_executor
+
+        identifier = str(run_id)
+        _batch_status(identifier, selected)
+        with (
+            _errors(identifier, selected),
+            managed_executor(selected, identifier) as executor,
+            executor.repository() as repository,
+        ):
+            record_stop(repository, identifier, executor.owner.token, remote=False)
+        return _batch_status(identifier, selected)
     with _errors():
         identifier, root = resolve_run_for_inspection(run_id, store)
     with _errors(identifier, root), ReadOnlyRepository(root) as inspection:

@@ -16,9 +16,16 @@ from judgmentllm.execution.native_batch import (
     invoke_managed_batch_operation,
 )
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.native_batch import (
+    get_batch_status,
+    prepare_batch,
+    stop_batch,
+    submit_batch,
+)
 from judgmentllm.openai_batch_transport import batch_context as openai_context
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_execution import managed_executor
+from judgmentllm.persistence.authority_repository import authority_repository
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.preparation import prepare_managed_batch_run, prepare_run
 from judgmentllm.preparation.batch import iter_verified_batch_shards
@@ -29,6 +36,36 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from scripts.anthropic_batch_fixture import write_case
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_public_managed_batch_preparation_and_local_stop(
+    private_directory: Path, provider: Literal["openai", "anthropic"]
+) -> None:
+    inputs = private_directory / "inputs"
+    inputs.mkdir()
+    spec = (
+        specification(inputs, capture="minimal")
+        if provider == "openai"
+        else load_run_spec(write_case(inputs, capture="minimal", count=2))
+    )
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    run_id = "public-batch"
+    prepared = prepare_batch(spec, store=catalog.root, run_id=run_id)
+    assert prepared.source_manifest_sha256 is not None
+    assert (
+        prepared.artifacts["registry"] is None
+        and prepared.artifacts["manifest"] is None
+    )
+    assert get_batch_status(run_id, store=catalog.root) == prepared
+    with pytest.raises(LifecycleError, match="qualified provider controller"):
+        submit_batch(run_id, store=catalog.root)
+    stopped = stop_batch(run_id, store=catalog.root)
+    assert stopped.run_status == "cancelled"
+    assert stopped.source_manifest_sha256 == prepared.source_manifest_sha256
+    with authority_repository(catalog, read_only=True) as repository:
+        assert tuple(repository.iter_submissions(run_id)) == ()
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])

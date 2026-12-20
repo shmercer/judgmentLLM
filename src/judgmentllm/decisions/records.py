@@ -27,6 +27,8 @@ from judgmentllm.persistence.models import SHA256
 from judgmentllm.persistence.sources import PairStructure
 from judgmentllm.planning import stable_id
 
+DECISIONS_RESPONSE_MAX_BYTES = 8 * 1024**2
+
 
 class DecisionsPreparationBindingV1(StrictModel):
     """Expected route and SHA-256 of the exact root configuration bytes."""

@@ -25,13 +25,14 @@ from test_typesafe_decisions import jev_envelope, jev_spec
 from typer.testing import CliRunner
 
 from judgmentllm.cli import app
-from judgmentllm.config import RunSpecV4
+from judgmentllm.config import BulkLimits, RunSpecV4
 from judgmentllm.execution import managed_decisions
 from judgmentllm.execution.managed_decisions import (
     claim_managed_decisions_work,
     forward_managed_decisions,
 )
 from judgmentllm.execution.session import ExecutionWork
+from judgmentllm.lifecycle import get_managed_storage, run_bulk_live
 from judgmentllm.persistence import authority
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import AuthorityNotReady, ManagedCatalog
@@ -40,6 +41,7 @@ from judgmentllm.persistence.authority_repository import (
     AuthorityRepository,
     authority_repository,
 )
+from judgmentllm.persistence.bulk import committed_reservations, event_high_water
 from judgmentllm.persistence.decisions_account import (
     OpenAIDecisionsAccountProofV1,
     read_account_proof,
@@ -113,11 +115,134 @@ def test_managed_preparation_identity_and_seal_through_public_commands(
     assert envelope["data"]["source_manifest_sha256"] == seal
     assert envelope["data"]["preparation_identity"] == identity
     assert envelope["artifacts"]["manifest"] is None
+    recovery = runner.invoke(app, ["runs", "resume", *args])
+    assert recovery.exit_code != 0 and "committed start" in recovery.stdout
     held = runner.invoke(app, ["runs", "start", *args, "--preparation-seal", seal])
     assert held.exit_code != 0
-    assert "outstanding work" in held.stdout
     with authority_repository(catalog, read_only=True) as repository:
         assert tuple(repository.iter_submissions(run_id)) == ()
+
+
+@pytest.mark.parametrize("mode", ["live", "bulk_live"])
+def test_public_managed_run_continues_only_untouched_scoring(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["live", "bulk_live"],
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    spec = spec_for(private_directory / "inputs", sources=3, capture="minimal")
+    spec = spec.model_copy(
+        update={"execution": spec.execution.model_copy(update={"mode": mode})}
+    )
+    config = private_directory / "run.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    run_id = "public-002"
+    forwarded: list[bytes] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        assert request.content not in forwarded
+        forwarded.append(request.content)
+        return httpx2.Response(200, json=envelope(json.loads(request.content)))
+
+    def adapter(*_args: object, **_kwargs: object) -> OpenAIDecisionsAdapter:
+        return OpenAIDecisionsAdapter(
+            spec.model, http_transport=httpx2.MockTransport(respond)
+        )
+
+    monkeypatch.setattr("judgmentllm.lifecycle._execution_adapter", adapter)
+    args = ["--run", run_id, "--store", str(catalog.root), "--json"]
+    runner = CliRunner()
+    with monkeypatch.context() as fail:
+
+        def lose_response(*_args: object, **_kwargs: object) -> None:
+            raise AuthorityNotReady(
+                "Injected checked admission failure after the SDK reply."
+            )
+
+        fail.setattr(managed_decisions, "retain_decisions_response", lose_response)
+        stopped = runner.invoke(app, ["run", "--config", str(config), *args])
+    assert stopped.exit_code != 0, stopped.stdout
+    assert len(forwarded) == 1
+    status = json.loads(runner.invoke(app, ["runs", "status", *args]).stdout)
+    assert status["data"]["unresolved_submissions"] == 1
+    assert status["data"]["results"] == 0
+
+    resumed = runner.invoke(app, ["runs", "resume", *args])
+    assert resumed.exit_code == 3, (resumed.stdout, resumed.stderr)
+    report = json.loads(resumed.stdout)
+    assert report["run_status"] == "partial"
+    assert report["data"]["unresolved_submissions"] == 1
+    assert report["data"]["results"] == 6
+    assert len(forwarded) == 3
+    monkeypatch.delenv("OPENAI_API_KEY")
+    checked = runner.invoke(app, ["runs", "resume", *args])
+    assert checked.exit_code == 3
+    assert len(forwarded) == 3
+    with authority_repository(catalog, read_only=True) as repository:
+        attempts = tuple(repository.iter_attempts(run_id))
+        assert len(attempts) == 3 and all(
+            record.attempt_number == 1 for record in attempts
+        )
+        submissions = tuple(repository.iter_submissions(run_id))
+        assert len(submissions) == 3
+        if mode == "bulk_live":
+            debits = tuple(
+                committed_reservations(
+                    repository,
+                    run_id,
+                    repository.get_manifest(run_id).artifact.sha256,
+                    spec.execution.bulk_limits,
+                    event_cut=event_high_water(repository, run_id),
+                )
+            )
+            assert {debit.receipt.submission_id for debit in debits} == {
+                submission.submission_id for submission in submissions
+            }
+
+
+def test_managed_bulk_reserves_two_concurrent_production_sdk_calls(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    spec = spec_for(private_directory / "inputs", sources=2)
+    spec = spec.model_copy(
+        update={
+            "execution": spec.execution.model_copy(
+                update={
+                    "mode": "bulk_live",
+                    "concurrency": 2,
+                    "bulk_limits": BulkLimits(requests_per_minute=2),
+                }
+            )
+        }
+    )
+    reached = asyncio.Event()
+    forwarded = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal forwarded
+        forwarded += 1
+        if forwarded == 2:
+            storage = get_managed_storage(store=catalog.root)
+            assert storage.reserved_bytes > 2 * 8 * 1024**2
+            reached.set()
+        await asyncio.wait_for(reached.wait(), timeout=10)
+        return httpx2.Response(200, json=envelope(json.loads(request.content)))
+
+    adapter = OpenAIDecisionsAdapter(
+        spec.model, concurrency=2, http_transport=httpx2.MockTransport(respond)
+    )
+
+    def make_adapter(*_args: object, **_kwargs: object) -> OpenAIDecisionsAdapter:
+        return adapter
+
+    monkeypatch.setattr("judgmentllm.lifecycle._execution_adapter", make_adapter)
+    result = run_bulk_live(spec, store=catalog.root, run_id="parallel")
+    assert result.run_status == "completed" and result.results == 6
+    assert forwarded == 2
+    assert get_managed_storage(store=catalog.root).reserved_bytes == 0
 
 
 @pytest.mark.parametrize(

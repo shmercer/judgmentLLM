@@ -9,6 +9,7 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic, sleep
 
 from judgmentllm.persistence.models import IntegrityError, OwnershipError
 from judgmentllm.persistence.namespace import require_local_apfs
@@ -172,24 +173,31 @@ def verified_descriptor(
 
 
 @contextmanager
-def catalog_lock(fd: int) -> Generator[None]:
+def catalog_lock(fd: int, *, wait_seconds: float = 0) -> Generator[None]:
     """Acquire the stable store-wide lock for a local checked transition."""
-    try:
-        if sys.platform == "win32":
-            import msvcrt
+    deadline = monotonic() + wait_seconds
+    while True:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
 
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in {errno.EAGAIN, errno.EACCES, errno.EDEADLK}:
+                raise
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise OwnershipError(
+                    "Managed store is busy. Retry the local operation."
+                ) from exc
+            sleep(min(0.01, remaining))
         else:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        if exc.errno in {errno.EAGAIN, errno.EACCES, errno.EDEADLK}:
-            raise OwnershipError(
-                "Managed store is busy. Retry the local operation."
-            ) from exc
-        raise
+            break
     pid = os.getpid()
     try:
         yield

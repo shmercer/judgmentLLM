@@ -184,9 +184,13 @@ it without the active catalog. An initialized managed catalog supports the
 offline Decisions preparation identity, seal and proof commands. Public
 `runs resume` can also derive final local status from a fully admitted
 Decisions run, using its original catalog and no provider credentials.
-Operations with outstanding work still require managed provider continuation.
-Public provider execution and retry remain integration gates, as do both R
-clients.
+Managed live and bulk-live OpenAI, TypeSafe and Gemini Decisions use the public
+run, sealed start and resume controls. Bulk-live verifies the sealed request quota
+and commits each debit alongside its storage reservation and scoring intent.
+The scheduler releases each catalog scope before
+contacting the provider. Continuation schedules untouched original attempts
+after a committed start and preserves ambiguous submissions for reconciliation.
+Production retry and both R clients remain integration gates.
 
 The internal TypeSafe and Gemini Decisions routes use the same atomic
 admission and the existing typed provider gates. The checked store can also
@@ -203,9 +207,10 @@ original accepted job. Verified member admission advances the respective
 source cursor in the same checked transaction as its retained evidence,
 normalized group and reported usage. Capacity remains reserved until both
 sources are exhausted and the exact membership is settled.
-Offline managed OpenAI and Anthropic Batch preparation use their existing
-scoped adapters and scientific indexes. Their production Batch execution
-controllers, along with Gemini and Vertex, still require full integration.
+Managed OpenAI and Anthropic `batch prepare`, local `batch status` and local
+stop use their existing scoped adapters and scientific indexes. Local stop
+records a checked scheduling stop and retains the original seal. Production
+remote Batch controls require the provider-specific managed controllers.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

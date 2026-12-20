@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
+from judgmentllm._bulk_dispatch import BulkDispatch, BulkQuotaDeferred, presenting
 from judgmentllm.config import RunSpecification, RunSpecV4
 from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
+from judgmentllm.decisions.records import (
+    DECISIONS_RESPONSE_MAX_BYTES,
+    GeminiDecisionsContextV1,
+    OpenAIDecisionsContextV1,
+    TypeSafeDecisionsContextV1,
+)
 from judgmentllm.decisions.transport import (
     DecisionsDependencyV1,
     PreparedDecisionsRequestV1,
@@ -33,13 +42,18 @@ from judgmentllm.execution.session import (
 )
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
-from judgmentllm.persistence.authority import ReservedEvidence
+from judgmentllm.persistence.authority import ManagedCatalog, ReservedEvidence
 from judgmentllm.persistence.authority_content import CONTENT_CHUNK_BYTES
 from judgmentllm.persistence.authority_execution import (
     ManagedExecutor,
     managed_executor,
 )
 from judgmentllm.persistence.authority_repository import AuthorityRepository
+from judgmentllm.persistence.bulk import (
+    BulkReservation,
+    committed_reservations,
+    event_high_water,
+)
 from judgmentllm.persistence.decisions_account import (
     OpenAIDecisionsAccountProofV1,
     recording_decisions_account,
@@ -64,6 +78,7 @@ from judgmentllm.persistence.models import (
     ArtifactIdentity,
     FailureEvidence,
     IntegrityError,
+    RunRecord,
     SubmissionRecord,
     utc_now,
 )
@@ -78,7 +93,11 @@ from judgmentllm.persistence.receipts import (
 )
 from judgmentllm.persistence.transport_receipts import read_transport_commitment
 from judgmentllm.planning import stable_id
-from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation import (
+    _load_manifest,  # pyright: ignore[reportPrivateUsage]
+    _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
+)
+from judgmentllm.preparation.decisions import DecisionsPreparedRun
 from judgmentllm.preparation.manifest import (
     ExecutableManifest,
     ExecutableRunManifestV8,
@@ -98,15 +117,28 @@ from judgmentllm.providers.protocol import (
     GeminiDecisionsRequestRejected,
     ProviderAcknowledgmentV2,
     ProviderInvocationCancelled,
+    SubmissionUncertain,
     TypeSafeRejectionCancelled,
     TypeSafeRequestRejected,
 )
 from judgmentllm.providers.typesafe_decisions import TypeSafeDecisionsAdapter
 from judgmentllm.providers.typesafe_decisions_response import matches_rounded_score
+from judgmentllm.transport import physical_identity
 
 _LiveDecisions = (
     OpenAIDecisionsAdapter | TypeSafeDecisionsAdapter | GeminiDecisionsAdapter
 )
+
+_UNTOUCHED = (
+    "SELECT a.attempt_id, r.scheduling_ordinal FROM attempts a "
+    "JOIN requests r ON r.run_id=a.run_id AND r.request_uid=a.request_uid "
+    "LEFT JOIN submissions s ON s.run_id=a.run_id AND s.attempt_id=a.attempt_id "
+    "WHERE a.run_id=? AND a.attempt_number=1 AND a.state IN ('prepared','claimed') "
+    "AND (s.state IS NULL OR s.state='prepared') "
+    "AND r.scheduling_ordinal>? ORDER BY r.scheduling_ordinal LIMIT ?"
+)
+
+_FREE_SPACE_FLOOR = 64 * 1024**2
 
 _RECEIPTS = {
     AcknowledgmentReceiptV2: DecisionsEvidenceReceiptV2,
@@ -124,10 +156,10 @@ def settle_managed_decisions(
     expected_manifest_sha256: str | None,
     preparation_seal: str | None,
     start_prepared: bool,
-) -> None:
-    """Finish an already admitted Decisions run using only its original catalog."""
+) -> tuple[ExecutableRunManifestV9, RunRecord] | None:
+    """Finish admitted work locally or identify original live work waiting to start."""
     with (
-        managed_executor(root, run_id) as executor,
+        managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as executor,
         executor.repository() as repository,
     ):
         run = repository.get_run(run_id)
@@ -182,6 +214,36 @@ def settle_managed_decisions(
             or summary.unresolved_submissions
             or summary.tasks != manifest.logical_task_count
         ):
+            if (
+                isinstance(manifest, ExecutableRunManifestV9)
+                and repository.connection.execute(
+                    _UNTOUCHED, (run_id, -1, 1)
+                ).fetchone()
+                is not None
+            ):
+                if run.state == "submitted" and not start_prepared:
+                    raise LifecycleError(
+                        "validation",
+                        "Managed Decisions scheduling has no committed start",
+                    )
+                if (
+                    manifest.bound_start_identity_sha256 is not None
+                    and not manifest.public_bound_rubric_start
+                    and preparation_seal is None
+                ):
+                    raise LifecycleError(
+                        "validation",
+                        "Use runs start with the original preparation seal",
+                    )
+                return manifest, run
+            if (
+                isinstance(manifest, ExecutableRunManifestV9)
+                and summary.unresolved_submissions
+            ):
+                if summary.state == "running":
+                    with repository.execution_transaction(run_id, executor.owner.token):
+                        repository.transition("run", run_id, run_id, "partial")
+                return None
             raise LifecycleError(
                 "unsupported_capability",
                 "Managed provider continuation is unavailable for outstanding work. "
@@ -197,12 +259,180 @@ def settle_managed_decisions(
                 if summary.state != "running":
                     repository.transition("run", run_id, run_id, "running")
                 repository.transition("run", run_id, run_id, target)
+    return None
+
+
+async def execute_managed_decisions(
+    root: Path,
+    run_id: str,
+    adapter: ProviderAdapter,
+    *,
+    expected_seal: str,
+    spec: RunSpecification | None,
+) -> None:
+    """Schedule only original never-dispatched live attempts under checked ownership."""
+    if not isinstance(adapter, _LiveDecisions):
+        raise IntegrityError(
+            "Managed live scheduling requires a production Decisions route."
+        )
+    with (
+        managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as executor,
+        ExitStack() as opened,
+    ):
+        with executor.repository() as repository:
+            run = repository.get_run(run_id)
+            if run.manifest_sha256 != expected_seal:
+                raise IntegrityError(
+                    "Managed Decisions run seal changed before scheduling."
+                )
+            if run.state == "cancelled":
+                return
+            prepared = opened.enter_context(
+                _reopen_prepared_run(
+                    repository,
+                    run_id,
+                    scope=None,
+                    spec=spec,
+                    capability_resolver=adapter.capabilities,
+                    owner_token=executor.owner.token,
+                )
+            )
+            if (
+                not isinstance(prepared, DecisionsPreparedRun)
+                or not isinstance(prepared.spec, RunSpecV4)
+                or not isinstance(prepared.manifest, ExecutableRunManifestV9)
+            ):
+                raise IntegrityError(
+                    "Managed Decisions execution differs from its sealed route."
+                )
+            execution_spec = prepared.spec
+            context = prepared.manifest.production_context
+            if isinstance(context, OpenAIDecisionsContextV1) and isinstance(
+                adapter, OpenAIDecisionsAdapter
+            ):
+                adapter.transport_context = context
+            elif isinstance(context, TypeSafeDecisionsContextV1) and isinstance(
+                adapter, TypeSafeDecisionsAdapter
+            ):
+                adapter.transport_context = context
+            elif isinstance(context, GeminiDecisionsContextV1) and isinstance(
+                adapter, GeminiDecisionsAdapter
+            ):
+                adapter.transport_context = context
+            else:
+                raise IntegrityError(
+                    "Managed Decisions adapter differs from its sealed route."
+                )
+            prepared.manifest.verify_bound_start_identity(
+                repository.root, run.created_at
+            )
+            adapter.validate(execution_spec)
+            adapter.validate_credentials()
+            bulk = None
+            if execution_spec.execution.mode == "bulk_live":
+                prior_debits = False
+                for _ in committed_reservations(
+                    repository,
+                    run_id,
+                    expected_seal,
+                    execution_spec.execution.bulk_limits,
+                    event_cut=event_high_water(repository, run_id),
+                ):
+                    prior_debits = True
+                bulk = BulkDispatch(
+                    executor.owner.token,
+                    execution_spec.execution.bulk_limits,
+                    prior_debits=prior_debits,
+                )
+            with repository.execution_transaction(run_id, executor.owner.token):
+                if run.state != "running":
+                    repository.transition("run", run_id, run_id, "running")
+
+        async def forward(work: ExecutionWork) -> None:
+            submission = claim_managed_decisions_work(
+                executor, adapter, execution_spec, work, preparation_seal=expected_seal
+            )
+            while True:
+                changed = bulk.changed if bulk is not None else None
+                try:
+                    await forward_managed_decisions(
+                        executor,
+                        adapter,
+                        execution_spec,
+                        work,
+                        submission,
+                        evidence_bytes=(16 if execution_spec.capture == "full" else 12)
+                        * DECISIONS_RESPONSE_MAX_BYTES
+                        + 8 * len(work.prepared.payload)
+                        + 128 * 1024 * (len(work.prepared.task_ids) + 1),
+                        admission_limit=2**63 - 1,
+                        free_space_floor=_FREE_SPACE_FLOOR,
+                        preparation_seal=expected_seal,
+                        bulk=bulk,
+                    )
+                except BulkQuotaDeferred as deferred:
+                    assert bulk is not None and changed is not None
+                    await bulk.wait(deferred.wait, changed)
+                except (TypeSafeRequestRejected, GeminiDecisionsRequestRejected):
+                    # The typed rejection and its normalized group already committed.
+                    return
+                except SubmissionUncertain:
+                    # Preserve the checked intent. Production adapters cannot
+                    # establish later acceptance by replaying this invocation.
+                    return
+                else:
+                    return
+
+        after = -1
+        while True:
+            with (
+                executor.repository(read_only=True) as repository,
+                prepared.use_managed_repository(repository),
+            ):
+                rows = repository.connection.execute(
+                    _UNTOUCHED, (run_id, after, execution_spec.execution.concurrency)
+                ).fetchall()
+                if not rows:
+                    break
+                work_page: list[ExecutionWork] = []
+                for row in rows:
+                    attempt = repository.get_attempt(run_id, row["attempt_id"])
+                    physical = physical_identity(
+                        run_id, attempt.request_uid, attempt.attempt_id
+                    )
+                    dependency = prepared.dependency_for_request(attempt.request_uid)
+                    wire = prepared.prepare_transport_attempt(dependency, physical)
+                    work_page.append(
+                        ExecutionWork(
+                            dependency,
+                            wire,
+                            attempt.attempt_id,
+                            physical.submission_id,
+                            physical.correlation_id,
+                        )
+                    )
+                after = rows[-1]["scheduling_ordinal"]
+            async with asyncio.TaskGroup() as group:
+                for work in work_page:
+                    group.create_task(forward(work))
+
+        with executor.repository() as repository:
+            summary = repository.summary(run_id)
+            state = (
+                "completed"
+                if summary.logical_completed_tasks
+                == prepared.manifest.logical_task_count
+                and not summary.unresolved_submissions
+                else "partial"
+            )
+            with repository.execution_transaction(run_id, executor.owner.token):
+                repository.transition("run", run_id, run_id, state)
 
 
 def cancel_managed_decisions(root: Path, run_id: str) -> None:
     """Stop an idle managed Decisions run under its original executor fence."""
     with (
-        managed_executor(root, run_id) as executor,
+        managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as executor,
         executor.repository() as repository,
     ):
         manifest = _load_manifest(repository, run_id, unsealed=False)
@@ -222,27 +452,24 @@ def _require_live_route(
     wire: PreparedDecisionsRequestV1,
     preparation_seal: str | None,
 ) -> None:
-    if (
-        not (
-            type(manifest) is ExecutableRunManifestV8
-            and type(wire) is PreparedDecisionsRequestV1
-            and isinstance(adapter, MockDecisionsAdapter)
-            and manifest.service_identity == adapter.transport_context.service_identity
-            or type(manifest) is ExecutableRunManifestV9
-            and type(wire) is PreparedDecisionsRequestV2
-            and isinstance(adapter, OpenAIDecisionsAdapter)
-            and manifest.production_context == adapter.transport_context
-            or type(manifest) is ExecutableRunManifestV10
-            and type(wire) is PreparedDecisionsRequestV3
-            and isinstance(adapter, TypeSafeDecisionsAdapter)
-            and manifest.production_context == adapter.transport_context
-            or type(manifest) is ExecutableRunManifestV11
-            and type(wire) is PreparedDecisionsRequestV4
-            and isinstance(adapter, GeminiDecisionsAdapter)
-            and manifest.production_context == adapter.transport_context
-        )
-        or manifest.execution.mode != "live"
-    ):
+    if not (
+        type(manifest) is ExecutableRunManifestV8
+        and type(wire) is PreparedDecisionsRequestV1
+        and isinstance(adapter, MockDecisionsAdapter)
+        and manifest.service_identity == adapter.transport_context.service_identity
+        or type(manifest) is ExecutableRunManifestV9
+        and type(wire) is PreparedDecisionsRequestV2
+        and isinstance(adapter, OpenAIDecisionsAdapter)
+        and manifest.production_context == adapter.transport_context
+        or type(manifest) is ExecutableRunManifestV10
+        and type(wire) is PreparedDecisionsRequestV3
+        and isinstance(adapter, TypeSafeDecisionsAdapter)
+        and manifest.production_context == adapter.transport_context
+        or type(manifest) is ExecutableRunManifestV11
+        and type(wire) is PreparedDecisionsRequestV4
+        and isinstance(adapter, GeminiDecisionsAdapter)
+        and manifest.production_context == adapter.transport_context
+    ) or wire.bulk_live != (manifest.execution.mode == "bulk_live"):
         raise IntegrityError(
             "Managed Decisions work requires its supported live route."
         )
@@ -380,6 +607,7 @@ async def forward_managed_decisions(
     free_space_floor: int,
     fault: Fault | None = None,
     preparation_seal: str | None = None,
+    bulk: BulkDispatch | None = None,
 ) -> None:
     """Forward a route-admitted live Decisions request after its checked intent."""
     wire = work.prepared
@@ -387,6 +615,8 @@ async def forward_managed_decisions(
         raise IntegrityError(
             "Managed Decisions dispatch requires its original sealed transport."
         )
+    if wire.bulk_live != (bulk is not None):
+        raise IntegrityError("Managed Decisions dispatch differs from its sealed mode.")
     physical = wire.transport_commitment.identity
     if (
         physical.run_id,
@@ -421,8 +651,24 @@ async def forward_managed_decisions(
             )
     if isinstance(adapter, _LiveDecisions):
         adapter.validate_credentials()
+    reservation = None
+    if bulk is not None:
+        if bulk.owner_token != executor.owner.token or bulk.tpm is not None:
+            raise IntegrityError("Managed Decisions bulk quota is incompatible.")
+        bulk.require_capacity(0)
+        reservation = BulkReservation(
+            run_id=run_id,
+            request_uid=wire.request_uid,
+            attempt_id=work.attempt_id,
+            submission_id=work.submission_id,
+            manifest_sha256=manifest_sha256,
+            payload_sha256=wire.payload_sha256,
+            limits=spec.execution.bulk_limits,
+            method="request_v1",
+        )
     permit = executor.commit_scoring_intent(
         submission,
+        reservation,
         evidence_bytes=evidence_bytes,
         admission_limit=admission_limit,
         free_space_floor=free_space_floor,
@@ -468,7 +714,9 @@ async def forward_managed_decisions(
             )
         return accepted
 
-    if isinstance(adapter, OpenAIDecisionsAdapter):
+    async def submit_checked() -> ProviderAcknowledgmentV2:
+        if not isinstance(adapter, OpenAIDecisionsAdapter):
+            return await submit()
 
         async def bind(
             proof: OpenAIDecisionsAccountProofV1,
@@ -488,9 +736,15 @@ async def forward_managed_decisions(
             return proof
 
         with recording_decisions_account(manifest_sha256, bind):
-            accepted = await submit()
-    else:
-        accepted = await submit()
+            return await submit()
+
+    bulk_scope = (
+        presenting(bulk.committed(reservation))
+        if bulk is not None and reservation is not None
+        else nullcontext()
+    )
+    with bulk_scope:
+        accepted = await submit_checked()
     if fault is not None:
         fault("after_submit", wire.request_uid)
     if isinstance(adapter, _LiveDecisions):

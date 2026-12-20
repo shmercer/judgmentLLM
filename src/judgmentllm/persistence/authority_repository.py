@@ -34,6 +34,7 @@ from judgmentllm.persistence.authority_content import (
     copy_verified,
     require_sealed_object,
 )
+from judgmentllm.persistence.bulk import BulkReservation, publish_reservation
 from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV2,
     EvidenceReceipt,
@@ -105,6 +106,7 @@ class AuthorityRepository(Repository):
         evidence_bytes: int,
         admission_limit: int,
         free_space_floor: int,
+        bulk_reservation: BulkReservation | None = None,
     ) -> None:
         """Reserve and persist before the live owner may cross its send boundary.
 
@@ -136,6 +138,24 @@ class AuthorityRepository(Repository):
                 free_space_floor=free_space_floor,
                 recovery_ownership=True,
             )
+            if bulk_reservation is not None:
+                attempt = self.get_attempt(current.run_id, current.attempt_id)
+                if (
+                    bulk_reservation.run_id != current.run_id
+                    or bulk_reservation.request_uid != attempt.request_uid
+                    or bulk_reservation.attempt_id != current.attempt_id
+                    or bulk_reservation.submission_id != current.submission_id
+                    or bulk_reservation.payload_sha256 != current.payload_sha256
+                    or bulk_reservation.manifest_sha256
+                    != self.get_manifest(current.run_id).artifact.sha256
+                ):
+                    raise IntegrityError(
+                        "Managed bulk debit differs from the scoring intent."
+                    )
+                artifact = publish_reservation(
+                    self.receipt_store(current.run_id), bulk_reservation
+                )
+                self._register_artifact(current.run_id, artifact)
             self.transition("attempt", current.run_id, current.attempt_id, "submitting")
             self.transition(
                 "submission", current.run_id, current.submission_id, "submitting"

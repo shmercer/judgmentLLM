@@ -29,6 +29,7 @@ from judgmentllm.persistence.authority_repository import (
     AuthorityRepository,
     authority_repository,
 )
+from judgmentllm.persistence.bulk import BulkReservation
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
     OwnerInfo,
@@ -133,6 +134,8 @@ class ManagedExecutor:
     def commit_scoring_intent(
         self,
         prepared: SubmissionRecord,
+        bulk_reservation: BulkReservation | None = None,
+        /,
         *,
         evidence_bytes: int,
         admission_limit: int,
@@ -149,6 +152,7 @@ class ManagedExecutor:
                 evidence_bytes=evidence_bytes,
                 admission_limit=admission_limit,
                 free_space_floor=free_space_floor,
+                bulk_reservation=bulk_reservation,
             )
         self.require_live()
         return _DispatchPermit(self, prepared.submission_id)

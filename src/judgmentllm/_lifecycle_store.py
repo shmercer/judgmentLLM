@@ -71,7 +71,7 @@ def require_store(store: Path) -> None:
 def status_repository(root: Path, *, preserve: bool = False) -> Generator[Repository]:
     """Select the reader used for a short, credential-free status query."""
     if directory_uses_authority(root):
-        with ManagedCatalog(root).snapshot_session() as scoped:
+        with ManagedCatalog(root, wait_for_scope=True).snapshot_session() as scoped:
             yield AuthorityRepository(scoped)
     else:
         with ReadOnlyRepository(

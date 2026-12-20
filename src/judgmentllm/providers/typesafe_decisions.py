@@ -19,6 +19,7 @@ from judgmentllm._auth import _resolve_credentials  # pyright: ignore[reportPriv
 from judgmentllm._bulk_dispatch import scoring_forward
 from judgmentllm.config import RunSpecification, RunSpecV4, validate_run_spec
 from judgmentllm.decisions.records import (
+    DECISIONS_RESPONSE_MAX_BYTES,
     TYPESAFE_MODEL,
     TYPESAFE_ORIGIN,
     TYPESAFE_ROUTE,
@@ -58,7 +59,6 @@ from judgmentllm.providers.typesafe_decisions_response import (
     verify_replay,
 )
 
-_RESPONSE_LIMIT = 8_388_608
 _REJECTIONS = (400, 401, 413, 415, 422, 429)
 
 
@@ -283,7 +283,7 @@ class TypeSafeDecisionsAdapter:
                             raise SubmissionUncertain(invoked=True)
                         # HTTPX's response iterators await closing before reporting EOF.
                         async for chunk in stream:
-                            if len(body) + len(chunk) > _RESPONSE_LIMIT:
+                            if len(body) + len(chunk) > DECISIONS_RESPONSE_MAX_BYTES:
                                 raise SubmissionUncertain(invoked=True)
                             body.extend(chunk)
                         raw = bytes(body)
@@ -397,7 +397,7 @@ class TypeSafeDecisionsAdapter:
 
         replay, safe, usage = analyze(raw, wire)
         permitted = raw if safe else canonical_bytes(replay)
-        if len(permitted) > _RESPONSE_LIMIT:
+        if len(permitted) > DECISIONS_RESPONSE_MAX_BYTES:
             raise SubmissionUncertain(invoked=True)
         response = ProviderResponse(
             observation_key=observation_key(wire),
