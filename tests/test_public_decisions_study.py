@@ -38,6 +38,7 @@ from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.planning import prepare_pairs
 from judgmentllm.preparation import open_prepared_run
+from judgmentllm.preparation.decisions import DecisionsPreparedRun
 from judgmentllm.providers.decisions_mock import (
     DecisionsScenarioV1,
     MockDecisionsAdapter,
@@ -630,8 +631,9 @@ def test_bound_synthetic_comparison_admits_only_original_attempts(
                 store=store,
                 owner_token=token,
                 capability_resolver=adapter.capabilities,
-                transport_context=adapter.transport_context,
             ) as prepared:
+                assert isinstance(prepared, DecisionsPreparedRun)
+                assert prepared.context() == adapter.transport_context
                 with pytest.raises(LifecycleError, match="original continuation only"):
                     prepare_subset_retry(
                         prepared,
