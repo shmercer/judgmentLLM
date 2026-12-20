@@ -1959,6 +1959,13 @@ async def invoke_managed_batch_operation(
     fault: Fault | None = None,
 ) -> BatchOperationReceiptV1 | None:
     """Forward a route-admitted operation using its checked, one-use authority."""
+    from judgmentllm.providers.batch_mock import MockBatchAdapter
+
+    if not isinstance(adapter, MockBatchAdapter):
+        raise LifecycleError(
+            "unsupported_capability",
+            "Managed production Batch operations require their qualified provider controller.",
+        )
     if intent.service_id != adapter.identity or (
         payload.identity != body
         if isinstance(payload, (BatchUpload, BatchCreateBody))

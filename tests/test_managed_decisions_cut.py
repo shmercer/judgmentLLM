@@ -190,6 +190,16 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
         before_revision = freeze_decisions_cut(
             catalog, run_id, max_companion_bytes=1024**2
         )
+        assert before_revision.result_rows == 3
+        with monkeypatch.context() as fail:
+            fail.setattr(ArtifactStore, "publish_reference", fail_write)
+            with pytest.raises(LifecycleError, match=before_revision.selection.cut_id):
+                publish_decisions_results(
+                    run_id,
+                    store=catalog.root,
+                    snapshot=True,
+                    destination=root / "failed-populated-output",
+                )
         with owner.repository() as repository:
             revised_usage = receipt.usage.model_copy(update={"input_tokens": 37})
             revision = UsageRevision(
@@ -259,6 +269,38 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
     assert later.results.sha256 == bytes_digest(expected_path.read_bytes())
     assert later.result_rows == len(results) == 3
     assert before_revision.results == later.results
+    old_destination = root / "recovered-populated"
+    populated = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "from judgmentllm.cli import app; app()",
+            "results",
+            "publish-decisions",
+            "--run",
+            run_id,
+            "--store",
+            str(catalog.root),
+            "--cut-id",
+            before_revision.selection.cut_id,
+            "--destination",
+            str(old_destination),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    populated_envelope = ControlEnvelope.model_validate_json(populated.stdout)
+    populated_artifacts = ArtifactStore(old_destination, create=False)
+    assert (
+        populated_artifacts.read(before_revision.results) == expected_path.read_bytes()
+    )
+    assert populated_envelope.data["coverage"] == before_revision.coverage.model_dump(
+        mode="json"
+    )
     _, original_usage_bundle = materialize_decisions_cut(
         catalog,
         run_id,
