@@ -7,6 +7,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import BinaryIO, Literal, cast
 
 from judgmentllm.config import (
@@ -99,7 +100,14 @@ class SourceBuilder:
         self.capture = capture
         self.owner_token = owner_token
         self.stack = stack
-        self.store = ArtifactStore(repository.run_directory(run_id))
+        directory = (
+            stack.enter_context(
+                TemporaryDirectory(prefix=".prepare-", dir=repository.root)
+            )
+            if repository.managed_authority
+            else repository.run_directory(run_id)
+        )
+        self.store = ArtifactStore(directory)
         self.sources: list[_Frozen] = []
         self.initial_root: tuple[FileSignature, str] | None = None
         self.discovered: dict[str, tuple[FileSignature, str]] = {}
@@ -457,7 +465,13 @@ class SourceBuilder:
         for frozen in self.sources:
             source = frozen.commitment
             if frozen.stage is not None:
-                identity = frozen.stage.publish()
+                if self.repository.managed_authority:
+                    with frozen.stage.verify().open("rb") as stream:
+                        identity = self.repository.retain_prepared_content(
+                            self.run_id, frozen.stage.identity, stream
+                        )
+                else:
+                    identity = frozen.stage.publish()
                 self.repository.register_artifact(self.run_id, identity)
                 self.repository.update_source_snapshot(
                     self.run_id,

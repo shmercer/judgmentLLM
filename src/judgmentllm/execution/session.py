@@ -86,6 +86,7 @@ from judgmentllm.persistence.receipts import (
     GeminiDecisionsRejectionEvidenceV1,
     ResponseReceipt,
     TypeSafeRejectionEvidenceV1,
+    apply_acknowledgment,
     publish_acknowledgment,
     read_acknowledgment,
     read_receipt,
@@ -1069,23 +1070,7 @@ class ExecutionSession:
         )
         publish_acknowledgment(self.prepared.store, receipt)
         self.checkpoint("after_acknowledgment_receipt", work.prepared.request_uid)
-        with self.transaction():
-            submission = self.repository.get_submission(self.run_id, work.submission_id)
-            if submission.state in {"submitting", "uncertain"}:
-                self.repository.transition(
-                    "submission",
-                    self.run_id,
-                    work.submission_id,
-                    "acknowledged",
-                    remote_id=acknowledgment.remote_id,
-                )
-            elif submission.remote_id != acknowledgment.remote_id:
-                raise IntegrityError("accepted remote identity conflicts")
-            attempt = self.repository.get_attempt(self.run_id, work.attempt_id)
-            if attempt.state in {"submitting", "uncertain"}:
-                self.repository.transition(
-                    "attempt", self.run_id, work.attempt_id, "acknowledged"
-                )
+        apply_acknowledgment(self.repository, receipt, owner_token=self.token)
         self.checkpoint("after_acknowledgment", work.prepared.request_uid)
 
     def cancelled_invocation(

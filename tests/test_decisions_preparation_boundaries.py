@@ -677,7 +677,7 @@ def test_native_reconstruction_checks_content_and_request_start_without_repackin
         receipt = prepared.transport_for_attempt(attempt.attempt_id)
         wire = prepared.prepare_transport_attempt(dependency, receipt.identity)
         target = bytes_digest(next(iter(wire.content_artifacts().values())))
-        original = prepared.repository.get_artifact
+        original = prepared.repository.get_registered_artifact
 
         def altered(run_id: str, digest: str) -> ArtifactIdentity:
             artifact = original(run_id, digest)
@@ -687,7 +687,7 @@ def test_native_reconstruction_checks_content_and_request_start_without_repackin
                 else artifact
             )
 
-        monkeypatch.setattr(prepared.repository, "get_artifact", altered)
+        monkeypatch.setattr(prepared.repository, "get_registered_artifact", altered)
         with pytest.raises(PreparationError, match="content artifact changed"):
             prepared.prepare_transport_attempt(dependency, receipt.identity)
 

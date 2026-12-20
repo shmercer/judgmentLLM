@@ -1361,10 +1361,15 @@ def _restore_context(
     read_only: bool = False,
     artifacts: ArtifactStore | None = None,
 ) -> tuple[RunSpecification, str | None]:
-    store = artifacts or ArtifactStore(
-        repository.run_directory(manifest.run_id),
-        create=not read_only and not isinstance(manifest, ExecutableRunManifestV15),
-        bounded_reads=read_only,
+    store = (
+        repository.receipt_store(manifest.run_id)
+        if repository.managed_authority
+        else artifacts
+        or ArtifactStore(
+            repository.run_directory(manifest.run_id),
+            create=not read_only and not isinstance(manifest, ExecutableRunManifestV15),
+            bounded_reads=read_only,
+        )
     )
     if manifest.capture == "full":
         frozen = (
@@ -1683,6 +1688,10 @@ def _reopen_prepared_run(
                 "pass capabilities or a current capability resolver, not both"
             )
         unsealed = run.manifest_sha256 is None
+        if repository.managed_authority and (unsealed or use_frozen_snapshot):
+            raise PreparationError(
+                "managed reopen requires a sealed run and its originals"
+            )
         with ExitStack() as stack:
             if gemini_owner_token is not None:
                 repository.require_owner(run_id, gemini_owner_token)
@@ -1710,8 +1719,13 @@ def _reopen_prepared_run(
             ):
                 raise PreparationError("Gemini Batch seal scope changed during reopen")
             _verify_metadata(repository, manifest)
-            artifacts = checked_artifacts or ArtifactStore(
-                repository.run_directory(run_id), create=not gemini_batch
+            artifacts = (
+                repository.receipt_store(run_id)
+                if repository.managed_authority
+                else checked_artifacts
+                or ArtifactStore(
+                    repository.run_directory(run_id), create=not gemini_batch
+                )
             )
             historical_wire = None
             if unsealed and any(

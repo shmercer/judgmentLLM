@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
 import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -17,6 +18,11 @@ from judgmentllm.persistence._authority_io import (
     sync_file,
     verified_descriptor,
     verify_trusted_directory,
+)
+from judgmentllm.persistence.authority import (
+    AuthorityBackpressure,
+    AuthorityNotReady,
+    ManagedCatalog,
 )
 from judgmentllm.persistence.authority_repository import (
     AuthorityRepository,
@@ -41,22 +47,23 @@ def _require_lock(path: Path, descriptor: int, generation: FileIdentity) -> None
         raise OwnershipError("Managed run requires its original executor lock.")
 
 
-class DispatchPermit:
+class _DispatchPermit:
     """One live crossing of the committed provider scoring boundary."""
 
     def __init__(self, lease: ManagedExecutor, submission_id: str) -> None:
         self._lease = lease
         self._submission_id = submission_id
         self._spent = False
+        self._lock = threading.Lock()
 
     def consume(self, submission_id: str) -> None:
-        if self._spent or submission_id != self._submission_id:
-            raise OwnershipError(
-                "Managed send permit is spent or differs from the work."
-            )
-        # Even an unsuccessful boundary crossing consumes this object. A
-        # recovered intent can never manufacture or retry a dispatch permit.
-        self._spent = True
+        with self._lock:
+            if self._spent or submission_id != self._submission_id:
+                raise OwnershipError(
+                    "Managed send permit is spent or differs from the work."
+                )
+            # A failed crossing also consumes the original capability.
+            self._spent = True
         self._lease.require_live()
 
 
@@ -71,6 +78,7 @@ class ManagedExecutor:
         path: Path,
         descriptor: int,
         generation: FileIdentity,
+        binding: bytes,
     ) -> None:
         self.root = root
         self.run_id = run_id
@@ -78,18 +86,24 @@ class ManagedExecutor:
         self._path = path
         self._descriptor = descriptor
         self._generation = generation
+        self._binding = binding
         self._active = True
 
     def require_live(self) -> None:
         if not self._active or self.owner.pid != os.getpid():
             raise OwnershipError("Managed execution ownership was lost.")
         _require_lock(self._path, self._descriptor, self._generation)
+        ManagedCatalog(self.root).require_original_generation(self._binding)
 
     @contextmanager
     def repository(self, *, read_only: bool = False) -> Generator[AuthorityRepository]:
         """Borrow the checked registry for a bounded local step."""
         self.require_live()
         with authority_repository(self.root, read_only=read_only) as repository:
+            if repository.original_generation != self._binding:
+                raise AuthorityNotReady(
+                    "Managed execution requires the original store."
+                )
             repository.require_owner(self.run_id, self.owner.token)
             yield repository
 
@@ -100,7 +114,7 @@ class ManagedExecutor:
         evidence_bytes: int,
         admission_limit: int,
         free_space_floor: int,
-    ) -> DispatchPermit:
+    ) -> _DispatchPermit:
         """Issue a live permit only after reserving capacity and checking commit."""
         if prepared.run_id != self.run_id:
             raise OwnershipError("Managed scoring intent belongs to another run.")
@@ -113,13 +127,22 @@ class ManagedExecutor:
                 free_space_floor=free_space_floor,
             )
         self.require_live()
-        return DispatchPermit(self, prepared.submission_id)
+        return _DispatchPermit(self, prepared.submission_id)
 
     def close(self) -> None:
-        self.require_live()
-        self._active = False
-        with authority_repository(self.root) as repository:
-            repository.clear_owner(self.run_id, self.owner.token)
+        if not self._active:
+            return
+        try:
+            self.require_live()
+        finally:
+            self._active = False
+        try:
+            with authority_repository(self.root) as repository:
+                repository.clear_owner(self.run_id, self.owner.token)
+        except AuthorityBackpressure:
+            # Owner metadata is diagnostic once the physical lock releases.
+            # Preserve the journal headroom for accepted evidence.
+            pass
 
 
 @contextmanager
@@ -188,7 +211,10 @@ def managed_executor(
                         (run_id, *map(str, generation)),
                     )
                 repository.set_owner(run_id, owner)
-        executor = ManagedExecutor(root, run_id, owner, path, descriptor, generation)
+            binding = repository.original_generation
+        executor = ManagedExecutor(
+            root, run_id, owner, path, descriptor, generation, binding
+        )
         try:
             yield executor
         finally:

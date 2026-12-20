@@ -12,10 +12,16 @@ class ReceiptReader(Protocol):
     def verify(self, identity: ArtifactIdentity) -> object: ...
 
 
+class RetainedContentReader(ReceiptReader, Protocol):
+    def read(
+        self, identity: ArtifactIdentity, *, max_bytes: int | None = None
+    ) -> bytes: ...
+
+
 PublicationT = TypeVar("PublicationT", covariant=True)
 
 
-class ReceiptWriter(ReceiptReader, Protocol[PublicationT]):
+class ReceiptWriter(RetainedContentReader, Protocol[PublicationT]):
     def put(
         self, data: bytes, media_type: str = "application/octet-stream"
     ) -> ArtifactIdentity: ...

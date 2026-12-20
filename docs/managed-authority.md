@@ -73,13 +73,18 @@ backup or export must have its own read contract independent of activation.
 
 ## Integration and acceptance
 
-The internal catalog, content and scoped repository APIs are the starting
-implementation. Registered Decisions seal preflight, bounded account and
-invocation facts, usage receipts, and selected Batch facts share the managed
-read and write primitives. Public preparation, execution, retry, handoff
-publication and original-run recovery still require integration before any
-route can use the managed store. Neither R client should manage, repair or
-open the active SQLite database.
+The internal Decisions preparation path uses the existing index, transport,
+capture and original-input checks. Full-capture sources are verified through
+bounded catalog streams. Minimal-capture sources keep the original-input
+requirement. A managed bound preparation commits the original catalog
+generation using a distinct identity domain. The historical binding digest
+continues to use its existing objects and encoding.
+
+Registered Decisions seal preflight, bounded account and invocation facts,
+usage receipts, and selected Batch facts share the managed read and write
+primitives. Public preparation, execution, retry, handoff publication and
+original-run recovery remain integration gates. The R clients depend on the
+versioned CLI and verified exports.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

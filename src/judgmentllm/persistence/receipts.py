@@ -8,7 +8,7 @@ binding it to an accepted submission in the registry.
 
 from __future__ import annotations
 
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import Field, field_validator, model_validator
 
@@ -19,6 +19,7 @@ from judgmentllm.persistence.models import (
     ArtifactIdentity,
     ArtifactIntegrityError,
     ExecutionModel,
+    IntegrityError,
     ObservationRecord,
     SubmissionRecord,
 )
@@ -27,6 +28,9 @@ from judgmentllm.persistence.receipt_store import (
     ReceiptReader,
     ReceiptWriter,
 )
+
+if TYPE_CHECKING:
+    from judgmentllm.persistence.repository import Repository
 
 
 class ResponseReceipt(ExecutionModel):
@@ -291,6 +295,30 @@ class GeminiDecisionsRejectionEvidenceV1(DecisionsRejectionEvidence):
 
 def _acknowledgment_path(submission_id: str) -> str:
     return f"acknowledgments/{bytes_digest(submission_id.encode('utf-8'))}.json"
+
+
+def apply_acknowledgment(
+    repository: Repository, receipt: AcknowledgmentReceipt, *, owner_token: str
+) -> None:
+    """Bind an independently validated provider acknowledgment under ownership."""
+    with repository.execution_transaction(receipt.run_id, owner_token):
+        submission = repository.get_submission(receipt.run_id, receipt.submission_id)
+        receipt.verify_submission(submission)
+        if submission.state in {"submitting", "uncertain"}:
+            repository.transition(
+                "submission",
+                receipt.run_id,
+                receipt.submission_id,
+                "acknowledged",
+                remote_id=receipt.remote_id,
+            )
+        elif submission.remote_id != receipt.remote_id:
+            raise IntegrityError("accepted remote identity conflicts")
+        attempt = repository.get_attempt(receipt.run_id, receipt.attempt_id)
+        if attempt.state in {"submitting", "uncertain"}:
+            repository.transition(
+                "attempt", receipt.run_id, receipt.attempt_id, "acknowledged"
+            )
 
 
 def publish_acknowledgment(

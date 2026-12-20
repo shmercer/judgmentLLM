@@ -6,8 +6,8 @@ import csv
 import hashlib
 import io
 import json
-from collections.abc import Iterator
-from contextlib import ExitStack
+from collections.abc import Generator, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import BinaryIO, cast
 
@@ -70,6 +70,7 @@ from judgmentllm.persistence.presentations import (
     iter_presentations,
     verify_members,
 )
+from judgmentllm.persistence.receipt_store import ReceiptWriter, RetainedContentReader
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.persistence.transport_receipts import (
     publish_transport_commitment,
@@ -215,7 +216,7 @@ def iter_sealed_presentations(
 
 
 def read_decisions_attempt_commitment(
-    repository: Repository, store: ArtifactStore, attempt: AttemptRecord
+    repository: Repository, store: RetainedContentReader, attempt: AttemptRecord
 ) -> DecisionsCommitmentV1:
     receipt = read_transport_commitment(store, attempt.attempt_id)
     if not isinstance(receipt, DecisionsCommitmentV1):
@@ -236,7 +237,9 @@ def read_decisions_attempt_commitment(
 
 
 def iter_initial_decisions_commitments(
-    repository: Repository, manifest: ExecutableRunManifestV8, store: ArtifactStore
+    repository: Repository,
+    manifest: ExecutableRunManifestV8,
+    store: RetainedContentReader,
 ) -> Iterator[DecisionsCommitmentV1]:
     """Verify the complete initial transport index on exhaustion, in sealed order."""
     run_id = manifest.run_id
@@ -334,21 +337,51 @@ def index_presentations(builder: SourceBuilder, spec: RunSpecV4) -> None:
 
 def publish_decisions_request(
     repository: Repository,
-    store: ArtifactStore,
+    store: ReceiptWriter[object],
     wire: PreparedDecisionsRequestV1,
     capture: str,
 ) -> tuple[ArtifactIdentity, ...]:
-    artifacts = tuple(
-        store.put(content, "text/plain" if name == "prompt" else "application/json")
-        if capture == "full"
-        else store.hash_only(
-            bytes_digest(content),
-            len(content),
-            "text/plain" if name == "prompt" else "application/json",
-        )
-        for name, content in wire.content_artifacts().items()
+    run_id = wire.transport_commitment.identity.run_id
+    artifacts: list[ArtifactIdentity] = []
+    for name, content in wire.content_artifacts().items():
+        media = "text/plain" if name == "prompt" else "application/json"
+        if capture != "full":
+            artifact = ArtifactStore.hash_only(
+                bytes_digest(content), len(content), media
+            )
+        else:
+            artifact = _retain_preparation_bytes(
+                repository, store, run_id, content, media
+            )
+        artifacts.append(artifact)
+    if repository.managed_authority:
+        with repository.transaction():
+            receipt = publish_transport_commitment(store, wire.transport_commitment)
+    else:
+        receipt = publish_transport_commitment(store, wire.transport_commitment)
+    return (*artifacts, receipt)
+
+
+def _retain_preparation_bytes(
+    repository: Repository,
+    store: ReceiptWriter[object],
+    run_id: str,
+    data: bytes,
+    media: str = "application/octet-stream",
+) -> ArtifactIdentity:
+    if not repository.managed_authority:
+        return store.put(data, media)
+    digest = bytes_digest(data)
+    return repository.retain_prepared_content(
+        run_id,
+        ArtifactIdentity(
+            sha256=digest,
+            byte_length=len(data),
+            media_type=media,
+            relative_path=f"objects/{digest[:2]}/{digest}",
+        ),
+        io.BytesIO(data),
     )
-    return (*artifacts, publish_transport_commitment(store, wire.transport_commitment))
 
 
 def assessment_commitments(
@@ -466,18 +499,23 @@ class DecisionsPreparedRun(PreparedRun):
         self._source_guard()
         index = get_presentation(self.repository, self.manifest.run_id, identifier)
         source = self._by_id[index.source_id]
-        path = (
-            self.store.root / source.snapshot.relative_path
-            if source.snapshot and source.snapshot.relative_path
-            else Path(source.original_location)
-        )
-        with path.open("rb") as stream:
-            if source.snapshot is not None:
-                self.store.verify(source.snapshot)
-            else:
-                require_signature(path, source.generation, stream)
+        if source.snapshot is not None and self.repository.managed_authority:
+            stream = self._managed_source_stream(source)
             stream.seek(index.byte_offset)
             raw = stream.read(index.byte_length)
+        else:
+            path = (
+                self.store.root / source.snapshot.relative_path
+                if source.snapshot and source.snapshot.relative_path
+                else Path(source.original_location)
+            )
+            with path.open("rb") as stream:
+                if source.snapshot is not None:
+                    self.store.verify(source.snapshot)
+                else:
+                    require_signature(path, source.generation, stream)
+                stream.seek(index.byte_offset)
+                raw = stream.read(index.byte_length)
         if len(raw) != index.byte_length:
             raise PreparationError("presentation locator is truncated")
         if source.format == "csv":
@@ -586,7 +624,9 @@ class DecisionsPreparedRun(PreparedRun):
 
     def transport_for_attempt(self, attempt_id: str) -> DecisionsCommitmentV1:
         attempt = self.repository.get_attempt(self.manifest.run_id, attempt_id)
-        return read_decisions_attempt_commitment(self.repository, self.store, attempt)
+        return read_decisions_attempt_commitment(
+            self.repository, self.retained_content, attempt
+        )
 
     def prepare_transport_attempt(
         self,
@@ -638,12 +678,12 @@ class DecisionsPreparedRun(PreparedRun):
             ):
                 raise PreparationError("Decisions frozen request changed")
             for content in wire.content_artifacts().values():
-                artifact = self.repository.get_artifact(
+                artifact = self.repository.get_registered_artifact(
                     self.manifest.run_id, bytes_digest(content)
                 )
                 if artifact.byte_length != len(content) or (
                     artifact.relative_path is not None
-                    and self.store.read(artifact) != content
+                    and self.retained_content.read(artifact) != content
                 ):
                     raise PreparationError("Decisions content artifact changed")
         elif expected_parent is None or parent is None:
@@ -655,7 +695,7 @@ class DecisionsPreparedRun(PreparedRun):
     def verify_transport_index(self) -> None:
         assert isinstance(self.manifest, ExecutableRunManifestV8)
         for _ in iter_initial_decisions_commitments(
-            self.repository, self.manifest, self.store
+            self.repository, self.manifest, self.retained_content
         ):
             pass
 
@@ -674,6 +714,7 @@ def prepare_decisions_run(
     bound_start: bool = False,
     preparation_identity: str | None = None,
     expected_binding: DecisionsPreparationBindingV1 | None = None,
+    _managed_scope: ExitStack | None = None,
 ) -> DecisionsPreparedRun:
     from judgmentllm.preparation import (
         _checkpoint,  # pyright: ignore[reportPrivateUsage]
@@ -696,10 +737,12 @@ def prepare_decisions_run(
         require_preparation_identity(
             Path(store).resolve(), run_id, preparation_identity
         )
-    if expected_binding is None:
+    if expected_binding is None and _managed_scope is None:
         _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
     # Direct preparation historically initialized the registry before validation.
-    repository = None if bound_start else Repository(store)
+    repository = (
+        None if bound_start or _managed_scope is not None else Repository(store)
+    )
     prepared: DecisionsPreparedRun | None = None
     try:
         origin = (
@@ -745,7 +788,8 @@ def prepare_decisions_run(
         if expected_binding is not None:
             if route != (expected_binding.provider, expected_binding.endpoint):
                 raise PreparationBindingMismatch("provider or endpoint differs")
-            _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
+            if _managed_scope is None:
+                _preflight_prepare_destination(store, run_id, only_gemini_batch=True)
         if bound_start:
             single = spec.execution.request_grouping.mode == "single"
             gemini = route == GEMINI_DECISIONS_ROUTE
@@ -830,17 +874,21 @@ def prepare_decisions_run(
                     "Production Decisions context differs from configuration"
                 )
             context = current_context
-        if repository is None:
+        if repository is None and _managed_scope is None:
             repository = Repository(store)
-        repository.require_decisions_storage()
-        try:
-            repository.get_run(run_id)
-        except NotFoundError:
-            pass
-        else:
-            raise PreparationError("run already exists; reopen original preparation")
+        if repository is not None:
+            repository.require_decisions_storage()
+            try:
+                repository.get_run(run_id)
+            except NotFoundError:
+                pass
+            else:
+                raise PreparationError(
+                    "run already exists; reopen original preparation"
+                )
+        root = Path(store).absolute() if repository is None else repository.root
         if bound_start and spec.task_kind == "rubric" and preparation_identity is None:
-            preparation_identity = new_preparation_identity(repository.root, run_id)
+            preparation_identity = new_preparation_identity(root, run_id)
         context = (
             context
             or MockDecisionsAdapter(
@@ -857,15 +905,28 @@ def prepare_decisions_run(
             capture=spec.capture,
         )
         bound_identity = (
-            bound_start_identity_digest(repository.root, run.created_at)
-            if bound_start
-            else None
+            bound_start_identity_digest(root, run.created_at) if bound_start else None
         )
         if preparation_identity is not None:
-            require_preparation_identity(repository.root, run_id, preparation_identity)
-        repository.create_run(run, decisions_version=4)
-        with ExecutorOwnership(repository, run_id) as owner, ExitStack() as stack:
-            assert owner.owner is not None
+            require_preparation_identity(root, run_id, preparation_identity)
+        with ExitStack() as stack:
+            if _managed_scope is None:
+                assert repository is not None
+                repository.create_run(run, decisions_version=4)
+                owner = stack.enter_context(ExecutorOwnership(repository, run_id))
+                assert owner.owner is not None
+                token = owner.owner.token
+            else:
+                from judgmentllm.persistence.authority_execution import managed_executor
+                from judgmentllm.persistence.authority_repository import (
+                    authority_repository,
+                )
+
+                with authority_repository(root) as catalog:
+                    catalog.create_run(run, decisions_version=4)
+                executor = _managed_scope.enter_context(managed_executor(root, run_id))
+                repository = _managed_scope.enter_context(executor.repository())
+                token = executor.owner.token
             require_bound_start_identity(
                 repository.root, run.created_at, bound_identity
             )
@@ -877,7 +938,7 @@ def prepare_decisions_run(
                 repository,
                 run_id,
                 spec.capture,
-                owner.owner.token,
+                token,
                 stack,
                 checkpoint=_checkpoint,
                 memory_source=_memory_source,
@@ -914,11 +975,16 @@ def prepare_decisions_run(
             ):
                 render_question(spec, trait_id, template)
             sources = builder.finish()
+            artifacts_store = (
+                repository.receipt_store(run_id)
+                if repository.managed_authority
+                else builder.store
+            )
             raw = canonical_bytes(spec)
             specification = (
-                builder.store.put(raw)
+                _retain_preparation_bytes(repository, artifacts_store, run_id, raw)
                 if spec.capture == "full"
-                else builder.store.hash_only(bytes_digest(raw), len(raw))
+                else ArtifactStore.hash_only(bytes_digest(raw), len(raw))
             )
             repository.register_artifact(run_id, specification)
             traits, exemplars = assessment_commitments(spec)
@@ -1006,7 +1072,7 @@ def prepare_decisions_run(
                 )
                 wire = prepare_request(spec, dependency, identity, context)
                 artifacts = publish_decisions_request(
-                    repository, builder.store, wire, spec.capture
+                    repository, artifacts_store, wire, spec.capture
                 )
                 _checkpoint("after_transport_artifacts", uid)
                 request = RequestRecord(
@@ -1024,7 +1090,7 @@ def prepare_decisions_run(
                     payload_sha256=wire.payload_sha256,
                     membership_sha256=wire.transport_commitment.membership_sha256,
                 )
-                with repository.execution_transaction(run_id, owner.owner.token):
+                with repository.execution_transaction(run_id, token):
                     for artifact in artifacts:
                         repository._register_artifact(run_id, artifact)  # pyright: ignore[reportPrivateUsage]
                     for task in dependency.request.tasks:
@@ -1040,7 +1106,7 @@ def prepare_decisions_run(
                     repository.create_attempt(attempt, wire.task_ids)
                     repository.transition("request", run_id, uid, "prepared")
                     repository.advance_execution_checkpoint(
-                        run_id, digest.count + 1, owner_token=owner.owner.token
+                        run_id, digest.count + 1, owner_token=token
                     )
                 digest.add(
                     digest.count,
@@ -1069,9 +1135,16 @@ def prepare_decisions_run(
             prepared.manifest_sha256 = bytes_digest(canonical_bytes(manifest))
             prepared._sealed_manifest_sha256 = prepared.manifest_sha256  # pyright: ignore[reportPrivateUsage]
             prepared.verify_transport_index()
-            artifact = builder.store.put(canonical_bytes(manifest), "application/json")
+            artifact = _retain_preparation_bytes(
+                repository,
+                artifacts_store,
+                run_id,
+                canonical_bytes(manifest),
+                "application/json",
+            )
             repository.register_artifact(run_id, artifact)
-            builder.store.publish_manifest(artifact)
+            if not repository.managed_authority:
+                builder.store.publish_manifest(artifact)
             _checkpoint("manifest_published")
             for source in sources:
                 require_signature(Path(source.original_location), source.generation)
@@ -1095,3 +1168,32 @@ def prepare_decisions_run(
         if isinstance(error, ValueError):
             raise PreparationError(str(error)) from None
         raise
+
+
+@contextmanager
+def prepare_managed_decisions_run(
+    spec_or_path: RunSpecV4 | str | Path,
+    *,
+    store: str | Path,
+    run_id: str,
+    context: DecisionsContext | None = None,
+    bound_start: bool = False,
+    preparation_identity: str | None = None,
+    expected_binding: DecisionsPreparationBindingV1 | None = None,
+) -> Generator[DecisionsPreparedRun]:
+    """Prepare and verify one run inside the original managed catalog."""
+    with ExitStack() as scope:
+        prepared = prepare_decisions_run(
+            spec_or_path,
+            store=store,
+            run_id=run_id,
+            context=context,
+            bound_start=bound_start,
+            preparation_identity=preparation_identity,
+            expected_binding=expected_binding,
+            _managed_scope=scope,
+        )
+        try:
+            yield prepared
+        finally:
+            prepared.close()

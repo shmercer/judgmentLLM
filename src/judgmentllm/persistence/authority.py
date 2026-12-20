@@ -277,6 +277,15 @@ class ManagedCatalog:
                 "Managed run store is incomplete or missing required files."
             ) from exc
 
+    def require_original_generation(self, binding: bytes) -> None:
+        """Reject a change of store generation between checked local steps."""
+        if self._read_binding() != binding:
+            raise AuthorityNotReady("Managed execution requires the original store.")
+
+    def generation_digest(self) -> str:
+        """Identify the named store for binding records without granting execution."""
+        return _digest(self._read_binding())
+
     def bootstrap(self) -> None:
         """Create an explicitly selected fresh store and establish checked activation.
 
@@ -463,6 +472,12 @@ class ManagedSession:
     @property
     def root(self) -> Path:
         return self._catalog.root
+
+    @property
+    def binding(self) -> bytes:
+        """Encode the original catalog generation verified by this scope."""
+        self._require_active()
+        return self._binding
 
     @property
     def connection(self) -> sqlite3.Connection:

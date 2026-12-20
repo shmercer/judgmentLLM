@@ -15,6 +15,7 @@ import stat
 import tempfile
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
+from io import BytesIO
 from itertools import chain
 from pathlib import Path
 from typing import BinaryIO, Literal, TypeVar, cast
@@ -641,6 +642,24 @@ class Repository:
     ) -> bytes:
         return ArtifactStore(self.run_directory(run_id)).read(
             artifact, max_bytes=max_bytes
+        )
+
+    def open_retained_artifact(
+        self, run_id: str, artifact: ArtifactIdentity, *, max_bytes: int
+    ) -> BinaryIO:
+        return BytesIO(
+            self.read_retained_artifact(run_id, artifact, max_bytes=max_bytes)
+        )
+
+    def retain_prepared_content(
+        self, run_id: str, artifact: ArtifactIdentity, stream: BinaryIO
+    ) -> ArtifactIdentity:
+        """Retain a validated staging stream using its existing commitment."""
+        return ArtifactStore(self.run_directory(run_id)).put_stream(
+            iter(lambda: stream.read(256 * 1024), b""),
+            artifact.media_type,
+            expected_sha256=artifact.sha256,
+            expected_length=artifact.byte_length,
         )
 
     def bind_sealed_manifest(self, run_id: str, artifact: ArtifactIdentity) -> None:

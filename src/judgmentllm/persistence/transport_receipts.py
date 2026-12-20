@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from judgmentllm import decisions_types, gemini_types, vertex_types
-from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import ArtifactIdentity, ArtifactIntegrityError
+from judgmentllm.persistence.receipt_store import ReceiptReader, ReceiptWriter
 
 if TYPE_CHECKING:
     from judgmentllm.anthropic_transport import TransportCommitmentV3
@@ -29,7 +30,7 @@ def transport_reference(attempt_id: str) -> str:
 
 
 def publish_transport_commitment(
-    store: ArtifactStore,
+    store: ReceiptWriter[object],
     commitment: TransportCommitmentV1
     | TransportCommitmentV2
     | TransportCommitmentV3
@@ -54,7 +55,7 @@ def publish_transport_commitment(
 
 
 def read_transport_commitment(
-    store: ArtifactStore, attempt_id: str
+    store: ReceiptReader, attempt_id: str
 ) -> (
     TransportCommitmentV1
     | TransportCommitmentV2
@@ -66,10 +67,10 @@ def read_transport_commitment(
 ):
     """Read the original receipt; absence is never repaired by reconstruction."""
 
-    path = store.reference_path(transport_reference(attempt_id))
     try:
-        with open_regular_file(path, max_bytes=_MAX_RECEIPT_BYTES) as stream:
-            raw = stream.read(_MAX_RECEIPT_BYTES + 1)
+        raw = store.read_reference(
+            transport_reference(attempt_id), max_bytes=_MAX_RECEIPT_BYTES
+        )
     except FileNotFoundError:
         return None
     except OSError:

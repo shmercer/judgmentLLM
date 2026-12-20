@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import os
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
 from io import BytesIO
 from itertools import islice
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO, cast
 
-from judgmentllm.persistence.authority import ManagedCatalog, ReservedEvidence
+from judgmentllm.persistence.authority import (
+    ManagedCatalog,
+    ManagedSession,
+    ReservedEvidence,
+)
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import ArtifactIdentity, ArtifactIntegrityError
+
+if TYPE_CHECKING:
+    from typing_extensions import Buffer
 
 _CHUNK_BYTES = 256 * 1024
 _CHUNKS_PER_COMMIT = 8
@@ -72,8 +82,8 @@ def _verified_identity(identity: ArtifactIdentity) -> ArtifactIdentity:
 class ManagedContent:
     """Place approved retained bytes in the catalog before authority references them."""
 
-    def __init__(self, catalog: ManagedCatalog) -> None:
-        self._catalog = catalog
+    def __init__(self, scope: ManagedCatalog | ManagedSession) -> None:
+        self._scope = scope
 
     def put_stream(
         self,
@@ -163,7 +173,12 @@ class ManagedContent:
         operation: Callable[[sqlite3.Connection], object],
         evidence: ReservedEvidence | None,
     ) -> None:
-        with self._catalog.session() as session:
+        owned = (
+            self._scope.session()
+            if isinstance(self._scope, ManagedCatalog)
+            else nullcontext(self._scope)
+        )
+        with owned as session:
             if evidence is None:
                 with session.transaction() as database:
                     operation(database)
@@ -178,7 +193,12 @@ class ManagedContent:
         self, identity: ArtifactIdentity, destination: BinaryIO, *, max_bytes: int
     ) -> None:
         """Verify a bounded copy into a private destination before publication."""
-        with self._catalog.snapshot() as database:
+        snapshot = (
+            self._scope.snapshot()
+            if isinstance(self._scope, ManagedCatalog)
+            else nullcontext(self._scope.connection)
+        )
+        with snapshot as database:
             copy_verified(database, identity, destination, max_bytes=max_bytes)
 
     def read(self, identity: ArtifactIdentity, *, max_bytes: int) -> bytes:
@@ -264,7 +284,7 @@ def copy_verified(
     destination: BinaryIO | None,
     *,
     max_bytes: int,
-) -> None:
+) -> str:
     checked = _verified_identity(identity)
     if checked.byte_length > max_bytes:
         raise ArtifactIntegrityError("Managed content exceeds its byte limit.")
@@ -277,7 +297,11 @@ def copy_verified(
     )
     for ordinal, row in enumerate(cursor):
         index, part = row
-        if index != ordinal or type(part) is not bytes:
+        if (
+            index != ordinal
+            or type(part) is not bytes
+            or len(part) != min(_CHUNK_BYTES, checked.byte_length - length)
+        ):
             raise ArtifactIntegrityError("Managed content chunk sequence changed.")
         length += len(part)
         if length > checked.byte_length:
@@ -289,6 +313,66 @@ def copy_verified(
             raise OSError("Managed content destination performed a short write.")
     if length != checked.byte_length or digest.hexdigest() != checked.sha256:
         raise ArtifactIntegrityError("Managed content failed verification.")
+    return stage
+
+
+class _ChunkReader(io.RawIOBase):
+    """Seek over one verified immutable object with at most one cached chunk."""
+
+    def __init__(self, database: sqlite3.Connection, stage: str, length: int) -> None:
+        self._database = database
+        self._stage = stage
+        self._length = length
+        self._position = 0
+        self._ordinal: int = -1
+        self._chunk = b""
+        super().__init__()
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._position
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        origins = {
+            os.SEEK_SET: 0,
+            os.SEEK_CUR: self._position,
+            os.SEEK_END: self._length,
+        }
+        if whence not in origins or (position := origins[whence] + offset) < 0:
+            raise ValueError("Invalid managed content offset.")
+        self._position = position
+        return self._position
+
+    def readinto(self, buffer: Buffer) -> int:
+        output = memoryview(buffer).cast("B")
+        if self._position >= self._length or not output:
+            return 0
+        ordinal, offset = divmod(self._position, _CHUNK_BYTES)
+        if ordinal != self._ordinal:
+            row = self._database.execute(
+                "SELECT body FROM authority_content_chunks WHERE stage_id=? AND ordinal=?",
+                (self._stage, ordinal),
+            ).fetchone()
+            if (
+                row is None
+                or type(row[0]) is not bytes
+                or len(row[0])
+                != min(_CHUNK_BYTES, self._length - ordinal * _CHUNK_BYTES)
+            ):
+                raise ArtifactIntegrityError(
+                    "Verified managed content chunk is unavailable."
+                )
+            self._chunk = row[0]
+            self._ordinal = ordinal
+        count = min(len(output), len(self._chunk) - offset)
+        output[:count] = self._chunk[offset : offset + count]
+        self._position += count
+        return count
 
 
 def bind_reference(
@@ -399,6 +483,16 @@ class ManagedReceiptStore:
             max_bytes=identity.byte_length if max_bytes is None else max_bytes,
         )
         return output.getvalue()
+
+    def open_verified(self, identity: ArtifactIdentity, *, max_bytes: int) -> BinaryIO:
+        """Open a buffered immutable stream within the owning checked scope."""
+        stage = copy_verified(self._database, identity, None, max_bytes=max_bytes)
+        return cast(
+            BinaryIO,
+            io.BufferedReader(
+                _ChunkReader(self._database, stage, identity.byte_length)
+            ),
+        )
 
     def verify(self, identity: ArtifactIdentity) -> None:
         if identity.relative_path is not None:

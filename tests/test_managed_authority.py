@@ -50,6 +50,21 @@ def managed_parent() -> Iterator[Path]:
         yield Path(root)
 
 
+def test_runtime_rejection_cannot_initialize_managed_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "untouched"
+    require_authority_runtime.cache_clear()
+    try:
+        with monkeypatch.context() as wrong_runtime:
+            wrong_runtime.setattr(sqlite3, "sqlite_version", "0.0.0")
+            with pytest.raises(AuthorityRuntimeError, match="qualified"):
+                ManagedCatalog(root).bootstrap()
+    finally:
+        require_authority_runtime.cache_clear()
+    assert not root.exists()
+
+
 def test_managed_scope_rejects_raw_writes_and_wrong_schema(
     managed_parent: Path,
 ) -> None:
@@ -258,27 +273,41 @@ def test_managed_bytes_are_bounded_sealed_and_reopenable(
         ManagedContent(ManagedCatalog(store.root)).read(identity, max_bytes=len(exact))
         == exact
     )
+    from judgmentllm.persistence.authority_repository import authority_repository
+
+    with authority_repository(store.root, read_only=True) as repository:
+        with repository.open_retained_artifact(
+            "run", identity, max_bytes=len(exact)
+        ) as stream:
+            stream.seek(256 * 1024 - 2)
+            assert stream.read(6) == b"aaaaat"
+            stream.seek(-4, 2)
+            assert stream.read() == b"tail"
+            stream.seek(0)
+            assert stream.read(3) == b"aaa"
     assert not (store.root / "objects").exists()
 
 
 def test_provider_modules_cannot_open_managed_catalogs() -> None:
     source = Path(__file__).parents[1] / "src" / "judgmentllm"
     established_mock_ledgers = {"batch_mock.py", "ledger.py"}
+    forbidden = ("persistence.authority", "persistence._authority_io")
     for path in (source / "providers").rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                assert node.module not in {
-                    "judgmentllm.persistence.authority",
-                    "judgmentllm.persistence.authority_runtime",
-                    "judgmentllm.persistence.authority_content",
-                }, path
                 if node.module == "sqlite3":
                     assert path.name in established_mock_ledgers, path
-            if isinstance(node, ast.Import) and any(
-                alias.name == "sqlite3" for alias in node.names
-            ):
-                assert path.name in established_mock_ledgers, path
+                prefix = f"{node.module}." if node.module else ""
+                names = (prefix + alias.name for alias in node.names)
+                assert all(
+                    not any(part in name for part in forbidden) for name in names
+                ), path
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not any(part in alias.name for part in forbidden), path
+                    if alias.name == "sqlite3" or alias.name.startswith("sqlite3."):
+                        assert path.name in established_mock_ledgers, path
 
 
 def test_pinned_reader_blocks_new_work_but_preserves_reserved_evidence(
@@ -459,6 +488,13 @@ def test_only_checked_live_intent_can_issue_one_permit(
 
     from judgmentllm.persistence.authority_execution import managed_executor
     from judgmentllm.persistence.authority_repository import authority_repository
+    from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+    from judgmentllm.persistence.receipts import (
+        AcknowledgmentReceipt,
+        apply_acknowledgment,
+        publish_acknowledgment,
+        read_acknowledgment,
+    )
 
     catalog = ManagedCatalog(managed_parent / "active")
     catalog.bootstrap()
@@ -506,6 +542,38 @@ def test_only_checked_live_intent_can_issue_one_permit(
         for submission in (current, prepared):
             with pytest.raises(IntegrityError, match="differs"):
                 successor.commit_scoring_intent(submission, **capacity)
+        if barrier_fails:
+            return
+        # An independently established acceptance can be recovered without
+        # receiving another send permit or adding another physical attempt.
+        identity = AcknowledgmentReceipt(
+            run_id="r",
+            attempt_id="a",
+            submission_id="s",
+            correlation_id=current.correlation_id,
+            payload_sha256=current.payload_sha256,
+            remote_id="synthetic-remote",
+            observation_key="synthetic-observation",
+        )
+        with successor.repository() as repository:
+
+            def accept() -> None:
+                publish_acknowledgment(repository.receipt_store("r"), identity)
+                apply_acknowledgment(
+                    repository, identity, owner_token=successor.owner.token
+                )
+
+            fact = authority.ReservedEvidence(
+                "r", "s", bytes_digest(canonical_bytes(identity)), 64 * 1024
+            )
+            assert repository.record_reserved_fact(fact, successor.owner.token, accept)
+            assert not repository.record_reserved_fact(
+                fact, successor.owner.token, lambda: pytest.fail("Repeated acceptance")
+            )
+    with authority_repository(catalog.root, read_only=True) as repository:
+        assert read_acknowledgment(repository.receipt_store("r"), "s") == identity
+        assert repository.get_submission("r", "s").state == "acknowledged"
+        assert len(list(repository.iter_attempts("r"))) == 1
 
 
 def test_managed_executor_cannot_follow_a_replaced_lock(managed_parent: Path) -> None:
@@ -526,36 +594,63 @@ def test_managed_executor_cannot_follow_a_replaced_lock(managed_parent: Path) ->
             pytest.fail("A replacement executor lock acquired authority")
 
 
+@pytest.mark.parametrize("case", ["rubric_full", "rubric_minimal", "pairwise_full"])
 def test_decisions_preflight_uses_the_managed_seal(
-    managed_parent: Path, tmp_path: Path
+    managed_parent: Path, tmp_path: Path, case: str
 ) -> None:
+    from test_decisions_contracts import pair_spec
     from test_decisions_lifecycle import native_spec
 
     from judgmentllm.persistence.authority_repository import authority_repository
-    from judgmentllm.persistence.hashing import canonical_bytes
-    from judgmentllm.persistence.models import ManifestReference
-    from judgmentllm.preparation import preflight_run_write, prepare_run
+    from judgmentllm.preparation import (
+        _reopen_prepared_run,  # pyright: ignore[reportPrivateUsage]
+        preflight_run_write,
+        prepare_run,
+    )
+    from judgmentllm.preparation.decisions import (
+        DecisionsPreparedRun,
+        prepare_managed_decisions_run,
+    )
 
-    spec = native_spec(tmp_path)
-    with prepare_run(spec, store=tmp_path / "legacy-fixture", run_id="r") as fixture:
-        manifest = fixture.manifest
-        run = fixture.repository.get_run("r")
+    spec = (
+        pair_spec(tmp_path)
+        if case.startswith("pairwise")
+        else native_spec(
+            tmp_path, capture="minimal" if case.endswith("minimal") else "full"
+        )
+    )
     catalog = ManagedCatalog(managed_parent / "active")
     catalog.bootstrap()
-    with authority_repository(catalog.root) as repository, repository.transaction():
-        repository.create_run(
-            run.model_copy(update={"state": "created", "manifest_sha256": None}),
-            decisions_version=4,
+    with prepare_run(spec, store=tmp_path / "legacy-fixture", run_id="r") as fixture:
+        assert isinstance(fixture, DecisionsPreparedRun)
+        attempts = tuple(fixture.repository.iter_attempts("r"))
+        commitments = tuple(
+            fixture.transport_for_attempt(a.attempt_id) for a in attempts
         )
-        store = repository.receipt_store("r")
+        expected = fixture.get_response("000")
+        dependencies = tuple(fixture.iter_request_dependencies())
+        seal = fixture.manifest_sha256
+        context = fixture.context()
+    with prepare_managed_decisions_run(
+        spec, store=catalog.root, run_id="r", context=context
+    ) as prepared:
+        artifact = prepared.repository.get_manifest("r").artifact
+        assert artifact.sha256 == seal
+        assert prepared.get_response("000") == expected
         assert (
-            store.put(canonical_bytes(spec), manifest.specification.media_type)
-            == manifest.specification
+            tuple(prepared.transport_for_attempt(a.attempt_id) for a in attempts)
+            == commitments
         )
-        artifact = store.put(canonical_bytes(manifest), "application/json")
-        repository.seal_run(
-            "r", ManifestReference(artifact=artifact), decisions_spec=spec
-        )
+        assert not (prepared.repository.run_directory("r") / "objects").exists()
+        if spec.capture == "minimal":
+            assert all(s.snapshot is None for s in prepared.manifest.sources)
+            assert (
+                prepared.repository.connection.execute(
+                    "SELECT 1 FROM authority_content_chunks WHERE instr(body,?)>0",
+                    (b"Synthetic source 0.",),
+                ).fetchone()
+                is None
+            )
     with authority_repository(catalog.root, read_only=True) as repository:
         assert not (repository.run_directory("r") / "manifest.json").exists()
         preflight_run_write(repository, "r", decisions_manifest_max_bytes=4 * 1024**2)
@@ -563,3 +658,56 @@ def test_decisions_preflight_uses_the_managed_seal(
             preflight_run_write(
                 repository, "r", decisions_manifest_max_bytes=artifact.byte_length - 1
             )
+        with _reopen_prepared_run(repository, "r", scope=None, spec=spec) as reopened:
+            assert isinstance(reopened, DecisionsPreparedRun)
+            assert reopened.manifest_sha256 == artifact.sha256
+            assert reopened.get_response("000") == expected
+            assert tuple(reopened.iter_request_dependencies()) == dependencies
+            assert (
+                tuple(reopened.transport_for_attempt(a.attempt_id) for a in attempts)
+                == commitments
+            )
+    spec.input.path.write_text('{"item_id":"000","text":"changed"}\n')
+    with authority_repository(catalog.root, read_only=True) as repository:
+        from judgmentllm.preparation import PreparationError
+
+        with pytest.raises(PreparationError, match="original sources changed"):
+            _reopen_prepared_run(repository, "r", scope=None, spec=spec)
+
+
+def test_managed_bound_preparation_uses_its_original_catalog(
+    managed_parent: Path, tmp_path: Path
+) -> None:
+    from test_decisions_lifecycle import native_spec
+
+    from judgmentllm.persistence.authority_repository import authority_repository
+    from judgmentllm.preparation import preflight_run_write
+    from judgmentllm.preparation.decisions import prepare_managed_decisions_run
+    from judgmentllm.preparation.store_identity import new_preparation_identity
+
+    spec = native_spec(tmp_path)
+    configuration = tmp_path / "run.json"
+    configuration.write_text(spec.model_dump_json(exclude_unset=True), encoding="utf-8")
+    catalog = ManagedCatalog(managed_parent / "active")
+    catalog.bootstrap()
+    binding = new_preparation_identity(catalog.root, "bound")
+    with prepare_managed_decisions_run(
+        configuration,
+        store=catalog.root,
+        run_id="bound",
+        bound_start=True,
+        preparation_identity=binding,
+    ) as prepared:
+        assert (
+            prepared.repository.get_manifest("bound").artifact.sha256
+            == prepared.manifest_sha256
+        )
+    with authority_repository(catalog.root, read_only=True) as repository:
+        preflight_run_write(
+            repository, "bound", decisions_manifest_max_bytes=4 * 1024**2
+        )
+    moved = managed_parent / "moved"
+    catalog.root.rename(moved)
+    with pytest.raises(AuthorityNotReady, match="original store"):
+        with authority_repository(moved, read_only=True):
+            pytest.fail("The bound preparation was opened in a different store")

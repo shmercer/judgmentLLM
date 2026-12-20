@@ -6,6 +6,7 @@ import sqlite3
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO
 
 from judgmentllm.persistence.authority import (
     ManagedCatalog,
@@ -14,6 +15,7 @@ from judgmentllm.persistence.authority import (
 )
 from judgmentllm.persistence.authority_capacity import reserve_evidence_capacity
 from judgmentllm.persistence.authority_content import (
+    ManagedContent,
     ManagedReceiptStore,
     bind_reference,
     copy_verified,
@@ -128,6 +130,10 @@ class AuthorityRepository(Repository):
     def managed_authority(self) -> bool:
         return True
 
+    @property
+    def original_generation(self) -> bytes:
+        return self._session.binding
+
     def receipt_store(self, run_id: str) -> ManagedReceiptStore:
         self.get_run(run_id)
         return ManagedReceiptStore(self.connection, run_id)
@@ -156,6 +162,45 @@ class AuthorityRepository(Repository):
         self, run_id: str, artifact: ArtifactIdentity, *, max_bytes: int | None = None
     ) -> bytes:
         return self.receipt_store(run_id).read(artifact, max_bytes=max_bytes)
+
+    def open_retained_artifact(
+        self, run_id: str, artifact: ArtifactIdentity, *, max_bytes: int
+    ) -> BinaryIO:
+        return self.receipt_store(run_id).open_verified(artifact, max_bytes=max_bytes)
+
+    def retain_prepared_content(
+        self, run_id: str, artifact: ArtifactIdentity, stream: BinaryIO
+    ) -> ArtifactIdentity:
+        if self.get_run(run_id).state != "created":
+            raise IntegrityError(
+                "Content staging requires an unsealed managed preparation."
+            )
+        if artifact.byte_length <= 256 * 1024:
+            data = stream.read(artifact.byte_length + 1)
+            if len(data) != artifact.byte_length:
+                raise IntegrityError(
+                    "Prepared bytes differ from their committed length."
+                )
+            with self.transaction():
+                if (
+                    self.receipt_store(run_id).put(data, artifact.media_type)
+                    != artifact
+                ):
+                    raise IntegrityError(
+                        "Prepared bytes differ from their committed identity."
+                    )
+            return artifact
+        if self._depth:
+            raise IntegrityError(
+                "Large preparation content requires bounded write scopes."
+            )
+        return ManagedContent(self._session).put_stream(
+            iter(lambda: stream.read(256 * 1024), b""),
+            artifact.media_type,
+            max_bytes=artifact.byte_length,
+            expected_sha256=artifact.sha256,
+            expected_length=artifact.byte_length,
+        )
 
     def bind_sealed_manifest(self, run_id: str, artifact: ArtifactIdentity) -> None:
         bind_reference(self.connection, run_id, "manifest.json", artifact)
