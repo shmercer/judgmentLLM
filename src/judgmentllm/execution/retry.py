@@ -28,6 +28,7 @@ from judgmentllm.persistence.models import (
     IntegrityError,
     RetryAuthorization,
     RetryAuthorizationError,
+    RunRecord,
     SubmissionRecord,
 )
 from judgmentllm.persistence.ownership import ExecutorOwnership
@@ -36,11 +37,13 @@ from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
     PreparedRun,
     RequestDependency,
+    _load_manifest,  # pyright: ignore[reportPrivateUsage]
     open_prepared_run,
     preflight_run_write,  # pyright: ignore[reportPrivateUsage]
 )
 from judgmentllm.preparation.manifest import (
     ExecutableManifest,
+    ExecutableRunManifestV8,
     ExecutableRunManifestV9,
 )
 from judgmentllm.prompts import RenderedPrompt, RenderedPromptV2
@@ -153,6 +156,36 @@ def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
         raise LifecycleError(
             "retry_account_unverified",
             f"The original {provider} Decisions account cannot be verified for explicit retry.",
+        )
+
+
+def allows_additional_attempts(manifest: ExecutableManifest) -> bool:
+    """Check whether the verified preparation permits attempts beyond the originals."""
+    return not (
+        type(manifest) is ExecutableRunManifestV8
+        and manifest.task_kind == "pairwise"
+        and manifest.requires_bound_seal
+    )
+
+
+def run_allows_additional_attempts(repository: Repository, run: RunRecord) -> bool:
+    """Resolve the sealed capability for callers without an open preparation."""
+    if run.manifest_sha256 is None or (run.task_kind, run.provider, run.endpoint) != (
+        "pairwise",
+        "mock",
+        "synthetic",
+    ):
+        return True
+    return allows_additional_attempts(
+        _load_manifest(repository, run.run_id, unsealed=False)
+    )
+
+
+def require_additional_attempts(allowed: bool) -> None:
+    if not allowed:
+        raise LifecycleError(
+            "unsupported_capability",
+            "Bound synthetic Decisions comparisons support original continuation only.",
         )
 
 
@@ -286,8 +319,8 @@ def authorize_automatic_retry(
 
     The executor calls this only when its adapter supplies typed transient
     nonacceptance evidence. Durable definitive failure evidence is independently
-    checked here. SQL-only authorization may compose with the failure/result
-    transaction; later preparation performs all rendering and artifact I/O.
+    checked here. Authorization may compose with the failure/result
+    transaction. Rendering and creation of retry artifacts happen later.
     """
     policy = RetryPolicy.model_validate_json(canonical_bytes(policy))
     run_id = prior_attempt.run_id
@@ -308,7 +341,12 @@ def authorize_automatic_retry(
             raise IntegrityError(
                 "automatic retry lacks definitive nonacceptance evidence"
             )
-        if current.attempt_number >= policy.max_attempts:
+        if (
+            current.attempt_number >= policy.max_attempts
+            or not run_allows_additional_attempts(
+                repository, repository.get_run(run_id)
+            )
+        ):
             return None
         selected = repository.attempt_task_ids(run_id, current.attempt_id)
         for task_id in selected:
@@ -384,6 +422,7 @@ def prepare_subset_retry(
     performed. The operation ID resumes its original attempt even after later
     results have arrived.
     """
+    require_additional_attempts(allows_additional_attempts(prepared_run.manifest))
     policy = RetryPolicy.model_validate_json(canonical_bytes(policy))
     run_id = prepared_run.manifest.run_id
     repository = prepared_run.repository

@@ -14,9 +14,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_decisions_contracts import pair_spec
 from test_decisions_lifecycle import native_spec
 
 from judgmentllm.decisions import handoff
+from judgmentllm.execution.retry import (
+    authorize_automatic_retry,
+    authorize_subset_retry,
+    automatic_retry_id,
+    prepare_subset_retry,
+)
 from judgmentllm.lifecycle import (
     LifecycleError,
     get_run,
@@ -26,7 +33,12 @@ from judgmentllm.lifecycle import (
     run_live,
     start_grouped_decisions,
 )
+from judgmentllm.models import PairTask
+from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import Repository
+from judgmentllm.planning import prepare_pairs
+from judgmentllm.preparation import open_prepared_run
+from judgmentllm.preparation.decisions import DecisionsPreparedRun
 from judgmentllm.providers.decisions_mock import (
     DecisionsScenarioV1,
     MockDecisionsAdapter,
@@ -500,6 +512,214 @@ def test_public_retry_registration_and_explicit_recovery(
     assert len({entry["identity"]["attempt_id"] for entry in entries}) == accepted(
         store
     )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="verified Decisions snapshot filesystem support"
+)
+@pytest.mark.parametrize("transient", [False, True], ids=["refusal", "transient"])
+def test_bound_synthetic_comparison_admits_only_original_attempts(
+    tmp_path: Path,
+    transient: bool,
+) -> None:
+    env = environment(tmp_path / "offline")
+    forwards = tmp_path / "mock-forwards"
+    env["TEST_COMPARATIVE_FORWARDS"] = str(forwards)
+    env["TEST_COMPARATIVE_SCENARIO"] = json.dumps(
+        {"transport": "transient_not_submitted"}
+        if transient
+        else {"members": {"01": {"outcome": "refusal"}}}
+    )
+    with (tmp_path / "offline" / "sitecustomize.py").open(
+        "a", encoding="utf-8"
+    ) as hook:
+        hook.write(
+            "import os\n"
+            "from pathlib import Path\n"
+            "from judgmentllm.providers.decisions_mock import "
+            "DecisionsScenarioV1, MockDecisionsAdapter\n"
+            "original_init = MockDecisionsAdapter.__init__\n"
+            "def record_forward(submission_id):\n"
+            "    with Path(os.environ['TEST_COMPARATIVE_FORWARDS']).open('a') as log:\n"
+            "        log.write(submission_id + '\\n')\n"
+            "def with_failure(self, *args, **kwargs):\n"
+            "    kwargs['scenario'] = DecisionsScenarioV1.model_validate_json("
+            "os.environ['TEST_COMPARATIVE_SCENARIO'])\n"
+            "    kwargs['receiver_observer'] = record_forward\n"
+            "    original_init(self, *args, **kwargs)\n"
+            "MockDecisionsAdapter.__init__ = with_failure\n"
+        )
+    spec = pair_spec(tmp_path, criteria=1, maximum=None)
+    source = PairTask(
+        pair_id="pair",
+        pair_uid="source",
+        left_item_id="001",
+        right_item_id="002",
+        trait_id="01",
+    )
+    schedule = list(prepare_pairs([source], include_reversals=True))
+    pairs = tmp_path / "pairs.jsonl"
+    pairs.write_text(
+        "".join(pair.model_dump_json() + "\n" for pair in schedule), encoding="utf-8"
+    )
+    config = tmp_path / "comparison.json"
+    config.write_text(
+        json.dumps(
+            spec.model_dump(mode="json")
+            | {
+                "pairs": str(pairs),
+                "pair_presentations": None,
+                "execution": {
+                    "mode": "live",
+                    "concurrency": 1,
+                    "request_grouping": {"mode": "single"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    store = tmp_path / "store"
+    common = ("--run", "001", "--store", str(store))
+    identity, _ = call(env, "runs", "prepare-identity", *common)
+    options = ("--preparation-identity", identity["data"]["preparation_identity"])
+    call(env, "runs", "prepare", "--config", str(config), *common, *options)
+    proof, _ = call(env, "runs", "preparation-proof", *common, *options)
+    assert not forwards.exists()
+    start = (
+        "runs",
+        "start",
+        *common,
+        "--preparation-seal",
+        proof["data"]["source_manifest_sha256"],
+    )
+    original, _ = call(env, *start, codes=(3,))
+    assert original["data"]["attempts"] == 2
+    assert original["data"]["retry_operations"] == 0
+    cut, _ = call(env, "results", "publish-decisions", "--snapshot", *common)
+    cut_args = ("--handoff-sha256", cut["data"]["handoff_sha256"])
+
+    def read_rows(kind: str) -> list[dict[str, Any]]:
+        delivery, _ = call(
+            env, "results", "read-decisions", *common, *cut_args, "--kind", kind
+        )
+        return [json.loads(row) for row in delivery["data"]["jsonl"].splitlines()]
+
+    results = read_rows("results")
+    physical = read_rows("physical")
+    assert [row["status"] for row in results] == [
+        "errored" if transient else "refused"
+    ] * 2
+    if transient:
+        assert {row["error_kind"] for row in results} == {"transport_not_submitted"}
+        assert {row["state"] for row in physical} == {"confirmed_not_submitted"}
+        with (
+            Repository(store) as repository,
+            ExecutorOwnership(repository, "001") as owner,
+        ):
+            assert owner.owner is not None
+            adapter = MockDecisionsAdapter(store / "mock-service.sqlite3")
+            token = owner.owner.token
+            for attempt in repository.iter_attempts("001"):
+                assert attempt.attempt_number == 1 and attempt.next_eligible_at is None
+                assert (
+                    authorize_automatic_retry(repository, attempt, owner_token=token)
+                    is None
+                )
+            attempt = next(repository.iter_attempts("001"))
+            with open_prepared_run(
+                "001",
+                store=store,
+                owner_token=token,
+                capability_resolver=adapter.capabilities,
+            ) as prepared:
+                assert isinstance(prepared, DecisionsPreparedRun)
+                assert prepared.context() == adapter.transport_context
+                with pytest.raises(LifecycleError, match="original continuation only"):
+                    prepare_subset_retry(
+                        prepared,
+                        adapter,
+                        dependency=prepared.dependency_for_request(attempt.request_uid),
+                        task_ids=repository.attempt_task_ids("001", attempt.attempt_id),
+                        operation_id=automatic_retry_id(attempt),
+                        owner_token=token,
+                        next_eligible_at="2026-01-01T00:00:00+00:00",
+                    )
+    assert [row["pair_uid"] for row in results] == [pair.pair_uid for pair in schedule]
+    assert [row["presented_order"] for row in results] == [
+        pair.presented_order for pair in schedule
+    ]
+    assert [row["attempt_id"] for row in results] == [
+        row["identity"]["attempt_id"] for row in physical
+    ]
+    assert all(row["selected_usage"] is not None for row in physical)
+    original_forwards = forwards.read_text(encoding="ascii").splitlines()
+    assert original_forwards == [row["identity"]["submission_id"] for row in physical]
+    assert len(set(original_forwards)) == 2
+    assert accepted(store) == (0 if transient else 2)
+
+    retry = ("runs", "retry-decisions", *common, "--operation-id", "refused-retry")
+    for command in (
+        ("runs", "decisions-eligibility", *common, *cut_args),
+        (*retry, *cut_args, "--all-eligible", "--register-only"),
+        (*retry, *cut_args, "--task", results[0]["task_id"]),
+        retry,
+    ):
+        rejected, _ = call(env, *command, codes=(2,))
+        assert rejected["error"]["category"] == "unsupported_capability"
+        assert rejected["error"]["retryable"] is False
+
+    with pytest.raises(LifecycleError, match="original continuation only") as denied:
+        authorize_subset_retry(
+            "001",
+            store=store,
+            adapter=MockDecisionsAdapter(store / "mock-service.sqlite3"),
+            task_ids=(results[0]["task_id"],),
+            operation_id="legacy-retry",
+        )
+    assert denied.value.category == "unsupported_capability"
+
+    continued, _ = call(env, *start, codes=(3,))
+    assert continued["data"]["saved_run"] == original["data"]["saved_run"]
+    assert continued["data"]["attempts"] == continued["data"]["results"] == 2
+    assert continued["data"]["retry_operations"] == 0
+    assert read_rows("results") == results and read_rows("physical") == physical
+    assert forwards.read_text(encoding="ascii").splitlines() == original_forwards
+
+    ordinary_env = env | {
+        "TEST_COMPARATIVE_FORWARDS": str(tmp_path / "ordinary-forwards")
+    }
+    ordinary = ("--run", "001", "--store", str(tmp_path / "ordinary"))
+    ordinary_result, _ = call(
+        ordinary_env, "run", "--config", str(config), *ordinary, codes=(3,)
+    )
+    if transient:
+        assert ordinary_result["data"]["attempts"] == 6
+        assert ordinary_result["data"]["retry_operations"] == 4
+        ordinary_forwards = (
+            (tmp_path / "ordinary-forwards").read_text(encoding="ascii").splitlines()
+        )
+        assert len(ordinary_forwards) == len(set(ordinary_forwards)) == 6
+        return
+    ordinary_cut, _ = call(
+        ordinary_env, "results", "publish-decisions", "--snapshot", *ordinary
+    )
+    ordinary_cut_args = ("--handoff-sha256", ordinary_cut["data"]["handoff_sha256"])
+    eligible, _ = call(
+        ordinary_env, "runs", "decisions-eligibility", *ordinary, *ordinary_cut_args
+    )
+    assert eligible["data"]["eligible_on_page"] == 2
+    selection, _ = call(
+        ordinary_env,
+        "runs",
+        "retry-decisions",
+        *ordinary,
+        *ordinary_cut_args,
+        "--operation-id",
+        "ordinary-retry",
+        "--all-eligible",
+        "--register-only",
+    )
+    assert len(selection["data"]["members"]) == 2
 
 
 @pytest.mark.skipif(os.name != "posix", reason="real signal to an installed child")

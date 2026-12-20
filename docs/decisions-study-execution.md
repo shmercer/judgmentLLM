@@ -150,7 +150,8 @@ recovery is independent of this decision.
 
 The credential-free synthetic route supports an explicitly selected subset or
 all verified synthetic refusals from the cut, with up to 1024 members per
-operation. Use `runs retry-decisions --operation-id ID --handoff-sha256 DIGEST`
+operation. Bound synthetic comparisons are limited to original continuation.
+For supported selections, use `runs retry-decisions --operation-id ID --handoff-sha256 DIGEST`
 with either `--all-eligible` or repeated `--task ID` options. The exact
 selection and failure basis are durable before forwarding. To test registration
 without dispatch, add `--register-only`. Continue the same risk-bounded

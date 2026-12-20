@@ -32,11 +32,13 @@ from judgmentllm.execution.durable_evidence import DurableEvidence
 from judgmentllm.execution.processing import Result, interpret, unsuccessful
 from judgmentllm.execution.retry import (
     DEFAULT_RETRY_POLICY,
+    allows_additional_attempts,
     authorize_automatic_retry,
     automatic_retry_id,
     explicit_retry_account_unverified,
     pending_attempt_counts,
     prepare_subset_retry,
+    require_additional_attempts,
     require_explicit_retry_account,
     unsent_explicit_retry,
 )
@@ -474,6 +476,10 @@ class ExecutionSession:
         while True:
             existing = next(self.existing, None)
             if existing is not None:
+                if existing.attempt_number > 1 and not allows_additional_attempts(
+                    self.prepared.manifest
+                ):
+                    continue
                 authorization = existing.authorization_id or ""
                 if self.selected_retry_ids is not None:
                     if authorization not in self.selected_retry_ids:
@@ -770,6 +776,10 @@ class ExecutionSession:
         )
         if not rearm and attempt.state not in {"prepared", "claimed"}:
             return False
+        if attempt.attempt_number > 1:
+            require_additional_attempts(
+                allows_additional_attempts(self.prepared.manifest)
+            )
         # Older releases could prepare a retry that was never sent. Apply the
         # account gate on plain recovery as well, before checking credentials.
         if unsent_explicit_retry(attempt):
@@ -1235,7 +1245,11 @@ class ExecutionSession:
         Each iteration holds only one original group and its exact subset.
         """
         assert self.prepared is not None
-        if self.cancelled or self.selected_retry_ids is not None:
+        if (
+            self.cancelled
+            or self.selected_retry_ids is not None
+            or not allows_additional_attempts(self.prepared.manifest)
+        ):
             return None
         for prior in self.repository.iter_attempts(self.run_id):
             if prior.state != "not_submitted" or prior.next_eligible_at is None:

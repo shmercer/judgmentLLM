@@ -758,6 +758,17 @@ class ExecutableRunManifestV7(ExecutableRunManifest):
         return value
 
 
+def bound_mock_pairs(
+    execution: DecisionsExecutionSpecV1, pairs: InputSpec | None
+) -> bool:
+    """Scope bound mock comparisons to an independently scheduled live run."""
+    return (
+        pairs is not None
+        and execution.mode == "live"
+        and execution.request_grouping.mode == "single"
+    )
+
+
 class ExecutableRunManifestV8(ExecutableRunManifest):
     """Synthetic Decisions only; no production SDK or serving authority."""
 
@@ -842,9 +853,12 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
                         "bound rubric preparation requires a saved identity"
                     )
             else:
+                mock_pairs = type(self) is ExecutableRunManifestV8 and bound_mock_pairs(
+                    self.execution, self.pairs
+                )
                 gemini = type(self) is ExecutableRunManifestV11
                 jev = self.bound_jev_choice
-                if (
+                if not mock_pairs and (
                     (single and not (gemini or jev))
                     or (
                         not single
@@ -892,9 +906,9 @@ class ExecutableRunManifestV8(ExecutableRunManifest):
 
     @property
     def requires_bound_seal(self) -> bool:
-        return (
+        return self.bound_start_identity_sha256 is not None and (
             type(self) in (ExecutableRunManifestV10, ExecutableRunManifestV11)
-            and self.bound_start_identity_sha256 is not None
+            or (type(self) is ExecutableRunManifestV8 and self.task_kind == "pairwise")
         )
 
     def verify_bound_start_identity(self, store: Path, run_created_at: str) -> None:

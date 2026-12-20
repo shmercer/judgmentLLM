@@ -17,6 +17,8 @@ from judgmentllm.execution.retry import (
     DECISIONS_SELECTION_ATTEMPT_PREFIX,
     DEFAULT_RETRY_POLICY,
     prepare_subset_retry,
+    require_additional_attempts,
+    run_allows_additional_attempts,
 )
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID, VersionedModel
@@ -206,6 +208,9 @@ def inspect_decisions_eligibility(
     with ReadOnlyRepository(store) as repository:
         repository.connection.execute("BEGIN")
         try:
+            require_additional_attempts(
+                run_allows_additional_attempts(repository, repository.get_run(run_id))
+            )
             members = _page(
                 repository, run_id, report.result_high_water_mark, after, limit + 1
             )
@@ -291,6 +296,7 @@ def register_decisions_retry(
         seal = run.manifest_sha256
         if seal is None:
             raise LifecycleError("validation", "Decisions retry requires a sealed run")
+        require_additional_attempts(run_allows_additional_attempts(repository, run))
         selection = _recorded(repository, run_id, operation_id)
         if selection is not None:
             if selection.source_manifest_sha256 != seal or (
