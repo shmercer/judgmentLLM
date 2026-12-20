@@ -9,6 +9,7 @@ import platform
 import sys
 from collections.abc import Callable
 from functools import cache
+from pathlib import Path
 
 
 class _DarwinStatFS(ctypes.Structure):
@@ -67,6 +68,22 @@ def sync_directory(descriptor: int) -> None:
         fcntl.fcntl(descriptor, getattr(fcntl, "F_FULLFSYNC", 51))
     else:
         raise OSError(errno.ENOTSUP, "directory synchronization is unavailable")
+
+
+def sync_directory_path(directory: Path) -> None:
+    """Flush an existing directory inside the caller's qualified namespace."""
+    if sys.platform == "win32":
+        from judgmentllm.persistence._windows_namespace import flush_directory
+
+        flush_directory(directory)
+        return
+    if os.name != "posix":
+        raise OSError(errno.ENOTSUP, "directory synchronization is unavailable")
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        sync_directory(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 @cache

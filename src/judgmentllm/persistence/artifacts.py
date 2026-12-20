@@ -20,7 +20,7 @@ from judgmentllm.persistence.models import (
     ArtifactIntegrityError,
     PersistenceError,
 )
-from judgmentllm.persistence.namespace import sync_directory
+from judgmentllm.persistence.namespace import sync_directory_path
 
 
 def _fsync_directory(path: Path) -> None:
@@ -182,18 +182,10 @@ class ArtifactStore:
             raise PersistenceError("artifact store could not be opened") from None
 
     def _sync_directory(self, directory: Path) -> None:
-        if not self._require_namespace_sync:
+        if self._require_namespace_sync:
+            sync_directory_path(directory)
+        else:
             _fsync_directory(directory)
-            return
-        # Retain the legacy best-effort behavior for callers outside the
-        # qualified publication paths. An authority path must surface errors.
-        if os.name != "posix":
-            raise OSError(errno.ENOTSUP, "directory synchronization is unavailable")
-        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            sync_directory(descriptor)
-        finally:
-            os.close(descriptor)
 
     @staticmethod
     def hash_only(
@@ -461,7 +453,8 @@ class ArtifactStore:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target = self.reference_path(relative_path)
-            self._sync_directory(target.parent.parent)
+            if not self._require_namespace_sync:
+                self._sync_directory(target.parent.parent)
             try:
                 os.link(source, target)
             except FileExistsError:
@@ -472,6 +465,13 @@ class ArtifactStore:
                         "reference already has conflicting content"
                     ) from None
             self._sync_directory(target.parent)
+            if self._require_namespace_sync:
+                # A concurrently created reference directory also needs its
+                # entry persisted before the named receipt can be acknowledged.
+                parent = target.parent
+                while parent != self.root:
+                    parent = parent.parent
+                    self._sync_directory(parent)
             self._verify_at(target, identity)
         except OSError:
             raise PersistenceError("reference could not be durably published") from None

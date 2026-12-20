@@ -324,6 +324,27 @@ def test_strict_reference_reports_sync_failure_after_link(
     assert store.publish_reference(identity, reference) == target
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux strict directory sync")
+def test_strict_reference_syncs_entire_namespace_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ArtifactStore(tmp_path, require_namespace_sync=True)
+    identity = store.put(b"original")
+    reference = "receipts/group/part/attempt.json"
+    expected = store.root / reference
+    synced: list[Path] = []
+    real_sync = artifacts.sync_directory_path
+
+    def observe(directory: Path) -> None:
+        assert expected.read_bytes() == b"original"
+        real_sync(directory)
+        synced.append(directory)
+
+    monkeypatch.setattr(artifacts, "sync_directory_path", observe)
+    assert store.publish_reference(identity, reference) == expected
+    assert synced == list(expected.parents)[:4]
+
+
 @pytest.mark.skipif(
     sys.platform not in {"linux", "darwin"}, reason="native exclusive directory rename"
 )
