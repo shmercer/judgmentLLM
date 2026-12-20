@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import errno
 import hashlib
+import json
 import sqlite3
 import subprocess
 import sys
@@ -136,6 +137,9 @@ def test_uncertain_commit_poisoned_until_checked_reopen(
         raise OSError(errno.EIO, "fixture file barrier")
 
     with store.session() as session:
+        connection = session.connection
+        read = "SELECT run_id FROM runs"
+        assert connection.execute(read).fetchone() is None
         with monkeypatch.context() as faults:
             faults.setattr(authority, "sync_file", failed_barrier)
             with pytest.raises(AuthorityNotReady, match="transaction storage barrier"):
@@ -143,6 +147,8 @@ def test_uncertain_commit_poisoned_until_checked_reopen(
                     database.execute(_RUN_FIELDS, ("locally-visible",))
             with pytest.raises(OwnershipError, match="closed"):
                 _ = session.connection
+            with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+                connection.execute(read)
     with monkeypatch.context() as faults:
         faults.setattr(authority, "sync_file", failed_barrier)
         with pytest.raises(AuthorityNotReady, match="snapshot storage barrier"):
@@ -315,27 +321,48 @@ def test_pinned_reader_blocks_new_work_but_preserves_reserved_evidence(
 ) -> None:
     import time
 
-    from judgmentllm.persistence.authority import (
-        AuthorityBackpressure,
-        ReservedEvidence,
-    )
-    from judgmentllm.persistence.authority_capacity import reserve_evidence_capacity
+    from test_evidence_persistence import seed_physical_attempt
+
+    from judgmentllm.persistence.authority import AuthorityBackpressure
     from judgmentllm.persistence.authority_content import ReservedCapture
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import authority_repository
+    from judgmentllm.persistence.receipts import AcknowledgmentReceipt
 
     store = ManagedCatalog(managed_parent / "active", wal_threshold=64 * 1024)
     store.bootstrap()
+    with authority_repository(store) as repository, repository.transaction():
+        _, _, prepared = seed_physical_attempt(repository, "mock", "judgments")
+    capacity = {
+        "evidence_bytes": 128 * 1024,
+        "admission_limit": 512 * 1024,
+        "free_space_floor": 0,
+    }
+    send_and_exit = r"""
+import json
+import os
+import sys
+from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_execution import managed_executor
+
+with managed_executor(ManagedCatalog(sys.argv[1], wal_threshold=65536), "r") as executor:
+    with executor.repository(read_only=True) as repository:
+        prepared = repository.get_submission("r", "s")
+    permit = executor.commit_scoring_intent(prepared, **json.loads(sys.argv[2]))
+    permit.consume("s")
+    os._exit(91)
+"""
+    sender = subprocess.run(
+        [sys.executable, "-c", send_and_exit, str(store.root), json.dumps(capacity)],
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert sender.returncode == 91, sender.stderr
+    with authority_repository(store, read_only=True) as repository:
+        old = repository.get_owner("r")
+        assert old is not None
     with store.session() as session:
-        with session.transaction() as database:
-            database.execute(_RUN_FIELDS, ("original",))
-            reserve_evidence_capacity(
-                database,
-                store.root,
-                "original",
-                "attempt-1",
-                byte_limit=128 * 1024,
-                admission_limit=128 * 1024,
-                free_space_floor=0,
-            )
         session.checkpoint("RESTART")
     marker = managed_parent / "reader"
     child_source = """
@@ -343,10 +370,10 @@ import sys
 from pathlib import Path
 from judgmentllm.persistence.authority import ManagedCatalog
 with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
-    assert snapshot.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+    assert snapshot.execute("SELECT state FROM submissions").fetchone()[0] == "submitting"
     Path(sys.argv[2]).touch()
     sys.stdin.read()
-    assert snapshot.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+    assert snapshot.execute("SELECT state FROM submissions").fetchone()[0] == "submitting"
 """
     reader = subprocess.Popen(
         [sys.executable, "-c", child_source, str(store.root), str(marker)],
@@ -373,25 +400,36 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
                             "INSERT INTO authority_content_chunks VALUES (?,0,?)",
                             (f"stage-{index}", b"bounded synthetic bytes" * 200),
                         )
-            held = ReservedEvidence("original", "attempt-1", "a" * 64, 32 * 1024)
-
-            def accept_evidence(database: sqlite3.Connection) -> None:
-                database.execute(_RUN_FIELDS, ("accepted-evidence",))
-
-            assert session.record_reserved_evidence(held, accept_evidence)
-            assert not session.record_reserved_evidence(
-                held,
-                lambda _database: pytest.fail("Repeated evidence was written twice"),
+        with pytest.raises(AuthorityBackpressure, match="saved-result reader"):
+            with managed_executor(store, "r"):
+                pytest.fail("A regular dispatch owner acquired under reader pressure")
+        with managed_executor(store, "r", recovery_operation="s") as recovery:
+            assert recovery.owner.token != old.token
+            with pytest.raises(OwnershipError, match="cannot authorize new dispatch"):
+                recovery.commit_scoring_intent(prepared, **capacity)
+            acknowledgment = AcknowledgmentReceipt(
+                run_id="r",
+                submission_id="s",
+                attempt_id="a",
+                correlation_id=prepared.correlation_id,
+                payload_sha256=prepared.payload_sha256,
+                remote_id="accepted",
+                observation_key="accepted",
             )
-            assert (
-                session.connection.execute(
-                    "SELECT remaining FROM authority_reservations"
-                ).fetchone()[0]
-                == 96 * 1024
-            )
+            with recovery.repository() as repository:
+                assert repository.commit_accepted_acknowledgment(
+                    acknowledgment,
+                    owner_token=recovery.owner.token,
+                    capacity_charge=32 * 1024,
+                )
+                assert not repository.commit_accepted_acknowledgment(
+                    acknowledgment,
+                    owner_token=recovery.owner.token,
+                    capacity_charge=32 * 1024,
+                )
         content = ManagedContent(store)
         response = b"accepted synthetic response" * 800
-        capture = ReservedCapture("original", "attempt-1", "response")
+        capture = ReservedCapture("r", "s", "response")
         artifact = content.put_stream(
             (response,),
             "application/octet-stream",
@@ -412,7 +450,7 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
                 session.connection.execute(
                     "SELECT count(*) FROM authority_reservation_charges"
                 ).fetchone()[0]
-                == 4
+                == 5
             )
         assert content.read(artifact, max_bytes=24 * 1024) == response
     finally:
@@ -422,7 +460,8 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
         busy, log, backed_up = session.checkpoint("RESTART")
         assert busy == 0 and log == backed_up
         assert (
-            session.connection.execute("SELECT count(*) FROM runs").fetchone()[0] == 2
+            session.connection.execute("SELECT state FROM submissions").fetchone()[0]
+            == "acknowledged"
         )
 
 
@@ -432,21 +471,78 @@ def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
     from test_evidence_persistence import seed_evidence
 
     from judgmentllm.batch_models import BatchStopV1
+    from judgmentllm.models import ResolvedLevel
     from judgmentllm.persistence import native_batch
-    from judgmentllm.persistence.authority_cuts import pin_result_cut, read_result_cut
+    from judgmentllm.persistence.authority_capacity import reserve_evidence_capacity
+    from judgmentllm.persistence.authority_cuts import (
+        pin_result_cut,
+        read_result_cut,
+        snapshot_result_cut,
+    )
+    from judgmentllm.persistence.authority_execution import managed_executor
     from judgmentllm.persistence.authority_repository import authority_repository
-    from judgmentllm.persistence.ownership import ExecutorOwnership
+    from judgmentllm.persistence.hashing import semantic_digest
     from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+    from judgmentllm.results import RubricResult
 
     store = ManagedCatalog(managed_parent / "active")
     store.bootstrap()
     with authority_repository(store.root) as repository:
         with repository.transaction():
-            receipt = seed_evidence(repository)
-        with ExecutorOwnership(repository, "r") as lease:
-            assert lease.owner is not None
-            repository.record_evidence(receipt, owner_token=lease.owner.token)
-            repository.record_evidence(receipt, owner_token=lease.owner.token)
+            receipt = seed_evidence(repository, save_observation=False)
+            # Model a fixture's capacity reservation independently of the
+            # scoring admission test.
+            reserve_evidence_capacity(
+                repository.connection,
+                store.root,
+                "r",
+                "s",
+                byte_limit=128 * 1024,
+                admission_limit=128 * 1024,
+                free_space_floor=0,
+            )
+    with managed_executor(store.root, "r") as lease:
+        with lease.repository() as repository:
+            assert repository.get_observation_for_submission("r", "s") is None
+            assert repository.commit_received_evidence(
+                receipt, owner_token=lease.owner.token, capacity_charge=64 * 1024
+            )
+            assert not repository.commit_received_evidence(
+                receipt, owner_token=lease.owner.token, capacity_charge=64 * 1024
+            )
+            result = RubricResult(
+                run_id="r",
+                attempt_id="a",
+                request_uid="q",
+                task_id="t",
+                item_id="001",
+                trait_id="quality",
+                status="invalid",
+                error_kind="invalid_output",
+                resolved_levels=[
+                    ResolvedLevel(label="low", numeric_value=1),
+                    ResolvedLevel(label="high", numeric_value=2),
+                ],
+            )
+            with repository.execution_transaction("r", lease.owner.token):
+                repository.transition("request", "r", "q", "active")
+                repository.transition("task", "r", "t", "active")
+            before = pin_result_cut(repository, "r", role="native_batch")
+
+            def admit_result() -> None:
+                assert repository.commit_results(
+                    "r", "a", (result,), observation_id=receipt.identity.observation_id
+                )
+
+            result_charge = authority.ReservedEvidence(
+                "r", "s", semantic_digest("fixture-result-v1", result), 64 * 1024
+            )
+            assert repository.record_reserved_fact(
+                result_charge, lease.owner.token, admit_result
+            )
+            assert not repository.record_reserved_fact(
+                result_charge, lease.owner.token, admit_result
+            )
             stop = BatchStopV1(run_id="r", kind="stop")
             digest = native_batch.fact(
                 repository,
@@ -457,8 +553,8 @@ def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
                 stop,
                 reference="batch/stop.json",
             )
-        cut = pin_result_cut(repository, "r", role="native_batch")
-        assert cut == pin_result_cut(repository, "r", role="native_batch")
+            cut = pin_result_cut(repository, "r", role="native_batch")
+            assert cut == pin_result_cut(repository, "r", role="native_batch")
     with pytest.raises(AuthorityNotReady):
         Repository(store.root)
     with pytest.raises(AuthorityNotReady):
@@ -467,7 +563,17 @@ def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
         assert repository.get_evidence_for_submission("r", "s") == receipt
         assert repository.get_evidence_for_observation("r", "o") == receipt
         assert repository.authoritative_usage("r", "s") == receipt.usage
+        assert repository.get_attempt("r", "a").state == "normalized"
+        assert repository.get_results_for_attempt("r", "a") == (result,)
         assert len(list(repository.usage_revision_history("r", "s"))) == 1
+        assert (
+            repository.connection.execute(
+                "SELECT remaining FROM authority_reservations WHERE run_id='r' AND operation_id='s'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert read_result_cut(repository, "r", before.cut_id).result_high_water == 0
+        assert cut.result_high_water > before.result_high_water
         assert read_result_cut(repository, "r", cut.cut_id) == cut
         assert (
             native_batch.read_reference(
@@ -490,6 +596,31 @@ def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
         assert native_batch.read_registered_metadata(repository, "r", digest)
         assert not (repository.run_directory("r") / "objects").exists()
         assert not (repository.run_directory("r") / "manifest.json").exists()
+    with snapshot_result_cut(store, "r", role="native_batch") as (selection, database):
+        assert selection.result_high_water == cut.result_high_water
+        assert selection.usage_high_water == cut.usage_high_water
+        assert selection.batch_fact_high_water == cut.batch_fact_high_water
+        assert selection.event_high_water >= cut.event_high_water
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            database.execute(_RUN_FIELDS, ("unapproved",))
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            database.execute("ROLLBACK")
+        writer = """
+import sys
+from judgmentllm.persistence.authority import ManagedCatalog
+with ManagedCatalog(sys.argv[1]).session() as session, session.transaction() as database:
+    database.execute(sys.argv[2], ("concurrent",))
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", writer, str(store.root), _RUN_FIELDS],
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
+        assert database.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+    with store.snapshot() as database:
+        assert database.execute("SELECT count(*) FROM runs").fetchone()[0] == 2
 
 
 @pytest.mark.parametrize("barrier_fails", [True, False])
@@ -498,13 +629,11 @@ def test_only_checked_live_intent_can_issue_one_permit(
 ) -> None:
     from test_evidence_persistence import seed_physical_attempt
 
+    from judgmentllm.persistence.authority import AuthorityBackpressure
     from judgmentllm.persistence.authority_execution import managed_executor
     from judgmentllm.persistence.authority_repository import authority_repository
-    from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
     from judgmentllm.persistence.receipts import (
         AcknowledgmentReceipt,
-        apply_acknowledgment,
-        publish_acknowledgment,
         read_acknowledgment,
     )
 
@@ -515,7 +644,7 @@ def test_only_checked_live_intent_can_issue_one_permit(
             _, _, prepared = seed_physical_attempt(repository, "mock", "judgments")
     capacity = {
         "evidence_bytes": 128 * 1024,
-        "admission_limit": 128 * 1024,
+        "admission_limit": 512 * 1024,
         "free_space_floor": 0,
     }
     sync_file = authority.sync_file
@@ -533,6 +662,21 @@ def test_only_checked_live_intent_can_issue_one_permit(
         with pytest.raises(OwnershipError, match="busy"):
             with managed_executor(catalog.root, "r"):
                 pytest.fail("Same-run owner acquired a second lock")
+        with pytest.raises(AuthorityBackpressure, match="accepted evidence"):
+            executor.commit_scoring_intent(
+                prepared,
+                evidence_bytes=capacity["evidence_bytes"],
+                admission_limit=256 * 1024,
+                free_space_floor=0,
+            )
+        with executor.repository(read_only=True) as repository:
+            assert repository.get_submission("r", "s") == prepared
+            assert (
+                repository.connection.execute(
+                    "SELECT count(*) FROM authority_reservations"
+                ).fetchone()[0]
+                == 0
+            )
         if barrier_fails:
             with monkeypatch.context() as faults:
                 faults.setattr(authority, "sync_file", fail_scoring_barrier)
@@ -568,19 +712,11 @@ def test_only_checked_live_intent_can_issue_one_permit(
             observation_key="synthetic-observation",
         )
         with successor.repository() as repository:
-
-            def accept() -> None:
-                publish_acknowledgment(repository.receipt_store("r"), identity)
-                apply_acknowledgment(
-                    repository, identity, owner_token=successor.owner.token
-                )
-
-            fact = authority.ReservedEvidence(
-                "r", "s", bytes_digest(canonical_bytes(identity)), 64 * 1024
+            assert repository.commit_accepted_acknowledgment(
+                identity, owner_token=successor.owner.token, capacity_charge=64 * 1024
             )
-            assert repository.record_reserved_fact(fact, successor.owner.token, accept)
-            assert not repository.record_reserved_fact(
-                fact, successor.owner.token, lambda: pytest.fail("Repeated acceptance")
+            assert not repository.commit_accepted_acknowledgment(
+                identity, owner_token=successor.owner.token, capacity_charge=64 * 1024
             )
     with authority_repository(catalog.root, read_only=True) as repository:
         assert read_acknowledgment(repository.receipt_store("r"), "s") == identity

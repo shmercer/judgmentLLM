@@ -9,11 +9,17 @@ from pathlib import Path
 from typing import BinaryIO
 
 from judgmentllm.persistence.authority import (
+    AuthorityBackpressure,
     ManagedCatalog,
     ManagedSession,
     ReservedEvidence,
 )
-from judgmentllm.persistence.authority_capacity import reserve_evidence_capacity
+from judgmentllm.persistence.authority_capacity import (
+    RECOVERY_OWNER_CHARGE,
+    recovery_reservation_id,
+    release_evidence_capacity,
+    reserve_evidence_capacity,
+)
 from judgmentllm.persistence.authority_content import (
     ManagedContent,
     ManagedReceiptStore,
@@ -21,11 +27,29 @@ from judgmentllm.persistence.authority_content import (
     copy_verified,
     require_sealed_object,
 )
+from judgmentllm.persistence.evidence import (
+    EvidenceReceipt,
+    commit_received_observation,
+    evidence_digest,
+    publish_evidence_receipt,
+)
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
     IntegrityError,
+    OwnerInfo,
     PersistenceError,
     SubmissionRecord,
+)
+from judgmentllm.persistence.receipts import (
+    AcknowledgmentReceipt,
+    apply_acknowledgment,
+    publish_acknowledgment,
+    publish_receipt,
 )
 from judgmentllm.persistence.repository import Repository
 
@@ -39,6 +63,7 @@ class AuthorityRepository(Repository):
         self._session = session
         self._depth = 0
         self._execution_owner: tuple[str, str] | None = None
+        self._receipt_stores: dict[str, ManagedReceiptStore] = {}
 
     def close(self) -> None:
         """The checked scope owns and closes the SQLite connection."""
@@ -98,6 +123,7 @@ class AuthorityRepository(Repository):
                 byte_limit=evidence_bytes,
                 admission_limit=admission_limit,
                 free_space_floor=free_space_floor,
+                recovery_ownership=True,
             )
             self.transition("attempt", current.run_id, current.attempt_id, "submitting")
             self.transition(
@@ -111,6 +137,53 @@ class AuthorityRepository(Repository):
         record: Callable[[], None],
     ) -> bool:
         """Record an exact already-authorized fact using its reserved capacity."""
+        self.require_owner(evidence.run_id, owner_token)
+
+        def commit() -> None:
+            with self.execution_transaction(evidence.run_id, owner_token):
+                record()
+
+        return self._record_reserved_write(evidence, commit)
+
+    def record_recovery_owner(
+        self, run_id: str, operation_id: str, owner: OwnerInfo
+    ) -> None:
+        """Claim an existing physical operation for recovery under its run lock."""
+        fact = ReservedEvidence(
+            run_id,
+            recovery_reservation_id(operation_id),
+            semantic_digest("managed-recovery-epoch-v1", owner.token),
+            RECOVERY_OWNER_CHARGE,
+        )
+
+        def claim() -> None:
+            submission = self.get_submission(run_id, operation_id)
+            if submission.state not in {"submitting", "uncertain", "acknowledged"}:
+                raise IntegrityError(
+                    "Recovery requires an unsettled physical submission."
+                )
+            reservation = self.connection.execute(
+                "SELECT 1 FROM authority_reservations WHERE run_id=? AND operation_id=?",
+                (run_id, fact.operation_id),
+            ).fetchone()
+            if reservation is None:
+                raise IntegrityError(
+                    "Recovery requires its checked ownership reservation."
+                )
+            self.set_owner(run_id, owner)
+
+        try:
+            with self.transaction():
+                claim()
+        except AuthorityBackpressure:
+            if not self._record_reserved_write(fact, claim):
+                raise IntegrityError(
+                    "Recovery ownership epoch is already recorded."
+                ) from None
+
+    def _record_reserved_write(
+        self, evidence: ReservedEvidence, record: Callable[[], None]
+    ) -> bool:
         if self._depth or self.connection.in_transaction:
             raise IntegrityError(
                 "Reserved evidence requires an outer managed transaction."
@@ -119,12 +192,54 @@ class AuthorityRepository(Repository):
         def commit(_connection: sqlite3.Connection) -> None:
             self._depth = 1
             try:
-                with self.execution_transaction(evidence.run_id, owner_token):
-                    record()
+                record()
             finally:
                 self._depth = 0
 
         return self._session.record_reserved_evidence(evidence, commit)
+
+    def commit_received_evidence(
+        self, receipt: EvidenceReceipt, *, owner_token: str, capacity_charge: int
+    ) -> bool:
+        """Admit a retained, already accepted response and its once-only usage."""
+        response = receipt.response_receipt
+        if response is None:
+            raise IntegrityError("Received evidence requires its response receipt.")
+        run_id, operation = receipt.identity.run_id, receipt.identity.submission_id
+        fact = ReservedEvidence(
+            run_id, operation, evidence_digest(receipt), capacity_charge
+        )
+
+        def admit() -> None:
+            store = self.receipt_store(run_id)
+            publish_receipt(store, response)
+            publish_evidence_receipt(store, receipt)
+            commit_received_observation(
+                self, response, owner_token=owner_token, evidence=receipt
+            )
+
+        return self.record_reserved_fact(fact, owner_token, admit)
+
+    def commit_accepted_acknowledgment(
+        self,
+        receipt: AcknowledgmentReceipt,
+        *,
+        owner_token: str,
+        capacity_charge: int,
+    ) -> bool:
+        """Retain a validated provider acknowledgment with its accepted state."""
+        fact = ReservedEvidence(
+            receipt.run_id,
+            receipt.submission_id,
+            bytes_digest(canonical_bytes(receipt)),
+            capacity_charge,
+        )
+
+        def admit() -> None:
+            publish_acknowledgment(self.receipt_store(receipt.run_id), receipt)
+            apply_acknowledgment(self, receipt, owner_token=owner_token)
+
+        return self.record_reserved_fact(fact, owner_token, admit)
 
     @property
     def managed_authority(self) -> bool:
@@ -135,8 +250,12 @@ class AuthorityRepository(Repository):
         return self._session.binding
 
     def receipt_store(self, run_id: str) -> ManagedReceiptStore:
-        self.get_run(run_id)
-        return ManagedReceiptStore(self.connection, run_id)
+        # Verify that the owning scope is still active before returning a reader.
+        connection = self._session.connection
+        if run_id not in self._receipt_stores:
+            self.get_run(run_id)
+            self._receipt_stores[run_id] = ManagedReceiptStore(connection, run_id)
+        return self._receipt_stores[run_id]
 
     def register_artifact(self, run_id: str, identity: ArtifactIdentity) -> None:
         identity = ArtifactIdentity.model_validate_json(identity.model_dump_json())
@@ -205,11 +324,18 @@ class AuthorityRepository(Repository):
     def bind_sealed_manifest(self, run_id: str, artifact: ArtifactIdentity) -> None:
         bind_reference(self.connection, run_id, "manifest.json", artifact)
 
+    def release_result_capacity(self, run_id: str, submission_id: str) -> None:
+        release_evidence_capacity(self.connection, run_id, submission_id)
+        release_evidence_capacity(
+            self.connection, run_id, recovery_reservation_id(submission_id)
+        )
+
 
 @contextmanager
 def authority_repository(
-    root: str | Path, *, read_only: bool = False
+    root: str | Path | ManagedCatalog, *, read_only: bool = False
 ) -> Generator[AuthorityRepository]:
     """Open one bounded authority scope. Complete it before remote interaction."""
-    with ManagedCatalog(root).session(read_only=read_only) as session:
+    catalog = root if isinstance(root, ManagedCatalog) else ManagedCatalog(root)
+    with catalog.session(read_only=read_only) as session:
         yield AuthorityRepository(session)

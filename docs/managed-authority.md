@@ -64,6 +64,13 @@ backup or export must have its own read contract independent of activation.
   Charge an immutable local evidence write once and release unused capacity
   only with the verified disposition. The capacity calculation must include
   staged fragments, journal headroom and existing reservations.
+- Keep recovery ownership headroom separate from response and result bytes. A
+  successor that acquires the original executor lock can charge a bounded
+  recovery-only ownership epoch while a reader pins the WAL. That epoch
+  cannot issue a dispatch permit. When a verified result group settles an
+  operation, release both remaining reservations with that group. The current
+  internal profile reserves two takeover writes per physical submission.
+  Additional takeovers under pressure require the pinned reader to finish.
 - Store approved, retained authority content as sealed exact digests over
   bounded chunks. Stage from a local validated source. A stage provides no
   authority until it is sealed and a checked reference binds the exact
@@ -81,10 +88,14 @@ generation using a distinct identity domain. The historical binding digest
 continues to use its existing objects and encoding.
 
 Registered Decisions seal preflight, bounded account and invocation facts,
-usage receipts, and selected Batch facts share the managed read and write
-primitives. Public preparation, execution, retry, handoff publication and
-original-run recovery remain integration gates. The R clients depend on the
-versioned CLI and verified exports.
+accepted acknowledgments, observations, initial usage and selected Batch facts
+share the managed read and write primitives. The shared observation commit
+binds retained response and evidence metadata atomically. A result cut can
+pin its read view under the selection fence and release the fence before
+projection. Public preparation,
+execution, retry, handoff publication and original-run recovery remain
+integration gates. The R clients depend on the versioned CLI and verified
+exports.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

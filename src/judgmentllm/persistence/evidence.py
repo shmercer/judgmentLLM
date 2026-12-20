@@ -712,6 +712,54 @@ def _validate_links(repository: Repository, receipt: EvidenceReceipt) -> None:
     _validate_commit_links(repository, prepared)
 
 
+def commit_received_observation(
+    repository: Repository,
+    response: ResponseReceipt,
+    *,
+    owner_token: str,
+    evidence: EvidenceReceipt | None = None,
+    verified: VerifiedEvidenceCommit | None = None,
+    during_evidence: Callable[[], None] | None = None,
+    mark_saved: bool = True,
+) -> None:
+    """Register immutable accepted evidence through one owned local transaction."""
+    if evidence is not None and evidence.response_receipt != response:
+        raise IntegrityError("response receipt differs from its evidence")
+    run_id = response.run_id
+    observation = response.observation()
+    with repository.execution_transaction(run_id, owner_token):
+        prior = repository.get_observation_for_submission(
+            run_id, response.submission_id
+        )
+        if prior is None:
+            known = repository.connection.execute(
+                "SELECT byte_length FROM artifacts WHERE run_id=? AND sha256=?",
+                (run_id, response.raw.sha256),
+            ).fetchone()
+            if known is None:
+                repository._register_artifact(run_id, response.raw)  # pyright: ignore[reportPrivateUsage]
+            elif known["byte_length"] != response.raw.byte_length:
+                raise IntegrityError("shared response artifact length conflicts")
+            repository.record_observation(observation)
+        elif prior != observation:
+            raise IntegrityError("observation conflicts with recorded evidence")
+        if evidence is not None:
+            repository.record_evidence(
+                evidence, owner_token=owner_token, prepared=verified
+            )
+            if during_evidence is not None:
+                during_evidence()
+        if mark_saved and repository.get_attempt(
+            run_id, response.attempt_id
+        ).state not in {
+            "response_saved",
+            "normalized",
+        }:
+            repository.transition(
+                "attempt", run_id, response.attempt_id, "response_saved"
+            )
+
+
 def record_evidence(
     repository: Repository,
     receipt: EvidenceReceipt,

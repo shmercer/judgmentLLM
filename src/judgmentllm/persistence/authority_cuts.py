@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Annotated, Literal
 
 from pydantic import Field
 
 from judgmentllm.models import ID
+from judgmentllm.persistence.authority import ManagedCatalog, ManagedSession
 from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
 from judgmentllm.persistence.models import (
@@ -98,3 +102,22 @@ def read_result_cut(
     ):
         raise IntegrityError("Managed result cut is inconsistent with its source run.")
     return cut
+
+
+@contextmanager
+def snapshot_result_cut(
+    catalog: ManagedCatalog,
+    run_id: str,
+    *,
+    role: Literal["decisions", "native_batch"],
+) -> Generator[tuple[LogicalCutV1, sqlite3.Connection]]:
+    """Freeze a cut and pin its relational state before releasing the writer."""
+    selected: LogicalCutV1 | None = None
+
+    def select(session: ManagedSession) -> None:
+        nonlocal selected
+        selected = pin_result_cut(AuthorityRepository(session), run_id, role=role)
+
+    with catalog.snapshot(before_pin=select) as database:
+        assert selected is not None
+        yield selected, database

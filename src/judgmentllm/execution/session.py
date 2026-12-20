@@ -58,6 +58,7 @@ from judgmentllm.persistence.decisions_invocations import read_invocation
 from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV3,
     DecisionsEvidenceReceiptV4,
+    commit_received_observation,
     read_evidence_receipt,
 )
 from judgmentllm.persistence.hashing import (
@@ -70,7 +71,6 @@ from judgmentllm.persistence.models import (
     ExecutionSummary,
     FailureEvidence,
     IntegrityError,
-    ObservationRecord,
     RequestRecord,
     SubmissionRecord,
     TaskRecord,
@@ -1463,39 +1463,17 @@ class ExecutionSession:
             if evidence is not None
             else None
         )
-        observation = ObservationRecord(
-            run_id=self.run_id,
-            attempt_id=work.attempt_id,
-            submission_id=work.submission_id,
-            observation_id=receipt.observation_id,
-            observation_key=receipt.observation_key,
-            kind=receipt.kind,
-            raw_sha256=raw.sha256,
-            received_at=receipt.received_at,
+        observation = receipt.observation()
+        commit_received_observation(
+            self.repository,
+            receipt,
+            owner_token=self.token,
+            evidence=evidence,
+            verified=verified,
+            during_evidence=lambda: self.checkpoint(
+                "during_evidence_transaction", work.prepared.request_uid
+            ),
         )
-        with self.transaction():
-            prior = self.repository.get_observation_for_submission(
-                self.run_id, work.submission_id
-            )
-            if prior is None:
-                self.evidence.register_response(raw)
-                self.repository.record_observation(observation)
-            elif prior != observation:
-                raise IntegrityError("observation conflicts with recorded evidence")
-            if evidence is not None:
-                self.repository.record_evidence(
-                    evidence, owner_token=self.token, prepared=verified
-                )
-                self.checkpoint(
-                    "during_evidence_transaction", work.prepared.request_uid
-                )
-            if self.repository.get_attempt(self.run_id, work.attempt_id).state not in {
-                "response_saved",
-                "normalized",
-            }:
-                self.repository.transition(
-                    "attempt", self.run_id, work.attempt_id, "response_saved"
-                )
         self.checkpoint("after_evidence_commit", work.prepared.request_uid)
         needs_tier_review = False
         if evidence is not None and evidence.service_tier is not None:

@@ -407,6 +407,7 @@ class ManagedReceiptStore:
     def __init__(self, database: sqlite3.Connection, run_id: str) -> None:
         self._database = database
         self._run_id = run_id
+        self._verified: set[tuple[str, int, str]] = set()
 
     def put(
         self, data: bytes, media_type: str = "application/octet-stream"
@@ -476,12 +477,13 @@ class ManagedReceiptStore:
         self, identity: ArtifactIdentity, *, max_bytes: int | None = None
     ) -> bytes:
         output = BytesIO()
-        copy_verified(
+        stage = copy_verified(
             self._database,
             identity,
             output,
             max_bytes=identity.byte_length if max_bytes is None else max_bytes,
         )
+        self._remember_verified((identity.sha256, identity.byte_length, stage))
         return output.getvalue()
 
     def open_verified(self, identity: ArtifactIdentity, *, max_bytes: int) -> BinaryIO:
@@ -495,7 +497,17 @@ class ManagedReceiptStore:
         )
 
     def verify(self, identity: ArtifactIdentity) -> None:
-        if identity.relative_path is not None:
+        if identity.relative_path is None:
+            return
+        stage = require_sealed_object(self._database, identity)
+        key = (identity.sha256, identity.byte_length, stage)
+        if key not in self._verified:
             copy_verified(
                 self._database, identity, None, max_bytes=identity.byte_length
             )
+            self._remember_verified(key)
+
+    def _remember_verified(self, key: tuple[str, int, str]) -> None:
+        if len(self._verified) == 32:
+            self._verified.clear()
+        self._verified.add(key)

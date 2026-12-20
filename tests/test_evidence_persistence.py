@@ -135,7 +135,9 @@ def seed_physical_attempt(
     return manifest, payload, submission
 
 
-def seed_evidence(repo: Repository, variant: str = "default") -> EvidenceReceipt:
+def seed_evidence(
+    repo: Repository, variant: str = "default", *, save_observation: bool = True
+) -> EvidenceReceipt:
     provider = "anthropic" if variant == "anthropic" else "mock"
     endpoint = "messages" if variant == "anthropic" else "judgments"
     manifest, payload, _ = seed_physical_attempt(repo, provider, endpoint)
@@ -259,10 +261,11 @@ def seed_evidence(repo: Repository, variant: str = "default") -> EvidenceReceipt
         retained=raw,
         response_retention="exact",
     )
-    publish_evidence_receipt(store, receipt)
-    publish_receipt(store, response)
-    repo.register_artifact("r", raw)
-    repo.record_observation(response.observation())
+    if save_observation:
+        publish_evidence_receipt(store, receipt)
+        publish_receipt(store, response)
+        repo.register_artifact("r", raw)
+        repo.record_observation(response.observation())
     return receipt
 
 

@@ -665,6 +665,9 @@ class Repository:
     def bind_sealed_manifest(self, run_id: str, artifact: ArtifactIdentity) -> None:
         """The historical preparation path already publishes the immutable name."""
 
+    def release_result_capacity(self, run_id: str, submission_id: str) -> None:
+        """A historical registry has no managed storage reservation."""
+
     def get_artifact(self, run_id: str, sha256: str) -> ArtifactIdentity:
         """Load an immutable identity and verify any bytes promised retained."""
         identity = self.get_registered_artifact(run_id, sha256)
@@ -1299,6 +1302,7 @@ class Repository:
                     observation_id,
                     target=f"unexpected_members={unexpected_members};unattributable_members={unattributable_members}",
                 )
+            self.release_result_capacity(run_id, submission.submission_id)
             return True
 
     def repair_request_state(self, run_id: str, request_uid: str) -> None:

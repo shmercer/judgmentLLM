@@ -7,7 +7,18 @@ import sqlite3
 from pathlib import Path
 
 from judgmentllm.persistence.authority import AuthorityBackpressure
+from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import IntegrityError
+
+RECOVERY_OWNER_CHARGE = 128 * 1024
+RECOVERY_OWNER_CAPACITY = 2 * RECOVERY_OWNER_CHARGE
+
+
+def recovery_reservation_id(operation_id: str) -> str:
+    """Keep control-write headroom distinct from retained evidence bytes."""
+    return "recovery-owner/" + semantic_digest(
+        "managed-recovery-owner-v1", operation_id
+    )
 
 
 def reserve_evidence_capacity(
@@ -19,6 +30,7 @@ def reserve_evidence_capacity(
     byte_limit: int,
     admission_limit: int,
     free_space_floor: int,
+    recovery_ownership: bool = False,
 ) -> None:
     """Reserve capacity in the same checked transaction as a new send intent.
 
@@ -39,29 +51,39 @@ def reserve_evidence_capacity(
         or not 0 <= free_space_floor <= 2**63 - 1
     ):
         raise ValueError("Evidence capacity requires bounded integer storage limits.")
-    prior = database.execute(
-        "SELECT byte_limit FROM authority_reservations WHERE run_id=? AND operation_id=?",
-        (run_id, operation_id),
-    ).fetchone()
-    if prior is not None:
-        if prior[0] != byte_limit:
+    requested = [(operation_id, byte_limit)]
+    if recovery_ownership:
+        requested.append(
+            (recovery_reservation_id(operation_id), RECOVERY_OWNER_CAPACITY)
+        )
+    needed: list[tuple[str, int]] = []
+    for key, size in requested:
+        prior = database.execute(
+            "SELECT byte_limit FROM authority_reservations WHERE run_id=? AND operation_id=?",
+            (run_id, key),
+        ).fetchone()
+        if prior is None:
+            needed.append((key, size))
+        elif prior[0] != size:
             raise IntegrityError(
                 "Existing operation has a different evidence reservation."
             )
+    if not needed:
         return
+    added = sum(size for _, size in needed)
     outstanding = database.execute(
         "SELECT coalesce(sum(remaining), 0) FROM authority_reservations"
     ).fetchone()[0]
     if (
-        outstanding + byte_limit > admission_limit
-        or outstanding + byte_limit + free_space_floor > shutil.disk_usage(root).free
+        outstanding + added > admission_limit
+        or outstanding + added + free_space_floor > shutil.disk_usage(root).free
     ):
         raise AuthorityBackpressure(
             "Local run storage is holding new submissions to preserve space for accepted evidence."
         )
-    database.execute(
+    database.executemany(
         "INSERT INTO authority_reservations VALUES (?,?,?,?)",
-        (run_id, operation_id, byte_limit, byte_limit),
+        ((run_id, key, size, size) for key, size in needed),
     )
 
 

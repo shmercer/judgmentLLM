@@ -72,34 +72,37 @@ class ManagedExecutor:
 
     def __init__(
         self,
-        root: Path,
+        catalog: ManagedCatalog,
         run_id: str,
         owner: OwnerInfo,
         path: Path,
         descriptor: int,
         generation: FileIdentity,
         binding: bytes,
+        recovery_only: bool,
     ) -> None:
-        self.root = root
+        self.root = catalog.root
+        self._catalog = catalog
         self.run_id = run_id
         self.owner = owner
         self._path = path
         self._descriptor = descriptor
         self._generation = generation
         self._binding = binding
+        self._recovery_only = recovery_only
         self._active = True
 
     def require_live(self) -> None:
         if not self._active or self.owner.pid != os.getpid():
             raise OwnershipError("Managed execution ownership was lost.")
         _require_lock(self._path, self._descriptor, self._generation)
-        ManagedCatalog(self.root).require_original_generation(self._binding)
+        self._catalog.require_original_generation(self._binding)
 
     @contextmanager
     def repository(self, *, read_only: bool = False) -> Generator[AuthorityRepository]:
         """Borrow the checked registry for a bounded local step."""
         self.require_live()
-        with authority_repository(self.root, read_only=read_only) as repository:
+        with authority_repository(self._catalog, read_only=read_only) as repository:
             if repository.original_generation != self._binding:
                 raise AuthorityNotReady(
                     "Managed execution requires the original store."
@@ -116,6 +119,8 @@ class ManagedExecutor:
         free_space_floor: int,
     ) -> _DispatchPermit:
         """Issue a live permit only after reserving capacity and checking commit."""
+        if self._recovery_only:
+            raise OwnershipError("A recovery owner cannot authorize new dispatch.")
         if prepared.run_id != self.run_id:
             raise OwnershipError("Managed scoring intent belongs to another run.")
         with self.repository() as repository:
@@ -137,7 +142,7 @@ class ManagedExecutor:
         finally:
             self._active = False
         try:
-            with authority_repository(self.root) as repository:
+            with authority_repository(self._catalog) as repository:
                 repository.clear_owner(self.run_id, self.owner.token)
         except AuthorityBackpressure:
             # Owner metadata is diagnostic once the physical lock releases.
@@ -147,21 +152,25 @@ class ManagedExecutor:
 
 @contextmanager
 def managed_executor(
-    root: str | Path,
+    root: str | Path | ManagedCatalog,
     run_id: str,
     *,
     admit: Callable[[AuthorityRepository], None] | None = None,
+    recovery_operation: str | None = None,
 ) -> Generator[ManagedExecutor]:
     """Bind the permanent run-lock name before committing an owner epoch."""
-    root = Path(root).absolute()
+    catalog = root if isinstance(root, ManagedCatalog) else ManagedCatalog(root)
+    root = catalog.root
     path = run_directory_path(root, run_id) / "executor.lock"
-    with authority_repository(root) as repository:
+    with authority_repository(catalog) as repository:
         repository.get_run(run_id)
         prior = repository.connection.execute(
             "SELECT device,inode FROM authority_executor_locks WHERE run_id=?",
             (run_id,),
         ).fetchone()
         if prior is None:
+            if recovery_operation is not None:
+                raise OwnershipError("Recovery requires its original executor lock.")
             for parent in (path.parent.parent, path.parent):
                 parent.mkdir(mode=0o700, exist_ok=True)
                 verify_trusted_directory(parent)
@@ -182,7 +191,7 @@ def managed_executor(
     # Always acquire the per-run fence before returning to the catalog. Holding
     # the catalog fence while waiting for another executor would invert locks.
     with verified_descriptor(path, generation) as descriptor, catalog_lock(descriptor):
-        with authority_repository(root) as repository:
+        with authority_repository(catalog) as repository:
             _require_lock(path, descriptor, generation)
             bound = repository.connection.execute(
                 "SELECT device,inode FROM authority_executor_locks WHERE run_id=?",
@@ -204,16 +213,26 @@ def managed_executor(
                 acquired_at=now,
                 heartbeat_at=now,
             )
-            with repository.transaction():
-                if bound is None:
-                    repository.connection.execute(
-                        "INSERT INTO authority_executor_locks VALUES (?,?,?)",
-                        (run_id, *map(str, generation)),
-                    )
-                repository.set_owner(run_id, owner)
+            if recovery_operation is not None:
+                repository.record_recovery_owner(run_id, recovery_operation, owner)
+            else:
+                with repository.transaction():
+                    if bound is None:
+                        repository.connection.execute(
+                            "INSERT INTO authority_executor_locks VALUES (?,?,?)",
+                            (run_id, *map(str, generation)),
+                        )
+                    repository.set_owner(run_id, owner)
             binding = repository.original_generation
         executor = ManagedExecutor(
-            root, run_id, owner, path, descriptor, generation, binding
+            catalog,
+            run_id,
+            owner,
+            path,
+            descriptor,
+            generation,
+            binding,
+            recovery_only=recovery_operation is not None,
         )
         try:
             yield executor

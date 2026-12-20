@@ -165,6 +165,10 @@ def _authorize(
     return sqlite3.SQLITE_DENY
 
 
+def _deny_access(*_: object) -> int:
+    return sqlite3.SQLITE_DENY
+
+
 @contextmanager
 def _process_slot(generation: FileIdentity) -> Generator[None]:
     # SQLite's POSIX locks can disappear if this process closes an unrelated
@@ -403,7 +407,9 @@ class ManagedCatalog:
             )
 
     @contextmanager
-    def snapshot(self) -> Generator[sqlite3.Connection]:
+    def snapshot(
+        self, *, before_pin: Callable[[ManagedSession], None] | None = None
+    ) -> Generator[sqlite3.Connection]:
         """Pin checked read state, then release the writer fence for other processes."""
         runtime = require_authority_runtime()
         qualify_volume(self.root)
@@ -424,10 +430,31 @@ class ManagedCatalog:
                     raise AuthorityNotReady(
                         "Managed snapshot storage barrier failed."
                     ) from exc
-                connection = opened.enter_context(closing(self._connect(runtime, "ro")))
+                connection = opened.enter_context(
+                    closing(
+                        self._connect(runtime, "ro" if before_pin is None else "rw")
+                    )
+                )
                 connection.execute("BEGIN")
                 self._require_activation(connection, binding)
-                connection.set_authorizer(partial(_authorize, snapshot=True))
+                if before_pin is not None:
+                    connection.execute("ROLLBACK")
+                    connection.set_authorizer(_authorize)
+                    session = ManagedSession(
+                        self, connection, binding, lock, database, wal, False
+                    )
+                    try:
+                        before_pin(session)
+                        session._require_active()
+                    finally:
+                        session.close()
+                    connection.set_authorizer(None)
+                    connection.execute("PRAGMA query_only=ON")
+                    # Start the read transaction before another writer can
+                    # change state used by the selected projection.
+                    connection.execute("BEGIN")
+                    self._require_activation(connection, binding)
+                connection.set_authorizer(_authorize)
             yield connection
 
     def require_open_names(
@@ -468,6 +495,7 @@ class ManagedSession:
     def close(self) -> None:
         """Invalidate access when the owning catalog scope closes."""
         self._active = False
+        self._connection.set_authorizer(_deny_access)
 
     @property
     def root(self) -> Path:
@@ -512,12 +540,12 @@ class ManagedSession:
             self._check_names()
             return cast(Checkpoint, result)
         except OSError as exc:
-            self._active = False
+            self.close()
             raise AuthorityNotReady(
                 "Managed checkpoint storage barrier failed."
             ) from exc
         except BaseException:
-            self._active = False
+            self.close()
             raise
 
     def _admit_write(self) -> None:
@@ -564,7 +592,11 @@ class ManagedSession:
         self._require_active()
         if self._read_only or self._connection.in_transaction:
             raise OwnershipError("Managed transaction requires an idle writer.")
-        self._check_names()
+        try:
+            self._check_names()
+        except BaseException:
+            self.close()
+            raise
         if not reserved:
             self._admit_write()
         try:
@@ -577,14 +609,19 @@ class ManagedSession:
             sync_file(self._wal)
             self._check_names()
         except BaseException as exc:
-            self._active = False
             if self._connection.in_transaction:
                 self._connection.set_authorizer(partial(_authorize, snapshot=True))
-                self._connection.execute("ROLLBACK")
+                try:
+                    self._connection.execute("ROLLBACK")
+                finally:
+                    self.close()
+            else:
+                self.close()
             if isinstance(exc, OSError):
                 raise AuthorityNotReady(
                     "Managed transaction storage barrier failed."
                 ) from exc
             raise
         finally:
-            self._connection.set_authorizer(_authorize)
+            if self._active:
+                self._connection.set_authorizer(_authorize)
