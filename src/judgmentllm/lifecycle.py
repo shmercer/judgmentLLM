@@ -48,6 +48,11 @@ from judgmentllm.decisions.handoff import (
     publish_decisions_handoff,
     read_decisions_delivery,
 )
+from judgmentllm.decisions.managed_cuts import (
+    open_portable_decisions_handoff,
+    publish_managed_decisions_handoff,
+    read_portable_decisions_delivery,
+)
 from judgmentllm.decisions.provenance import (
     DecisionsProvenanceReportV1,
     export_decisions_provenance,
@@ -102,6 +107,16 @@ from judgmentllm.lifecycle_models import (
 )
 from judgmentllm.models import ID, VersionedModel
 from judgmentllm.output_commitments import resolve_schema_selection
+from judgmentllm.persistence.authority import (
+    AuthorityBackpressure,
+    ManagedCatalog,
+    directory_uses_authority,
+)
+from judgmentllm.persistence.authority_backup import (
+    AuthorityBackupReport,
+    create_verified_backup,
+    verify_detached_backup,
+)
 from judgmentllm.persistence.models import (
     IntegrityError,
     NotFoundError,
@@ -496,6 +511,8 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             )
         elif isinstance(error, RegistryScratchUnavailable):
             category, message = "validation", str(error)
+        elif isinstance(error, AuthorityBackpressure):
+            category, message = "execution", str(error)
         elif isinstance(error, (IntegrityError, PersistenceError, sqlite3.Error)):
             category, message = (
                 "execution",
@@ -1920,9 +1937,26 @@ def publish_decisions_results(
     destination: Path | None = None,
     source_quiescent: bool = False,
     snapshot: bool = False,
+    cut_id: str | None = None,
 ) -> DecisionsHandoffReport:
     """Publish a comparative V5 cut or a settled Decisions rubric cut."""
     with _errors(run_id, store):
+        if directory_uses_authority(store):
+            if (
+                destination is None
+                or source_quiescent
+                or snapshot == (cut_id is not None)
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Managed Decisions publication requires --destination and "
+                    "either --snapshot or a saved --cut-id.",
+                )
+            return publish_managed_decisions_handoff(
+                ManagedCatalog(store), run_id, destination, cut_id=cut_id
+            )
+        if cut_id is not None:
+            raise LifecycleError("validation", "--cut-id requires a managed run store.")
         return publish_decisions_handoff(
             run_id,
             store=store,
@@ -1932,11 +1966,36 @@ def publish_decisions_results(
         )
 
 
+def backup_managed_store(*, store: Path, destination: Path) -> AuthorityBackupReport:
+    """Seal a verified detached copy of the original managed catalog."""
+    with _errors(store=store):
+        return create_verified_backup(ManagedCatalog(store), destination)
+
+
+def verify_managed_backup(
+    *, destination: Path, receipt_sha256: str
+) -> AuthorityBackupReport:
+    """Verify detached custody with no active-store handle."""
+    with _errors():
+        return verify_detached_backup(destination, receipt_sha256)
+
+
 def open_decisions_results(
-    run_id: str, *, store: Path, handoff_sha256: str, destination: Path | None = None
+    run_id: str,
+    *,
+    store: Path | None,
+    handoff_sha256: str,
+    destination: Path | None = None,
 ) -> DecisionsHandoffReport:
     """Verify an exact Decisions publication without querying current run state."""
     with _errors(run_id, store):
+        if store is None:
+            if destination is None:
+                raise LifecycleError(
+                    "validation",
+                    "Provide --destination for a portable Decisions export.",
+                )
+            return open_portable_decisions_handoff(run_id, destination, handoff_sha256)
         return open_decisions_handoff(
             run_id, store=store, handoff_sha256=handoff_sha256, destination=destination
         )
@@ -1945,13 +2004,23 @@ def open_decisions_results(
 def read_decisions_results(
     run_id: str,
     *,
-    store: Path,
+    store: Path | None,
     handoff_sha256: str,
     kind: DecisionsDeliveryKind = "results",
     max_bytes: int = 16 * 1024 * 1024,
+    destination: Path | None = None,
 ) -> DecisionsDeliveryV1:
     """Deliver verified immutable Decisions data without consulting mutable results."""
     with _errors():
+        if store is None and destination is not None:
+            return read_portable_decisions_delivery(
+                run_id, destination, handoff_sha256, kind=kind, max_bytes=max_bytes
+            )
+        if store is None or destination is not None:
+            raise LifecycleError(
+                "validation",
+                "Provide --store for an original run or --destination for a portable export.",
+            )
         return read_decisions_delivery(
             run_id,
             store=store,

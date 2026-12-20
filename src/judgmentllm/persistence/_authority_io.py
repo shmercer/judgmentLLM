@@ -32,6 +32,22 @@ def named_identity(path: Path) -> FileIdentity:
     return identity(path.lstat())
 
 
+def require_separate_output(store: Path, destination: Path) -> None:
+    """Keep detached files outside the active directory and its aliases."""
+    active = store.resolve(strict=True)
+    original = active.stat()
+    destination = destination.resolve()
+    if (
+        destination.is_relative_to(active)
+        or active.is_relative_to(destination)
+        or any(
+            parent.exists() and os.path.samestat(parent.stat(), original)
+            for parent in (destination, *destination.parents)
+        )
+    ):
+        raise IntegrityError("Choose a destination outside the active run store.")
+
+
 def verify_trusted_directory(path: Path) -> None:
     """Require a real local ancestry before opening authority-bearing names."""
     for part in (*reversed(path.parents), path):

@@ -1215,6 +1215,16 @@ def _provenance_types(
     return physical_version, physical_type, manifest_type
 
 
+def _physical_columns(
+    manifest: ExecutableRunManifestV8, physical_type: type[PhysicalProvenanceV1]
+) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name in physical_type.model_fields
+        if name != "reservation" or manifest.execution.mode == "bulk_live"
+    )
+
+
 @dataclass(frozen=True)
 class _DecisionsCut:
     bundle_id: str
@@ -1318,11 +1328,7 @@ def _project_provenance(
                 csv.writer(physicals_csv),
             )
             question_writer.writerow(QuestionProvenanceV1.model_fields)
-            physical_columns = tuple(
-                name
-                for name in physical_type.model_fields
-                if name != "reservation" or manifest.execution.mode == "bulk_live"
-            )
+            physical_columns = _physical_columns(manifest, physical_type)
             physical_writer.writerow(physical_columns)
             for physical in physical_rows(
                 repository,

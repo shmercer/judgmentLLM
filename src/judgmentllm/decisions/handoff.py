@@ -88,6 +88,7 @@ _ROWS_LIMIT = 16 * 1024 * 1024
 _RECOVERY_REFERENCE = "handoff.json"
 _DIGEST = TypeAdapter(SHA256)
 _RUN_ID = TypeAdapter(ID)
+_ReadCutObject = Callable[[Path, ArtifactIdentity, int], bytes]
 
 
 class DecisionsHandoffV1(StrictModel):
@@ -1222,27 +1223,7 @@ def _publish_snapshot(
     manifest.verify_bound_start_identity(root, run.created_at)
 
     def capture(repository: Repository) -> None:
-        summary = repository.summary(run_id)
-        admitted = repository.connection.execute(
-            "SELECT COUNT(DISTINCT task_id) FROM results WHERE run_id=? AND status='complete'",
-            (run_id,),
-        ).fetchone()[0]
-        pending = repository.connection.execute(
-            "SELECT COUNT(*) FROM attempts WHERE run_id=? AND state IN "
-            "('prepared','claimed','submitting','acknowledged','response_saved','uncertain')",
-            (run_id,),
-        ).fetchone()[0]
-        coverage.append(
-            DecisionsCutCoverageV1(
-                planned_assessments=manifest.logical_task_count,
-                planned_requests=manifest.initial_transport_count,
-                admitted_assessments=admitted,
-                unresolved_attempts=summary.unresolved_submissions,
-                execution_settled=pending == 0
-                and summary.unresolved_submissions == 0
-                and summary.state in {"completed", "partial", "failed", "cancelled"},
-            )
-        )
+        coverage.append(snapshot_coverage(repository, manifest))
 
     coverage: list[DecisionsCutCoverageV1] = []
     bundle = export_decisions_provenance(
@@ -1285,10 +1266,44 @@ def _publish_snapshot(
     return _publish_receipt(root, directory, receipt)
 
 
+def snapshot_coverage(
+    repository: Repository, manifest: ExecutableRunManifestV8
+) -> DecisionsCutCoverageV1:
+    """Observe result coverage and pending work within the selected snapshot."""
+    run_id = manifest.run_id
+    summary = repository.summary(run_id)
+    admitted = repository.connection.execute(
+        "SELECT COUNT(DISTINCT task_id) FROM results WHERE run_id=? AND status='complete'",
+        (run_id,),
+    ).fetchone()[0]
+    pending = repository.connection.execute(
+        "SELECT COUNT(*) FROM attempts WHERE run_id=? AND state IN "
+        "('prepared','claimed','submitting','acknowledged','response_saved','uncertain')",
+        (run_id,),
+    ).fetchone()[0]
+    return DecisionsCutCoverageV1(
+        planned_assessments=manifest.logical_task_count,
+        planned_requests=manifest.initial_transport_count,
+        admitted_assessments=admitted,
+        unresolved_attempts=summary.unresolved_submissions,
+        execution_settled=pending == 0
+        and summary.unresolved_submissions == 0
+        and summary.state in {"completed", "partial", "failed", "cancelled"},
+    )
+
+
 def _verify_snapshot(
-    directory: Path, receipt: DecisionsHandoffV5, manifest: ExecutableRunManifestV8
+    directory: Path,
+    receipt: DecisionsHandoffV5,
+    manifest: ExecutableRunManifestV8,
+    *,
+    read_object: _ReadCutObject | None = None,
 ) -> None:
-    raw = _provenance_bytes(directory, receipt)
+    if read_object is None:
+        raw = _provenance_bytes(directory, receipt)
+        read_object = _read_object
+    else:
+        raw = read_object(directory, receipt.provenance_manifest, _METADATA_LIMIT)
     bundle = _parse_provenance(raw)
     cut = [
         receipt.run_id,
@@ -1330,10 +1345,10 @@ def _verify_snapshot(
     # and named question evidence. Recheck every immutable companion and link
     # canonical results to the exact projected question and result digest.
     for file in bundle.files[1:]:
-        _read_object(directory, file.artifact, _ROWS_LIMIT)
+        read_object(directory, file.artifact, _ROWS_LIMIT)
     outcomes: dict[tuple[str, str, str], tuple[str, str]] = {}
     questions = bundle.files[0]
-    for line in BytesIO(_read_object(directory, questions.artifact, _ROWS_LIMIT)):
+    for line in BytesIO(read_object(directory, questions.artifact, _ROWS_LIMIT)):
         question = QuestionProvenanceV1.model_validate_json(line)
         if question.identity.run_id != receipt.run_id:
             raise IntegrityError("Decisions snapshot question belongs to another run")
@@ -1355,7 +1370,7 @@ def _verify_snapshot(
         raise IntegrityError("Decisions snapshot result count differs")
     admitted: set[str] = set()
     result_type = RubricResult if manifest.task_kind == "rubric" else PairwiseResult
-    for line in BytesIO(_read_object(directory, receipt.results, _ROWS_LIMIT)):
+    for line in BytesIO(read_object(directory, receipt.results, _ROWS_LIMIT)):
         result = result_type.model_validate_json(line)
         key = (result.request_uid, result.attempt_id, result.task_id)
         if (
@@ -1938,9 +1953,30 @@ def read_decisions_delivery(
             _RECEIPT_LIMIT,
         )
     )
+    return deliver_decisions_companion(
+        directory, receipt, opened.handoff_sha256, kind=kind, max_bytes=max_bytes
+    )
+
+
+def deliver_decisions_companion(
+    directory: Path,
+    receipt: DecisionsHandoffV1,
+    handoff_sha256: SHA256,
+    *,
+    kind: DecisionsDeliveryKind,
+    max_bytes: int,
+    read_object: _ReadCutObject | None = None,
+) -> DecisionsDeliveryV1:
+    """Deliver one digest-verified companion from a previously verified receipt."""
+    if type(max_bytes) is not int or not 1 <= max_bytes <= _ROWS_LIMIT:
+        raise LifecycleError("usage", "invalid Decisions delivery byte limit")
     artifact = receipt.results
     if kind != "results":
-        bundle = _parse_provenance(_provenance_bytes(directory, receipt))
+        bundle = _parse_provenance(
+            _provenance_bytes(directory, receipt)
+            if read_object is None
+            else read_object(directory, receipt.provenance_manifest, _METADATA_LIMIT)
+        )
         file = next((f for f in bundle.files if f.name == f"{kind}.jsonl"), None)
         if file is None:
             raise LifecycleError(
@@ -1952,11 +1988,13 @@ def read_decisions_delivery(
             "validation", "verified Decisions delivery exceeds the byte limit"
         )
     return DecisionsDeliveryV1(
-        run_id=run_id,
-        handoff_sha256=opened.handoff_sha256,
+        run_id=receipt.run_id,
+        handoff_sha256=handoff_sha256,
         kind=kind,
         artifact_sha256=artifact.sha256,
         byte_length=artifact.byte_length,
         coverage=receipt.coverage if isinstance(receipt, DecisionsHandoffV5) else None,
-        jsonl=_read_object(directory, artifact, max_bytes).decode("utf-8"),
+        jsonl=(read_object or _read_object)(directory, artifact, max_bytes).decode(
+            "utf-8"
+        ),
     )

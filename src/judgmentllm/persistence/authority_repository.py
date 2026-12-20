@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
 from judgmentllm.batch_models import BatchOperationIntentV1
+from judgmentllm.decisions.outcomes import DecisionsOutcomeVectorV1, publish_outcomes
+from judgmentllm.decisions.transport import DecisionsCommitmentV1
+from judgmentllm.io import Result
 from judgmentllm.persistence.authority import (
     AuthorityBackpressure,
     ManagedCatalog,
@@ -24,11 +27,13 @@ from judgmentllm.persistence.authority_capacity import (
 from judgmentllm.persistence.authority_content import (
     ManagedContent,
     ManagedReceiptStore,
+    ReservedCapture,
     bind_reference,
     copy_verified,
     require_sealed_object,
 )
 from judgmentllm.persistence.evidence import (
+    DecisionsEvidenceReceiptV2,
     EvidenceReceipt,
     commit_received_observation,
     evidence_digest,
@@ -55,6 +60,7 @@ from judgmentllm.persistence.receipts import (
     publish_receipt,
 )
 from judgmentllm.persistence.repository import Repository
+from judgmentllm.persistence.transport_receipts import read_transport_commitment
 
 
 class AuthorityRepository(Repository):
@@ -282,6 +288,90 @@ class AuthorityRepository(Repository):
             )
 
         return self.record_reserved_fact(fact, owner_token, admit)
+
+    def stage_reserved_content(
+        self,
+        run_id: str,
+        operation_id: str,
+        component: str,
+        identity: ArtifactIdentity,
+        pieces: Iterable[bytes],
+        *,
+        owner_token: str,
+    ) -> ArtifactIdentity:
+        """Stage exact approved bytes while the calling executor holds ownership."""
+        if not component or len(component) > 128:
+            raise ValueError("Managed evidence requires a bounded component name.")
+        if self._depth or self.connection.in_transaction:
+            raise IntegrityError("Managed evidence staging requires an idle writer.")
+        self.require_owner(run_id, owner_token)
+        if identity.relative_path != f"objects/{identity.sha256[:2]}/{identity.sha256}":
+            raise IntegrityError("Managed evidence requires a retained identity.")
+        return ManagedContent(self._session).put_stream(
+            pieces,
+            identity.media_type,
+            max_bytes=identity.byte_length,
+            expected_length=identity.byte_length,
+            expected_sha256=identity.sha256,
+            reserved=ReservedCapture(run_id, operation_id, component),
+        )
+
+    def commit_decisions_group(
+        self,
+        vector: DecisionsOutcomeVectorV1,
+        results: Sequence[Result],
+        *,
+        owner_token: str,
+    ) -> bool:
+        """Bind attribution to a committed observation and admit its exact group."""
+        identity = vector.identity
+        run_id = identity.run_id
+        store = self.receipt_store(run_id)
+        manifest = self.get_manifest(run_id).artifact.sha256
+        commitment = read_transport_commitment(store, identity.attempt_id)
+        evidence = self.get_evidence_for_observation(run_id, vector.observation_id)
+        if (
+            not isinstance(commitment, DecisionsCommitmentV1)
+            or commitment.identity != identity
+            or vector.commitment_sha256 != commitment.commitment_sha256
+            or tuple(answer.key for answer in vector.answers)
+            != tuple(question.key for question in commitment.questions)
+            or not isinstance(evidence, DecisionsEvidenceReceiptV2)
+            or evidence.identity.submission_id != identity.submission_id
+            or evidence.identity.attempt_id != identity.attempt_id
+            or evidence.correlation_id != identity.correlation_id
+            or evidence.original is None
+            or evidence.original.sha256 != vector.response_sha256
+            or vector.result_sha256
+            != tuple(semantic_digest("normalized-result", row) for row in results)
+            or any(row.manifest_sha256 != manifest for row in results)
+        ):
+            raise IntegrityError(
+                "Managed Decisions results differ from accepted evidence."
+            )
+        encoded_size = len(canonical_bytes(vector)) + sum(
+            len(canonical_bytes(row)) for row in results
+        )
+        reserved = ReservedEvidence(
+            run_id,
+            identity.submission_id,
+            semantic_digest("managed-decisions-result-vector-v1", vector),
+            32 * 1024 * (1 + len(results)) + 4 * encoded_size,
+        )
+
+        def admit() -> None:
+            artifact = publish_outcomes(store, vector)
+            self.register_artifact(run_id, artifact)
+            self.commit_results(
+                run_id,
+                identity.attempt_id,
+                results,
+                observation_id=vector.observation_id,
+                unexpected_members=vector.unexpected_members,
+                unattributable_members=vector.unattributable_members,
+            )
+
+        return self.record_reserved_fact(reserved, owner_token, admit)
 
     def commit_accepted_acknowledgment(
         self,

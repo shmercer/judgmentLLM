@@ -1,0 +1,182 @@
+"""Create and verify detached copies of a checked active catalog."""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import tempfile
+from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
+from time import monotonic
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+from judgmentllm.persistence._authority_io import require_separate_output
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_content import copy_verified
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.models import (
+    SHA256,
+    ArtifactIdentity,
+    ExecutionModel,
+    IntegrityError,
+    PersistenceError,
+)
+from judgmentllm.persistence.schema import verify_authority_schema
+
+_BLOCK = 1024**2
+_RECEIPT_LIMIT = 4096
+_RECEIPT_NAME = "backup.json"
+_SQLITE_MEDIA = "application/vnd.sqlite3"
+
+
+class AuthorityBackupV1(ExecutionModel):
+    backup_version: Literal[1] = 1
+    database: ArtifactIdentity
+    run_count: Annotated[int, Field(ge=0)]
+    retained_objects: Annotated[int, Field(ge=0)]
+    retained_bytes: Annotated[int, Field(ge=0)]
+
+
+class AuthorityBackupReport(ExecutionModel):
+    receipt_sha256: SHA256
+    backup: AuthorityBackupV1
+
+
+def _database_inventory(database: Path) -> tuple[int, int, int]:
+    # Only detached private copies reach this factory. The active database
+    # always opens through ManagedCatalog, even for the backup source.
+    try:
+        with closing(
+            sqlite3.connect(f"{database.as_uri()}?mode=ro&immutable=1", uri=True)
+        ) as connection:
+            connection.execute("PRAGMA trusted_schema=OFF")
+            if connection.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise IntegrityError("Detached backup requires a single SQLite file.")
+            verify_authority_schema(connection)
+            if (
+                connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+                or connection.execute("PRAGMA foreign_key_check").fetchone() is not None
+            ):
+                raise IntegrityError("Detached backup failed SQLite integrity checks.")
+            (runs,) = connection.execute("SELECT count(*) FROM runs").fetchone()
+            count = size = 0
+            for digest, length in connection.execute(
+                "SELECT sha256,byte_length FROM authority_objects"
+            ):
+                copy_verified(
+                    connection,
+                    ArtifactIdentity(
+                        sha256=digest,
+                        byte_length=length,
+                        relative_path=f"objects/{digest[:2]}/{digest}",
+                    ),
+                    None,
+                    max_bytes=length,
+                )
+                count += 1
+                size += length
+            return runs, count, size
+    except sqlite3.Error as exc:
+        raise IntegrityError("Detached backup database could not be verified.") from exc
+
+
+def _copy_snapshot(catalog: ManagedCatalog, target: Path) -> None:
+    busy_since: float | None = None
+
+    def progress(status: int, _remaining: int, _total: int) -> None:
+        nonlocal busy_since
+        if status in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            current = monotonic()
+            busy_since = current if busy_since is None else busy_since
+            if current - busy_since > 10:
+                raise PersistenceError(
+                    "Managed backup is waiting for a locked database."
+                )
+        else:
+            busy_since = None
+
+    with closing(sqlite3.connect(target)) as destination:
+        with catalog.snapshot() as source:
+            source.backup(destination, pages=256, progress=progress, sleep=0.05)
+        if destination.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+            raise IntegrityError("Detached backup could not close its SQLite journal.")
+
+
+def _blocks(path: Path, length: int) -> Iterator[bytes]:
+    with open_regular_file(path, byte_length=length) as stream:
+        while block := stream.read(_BLOCK):
+            yield block
+
+
+def create_verified_backup(
+    catalog: ManagedCatalog, destination: Path
+) -> AuthorityBackupReport:
+    """Copy a consistent checked snapshot and seal it only after verification."""
+    require_separate_output(catalog.root, destination)
+    with tempfile.TemporaryDirectory(
+        prefix=".backup-", dir=catalog.root.parent
+    ) as root:
+        database = Path(root) / "backup.sqlite3"
+        _copy_snapshot(catalog, database)
+        count, retained_objects, retained_bytes = _database_inventory(database)
+        length = database.stat().st_size
+        output = ArtifactStore(destination, bounded_reads=True)
+        identity = output.put_stream(
+            _blocks(database, length), _SQLITE_MEDIA, expected_length=length
+        )
+        receipt = AuthorityBackupV1(
+            database=identity,
+            run_count=count,
+            retained_objects=retained_objects,
+            retained_bytes=retained_bytes,
+        )
+        reference = output.put(canonical_bytes(receipt), "application/json")
+        output.publish_reference(reference, _RECEIPT_NAME)
+    return AuthorityBackupReport(receipt_sha256=reference.sha256, backup=receipt)
+
+
+def verify_detached_backup(
+    destination: Path, receipt_sha256: SHA256
+) -> AuthorityBackupReport:
+    """Verify a pinned backup without opening any active store."""
+    output = ArtifactStore(destination, create=False, bounded_reads=True)
+    raw = output.read_reference(_RECEIPT_NAME, max_bytes=_RECEIPT_LIMIT)
+    if bytes_digest(raw) != receipt_sha256:
+        raise IntegrityError("Detached backup differs from the pinned receipt.")
+    receipt = AuthorityBackupV1.model_validate_json(raw)
+    artifact = receipt.database
+    if (
+        canonical_bytes(receipt) != raw
+        or artifact.media_type != _SQLITE_MEDIA
+        or artifact.relative_path != f"objects/{artifact.sha256[:2]}/{artifact.sha256}"
+    ):
+        raise IntegrityError("Detached backup metadata is invalid.")
+    assert artifact.relative_path is not None
+    with tempfile.TemporaryDirectory(prefix="judgmentllm-backup-") as root:
+        private = Path(root) / "backup.sqlite3"
+        digest = hashlib.sha256()
+        length = 0
+        with private.open("xb") as stream:
+            for block in _blocks(
+                output.reference_path(artifact.relative_path), artifact.byte_length
+            ):
+                length += len(block)
+                if length > artifact.byte_length:
+                    raise IntegrityError(
+                        "Detached backup exceeds its committed length."
+                    )
+                digest.update(block)
+                stream.write(block)
+        if length != artifact.byte_length or digest.hexdigest() != artifact.sha256:
+            raise IntegrityError("Detached backup differs from its committed database.")
+        if _database_inventory(private) != (
+            receipt.run_count,
+            receipt.retained_objects,
+            receipt.retained_bytes,
+        ):
+            raise IntegrityError("Detached backup inventory differs from its receipt.")
+    return AuthorityBackupReport(receipt_sha256=receipt_sha256, backup=receipt)

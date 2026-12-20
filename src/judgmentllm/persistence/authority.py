@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -108,7 +109,9 @@ class ReservedEvidence:
         )
         if changed.rowcount != 1:
             raise AuthorityBackpressure(
-                "Accepted evidence has insufficient reserved run capacity."
+                "Accepted evidence has insufficient reserved run capacity. "
+                "Keep the original store and accepted evidence, then resolve the "
+                "operation's capacity hold before resuming. Do not resubmit."
             )
         connection.execute(
             "INSERT INTO authority_reservation_charges VALUES (?,?,?,?)",
@@ -631,6 +634,16 @@ class ManagedSession:
                     self.close()
             else:
                 self.close()
+            if (
+                isinstance(exc, sqlite3.Error)
+                and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_FULL
+            ) or (
+                isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}
+            ):
+                raise AuthorityBackpressure(
+                    "Managed run storage is full. Free space on the active local "
+                    "volume and reopen the original store for checked recovery."
+                ) from exc
             if isinstance(exc, OSError):
                 raise AuthorityNotReady(
                     "Managed transaction storage barrier failed."

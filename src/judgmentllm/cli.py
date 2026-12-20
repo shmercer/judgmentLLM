@@ -29,7 +29,10 @@ from judgmentllm.cli_controls import (
 from judgmentllm.config import RunSpecV2, RunSpecV3, RunSpecV4, load_run_spec
 from judgmentllm.decisions.handoff import DecisionsDeliveryKind
 from judgmentllm.decisions.records import DecisionsPreparationBindingV1
-from judgmentllm.installed_identity import read_installed_identity
+from judgmentllm.installed_identity import (
+    read_installed_identity,
+    read_managed_installation,
+)
 from judgmentllm.lifecycle import (
     LifecycleError,
     MockExecutionOptions,
@@ -37,6 +40,7 @@ from judgmentllm.lifecycle import (
     RunStatus,
     RunSummary,
     _run_config,  # pyright: ignore[reportPrivateUsage]
+    backup_managed_store,
     cancel_run,
     decisions_retry_eligibility,
     estimate_run,
@@ -54,6 +58,7 @@ from judgmentllm.lifecycle import (
     retry_decisions,
     start_grouped_decisions,
     validate_inputs,
+    verify_managed_backup,
 )
 from judgmentllm.native_batch import export_batch_provenance
 from judgmentllm.planning import validate_run
@@ -295,9 +300,18 @@ MockNoReconciliationOption = Annotated[
 
 
 @app.command("installed-identity")
-def installed_identity(json_output: JsonOption = False) -> None:
+def installed_identity(
+    managed: Annotated[
+        bool,
+        typer.Option(help="Verify the installed payload and loaded managed runtime."),
+    ] = False,
+    json_output: JsonOption = False,
+) -> None:
     """Report installed build identity and offline named Batch audit compatibility."""
-    perform(read_installed_identity)
+    if managed:
+        perform(read_managed_installation)
+    else:
+        perform(read_installed_identity)
 
 
 @auth_app.command("status")
@@ -714,6 +728,38 @@ def runs_cancel(
     perform(lambda: cancel_run(run, store=store))
 
 
+@runs_app.command("backup")
+def runs_backup(
+    store: Annotated[Path, typer.Option(help="Original managed run store.")],
+    destination: Annotated[
+        Path, typer.Option(help="Private detached backup directory.")
+    ],
+    json_output: JsonOption = False,
+) -> None:
+    """Verify and publish a detached copy of a managed store."""
+    perform(
+        lambda: backup_managed_store(store=store, destination=destination),
+        inspect_on_error=False,
+    )
+
+
+@runs_app.command("verify-backup")
+def runs_verify_backup(
+    destination: Annotated[Path, typer.Option(help="Directory holding the backup.")],
+    receipt_sha256: Annotated[
+        str, typer.Option(help="Exact saved backup receipt digest.")
+    ],
+    json_output: JsonOption = False,
+) -> None:
+    """Verify a pinned backup independently of the active catalog."""
+    perform(
+        lambda: verify_managed_backup(
+            destination=destination, receipt_sha256=receipt_sha256
+        ),
+        inspect_on_error=False,
+    )
+
+
 @runs_app.command("decisions-eligibility")
 def runs_decisions_eligibility(
     run: HandoffRunOption,
@@ -878,7 +924,7 @@ def results_publish_decisions(
     destination: Annotated[
         Path | None,
         typer.Option(
-            help="Publish a grouped comparative cut to a new directory outside the run store."
+            help="Publish a research cut to a directory outside the active run store."
         ),
     ] = None,
     source_quiescent: Annotated[
@@ -895,6 +941,9 @@ def results_publish_decisions(
             help="Publish the current immutable Decisions cut, including partial work.",
         ),
     ] = False,
+    cut_id: Annotated[
+        str | None, typer.Option(help="Regenerate an exact saved managed cut.")
+    ] = None,
 ) -> None:
     """Publish a comparative V5 or settled Decisions rubric cut offline."""
     perform(
@@ -904,6 +953,7 @@ def results_publish_decisions(
             destination=destination,
             source_quiescent=source_quiescent,
             snapshot=snapshot,
+            cut_id=cut_id,
         )
     )
 
@@ -911,12 +961,15 @@ def results_publish_decisions(
 @results_app.command("open-decisions")
 def results_open_decisions(
     run: HandoffRunOption,
-    store: Annotated[Path, typer.Option(help="Original local run store.")],
     handoff_sha256: Annotated[
         str, typer.Option(help="Exact digest saved from results publish-decisions.")
     ],
+    store: Annotated[
+        Path | None, typer.Option(help="Original store for a historical publication.")
+    ] = None,
     destination: Annotated[
-        Path | None, typer.Option(help="Directory used for a separate publication.")
+        Path | None,
+        typer.Option(help="Directory holding the separate research export."),
     ] = None,
     json_output: JsonOption = False,
 ) -> None:
@@ -931,10 +984,16 @@ def results_open_decisions(
 @results_app.command("read-decisions")
 def results_read_decisions(
     run: HandoffRunOption,
-    store: Annotated[Path, typer.Option(help="Original local run store.")],
     handoff_sha256: Annotated[
         str, typer.Option(help="Pinned verified Decisions handoff digest.")
     ],
+    store: Annotated[
+        Path | None, typer.Option(help="Original store for a historical publication.")
+    ] = None,
+    destination: Annotated[
+        Path | None,
+        typer.Option(help="Directory holding the portable Decisions export."),
+    ] = None,
     kind: Annotated[DecisionsDeliveryKind, typer.Option()] = "results",
     max_response_bytes: Annotated[int, typer.Option(min=1024, max=16 * 1024 * 1024)] = 4
     * 1024
@@ -952,6 +1011,7 @@ def results_read_decisions(
             handoff_sha256=handoff_sha256,
             kind=kind,
             max_bytes=max_response_bytes,
+            destination=destination,
         ),
         inspect_on_error=False,
         max_response_bytes=max_response_bytes,

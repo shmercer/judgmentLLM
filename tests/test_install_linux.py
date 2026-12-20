@@ -165,6 +165,29 @@ def test_success_and_existing_destination(tmp_path: Path) -> None:
     assert marker.read_text() == "existing"
 
 
+def test_managed_bundle_requires_the_expected_runtime_profile(tmp_path: Path) -> None:
+    profile = "b" * 64
+    source = f"""import json, sys
+def main():
+ print(json.dumps({{"command": "installed-identity", "status": "ok", "data": {{
+  "package_version": "1.0", "package_payload_sha256": "{PAYLOAD}",
+  "managed_runtime_profile_id": "{profile}" if "--managed" in sys.argv else None
+ }}}}))
+"""
+    path, _ = fixture(tmp_path, console_source=source)
+    manifest = json.loads(path.read_text())
+    manifest.update(schema_version=2, managed_runtime_profile_id=profile)
+    path.write_text(json.dumps(manifest))
+    result = run(path, tmp_path / "matching")
+    assert result.returncode == 0, result.stderr
+    manifest["managed_runtime_profile_id"] = "c" * 64
+    path.write_text(json.dumps(manifest))
+    result = run(path, tmp_path / "mismatch")
+    assert result.returncode == 1
+    assert "identity does not match the manifest" in result.stderr
+    assert "RUBRICLLM_BACKEND" not in result.stdout
+
+
 def test_corrupt_wheel_does_not_touch_existing_installation(tmp_path: Path) -> None:
     manifest, wheel = fixture(tmp_path)
     wheel.write_bytes(b"corrupt")

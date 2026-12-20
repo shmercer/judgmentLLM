@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from io import BytesIO
-from itertools import islice
+from itertools import chain, islice
 from typing import TYPE_CHECKING, BinaryIO, cast
 
 from judgmentllm.persistence.authority import (
@@ -114,7 +114,9 @@ class ManagedContent:
         length = 0
         ordinal = 0
         pieces = _chunked(chunks)
-        while batch := tuple(islice(pieces, _CHUNKS_PER_COMMIT)):
+        first = next(pieces, None)
+        while first is not None:
+            batch = tuple(chain((first,), islice(pieces, _CHUNKS_PER_COMMIT - 1)))
             for part in batch:
                 length += len(part)
                 if length > max_bytes or (
@@ -124,6 +126,16 @@ class ManagedContent:
                         "Managed content exceeds its committed length or limit."
                     )
                 digest.update(part)
+            first = next(pieces, None)
+            if first is None and (
+                (expected_sha256 is not None and digest.hexdigest() != expected_sha256)
+                or (expected_length is not None and length != expected_length)
+            ):
+                # An incomplete final group cannot acquire a reservation charge
+                # or an ordinal that would prevent replay of the original bytes.
+                raise ArtifactIntegrityError(
+                    "Managed content differs from its expected identity."
+                )
             charge = None
             if reserved is not None:
                 lengths_and_digests = [

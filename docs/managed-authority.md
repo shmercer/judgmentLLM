@@ -9,12 +9,27 @@ verified exports.
 
 Managed format v1 expects a private, local researcher-owned directory and
 the approved standalone CPython 3.12.16 / SQLite 3.55.0 distribution. The
-runtime allowlist binds the executable, SQLite source and platform library.
+runtime allowlist binds the executable, loaded SQLite component, SQLite
+source and complete compile-options list. The Windows profile also binds
+the loaded SQLite and CPython DLLs and the stock virtual-environment launcher.
+Windows checks the native machine and process via
+[`IsWow64Process2`](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2)
+so the offline install does not rely on environment machine hints.
 Use the exact architecture archive recorded in `authority_runtime.py`. Linux
 ext4, Intel macOS APFS and fixed local Windows NTFS are the initial native
 qualification targets. Do not advertise Apple Silicon or Windows ARM64 on
 the basis of an x86-64 result. A user's project, cloud or institution storage
 and verified exports can be separate from the active local run location.
+
+The shared offline installer accepts a version 2 manifest with
+`managed_runtime_profile_id`. It verifies the exact wheel bytes before
+installation and calls `judgmentllm installed-identity --managed --json`
+in the new environment. The check verifies the installed Python payload
+against the wheel record and reports the native profile and archive
+identities. Both R clients will compare the same backend payload identity
+and qualified native runtime profile. Version 1 manifests remain available
+for historical workflows. R client enforcement and native installation
+acceptance remain pending.
 
 The managed SQLite file is `authority.sqlite3`. Bootstrap exclusively creates
 the stable owner lock, DB, retained WAL and activation marker. It checks
@@ -78,6 +93,42 @@ backup or export must have its own read contract independent of activation.
   Optional artifacts, published exports and research archives are projections
   and do not grant execution authority.
 
+## Staging and detached files
+
+- A reserved stage belongs to one admitted physical operation and one
+  retained component. Recover the exact validated source for that component.
+  Complete groups retained before interruption can be replayed without
+  another capacity debit. A short final group leaves no committed partial
+  ordinal. If capacity runs out, preserve the original store and the
+  already accepted evidence. Reconcile the operation under its original lock
+  before admitting further work.
+- Incomplete preparation remains closed until the ordinary verification
+  and seal commit succeeds. The transient file contexts remove their own
+  private scratch files on ordinary exit. After process interruption, a
+  private staging file or unsealed catalog stage remains inert. A subsequent
+  process does not discover or promote it. Sealed content and saved cuts
+  remain retained. Automatic orphan reclamation is disabled pending a
+  checked reachability inventory for manifests, receipt links, accepted
+  operations and every historical cut. Age or absence from a named-reference
+  table cannot establish that a retained object is disposable.
+- Select a managed Decisions cut with `results publish-decisions --snapshot
+  --destination <directory> --store <original-store> --run <id>`. If output
+  publication fails after selection, use the reported `--cut-id` with the
+  original store and an appropriate destination. A separate process can
+  reopen a successful research export using `results open-decisions
+  --destination <directory> --run <id> --handoff-sha256 <digest>`.
+  Projects and input files can stay in their ordinary locations. When a
+  destination does not support publishing the export's retained objects,
+  publish locally and copy the completed export directory, then verify it at
+  the destination using the original receipt digest.
+- `runs backup` makes a checked copy of a pinned catalog using the SQLite
+  backup API. It verifies the detached database, foreign keys and retained
+  object content before publishing its receipt. `runs verify-backup`
+  rechecks the detached database and every retained object's digest using
+  the caller's pinned receipt. A backup can contain the retained data from
+  all runs in the active store. Keep it private. The active store requires
+  its original qualified location and activation binding for continuation.
+
 ## Integration and acceptance
 
 The internal Decisions preparation path uses the existing index, transport,
@@ -90,12 +141,14 @@ continues to use its existing objects and encoding.
 Registered Decisions seal preflight, bounded account and invocation facts,
 accepted acknowledgments, observations, initial usage and selected Batch facts
 share the managed read and write primitives. The shared observation commit
-binds retained response and evidence metadata atomically. A result cut can
-pin its read view under the selection fence and release the fence before
-projection. Public preparation,
-execution, retry, handoff publication and original-run recovery remain
-integration gates. The R clients depend on the versioned CLI and verified
-exports.
+binds retained response and evidence metadata atomically. Managed Decisions
+result admission binds the retained response, transport, named answers and
+exact normalized group before using reserved capacity. A selected cut retains
+canonical scientific provenance and coverage. It replays exact normalized
+results through its result watermark, even after new results or usage revisions
+arrive. The CLI can regenerate an earlier export and reopen it without the
+active catalog. Public managed preparation, provider execution, retry and
+original-run continuation remain integration gates, as do both R clients.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

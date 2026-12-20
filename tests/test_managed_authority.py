@@ -11,12 +11,14 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from judgmentllm.persistence import authority
+from judgmentllm.persistence import authority, authority_runtime
 from judgmentllm.persistence.authority import (
+    AuthorityBackpressure,
     AuthorityNotReady,
     ManagedCatalog,
     directory_uses_authority,
@@ -27,6 +29,7 @@ from judgmentllm.persistence.authority_runtime import (
     require_authority_runtime,
 )
 from judgmentllm.persistence.models import (
+    ArtifactIdentity,
     ArtifactIntegrityError,
     IntegrityError,
     OwnershipError,
@@ -60,6 +63,34 @@ def test_runtime_rejection_cannot_initialize_managed_storage(
         with monkeypatch.context() as wrong_runtime:
             wrong_runtime.setattr(sqlite3, "sqlite_version", "0.0.0")
             with pytest.raises(AuthorityRuntimeError, match="qualified"):
+                ManagedCatalog(root).bootstrap()
+    finally:
+        require_authority_runtime.cache_clear()
+    assert not root.exists()
+
+
+@pytest.mark.parametrize(
+    "component", ["sqlite_extension_sha256", "sqlite_compile_options_sha256"]
+)
+def test_managed_runtime_rejects_unqualified_loaded_sqlite(
+    managed_parent: Path, monkeypatch: pytest.MonkeyPatch, component: str
+) -> None:
+    profile = require_authority_runtime()
+    assert len(profile.profile_id) == 64
+    unqualified = replace(profile, **{component: "0" * 64})
+    assert unqualified.profile_id != profile.profile_id
+    root = managed_parent / "untouched"
+    require_authority_runtime.cache_clear()
+    try:
+        with monkeypatch.context() as wrong_runtime:
+            wrong_runtime.setitem(
+                authority_runtime._PROFILES,  # pyright: ignore[reportPrivateUsage]
+                sys.platform,
+                unqualified,
+            )
+            with pytest.raises(
+                AuthorityRuntimeError, match="SQLite.*qualified profile"
+            ):
                 ManagedCatalog(root).bootstrap()
     finally:
         require_authority_runtime.cache_clear()
@@ -804,6 +835,32 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
             "INSERT INTO batch_preparations VALUES ('batch','shard',0,?,?)",
             (artifact.sha256, canonical_bytes(shard).decode()),
         )
+        second_shard = shard.model_copy(update={"shard_id": "other", "ordinal": 1})
+        second_artifact = put(repository, "batch", second_shard)
+        repository.register_artifact("batch", second_artifact)
+        repository.connection.execute(
+            "INSERT INTO batches (run_id,batch_uid,provider,mode,membership_sha256,created_at) "
+            "VALUES ('batch','other','mock','batch_native',?,?)",
+            (second_shard.membership_sha256, "2026-12-20"),
+        )
+        repository.connection.execute(
+            "INSERT INTO batch_preparations VALUES ('batch','other',1,?,?)",
+            (second_artifact.sha256, canonical_bytes(second_shard).decode()),
+        )
+    second_logical = semantic_digest(
+        "batch-logical-operation-v1", ["batch", "other", "upload", None]
+    )
+    second_instance = semantic_digest(
+        "batch-operation-instance-v1", [second_logical, 1]
+    )
+    payload = b"synthetic retained batch output row\n" * 180_000
+    digest = hashlib.sha256(payload).hexdigest()
+    captured = ArtifactIdentity(
+        sha256=digest,
+        byte_length=len(payload),
+        media_type="application/x-ndjson",
+        relative_path=f"objects/{digest[:2]}/{digest}",
+    )
     with managed_executor(catalog, "batch") as executor:
         intent = BatchOperationIntentV1(
             run_id="batch",
@@ -820,15 +877,38 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
         permit = executor.commit_batch_intent(
             intent,
             body,
-            evidence_bytes=128 * 1024,
-            admission_limit=512 * 1024,
+            evidence_bytes=16 * 1024**2,
+            admission_limit=20 * 1024**2,
             free_space_floor=0,
             bind=lambda _: None,
         )
         permit.consume(instance)
         with pytest.raises(OwnershipError, match="spent"):
             permit.consume(instance)
+        second_intent = intent.model_copy(
+            update={
+                "shard_id": "other",
+                "logical_id": second_logical,
+                "instance_id": second_instance,
+            }
+        )
+        executor.commit_batch_intent(
+            second_intent,
+            body,
+            evidence_bytes=128 * 1024,
+            admission_limit=20 * 1024**2,
+            free_space_floor=0,
+            bind=lambda _: None,
+        ).consume(second_instance)
+        with pytest.raises(AuthorityBackpressure, match="reserved run capacity"):
+            executor.stage_retained_evidence(
+                second_instance, "output", captured, (payload,)
+            )
     with managed_executor(catalog, "batch", recovery_operation=instance) as recovery:
+        with pytest.raises(ArtifactIntegrityError, match="expected identity"):
+            recovery.stage_retained_evidence(
+                instance, "output", captured, (payload[: 3 * 1024**2 + 7],)
+            )
         with pytest.raises(OwnershipError, match="cannot authorize new dispatch"):
             recovery.commit_batch_intent(
                 intent.model_copy(update={"owner_token": recovery.owner.token}),
@@ -838,13 +918,40 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 free_space_floor=0,
                 bind=lambda _: pytest.fail("recovery reached a send binding"),
             )
+    with managed_executor(catalog, "batch", recovery_operation=instance) as recovery:
+        with pytest.raises(ArtifactIntegrityError, match="expected identity"):
+            recovery.stage_retained_evidence(
+                instance, "output", captured, (payload[: 5 * 1024**2 + 9],)
+            )
+    with managed_executor(catalog, "batch", recovery_operation=instance) as recovery:
+        assert (
+            recovery.stage_retained_evidence(instance, "output", captured, (payload,))
+            == captured
+        )
+        assert (
+            recovery.stage_retained_evidence(instance, "output", captured, (payload,))
+            == captured
+        )
+        with recovery.repository(read_only=True) as repository:
+            assert (
+                repository.read_retained_artifact(
+                    "batch", captured, max_bytes=len(payload)
+                )
+                == payload
+            )
+            charges = repository.connection.execute(
+                "SELECT count(*) FROM authority_reservation_charges "
+                "WHERE run_id='batch' AND operation_id=?",
+                (instance,),
+            ).fetchone()[0]
+            assert charges == 2 + (len(payload) + 2 * 1024**2 - 1) // (2 * 1024**2)
     with managed_executor(catalog, "batch") as successor:
         with pytest.raises(IntegrityError, match="constraint rejected"):
             successor.commit_batch_intent(
                 intent.model_copy(update={"owner_token": successor.owner.token}),
                 body,
-                evidence_bytes=128 * 1024,
-                admission_limit=512 * 1024,
+                evidence_bytes=16 * 1024**2,
+                admission_limit=20 * 1024**2,
                 free_space_floor=0,
                 bind=lambda _: pytest.fail("duplicate intent reached binding"),
             )
@@ -853,7 +960,7 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 repository.connection.execute(
                     "SELECT count(*) FROM batch_operations"
                 ).fetchone()[0]
-                == 1
+                == 2
             )
 
 
@@ -864,6 +971,10 @@ def test_decisions_preflight_uses_the_managed_seal(
     from test_decisions_contracts import pair_spec
     from test_decisions_lifecycle import native_spec
 
+    from judgmentllm.decisions.managed_cuts import (
+        freeze_decisions_cut,
+        materialize_decisions_cut,
+    )
     from judgmentllm.decisions.provenance import (
         export_decisions_provenance,
         project_managed_decisions_provenance,
@@ -972,6 +1083,16 @@ def test_decisions_preflight_uses_the_managed_seal(
             assert projection_store.verify(companion.artifact) is not None
         assert tuple(repository.iter_attempts("r")) == attempts
         assert tuple(repository.iter_submissions("r")) == ()
+    frozen = freeze_decisions_cut(catalog, "r", max_companion_bytes=1024**2)
+    regenerated, regenerated_provenance = materialize_decisions_cut(
+        catalog,
+        "r",
+        frozen.selection.cut_id,
+        ArtifactStore(managed_parent / "regenerated"),
+        max_companion_bytes=1024**2,
+    )
+    assert regenerated == frozen
+    assert regenerated_provenance == projected
     spec.input.path.write_text('{"item_id":"000","text":"changed"}\n')
     with authority_repository(catalog.root, read_only=True) as repository:
         from judgmentllm.preparation import PreparationError

@@ -6,7 +6,7 @@ import os
 import socket
 import threading
 import uuid
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -163,6 +163,24 @@ class ManagedExecutor:
             )
         self.require_live()
         return _DispatchPermit(self, intent.instance_id)
+
+    def stage_retained_evidence(
+        self,
+        operation_id: str,
+        component: str,
+        identity: ArtifactIdentity,
+        pieces: Iterable[bytes],
+    ) -> ArtifactIdentity:
+        """Retain an already approved local capture using its operation's reserve."""
+        with self.repository() as repository:
+            return repository.stage_reserved_content(
+                self.run_id,
+                operation_id,
+                component,
+                identity,
+                pieces,
+                owner_token=self.owner.token,
+            )
 
     def close(self) -> None:
         if not self._active:
