@@ -141,11 +141,12 @@ def read_reference(
             raise IntegrityError(
                 "batch metadata reference differs from its registration"
             )
-        store.verify(commitment)
+        if not repository.managed_authority:
+            store.verify(commitment)
     value = model.model_validate_json(raw)
     if canonical_bytes(value) != raw:
         raise IntegrityError("batch receipt encoding conflicts")
-    if not registered:
+    if not registered and not repository.managed_authority:
         store.verify(identity)
     return value
 
@@ -227,12 +228,21 @@ def latest(
     if identity.relative_path is not None:
         if bounded_reads and identity.byte_length > BATCH_METADATA_MAX_BYTES:
             raise ArtifactIntegrityError("retained input exceeds its byte limit")
-        store = ArtifactStore(
-            repository.run_directory(run_id), create=False, bounded_reads=bounded_reads
-        )
-        # The canonical registry row already matched this digest. Verify the
-        # retained artifact once instead of verifying and reopening its bytes.
-        store.verify(identity)
+        if repository.managed_authority:
+            if (
+                repository.read_retained_artifact(
+                    run_id, identity, max_bytes=BATCH_METADATA_MAX_BYTES
+                )
+                != raw
+            ):
+                raise IntegrityError("batch fact differs from its retained receipt")
+        else:
+            store = ArtifactStore(
+                repository.run_directory(run_id),
+                create=False,
+                bounded_reads=bounded_reads,
+            )
+            store.verify(identity)
     elif require_retained:
         raise IntegrityError("batch fact requires a retained artifact")
     return result
@@ -281,23 +291,33 @@ def rows(
             return
         for row in page:
             result = model.model_validate_json(row[1])
-            if bytes_digest(canonical_bytes(result)) != row[2]:
+            raw = canonical_bytes(result)
+            if bytes_digest(raw) != row[2]:
                 raise IntegrityError("batch preparation receipt conflicts")
             if isinstance(result, BatchShardV1) and (
                 result.shard_id,
                 result.ordinal,
             ) != (row["shard_id"], row["ordinal"]):
                 raise IntegrityError("Batch shard index differs from its receipt")
-            store = artifacts or ArtifactStore(
-                repository.run_directory(run_id),
-                create=False,
-                bounded_reads=bounded_reads,
-            )
-            if (
-                store.verify(repository.get_registered_artifact(run_id, row[2])) is None
-                and bounded_reads
-            ):
-                raise IntegrityError("batch preparation receipt must be retained")
+            identity = repository.get_registered_artifact(run_id, row[2])
+            if repository.managed_authority:
+                if (
+                    repository.read_retained_artifact(
+                        run_id, identity, max_bytes=BATCH_METADATA_MAX_BYTES
+                    )
+                    != raw
+                ):
+                    raise IntegrityError(
+                        "batch preparation differs from its retained receipt"
+                    )
+            else:
+                store = artifacts or ArtifactStore(
+                    repository.run_directory(run_id),
+                    create=False,
+                    bounded_reads=bounded_reads,
+                )
+                if store.verify(identity) is None and bounded_reads:
+                    raise IntegrityError("batch preparation receipt must be retained")
             yield result
         after = int(page[-1][0])
 
@@ -307,8 +327,15 @@ def record_stop(
 ) -> None:
     """Recoverable command reference, then atomic independent scheduling facts."""
     command = BatchStopV1(run_id=run_id, kind="cancel_all" if remote else "stop")
-    artifact = put(repository, run_id, command, reference=f"batch/{command.kind}.json")
+    reference = f"batch/{command.kind}.json"
+    artifact = (
+        None
+        if repository.managed_authority
+        else put(repository, run_id, command, reference=reference)
+    )
     with repository.execution_transaction(run_id, token):
+        if artifact is None:
+            artifact = put(repository, run_id, command, reference=reference)
         register(repository, run_id, artifact)
         if remote:
             fact(repository, run_id, token, "cancel_all", run_id, command)

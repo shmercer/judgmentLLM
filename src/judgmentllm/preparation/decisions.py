@@ -7,7 +7,7 @@ import hashlib
 import io
 import json
 from collections.abc import Generator, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from typing import BinaryIO, cast
 
@@ -342,24 +342,35 @@ def publish_decisions_request(
     capture: str,
 ) -> tuple[ArtifactIdentity, ...]:
     run_id = wire.transport_commitment.identity.run_id
-    artifacts: list[ArtifactIdentity] = []
-    for name, content in wire.content_artifacts().items():
-        media = "text/plain" if name == "prompt" else "application/json"
-        if capture != "full":
-            artifact = ArtifactStore.hash_only(
-                bytes_digest(content), len(content), media
-            )
-        else:
-            artifact = _retain_preparation_bytes(
-                repository, store, run_id, content, media
-            )
-        artifacts.append(artifact)
-    if repository.managed_authority:
-        with repository.transaction():
+    contents = wire.content_artifacts()
+    grouped = repository.managed_authority and _bounded_preparation_content(
+        contents, capture
+    )
+    with repository.transaction() if grouped else nullcontext():
+        artifacts: list[ArtifactIdentity] = []
+        for name, content in contents.items():
+            media = "text/plain" if name == "prompt" else "application/json"
+            if capture != "full":
+                artifact = ArtifactStore.hash_only(
+                    bytes_digest(content), len(content), media
+                )
+            else:
+                artifact = _retain_preparation_bytes(
+                    repository, store, run_id, content, media
+                )
+            artifacts.append(artifact)
+        receipt_scope = (
+            repository.transaction()
+            if repository.managed_authority and not grouped
+            else nullcontext()
+        )
+        with receipt_scope:
             receipt = publish_transport_commitment(store, wire.transport_commitment)
-    else:
-        receipt = publish_transport_commitment(store, wire.transport_commitment)
     return (*artifacts, receipt)
+
+
+def _bounded_preparation_content(contents: dict[str, bytes], capture: str) -> bool:
+    return capture != "full" or sum(map(len, contents.values())) <= 256 * 1024
 
 
 def _retain_preparation_bytes(
@@ -1071,10 +1082,15 @@ def prepare_decisions_run(
                     run_id, uid, stable_id("attempt", run_id, uid, 1)
                 )
                 wire = prepare_request(spec, dependency, identity, context)
-                artifacts = publish_decisions_request(
-                    repository, artifacts_store, wire, spec.capture
+                inline = repository.managed_authority and _bounded_preparation_content(
+                    wire.content_artifacts(), spec.capture
                 )
-                _checkpoint("after_transport_artifacts", uid)
+                artifacts = None
+                if not inline:
+                    artifacts = publish_decisions_request(
+                        repository, artifacts_store, wire, spec.capture
+                    )
+                    _checkpoint("after_transport_artifacts", uid)
                 request = RequestRecord(
                     run_id=run_id,
                     request_uid=uid,
@@ -1091,6 +1107,11 @@ def prepare_decisions_run(
                     membership_sha256=wire.transport_commitment.membership_sha256,
                 )
                 with repository.execution_transaction(run_id, token):
+                    if artifacts is None:
+                        artifacts = publish_decisions_request(
+                            repository, artifacts_store, wire, spec.capture
+                        )
+                        _checkpoint("after_transport_artifacts", uid)
                     for artifact in artifacts:
                         repository._register_artifact(run_id, artifact)  # pyright: ignore[reportPrivateUsage]
                     for task in dependency.request.tasks:

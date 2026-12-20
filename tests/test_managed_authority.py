@@ -475,6 +475,18 @@ def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
             )
             == stop
         )
+        assert (
+            native_batch.latest(
+                repository, "r", "stop", "r", BatchStopV1, require_retained=True
+            )
+            == stop
+        )
+        assert (
+            native_batch.latest(
+                repository, "r", "stop", "r", BatchStopV1, through_fact=0
+            )
+            is None
+        )
         assert native_batch.read_registered_metadata(repository, "r", digest)
         assert not (repository.run_directory("r") / "objects").exists()
         assert not (repository.run_directory("r") / "manifest.json").exists()
@@ -621,7 +633,7 @@ def test_decisions_preflight_uses_the_managed_seal(
     )
     catalog = ManagedCatalog(managed_parent / "active")
     catalog.bootstrap()
-    with prepare_run(spec, store=tmp_path / "legacy-fixture", run_id="r") as fixture:
+    with prepare_run(spec, store=managed_parent / "legacy", run_id="r") as fixture:
         assert isinstance(fixture, DecisionsPreparedRun)
         attempts = tuple(fixture.repository.iter_attempts("r"))
         commitments = tuple(

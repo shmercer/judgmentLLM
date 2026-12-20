@@ -1688,7 +1688,9 @@ def _reopen_prepared_run(
                 "pass capabilities or a current capability resolver, not both"
             )
         unsealed = run.manifest_sha256 is None
-        if repository.managed_authority and (unsealed or use_frozen_snapshot):
+        if repository.managed_authority and (
+            unsealed or use_frozen_snapshot or checked_manifest is not None
+        ):
             raise PreparationError(
                 "managed reopen requires a sealed run and its originals"
             )
@@ -1735,7 +1737,7 @@ def _reopen_prepared_run(
                 raise PreparationError("foreign originals require a sealed preparation")
             raw_manifest = (
                 None
-                if unsealed
+                if unsealed or repository.managed_authority
                 else artifacts.read(repository.get_manifest(run_id).artifact)
             )
             if raw_manifest is not None and canonical_bytes(manifest) != raw_manifest:
@@ -1756,9 +1758,10 @@ def _reopen_prepared_run(
                     raw_manifest,
                     artifacts.read(manifest.specification),
                 )
-            for source in manifest.sources:
-                if source.snapshot is not None:
-                    artifacts.verify(source.snapshot)
+            if not repository.managed_authority:
+                for source in manifest.sources:
+                    if source.snapshot is not None:
+                        artifacts.verify(source.snapshot)
             discrepancies = _source_discrepancies(manifest)
             if discrepancies and (
                 manifest.capture == "minimal" or not use_frozen_snapshot
@@ -1824,6 +1827,10 @@ def _reopen_prepared_run(
                 if use_frozen_snapshot and manifest.capture == "full"
                 else frozenset(),
             )
+            if repository.managed_authority:
+                for source in manifest.sources:
+                    if source.snapshot is not None:
+                        prepared._managed_source_stream(source)  # pyright: ignore[reportPrivateUsage]
             prepared.verify_compatibility(capabilities=profile)
             if indexed_openai_batch:
                 from judgmentllm.preparation.batch import (
