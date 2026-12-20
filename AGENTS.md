@@ -77,6 +77,11 @@ managed SQLite files, alter journal settings or use visible staged data as
 dispatch authority. Preserve historical readers and original-store checks.
 Qualify each new runtime or filesystem profile with the focused native suite
 before adding it to the allowlist.
+Both R packages must select the same verified backend payload and managed
+runtime profile. Verify detached research data by its pinned receipt and
+keep archive verification independent of the active catalog. Retain checked
+operation capacity through settlement of the whole operation, including all
+members and source cursors for a native Batch job.
 
 ## Public API governance
 

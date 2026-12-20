@@ -18,7 +18,10 @@ from judgmentllm.evidence import (
 )
 from judgmentllm.evidence.assessment import AssessmentDiagnosticV1
 from judgmentllm.evidence.usage import InvocationFailureCode
-from judgmentllm.execution.evidence import committed_authorization
+from judgmentllm.execution.evidence import (
+    committed_authorization,
+    received_evidence_receipt,
+)
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV2,
@@ -413,54 +416,15 @@ class DurableEvidence:
                 )
             ack = read_acknowledgment(self.store, work.submission_id)
             assert ack is not None and self.authorization_sha256 is not None
-            production = issubclass(self.receipt_type, DecisionsEvidenceReceiptV3)
-            validation = (
-                response.evidence.decisions_validation
-                if response.evidence is not None
-                else None
-            )
-            companion = self.receipt_type.model_validate(
-                dict(
-                    **(
-                        {
-                            "validation": validation,
-                            "retained_kind": response.evidence.decisions_retained_kind,
-                        }
-                        if production and response.evidence is not None
-                        else {}
-                    ),
-                    identity=self.identity(work, observation_id),
-                    correlation_id=work.correlation_id,
-                    payload_sha256=work.prepared.payload_sha256,
-                    acknowledgment_sha256=bytes_digest(canonical_bytes(ack)),
-                    response_receipt_sha256=bytes_digest(canonical_bytes(receipt)),
-                    response_receipt=receipt,
-                    observation_key=response.observation_key,
-                    remote_id=ack.remote_id,
-                    capture=session.spec.capture,
-                    authorization=self.authorization,
-                    authorization_sha256=self.authorization_sha256,
-                    usage=prepared.usage,
-                    service_tier=prepared.service_tier,
-                    assessment_diagnostic=diagnostic,
-                    order=prepared.order,
-                    reasoning=prepared.reasoning,
-                    original=ArtifactStore.hash_only(
-                        validation.original_sha256,
-                        validation.original_byte_length,
-                        "application/json",
-                    )
-                    if production and validation is not None
-                    else ArtifactStore.hash_only(
-                        prepared.original_sha256, len(response.raw), "application/json"
-                    )
-                    if prepared.original_sha256
-                    else None,
-                    retained=raw,
-                    response_retention="omitted"
-                    if prepared.disposition == "withheld"
-                    else prepared.disposition,
-                )
+            companion = received_evidence_receipt(
+                self.receipt_type,
+                self.identity(work, observation_id),
+                response,
+                prepared,
+                receipt,
+                ack,
+                self.authorization_sha256,
+                assessment_diagnostic=diagnostic,
             )
             if previous is not None and previous != companion:
                 raise IntegrityError("replayed evidence conflicts")

@@ -16,6 +16,7 @@ from judgmentllm.persistence.authority import (
     AuthorityBackpressure,
     ManagedCatalog,
     ManagedSession,
+    ReservedCapacityExhausted,
     ReservedEvidence,
 )
 from judgmentllm.persistence.authority_capacity import (
@@ -222,11 +223,14 @@ class AuthorityRepository(Repository):
                     is not None
                 )
             else:
-                unsettled = submission.state in {
-                    "submitting",
-                    "uncertain",
-                    "acknowledged",
-                }
+                unsettled = (
+                    submission.state in {"submitting", "uncertain", "acknowledged"}
+                    or (
+                        submission.batch_uid is not None
+                        and submission.state == "resolved"
+                        and submission.certainty == "accepted"
+                    )
+                )
             if not unsettled:
                 raise IntegrityError(
                     "Recovery requires an unsettled provider operation."
@@ -245,7 +249,14 @@ class AuthorityRepository(Repository):
             with self.transaction():
                 claim()
         except AuthorityBackpressure:
-            if not self._record_reserved_write(fact, claim):
+            try:
+                recorded = self._record_reserved_write(fact, claim)
+            except ReservedCapacityExhausted as exc:
+                raise AuthorityBackpressure(
+                    "Managed recovery ownership capacity is held. Let the saved-result "
+                    "reader finish, then reopen the original run to continue recovery."
+                ) from exc
+            if not recorded:
                 raise IntegrityError(
                     "Recovery ownership epoch is already recorded."
                 ) from None
@@ -477,7 +488,12 @@ class AuthorityRepository(Repository):
     def bind_sealed_manifest(self, run_id: str, artifact: ArtifactIdentity) -> None:
         bind_reference(self.connection, run_id, "manifest.json", artifact)
 
-    def release_result_capacity(self, run_id: str, submission_id: str) -> None:
+    def release_result_capacity(self, submission: SubmissionRecord) -> None:
+        if submission.batch_uid is not None:
+            # A normalized member can leave other accepted job members and
+            # source cursors outstanding. Job settlement owns that reservation.
+            return
+        run_id, submission_id = submission.run_id, submission.submission_id
         release_evidence_capacity(self.connection, run_id, submission_id)
         release_evidence_capacity(
             self.connection, run_id, recovery_reservation_id(submission_id)

@@ -20,6 +20,34 @@ If identity metadata is unavailable or invalid, including in editable installs,
 the command returns exit `2`, `unsupported_capability`, and empty `data`.
 Treat a missing command as an unidentified backend as well.
 
+### Managed installations and detached files
+
+`judgmentllm installed-identity --managed --json` verifies the installed
+wheel's payload and loaded native runtime. The version-1 control envelope
+retains command `installed-identity`. Its `data` contains
+`managed_installation_version`, `package_version`,
+`package_payload_sha256`, `managed_runtime_profile_id`,
+`runtime_archive_sha256` and `runtime_platform`. Compare the payload and
+profile identifiers with the reviewed offline manifest.
+
+```console
+judgmentllm results publish-decisions --run RUN --store STORE --snapshot --destination EXPORT --json
+judgmentllm results publish-decisions --run RUN --store STORE --cut-id CUT_ID --destination EXPORT --json
+judgmentllm results open-decisions --run RUN --destination EXPORT --handoff-sha256 SHA256 --json
+judgmentllm results read-decisions --run RUN --destination EXPORT --handoff-sha256 SHA256 --kind results --json
+judgmentllm runs backup --store STORE --destination BACKUP --json
+judgmentllm runs verify-backup --destination BACKUP --receipt-sha256 SHA256 --json
+```
+
+Use `--snapshot` to select a new cut in a managed store. If publication
+fails after the cut has been committed, the error supplies its `CUT_ID`.
+Use that identifier and the original store to regenerate the same export.
+Save the resulting `handoff_sha256` and use it with the destination directory
+to verify or read the detached research data in another session. The archive
+commands separately copy and verify the whole managed catalog. Save
+`data.receipt_sha256` for the detached backup verifier. Backup custody
+includes retained private data from every run in the catalog.
+
 ## Grouped OpenAI Decisions preparation and start
 
 ```console

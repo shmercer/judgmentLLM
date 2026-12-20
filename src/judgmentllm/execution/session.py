@@ -139,6 +139,59 @@ class ExecutionWork:
     correlation_id: str
 
 
+def acknowledgment_receipt(
+    run_id: str, work: ExecutionWork, acknowledgment: ProviderAcknowledgment
+) -> AcknowledgmentReceipt:
+    """Keep the same route-specific invocation binding across storage formats."""
+    types = _DECISIONS_ACKNOWLEDGMENTS.get(type(work.prepared))
+    if isinstance(work.prepared, PreparedDecisionsRequestV1):
+        if (
+            types is None
+            or not isinstance(acknowledgment, ProviderAcknowledgmentV2)
+            or type(acknowledgment) is not types[0]
+            or acknowledgment.response_evidence.request_uid != work.prepared.request_uid
+        ):
+            raise IntegrityError(
+                "Decisions acceptance lacks invocation-bound complete response evidence"
+            )
+    elif isinstance(acknowledgment, ProviderAcknowledgmentV2):
+        raise IntegrityError("historical attempts cannot acquire Decisions acceptance")
+    values = {
+        "run_id": run_id,
+        "attempt_id": work.attempt_id,
+        "submission_id": work.submission_id,
+        "correlation_id": work.correlation_id,
+        "payload_sha256": work.prepared.payload_sha256,
+        "remote_id": acknowledgment.remote_id,
+        "observation_key": acknowledgment.observation_key,
+    }
+    if types is not None and isinstance(acknowledgment, ProviderAcknowledgmentV2):
+        return types[1].model_validate(
+            {**values, "response_evidence": acknowledgment.response_evidence}
+        )
+    return AcknowledgmentReceipt.model_validate(values)
+
+
+def result_provenance(
+    result: Result,
+    spec: RunSpecification,
+    *,
+    manifest_sha256: str,
+    prompt_path: str | None,
+    raw_path: str | None,
+) -> Result:
+    """Apply the public normalized provenance fields for either storage format."""
+    data = result.model_dump()
+    data.update(
+        manifest_sha256=manifest_sha256,
+        mode=spec.execution.mode,
+        tier=spec.execution.tier,
+        prompt_path=prompt_path,
+        raw_response_path=raw_path,
+    )
+    return type(result).model_validate(data)
+
+
 class ExecutionSession:
     def __init__(
         self,
@@ -1032,39 +1085,7 @@ class ExecutionSession:
         self, work: ExecutionWork, acknowledgment: ProviderAcknowledgment
     ) -> None:
         assert self.prepared is not None
-        types = _DECISIONS_ACKNOWLEDGMENTS.get(type(work.prepared))
-        if isinstance(work.prepared, PreparedDecisionsRequestV1):
-            if (
-                types is None
-                or not isinstance(acknowledgment, ProviderAcknowledgmentV2)
-                or type(acknowledgment) is not types[0]
-                or acknowledgment.response_evidence.request_uid
-                != work.prepared.request_uid
-            ):
-                raise IntegrityError(
-                    "Decisions acceptance lacks invocation-bound complete response evidence"
-                )
-        elif isinstance(acknowledgment, ProviderAcknowledgmentV2):
-            raise IntegrityError(
-                "historical attempts cannot acquire Decisions acceptance"
-            )
-        values = dict(
-            run_id=self.run_id,
-            attempt_id=work.attempt_id,
-            submission_id=work.submission_id,
-            correlation_id=work.correlation_id,
-            payload_sha256=work.prepared.payload_sha256,
-            remote_id=acknowledgment.remote_id,
-            observation_key=acknowledgment.observation_key,
-        )
-        receipt = (
-            types[1].model_validate(
-                {**values, "response_evidence": acknowledgment.response_evidence}
-            )
-            if types is not None
-            and isinstance(acknowledgment, ProviderAcknowledgmentV2)
-            else AcknowledgmentReceipt.model_validate(values)
-        )
+        receipt = acknowledgment_receipt(self.run_id, work, acknowledgment)
         receipt.verify_submission(
             self.repository.get_submission(self.run_id, work.submission_id)
         )
@@ -1618,32 +1639,19 @@ class ExecutionSession:
         if isinstance(work.prepared, PreparedDecisionsRequestV1):
             from judgmentllm.decisions.interpretation import (
                 InterpretedDecisionsResponse,
+                outcome_vector,
             )
-            from judgmentllm.decisions.outcomes import (
-                DecisionsOutcomeVectorV1,
-                publish_outcomes,
-            )
+            from judgmentllm.decisions.outcomes import publish_outcomes
 
             assert isinstance(interpreted, InterpretedDecisionsResponse)
-            vector = DecisionsOutcomeVectorV1(
-                identity=work.prepared.transport_commitment.identity,
+            vector = outcome_vector(
+                interpreted,
+                results,
+                work.prepared,
                 observation_id=observation.observation_id,
                 response_sha256=response.decisions_replay.metadata.original_sha256
                 if response.decisions_replay is not None
                 else bytes_digest(response.raw),
-                commitment_sha256=work.prepared.transport_commitment.commitment_sha256,
-                recognizable=interpreted.recognizable,
-                whole_response_valid=interpreted.recognizable
-                and not interpreted.envelope_findings
-                and not interpreted.unexpected_members
-                and not interpreted.unattributable_members
-                and all(r.status == "complete" for r in results),
-                unexpected_members=interpreted.unexpected_members,
-                unattributable_members=interpreted.unattributable_members,
-                answers=interpreted.answers,
-                result_sha256=tuple(
-                    semantic_digest("normalized-result", r) for r in results
-                ),
             )
             vector_artifact = publish_outcomes(self.prepared.store, vector)
             self.checkpoint(
@@ -1676,15 +1684,13 @@ class ExecutionSession:
     ) -> Result:
         assert self.prepared is not None
         prompt = self.repository.get_artifact(self.run_id, work.prepared.prompt_sha256)
-        data = result.model_dump()
-        data.update(
+        return result_provenance(
+            result,
+            self.spec,
             manifest_sha256=self.prepared.manifest_sha256,
-            mode=self.spec.execution.mode,
-            tier=self.spec.execution.tier,
             prompt_path=prompt.relative_path,
-            raw_response_path=raw_path,
+            raw_path=raw_path,
         )
-        return type(result).model_validate(data)
 
     def finish(self) -> ExecutionSummary:
         self.checkpoint("before_final_status")

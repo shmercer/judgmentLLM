@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
 from pydantic import Field
 
 from judgmentllm.config import RunSpecV4
-from judgmentllm.decisions.outcomes import AnswerAttributionV1
+from judgmentllm.decisions.outcomes import AnswerAttributionV1, DecisionsOutcomeVectorV1
 from judgmentllm.decisions.records import DecisionQuestionV1
 from judgmentllm.decisions.responses import (
     ParsedDecisionsResponseV1,
@@ -25,6 +25,7 @@ from judgmentllm.execution.processing import InterpretedResponse, Result, unsucc
 from judgmentllm.execution.retry import subset_dependency
 from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.models import StrictModel
+from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.results import (
     NormalizationOptions,
@@ -37,6 +38,36 @@ from judgmentllm.results import (
 class InterpretedDecisionsResponse(InterpretedResponse):
     answers: tuple[AnswerAttributionV1, ...] = ()
     envelope_findings: tuple[str, ...] = ()
+
+
+def outcome_vector(
+    interpreted: InterpretedDecisionsResponse,
+    results: Sequence[Result],
+    wire: PreparedDecisionsRequestV1,
+    *,
+    observation_id: str,
+    response_sha256: str,
+) -> DecisionsOutcomeVectorV1:
+    """Commit the exact named scientific and diagnostic group for one observation."""
+    commitment = wire.transport_commitment
+    return DecisionsOutcomeVectorV1(
+        identity=commitment.identity,
+        observation_id=observation_id,
+        response_sha256=response_sha256,
+        commitment_sha256=commitment.commitment_sha256,
+        recognizable=interpreted.recognizable,
+        whole_response_valid=interpreted.recognizable
+        and not interpreted.envelope_findings
+        and not interpreted.unexpected_members
+        and not interpreted.unattributable_members
+        and all(result.status == "complete" for result in results),
+        unexpected_members=interpreted.unexpected_members,
+        unattributable_members=interpreted.unattributable_members,
+        answers=interpreted.answers,
+        result_sha256=tuple(
+            semantic_digest("normalized-result", result) for result in results
+        ),
+    )
 
 
 class IndexedProbabilityV1(StrictModel):

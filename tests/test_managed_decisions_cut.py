@@ -14,12 +14,18 @@ from test_decisions_lifecycle import native_spec
 
 from judgmentllm.cli_controls import ControlEnvelope
 from judgmentllm.decisions.handoff import DecisionsHandoffReportV5
+from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
 from judgmentllm.decisions.managed_cuts import (
     freeze_decisions_cut,
     materialize_decisions_cut,
 )
-from judgmentllm.decisions.outcomes import read_outcomes
-from judgmentllm.execution import execute_run
+from judgmentllm.execution.evidence import committed_authorization
+from judgmentllm.execution.managed_decisions import retain_decisions_response
+from judgmentllm.execution.session import (
+    ExecutionWork,
+    acknowledgment_receipt,
+    result_provenance,
+)
 from judgmentllm.io import write_results_jsonl
 from judgmentllm.lifecycle import publish_decisions_results, read_decisions_results
 from judgmentllm.lifecycle_models import LifecycleError
@@ -37,20 +43,17 @@ from judgmentllm.persistence.authority_runtime import (
 )
 from judgmentllm.persistence.evidence import (
     UsageRevision,
-    publish_authorization,
     publish_usage_revision,
-    read_authorization,
 )
 from judgmentllm.persistence.hashing import bytes_digest
-from judgmentllm.persistence.models import IntegrityError
-from judgmentllm.persistence.receipts import read_acknowledgment
-from judgmentllm.persistence.repository import ReadOnlyRepository
-from judgmentllm.preparation import prepare_run
+from judgmentllm.persistence.models import IntegrityError, SubmissionRecord
 from judgmentllm.preparation.decisions import (
     DecisionsPreparedRun,
     prepare_managed_decisions_run,
 )
 from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
+from judgmentllm.providers.protocol import DecisionsReconciliationEvidenceV1
+from judgmentllm.transport import physical_identity
 
 
 @pytest.fixture
@@ -68,70 +71,117 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
 ) -> None:
     root = private_directory
     spec = native_spec(root / "inputs")
-    legacy = root / "legacy"
     run_id = "frozen-001"
-    with prepare_run(spec, store=legacy, run_id=run_id):
-        pass
-    adapter = MockDecisionsAdapter(legacy / "mock-service.sqlite3")
-    # Produce an independently recorded synthetic observation and interpreted
-    # vector with the established route. Reuse those exact facts in the catalog.
-    asyncio.run(execute_run(run_id, store=legacy, spec=spec, adapter=adapter))
-    with ReadOnlyRepository(legacy) as witness:
-        original = witness.receipt_store(run_id)
-        (submitted,) = witness.iter_submissions(run_id)
-        ack = read_acknowledgment(original, submitted.submission_id)
-        authorization = read_authorization(original)
-        receipt = witness.get_evidence_for_submission(run_id, submitted.submission_id)
-        vector = read_outcomes(original, submitted.submission_id)
-        results = tuple(witness.iter_results(run_id))
-        assert submitted.attempt_id is not None
-        assert ack is not None and authorization is not None and receipt is not None
-        assert vector is not None and receipt.retained is not None
-        raw_response = original.read(receipt.retained)
-
+    adapter = MockDecisionsAdapter(root / "mock-service.sqlite3")
     catalog = ManagedCatalog(root / "active")
     catalog.bootstrap()
     with prepare_managed_decisions_run(
         spec, store=catalog.root, run_id=run_id, context=adapter.transport_context
     ) as prepared:
         assert isinstance(prepared, DecisionsPreparedRun)
-        assert prepared.manifest_sha256 == authorization.manifest_sha256
-    prepared_submission = submitted.model_copy(
-        update={"state": "prepared", "certainty": "not_started", "remote_id": None}
+        manifest_sha256 = prepared.manifest_sha256
+        (attempt,) = prepared.repository.iter_attempts(run_id)
+        physical = physical_identity(run_id, attempt.request_uid, attempt.attempt_id)
+        dependency = prepared.dependency_for_request(attempt.request_uid)
+        wire = prepared.prepare_transport_attempt(dependency, physical)
+        prompt = prepared.repository.get_artifact(run_id, wire.prompt_sha256)
+    work = ExecutionWork(
+        dependency,
+        wire,
+        attempt.attempt_id,
+        physical.submission_id,
+        physical.correlation_id,
+    )
+    submission = SubmissionRecord(
+        run_id=run_id,
+        submission_id=physical.submission_id,
+        correlation_id=physical.correlation_id,
+        payload_sha256=wire.payload_sha256,
+        attempt_id=attempt.attempt_id,
     )
     with managed_executor(catalog, run_id) as owner:
         with (
             owner.repository() as repository,
             repository.execution_transaction(run_id, owner.owner.token),
         ):
-            repository.create_submission(prepared_submission)
-            repository.transition("attempt", run_id, submitted.attempt_id, "claimed")
-            repository.transition(
-                "request", run_id, receipt.identity.request_uid, "active"
+            repository.create_submission(submission)
+            repository.transition("attempt", run_id, attempt.attempt_id, "claimed")
+            repository.transition("request", run_id, wire.request_uid, "active")
+            for task_id in wire.task_ids:
+                repository.transition("task", run_id, task_id, "active")
+            committed_authorization(
+                repository.receipt_store(run_id),
+                run_id=run_id,
+                manifest_sha256=manifest_sha256,
+                provider=spec.provider,
+                capture=spec.capture,
+                adapter=adapter,
             )
-            for result in results:
-                repository.transition("task", run_id, result.task_id, "active")
-            publish_authorization(repository.receipt_store(run_id), authorization)
         owner.commit_scoring_intent(
-            prepared_submission,
+            submission,
             evidence_bytes=512 * 1024,
             admission_limit=1024**2,
             free_space_floor=0,
-        ).consume(submitted.submission_id)
+        ).consume(submission.submission_id)
+
+        asyncio.run(
+            adapter.submit(
+                wire,
+                submission_id=physical.submission_id,
+                correlation_id=physical.correlation_id,
+            )
+        )
+
+    # The first owner exits after the synthetic service accepts the request,
+    # before any local acknowledgment is committed. Reconcile from its ledger.
+    recovered_adapter = MockDecisionsAdapter(root / "mock-service.sqlite3")
+    with managed_executor(
+        catalog, run_id, recovery_operation=physical.submission_id
+    ) as owner:
+        reconciliation = asyncio.run(
+            recovered_adapter.reconcile(
+                wire,
+                submission_id=physical.submission_id,
+                correlation_id=physical.correlation_id,
+            )
+        )
+        assert isinstance(reconciliation, DecisionsReconciliationEvidenceV1)
+        assert reconciliation.acknowledgment is not None
+        ack = acknowledgment_receipt(run_id, work, reconciliation.acknowledgment)
         with owner.repository() as repository:
             assert repository.commit_accepted_acknowledgment(
                 ack, owner_token=owner.owner.token, capacity_charge=64 * 1024
             )
-        assert (
-            owner.stage_retained_evidence(
-                submitted.submission_id, "response", receipt.retained, (raw_response,)
+        response = asyncio.run(
+            recovered_adapter.retrieve(
+                wire,
+                submission_id=physical.submission_id,
+                correlation_id=physical.correlation_id,
             )
-            == receipt.retained
         )
-        with owner.repository() as repository:
-            assert repository.commit_received_evidence(
-                receipt, owner_token=owner.owner.token, capacity_charge=128 * 1024
+        receipt = retain_decisions_response(owner, spec, work, response)
+        assert receipt.response_receipt is not None and receipt.retained is not None
+        assert retain_decisions_response(owner, spec, work, response) == receipt
+        interpreted = interpret_decisions(
+            adapter.parse_decisions(response, wire), spec, dependency, wire
+        )
+        results = tuple(
+            result_provenance(
+                row,
+                spec,
+                manifest_sha256=manifest_sha256,
+                prompt_path=prompt.relative_path,
+                raw_path=receipt.retained.relative_path,
             )
+            for row in interpreted.results
+        )
+        vector = outcome_vector(
+            interpreted,
+            results,
+            wire,
+            observation_id=receipt.response_receipt.observation_id,
+            response_sha256=bytes_digest(response.raw),
+        )
         earlier = freeze_decisions_cut(catalog, run_id, max_companion_bytes=1024**2)
         assert earlier.result_rows == 0
         failed_destination = root / "failed-output"
@@ -171,7 +221,7 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
                 publish_usage_revision(repository.receipt_store(run_id), revision)
             repository.append_usage_revision(revision, owner_token=owner.owner.token)
             assert (
-                repository.authoritative_usage(run_id, submitted.submission_id)
+                repository.authoritative_usage(run_id, submission.submission_id)
                 == revised_usage
             )
 
@@ -248,6 +298,8 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
         assert len(tuple(repository.iter_attempts(run_id))) == 1
         assert len(tuple(repository.iter_submissions(run_id))) == 1
     assert adapter.ledger.acceptance_count() == 1
+    assert adapter.submit_calls == adapter.forward_entries == 1
+    assert recovered_adapter.submit_calls == recovered_adapter.forward_entries == 0
     backup_path = root / "backup"
     backup = create_verified_backup(catalog, backup_path)
     assert backup.backup.run_count == 1 and backup.backup.retained_objects > 0

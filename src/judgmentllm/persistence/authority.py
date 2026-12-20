@@ -63,6 +63,10 @@ class AuthorityBackpressure(PersistenceError):
     """Further local writes would exceed the managed WAL admission threshold."""
 
 
+class ReservedCapacityExhausted(AuthorityBackpressure):
+    """The admitted physical operation exhausted its reserved allowance."""
+
+
 class AuthorityNotReady(IntegrityError):
     """The original store and its checked activation were not established."""
 
@@ -108,7 +112,7 @@ class ReservedEvidence:
             (self.charge, *key, self.charge),
         )
         if changed.rowcount != 1:
-            raise AuthorityBackpressure(
+            raise ReservedCapacityExhausted(
                 "Accepted evidence has insufficient reserved run capacity. "
                 "Keep the original store and accepted evidence, then resolve the "
                 "operation's capacity hold before resuming. Do not resubmit."

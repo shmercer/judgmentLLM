@@ -8,7 +8,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from judgmentllm._gemini_batch_wire import drain_controlled_close
 from judgmentllm.batch_models import (
@@ -36,6 +36,7 @@ from judgmentllm.gemini_batch_models import ScreenedBatchRow
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.output_contracts import AssessmentOutputContract
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import ReservedEvidence
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -91,6 +92,9 @@ from judgmentllm.providers.batch_protocol import (
     result_index_scope,
 )
 from judgmentllm.providers.protocol import ProviderResponse
+
+if TYPE_CHECKING:
+    from judgmentllm.persistence.authority_execution import ManagedExecutor
 
 T = TypeVar("T")
 Fault = Callable[[str, str], None]
@@ -656,16 +660,9 @@ class BatchSession(AbstractContextManager["BatchSession"]):
     def accept_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
     ) -> None:
-        receipt = self.adapter.decode_receipt(canonical_bytes(receipt), intent)
+        receipt = verify_operation_receipt(self.adapter, intent, receipt)
         if receipt.outcome == "unresolved":
             return
-        if receipt.fence is not None and (
-            receipt.fence.instance_id != intent.instance_id
-            or receipt.fence.service_id != intent.service_id
-            or receipt.fence.intent_sha256 != bytes_digest(canonical_bytes(intent))
-            or receipt.fence.sender_token != intent.owner_token
-        ):
-            raise IntegrityError("nonacceptance fence differs from earlier sender")
         artifact = self.publish_receipt(intent, receipt)
         self.project_receipt(intent, receipt, artifact)
 
@@ -692,87 +689,9 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         receipt: BatchOperationReceiptV1,
         artifact: ArtifactIdentity,
     ) -> None:
-        with self.repository.execution_transaction(self.run_id, self.token):
-            register(self.repository, self.run_id, artifact)
-            if (
-                self.repository.connection.execute(
-                    "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='operation' AND entity_id=? AND receipt_sha256=?",
-                    (self.run_id, intent.instance_id, artifact.sha256),
-                ).fetchone()
-                is None
-            ):
-                self.repository.connection.execute(
-                    "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) VALUES (?,'operation',?,?,?)",
-                    (
-                        self.run_id,
-                        intent.instance_id,
-                        artifact.sha256,
-                        canonical_bytes(receipt).decode(),
-                    ),
-                )
-            if intent.kind == "create":
-                submission = self.repository.get_submission(
-                    self.run_id, intent.instance_id
-                )
-                target = (
-                    "acknowledged"
-                    if receipt.outcome == "accepted"
-                    else "confirmed_not_submitted"
-                )
-                if submission.state in ("submitting", "uncertain"):
-                    self.repository.transition(
-                        "submission",
-                        self.run_id,
-                        intent.instance_id,
-                        target,
-                        remote_id=receipt.remote_id,
-                    )
-                if receipt.outcome == "accepted":
-                    self.repository.connection.execute(
-                        "UPDATE batches SET remote_id=?,state='submitted' WHERE run_id=? AND batch_uid=? AND (remote_id IS NULL OR remote_id=?)",
-                        (
-                            receipt.remote_id,
-                            self.run_id,
-                            intent.shard_id,
-                            receipt.remote_id,
-                        ),
-                    )
-                    for member in members_for_manifest(
-                        self.repository, self.run_id, intent.shard_id
-                    ):
-                        attempt = self.repository.get_attempt(
-                            self.run_id, member.attempt_id
-                        )
-                        if attempt.state == "prepared":
-                            for state in ("claimed", "submitting", "acknowledged"):
-                                self.repository.transition(
-                                    "attempt", self.run_id, member.attempt_id, state
-                                )
-                            request = self.repository.get_request(
-                                self.run_id, member.request_uid
-                            )
-                            if request.state != "active":
-                                self.repository.transition(
-                                    "request",
-                                    self.run_id,
-                                    member.request_uid,
-                                    "active",
-                                    authorization_id=attempt.authorization_id,
-                                )
-                            for task in self.repository.attempt_task_ids(
-                                self.run_id, member.attempt_id
-                            ):
-                                if (
-                                    self.repository.get_task(self.run_id, task).state
-                                    != "active"
-                                ):
-                                    self.repository.transition(
-                                        "task",
-                                        self.run_id,
-                                        task,
-                                        "active",
-                                        authorization_id=attempt.authorization_id,
-                                    )
+        project_operation_receipt(
+            self.repository, intent, receipt, artifact, owner_token=self.token
+        )
         self.checkpoint("after_batch_operation_commit", intent.instance_id)
 
     async def recover_operations(self) -> None:
@@ -1894,3 +1813,160 @@ def members_for_manifest(
         (run_id, shard_id),
     ):
         yield BatchMemberV1.model_validate_json(row[0])
+
+
+def project_operation_receipt(
+    repository: Repository,
+    intent: BatchOperationIntentV1,
+    receipt: BatchOperationReceiptV1,
+    artifact: ArtifactIdentity,
+    *,
+    owner_token: str,
+) -> None:
+    """Project an independently validated provider disposition under ownership."""
+    run_id = intent.run_id
+    with repository.execution_transaction(run_id, owner_token):
+        register(repository, run_id, artifact)
+        if (
+            repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='operation' AND entity_id=? AND receipt_sha256=?",
+                (run_id, intent.instance_id, artifact.sha256),
+            ).fetchone()
+            is None
+        ):
+            repository.connection.execute(
+                "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) VALUES (?,'operation',?,?,?)",
+                (
+                    run_id,
+                    intent.instance_id,
+                    artifact.sha256,
+                    canonical_bytes(receipt).decode(),
+                ),
+            )
+        if intent.kind == "create":
+            submission = repository.get_submission(run_id, intent.instance_id)
+            target = (
+                "acknowledged"
+                if receipt.outcome == "accepted"
+                else "confirmed_not_submitted"
+            )
+            if submission.state in ("submitting", "uncertain"):
+                repository.transition(
+                    "submission",
+                    run_id,
+                    intent.instance_id,
+                    target,
+                    remote_id=receipt.remote_id,
+                )
+            if receipt.outcome == "accepted":
+                repository.connection.execute(
+                    "UPDATE batches SET remote_id=?,state='submitted' WHERE run_id=? AND batch_uid=? AND (remote_id IS NULL OR remote_id=?)",
+                    (
+                        receipt.remote_id,
+                        run_id,
+                        intent.shard_id,
+                        receipt.remote_id,
+                    ),
+                )
+                for member in members_for_manifest(repository, run_id, intent.shard_id):
+                    attempt = repository.get_attempt(run_id, member.attempt_id)
+                    if attempt.state == "prepared":
+                        for state in ("claimed", "submitting", "acknowledged"):
+                            repository.transition(
+                                "attempt", run_id, member.attempt_id, state
+                            )
+                        request = repository.get_request(run_id, member.request_uid)
+                        if request.state != "active":
+                            repository.transition(
+                                "request",
+                                run_id,
+                                member.request_uid,
+                                "active",
+                                authorization_id=attempt.authorization_id,
+                            )
+                        for task in repository.attempt_task_ids(
+                            run_id, member.attempt_id
+                        ):
+                            if repository.get_task(run_id, task).state != "active":
+                                repository.transition(
+                                    "task",
+                                    run_id,
+                                    task,
+                                    "active",
+                                    authorization_id=attempt.authorization_id,
+                                )
+
+
+def verify_operation_receipt(
+    adapter: BatchAdapter,
+    intent: BatchOperationIntentV1,
+    receipt: BatchOperationReceiptV1,
+) -> BatchOperationReceiptV1:
+    """Apply the provider's receipt validator and original nonacceptance fence."""
+    checked = adapter.decode_receipt(canonical_bytes(receipt), intent)
+    fence = checked.fence
+    if (
+        checked.outcome != "unresolved"
+        and fence is not None
+        and (
+            fence.instance_id != intent.instance_id
+            or fence.service_id != intent.service_id
+            or fence.intent_sha256 != bytes_digest(canonical_bytes(intent))
+            or fence.sender_token != intent.owner_token
+        )
+    ):
+        raise IntegrityError("nonacceptance fence differs from earlier sender")
+    return checked
+
+
+def commit_managed_operation_receipt(
+    executor: ManagedExecutor,
+    adapter: BatchAdapter,
+    intent: BatchOperationIntentV1,
+    receipt: BatchOperationReceiptV1,
+) -> bool:
+    """Bind a terminal Batch receipt and its projection in one reserved commit."""
+    if intent.run_id != executor.run_id or adapter.identity != intent.service_id:
+        raise IntegrityError(
+            "Managed Batch receipt differs from its original operation."
+        )
+    receipt = verify_operation_receipt(adapter, intent, receipt)
+    if receipt.outcome == "unresolved":
+        return False
+    run_id = executor.run_id
+    raw = canonical_bytes(receipt)
+    with executor.repository() as repository:
+        record = repository.connection.execute(
+            "SELECT intent_sha256, record_json FROM batch_operations WHERE run_id=? AND instance_id=?",
+            (run_id, intent.instance_id),
+        ).fetchone()
+        encoded = canonical_bytes(intent)
+        if record is None or tuple(record) != (bytes_digest(encoded), encoded.decode()):
+            raise IntegrityError(
+                "Managed Batch receipt lacks its exact checked intent."
+            )
+        members = 0
+        if intent.kind == "create" and receipt.outcome == "accepted":
+            (members,) = repository.connection.execute(
+                "SELECT count(*) FROM batch_prepared_members WHERE run_id=? AND shard_id=?",
+                (run_id, intent.shard_id),
+            ).fetchone()
+        charged = ReservedEvidence(
+            run_id,
+            intent.instance_id,
+            semantic_digest("managed-batch-operation-receipt-v1", receipt),
+            64 * 1024 + 32 * 1024 * members + 4 * len(raw),
+        )
+
+        def project() -> None:
+            artifact = put(
+                repository,
+                run_id,
+                receipt,
+                reference=BatchSession.receipt_reference(intent.instance_id),
+            )
+            project_operation_receipt(
+                repository, intent, receipt, artifact, owner_token=executor.owner.token
+            )
+
+        return repository.record_reserved_fact(charged, executor.owner.token, project)

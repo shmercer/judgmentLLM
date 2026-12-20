@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import errno
 import hashlib
 import json
@@ -10,7 +11,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -355,7 +357,6 @@ def test_pinned_reader_blocks_new_work_but_preserves_reserved_evidence(
     from test_evidence_persistence import seed_physical_attempt
 
     from judgmentllm.persistence.authority import AuthorityBackpressure
-    from judgmentllm.persistence.authority_content import ReservedCapture
     from judgmentllm.persistence.authority_execution import managed_executor
     from judgmentllm.persistence.authority_repository import authority_repository
     from judgmentllm.persistence.receipts import AcknowledgmentReceipt
@@ -460,28 +461,34 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
                 )
         content = ManagedContent(store)
         response = b"accepted synthetic response" * 800
-        capture = ReservedCapture("r", "s", "response")
-        artifact = content.put_stream(
-            (response,),
-            "application/octet-stream",
-            max_bytes=24 * 1024,
-            reserved=capture,
+        digest = hashlib.sha256(response).hexdigest()
+        artifact = ArtifactIdentity(
+            sha256=digest,
+            byte_length=len(response),
+            relative_path=f"objects/{digest[:2]}/{digest}",
         )
-        assert (
-            content.put_stream(
-                (response[:100], response[100:]),
-                "application/octet-stream",
-                max_bytes=24 * 1024,
-                reserved=capture,
+        with managed_executor(store, "r", recovery_operation="s") as recovery:
+            assert (
+                recovery.stage_retained_evidence("s", "response", artifact, (response,))
+                == artifact
             )
-            == artifact
-        )
+            assert (
+                recovery.stage_retained_evidence(
+                    "s", "response", artifact, (response[:100], response[100:])
+                )
+                == artifact
+            )
+        with pytest.raises(
+            AuthorityBackpressure, match="Let the saved-result reader finish"
+        ):
+            with managed_executor(store, "r", recovery_operation="s"):
+                pytest.fail("A third recovery owner exceeded its reservation")
         with store.session(read_only=True) as session:
             assert (
                 session.connection.execute(
                     "SELECT count(*) FROM authority_reservation_charges"
                 ).fetchone()[0]
-                == 5
+                == 6
             )
         assert content.read(artifact, max_bytes=24 * 1024) == response
     finally:
@@ -493,6 +500,11 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
         assert (
             session.connection.execute("SELECT state FROM submissions").fetchone()[0]
             == "acknowledged"
+        )
+    with managed_executor(store, "r", recovery_operation="s") as recovery:
+        assert (
+            recovery.stage_retained_evidence("s", "response", artifact, (response,))
+            == artifact
         )
 
 
@@ -790,19 +802,22 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
     managed_parent: Path,
 ) -> None:
     from judgmentllm.batch_models import (
-        BatchContextV1,
-        BatchLimitsV1,
+        BatchMockOptions,
         BatchOperationIntentV1,
         BatchShardV1,
     )
+    from judgmentllm.execution.native_batch import commit_managed_operation_receipt
     from judgmentllm.persistence.authority_execution import managed_executor
     from judgmentllm.persistence.authority_repository import authority_repository
     from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
     from judgmentllm.persistence.models import ManifestReference
     from judgmentllm.persistence.native_batch import put
+    from judgmentllm.providers.batch_mock import MockBatchAdapter
 
     catalog = ManagedCatalog(managed_parent / "active")
     catalog.bootstrap()
+    fixture = managed_parent / "mock-batch.sqlite3"
+    adapter = MockBatchAdapter(fixture, BatchMockOptions(), create=True)
     logical = semantic_digest(
         "batch-logical-operation-v1", ["batch", "shard", "upload", None]
     )
@@ -820,9 +835,7 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
             member_count=1,
             membership_sha256="a" * 64,
             input=body,
-            context=BatchContextV1(
-                service_id="fixture", fixture_sha256="b" * 64, limits=BatchLimitsV1()
-            ),
+            context=adapter.context(),
         )
         artifact = put(repository, "batch", shard)
         repository.register_artifact("batch", artifact)
@@ -861,6 +874,10 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
         media_type="application/x-ndjson",
         relative_path=f"objects/{digest[:2]}/{digest}",
     )
+
+    async def input_body() -> AsyncIterator[bytes]:
+        yield b'{"synthetic":"batch-row"}\n'
+
     with managed_executor(catalog, "batch") as executor:
         intent = BatchOperationIntentV1(
             run_id="batch",
@@ -869,7 +886,7 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
             instance_id=instance,
             sequence=1,
             kind="upload",
-            service_id="fixture",
+            service_id=adapter.identity,
             manifest_sha256=manifest.sha256,
             payload_sha256=body.sha256,
             owner_token=executor.owner.token,
@@ -882,7 +899,9 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
             free_space_floor=0,
             bind=lambda _: None,
         )
-        permit.consume(instance)
+        asyncio.run(
+            adapter.invoke(intent, input_body(), lambda: permit.consume(instance))
+        )
         with pytest.raises(OwnershipError, match="spent"):
             permit.consume(instance)
         second_intent = intent.model_copy(
@@ -892,14 +911,21 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 "instance_id": second_instance,
             }
         )
-        executor.commit_batch_intent(
+        second_permit = executor.commit_batch_intent(
             second_intent,
             body,
             evidence_bytes=128 * 1024,
             admission_limit=20 * 1024**2,
             free_space_floor=0,
             bind=lambda _: None,
-        ).consume(second_instance)
+        )
+        asyncio.run(
+            adapter.invoke(
+                second_intent,
+                input_body(),
+                lambda: second_permit.consume(second_instance),
+            )
+        )
         with pytest.raises(AuthorityBackpressure, match="reserved run capacity"):
             executor.stage_retained_evidence(
                 second_instance, "output", captured, (payload,)
@@ -945,6 +971,21 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 (instance,),
             ).fetchone()[0]
             assert charges == 2 + (len(payload) + 2 * 1024**2 - 1) // (2 * 1024**2)
+        original_service = MockBatchAdapter(fixture, BatchMockOptions())
+        raw = asyncio.run(original_service.reconcile_operation(intent))
+        assert raw is not None
+        receipt = original_service.decode_receipt(raw, intent)
+        assert commit_managed_operation_receipt(
+            recovery, original_service, intent, receipt
+        )
+        assert not commit_managed_operation_receipt(
+            recovery, original_service, intent, receipt
+        )
+        with closing(original_service.connect()) as connection:
+            (forwards,) = connection.execute(
+                "SELECT sum(forwards) FROM operations"
+            ).fetchone()
+            assert forwards == 2
     with managed_executor(catalog, "batch") as successor:
         with pytest.raises(IntegrityError, match="constraint rejected"):
             successor.commit_batch_intent(

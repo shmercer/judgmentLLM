@@ -86,6 +86,9 @@ backup or export must have its own read contract independent of activation.
   operation, release both remaining reservations with that group. The current
   internal profile reserves two takeover writes per physical submission.
   Additional takeovers under pressure require the pinned reader to finish.
+  A native Batch member leaves the parent job's reservation available to
+  other members. Reclamation requires verified job settlement and exhausted
+  source cursors.
 - Store approved, retained authority content as sealed exact digests over
   bounded chunks. Stage from a local validated source. A stage provides no
   authority until it is sealed and a checked reference binds the exact
