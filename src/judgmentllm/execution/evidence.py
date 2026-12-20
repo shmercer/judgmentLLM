@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
-from judgmentllm.evidence import EvidenceIdentity
+from typing import TYPE_CHECKING
+
+from judgmentllm.config import RunSpecification
+from judgmentllm.evidence import (
+    EvidenceIdentity,
+    ReportedUsageInput,
+    UsageContext,
+    extract_provider_usage,
+)
 from judgmentllm.evidence.reasoning import ReasoningAuthorization
+from judgmentllm.evidence.usage import InvocationFailureCode
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.evidence import (
     AuthorizationCommitment,
@@ -18,9 +27,18 @@ from judgmentllm.persistence.models import (
     IntegrityError,
 )
 from judgmentllm.persistence.receipt_store import ReceiptWriter
-from judgmentllm.persistence.receipts import AcknowledgmentReceipt, ResponseReceipt
+from judgmentllm.persistence.receipts import (
+    AcknowledgmentReceipt,
+    GeminiDecisionsRejectionEvidenceV1,
+    ResponseReceipt,
+    TypeSafeRejectionEvidenceV1,
+)
+from judgmentllm.planning import stable_id
 from judgmentllm.providers import MockAdapter, ProviderAdapter, ProviderResponse
 from judgmentllm.providers.evidence import PreparedEvidence
+
+if TYPE_CHECKING:
+    from judgmentllm.execution.session import ExecutionWork
 
 
 def committed_authorization(
@@ -144,5 +162,62 @@ def received_evidence_receipt(
             response_retention="omitted"
             if prepared.disposition == "withheld"
             else prepared.disposition,
+        )
+    )
+
+
+def failed_invocation_receipt(
+    receipt_type: type[EvidenceReceipt],
+    work: ExecutionWork,
+    spec: RunSpecification,
+    run_id: str,
+    authorization: ReasoningAuthorization,
+    authorization_sha256: str,
+    reported: ReportedUsageInput | None,
+    *,
+    transient: bool = False,
+    retry_after: float | None = None,
+    diagnostic_code: InvocationFailureCode | None = None,
+    rejection: TypeSafeRejectionEvidenceV1
+    | GeminiDecisionsRejectionEvidenceV1
+    | None = None,
+) -> EvidenceReceipt:
+    """Record only definitive invocation evidence, without inventing an observation."""
+    identity = EvidenceIdentity(
+        run_id=run_id,
+        request_uid=work.prepared.request_uid,
+        attempt_id=work.attempt_id,
+        submission_id=work.submission_id,
+    )
+    usage = extract_provider_usage(
+        identity,
+        UsageContext.model_validate(
+            {
+                "provider": spec.provider,
+                "endpoint": spec.endpoint,
+                "requested_model": spec.model,
+                "observation_kind": "invocation",
+                "definitive_failure_id": stable_id("failure", work.submission_id),
+                "invocation_failure_code": diagnostic_code,
+                "invocation_kind": "managed_bulk_live"
+                if spec.execution.mode == "bulk_live"
+                else "unknown",
+            }
+        ),
+        reported,
+    )
+    return receipt_type.model_validate(
+        dict(
+            **({"rejection": rejection} if rejection is not None else {}),
+            identity=identity,
+            correlation_id=work.correlation_id,
+            payload_sha256=work.prepared.payload_sha256,
+            capture=spec.capture,
+            authorization=authorization,
+            authorization_sha256=authorization_sha256,
+            usage=usage,
+            response_retention="omitted",
+            failure_transient=transient,
+            failure_retry_after=retry_after,
         )
     )

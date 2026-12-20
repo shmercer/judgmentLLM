@@ -598,17 +598,27 @@ def prepare_run(
         # builder later verifies these discovered bytes during capture.
         if _batch_job_targets is not None:
             _require_staged_batch_scope(spec)
-        if _managed_scope is not None and (
-            (spec.provider, spec.execution.mode) != ("mock", "batch_native")
-            or _batch_adapter is None
-            or _gemini_execution
-        ):
-            raise PreparationError(
-                "Managed Batch preparation requires a synthetic Batch adapter."
-            )
         if _managed_scope is not None:
-            assert _batch_adapter is not None
+            from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
+            from judgmentllm.providers.batch_mock import MockBatchAdapter
+            from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+            supported = {
+                "mock": MockBatchAdapter,
+                "openai": OpenAIBatchAdapter,
+                "anthropic": AnthropicBatchAdapter,
+            }.get(spec.provider)
+            if (
+                supported is None
+                or not isinstance(_batch_adapter, supported)
+                or spec.execution.mode != "batch_native"
+                or _gemini_execution
+            ):
+                raise PreparationError(
+                    "Managed Batch preparation requires its supported Batch adapter."
+                )
             capabilities = _batch_adapter.capabilities(spec)
+            _batch_adapter.validate(spec)
         gemini_batch = None
         if _gemini_execution or (
             spec.provider == "gemini" and spec.execution.mode == "batch_native"
@@ -1100,7 +1110,7 @@ def prepare_managed_batch_run(
     run_id: str,
     adapter: BatchAdapter,
 ) -> Generator[PreparedRun]:
-    """Verify and seal a synthetic native Batch preparation in its original catalog."""
+    """Seal a supported native Batch preparation in its original catalog."""
     with (
         ExitStack() as scope,
         prepare_run(

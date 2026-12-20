@@ -21,6 +21,17 @@ qualification targets. Do not advertise Apple Silicon or Windows ARM64 on
 the basis of an x86-64 result. A user's project, cloud or institution storage
 and verified exports can be separate from the active local run location.
 
+When selecting the active directory from R, choose a private folder on the
+qualified local volume. For example, use
+`file.path(Sys.getenv("LOCALAPPDATA"), "JudgmentLLM", "runs")` on fixed local
+NTFS or `path.expand("~/Library/Application Support/JudgmentLLM/runs")` on
+local APFS. On Linux, choose a private directory on writable ext4 with
+barriers. Use the same directory on restart. The CLI accepts this directory
+as `--store`. In R workflows the corresponding location arguments are
+`run_dir` for rubric scoring and `store` for pairwise Decisions. The managed
+R lifecycle remains subject to installed acceptance. RStudio projects,
+input and configuration files can stay in their ordinary locations.
+
 The shared offline installer accepts a version 2 manifest with
 `managed_runtime_profile_id`. It verifies the exact wheel bytes before
 installation and calls `judgmentllm installed-identity --managed --json`
@@ -155,11 +166,20 @@ group in one checked transaction. This lets a restart recover an admitted
 minimal-capture result after the adapter's response buffer is gone. A process
 interruption before local admission can leave the original OpenAI operation
 unresolved. That operation does not regain permission to dispatch. A selected
-cut retains canonical scientific provenance and coverage. It replays exact normalized
-results through its result watermark, even after new results or usage revisions
-arrive. The CLI can regenerate an earlier export and reopen it without the
-active catalog. Public managed preparation, provider execution, retry and
-original-run continuation remain integration gates, as do both R clients.
+cut retains canonical scientific provenance and coverage. It replays exact
+normalized results through its result watermark, even after new results or
+usage revisions arrive. The CLI can regenerate an earlier export and reopen
+it without the active catalog. An initialized managed catalog supports the
+offline Decisions preparation identity, seal and proof commands. Public
+provider execution, retry and original-run continuation remain integration
+gates, as do both R clients.
+
+The internal TypeSafe and Gemini Decisions routes use the same atomic
+admission and the existing typed provider gates. The checked store can also
+retain a definitive typed rejection and its usage and errored result group
+after complete response bytes have arrived. A withheld or incomplete
+response does not establish acceptance. Explicit retry still requires
+the existing account proof.
 
 The internal synthetic native Batch path preserves the exact existing
 preparation seal and membership for full and minimal capture. It captures
@@ -169,6 +189,9 @@ original accepted job. Verified member admission advances the respective
 source cursor in the same checked transaction as its retained evidence,
 normalized group and reported usage. Capacity remains reserved until both
 sources are exhausted and the exact membership is settled.
+Offline managed OpenAI and Anthropic Batch preparation use their existing
+scoped adapters and scientific indexes. Their production Batch execution
+controllers, along with Gemini and Vertex, still require full integration.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

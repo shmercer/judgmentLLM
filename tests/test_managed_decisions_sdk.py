@@ -8,15 +8,23 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Literal
 
 import httpx2
 import pytest
+from gemini_offline import isolate
+from test_decisions_lifecycle import native_spec
+from test_gemini_decisions import envelope as gemini_envelope
+from test_gemini_decisions import gemini_spec
 from test_managed_decisions_cut import private_directory as private_directory
 from test_openai_decisions_sdk import envelope, spec_for
 from test_openai_decisions_sdk import offline as offline
+from test_typesafe_decisions import jev_envelope, jev_spec
+from typer.testing import CliRunner
 
+from judgmentllm.cli import app
 from judgmentllm.config import RunSpecV4
 from judgmentllm.execution import managed_decisions
 from judgmentllm.execution.managed_decisions import (
@@ -37,13 +45,76 @@ from judgmentllm.persistence.decisions_account import (
     read_account_proof,
     register_account_proof,
 )
-from judgmentllm.persistence.evidence import DecisionsEvidenceReceiptV3
+from judgmentllm.persistence.evidence import (
+    DecisionsEvidenceReceiptV3,
+    DecisionsEvidenceReceiptV4,
+    DecisionsEvidenceReceiptV5,
+)
+from judgmentllm.persistence.hashing import bytes_digest
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.receipts import read_acknowledgment
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.preparation.decisions import prepare_managed_decisions_run
+from judgmentllm.providers.gemini_decisions import GeminiDecisionsAdapter
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
+from judgmentllm.providers.protocol import (
+    GeminiDecisionsRequestRejected,
+    TypeSafeRequestRejected,
+)
+from judgmentllm.providers.typesafe_decisions import TypeSafeDecisionsAdapter
 from judgmentllm.transport import physical_identity
+
+
+def test_managed_preparation_identity_and_seal_through_public_commands(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    config = private_directory / "run.json"
+    config.write_text(
+        spec_for(private_directory / "inputs").model_dump_json(), encoding="utf-8"
+    )
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    run_id = "native-preparation"
+    args = ["--run", run_id, "--store", str(catalog.root), "--json"]
+    runner = CliRunner()
+    issued = runner.invoke(app, ["runs", "prepare-identity", *args])
+    assert issued.exit_code == 0, issued.stdout
+    identity = json.loads(issued.stdout)["data"]["preparation_identity"]
+    prepare = [
+        "runs",
+        "prepare",
+        *args,
+        "--config",
+        str(config),
+        "--preparation-identity",
+        identity,
+        "--expect-provider",
+        "openai",
+        "--expect-endpoint",
+        "decisions",
+        "--expect-config-sha256",
+    ]
+    wrong = runner.invoke(app, [*prepare, "a" * 64])
+    assert wrong.exit_code != 0
+    with authority_repository(catalog, read_only=True) as repository:
+        assert (
+            repository.connection.execute("SELECT count(*) FROM runs").fetchone()[0]
+            == 0
+        )
+    accepted = runner.invoke(app, [*prepare, bytes_digest(config.read_bytes())])
+    assert accepted.exit_code == 0, accepted.stdout
+    seal = json.loads(accepted.stdout)["data"]["preparation"]["source_manifest_sha256"]
+    proof = runner.invoke(
+        app, ["runs", "preparation-proof", *args, "--preparation-identity", identity]
+    )
+    assert proof.exit_code == 0, proof.stdout
+    envelope = json.loads(proof.stdout)
+    assert envelope["data"]["source_manifest_sha256"] == seal
+    assert envelope["data"]["preparation_identity"] == identity
+    assert envelope["artifacts"]["manifest"] is None
+    with authority_repository(catalog, read_only=True) as repository:
+        assert tuple(repository.iter_submissions(run_id)) == ()
 
 
 @pytest.mark.parametrize(
@@ -243,3 +314,164 @@ def test_openai_sdk_forward_follows_the_checked_original_account(
             timeout=30,
         )
         assert json.loads(published.stdout)["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("capture", "rejected", "cancelled"),
+    [
+        ("full", False, False),
+        ("minimal", False, False),
+        ("full", True, False),
+        ("minimal", False, True),
+        ("minimal", True, True),
+    ],
+)
+@pytest.mark.parametrize("provider", ["typesafe", "gemini"])
+def test_managed_provider_admits_its_exact_typed_response(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: Literal["typesafe", "gemini"],
+    capture: str,
+    rejected: bool,
+    cancelled: bool,
+) -> None:
+    isolate(monkeypatch)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-jev-key")
+    base = native_spec(private_directory / "inputs", traits=3, maximum=8)
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    run_id = "typed-fixture"
+    wire_calls: list[bytes] = []
+    closing = asyncio.Event()
+
+    class ClosingStream(httpx2.AsyncByteStream):
+        def __init__(self, raw: bytes) -> None:
+            self.raw = raw
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield self.raw
+
+        async def aclose(self) -> None:
+            closing.set()
+            await asyncio.Event().wait()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        wire_calls.append(request.content)
+        with authority_repository(catalog, read_only=True) as repository:
+            assert repository.get_submission(run_id, identity.submission_id).state == (
+                "submitting"
+            )
+        if rejected:
+            status, body = 413, {"detail": "PRIVATE_CANARY"}
+        else:
+            status = 200
+            body = (
+                jev_envelope(request)
+                if provider == "typesafe"
+                else gemini_envelope(json.loads(request.content))
+            )
+        if cancelled:
+            return httpx2.Response(
+                status, stream=ClosingStream(json.dumps(body).encode())
+            )
+        return httpx2.Response(status, json=body)
+
+    transport = httpx2.MockTransport(respond)
+    spec = (
+        jev_spec(base, capture=capture)
+        if provider == "typesafe"
+        else gemini_spec(base, capture=capture)
+    )
+    adapter, receipt_type = (
+        (
+            TypeSafeDecisionsAdapter(spec.model, http_transport=transport),
+            DecisionsEvidenceReceiptV4,
+        )
+        if provider == "typesafe"
+        else (
+            GeminiDecisionsAdapter(spec.model, http_transport=transport),
+            DecisionsEvidenceReceiptV5,
+        )
+    )
+    with prepare_managed_decisions_run(
+        spec, store=catalog.root, run_id=run_id, context=adapter.transport_context
+    ) as prepared:
+        (attempt,) = prepared.repository.iter_attempts(run_id)
+        identity = physical_identity(run_id, attempt.request_uid, attempt.attempt_id)
+        dependency = prepared.dependency_for_request(attempt.request_uid)
+        request = prepared.prepare_transport_attempt(dependency, identity)
+    work = ExecutionWork(
+        dependency,
+        request,
+        identity.attempt_id,
+        identity.submission_id,
+        identity.correlation_id,
+    )
+
+    async def execute() -> None:
+        try:
+            with managed_executor(catalog, run_id) as owner:
+                submission = claim_managed_decisions_work(owner, adapter, spec, work)
+                await forward_managed_decisions(
+                    owner,
+                    adapter,
+                    spec,
+                    work,
+                    submission,
+                    evidence_bytes=1024**2,
+                    admission_limit=4 * 1024**2,
+                    free_space_floor=0,
+                )
+        finally:
+            await adapter.aclose()
+
+    async def cancel_after_complete_body() -> None:
+        task = asyncio.create_task(execute())
+        try:
+            await asyncio.wait_for(closing.wait(), 10)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 10)
+
+    if cancelled:
+        asyncio.run(cancel_after_complete_body())
+    elif rejected:
+        with pytest.raises((TypeSafeRequestRejected, GeminiDecisionsRequestRejected)):
+            asyncio.run(execute())
+    else:
+        asyncio.run(execute())
+    assert wire_calls == [request.payload]
+    with authority_repository(catalog, read_only=True) as repository:
+        evidence = repository.get_evidence_for_submission(
+            run_id, identity.submission_id
+        )
+        assert isinstance(evidence, receipt_type)
+        assert repository.usage_high_water_mark(run_id) == 1
+        rows = repository.get_results_for_attempt(run_id, identity.attempt_id)
+        assert tuple(row.task_id for row in rows) == request.task_ids
+        assert len(rows) == 3
+        if rejected:
+            assert all(row.status == "errored" for row in rows)
+            assert (
+                evidence.rejection is not None and evidence.rejection.http_status == 413
+            )
+            assert (
+                evidence.retained is None and evidence.identity.observation_id is None
+            )
+            assert "PRIVATE_CANARY" not in evidence.model_dump_json()
+            assert repository.get_submission(run_id, identity.submission_id).state == (
+                "confirmed_not_submitted"
+            )
+            assert tuple(repository.iter_attempts(run_id)) == (
+                repository.get_attempt(run_id, identity.attempt_id),
+            )
+        else:
+            assert all(row.status == "complete" for row in rows)
+            assert evidence.usage.input_tokens == 120
+            assert evidence.retained is not None
+            assert (evidence.retained.relative_path is not None) == (capture == "full")
+    with managed_executor(catalog, run_id) as reopened:
+        with pytest.raises(IntegrityError, match="lacks its original preparation"):
+            claim_managed_decisions_work(reopened, adapter, spec, work)
+    assert wire_calls == [request.payload]

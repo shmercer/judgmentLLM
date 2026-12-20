@@ -16,6 +16,10 @@ from judgmentllm.persistence.namespace import require_local_apfs
 FileIdentity = tuple[int, int]
 
 
+class AuthorityVolumeError(IntegrityError):
+    """An active run store could not be qualified for this location."""
+
+
 def _not_redirected(info: os.stat_result) -> bool:
     return not stat.S_ISLNK(info.st_mode) and not (
         getattr(info, "st_file_attributes", 0) & 0x400
@@ -97,23 +101,37 @@ def _require_ext4(fd: int) -> None:
 
 
 def qualify_volume(path: Path) -> None:
-    verify_trusted_directory(path)
-    if sys.platform == "win32":
-        from judgmentllm.persistence._windows_namespace import require_local_ntfs
-
-        require_local_ntfs(path)
-        return
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        match sys.platform:
-            case "linux":
-                _require_ext4(fd)
-            case "darwin":
-                require_local_apfs(fd)
-            case _:
-                raise OSError(errno.ENOTSUP, "Managed run storage is unsupported here.")
-    finally:
-        os.close(fd)
+        verify_trusted_directory(path)
+        if sys.platform == "win32":
+            from judgmentllm.persistence._windows_namespace import require_local_ntfs
+
+            require_local_ntfs(path)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                match sys.platform:
+                    case "linux":
+                        _require_ext4(fd)
+                    case "darwin":
+                        require_local_apfs(fd)
+                    case _:
+                        raise OSError(
+                            errno.ENOTSUP, "Managed run storage is unsupported here."
+                        )
+            finally:
+                os.close(fd)
+    except (IntegrityError, OSError) as exc:
+        filesystem = {
+            "linux": "ext4 with barriers",
+            "darwin": "APFS",
+            "win32": "fixed NTFS",
+        }.get(sys.platform, "a qualified filesystem")
+        raise AuthorityVolumeError(
+            "Choose a private writable directory owned by your account on local "
+            f"{filesystem} for active run storage. Use the original run directory "
+            "when recovering existing execution."
+        ) from exc
 
 
 def sync_file(fd: int) -> None:

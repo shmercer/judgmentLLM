@@ -108,6 +108,7 @@ from judgmentllm.lifecycle_models import (
 )
 from judgmentllm.models import ID, VersionedModel
 from judgmentllm.output_commitments import resolve_schema_selection
+from judgmentllm.persistence._authority_io import AuthorityVolumeError
 from judgmentllm.persistence.authority import (
     AuthorityBackpressure,
     ManagedCatalog,
@@ -118,6 +119,7 @@ from judgmentllm.persistence.authority_backup import (
     create_verified_backup,
     verify_detached_backup,
 )
+from judgmentllm.persistence.authority_runtime import AuthorityRuntimeError
 from judgmentllm.persistence.models import (
     IntegrityError,
     NotFoundError,
@@ -512,6 +514,8 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             )
         elif isinstance(error, RegistryScratchUnavailable):
             category, message = "validation", str(error)
+        elif isinstance(error, (AuthorityRuntimeError, AuthorityVolumeError)):
+            category, message = "unsupported_capability", str(error)
         elif isinstance(error, AuthorityBackpressure):
             category, message = "execution", str(error)
         elif isinstance(error, (IntegrityError, PersistenceError, sqlite3.Error)):
@@ -1500,10 +1504,14 @@ def grouped_decisions_preparation_identity(
     root = Path(store).resolve()
     with _errors(run_id, root):
         TypeAdapter(ID).validate_python(run_id)
-        if (root / "registry.sqlite3").is_symlink():
-            raise LifecycleError("validation", "preparation requires a local registry")
-        _preflight_prepare_destination(root, run_id, only_gemini_batch=False)
-        with Repository(root) as repository:
+        managed = directory_uses_authority(root)
+        if not managed:
+            if (root / "registry.sqlite3").is_symlink():
+                raise LifecycleError(
+                    "validation", "preparation requires a local registry"
+                )
+            _preflight_prepare_destination(root, run_id, only_gemini_batch=False)
+        with status_repository(root) if managed else Repository(root) as repository:
             repository.require_decisions_storage()
             try:
                 repository.get_run(run_id)
@@ -1532,12 +1540,18 @@ def prepare_grouped_decisions(
     from judgmentllm.preparation.decisions import (
         PreparationBindingMismatch,
         prepare_decisions_run,
+        prepare_managed_decisions_run,
     )
 
     root = Path(store).resolve()
     with _errors(run_id, root):
         try:
-            prepared = prepare_decisions_run(
+            prepare = (
+                prepare_managed_decisions_run
+                if directory_uses_authority(root)
+                else prepare_decisions_run
+            )
+            prepared = prepare(
                 config,
                 store=root,
                 run_id=run_id,
@@ -1549,8 +1563,8 @@ def prepare_grouped_decisions(
             raise LifecycleError(
                 "validation", f"{error} from the expected preparation binding"
             ) from None
-        with prepared:
-            seal = prepared.manifest_sha256
+        with prepared as result:
+            seal = result.manifest_sha256
         status = get_run(run_id, store=root)
         if (
             status.preparation is None
@@ -1576,10 +1590,16 @@ def prove_grouped_decisions_preparation(
         )
 
     with _errors(run_id, root):
-        require_store(root)
+        managed = directory_uses_authority(root)
+        if not managed:
+            require_store(root)
         require_preparation_identity(root, run_id, preparation_identity)
-        with ReadOnlyRepository(
-            root, preserve_files=True, verify_registry=verify_registry
+        with (
+            status_repository(root)
+            if managed
+            else ReadOnlyRepository(
+                root, preserve_files=True, verify_registry=verify_registry
+            )
         ) as repository:
             run = repository.get_run(run_id)
             if run.manifest_sha256 is None:
@@ -1592,13 +1612,17 @@ def prove_grouped_decisions_preparation(
                 raise LifecycleError(
                     "validation", "seal does not commit the saved preparation identity"
                 )
-            path = repository.run_directory(run_id) / "manifest.json"
+            path = (
+                None
+                if managed
+                else str(repository.run_directory(run_id) / "manifest.json")
+            )
         require_preparation_identity(root, run_id, preparation_identity)
         return DecisionsPreparationProofV1(
             run_id=run_id,
             preparation_identity=preparation_identity,
             source_manifest_sha256=run.manifest_sha256,
-            artifacts=ArtifactPaths(store=str(root), manifest=str(path)),
+            artifacts=ArtifactPaths(store=str(root), manifest=path),
         )
 
 

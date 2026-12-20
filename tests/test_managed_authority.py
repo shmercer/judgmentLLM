@@ -731,6 +731,11 @@ def test_only_checked_live_intent_can_issue_one_permit(
                 admission_limit=256 * 1024,
                 free_space_floor=0,
             )
+        with pytest.raises(AuthorityBackpressure, match="Free space on the active"):
+            executor.commit_scoring_intent(
+                prepared,
+                **(capacity | {"free_space_floor": 2**63 - 1}),
+            )
         with executor.repository(read_only=True) as repository:
             assert repository.get_submission("r", "s") == prepared
             assert (

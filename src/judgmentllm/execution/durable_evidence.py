@@ -20,6 +20,7 @@ from judgmentllm.evidence.assessment import AssessmentDiagnosticV1
 from judgmentllm.evidence.usage import InvocationFailureCode
 from judgmentllm.execution.evidence import (
     committed_authorization,
+    failed_invocation_receipt,
     received_evidence_receipt,
 )
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -644,39 +645,19 @@ class DurableEvidence:
             ):
                 raise IntegrityError(f"{provider} rejection evidence conflicts")
             return previous
-        identity = self.identity(work, None)
-        usage = extract_provider_usage(
-            identity,
-            UsageContext.model_validate(
-                {
-                    "provider": session.spec.provider,
-                    "endpoint": session.spec.endpoint,
-                    "requested_model": session.spec.model,
-                    "observation_kind": "invocation",
-                    "definitive_failure_id": stable_id("failure", work.submission_id),
-                    "invocation_failure_code": diagnostic_code,
-                    "invocation_kind": "managed_bulk_live"
-                    if session.bulk_live
-                    else "unknown",
-                }
-            ),
-            reported,
-        )
         assert self.authorization_sha256 is not None
-        evidence = self.receipt_type.model_validate(
-            dict(
-                **({"rejection": rejection} if rejection is not None else {}),
-                identity=identity,
-                correlation_id=work.correlation_id,
-                payload_sha256=work.prepared.payload_sha256,
-                capture=session.spec.capture,
-                authorization=self.authorization,
-                authorization_sha256=self.authorization_sha256,
-                usage=usage,
-                response_retention="omitted",
-                failure_transient=transient,
-                failure_retry_after=retry_after,
-            )
+        evidence = failed_invocation_receipt(
+            self.receipt_type,
+            work,
+            session.spec,
+            session.run_id,
+            self.authorization,
+            self.authorization_sha256,
+            reported,
+            transient=transient,
+            retry_after=retry_after,
+            diagnostic_code=diagnostic_code,
+            rejection=rejection,
         )
         publish_evidence_receipt(self.store, evidence)
         session.checkpoint("after_failure_evidence_receipt", work.prepared.request_uid)

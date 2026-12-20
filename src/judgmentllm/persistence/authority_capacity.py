@@ -74,12 +74,17 @@ def reserve_evidence_capacity(
     outstanding = database.execute(
         "SELECT coalesce(sum(remaining), 0) FROM authority_reservations WHERE remaining>0"
     ).fetchone()[0]
-    if (
-        outstanding + added > admission_limit
-        or outstanding + added + free_space_floor > shutil.disk_usage(root).free
-    ):
+    if outstanding + added > admission_limit:
         raise AuthorityBackpressure(
-            "Local run storage is holding new submissions to preserve space for accepted evidence."
+            "Local run storage is holding new submissions to preserve space for "
+            "accepted evidence. Recover or settle outstanding operations in "
+            "the original store before admitting more work."
+        )
+    if outstanding + added + free_space_floor > shutil.disk_usage(root).free:
+        raise AuthorityBackpressure(
+            "Local run storage lacks free space for the new operation and accepted "
+            "evidence. Free space on the active local volume, then reopen the "
+            "original store."
         )
     database.executemany(
         "INSERT INTO authority_reservations VALUES (?,?,?,?)",

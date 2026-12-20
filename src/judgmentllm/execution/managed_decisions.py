@@ -8,13 +8,20 @@ from judgmentllm.decisions.transport import (
     DecisionsDependencyV1,
     PreparedDecisionsRequestV1,
     PreparedDecisionsRequestV2,
+    PreparedDecisionsRequestV3,
+    PreparedDecisionsRequestV4,
 )
 from judgmentllm.evidence import EvidenceIdentity, UsageContext
 from judgmentllm.execution.evidence import (
     committed_authorization,
+    failed_invocation_receipt,
     received_evidence_receipt,
 )
-from judgmentllm.execution.retry import require_explicit_retry_account
+from judgmentllm.execution.processing import unsuccessful
+from judgmentllm.execution.retry import (
+    require_explicit_retry_account,
+    subset_dependency,
+)
 from judgmentllm.execution.session import (
     ExecutionWork,
     Fault,
@@ -32,10 +39,13 @@ from judgmentllm.persistence.decisions_account import (
     register_account_proof,
 )
 from judgmentllm.persistence.evidence import (
+    AuthorizationCommitment,
     DecisionsEvidenceReceiptV2,
     DecisionsEvidenceReceiptV3,
     DecisionsEvidenceReceiptV4,
     DecisionsEvidenceReceiptV5,
+    evidence_digest,
+    publish_evidence_receipt,
     read_authorization,
 )
 from judgmentllm.persistence.hashing import (
@@ -45,6 +55,7 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.persistence.models import (
     ArtifactIdentity,
+    FailureEvidence,
     IntegrityError,
     SubmissionRecord,
     utc_now,
@@ -65,15 +76,29 @@ from judgmentllm.preparation.manifest import (
     ExecutableManifest,
     ExecutableRunManifestV8,
     ExecutableRunManifestV9,
+    ExecutableRunManifestV10,
+    ExecutableRunManifestV11,
     configuration_digest,
 )
 from judgmentllm.providers import ProviderAdapter, ProviderResponse
 from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
 from judgmentllm.providers.evidence import prepare_evidence
+from judgmentllm.providers.gemini_decisions import GeminiDecisionsAdapter
 from judgmentllm.providers.openai_decisions import OpenAIDecisionsAdapter
 from judgmentllm.providers.protocol import (
     DecisionsReconciliationEvidenceV1,
+    GeminiDecisionsRejectionCancelled,
+    GeminiDecisionsRequestRejected,
     ProviderAcknowledgmentV2,
+    ProviderInvocationCancelled,
+    TypeSafeRejectionCancelled,
+    TypeSafeRequestRejected,
+)
+from judgmentllm.providers.typesafe_decisions import TypeSafeDecisionsAdapter
+from judgmentllm.providers.typesafe_decisions_response import matches_rounded_score
+
+_LiveDecisions = (
+    OpenAIDecisionsAdapter | TypeSafeDecisionsAdapter | GeminiDecisionsAdapter
 )
 
 _RECEIPTS = {
@@ -100,6 +125,14 @@ def _require_live_route(
             or type(manifest) is ExecutableRunManifestV9
             and type(wire) is PreparedDecisionsRequestV2
             and isinstance(adapter, OpenAIDecisionsAdapter)
+            and manifest.production_context == adapter.transport_context
+            or type(manifest) is ExecutableRunManifestV10
+            and type(wire) is PreparedDecisionsRequestV3
+            and isinstance(adapter, TypeSafeDecisionsAdapter)
+            and manifest.production_context == adapter.transport_context
+            or type(manifest) is ExecutableRunManifestV11
+            and type(wire) is PreparedDecisionsRequestV4
+            and isinstance(adapter, GeminiDecisionsAdapter)
             and manifest.production_context == adapter.transport_context
         )
         or manifest.execution.mode != "live"
@@ -280,7 +313,7 @@ async def forward_managed_decisions(
             raise IntegrityError(
                 "Managed Decisions dispatch lacks its original approval."
             )
-    if isinstance(adapter, OpenAIDecisionsAdapter):
+    if isinstance(adapter, _LiveDecisions):
         adapter.validate_credentials()
     permit = executor.commit_scoring_intent(
         submission,
@@ -291,9 +324,38 @@ async def forward_managed_decisions(
     permit.consume(work.submission_id)
 
     async def submit() -> ProviderAcknowledgmentV2:
-        accepted = await adapter.submit(
-            wire, submission_id=work.submission_id, correlation_id=work.correlation_id
-        )
+        try:
+            accepted = await adapter.submit(
+                wire,
+                submission_id=work.submission_id,
+                correlation_id=work.correlation_id,
+            )
+        except (TypeSafeRequestRejected, GeminiDecisionsRequestRejected) as rejection:
+            _retain_rejection(executor, spec, work, authorization, rejection)
+            raise
+        except (
+            TypeSafeRejectionCancelled,
+            GeminiDecisionsRejectionCancelled,
+        ) as cancelled:
+            _retain_rejection(executor, spec, work, authorization, cancelled.rejection)
+            raise
+        except ProviderInvocationCancelled:
+            if isinstance(adapter, _LiveDecisions):
+                accepted = adapter._received_acknowledgment_for_cancellation(  # pyright: ignore[reportPrivateUsage]
+                    wire,
+                    submission_id=work.submission_id,
+                    correlation_id=work.correlation_id,
+                )
+                response = adapter._received_response_for_cancellation(  # pyright: ignore[reportPrivateUsage]
+                    wire,
+                    submission_id=work.submission_id,
+                    correlation_id=work.correlation_id,
+                )
+                if accepted is not None and response is not None:
+                    retain_decisions_response(
+                        executor, spec, work, response, acceptance=(adapter, accepted)
+                    )
+            raise
         if not isinstance(accepted, ProviderAcknowledgmentV2):
             raise IntegrityError(
                 "Managed Decisions work lacks an invocation acknowledgment."
@@ -325,7 +387,7 @@ async def forward_managed_decisions(
         accepted = await submit()
     if fault is not None:
         fault("after_submit", wire.request_uid)
-    if isinstance(adapter, OpenAIDecisionsAdapter):
+    if isinstance(adapter, _LiveDecisions):
         response = await adapter.retrieve(
             wire, submission_id=work.submission_id, correlation_id=work.correlation_id
         )
@@ -340,6 +402,93 @@ async def forward_managed_decisions(
             fault("after_result", wire.request_uid)
     else:
         _commit_acknowledgment(executor, work, accepted)
+
+
+def _retain_rejection(
+    executor: ManagedExecutor,
+    spec: RunSpecV4,
+    work: ExecutionWork,
+    authorization: AuthorizationCommitment,
+    error: TypeSafeRequestRejected | GeminiDecisionsRequestRejected,
+) -> None:
+    """Admit documented nonacceptance, matching result membership and usage."""
+    wire = work.prepared
+    if (
+        isinstance(error, TypeSafeRequestRejected)
+        and type(wire) is PreparedDecisionsRequestV3
+    ):
+        receipt_type = DecisionsEvidenceReceiptV4
+    elif (
+        isinstance(error, GeminiDecisionsRequestRejected)
+        and type(wire) is PreparedDecisionsRequestV4
+    ):
+        receipt_type = DecisionsEvidenceReceiptV5
+    else:
+        raise IntegrityError("Managed rejection differs from its sealed provider.")
+    run_id, operation_id = executor.run_id, work.submission_id
+    evidence = failed_invocation_receipt(
+        receipt_type,
+        work,
+        spec,
+        run_id,
+        authorization.authorization,
+        bytes_digest(canonical_bytes(authorization)),
+        error.usage,
+        diagnostic_code=error.diagnostic_code,
+        rejection=error.rejection,
+    )
+    with executor.repository() as repository:
+        prompt = repository.get_registered_artifact(run_id, wire.prompt_sha256)
+        results = tuple(
+            result_provenance(
+                unsuccessful(
+                    spec,
+                    subset_dependency(work.dependency, (task_id,)),
+                    run_id,
+                    work.attempt_id,
+                    "errored",
+                    "transport_not_submitted",
+                ),
+                spec,
+                manifest_sha256=authorization.manifest_sha256,
+                prompt_path=prompt.relative_path,
+                raw_path=None,
+            )
+            for task_id in wire.task_ids
+        )
+        reserved = ReservedEvidence(
+            run_id,
+            operation_id,
+            evidence_digest(evidence),
+            64 * 1024
+            + 32 * 1024 * len(results)
+            + 4
+            * (
+                len(canonical_bytes(evidence))
+                + sum(len(canonical_bytes(row)) for row in results)
+            ),
+        )
+
+        def admit() -> None:
+            publish_evidence_receipt(repository.receipt_store(run_id), evidence)
+            repository.transition(
+                "submission", run_id, operation_id, "confirmed_not_submitted"
+            )
+            repository.transition("attempt", run_id, work.attempt_id, "not_submitted")
+            repository.record_failure(
+                FailureEvidence(
+                    run_id=run_id,
+                    attempt_id=work.attempt_id,
+                    submission_id=operation_id,
+                    kind="transport_not_submitted",
+                )
+            )
+            repository.record_evidence(evidence, owner_token=executor.owner.token)
+            repository.commit_results(
+                run_id, work.attempt_id, results, failure_submission_id=operation_id
+            )
+
+        repository.record_reserved_fact(reserved, executor.owner.token, admit)
 
 
 async def recover_managed_decisions_response(
@@ -446,7 +595,7 @@ def retain_decisions_response(
     work: ExecutionWork,
     response: ProviderResponse,
     *,
-    acceptance: tuple[OpenAIDecisionsAdapter, ProviderAcknowledgmentV2] | None = None,
+    acceptance: tuple[_LiveDecisions, ProviderAcknowledgmentV2] | None = None,
 ) -> DecisionsEvidenceReceiptV2:
     """Record an accepted response from approved bytes with no transport under a fence."""
     wire = work.prepared
@@ -598,13 +747,29 @@ def retain_decisions_response(
             or not isinstance(evidence, DecisionsEvidenceReceiptV3)
             or prompt is None
         ):
-            raise IntegrityError(
-                "Managed OpenAI results require their exact preparation."
-            )
-        parsed = acceptance[0].parse_decisions(response, wire)
+            raise IntegrityError("Managed results require their exact preparation.")
+        adapter = acceptance[0]
+        fallback = None
+        if isinstance(adapter, TypeSafeDecisionsAdapter) and isinstance(
+            wire, PreparedDecisionsRequestV3
+        ):
+            parsed = adapter.parse_decisions(response, wire)
+            fallback = matches_rounded_score
+        elif isinstance(adapter, GeminiDecisionsAdapter) and isinstance(
+            wire, PreparedDecisionsRequestV4
+        ):
+            parsed = adapter.parse_decisions(response, wire)
+        elif isinstance(adapter, OpenAIDecisionsAdapter) and type(wire) is (
+            PreparedDecisionsRequestV2
+        ):
+            parsed = adapter.parse_decisions(response, wire)
+        else:
+            raise IntegrityError("Managed result parser differs from its sealed route.")
         if parsed.response_sha256 != original_sha256:
             raise IntegrityError("Managed parser lost its original response binding.")
-        interpreted = interpret_decisions(parsed, spec, work.dependency, wire)
+        interpreted = interpret_decisions(
+            parsed, spec, work.dependency, wire, score_index_fallback=fallback
+        )
         results = tuple(
             result_provenance(
                 result,
