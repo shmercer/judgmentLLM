@@ -95,6 +95,7 @@ from judgmentllm.preparation.manifest import (
     TemplateCommitment,
     TraitCommitment,
     assessment_digest,
+    bound_mock_pairs,
     configuration_digest,
 )
 from judgmentllm.preparation.native import InitialTransportDigest
@@ -749,9 +750,14 @@ def prepare_decisions_run(
             single = spec.execution.request_grouping.mode == "single"
             gemini = route == GEMINI_DECISIONS_ROUTE
             jev = route == TYPESAFE_ROUTE
+            mock_comparative = spec.task_kind == "pairwise" and route == (
+                "mock",
+                "synthetic",
+            )
             explicit_single = (
                 gemini
                 or jev
+                or mock_comparative
                 or spec.task_kind == "rubric"
                 and route == ("openai", "decisions")
             ) and "request_grouping" in spec.execution.model_fields_set
@@ -774,7 +780,13 @@ def prepare_decisions_run(
                         "bound Jev comparative start supports grouped live or "
                         "independent live and managed bulk-live",
                     )
-                if (
+                if mock_comparative:
+                    if not bound_mock_pairs(spec.execution, spec.pairs):
+                        raise PreparationError(
+                            "bound synthetic comparisons require explicit single grouping, "
+                            "live execution and a prepared pairs source"
+                        )
+                elif (
                     (single and not (gemini or jev))
                     or (
                         not single

@@ -117,6 +117,27 @@ a committed seal. A reserved run ID remains taken even when the proof reports
 a missing seal. Planning uses an isolated temporary store.
 [Binding fields and scope](data-contracts.md#decisions-preparation-binding-v1)
 
+### Offline mock comparative preparation and continuation
+
+Use a RunSpec V4 file with `task_kind: pairwise`, `provider: mock`,
+`endpoint: synthetic`, a prepared `pairs` file, `execution.mode: live` and
+explicit `execution.request_grouping.mode: single`. Save the identity from
+`runs prepare-identity`, pass it to `runs prepare`, and verify the committed
+seal with `runs preparation-proof` using the same identity. These commands
+perform zero mock forwards. Save the verified seal before dispatch.
+
+For both initial execution and explicit continuation, use
+`runs start --run RUN --store STORE --preparation-seal SHA256 --json` with the
+original store, run ID, seal and unchanged input files. The original schedule
+and attempt identities are reused. The bound route admits only the first
+physical attempt for each original request. Definitive transient nonacceptance
+is recorded on that attempt. Uncertain work stays held until it can be
+reconciled, and completed work is never forwarded again. For this bound route,
+`runs decisions-eligibility` and `runs retry-decisions` return
+`unsupported_capability`. Use
+`results publish-decisions --snapshot` for a verified results cut.
+[Bound preparation contract](data-contracts.md#grouped-decisions-bound-preparation-v1)
+
 <a id="grouped-decisions-rubric-preparation"></a>
 
 ## Decisions rubric preparation

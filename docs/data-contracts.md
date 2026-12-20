@@ -42,19 +42,21 @@ trustworthiness of the executable requires separate evidence.
 ## Grouped Decisions bound preparation v1
 
 For sealed V4 preparation of an eligible Decisions rubric, grouped OpenAI
-comparative run, Gemini comparative run, or eligible Jev comparative run,
+comparative run, Gemini comparative run, eligible Jev comparative run, or
+independently scheduled live `mock/synthetic` comparative run with `pairs`,
 CLI envelope 1 contains
 the caller's `run_id`, the resolved
 `artifacts.store`, and
 `data.preparation` with `preparation_version: 1` and
 `source_manifest_sha256`. The field is available in prepare and status replies
-and in replies from an admitted start. The digest is the executable manifest's SHA-256. For
-comparative runs it matches the occurrence bundle's `source_manifest_sha256`.
+and in replies from an admitted start. The digest is the executable manifest's SHA-256.
+It matches the `source_manifest_sha256` in the verified snapshot and, for runs with
+explicit pair presentations, in the occurrence bundle.
 Run status and submission certainty use their existing fields and semantics.
 For OpenAI rubric scoring in either grouping mode, start and resume can use the
 registry seal directly. If the caller supplies an expected seal to start, it
 must match the original. For Gemini rubric and comparative scoring and Jev
-rubric and comparative scoring, the caller must supply
+rubric and comparative scoring, and for synthetic comparative scoring, the caller must supply
 the original seal to `runs start` for execution and recovery.
 The V10 and V11 manifests, registry attempt identities and physical receipts use their
 existing encodings.
@@ -69,7 +71,9 @@ Identity-preserving in-place rollback remains
 outside this check. The rest of the seal commits the original file bytes,
 exact typed specification, route, execution mode and settings, and the initial
 transport index and order. For rubric scoring this preserves the original
-questions, level order and numeric coding. For comparison the
+questions, level order and numeric coding. For comparisons using `pairs`, the
+seal commits the prepared source rows and ordered singleton attempts. For
+comparisons using `pair_presentations`, the
 [occurrence crosswalk](#grouped-decisions-occurrence-crosswalk) is the public
 ordered schedule, including its initial attempt IDs.
 
@@ -116,7 +120,8 @@ Proof is unavailable if the filesystem cannot supply these identifiers.
 `runs prepare --preparation-identity` verifies that binding before reserving
 the run ID and again under ownership. The exact accepted preparation commits
 the identity in the `preparation_identity` field of the executable
-manifest. Bound rubric and Gemini comparative preparation require this field. OpenAI rubric
+manifest. Bound rubric, Gemini comparative and synthetic comparative preparation
+require this field. OpenAI rubric
 preparation generates it locally when a caller does not supply one. Historical
 manifests without the field retain their original encoding. The identity is
 covered by the same SHA-256 seal as the source bytes,

@@ -14,6 +14,7 @@ from typing import IO, Any
 
 import pytest
 from test_bound_decisions_cli import config_for, occurrence_bundle, occurrences, refusal
+from test_decisions_contracts import pair_spec
 from test_decisions_lifecycle import native_spec
 from test_openai_decisions_processes import cli, control
 
@@ -26,7 +27,9 @@ from judgmentllm.lifecycle import (
     prove_grouped_decisions_preparation,
     start_grouped_decisions,
 )
+from judgmentllm.models import PairTask
 from judgmentllm.persistence.hashing import bytes_digest
+from judgmentllm.planning import prepare_pairs
 from judgmentllm.preparation import prepare_run, store_identity
 from judgmentllm.preparation.freezing import PreparationError
 from judgmentllm.providers.ledger import MockAcceptanceLedger
@@ -166,6 +169,182 @@ def test_rubric_bound_start_keeps_unknown_acknowledgment_fenced(tmp_path: Path) 
     assert held["recovery_required"] is True
     assert held["attempts"] == 1 and held["results"] == held["retry_operations"] == 0
     assert MockAcceptanceLedger(store / "mock-service.sqlite3").acceptance_count() == 0
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["completed", "uncertain"])
+def test_synthetic_comparative_keeps_the_original_order_and_attempts(
+    tmp_path: Path, interrupt: bool
+) -> None:
+    spec = pair_spec(tmp_path, criteria=1, maximum=None)
+    source = PairTask(
+        pair_id="pair-001",
+        pair_uid="criterion-01",
+        left_item_id="001",
+        right_item_id="002",
+        trait_id="01",
+    )
+    schedule = list(
+        prepare_pairs([source], repetitions=2, include_reversals=True, seed=41)
+    )
+    pairs = tmp_path / "pairs.jsonl"
+    pairs.write_text(
+        "".join(row.model_dump_json() + "\n" for row in schedule), encoding="utf-8"
+    )
+    config = tmp_path / "comparison.json"
+    document = spec.model_dump(mode="json")
+    document.update(
+        pairs=str(pairs),
+        pair_presentations=None,
+        execution={
+            "mode": "live",
+            "concurrency": 1,
+            "request_grouping": {"mode": "single"},
+        },
+    )
+    config.write_text(json.dumps(document), encoding="utf-8")
+    store = tmp_path / "store"
+    address = ("--run", "001", "--store", str(store))
+    identity = _identity(tmp_path, *address)
+    binding = control(
+        _offline(tmp_path, "plan", "--config", str(config), "--preparation-binding")
+    )["data"]["preparation_binding"]
+    assert binding["provider"] == "mock" and binding["endpoint"] == "synthetic"
+    prepare = (
+        "runs",
+        "prepare",
+        "--config",
+        str(config),
+        *address,
+        "--expect-provider",
+        binding["provider"],
+        "--expect-endpoint",
+        binding["endpoint"],
+        "--expect-config-sha256",
+        binding["config_sha256"],
+    )
+    missing_identity = _offline(tmp_path, *prepare)
+    refusal(missing_identity, "execution")
+    assert not (store / "mock-service.sqlite3").exists()
+
+    lost = _offline(
+        tmp_path,
+        *prepare,
+        "--preparation-identity",
+        identity,
+        crash="after_preparation_seal",
+    )
+    assert lost.returncode == 79 and not lost.stdout
+    proof = control(
+        _offline(
+            tmp_path,
+            "runs",
+            "preparation-proof",
+            *address,
+            "--preparation-identity",
+            identity,
+        )
+    )
+    seal = proof["data"]["source_manifest_sha256"]
+    assert proof["data"]["preparation_identity"] == identity
+    assert seal == bytes_digest(Path(proof["artifacts"]["manifest"]).read_bytes())
+    saved = tmp_path / "saved-seal"
+    saved.write_text(seal, encoding="ascii")
+    status = control(_offline(tmp_path, "runs", "status", *address))["data"]
+    assert status["saved_run"]["source_manifest_sha256"] == seal
+    assert status["saved_run"]["continuation"] == "start"
+    assert status["planned_tasks"] == status["planned_requests"] == len(schedule)
+    assert status["decisions"]["known_invocations"] == 0
+    ledger = MockAcceptanceLedger(store / "mock-service.sqlite3")
+    start = ("runs", "start", *address)
+    refusal(_offline(tmp_path, *start), "validation")
+    refusal(_offline(tmp_path, *start, "--preparation-seal", "0" * 64), "validation")
+    refusal(
+        _offline(tmp_path, "runs", "resume", *address, "--expected-seal", seal),
+        "validation",
+    )
+    assert ledger.acceptance_count() == 0
+
+    start += ("--preparation-seal", saved.read_text(encoding="ascii"))
+    if interrupt:
+        first = cli(
+            tmp_path,
+            *start,
+            key=None,
+            deny_credential_lookup=True,
+            crash="after_submitting",
+            crash_on_occurrence=2,
+        )
+        assert first.returncode == 79 and not first.stdout
+        assert ledger.acceptance_count() == 1
+
+    expected_results = len(schedule) - int(interrupt)
+    for _ in range(2):
+        reply = _offline(tmp_path, *start)
+        assert reply.returncode == (3 if interrupt else 0)
+        summary = control(reply)["data"]
+        assert summary["preparation"]["source_manifest_sha256"] == seal
+        assert summary["attempts"] == len(schedule)
+        assert summary["unresolved_submissions"] == int(interrupt)
+        assert (
+            summary["results"]
+            == summary["decisions"]["known_invocations"]
+            == expected_results
+        )
+        assert summary["retry_operations"] == 0
+        assert ledger.acceptance_count() == expected_results
+
+    cut = control(
+        _offline(tmp_path, "results", "publish-decisions", "--snapshot", *address)
+    )["data"]
+
+    def rows(kind: str) -> list[dict[str, Any]]:
+        result = control(
+            _offline(
+                tmp_path,
+                "results",
+                "read-decisions",
+                *address,
+                "--handoff-sha256",
+                cut["handoff_sha256"],
+                "--kind",
+                kind,
+            )
+        )["data"]
+        return [json.loads(line) for line in result["jsonl"].splitlines()]
+
+    physical = rows("physical")
+    assert len({row["identity"]["attempt_id"] for row in physical}) == len(schedule)
+    assert [row["invocation_evidence"] for row in physical] == [
+        "unknown" if interrupt and index == 1 else "known"
+        for index in range(len(schedule))
+    ]
+    assert (
+        sum(row["selected_usage"] is not None for row in physical) == expected_results
+    )
+    expected_schedule = [
+        row for index, row in enumerate(schedule) if not (interrupt and index == 1)
+    ]
+    results = rows("results")
+    assert len(results) == len(expected_schedule)
+    assert [row["attempt_id"] for row in results] == [
+        row["identity"]["attempt_id"]
+        for row in physical
+        if row["invocation_evidence"] == "known"
+    ]
+    for result, pair in zip(results, expected_schedule, strict=True):
+        for field in (
+            "pair_uid",
+            "original_order",
+            "presented_order",
+            "repetition_index",
+            "is_reversal",
+        ):
+            assert result[field] == getattr(pair, field)
+        assert result["winner_id"] == pair.presented_order[1]
+        p_left = 0.2 if pair.presented_order == pair.original_order else 0.8
+        assert (result["p_left"], result["p_right"]) == pytest.approx(
+            (p_left, 1 - p_left)
+        )
 
 
 def test_typesafe_production_rubric_proof_requires_sealed_start(
