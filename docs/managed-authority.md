@@ -127,9 +127,15 @@ backup or export must have its own read contract independent of activation.
   checked reachability inventory for manifests, receipt links, accepted
   operations and every historical cut. Age or absence from a named-reference
   table cannot establish that a retained object is disposable.
+- `runs storage --store <original-store> --json` reports the original database
+  and retained WAL file sizes in bytes, SQLite freelist space, free space on the
+  volume, sealed object bytes, unsealed chunk bytes and outstanding reservations.
+  The file sizes and free space are point-in-time measurements. Retained and
+  staged bytes are logical counts within the database and WAL. Private scratch
+  files are outside these counts. The report performs no reclamation.
 - Select a managed Decisions cut with `results publish-decisions --snapshot
   --destination <directory> --store <original-store> --run <id>`. If output
-  publication fails after selection, use the reported `--cut-id` with the
+  publication fails after the retained projection is sealed, use the reported `--cut-id` with the
   original store and an appropriate destination. A separate process can
   reopen a successful research export using `results open-decisions
   --destination <directory> --run <id> --handoff-sha256 <digest>`.
@@ -137,9 +143,14 @@ backup or export must have its own read contract independent of activation.
   destination does not support publishing the export's retained objects,
   publish locally and copy the completed export directory, then verify it at
   the destination using the original receipt digest.
+  A process interruption before the retained projection seal can leave a
+  logical selection and staged content. Reopening that selection by ID reports
+  the missing seal. A new snapshot request selects the current committed state.
 - `runs backup` makes a checked copy of a pinned catalog using the SQLite
-  backup API. It verifies the detached database, foreign keys and retained
-  object content before publishing its receipt. `runs verify-backup`
+  backup API. Before releasing the original snapshot, it compares exact result,
+  attempt, submission, Batch membership, usage revision, cut and reference rows.
+  It then verifies the detached database, foreign keys and retained object
+  content before publishing its receipt. `runs verify-backup`
   rechecks the detached database and every retained object's digest using
   the caller's pinned receipt. A backup can contain the retained data from
   all runs in the active store. Keep it private. The active store requires

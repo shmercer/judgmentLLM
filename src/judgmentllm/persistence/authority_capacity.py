@@ -5,13 +5,61 @@ from __future__ import annotations
 import shutil
 import sqlite3
 from pathlib import Path
+from typing import Literal
 
-from judgmentllm.persistence.authority import AuthorityBackpressure
+from judgmentllm.persistence.authority import AuthorityBackpressure, ManagedCatalog
 from judgmentllm.persistence.hashing import semantic_digest
-from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.models import ExecutionModel, IntegrityError
 
 RECOVERY_OWNER_CHARGE = 128 * 1024
 RECOVERY_OWNER_CAPACITY = 2 * RECOVERY_OWNER_CHARGE
+
+
+class AuthorityStorageReport(ExecutionModel):
+    storage_report_version: Literal[1] = 1
+    database_bytes: int
+    wal_bytes: int
+    database_freelist_bytes: int
+    volume_free_bytes: int
+    retained_objects: int
+    retained_object_bytes: int
+    unsealed_stages: int
+    unsealed_chunk_bytes: int
+    reserved_bytes: int
+
+
+def inspect_authority_storage(catalog: ManagedCatalog) -> AuthorityStorageReport:
+    """Measure retained and staged data without changing checkpoint or retention state."""
+    with catalog.snapshot_session() as session:
+        connection = session.connection
+        database_bytes, wal_bytes = session.storage_file_lengths()
+        (page_size,) = connection.execute("PRAGMA page_size").fetchone()
+        (free_pages,) = connection.execute("PRAGMA freelist_count").fetchone()
+        retained_count, retained_bytes = connection.execute(
+            "SELECT count(*),coalesce(sum(byte_length),0) FROM authority_objects"
+        ).fetchone()
+        (stages,) = connection.execute(
+            "SELECT count(*) FROM authority_content_stages WHERE sealed_sha256 IS NULL"
+        ).fetchone()
+        (staged_bytes,) = connection.execute(
+            "SELECT coalesce(sum(length(c.body)),0) "
+            "FROM authority_content_stages AS s JOIN authority_content_chunks AS c "
+            "ON c.stage_id=s.stage_id WHERE s.sealed_sha256 IS NULL"
+        ).fetchone()
+        (reserved,) = connection.execute(
+            "SELECT coalesce(sum(remaining),0) FROM authority_reservations WHERE remaining>0"
+        ).fetchone()
+    return AuthorityStorageReport(
+        database_bytes=database_bytes,
+        wal_bytes=wal_bytes,
+        database_freelist_bytes=page_size * free_pages,
+        volume_free_bytes=shutil.disk_usage(catalog.root).free,
+        retained_objects=retained_count,
+        retained_object_bytes=retained_bytes,
+        unsealed_stages=stages,
+        unsealed_chunk_bytes=staged_bytes,
+        reserved_bytes=reserved,
+    )
 
 
 def recovery_reservation_id(operation_id: str) -> str:

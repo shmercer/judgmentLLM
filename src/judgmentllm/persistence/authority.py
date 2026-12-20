@@ -545,6 +545,12 @@ class ManagedSession:
             self._binding, self._lock, self._database, self._wal
         )
 
+    def storage_file_lengths(self) -> tuple[int, int]:
+        """Measure the catalog and WAL through the verified descriptors."""
+        self._require_active()
+        self._check_names()
+        return os.fstat(self._database).st_size, os.fstat(self._wal).st_size
+
     def checkpoint(self, mode: CheckpointMode = "PASSIVE") -> Checkpoint:
         self._require_active()
         if self._read_only or self._connection.in_transaction:

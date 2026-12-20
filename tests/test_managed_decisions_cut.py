@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -32,6 +34,7 @@ from judgmentllm.execution.session import (
 )
 from judgmentllm.io import write_results_jsonl
 from judgmentllm.lifecycle import (
+    cancel_run,
     get_run,
     list_runs,
     publish_decisions_results,
@@ -44,6 +47,7 @@ from judgmentllm.persistence.authority_backup import (
     create_verified_backup,
     verify_detached_backup,
 )
+from judgmentllm.persistence.authority_capacity import AuthorityStorageReport
 from judgmentllm.persistence.authority_execution import managed_executor
 from judgmentllm.persistence.authority_repository import authority_repository
 from judgmentllm.persistence.authority_runtime import (
@@ -163,7 +167,46 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
             observation_id=receipt.response_receipt.observation_id,
             response_sha256=bytes_digest(response.raw),
         )
+        interrupted = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                """
+import os
+import sys
+from judgmentllm.decisions.managed_cuts import freeze_decisions_cut
+from judgmentllm.persistence.authority import ManagedCatalog
+
+def interrupt(stage, cut_id):
+    if stage == 'before_cut_seal':
+        print(cut_id, flush=True)
+        os._exit(73)
+
+freeze_decisions_cut(ManagedCatalog(sys.argv[1]), sys.argv[2],
+                     max_companion_bytes=1024**2, fault=interrupt)
+""",
+                str(catalog.root),
+                run_id,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert interrupted.returncode == 73, (interrupted.stdout, interrupted.stderr)
+        unsealed_id = interrupted.stdout.strip()
+        assert len(unsealed_id) == 64
+        unsealed_destination = root / "unsealed-output"
+        with pytest.raises(LifecycleError, match="no committed projection seal"):
+            publish_decisions_results(
+                run_id,
+                store=catalog.root,
+                cut_id=unsealed_id,
+                destination=unsealed_destination,
+            )
+        assert not (unsealed_destination / "handoff.json").exists()
         earlier = freeze_decisions_cut(catalog, run_id, max_companion_bytes=1024**2)
+        assert earlier.selection.cut_id == unsealed_id
         assert earlier.result_rows == 0
         failed_destination = root / "failed-output"
 
@@ -335,6 +378,7 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
             run_id,
             "--store",
             str(catalog.root),
+            "--decisions-progress",
             "--json",
         ],
         capture_output=True,
@@ -343,6 +387,8 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
         timeout=30,
     )
     assert ControlEnvelope.model_validate_json(resumed.stdout).run_status == "completed"
+    assert '"stage":"recovering"' in resumed.stderr
+    assert '"stage":"settled"' in resumed.stderr
     assert adapter.ledger.acceptance_count() == 1
     status = get_run(run_id, store=catalog.root)
     assert status.decisions is not None and status.attempts == 1 and status.results == 3
@@ -380,6 +426,26 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
     backup_path = root / "backup"
     backup = create_verified_backup(catalog, backup_path)
     assert backup.backup.run_count == 1 and backup.backup.retained_objects > 0
+    backup_name = backup.backup.database.relative_path
+    assert backup_name is not None
+    with (
+        catalog.snapshot() as source,
+        closing(
+            sqlite3.connect(
+                f"{(backup_path / backup_name).as_uri()}?mode=ro&immutable=1", uri=True
+            )
+        ) as detached,
+    ):
+        for table, expected_count in (
+            ("results", 3),
+            ("attempts", 2),
+            ("submissions", 2),
+            ("usage_revisions", 2),
+            ("authority_cuts", 3),
+        ):
+            original = [tuple(row) for row in source.execute(f"SELECT * FROM {table}")]
+            assert len(original) == expected_count
+            assert set(original) == set(detached.execute(f"SELECT * FROM {table}"))
     # The credential-free verifier gets only the research directory and the
     # caller's exact receipt digest. The backend need not open an active store.
     catalog.root.rename(root / "active-offline")
@@ -419,8 +485,6 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
         handoff_sha256=report.handoff_sha256,
     )
     assert delivered.jsonl == "" and delivered.artifact_sha256 == earlier.results.sha256
-    backup_name = backup.backup.database.relative_path
-    assert backup_name is not None
     with (backup_path / backup_name).open("r+b") as database:
         database.write(b"tampered")
     with pytest.raises(IntegrityError, match="committed database"):
@@ -467,6 +531,31 @@ def test_managed_nonacceptance_requires_original_reconciliation(
                 )
             )
     assert get_run(run_id, store=catalog.root).unresolved_submissions == 1
+    storage = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "from judgmentllm.cli import app; app()",
+            "runs",
+            "storage",
+            "--store",
+            str(catalog.root),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    envelope = ControlEnvelope.model_validate_json(storage.stdout)
+    assert envelope.command == "runs storage"
+    report = AuthorityStorageReport.model_validate(envelope.data)
+    assert report.database_bytes > 0 and report.wal_bytes > 0
+    assert report.reserved_bytes > 512 * 1024
+    cancelled = cancel_run(run_id, store=catalog.root)
+    assert cancelled.run_status == "cancelled" and cancelled.unresolved_submissions == 1
+    assert cancel_run(run_id, store=catalog.root).run_status == "cancelled"
     recovered = MockDecisionsAdapter(ledger, scenario=scenario)
     with managed_executor(
         catalog, run_id, recovery_operation=work.submission_id

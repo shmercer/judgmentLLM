@@ -119,6 +119,10 @@ from judgmentllm.persistence.authority_backup import (
     create_verified_backup,
     verify_detached_backup,
 )
+from judgmentllm.persistence.authority_capacity import (
+    AuthorityStorageReport,
+    inspect_authority_storage,
+)
 from judgmentllm.persistence.authority_runtime import AuthorityRuntimeError
 from judgmentllm.persistence.models import (
     IntegrityError,
@@ -1682,6 +1686,17 @@ async def aresume_run(
                     "unsupported_capability",
                     "Managed local recovery uses the original store and saved evidence.",
                 )
+            if _decisions_reporter is not None:
+                status = get_run(identifier, store=managed_root)
+                if status.saved_run is not None:
+                    _decisions_reporter.begin(
+                        status.saved_run.mode,
+                        lambda: (
+                            get_run(identifier, store=managed_root).decisions_progress
+                        ),
+                        stage="recovering",
+                        local=status.decisions_progress,
+                    )
             _progress(progress, "started", identifier, managed_root)
             await asyncio.to_thread(
                 settle_managed_decisions,
@@ -2017,6 +2032,12 @@ def publish_decisions_results(
         )
 
 
+def get_managed_storage(*, store: Path) -> AuthorityStorageReport:
+    """Inspect storage use and outstanding reserves in the original managed store."""
+    with _errors(store=store):
+        return inspect_authority_storage(ManagedCatalog(store))
+
+
 def backup_managed_store(*, store: Path, destination: Path) -> AuthorityBackupReport:
     """Seal a verified detached copy of the original managed catalog."""
     with _errors(store=store):
@@ -2210,6 +2231,14 @@ def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunSta
     from judgmentllm.execution.cancellation import cancel_run as cancel_idle
     from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
+    selected = discover_store(store)
+    if directory_uses_authority(selected):
+        from judgmentllm.execution.managed_decisions import cancel_managed_decisions
+
+        identifier = str(run_id)
+        with _errors(identifier, selected):
+            cancel_managed_decisions(selected, identifier)
+            return get_run(identifier, store=selected)
     with _errors():
         identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):

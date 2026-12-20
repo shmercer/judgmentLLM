@@ -46,6 +46,7 @@ from judgmentllm.lifecycle import (
     estimate_run,
     export_run_provenance,
     export_run_results,
+    get_managed_storage,
     get_run,
     grouped_decisions_preparation_identity,
     list_runs,
@@ -726,6 +727,15 @@ def runs_cancel(
 ) -> None:
     """Stop an idle run under exclusive ownership."""
     perform(lambda: cancel_run(run, store=store))
+
+
+@runs_app.command("storage")
+def runs_storage(
+    store: Annotated[Path, typer.Option(help="Original managed run store.")],
+    json_output: JsonOption = False,
+) -> None:
+    """Inspect managed storage, retained content and outstanding reservations."""
+    perform(lambda: get_managed_storage(store=store), inspect_on_error=False)
 
 
 @runs_app.command("backup")

@@ -14,6 +14,7 @@ from judgmentllm.decisions.transport import (
     PreparedDecisionsRequestV4,
 )
 from judgmentllm.evidence import EvidenceIdentity, UsageContext
+from judgmentllm.execution.cancellation import cancel_owned
 from judgmentllm.execution.evidence import (
     committed_authorization,
     failed_invocation_receipt,
@@ -196,6 +197,22 @@ def settle_managed_decisions(
                 if summary.state != "running":
                     repository.transition("run", run_id, run_id, "running")
                 repository.transition("run", run_id, run_id, target)
+
+
+def cancel_managed_decisions(root: Path, run_id: str) -> None:
+    """Stop an idle managed Decisions run under its original executor fence."""
+    with (
+        managed_executor(root, run_id) as executor,
+        executor.repository() as repository,
+    ):
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if not isinstance(manifest, ExecutableRunManifestV8):
+            raise LifecycleError(
+                "unsupported_capability", "Use the native Batch controls for this run"
+            )
+        run = repository.get_run(run_id)
+        manifest.verify_bound_start_identity(repository.root, run.created_at)
+        cancel_owned(repository, run_id, executor.owner.token)
 
 
 def _require_live_route(

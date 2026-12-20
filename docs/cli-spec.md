@@ -35,18 +35,25 @@ judgmentllm results publish-decisions --run RUN --store STORE --snapshot --desti
 judgmentllm results publish-decisions --run RUN --store STORE --cut-id CUT_ID --destination EXPORT --json
 judgmentllm results open-decisions --run RUN --destination EXPORT --handoff-sha256 SHA256 --json
 judgmentllm results read-decisions --run RUN --destination EXPORT --handoff-sha256 SHA256 --kind results --json
+judgmentllm runs storage --store STORE --json
 judgmentllm runs backup --store STORE --destination BACKUP --json
 judgmentllm runs verify-backup --destination BACKUP --receipt-sha256 SHA256 --json
 ```
 
 Use `--snapshot` to select a new cut in a managed store. If publication
-fails after the cut has been committed, the error supplies its `CUT_ID`.
+fails after the projection seal has been committed, the error supplies its `CUT_ID`.
 Use that identifier and the original store to regenerate the same export.
 Save the resulting `handoff_sha256` and use it with the destination directory
 to verify or read the detached research data in another session. The archive
 commands separately copy and verify the whole managed catalog. Save
 `data.receipt_sha256` for the detached backup verifier. Backup custody
 includes retained private data from every run in the catalog.
+
+`runs storage` reports file sizes, logical retained and unsealed content,
+free space and outstanding evidence reservations for the original managed store.
+`runs cancel` on an idle managed Decisions run stops local scheduling and
+preserves unresolved submissions for reconciliation. `runs resume
+--decisions-progress --json` reports local recovery progress on stderr.
 
 ## Grouped OpenAI Decisions preparation and start
 

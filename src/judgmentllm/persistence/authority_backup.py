@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 from collections.abc import Iterator
 from contextlib import closing
+from itertools import zip_longest
 from pathlib import Path
 from time import monotonic
 from typing import Annotated, Literal
@@ -31,6 +32,16 @@ _BLOCK = 1024**2
 _RECEIPT_LIMIT = 4096
 _RECEIPT_NAME = "backup.json"
 _SQLITE_MEDIA = "application/vnd.sqlite3"
+_SNAPSHOT_ROWS = (
+    ("results", "result_seq"),
+    ("attempts", "run_id,attempt_id"),
+    ("attempt_tasks", "run_id,attempt_id,position"),
+    ("submissions", "run_id,submission_id"),
+    ("batch_members", "run_id,batch_uid,position"),
+    ("usage_revisions", "revision_seq"),
+    ("authority_cuts", "run_id,cut_id"),
+    ("authority_references", "run_id,relative_name"),
+)
 
 
 class AuthorityBackupV1(ExecutionModel):
@@ -102,6 +113,14 @@ def _copy_snapshot(catalog: ManagedCatalog, target: Path) -> None:
     with closing(sqlite3.connect(target)) as destination:
         with catalog.snapshot() as source:
             source.backup(destination, pages=256, progress=progress, sleep=0.05)
+            for table, order in _SNAPSHOT_ROWS:
+                query = f"SELECT * FROM {table} ORDER BY {order}"
+                original = map(tuple, source.execute(query))
+                copied = map(tuple, destination.execute(query))
+                if any(left != right for left, right in zip_longest(original, copied)):
+                    raise IntegrityError(
+                        f"Detached backup differs from its pinned snapshot in {table}."
+                    )
         if destination.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
             raise IntegrityError("Detached backup could not close its SQLite journal.")
 

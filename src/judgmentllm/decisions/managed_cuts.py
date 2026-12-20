@@ -168,6 +168,8 @@ def freeze_decisions_cut(
                 expected_sha256=identity.sha256,
                 expected_length=identity.byte_length,
             )
+        if fault is not None:
+            fault("before_cut_seal", cut.cut_id)
         with authority_repository(catalog) as repository, repository.transaction():
             if read_result_cut(repository, run_id, cut.cut_id) != cut:
                 raise IntegrityError(
@@ -292,7 +294,12 @@ def _collect_cut(
         repository = AuthorityRepository(session)
         cut = read_result_cut(repository, run_id, cut_id)
         store = repository.receipt_store(run_id)
-        frozen = _read_cut_seal(repository, cut)
+        try:
+            frozen = _read_cut_seal(repository, cut)
+        except FileNotFoundError as exc:
+            raise LifecycleError(
+                "not_found", f"Decisions cut {cut_id} has no committed projection seal."
+            ) from exc
         bundle_bytes = store.read(frozen.provenance, max_bytes=_METADATA_LIMIT)
         bundle = _parse_manifest(bundle_bytes)
         if (
