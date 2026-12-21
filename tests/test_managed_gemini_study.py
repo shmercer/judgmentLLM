@@ -251,7 +251,9 @@ def test_managed_gemini_inspects_terminal_failure_without_dispatch_authority(
 
     with installed(service, developer_wire=True, configured=True):
         submit_batch(run, **kwargs)
-        collect_batch(run, wait=True, wait_seconds=1, advance_waves=True, **kwargs)
+        # Leave enough time for an APFS full sync between the durable intent
+        # and the intercepted second create, even during concurrent checks.
+        collect_batch(run, wait=True, wait_seconds=30, advance_waves=True, **kwargs)
         settled = resume_batch(run, **kwargs)
         assert settled.original_jobs is not None
         assert [job.state for job in settled.original_jobs] == [
