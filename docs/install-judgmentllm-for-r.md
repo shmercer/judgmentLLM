@@ -2,34 +2,30 @@
 
 ## Set up your study in RStudio
 
-1. Ask the study maintainer for the reviewed parts for your computer: the two R
-   packages and their dependencies, plus one matching JudgmentLLM offline bundle.
-   The current managed builds were verified on x86-64 Linux, Intel macOS, and
-   standard-user x86-64 Windows. Use the bundle supplied for your platform. A
-   public download or one-click installer for all three platforms is pending. Use the reviewed bundle supplied by the maintainer.
-2. Install the supplied R packages in the library for your project. Keep the
-   backend bundle together and run the platform install command supplied with
-   it. Use the interpreter included with or named by that bundle. The installer
-   creates its own isolated directory and verifies the installed backend and
-   runtime. Pick a new directory under an existing folder you can write to.
-3. Restart R or RStudio. If the backend is already on your PATH, run the setup
-   checks below. Otherwise paste the `Sys.setenv(...)` line printed by the
-   installer. The line selects the same executable for both R packages in that
-   session.
+1. Ask the study maintainer for the private bundle for your computer and R
+   version. Extract it to a writable folder on the supported local disk. Open
+   its project in RStudio.
+2. Run the first two lines below once. They install the reviewed backend from the
+   bundle. The prepared R library is already in the project folder.
+3. Restart RStudio, source the setup file again, and open the study. The two
+   packages should verify the same backend in this session. If discovery
+   fails, restart and use the documented selection from this bundle.
 
 ```r
-rubricLLM::check_setup(quiet = FALSE)
-pairwiseLLM::check_setup(quiet = FALSE)
-rubricLLM::rubricllm_backend(managed = TRUE)
-pairwiseLLM::pairwisellm_backend(managed = TRUE)
+source("setup.R")
+install_study_backend()
+
+# In the fresh RStudio session:
+source("setup.R")
+open_study()
+
+# Use this instead if normal discovery cannot find the bundled backend:
+# open_study(use_bundled_backend = TRUE)
 ```
 
-Both setup checks should identify the same reviewed executable. The two
-managed selectors verify that it can open new managed runs for each package.
-Run the checks again after restarting your session or changing the installed
-bundle. If a file is missing or a check fails, send its setup message to the
-maintainer and ask for the matching bundle. If the installer left an incomplete
-directory, choose a fresh destination when you retry.
+If setup still fails, share the setup diagnostic file with the maintainer.
+Copy the installed direct or comparative example to an editable file in the
+project, and follow the steps in that example.
 
 ## Try a local study
 
@@ -40,11 +36,20 @@ project and inputs elsewhere. Keep the original run reference and directory
 for status and continuation. Save the result receipt or reference with its
 detached export so you can open the same result in fresh R without credentials.
 
-Use the rubricLLM **Live and bulk scoring** vignette for direct scores and the
+Use the rubricLLM **Study workflow** vignette for direct scores and the
 pairwiseLLM **Provider controls and recovery** vignette for fixed comparisons.
 Separate provider and study approval is required before submitting real work.
 
 ## Bundle preparation and historical installation
+
+The bundle root includes [setup.R](study-handoff/setup.R), the RStudio project,
+and the two editable workflow scripts. Supply a platform/R-specific prepared
+`r-library/`, `r-version.txt` with the exact target R version, and
+`backend/` with the reviewed installer scripts, manifest, wheels, and the
+qualified unpacked runtime under `backend/python/`. Keep digests and the
+build recipe in the technical manifest. Verify the libraries load from a
+fresh RStudio session. Keep that install and diagnostic evidence alongside
+the [independent observer records](study-handoff/observer.md).
 
 Maintainers can use the [Linux](linux-offline-installer.md),
 [Intel macOS](macos-offline-installer.md), or

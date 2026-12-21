@@ -346,7 +346,6 @@ def test_installed_openai_preview_matches_sealed_batch(
 @pytest.mark.parametrize(
     "change,value",
     [
-        ("task_kind", "pairwise"),
         ("model", "gpt-6-luna-latest"),
         ("endpoint", "chat.completions"),
     ],
@@ -391,7 +390,7 @@ def test_prepared_preview_admits_root_before_opening_references(
     spec["model"] = model
     if section == "root":
         spec[field] = value
-        spec.update(endpoint="messages", model="claude-haiku-5-5")
+        spec.update(endpoint="messages", model="claude-sonnet-4-6")
         spec["prompt"]["native_mechanism"] = "anthropic.messages.output_config.format"
     else:
         spec[section][field] = value
@@ -799,9 +798,14 @@ def test_installed_gemini_batch_rendered_preview_matches_preparation(
     assert rendered["gemini_batch_preview_version"] == 1
     assert set(rendered) == {"gemini_batch_preview_version", "text", "availability"}
     assert rendered["availability"] == "exact"
-    disabled = _preview(config, *selector, status=2)
-    assert disabled["error"]["category"] == "unsupported_capability"
-    assert disabled["data"] == {}
+    if pairwise:
+        disabled = _preview(config, *selector, status=2)
+        assert disabled["error"]["category"] == "unsupported_capability"
+        assert disabled["data"] == {}
+        exact = None
+    else:
+        (exact,) = _preview(config, *selector)["data"]["requests"]
+        assert exact["prompt_text"] == rendered["text"]
 
     run_id = "preview"
     store = tmp_path / "independent"
@@ -856,6 +860,12 @@ def test_installed_gemini_batch_rendered_preview_matches_preparation(
             if json.loads(line)["key"] == member.member_key
         ]
         assert (bytes_digest(row), len(row)) == (member.row_sha256, member.row_bytes)
+        if exact is not None:
+            assert exact["payload_text"].encode("utf-8") == actual
+            assert exact["batch_member"]["member_key"] == member.member_key
+            assert exact["batch_member"]["row_sha256"] == member.row_sha256
+            assert exact["batch_member"]["row_bytes"] == member.row_bytes
+            assert [task["trait_id"] for task in exact["tasks"]] == ["01", "02"]
         assert (
             row
             == b'{"key":"'
@@ -866,7 +876,20 @@ def test_installed_gemini_batch_rendered_preview_matches_preparation(
         )
 
 
-def test_installed_gemini_batch_prepared_preview_fails_before_preparation_reads(
+def test_gemini_prepared_rubric_preview_respects_native_execution_scope(
+    tmp_path: Path,
+) -> None:
+    spec = _native_batch(tmp_path)
+    changed = spec.model_copy(
+        update={"execution": spec.execution.model_copy(update={"concurrency": 2})}
+    )
+    config = _config(tmp_path, changed)
+    report = _preview(config, "--item-id", "001", status=2)
+    assert report["error"]["category"] == "validation"
+    assert report["data"] == {}
+
+
+def test_installed_gemini_rubric_preview_rejects_oversized_input_before_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     spec = _native_batch(tmp_path)
@@ -877,7 +900,6 @@ def test_installed_gemini_batch_prepared_preview_fails_before_preparation_reads(
         encoding="utf-8",
     )
     assert spec.input.path.stat().st_size > size
-    # Even referenced configuration documents must stay unopened.
     rubric = tmp_path / "rubric.json"
     assert spec.rubric is not None
     rubric.write_text(spec.rubric.model_dump_json(), encoding="utf-8")
@@ -891,14 +913,16 @@ def test_installed_gemini_batch_prepared_preview_fails_before_preparation_reads(
     report = _preview(
         config, "--item-id", "001", status=2, private="synthetic-oversized-source"
     )
-    assert report["error"]["category"] == "unsupported_capability"
+    assert report["error"]["category"] == "validation"
     message = report["error"]["message"]
-    assert "Gemini Developer native Batch forced-choice comparisons" in message
+    assert "Source exceeds its byte bound" in message
     assert report["data"] == {}
 
     path_open = Path.open
+    assert spec.prompt.file is not None
+    permitted = {config.resolve(), rubric.resolve(), spec.prompt.file.resolve()}
 
-    def open_config_only(
+    def open_small_sources_only(
         path: Path,
         mode: str = "r",
         buffering: int = -1,
@@ -906,19 +930,19 @@ def test_installed_gemini_batch_prepared_preview_fails_before_preparation_reads(
         errors: str | None = None,
         newline: str | None = None,
     ) -> IO[Any]:
-        assert path == config.resolve()
+        assert path in permitted
         return path_open(path, mode, buffering, encoding, errors, newline)
 
     def reject_artifact_access(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("disabled Gemini Batch preview attempted to access an artifact")
+        pytest.fail("oversized Gemini Batch preview attempted to access an artifact")
 
-    monkeypatch.setattr(Path, "open", open_config_only)
+    monkeypatch.setattr(Path, "open", open_small_sources_only)
     monkeypatch.setattr(ArtifactStore, "verify", reject_artifact_access)
     monkeypatch.setattr(ArtifactStore, "read", reject_artifact_access)
     with pytest.raises(LifecycleError) as error:
         preview_prepared_request(config, item_id="001")
     assert (error.value.category, str(error.value)) == (
-        "unsupported_capability",
+        "validation",
         message,
     )
 
@@ -1718,6 +1742,67 @@ def _explicit_choice_config(directory: Path, provider: str) -> Path:
     return config
 
 
+@pytest.mark.parametrize(
+    ("provider", "pairwise"),
+    [("anthropic", False), ("anthropic", True), ("openai", True)],
+)
+def test_ordinary_batch_preview_matches_new_sealed_paths(
+    tmp_path: Path, provider: str, pairwise: bool
+) -> None:
+    config = (
+        _explicit_choice_config(tmp_path, provider=provider)
+        if pairwise
+        else _explicit_config(tmp_path, provider=provider)
+    )
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    cfg["execution"]["cache_policy"] = "off"
+    cfg["prompt"].pop("cache_breakpoints")
+    cfg["prompt"].pop("anthropic_cache_ttl", None)
+    config.write_text(json.dumps(cfg), encoding="utf-8")
+    selector = ("--pair-uid", "000-reverse") if pairwise else ("--item-id", "001")
+    (entry,) = _preview(config, *selector)["data"]["requests"]
+    assert "cache" not in entry
+    body = json.loads(entry["payload_text"])
+    if provider == "openai":
+        assert body["prompt_cache_options"] == {"mode": "explicit"}
+        assert "prompt_cache_breakpoint" not in body["input"][0]["content"][0]
+    else:
+        assert "cache_control" not in body
+        assert "cache_control" not in body["messages"][0]["content"][0]
+    if pairwise:
+        assert entry["batch_choice"]["presented_order"] == ["002", "001"]
+    store = tmp_path / "sealed"
+    _cli(
+        tmp_path,
+        "batch",
+        "prepare",
+        "--config",
+        str(config),
+        "--store",
+        str(store),
+        "--run",
+        "preview",
+    )
+    with open_prepared_run("preview", store=store) as frozen:
+        manifest = frozen.manifest
+        assert isinstance(
+            manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+        )
+        shards = iter_verified_batch_shards(frozen.repository, manifest)
+        (member,) = [
+            member
+            for _, members in shards
+            for member in members
+            if member.member_key == entry["batch_member"]["member_key"]
+        ]
+        assert entry["payload_text"].encode("utf-8") == frozen.store.read(
+            member.payload
+        )
+        assert entry["prompt_text"].encode("utf-8") == frozen.store.read(member.prompt)
+        assert entry["batch_member"]["row_sha256"] == member.row_sha256
+        assert entry["batch_member"]["row_bytes"] == member.row_bytes
+
+
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 def test_explicit_batch_preview_preserves_comparative_reversal(
     tmp_path: Path, provider: str
@@ -1776,9 +1861,7 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
     gemini = tmp_path / "batch"
     rubric = tmp_path / "rubric"
     cj = tmp_path / "cj"
-    batch_report = _preview(
-        _config(gemini, _native_batch(gemini)), "--item-id", "001", status=2
-    )
+    batch_report = _preview(_config(gemini, _native_batch(gemini)), "--item-id", "001")
     rubric_report = _preview(
         _config(rubric, _provider(native_spec(rubric, maximum=2), *_DECISIONS[0])),
         "--item-id",
@@ -1834,12 +1917,14 @@ def test_r_reads_installed_prepared_requests(tmp_path: Path) -> None:
             "-e",
             """
             reports <- jsonlite::fromJSON(commandArgs(TRUE)[[1]], simplifyVector = FALSE)
-            batch <- reports[[1]]
-            stopifnot(identical(batch$schema_version, 1L),
-                      identical(batch$status, "error"),
-                      identical(batch$error$category, "unsupported_capability"),
-                      length(batch$data) == 0L)
-            for (report in reports[-1]) {
+            batch <- reports[[1]]$data$requests[[1]]
+            body <- jsonlite::fromJSON(batch$payload_text, simplifyVector = FALSE)
+            stopifnot(identical(vapply(batch$tasks, `[[`, "", "item_id"), c("001", "001")),
+                      identical(vapply(batch$tasks, `[[`, "", "trait_id"), c("01", "02")),
+                      identical(body$contents[[1]]$parts[[1]]$text, batch$prompt_text),
+                      identical(body$generationConfig$responseMimeType, "application/json"),
+                      identical(body$generationConfig$responseJsonSchema$type, "object"))
+            for (report in reports) {
                 stopifnot(identical(report$schema_version, 1L),
                           identical(report$status, "ok"),
                           identical(report$data$prepared_request_preview_version, 1L),

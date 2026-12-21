@@ -915,7 +915,12 @@ def prepare_run(
                 from judgmentllm.openai_batch_transport import ordinary_partition
 
                 partition = (
-                    (_openai_partition_override or ordinary_partition(spec))
+                    (
+                        _openai_partition_override
+                        or ordinary_partition(
+                            spec, offline_explicit=repository.managed_authority
+                        )
+                    )
                     if _ordinary_openai_batch
                     and isinstance(manifest, ExecutableRunManifestV13)
                     and manifest.batch_context.limits == BatchLimitsV1()
@@ -923,9 +928,11 @@ def prepare_run(
                 )
                 messages_partition = (
                     (
-                        anthropic_partition(spec, _anthropic_job_targets)
-                        if _anthropic_job_targets is not None
-                        else anthropic_partition(spec)
+                        anthropic_partition(
+                            spec,
+                            _anthropic_job_targets,
+                            offline_explicit=repository.managed_authority,
+                        )
                     )
                     if _ordinary_anthropic_batch
                     and isinstance(manifest, ExecutableRunManifestV14)
@@ -959,6 +966,7 @@ def prepare_run(
                         shard_count > 1
                         or member_count > 32
                         or _openai_partition_override is not None
+                        or manifest.cache_policy_version == 3
                     )
                     if not wave_run:
                         ((shard, _),) = iter_verified_batch_shards(repository, manifest)

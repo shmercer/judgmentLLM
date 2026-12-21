@@ -1103,7 +1103,10 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
                     or self.batch_context.model
                     not in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
                     or self.capture != "full"
-                    or self.execution.cache_policy != "off"
+                    or (
+                        self.cache_policy_version == 3
+                        and self.ordinary_partition.envelope_version != 3
+                    )
                     or (self.task_kind == "pairwise" and not self.native_comparative)
                 )
             )
@@ -1266,7 +1269,10 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
             and (
                 self.batch_context.model not in ANTHROPIC_BATCH_NATIVE_MODELS
                 or self.template.advanced
-                or self.ordinary_partition is not None
+                or (
+                    self.ordinary_partition is not None
+                    and self.ordinary_partition.envelope_version != 2
+                )
             )
             or self.execution.tier is not None
             or self.strict_capabilities

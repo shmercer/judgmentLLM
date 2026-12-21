@@ -90,12 +90,18 @@ def pilot_member_limit(*, native_comparative: bool) -> int:
 
 
 def ordinary_partition(
-    spec: RunSpecification, targets: BatchJobSizeV1 | None = None
+    spec: RunSpecification,
+    targets: BatchJobSizeV1 | None = None,
+    *,
+    offline_explicit: bool = False,
 ) -> AnthropicOrdinaryPartitionV1 | None:
     """Choose job targets within the verified collector and ordinary route."""
     if not (
         isinstance(spec, RunSpecV3)
-        and spec.execution.cache_policy == "off"
+        and (
+            spec.execution.cache_policy == "off"
+            or (offline_explicit and spec.cache_policy_version == 3)
+        )
         and spec.prompt.structured_output == "native"
         and spec.prompt.native_mechanism == "anthropic.messages.output_config.format"
         and spec.generation is not None
@@ -108,6 +114,7 @@ def ordinary_partition(
     if spec.model not in ANTHROPIC_BATCH_NATIVE_MODELS or (
         spec.model == "claude-haiku-5-5"
         and not comparative
+        and spec.execution.cache_policy == "off"
         and (
             spec.generation.reasoning is not None
             or spec.prompt.output_order != "together"

@@ -485,28 +485,22 @@ Decisions also returns exit 2 with the incompatible setting for local rejections
 of `strict_capabilities`, `execution.tier`, or score levels outside the
 supported range.
 
-The OpenAI Batch preview supports RunSpec V3 with `openai`, `responses`,
-`gpt-6.1-terra` or `gpt-6-luna`, `batch_native`, and direct rubric scoring through
-`openai.responses.text.format` with `structured_output: native`. It uses the
-installed OpenAI SDK 3.42.1 version check and the ordinary Batch preparation
-guards. The OFF view covers direct rubric scoring with no requested tier
-and a built-in or simple template. Route and scope are checked from the root
-before opening external references. Grouping, exemplars, output order and
-generation settings follow the validated configuration.
+The OpenAI Responses and Anthropic Messages Batch previews cover RunSpec V3
+native rubric and independent forced-choice requests on the exact Luna, Terra,
+Haiku 5.5, and Sonnet 5.5 routes. Use `--item-id` and optional `--trait` for
+rubric scoring or `--pair-uid` for a scheduled comparison. Use the provider's
+native JSON Schema mechanism, no requested tier, and a built-in or simple
+template. The installed SDK and local preparation guards apply. Requests
+preserve the validated grouping, exemplars, output order and generation
+settings. OpenAI cache-off uses explicit-only mode with zero breakpoints.
 
-The explicit-cache view also covers independent native forced choices on
-these same Responses models, plus native rubric and forced choices on
-Anthropic Messages Batch for `claude-haiku-5-5` and `claude-sonnet-5-5`.
-Use the exact scheduled `--pair-uid` for a comparative occurrence. Inspect
-the optional `cache` metadata for protected markers, cohort commitments,
-matching request counts, estimates, warnings and offline qualification
-status. Its counts apply to the bounded preview, which can inspect up to
-64 physical requests. The command follows the same source and aggregate
-artifact bounds and supports no provider traffic.
-See [cache configuration and privacy](prompt-caching.md#exact-prepared-preview-and-privacy).
+With explicit caching on these routes, the request's optional `cache`
+metadata describes protected markers, cohort commitments, matching request
+counts, estimates and warnings across the bounded preview. These are offline
+preparation details. See [cache configuration and privacy](prompt-caching.md#exact-prepared-preview-and-privacy).
 
 Prepared inspection bounds the root document at 16 MiB and bounds YAML
-expansion. The OpenAI Batch and explicit Anthropic Batch previews limit the
+expansion. The OpenAI and Anthropic Batch previews limit the
 combined configuration, reference, template and input files to 1 MiB, and the
 full local plan to 64 physical requests and 768 logical rubric tasks. They
 also require
@@ -514,9 +508,9 @@ also require
 1 MiB pre-serialization bound for each neutral rubric schema. Preparation
 checks the rubric plan and schema limits before rendering. A 16 MiB cumulative budget for prompts, bodies
 and framed rows bounds rendering and encoding as the remaining allowance
-shrinks. The OpenAI cache-OFF view hashes the framing and body without
+shrinks. The direct OpenAI cache-off view hashes the framing and body without
 assembling a row and budgets for selected-body compilation before encoding.
-The explicit-cache view uses the native compiler and checks the resulting row
+The other views use their native compiler and checks the resulting row
 size against the artifact budget. Both enforce a 16 MiB report budget. The
 source and preparation limits apply to the whole run even when selecting one trait.
 Over-budget inputs return `validation` with exit 2. Use a smaller review
@@ -524,11 +518,11 @@ configuration or source file for whole-run limits and `--trait` to narrow a
 report selection.
 
 The Gemini Developer Batch prepared view supports RunSpec V3
-`models.generate_content` native forced-choice comparisons on
-`gemini-3.5-flash-lite` and `gemini-3.8-flash`. Use the exact scheduled
+`models.generate_content` native rubric scoring and forced-choice comparisons on
+`gemini-3.5-flash-lite` and `gemini-3.8-flash`. Use `--item-id` for rubric scoring or the exact scheduled
 `--pair-uid`, including the distinct UID for a reversed occurrence. The same
 local compiler as `batch prepare` supplies the GenerateContent body, prompt,
-native winner schema and keyed JSONL row commitment. The result includes the
+native output schema and keyed JSONL row commitment. Comparisons include the
 original and presented item order and the positional essay aliases. The
 [offline preparation settings](native-batch.md#native-comparative-preparation)
 apply, including omission of unset settings and rejection of unsupported
@@ -543,8 +537,13 @@ a separate 16 MiB report budget. Both capture modes screen the bounded plan for
 private content. Other Gemini Batch configurations can use the rendered view,
 which reports `gemini_batch_preview_version: 1`, `availability` and `text`.
 Rendered `exact` refers to the local Batch prompt. Prepared inspection of
-Gemini rubric and non-native comparisons returns `unsupported_capability`
-before opening referenced files.
+non-native output is rejected before opening referenced files.
+
+For a Batch preview, the request and attempt IDs and row commitment identify
+the bounded inspection plan with run ID `preview`. The exact prompt and body
+do not depend on how the eventual run is partitioned. Review the sealed
+preparation for actual shard IDs and per-job capacity, especially when job
+size or queue limits differ from the preview plan.
 
 ## Prepared Batch occurrence crosswalk
 
