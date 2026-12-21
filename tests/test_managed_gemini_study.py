@@ -15,8 +15,10 @@ from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
     export_batch_provenance,
+    inspect_gemini_batch_retry,
     prepare_batch,
     resume_batch,
+    retry_gemini_batch,
     submit_batch,
 )
 from judgmentllm.persistence.authority import ManagedCatalog
@@ -179,6 +181,20 @@ def test_managed_gemini_study_reconciles_original_and_advances_exactly_once(
     assert earlier_audit.manifest == audit.manifest
     complete_audit = export_batch_provenance(run, store=catalog.root)
     assert complete_audit.manifest.cut.member_receipt_count == 3
+    inspection = inspect_gemini_batch_retry(
+        run, store=catalog.root, bundle_id=complete_audit.manifest.bundle_id
+    )
+    assert inspection.candidates == () and not inspection.dispatch_qualified
+    with pytest.raises(
+        LifecycleError, match="Managed Gemini selected-member retry is unavailable"
+    ):
+        retry_gemini_batch(
+            run,
+            store=catalog.root,
+            bundle_id=complete_audit.manifest.bundle_id,
+            retry_id="denied",
+        )
+
     exported = export_run_results(run, store=catalog.root, format="csv", view="r")
     assert exported.row_count == (3 if comparative else 6)
     with authority_repository(catalog, read_only=True) as repository:
@@ -222,3 +238,50 @@ def test_managed_gemini_holds_lost_create_across_repeated_controls(
             assert pending.batch.accepted_jobs == 0
         assert service.calls(0) == calls
         assert not service.calls(1)
+
+
+def test_managed_gemini_inspects_terminal_failure_without_dispatch_authority(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, catalog, kwargs = _case(private_directory, monkeypatch, False)
+    service.set("study_failure_count", 1, 0)
+    service.set("hold_job", False, 1)
+    run = "001"
+
+    with installed(service, developer_wire=True, configured=True):
+        submit_batch(run, **kwargs)
+        collect_batch(run, wait=True, wait_seconds=1, advance_waves=True, **kwargs)
+        settled = resume_batch(run, **kwargs)
+        assert settled.original_jobs is not None
+        assert [job.state for job in settled.original_jobs] == [
+            "completed",
+            "completed",
+        ]
+        calls = [service.calls(slot) for slot in range(2)]
+        bundle = export_batch_provenance(run, store=catalog.root)
+        cut = bundle.manifest.bundle_id
+        inspection = inspect_gemini_batch_retry(run, store=catalog.root, bundle_id=cut)
+        assert not inspection.dispatch_qualified
+        (candidate,) = inspection.candidates
+        assert candidate.code == 13
+        assert (
+            inspect_gemini_batch_retry(
+                run,
+                store=catalog.root,
+                bundle_id=cut,
+                request_uids=(candidate.request_uid,),
+            )
+            == inspection
+        )
+        with pytest.raises(
+            LifecycleError, match="Managed Gemini selected-member retry is unavailable"
+        ):
+            retry_gemini_batch(
+                run,
+                store=catalog.root,
+                bundle_id=cut,
+                retry_id="denied",
+                request_uids=(candidate.request_uid,),
+            )
+        assert [service.calls(slot) for slot in range(2)] == calls
