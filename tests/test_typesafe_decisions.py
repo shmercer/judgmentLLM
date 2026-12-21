@@ -1088,7 +1088,7 @@ def test_jev_response_guard_leaves_nonretained_response_unresolved(
         # derivative includes the immutable replay metadata and is larger.
         monkeypatch.setattr(
             typesafe_decisions,
-            "_RESPONSE_LIMIT",
+            "DECISIONS_RESPONSE_MAX_BYTES",
             len(raw) - int(boundary == "raw_size"),
         )
     forwards: list[bytes] = []
