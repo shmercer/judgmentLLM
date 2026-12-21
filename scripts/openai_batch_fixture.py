@@ -21,6 +21,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, tzinfo
 from email.parser import BytesParser
 from email.policy import default
+from inspect import currentframe
 from pathlib import Path
 from threading import Event, Thread
 from time import perf_counter
@@ -948,6 +949,13 @@ def main() -> None:
                     os.environ.get("JUDGMENTLLM_TEST_OPENAI_CUT")
                     == "reject_filesystem_writes"
                 )
+                socketpair = socket.socketpair
+                windows_socketpair_code = (
+                    getattr(socketpair, "__code__", None)
+                    if sys.platform == "win32"
+                    and getattr(socketpair, "__globals__", None) is vars(socket)
+                    else None
+                )
 
                 def audit(event: str, args: tuple[object, ...]) -> None:
                     if reject_writes:
@@ -975,6 +983,30 @@ def main() -> None:
                             )
                         ):
                             os._exit(80)
+                    if (
+                        event == "socket.connect"
+                        and windows_socketpair_code is not None
+                    ):
+                        frame = currentframe()
+                        caller = frame.f_back if frame is not None else None
+                        if (
+                            caller is not None
+                            and caller.f_code is windows_socketpair_code
+                        ):
+                            # Windows asyncio uses the stdlib socketpair's private
+                            # loopback listener to wake its own event loop.
+                            client, address = args
+                            listener = caller.f_locals.get("lsock")
+                            if (
+                                caller.f_locals.get("csock") is client
+                                and isinstance(client, socket.socket)
+                                and isinstance(listener, socket.socket)
+                                and client.family == listener.family == socket.AF_INET
+                                and client.type == listener.type == socket.SOCK_STREAM
+                                and address == listener.getsockname()
+                                and listener.getsockname()[0] == "127.0.0.1"
+                            ):
+                                return
                     if event in {
                         "socket.connect",
                         "socket.getaddrinfo",
