@@ -8,7 +8,8 @@ A stable hash of each ordinary pytest node ID assigns it to one shard. Each
 shard uses four pytest-xdist workers and has a 120-minute limit. The serial job
 uses one pytest process and has a 90-minute limit. After the Python 3.11
 serial tests, that job verifies the pinned Linux managed runtime and runs the
-managed tests in a separate single-process environment. It combines their
+managed tests in a separate single-process environment using private ext4
+scratch selected on the runner. It combines their
 branch coverage with the serial dataset before upload. The installed native
 qualification on the required platforms is a separate acceptance check.
 

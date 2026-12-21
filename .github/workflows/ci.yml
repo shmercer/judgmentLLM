@@ -62,10 +62,30 @@ jobs:
       - *python
       - *uv
       - *sync
+      - name: Select private ext4 scratch for managed tests
+        id: managed-scratch
+        run: |
+          for parent in "$RUNNER_TEMP" "$HOME" /tmp; do
+            [[ -d "$parent" && -w "$parent" ]] || continue
+            if ! read -r filesystem options < <(findmnt -n -o FSTYPE,OPTIONS -T "$parent"); then
+              continue
+            fi
+            printf 'Managed scratch candidate %s: %s %s\n' "$parent" "$filesystem" "$options"
+            [[ "$filesystem" == ext4 ]] || continue
+            case ",$options," in
+              *,ro,*|*,nobarrier,*|*,barrier=0,*) continue ;;
+            esac
+            scratch="$(mktemp -d "$parent/jllm-managed-ci.XXXXXXXX")"
+            printf 'directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
+          echo "Managed tests require private scratch on writable ext4 with barriers." >&2
+          exit 1
       - run: uv run --offline --no-sync python ci/verify.py serial --coverage-file "$RUNNER_TEMP/coverage-serial.data"
       - name: Measure managed branch coverage on the qualified Linux runtime
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/managed-venv
+          MANAGED_SCRATCH: ${{ steps.managed-scratch.outputs.directory }}
         run: |
           runtime="$RUNNER_TEMP/managed-python"
           mkdir -p "$runtime"
@@ -76,7 +96,7 @@ jobs:
           printf '%s  %s\n' 'cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7' "$archive" | sha256sum --check
           tar --extract --gzip --file "$archive" --directory "$runtime"
           uv sync --locked --all-extras --group dev --no-python-downloads --python "$runtime/python/bin/python3.12"
-          "$UV_PROJECT_ENVIRONMENT/bin/python" ci/verify.py managed-coverage --coverage-file "$RUNNER_TEMP/coverage-serial.data"
+          TMPDIR="$MANAGED_SCRATCH" "$UV_PROJECT_ENVIRONMENT/bin/python" ci/verify.py managed-coverage --coverage-file "$RUNNER_TEMP/coverage-serial.data"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: standard-coverage-serial
