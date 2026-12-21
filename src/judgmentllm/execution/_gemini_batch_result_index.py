@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from typing import Self
+from typing import Protocol, Self
 
 from pydantic import Field, model_validator
 
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.gemini_batch_models import GeminiBatchRowV1
-from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
 from judgmentllm.persistence.models import SHA256, ArtifactIdentity, IntegrityError
 
@@ -52,6 +51,16 @@ class GeminiBatchResultIndexV1(EvidenceModel):
         return self
 
 
+class IndexPageReader(Protocol):
+    def read(self, identity: ArtifactIdentity, *, max_bytes: int) -> bytes: ...
+
+
+class IndexPageWriter(Protocol):
+    def put_stream(
+        self, pieces: Iterable[bytes], media_type: str, /
+    ) -> ArtifactIdentity: ...
+
+
 def _chain(source_id: str, boundary: str | None, row: GeminiBatchRowV1 | None) -> str:
     if boundary is None:
         return semantic_digest("gemini-batch-index-origin-v1", source_id)
@@ -59,7 +68,7 @@ def _chain(source_id: str, boundary: str | None, row: GeminiBatchRowV1 | None) -
 
 
 def write_result_index(
-    store: ArtifactStore, source_id: str, rows: Iterable[GeminiBatchRowV1]
+    store: IndexPageWriter, source_id: str, rows: Iterable[GeminiBatchRowV1]
 ) -> GeminiBatchResultIndexV1:
     """Write eligible row proof in bounded pages without changing old EOF records."""
     seen: set[str] = set()
@@ -99,7 +108,7 @@ def write_result_index(
 
 
 def _read_page(
-    store: ArtifactStore, index: GeminiBatchResultIndexV1, ordinal: int
+    store: IndexPageReader, index: GeminiBatchResultIndexV1, ordinal: int
 ) -> Iterator[tuple[GeminiBatchRowV1, str]]:
     page = index.pages[ordinal]
     initial = (
@@ -125,7 +134,7 @@ def _read_page(
 
 
 def iter_result_index(
-    store: ArtifactStore,
+    store: IndexPageReader,
     index: GeminiBatchResultIndexV1,
     *,
     position: int = 0,

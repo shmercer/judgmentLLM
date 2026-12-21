@@ -23,6 +23,7 @@ from judgmentllm.execution.native_batch import (
     screened_batch_facts,
 )
 from judgmentllm.execution.processing import interpret
+from judgmentllm.output_contracts import AssessmentOutputContract
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ReservedEvidence
 from judgmentllm.persistence.authority_content import CONTENT_CHUNK_BYTES
@@ -59,7 +60,7 @@ from judgmentllm.providers.anthropic_batch_response import (
 )
 from judgmentllm.providers.batch_protocol import BatchAdapter, BatchPreparedRequest
 from judgmentllm.providers.openai_batch_response import OpenAIBatchResponse
-from judgmentllm.providers.protocol import PreparedRequestV2
+from judgmentllm.providers.protocol import ParsedResponse, PreparedRequestV2
 
 _EMPTY_PREFIX = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
 
@@ -290,16 +291,71 @@ def commit_managed_batch_row(
     anthropic_bind_responses: bool = False,
 ) -> bool:
     """Atomically advance a provider-verified cursor with screened scientific evidence."""
+    if (wire.request_uid, wire.payload_sha256, wire.prompt_sha256) != (
+        member.request_uid,
+        member.payload.sha256,
+        member.prompt.sha256,
+    ) or adapter.identity != manifest.batch_context.service_id:
+        raise IntegrityError(
+            "Managed Batch member differs from its original committed request."
+        )
+    return commit_screened_batch_row(
+        executor,
+        manifest,
+        spec,
+        member,
+        dependency,
+        adapter.parse(screened[1], strict_output=True),
+        wire.output_commitment.contract,
+        submission,
+        expected_cursor,
+        expected_cursor.model_copy(
+            update={
+                "position": expected_cursor.position + 1,
+                "prefix_sha256": next_prefix,
+            }
+        ),
+        expected_cursor.source_id,
+        original,
+        screened,
+        anthropic_bind_responses=anthropic_bind_responses,
+    )
+
+
+def commit_screened_batch_row(
+    executor: ManagedExecutor,
+    manifest: NativeBatchManifest,
+    spec: RunSpecification,
+    member: BatchMemberV1,
+    dependency: RequestDependency,
+    parsed: ParsedResponse,
+    contract: AssessmentOutputContract,
+    submission: SubmissionRecord,
+    expected_cursor: BatchCursorV1,
+    next_cursor: BatchCursorV1,
+    cursor_entity: str,
+    original: bytes,
+    screened: ScreenedBatchRow,
+    *,
+    anthropic_bind_responses: bool = False,
+) -> bool:
+    """Commit a screened member, physical usage, science and its source cursor."""
     run_id = executor.run_id
     job = submission.submission_id
     key, response, reported, safe, exact = screened
     if (
         (expected_cursor.run_id, expected_cursor.submission_id) != (run_id, job)
         or expected_cursor.exhausted
-        or adapter.identity != manifest.batch_context.service_id
+        or type(next_cursor) is not type(expected_cursor)
+        or (
+            next_cursor.run_id,
+            next_cursor.submission_id,
+            next_cursor.source_id,
+            next_cursor.index_sha256,
+        )
+        != (run_id, job, expected_cursor.source_id, expected_cursor.index_sha256)
+        or next_cursor.position != expected_cursor.position + 1
         or configuration_digest(spec) != manifest.configuration_sha256
-        or (wire.request_uid, wire.payload_sha256, wire.prompt_sha256)
-        != (member.request_uid, member.payload.sha256, member.prompt.sha256)
         or dependency.dependency_sha256 != member.dependency_sha256
         or (member.run_id, manifest.run_id, key) != (run_id, run_id, member.member_key)
     ):
@@ -352,12 +408,12 @@ def commit_managed_batch_row(
     if retained.relative_path is not None and not inline:
         executor.stage_retained_evidence(job, f"member/{key}", retained, (safe,))
     interpreted = interpret(
-        adapter.parse(response, strict_output=True),
+        parsed,
         spec,
         dependency,
         run_id,
         member.attempt_id,
-        contract=wire.output_commitment.contract,
+        contract=contract,
     )
     results = tuple(
         row.model_copy(
@@ -410,7 +466,12 @@ def commit_managed_batch_row(
 
         def admit() -> None:
             cursor = latest(
-                repository, run_id, "cursor", expected_cursor.source_id, BatchCursorV1
+                repository,
+                run_id,
+                "cursor",
+                cursor_entity,
+                type(expected_cursor),
+                require_retained=True,
             )
             if cursor != expected_cursor:
                 raise IntegrityError(
@@ -458,13 +519,8 @@ def commit_managed_batch_row(
                 run_id,
                 executor.owner.token,
                 "cursor",
-                expected_cursor.source_id,
-                expected_cursor.model_copy(
-                    update={
-                        "position": expected_cursor.position + 1,
-                        "prefix_sha256": next_prefix,
-                    }
-                ),
+                cursor_entity,
+                next_cursor,
             )
 
         def commit_member() -> None:

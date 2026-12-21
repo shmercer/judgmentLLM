@@ -96,12 +96,13 @@ def test_managed_gemini_developer_preparation_reuses_its_exact_seal(
             (shard.input.relative_path is not None) == (capture == "full")
             for shard, _ in shards
         )
-    with pytest.raises(LifecycleError, match="qualified provider controller"):
-        submit_batch(
-            "gemini",
-            store=catalog.root,
-            gemini_developer_seal=managed.source_manifest_sha256,
-        )
+    if not comparative:
+        with pytest.raises(LifecycleError, match="qualified provider controller"):
+            submit_batch(
+                "gemini",
+                store=catalog.root,
+                gemini_developer_seal=managed.source_manifest_sha256,
+            )
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])

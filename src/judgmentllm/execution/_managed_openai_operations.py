@@ -17,6 +17,7 @@ from judgmentllm.execution.native_batch import (
     Fault,
     InvocationBudget,
     invoke_managed_batch_operation,
+    original_operation_id,
 )
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority_batch import (
@@ -29,7 +30,6 @@ from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
-    semantic_digest,
 )
 from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import latest
@@ -82,15 +82,6 @@ def managed_openai_input(
             budget.read_ready()
         spool.seek(0)
         yield BatchUpload(shard.input, spool)
-
-
-def original_operation_id(
-    run_id: str, shard_id: str, kind: str, remote_id: str | None
-) -> tuple[str, str]:
-    logical = semantic_digest(
-        "batch-logical-operation-v1", [run_id, shard_id, kind, remote_id]
-    )
-    return logical, semantic_digest("batch-operation-instance-v1", [logical, 1])
 
 
 async def dispatch_openai_original(

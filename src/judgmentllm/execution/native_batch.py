@@ -90,6 +90,7 @@ from judgmentllm.providers.batch_protocol import (
     BatchAdapter,
     BatchCreateBody,
     BatchEvidenceWithheld,
+    BatchReceiptDecoder,
     BatchUpload,
     DirectCreateBatchAdapter,
     FileUploadBatchAdapter,
@@ -1891,7 +1892,7 @@ def project_operation_receipt(
 
 
 def verify_operation_receipt(
-    adapter: BatchAdapter,
+    adapter: BatchReceiptDecoder,
     intent: BatchOperationIntentV1,
     receipt: BatchOperationReceiptV1,
 ) -> BatchOperationReceiptV1:
@@ -1910,6 +1911,15 @@ def verify_operation_receipt(
     ):
         raise IntegrityError("nonacceptance fence differs from earlier sender")
     return checked
+
+
+def original_operation_id(
+    run_id: str, shard_id: str, kind: str, remote_id: str | None
+) -> tuple[str, str]:
+    logical = semantic_digest(
+        "batch-logical-operation-v1", [run_id, shard_id, kind, remote_id]
+    )
+    return logical, semantic_digest("batch-operation-instance-v1", [logical, 1])
 
 
 def verified_batch_payload(
@@ -2033,7 +2043,7 @@ async def invoke_managed_batch_operation(
 
 def commit_managed_operation_receipt(
     executor: ManagedExecutor,
-    adapter: BatchAdapter,
+    adapter: BatchReceiptDecoder,
     intent: BatchOperationIntentV1,
     receipt: BatchOperationReceiptV1,
     *,

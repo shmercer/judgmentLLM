@@ -1,0 +1,213 @@
+"""Configured Gemini study controls through the public managed backend."""
+
+import json
+from pathlib import Path
+from typing import TypedDict
+
+import pytest
+from test_managed_decisions_cut import private_directory as private_directory
+
+from judgmentllm.batch_job_plan import BatchJobSizeV1
+from judgmentllm.batch_models import BatchControlOptionsV1
+from judgmentllm.lifecycle import export_run_results
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.native_batch import (
+    collect_batch,
+    prepare_batch,
+    resume_batch,
+    submit_batch,
+)
+from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_repository import (
+    AuthorityRepository,
+    authority_repository,
+)
+from scripts.gemini_batch_fixture import CONFIGURED_KEY, Service, installed, write_case
+
+
+class StoreSeal(TypedDict):
+    store: Path
+    gemini_developer_seal: str
+
+
+class Interrupted(BaseException):
+    pass
+
+
+def _case(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    comparative: bool,
+) -> tuple[Service, ManagedCatalog, StoreSeal]:
+    config = write_case(
+        private_directory,
+        count=3,
+        pairwise=comparative,
+        capture="minimal" if comparative else "full",
+    )
+    values = json.loads(config.read_bytes())
+    values["model"] = "gemini-3.5-flash-lite"
+    values["prompt"] = {
+        "structured_output": "native",
+        "native_mechanism": "gemini.generate_content.response_json_schema",
+    }
+    values["generation"] = {"max_output_tokens": 1024}
+    if comparative:
+        pairs = Path(values["pairs"])
+        originals = [
+            json.loads(line) for line in pairs.read_text(encoding="utf-8").splitlines()
+        ]
+        pairs.write_text(
+            "".join(
+                json.dumps(originals[i % 2] | {"pair_uid": f"{i:03}"}) + "\n"
+                for i in range(3)
+            ),
+            encoding="utf-8",
+        )
+    config.write_text(json.dumps(values), encoding="utf-8")
+    service = Service(private_directory)
+    service.set("model", "models/gemini-3.5-flash-lite")
+    service.set("study_pure_success", True)
+    service.set("configured_media_chunks", True)
+    catalog = ManagedCatalog(private_directory / "store")
+    catalog.bootstrap()
+    service.set("study_prepare", True)
+    service.set("shards", 2)
+    service.set("hold_job", True, 1)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", CONFIGURED_KEY)
+    run = "001"
+    prepared = prepare_batch(
+        config,
+        store=catalog.root,
+        run_id=run,
+        job_size=BatchJobSizeV1(max_requests=2, max_input_bytes=65536),
+    )
+    assert prepared.source_manifest_sha256 is not None
+    kwargs: StoreSeal = {
+        "store": catalog.root,
+        "gemini_developer_seal": prepared.source_manifest_sha256,
+    }
+
+    return service, catalog, kwargs
+
+
+@pytest.mark.parametrize("comparative", [False, True])
+def test_managed_gemini_study_reconciles_original_and_advances_exactly_once(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    comparative: bool,
+) -> None:
+    service, catalog, kwargs = _case(private_directory, monkeypatch, comparative)
+    run = "001"
+
+    def interrupt(stage: str, _identity: str) -> None:
+        if stage == "after_gemini_managed_receipt":
+            raise Interrupted
+
+    with installed(service, developer_wire=True, configured=True):
+        with pytest.raises(LifecycleError, match="original configured seal"):
+            submit_batch(run, store=catalog.root, gemini_developer_seal="0" * 64)
+        assert not service.calls(0)
+        with pytest.raises(Interrupted):
+            submit_batch(run, _fault=interrupt, **kwargs)
+        assert service.calls(0).count("finalize") == 1
+        assert "create" not in service.calls(0)
+        resume_batch(run, **kwargs)
+        assert "create" not in service.calls(0)
+        monkeypatch.setenv("GEMINI_API_KEY", "SYNTHETIC_CHANGED_GEMINI_KEY")
+        with pytest.raises(
+            LifecycleError, match="differs from the original submission"
+        ):
+            submit_batch(run, **kwargs)
+        monkeypatch.setenv("GEMINI_API_KEY", CONFIGURED_KEY)
+        first = submit_batch(run, **kwargs)
+        assert first.batch.accepted_jobs == 1
+        assert (
+            service.calls(0).count("finalize") == service.calls(0).count("create") == 1
+        )
+
+        def interrupt_admission(*_args: object, **_kwargs: object) -> None:
+            raise Interrupted
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(
+                AuthorityRepository, "commit_results", interrupt_admission
+            )
+            with pytest.raises(Interrupted):
+                resume_batch(run, **kwargs)
+        with authority_repository(catalog, read_only=True) as repository:
+            assert not tuple(repository.iter_results(run))
+            assert (
+                repository.connection.execute(
+                    "SELECT count(*) FROM batch_member_receipts WHERE run_id=?", (run,)
+                ).fetchone()[0]
+                == 0
+            )
+        partial = resume_batch(
+            run, options=BatchControlOptionsV1(max_result_rows=1), **kwargs
+        )
+        assert partial.outcome == "partial"
+        cut = export_run_results(run, store=catalog.root)
+        assert cut.row_count == (1 if comparative else 2)
+        resume_batch(run, **kwargs)
+        assert not service.calls(1)
+        collect_batch(run, wait=True, wait_seconds=1, advance_waves=True, **kwargs)
+        assert service.calls(1).count("create") == 1
+        service.set("hold_job", False, 1)
+        completed = resume_batch(run, **kwargs)
+        assert completed.run_status == "completed"
+        assert completed.original_jobs is not None
+        assert [job.state for job in completed.original_jobs] == [
+            "completed",
+            "completed",
+        ]
+        resume_batch(run, **kwargs)
+        assert service.calls(1).count("create") == 1
+    earlier = export_run_results(
+        run, store=catalog.root, high_water_mark=cut.result_high_water_mark
+    )
+    assert earlier.files == cut.files
+    exported = export_run_results(run, store=catalog.root, format="csv", view="r")
+    assert exported.row_count == (3 if comparative else 6)
+    with authority_repository(catalog, read_only=True) as repository:
+        assert len(tuple(repository.iter_results(run))) == (3 if comparative else 6)
+        usage = repository.connection.execute(
+            "SELECT record_json FROM batch_member_receipts WHERE run_id=? ORDER BY attempt_id",
+            (run,),
+        ).fetchall()
+        records = [json.loads(row[0]) for row in usage]
+        assert len({record["identity"]["attempt_id"] for record in records}) == 3
+        assert [record["usage"]["input_tokens"] for record in records] == [7, 7, 7]
+        assert (
+            repository.connection.execute(
+                "SELECT count(*) FROM authority_reservations WHERE run_id=? AND remaining>0",
+                (run,),
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_managed_gemini_holds_lost_create_across_repeated_controls(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _, kwargs = _case(private_directory, monkeypatch, False)
+    run = "001"
+
+    def lost_create(stage: str, _identity: str) -> None:
+        if stage == "after_batch_forward" and service.calls(0)[-1] == "create":
+            raise Interrupted
+
+    with installed(service, developer_wire=True, configured=True):
+        with pytest.raises(Interrupted):
+            submit_batch(run, _fault=lost_create, **kwargs)
+        calls = service.calls(0)
+        assert calls.count("create") == calls.count("finalize") == 1
+        for control in (resume_batch, collect_batch, submit_batch):
+            pending = control(run, **kwargs)
+            assert pending.outcome == "partial"
+            assert pending.batch.unresolved_operations == 1
+            assert pending.batch.accepted_jobs == 0
+        assert service.calls(0) == calls
+        assert not service.calls(1)

@@ -246,10 +246,22 @@ provider rules. These ordinary controls use their own account predicates.
 The private OpenAI comparative approval keeps its independently issued budget
 requirement.
 
-Gemini Developer preparation can retain its exact execution seal and keyed
-membership in a dedicated managed catalog. Provider-specific Gemini managed
-remote controls, ordinary managed remote cancellation and selected retry
-remain gated.
+Configured Gemini Developer Batch uses the original V20 native JSON Schema
+seal for single-job and partitioned rubric and comparative runs. Set the same
+configured credential and supply the seal with each remote control. Explicit
+submit binds that credential to the original managed catalog. An admitted
+upload can resume from its named File receipt. A lost upload or create
+acknowledgment without the checked receipt leaves that operation unresolved.
+
+Gemini collection pins the accepted job and generated File, screens the
+stream through EOF, and commits each member's scientific results, physical
+usage and cursor together. Full capture retains approved File evidence.
+Minimal capture retains the index and screened digests and checks a fresh
+read of the same File when resuming an incomplete pass. An explicit submit
+or `batch collect --wait --advance-waves` can advance a partitioned run
+after successful terminal status and complete predecessor member admission.
+Managed Gemini keyring and Vertex execution, unsupported provider retry
+routes, and ordinary managed remote cancellation remain gated.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

@@ -1316,6 +1316,50 @@ async def _control_managed_batch(
         return status
 
 
+async def _control_managed_gemini_batch(
+    action: str,
+    identifier: str,
+    root: Path,
+    seal: str,
+    entered: float,
+    *,
+    spec: RunSpecification | None,
+    options: BatchControlOptionsV1 | None,
+    scheduled: CollectWaitPass | None,
+    fault: Fault | None,
+) -> BatchRunStatusV1:
+    from judgmentllm.execution._managed_gemini import run_managed_gemini
+
+    with _errors(identifier, root):
+        pending, failed = await run_managed_gemini(
+            action,
+            root,
+            identifier,
+            seal,
+            entered,
+            spec=spec,
+            options=options,
+            scheduled=scheduled,
+            fault=fault,
+        )
+        status = _batch_status(identifier, root)
+        if scheduled is not None:
+            scheduled.pending |= pending
+        if failed:
+            return status.model_copy(update={"outcome": "error"})
+        if status.outcome == "ok" and (
+            pending
+            and action != "poll"
+            or status.batch.unresolved_operations
+            or action != "poll"
+            and status.batch.accepted_jobs < status.batch.jobs
+            or action in ("collect", "wait", "resume")
+            and status.batch.recovery_required
+        ):
+            return status.model_copy(update={"outcome": "partial"})
+        return status
+
+
 def _control_budget(
     action: str,
     options: BatchControlOptionsV1 | None,
@@ -1539,6 +1583,23 @@ async def _control(
             scheduled,
         )
         if directory_uses_authority(selected_store):
+            if (
+                gemini_developer_seal is not None
+                and gemini_vertex_seal is None
+                and not gemini_retry_download
+                and not original_only
+            ):
+                return await _control_managed_gemini_batch(
+                    action,
+                    str(run_id),
+                    selected_store,
+                    gemini_developer_seal,
+                    entered,
+                    spec=spec,
+                    options=options,
+                    scheduled=scheduled,
+                    fault=_fault,
+                )
             return await _control_managed_batch(
                 action,
                 str(run_id),

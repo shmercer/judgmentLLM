@@ -55,6 +55,7 @@ from judgmentllm.execution.native_batch import (
     BudgetExhausted,
     Fault,
     GeminiInvocationBudget,
+    original_operation_id,
 )
 from judgmentllm.gemini_batch_models import (
     CONFIGURED_DEVELOPER_ROUTE,
@@ -144,6 +145,34 @@ CARRIER = "gemini-carrier"
 _MEDIA_STALL_LIMIT = 3
 _KEYRING_GRANT = "batch/gemini-keyring-grant.json"
 _CONFIGURED_BINDING = "batch/gemini-configured-credential.json"
+
+
+def configured_credential_binding(
+    run_id: str,
+    seal: str,
+    service_id: str,
+    source: GeminiCredentialSource,
+    key: str,
+    prior: GeminiBatchCredentialBindingV1 | None,
+) -> GeminiBatchCredentialBindingV1:
+    scope = semantic_digest(
+        "gemini-batch-configured-credential-scope-v1",
+        [run_id, seal, CONFIGURED_DEVELOPER_ROUTE, service_id, source],
+    )
+    nonce = prior.nonce if prior is not None else secrets.token_hex(32)
+    mac = hmac.digest(
+        key.encode("ascii"), canonical_bytes([scope, nonce]), "sha256"
+    ).hex()
+    if prior is None:
+        return GeminiBatchCredentialBindingV1(
+            scope_sha256=scope, nonce=nonce, key_mac=mac
+        )
+    if prior.scope_sha256 != scope or not hmac.compare_digest(prior.key_mac, mac):
+        raise LifecycleError(
+            "validation",
+            "Configured Gemini credential differs from the original submission",
+        )
+    return prior
 
 
 def reject_unbound_developer_scope(store: ArtifactStore) -> None:
@@ -471,6 +500,48 @@ def read_retained_member(
     return raw, screened
 
 
+async def read_gemini_job(
+    transport: GeminiBatchAdapter,
+    model: type[GeminiBatchJobV1],
+    receipt: GeminiBatchCreateReceiptV1,
+) -> GeminiBatchJobV1:
+    job, code = await transport.metadata(
+        "job",
+        receipt.instance_id,
+        receipt.remote_id,
+        lambda raw: checked_job(
+            raw,
+            expected_name=receipt.remote_id,
+            expected_model=receipt.model,
+            expected_input=receipt.input.file,
+            count=receipt.member_count,
+        ),
+    )
+    assert job.state is not None
+    state = job.state.removeprefix("BATCH_STATE_").lower()
+    normalized = {
+        "pending": "running",
+        "running": "running",
+        "succeeded": "completed",
+        "failed": "failed",
+        "cancelled": "cancelled",
+        "expired": "failed",
+    }
+    return model.model_validate(
+        dict(
+            submission_id=receipt.instance_id,
+            remote_id=receipt.remote_id,
+            model=receipt.model,
+            input_file=receipt.input.file,
+            member_count=receipt.member_count,
+            state=normalized[state],
+            provider_state=state,
+            output_file=job.output_file,
+            error_code=code,
+        )
+    )
+
+
 class GeminiBatchSession(BatchSession):
     gemini_execution = True
 
@@ -712,29 +783,14 @@ class GeminiBatchSession(BatchSession):
             )
 
         source, key = self._configured_key()
-        scope = semantic_digest(
-            "gemini-batch-configured-credential-scope-v1",
-            [self.run_id, seal, self.transport.route, self.transport.identity, source],
+        current = configured_credential_binding(
+            self.run_id, seal, self.transport.identity, source, key, binding
         )
-        nonce = binding.nonce if binding is not None else secrets.token_hex(32)
-        mac = hmac.digest(
-            key.encode("ascii"), canonical_bytes([scope, nonce]), "sha256"
-        ).hex()
         if binding is None:
-            binding = GeminiBatchCredentialBindingV1(
-                scope_sha256=scope, nonce=nonce, key_mac=mac
-            )
             check_owner()
-            put(self.repository, self.run_id, binding, reference=_CONFIGURED_BINDING)
-        elif binding.scope_sha256 != scope or not hmac.compare_digest(
-            binding.key_mac, mac
-        ):
-            raise LifecycleError(
-                "validation",
-                "Configured Gemini credential differs from the original submission",
-            )
+            put(self.repository, self.run_id, current, reference=_CONFIGURED_BINDING)
         self.bind_carrier(
-            credential_binding_sha256=bytes_digest(canonical_bytes(binding))
+            credential_binding_sha256=bytes_digest(canonical_bytes(current))
         )
 
         def check_credential() -> None:
@@ -1027,9 +1083,8 @@ class GeminiBatchSession(BatchSession):
         record, digest = records[0]
         intent = BatchOperationIntentV1.model_validate_json(record)
         encoded = canonical_bytes(intent)
-        logical = semantic_digest(
-            "batch-logical-operation-v1",
-            [self.run_id, shard.shard_id, kind, intent.remote_id],
+        logical, instance = original_operation_id(
+            self.run_id, shard.shard_id, kind, intent.remote_id
         )
         if (
             len(records) != 1
@@ -1037,8 +1092,7 @@ class GeminiBatchSession(BatchSession):
             or record.encode() != encoded
             or (intent.run_id, intent.shard_id, intent.kind, intent.sequence)
             != (self.run_id, shard.shard_id, kind, 1)
-            or (intent.logical_id, intent.instance_id)
-            != (logical, semantic_digest("batch-operation-instance-v1", [logical, 1]))
+            or (intent.logical_id, intent.instance_id) != (logical, instance)
             or (intent.manifest_sha256, intent.service_id)
             != (self.manifest_sha256, self.transport.identity)
             or kind == "upload"
@@ -1162,9 +1216,7 @@ class GeminiBatchSession(BatchSession):
         self.io.remaining()
         if self._intent(shard, kind) is not None:
             raise IntegrityError("Gemini Batch cannot replay a registered mutation")
-        logical = semantic_digest(
-            "batch-logical-operation-v1", [self.run_id, shard.shard_id, kind, remote_id]
-        )
+        logical, _ = original_operation_id(self.run_id, shard.shard_id, kind, remote_id)
         return self.register_intent(shard, kind, payload, remote_id, logical, 1, None)
 
     async def _send(
@@ -1380,41 +1432,7 @@ class GeminiBatchSession(BatchSession):
         )
 
     async def _read_job(self, receipt: GeminiBatchCreateReceiptV1) -> GeminiBatchJobV1:
-        job, code = await self.transport.metadata(
-            "job",
-            receipt.instance_id,
-            receipt.remote_id,
-            lambda raw: checked_job(
-                raw,
-                expected_name=receipt.remote_id,
-                expected_model=receipt.model,
-                expected_input=receipt.input.file,
-                count=receipt.member_count,
-            ),
-        )
-        assert job.state is not None
-        state = job.state.removeprefix("BATCH_STATE_").lower()
-        normalized = {
-            "pending": "running",
-            "running": "running",
-            "succeeded": "completed",
-            "failed": "failed",
-            "cancelled": "cancelled",
-            "expired": "failed",
-        }
-        return self._job_model.model_validate(
-            dict(
-                submission_id=receipt.instance_id,
-                remote_id=receipt.remote_id,
-                model=receipt.model,
-                input_file=receipt.input.file,
-                member_count=receipt.member_count,
-                state=normalized[state],
-                provider_state=state,
-                output_file=job.output_file,
-                error_code=code,
-            )
-        )
+        return await read_gemini_job(self.transport, self._job_model, receipt)
 
     def _fail(self, submission_id: str, code: FailureCode) -> None:
         self._fact(
