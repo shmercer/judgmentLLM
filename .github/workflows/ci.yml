@@ -64,34 +64,7 @@ jobs:
       - *sync
       - name: Select private ext4 scratch for managed tests
         id: managed-scratch
-        run: |
-          for parent in "$RUNNER_TEMP" "$HOME" /tmp; do
-            [[ -d "$parent" && -w "$parent" ]] || continue
-            if ! read -r filesystem options < <(findmnt -n -o FSTYPE,OPTIONS -T "$parent"); then
-              continue
-            fi
-            printf 'Managed scratch candidate %s: %s %s\n' "$parent" "$filesystem" "$options"
-            [[ "$filesystem" == ext4 ]] || continue
-            case ",$options," in
-              *,ro,*|*,nobarrier,*|*,barrier=0,*) continue ;;
-            esac
-            scratch="$(mktemp -d "$parent/jllm-managed-ci.XXXXXXXX")"
-            printf 'directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
-            exit 0
-          done
-          stage="$(mktemp -d "$RUNNER_TEMP/jllm-managed-ci.XXXXXXXX")"
-          image="$stage/fixture.ext4"
-          scratch="$stage/scratch"
-          # A sparse filesystem for synthetic coverage fixtures on this disposable runner.
-          truncate -s 16G "$image"
-          mkfs.ext4 -q -F -m 0 "$image"
-          mkdir "$scratch"
-          sudo -n mount -t ext4 -o loop,nodev,nosuid,barrier=1 "$image" "$scratch"
-          printf 'mounted-directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
-          sudo -n chown "$(id -u):$(id -g)" "$scratch"
-          chmod 700 "$scratch"
-          findmnt -n -o TARGET,FSTYPE,OPTIONS -T "$scratch"
-          printf 'directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
+        run: bash ci/managed-r/scratch.sh
       - run: uv run --offline --no-sync python ci/verify.py serial --coverage-file "$RUNNER_TEMP/coverage-serial.data"
       - name: Measure managed branch coverage on the qualified Linux runtime
         env:

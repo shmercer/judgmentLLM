@@ -28,8 +28,7 @@ NTFS or `path.expand("~/Library/Application Support/JudgmentLLM/runs")` on
 local APFS. On Linux, choose a private directory on writable ext4 with
 barriers. Use the same directory on restart. The CLI accepts this directory
 as `--store`. In R workflows the corresponding location arguments are
-`run_dir` for rubric scoring and `store` for pairwise Decisions. The managed
-R lifecycle remains subject to installed acceptance. RStudio projects,
+`run_dir` for rubric scoring and `store` for pairwise Decisions. RStudio projects,
 input and configuration files can stay in their ordinary locations.
 
 The shared offline installer accepts a version 2 manifest with
@@ -37,10 +36,10 @@ The shared offline installer accepts a version 2 manifest with
 installation and calls `judgmentllm installed-identity --managed --json`
 in the new environment. The check verifies the installed Python payload
 against the wheel record and reports the native profile and archive
-identities. Both R clients will compare the same backend payload identity
-and qualified native runtime profile. Version 1 manifests remain available
-for historical workflows. R client enforcement and native installation
-acceptance remain pending.
+identities. Both R clients compare the same backend payload identity and qualified runtime
+profile. Version 1 manifests remain available for historical workflows. See
+[Install JudgmentLLM for R](install-judgmentllm-for-r.md) for the qualified
+platforms and researcher setup.
 
 The managed SQLite file is `authority.sqlite3`. Bootstrap exclusively creates
 the stable owner lock, DB, retained WAL and activation marker. It checks
@@ -201,7 +200,7 @@ and commits each debit alongside its storage reservation and scoring intent.
 The scheduler releases each catalog scope before
 contacting the provider. Continuation schedules untouched original attempts
 after a committed start and preserves ambiguous submissions for reconciliation.
-Production retry and both R clients remain integration gates.
+Production retry remains subject to the existing route and account proof gates.
 
 The internal TypeSafe and Gemini Decisions routes use the same atomic
 admission and the existing typed provider gates. The checked store can also

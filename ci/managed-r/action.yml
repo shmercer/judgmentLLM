@@ -1,0 +1,83 @@
+name: Managed installed R check
+description: Verify the shared managed wheel and run the R package's offline integration witnesses.
+inputs:
+  package:
+    description: Installed R package name
+    required: true
+  checkout:
+    description: R candidate checkout path
+    required: true
+  pin:
+    description: R package compatibility record path
+    required: true
+  driver:
+    description: R phase script path
+    required: true
+  socket-filter:
+    description: Existing R Linux harness with a block_sockets function
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Read the exact backend producer and R candidate
+      id: pin
+      shell: bash
+      env:
+        PIN: ${{ inputs.pin }}
+        R_CHECKOUT: ${{ inputs.checkout }}
+      run: |
+        set -euo pipefail
+        commit=$(jq -er '.managed_study_backend.commit | select(test("^[0-9a-f]{40}$"))' "$PIN")
+        printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+        git -C "$R_CHECKOUT" show -s --format='R candidate %H, tree %T' HEAD
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: shmercer/judgmentLLM
+        ref: ${{ steps.pin.outputs.commit }}
+        path: managed-r-backend-source
+        persist-credentials: false
+    - name: Provision private barrier-enabled ext4 for managed fixtures
+      id: scratch
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/scratch.sh"
+    - name: Rebuild and install the verified backend and runtime
+      id: install
+      shell: bash
+      env:
+        PIN: ${{ inputs.pin }}
+      run: |
+        stage=$(mktemp -d "$RUNNER_TEMP/jllm-managed-r.XXXXXXXX")
+        printf 'directory=%s\n' "$stage" >> "$GITHUB_OUTPUT"
+        bash "$GITHUB_ACTION_PATH/install.sh" "$PIN" "$GITHUB_WORKSPACE/managed-r-backend-source" "$stage"
+    - name: Run the installed R interruption, recovery and Batch witnesses offline
+      shell: bash
+      env:
+        STAGE: ${{ steps.install.outputs.directory }}
+        SCRATCH: ${{ steps.scratch.outputs.directory }}
+        PACKAGE: ${{ inputs.package }}
+        CHECKOUT: ${{ inputs.checkout }}
+        DRIVER: ${{ inputs.driver }}
+        FILTER: ${{ inputs.socket-filter }}
+      run: |
+        set -euo pipefail
+        findmnt -n -o TARGET,FSTYPE,OPTIONS -T "$SCRATCH"
+        "$STAGE/backend/bin/python" -IB "$GITHUB_ACTION_PATH/run.py" "$PACKAGE" "$CHECKOUT" \
+          "$STAGE" "$SCRATCH" "$DRIVER" "$FILTER" 2>&1 | tee "$STAGE/managed-r.log"
+    - name: Retain managed R identity and verification log
+      if: ${{ always() && steps.install.outputs.directory != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: ${{ inputs.package }}-managed-installed-backend
+        path: |
+          ${{ steps.install.outputs.directory }}/managed-r.log
+          ${{ steps.install.outputs.directory }}/installed-identity.json
+          ${{ steps.install.outputs.directory }}/wheelhouse/manifest.json
+        retention-days: 30
+        if-no-files-found: warn
+    - name: Release the managed fixture filesystem
+      if: ${{ always() && steps.scratch.outputs.mounted-directory != '' }}
+      shell: bash
+      env:
+        MOUNTED_SCRATCH: ${{ steps.scratch.outputs.mounted-directory }}
+      run: sudo -n umount "$MOUNTED_SCRATCH"
