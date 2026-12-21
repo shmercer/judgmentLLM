@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from judgmentllm.batch_models import (
+    AnthropicBatchMemberReceiptV1,
     BatchCursorV1,
     BatchMemberReceiptV1,
     BatchMemberV1,
@@ -15,7 +16,7 @@ from judgmentllm.batch_models import (
     BatchStatusEvidenceV1,
 )
 from judgmentllm.config import RunSpecification
-from judgmentllm.execution import _openai_batch_failure
+from judgmentllm.execution import _anthropic_batch_failure, _openai_batch_failure
 from judgmentllm.execution.native_batch import (
     ScreenedBatchRow,
     project_batch_finish,
@@ -52,6 +53,10 @@ from judgmentllm.preparation.manifest import (
     configuration_digest,
 )
 from judgmentllm.preparation.session import RequestDependency
+from judgmentllm.providers.anthropic_batch_response import (
+    AnthropicBatchResponse,
+    ScreenedAnthropicBatchRowV1,
+)
 from judgmentllm.providers.batch_protocol import BatchAdapter, BatchPreparedRequest
 from judgmentllm.providers.openai_batch_response import OpenAIBatchResponse
 from judgmentllm.providers.protocol import PreparedRequestV2
@@ -281,6 +286,8 @@ def commit_managed_batch_row(
     next_prefix: str,
     original: bytes,
     screened: ScreenedBatchRow,
+    *,
+    anthropic_bind_responses: bool = False,
 ) -> bool:
     """Atomically advance a provider-verified cursor with screened scientific evidence."""
     run_id = executor.run_id
@@ -332,6 +339,15 @@ def commit_managed_batch_row(
         disposition="exact" if exact else "redacted",
         usage=usage,
     )
+    if isinstance(response, AnthropicBatchResponse):
+        receipt = AnthropicBatchMemberReceiptV1.model_validate(
+            receipt.model_dump()
+            | {
+                "provider_result": ScreenedAnthropicBatchRowV1.model_validate_json(
+                    response.raw
+                ).provider_result
+            }
+        )
     inline = retained.relative_path is not None and len(safe) <= CONTENT_CHUNK_BYTES
     if retained.relative_path is not None and not inline:
         executor.stage_retained_evidence(job, f"member/{key}", retained, (safe,))
@@ -404,7 +420,7 @@ def commit_managed_batch_row(
                 repository,
                 run_id,
                 f"batch/members/{key}.json",
-                BatchMemberReceiptV1,
+                type(receipt),
                 registered=True,
             )
             if prior is None:
@@ -426,6 +442,17 @@ def commit_managed_batch_row(
                         prior,
                         response.failure_category,
                     )
+                if isinstance(prior, AnthropicBatchMemberReceiptV1) and isinstance(
+                    response, AnthropicBatchResponse
+                ):
+                    binding = _anthropic_batch_failure.read_binding(repository, prior)
+                    if (
+                        binding is not None
+                        and binding.category != response.failure_category
+                    ):
+                        _anthropic_batch_failure.dispute(
+                            repository, executor.owner.token, binding
+                        )
             fact(
                 repository,
                 run_id,
@@ -441,6 +468,25 @@ def commit_managed_batch_row(
             )
 
         def commit_member() -> None:
+            if (
+                anthropic_bind_responses
+                and isinstance(receipt, AnthropicBatchMemberReceiptV1)
+                and receipt.provider_result == "succeeded"
+            ):
+                message = receipt.usage.remote_response_id
+                if (
+                    message is None
+                    or receipt.usage.reported_model != manifest.generation.model
+                    or repository.connection.execute(
+                        "SELECT 1 FROM batch_member_receipts WHERE run_id=? "
+                        "AND json_extract(record_json,'$.usage.remote_response_id')=? LIMIT 1",
+                        (run_id, message),
+                    ).fetchone()
+                    is not None
+                ):
+                    raise IntegrityError(
+                        "Managed Anthropic Batch response differs from its original member."
+                    )
             if (
                 inline
                 and repository.receipt_store(run_id).put(safe, retained.media_type)
@@ -474,6 +520,14 @@ def commit_managed_batch_row(
                 and response.failure_category is not None
             ):
                 _openai_batch_failure.bind_initial(
+                    repository, receipt, response.failure_category
+                )
+            if (
+                isinstance(receipt, AnthropicBatchMemberReceiptV1)
+                and isinstance(response, AnthropicBatchResponse)
+                and response.failure_category is not None
+            ):
+                _anthropic_batch_failure.bind_initial(
                     repository, receipt, response.failure_category
                 )
             repository.transition(

@@ -232,8 +232,24 @@ can admit results for the original accepted job. Collection checks the pinned
 terminal file roles, commits each result with its usage and cursor, and keeps
 capacity reserved until verified exhaustion. An interrupted upload by itself
 can recover the original remote file. Recovery leaves the create step
-undispatched. Provider wait, cancellation, multi-job progression, selected
-retry, and the other production managed Batch routes remain gated.
+undispatched.
+
+Ordinary native OpenAI Responses and Anthropic Messages Batch use the
+existing explicit submit control to bind the original account and catalog.
+They verify and stream sealed inputs from private temporary files. Collection
+looks up each returned member by key and commits exact science, physical usage
+and cursor progress together. On a wave run, an explicit submit or
+`batch collect --wait --advance-waves` can send the next sealed job after
+verified predecessor settlement. Poll, collect and resume can settle known
+jobs. Ambiguous ordinary create acknowledgments remain held under the original
+provider rules. These ordinary controls use their own account predicates.
+The private OpenAI comparative approval keeps its independently issued budget
+requirement.
+
+Gemini Developer preparation can retain its exact execution seal and keyed
+membership in a dedicated managed catalog. Provider-specific Gemini managed
+remote controls, ordinary managed remote cancellation and selected retry
+remain gated.
 
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and

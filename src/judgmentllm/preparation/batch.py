@@ -762,7 +762,7 @@ def reconstruct(
         # Canonical RunSpec snapshots can reorder exemplar mapping keys. Reuse the
         # verified original bytes at the structurally rederived marker offsets.
         # The exact payload and row are checked below, including marker placement.
-        original = prepared.store.read(member.prompt)
+        original = prepared.retained_content.read(member.prompt)
         update: dict[str, object] = {"text": original.decode("utf-8")}
         if manifest.cache_policy_version == 3:
             if len(original) != len(rendered.text.encode("utf-8")):
@@ -824,7 +824,7 @@ def _verify_gemini_artifact(
         media,
     ) or (identity.relative_path is not None) != (prepared.manifest.capture == "full"):
         raise IntegrityError("Gemini Batch bytes or capture differ from the seal")
-    prepared.store.verify(identity)
+    prepared.retained_content.verify(identity)
 
 
 def reconstruct_gemini_member(

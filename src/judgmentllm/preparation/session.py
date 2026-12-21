@@ -7,6 +7,8 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryFile
 from typing import TYPE_CHECKING, BinaryIO, Literal
 
 from judgmentllm import decisions_types, gemini_types, vertex_types
@@ -221,6 +223,7 @@ class PreparedRun:
         self._sealed_manifest_sha256 = self.manifest_sha256
         self._context: _VerifiedContext | None = None
         self._handles: dict[str, BinaryIO] = {}
+        self._detached_sources: dict[str, BinaryIO] = {}
         self._by_id = {s.source_id: s for s in manifest.sources}
         self._closed = False
         self._authorized_sources = authorized_sources
@@ -286,6 +289,9 @@ class PreparedRun:
         # fails. The repository must outlive, then close after, all source files.
         with ExitStack() as cleanup:
             cleanup.callback(self.repository.close)
+            for stream in self._detached_sources.values():
+                cleanup.callback(stream.close)
+            self._detached_sources.clear()
             self._close_source_handles()
 
     def __enter__(self) -> PreparedRun:
@@ -298,11 +304,44 @@ class PreparedRun:
         assert source.snapshot is not None
         if self._closed:
             raise PreparationError("prepared run session is closed")
+        if source.source_id in self._detached_sources:
+            return self._detached_sources[source.source_id]
         if source.source_id not in self._handles:
             self._handles[source.source_id] = self.repository.open_retained_artifact(
                 self.manifest.run_id, source.snapshot, max_bytes=source.byte_length
             )
         return self._handles[source.source_id]
+
+    def detach_managed_sources(self) -> None:
+        """Copy already verified retained sources to private bounded-memory streams."""
+        if (
+            not self.repository.managed_authority
+            or self._closed
+            or self._detached_sources
+        ):
+            raise PreparationError(
+                "Verified managed sources are required for detached reads."
+            )
+        with ExitStack() as cleanup:
+            detached: dict[str, BinaryIO] = {}
+            for source in self.manifest.sources:
+                if source.snapshot is None:
+                    continue
+                original = self._managed_source_stream(source)
+                original.seek(0)
+                spool = cleanup.enter_context(
+                    TemporaryFile("w+b", dir=self.repository.root)
+                )
+                copyfileobj(original, spool, length=64 * 1024)
+                if spool.tell() != source.snapshot.byte_length:
+                    raise PreparationError(
+                        "Detached managed source differs from its seal."
+                    )
+                spool.seek(0)
+                detached[source.source_id] = spool
+            self._close_source_handles()
+            self._detached_sources = detached
+            cleanup.pop_all()
 
     def _get(
         self, kind: Literal["response", "pair"], identifier: str

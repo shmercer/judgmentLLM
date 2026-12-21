@@ -425,10 +425,10 @@ def _prepare_batch(
             require_mock_batch(spec)
         root = discover_store(store, spec)
         managed = directory_uses_authority(root)
-        if managed and spec.provider in ("gemini", "vertex"):
+        if managed and spec.provider == "vertex":
             raise LifecycleError(
                 "unsupported_capability",
-                "Managed Gemini and Vertex Batch preparation is unavailable",
+                "Managed Vertex Batch preparation is unavailable",
             )
         identifier = run_id or uuid.uuid4().hex
         if not managed and (root / "registry.sqlite3").exists():
@@ -1218,7 +1218,7 @@ def _sealed_gemini_manifest(
     return manifest
 
 
-async def _control_managed_openai_study(
+async def _control_managed_batch(
     action: str,
     identifier: str,
     root: Path,
@@ -1228,45 +1228,88 @@ async def _control_managed_openai_study(
     spec: RunSpecification | None,
     keyring: bool,
     other_scope: bool,
+    limits: BatchSubmitLimitsV1 | None,
     fault: Fault | None,
 ) -> BatchRunStatusV1:
     if (
-        seal is None
-        or other_scope
-        or action not in ("submit", "poll", "collect", "resume")
+        other_scope
+        or (seal is not None and (limits is not None or action == "wait"))
+        or action not in ("submit", "poll", "collect", "resume", "wait")
     ):
         raise LifecycleError(
             "unsupported_capability",
             "Managed remote Batch controls require the qualified provider controller",
         )
+    from judgmentllm.execution._managed_openai_ordinary import (
+        run_managed_openai_ordinary,
+    )
     from judgmentllm.execution._managed_openai_study import (
         run_managed_openai_study,
     )
 
     with _errors(identifier, root):
         interrupted = False
+        receipt = None
         try:
-            await run_managed_openai_study(
-                root,
-                identifier,
-                seal,
-                budget,
-                spec=spec,
-                submitting=action == "submit",
-                keyring=keyring,
-                poll=action == "poll",
-                collect=action in ("collect", "resume"),
-                fault=fault,
-            )
+            if seal is None:
+                with status_repository(root) as repository:
+                    provider = repository.get_run(identifier).provider
+                if provider == "anthropic" and limits is None:
+                    from judgmentllm.execution._managed_anthropic_ordinary import (
+                        run_managed_anthropic_ordinary,
+                    )
+
+                    receipt = await run_managed_anthropic_ordinary(
+                        action,
+                        root,
+                        identifier,
+                        budget,
+                        spec=spec,
+                        fault=fault,
+                    )
+                else:
+                    receipt = await run_managed_openai_ordinary(
+                        action,
+                        root,
+                        identifier,
+                        budget,
+                        spec=spec,
+                        limits=limits,
+                        fault=fault,
+                    )
+            else:
+                await run_managed_openai_study(
+                    root,
+                    identifier,
+                    seal,
+                    budget,
+                    spec=spec,
+                    submitting=action == "submit",
+                    keyring=keyring,
+                    poll=action == "poll",
+                    collect=action in ("collect", "resume"),
+                    fault=fault,
+                )
         except (BudgetExhausted, OSError, BatchEvidenceWithheld):
             interrupted = True
         status = _batch_status(identifier, root)
+        scheduled = budget.scheduled
+        if scheduled is not None:
+            scheduled.pending |= bool(
+                status.batch.unresolved_operations
+                or status.batch.accepted_jobs
+                and status.batch.recovery_required
+            )
+            scheduled.local_progress |= budget.result_rows > 0
+            scheduled.interrupted |= interrupted
+        if action == "submit" and receipt is not None:
+            status = status.model_copy(update={"create_receipt": receipt})
         if status.outcome == "ok" and (
             interrupted
             or status.batch.unresolved_operations
             or action == "submit"
             and status.batch.accepted_jobs < status.batch.jobs
-            or action in ("collect", "resume")
+            or action in ("collect", "resume", "wait")
             and status.batch.recovery_required
         ):
             return status.model_copy(update={"outcome": "partial"})
@@ -1496,7 +1539,7 @@ async def _control(
             scheduled,
         )
         if directory_uses_authority(selected_store):
-            return await _control_managed_openai_study(
+            return await _control_managed_batch(
                 action,
                 str(run_id),
                 selected_store,
@@ -1505,6 +1548,7 @@ async def _control(
                 spec=spec,
                 keyring=openai_keyring_seal is not None,
                 fault=_fault,
+                limits=submit_limits,
                 other_scope=bool(
                     original_only
                     or publish_settled_cut
@@ -1518,7 +1562,6 @@ async def _control(
                             gemini_vertex_seal,
                             anthropic_study_seal,
                             expected_create_proof_sha256,
-                            submit_limits,
                         )
                     )
                 ),

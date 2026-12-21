@@ -608,17 +608,21 @@ def prepare_run(
                 "openai": OpenAIBatchAdapter,
                 "anthropic": AnthropicBatchAdapter,
             }.get(spec.provider)
-            if (
-                supported is None
-                or not isinstance(_batch_adapter, supported)
-                or spec.execution.mode != "batch_native"
-                or _gemini_execution
+            managed_developer = spec.provider == "gemini" and _batch_adapter is None
+            if spec.execution.mode != "batch_native" or (
+                not managed_developer
+                and (
+                    supported is None
+                    or not isinstance(_batch_adapter, supported)
+                    or _gemini_execution
+                )
             ):
                 raise PreparationError(
                     "Managed Batch preparation requires its supported Batch adapter."
                 )
-            capabilities = _batch_adapter.capabilities(spec)
-            _batch_adapter.validate(spec)
+            if _batch_adapter is not None:
+                capabilities = _batch_adapter.capabilities(spec)
+                _batch_adapter.validate(spec)
         gemini_batch = None
         if _gemini_execution or (
             spec.provider == "gemini" and spec.execution.mode == "batch_native"
@@ -776,7 +780,17 @@ def prepare_run(
 
                 with authority_repository(store) as catalog:
                     _require_new_run(catalog, run_id)
-                    catalog.create_run(record)
+                    if isinstance(gemini_batch, GeminiBatchExecutionContextV1):
+                        catalog.create_run(record, _gemini_batch_execution=gemini_batch)
+                    elif gemini_batch is None:
+                        catalog.create_run(record)
+                    else:
+                        with catalog.transaction():
+                            catalog.create_run(record)
+                            catalog.connection.execute(
+                                "INSERT INTO batch_runs VALUES (?,?)",
+                                (run_id, canonical_bytes(gemini_batch).decode()),
+                            )
                 executor = _managed_scope.enter_context(managed_executor(store, run_id))
                 repository = _managed_scope.enter_context(executor.repository())
                 token = executor.owner.token
@@ -1041,7 +1055,7 @@ def prepare_run(
                 )
                 prepared.verify_compatibility(capabilities=profile)
                 prepared.verify_transport_index()
-            if repository.managed_authority:
+            if repository.managed_authority and prepared is None:
                 prepared = PreparedRun(
                     repository,
                     manifest,

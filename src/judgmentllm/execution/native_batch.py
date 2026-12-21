@@ -1971,8 +1971,11 @@ async def invoke_managed_batch_operation(
     bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
     fault: Fault | None = None,
     dispatch: ManagedBatchDispatchV1 | None = None,
+    bind_receipt: Callable[[AuthorityRepository, BatchOperationReceiptV1], None]
+    | None = None,
 ) -> BatchOperationReceiptV1 | None:
     """Forward a route-admitted operation using its checked, one-use authority."""
+    from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
     from judgmentllm.providers.batch_mock import MockBatchAdapter
     from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
@@ -1980,8 +1983,13 @@ async def invoke_managed_batch_operation(
         isinstance(adapter, MockBatchAdapter)
         or isinstance(adapter, OpenAIBatchAdapter)
         and dispatch is not None
-        and dispatch.action == "submit"
+        and dispatch.action in ("submit", "advance")
         and intent.kind in ("upload", "create")
+        or isinstance(adapter, AnthropicBatchAdapter)
+        and dispatch is not None
+        and dispatch.action in ("submit", "advance")
+        and intent.kind == "create"
+        and isinstance(payload, BatchCreateBody)
     ):
         raise LifecycleError(
             "unsupported_capability",
@@ -2012,7 +2020,9 @@ async def invoke_managed_batch_operation(
         if fault is not None:
             fault("after_batch_forward", intent.instance_id)
         receipt = adapter.decode_receipt(raw, intent)
-        commit_managed_operation_receipt(executor, adapter, intent, receipt)
+        commit_managed_operation_receipt(
+            executor, adapter, intent, receipt, bind=bind_receipt
+        )
         return receipt
 
     try:
@@ -2026,6 +2036,8 @@ def commit_managed_operation_receipt(
     adapter: BatchAdapter,
     intent: BatchOperationIntentV1,
     receipt: BatchOperationReceiptV1,
+    *,
+    bind: Callable[[AuthorityRepository, BatchOperationReceiptV1], None] | None = None,
 ) -> bool:
     """Bind a terminal Batch receipt and its projection in one reserved commit."""
     if intent.run_id != executor.run_id or adapter.identity != intent.service_id:
@@ -2073,6 +2085,9 @@ def commit_managed_operation_receipt(
                 receipt,
                 reference=BatchSession.receipt_reference(intent.instance_id),
             )
+            if bind is not None:
+                register(repository, run_id, artifact)
+                bind(repository, receipt)
             project_operation_receipt(
                 repository, intent, receipt, artifact, owner_token=executor.owner.token
             )

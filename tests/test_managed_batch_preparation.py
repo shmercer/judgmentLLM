@@ -32,10 +32,47 @@ from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
+    ExecutableRunManifestV16,
 )
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from scripts.anthropic_batch_fixture import write_case
+from scripts.gemini_batch_fixture import write_case as gemini_case
+
+
+@pytest.mark.parametrize("capture", ["full", "minimal"])
+def test_managed_gemini_developer_preparation_reuses_its_exact_seal(
+    private_directory: Path, capture: str
+) -> None:
+    config = gemini_case(private_directory / "inputs", capture=capture)
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    historical = prepare_batch(
+        config,
+        store=private_directory / "historical",
+        run_id="gemini",
+        enable_remote=True,
+    )
+    managed = prepare_batch(
+        config, store=catalog.root, run_id="gemini", enable_remote=True
+    )
+    assert managed.source_manifest_sha256 == historical.source_manifest_sha256
+    assert managed.source_manifest_sha256 is not None
+    with authority_repository(catalog, read_only=True) as repository:
+        manifest = ExecutableRunManifestV16.model_validate_json(
+            repository.read_retained_artifact(
+                "gemini", repository.get_manifest("gemini").artifact
+            )
+        )
+        ((shard, members),) = tuple(iter_verified_batch_shards(repository, manifest))
+        assert len(members) == shard.member_count == 2
+        assert (shard.input.relative_path is not None) == (capture == "full")
+    with pytest.raises(LifecycleError, match="qualified provider controller"):
+        submit_batch(
+            "gemini",
+            store=catalog.root,
+            gemini_developer_seal=managed.source_manifest_sha256,
+        )
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
@@ -59,8 +96,11 @@ def test_public_managed_batch_preparation_and_local_stop(
         and prepared.artifacts["manifest"] is None
     )
     assert get_batch_status(run_id, store=catalog.root) == prepared
-    with pytest.raises(LifecycleError, match="qualified provider controller"):
-        submit_batch(run_id, store=catalog.root)
+    with pytest.raises(
+        LifecycleError,
+        match="original Responses scope|native Responses settings|original direct scope",
+    ):
+        submit_batch(run_id, store=catalog.root, spec=spec)
     stopped = stop_batch(run_id, store=catalog.root)
     assert stopped.run_status == "cancelled"
     assert stopped.source_manifest_sha256 == prepared.source_manifest_sha256

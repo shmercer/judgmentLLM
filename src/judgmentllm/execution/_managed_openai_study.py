@@ -11,14 +11,12 @@ from typing import TYPE_CHECKING
 from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
-    OpenAIBatchReadyV1,
-    OpenAIBatchRole,
-    OpenAIBatchStatusV1,
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution._managed_openai_sources import (
     StudyMember,
-    collect_openai_study_sources,
+    collect_openai_sources,
+    poll_accepted_openai_job,
 )
 from judgmentllm.execution._openai_batch_admission import (
     SENDER,
@@ -35,22 +33,15 @@ from judgmentllm.execution.native_batch import (
     commit_managed_operation_receipt,
     invoke_managed_batch_operation,
 )
-from judgmentllm.execution.openai_batch import (
-    merge_terminal,
-    project_openai_status,
-    source_id,
-    verify_ready_role,
-)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.openai_batch_transport import PreparedOpenAIBatchRequest, require_sdk
 from judgmentllm.persistence.artifacts import ArtifactStore
-from judgmentllm.persistence.authority import ManagedCatalog, ReservedEvidence
+from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_batch import (
     ManagedBatchDispatchV1,
     read_batch_dispatch,
 )
 from judgmentllm.persistence.authority_execution import (
-    ManagedExecutor,
     managed_executor,
 )
 from judgmentllm.persistence.hashing import (
@@ -62,8 +53,6 @@ from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import (
     fact,
     latest,
-    put,
-    read_registered_metadata,
 )
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
@@ -337,11 +326,11 @@ async def run_managed_openai_study(
                 if intent.kind == "create":
                     result = receipt
                     if (poll or collect) and receipt.outcome == "accepted":
-                        status = await _poll_accepted_job(
+                        status = await poll_accepted_openai_job(
                             owner, adapter, budget, intent, receipt
                         )
                         if collect:
-                            await collect_openai_study_sources(
+                            await collect_openai_sources(
                                 owner,
                                 adapter,
                                 budget,
@@ -355,109 +344,3 @@ async def run_managed_openai_study(
             return result
         finally:
             await budget.close_reader(adapter)
-
-
-async def _poll_accepted_job(
-    owner: ManagedExecutor,
-    adapter: OpenAIBatchAdapter,
-    budget: InvocationBudget,
-    intent: BatchOperationIntentV1,
-    receipt: BatchOperationReceiptV1,
-) -> OpenAIBatchStatusV1:
-    run_id, job_id = owner.run_id, intent.instance_id
-    status = await budget.call(
-        partial(adapter.status, job_id, receipt.remote_id, intent=intent)
-    )
-    if (
-        status.submission_id != job_id
-        or status.remote_id != receipt.remote_id
-        or status.input_file_id != intent.remote_id
-        or status.endpoint != "/v1/responses"
-    ):
-        raise IntegrityError(
-            "Managed OpenAI Batch status differs from its accepted job."
-        )
-    with owner.repository() as repository:
-        submission = repository.get_submission(run_id, job_id)
-        if (submission.certainty, submission.batch_uid, submission.remote_id) != (
-            "accepted",
-            intent.shard_id,
-            receipt.remote_id,
-        ):
-            raise IntegrityError(
-                "Managed OpenAI Batch status lacks its accepted projection."
-            )
-        previous = latest(
-            repository,
-            run_id,
-            "status",
-            job_id,
-            OpenAIBatchStatusV1,
-            require_retained=True,
-        )
-        first_terminal = previous is None or previous.state == "running"
-        if not first_terminal:
-            assert previous is not None
-            merged = merge_terminal(previous, status)
-            if merged is None:
-                raise IntegrityError(
-                    "Managed OpenAI Batch changed its terminal job or file binding."
-                )
-            status = merged
-        if status == previous:
-            return status
-
-        def projected_role(
-            shard_id: str, current: OpenAIBatchStatusV1, role: OpenAIBatchRole
-        ) -> tuple[OpenAIBatchReadyV1, OpenAIBatchStatusV1] | None:
-            source = source_id(intent.manifest_sha256, shard_id, job_id, role)
-            ready = latest(
-                repository,
-                run_id,
-                "cursor",
-                "openai-ready:" + source,
-                OpenAIBatchReadyV1,
-                require_retained=True,
-            )
-            if ready is None:
-                return None
-            raw = read_registered_metadata(repository, run_id, ready.status_sha256)
-            pinned = OpenAIBatchStatusV1.model_validate_json(raw)
-            if canonical_bytes(pinned) != raw:
-                raise IntegrityError(
-                    "Managed OpenAI Batch retained a noncanonical terminal status."
-                )
-            verify_ready_role(
-                ready, pinned, current, run_id, intent.manifest_sha256, shard_id, role
-            )
-            return ready, pinned
-
-        def project() -> None:
-            if first_terminal and status.state != "running":
-                put(
-                    repository,
-                    run_id,
-                    status,
-                    reference=f"batch/openai-status/{job_id}.json",
-                )
-            project_openai_status(
-                repository,
-                run_id,
-                owner.owner.token,
-                intent.manifest_sha256,
-                intent.shard_id,
-                status,
-                projected_role,
-            )
-
-        repository.record_reserved_fact(
-            ReservedEvidence(
-                run_id,
-                job_id,
-                semantic_digest("managed-openai-batch-status-v1", status),
-                64 * 1024,
-            ),
-            owner.owner.token,
-            project,
-        )
-    return status

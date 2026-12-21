@@ -111,6 +111,7 @@ from judgmentllm.persistence.native_batch import (
     latest,
     put,
     read_reference,
+    read_registered_metadata,
     register,
     require_storage,
     restore_stops,
@@ -211,6 +212,21 @@ def _read_screened_reference(
     screen: Callable[[bytes], None],
 ) -> _Receipt | None:
     """Screen the exact named receipt bytes before hashing or decoding them."""
+    if repository.managed_authority:
+        try:
+            raw = repository.receipt_store(run_id).read_reference(
+                reference, max_bytes=BATCH_METADATA_MAX_BYTES
+            )
+        except FileNotFoundError:
+            return None
+        screen(raw)
+        value = model.model_validate_json(raw)
+        if (
+            canonical_bytes(value) != raw
+            or read_registered_metadata(repository, run_id, bytes_digest(raw)) != raw
+        ):
+            raise IntegrityError("Anthropic Batch managed receipt encoding conflicts")
+        return value
     store = ArtifactStore(
         repository.run_directory(run_id), create=False, bounded_reads=True
     )
@@ -1968,6 +1984,11 @@ def _registered_evidence(
         artifact = repository.get_registered_artifact(run_id, bytes_digest(raw))
     except NotFoundError:
         return False
+    if repository.managed_authority:
+        return (
+            repository.read_retained_artifact(run_id, artifact, max_bytes=len(raw))
+            == raw
+        )
     store = ArtifactStore(
         repository.run_directory(run_id), create=False, bounded_reads=True
     )
