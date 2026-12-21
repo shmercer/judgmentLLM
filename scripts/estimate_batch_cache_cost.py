@@ -119,18 +119,22 @@ def main() -> None:
                 runs.add(identity[0])
                 source = row["usage_source"]
                 amount = None
-                if not source or source == "NA":
-                    status = "unavailable_usage"
-                elif source != _SOURCE[scope] or (
-                    row["usage_provider"],
-                    row["usage_endpoint"],
-                    row["requested_model"],
-                ) != (*scope, args.model):
-                    raise ValueError(
-                        "Attempt usage does not match the reviewed price scope."
+                status = "unavailable_usage"
+                if source and source != "NA":
+                    evidence_scope = (
+                        row["usage_provider"],
+                        row["usage_endpoint"],
+                        row["requested_model"],
                     )
-                else:
-                    amount, status = _estimate(row, scope, rates)
+                    if source not in ("unknown", _SOURCE[scope]) or evidence_scope != (
+                        *scope,
+                        args.model,
+                    ):
+                        raise ValueError(
+                            "Attempt usage does not match the reviewed price scope."
+                        )
+                    if source != "unknown":
+                        amount, status = _estimate(row, scope, rates)
                 priced.append(
                     dict(
                         run_id=identity[0],
