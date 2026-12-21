@@ -79,8 +79,19 @@ jobs:
             printf 'directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
             exit 0
           done
-          echo "Managed tests require private scratch on writable ext4 with barriers." >&2
-          exit 1
+          stage="$(mktemp -d "$RUNNER_TEMP/jllm-managed-ci.XXXXXXXX")"
+          image="$stage/fixture.ext4"
+          scratch="$stage/scratch"
+          # A sparse filesystem for synthetic coverage fixtures on this disposable runner.
+          truncate -s 16G "$image"
+          mkfs.ext4 -q -F -m 0 "$image"
+          mkdir "$scratch"
+          sudo -n mount -t ext4 -o loop,nodev,nosuid,barrier=1 "$image" "$scratch"
+          printf 'mounted-directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
+          sudo -n chown "$(id -u):$(id -g)" "$scratch"
+          chmod 700 "$scratch"
+          findmnt -n -o TARGET,FSTYPE,OPTIONS -T "$scratch"
+          printf 'directory=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
       - run: uv run --offline --no-sync python ci/verify.py serial --coverage-file "$RUNNER_TEMP/coverage-serial.data"
       - name: Measure managed branch coverage on the qualified Linux runtime
         env:
@@ -104,6 +115,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: true
+      - name: Release the managed fixture filesystem
+        if: ${{ always() && steps.managed-scratch.outputs.mounted-directory != '' }}
+        env:
+          MOUNTED_SCRATCH: ${{ steps.managed-scratch.outputs.mounted-directory }}
+        run: sudo -n umount "$MOUNTED_SCRATCH"
 
   standard:
     name: Standard verification
