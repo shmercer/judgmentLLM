@@ -21,6 +21,8 @@ from judgmentllm.native_batch import (
     collect_batch,
     export_batch_crosswalk,
     export_batch_provenance,
+    export_batch_rubric_schedule,
+    export_batch_terminal_outcomes,
     get_batch_crosswalk,
     inspect_openai_batch_retry,
     prepare_batch,
@@ -30,7 +32,11 @@ from judgmentllm.native_batch import (
 )
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_repository import authority_repository
-from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.planning import stable_id
 
 
@@ -221,6 +227,24 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         )
         assert named.audit is not None and named.audit.cut == audit.manifest.cut
         assert named.row_count == 3
+    if not comparative:
+        audit = export_batch_provenance("ordinary", store=catalog.root)
+        pinned = {
+            "store": catalog.root,
+            "bundle_id": audit.manifest.bundle_id,
+            "source_manifest_sha256": audit.manifest.cut.source_manifest_sha256,
+            "audit_manifest_sha256": bytes_digest(canonical_bytes(audit.manifest)),
+        }
+        output = root / "verified-schedule"
+        output.mkdir()
+        projected = export_batch_rubric_schedule(
+            "ordinary", destination=output, **pinned
+        )
+        assert projected.row_count == 3
+        outcomes = export_batch_terminal_outcomes(
+            "ordinary", destination=output, **pinned
+        )
+        assert outcomes.row_count == expire
     if expire:
         report = export_batch_provenance("ordinary", store=catalog.root)
         inspected = inspect_openai_batch_retry(

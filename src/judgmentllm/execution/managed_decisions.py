@@ -401,7 +401,11 @@ async def execute_managed_decisions(
                         )
                         if response is not None:
                             retain_decisions_response(
-                                executor, execution_spec, work, response
+                                executor,
+                                execution_spec,
+                                work,
+                                response,
+                                synthetic_adapter=adapter,
                             )
                 except BulkQuotaDeferred as deferred:
                     assert bulk is not None and changed is not None
@@ -480,7 +484,7 @@ async def execute_managed_decisions(
                         execution_spec,
                         work,
                         response,
-                        synthetic_adapter=adapter,
+                        synthetic_adapter=original_service,
                     )
 
             await process_pages(_MOCK_OUTSTANDING, reconcile)

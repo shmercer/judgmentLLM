@@ -124,8 +124,9 @@ def test_managed_preparation_identity_and_seal_through_public_commands(
         assert tuple(repository.iter_submissions(run_id)) == ()
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
 def test_public_bound_managed_synthetic_recovers_acknowledged_work(
-    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool
 ) -> None:
     from test_decisions_lifecycle import native_spec
 
@@ -156,23 +157,24 @@ def test_public_bound_managed_synthetic_recovers_acknowledged_work(
     assert prepared.exit_code == 0, prepared.output
     seal = json.loads(prepared.stdout)["data"]["preparation"]["source_manifest_sha256"]
     command = ["runs", "start", *args, "--preparation-seal", seal]
-    with monkeypatch.context() as interrupted:
+    if interrupt:
+        with monkeypatch.context() as interrupted:
 
-        def lose_admission(*_args: object, **_kwargs: object) -> None:
-            raise AuthorityNotReady("Interrupted after the checked acknowledgment")
+            def lose_admission(*_args: object, **_kwargs: object) -> None:
+                raise AuthorityNotReady("Interrupted after the checked acknowledgment")
 
-        interrupted.setattr(
-            managed_decisions, "retain_decisions_response", lose_admission
-        )
-        stopped = runner.invoke(app, command)
-        assert stopped.exit_code != 0, stopped.output
-    with authority_repository(catalog, read_only=True) as repository:
-        assert repository.connection.execute("SELECT state FROM attempts").fetchone()[
-            0
-        ] in {"acknowledged", "response_saved"}
-        assert repository.connection.execute(
-            "SELECT state FROM submissions"
-        ).fetchone()[0] in {"acknowledged", "resolved"}
+            interrupted.setattr(
+                managed_decisions, "retain_decisions_response", lose_admission
+            )
+            stopped = runner.invoke(app, command)
+            assert stopped.exit_code != 0, stopped.output
+        with authority_repository(catalog, read_only=True) as repository:
+            assert repository.connection.execute(
+                "SELECT state FROM attempts"
+            ).fetchone()[0] in {"acknowledged", "response_saved"}
+            assert repository.connection.execute(
+                "SELECT state FROM submissions"
+            ).fetchone()[0] in {"acknowledged", "resolved"}
     for _ in range(2):
         completed = runner.invoke(app, command)
         assert completed.exit_code == 0, completed.output

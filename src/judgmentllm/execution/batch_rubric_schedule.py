@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field
 
+from judgmentllm._lifecycle_store import status_repository
 from judgmentllm.anthropic_batch_transport import HAIKU_SENDER, SONNET_SENDER
 from judgmentllm.batch_models import AnthropicBatchCreateIdentityV1, BatchMemberV1
 from judgmentllm.execution.batch_crosswalk import BatchCrosswalkAuditV1
@@ -32,11 +33,14 @@ from judgmentllm.execution.batch_exports import (
     verify_audit_results,
 )
 from judgmentllm.execution.batch_settled import require_create_at_cut
+from judgmentllm.execution.managed_batch_exports import inspect_managed_batch_audit
 from judgmentllm.gemini_batch_models import CONFIGURED_DEVELOPER_ROUTE
 from judgmentllm.gemini_batch_transport import GEMINI_BATCH_NATIVE_MODELS
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID, StrictModel
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import directory_uses_authority
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -50,7 +54,7 @@ from judgmentllm.persistence.models import (
     NotFoundError,
 )
 from judgmentllm.persistence.native_batch import read_registered_metadata
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import (
     _load_manifest,  # pyright: ignore[reportPrivateUsage]
@@ -418,7 +422,7 @@ def _anthropic_members(
 
 
 def _planned_rows(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     manifest: ExecutableRunManifestV13
     | ExecutableRunManifestV14
     | ExecutableRunManifestV16
@@ -519,7 +523,7 @@ def _planned_rows(
 
 
 def _verify_result_links(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     directory: Path,
     audit: BatchAuditReportV2 | BatchAuditReportV3,
 ) -> None:
@@ -770,6 +774,132 @@ def _study_gemini_rubric_cut(
     return kind, "settled" if settled else "partial"
 
 
+def _write_managed_rubric_schedule(
+    run_id: str,
+    root: Path,
+    *,
+    destination: Path,
+    source_manifest_sha256: str,
+    bundle_id: str,
+    audit_manifest_sha256: str,
+    require_settled: bool,
+    include_retries: bool,
+) -> BatchRubricScheduleV2:
+    output = ArtifactStore(destination, create=False, bounded_reads=True)
+    if output.root != destination:
+        raise IntegrityError("rubric schedule destination changed during inspection")
+    with ExitStack() as staging:
+        with status_repository(root) as repository:
+            if not isinstance(repository, AuthorityRepository):
+                raise IntegrityError("rubric schedule lacks a checked managed reader")
+            directory = repository.run_directory(run_id)
+            require_canonical_rubric_run_directory(root, directory)
+            manifest = _load_manifest(repository, run_id, unsealed=False)
+            if (
+                not isinstance(
+                    manifest,
+                    ExecutableRunManifestV13
+                    | ExecutableRunManifestV14
+                    | ExecutableRunManifestV20,
+                )
+                or manifest.task_kind != "rubric"
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Managed rubric schedule requires an ordinary native Batch run",
+                )
+            original = ArtifactStore(directory, create=False, bounded_reads=True)
+            audit = inspect_managed_batch_audit(
+                repository, original, manifest, bundle_id
+            )
+            if not isinstance(
+                audit, BatchAuditReportV2 | BatchAuditReportV3 | BatchAuditReportV5
+            ):
+                raise IntegrityError("Managed rubric schedule lacks its provider audit")
+            cut = audit.manifest.cut
+            if (
+                cut.source_manifest_sha256 != source_manifest_sha256
+                or bytes_digest(canonical_bytes(audit.manifest))
+                != audit_manifest_sha256
+            ):
+                raise IntegrityError(
+                    "Managed rubric schedule differs from its pinned audit"
+                )
+            files = {file.name: file for file in audit.manifest.files}
+            jobs, member_file = files["jobs.jsonl"], files["members.jsonl"]
+            if (
+                jobs.rows < manifest.batch_shard_count
+                or member_file.rows < manifest.batch_member_count
+            ):
+                raise IntegrityError("Managed rubric audit lacks original membership")
+            kind: Literal["original", "combined"] = (
+                "combined" if jobs.rows > manifest.batch_shard_count else "original"
+            )
+            if include_retries != (kind == "combined"):
+                raise LifecycleError(
+                    "validation",
+                    "Managed rubric audit differs from the requested retry scope",
+                )
+            model = (
+                AnthropicBatchMemberProvenanceV1
+                if isinstance(manifest, ExecutableRunManifestV14)
+                else BatchMemberProvenanceV1
+            )
+            settled = cut.member_receipt_count == member_file.rows
+            with closing(audit_records(directory, member_file, model)) as links:
+                for link in links:
+                    settled &= (
+                        link.evidence is not None
+                        and link.evidence.disposition != "withheld"
+                    )
+            if require_settled and not settled:
+                raise IntegrityError("Managed rubric Batch audit is not settled")
+            if isinstance(audit, BatchAuditReportV2 | BatchAuditReportV3):
+                _verify_result_links(repository, directory, audit)
+            members = (
+                member
+                for _, group in iter_verified_batch_shards(
+                    repository,
+                    manifest,
+                    through=manifest.batch_shard_count - 1,
+                    bounded_reads=True,
+                )
+                for member in group
+            )
+            with closing(_planned_rows(repository, manifest, members)) as rows:
+                staged = staging.enter_context(
+                    output.staged_stream(
+                        (canonical_bytes(row) + b"\n" for row in rows),
+                        "application/x-ndjson",
+                    )
+                )
+        identity = staged.identity
+        assert identity.relative_path is not None
+        report = BatchRubricScheduleV2(
+            run_id=run_id,
+            requested_model=manifest.batch_context.model,
+            row_count=len(manifest.traits)
+            * next(
+                source.record_count
+                for source in manifest.sources
+                if source.role == "response"
+            ),
+            file=identity,
+            audit=BatchCrosswalkAuditV1(
+                bundle_id=bundle_id, manifest_sha256=audit_manifest_sha256, cut=cut
+            ),
+            artifacts={
+                "rubric_schedule": str(output.root / identity.relative_path),
+                "audit_manifest": audit.manifest_path,
+            },
+            audit_manifest=audit.manifest,
+            cut_kind=kind,
+            disposition="settled" if settled else "partial",
+        )
+        staged.publish()
+        return report
+
+
 def write_batch_rubric_schedule(
     run_id: str,
     root: Path,
@@ -783,6 +913,22 @@ def write_batch_rubric_schedule(
     create_receipt_sha256: str | None = None,
     include_retries: bool = False,
 ) -> BatchRubricScheduleV1 | BatchRubricScheduleV2:
+    if directory_uses_authority(root):
+        if create_receipt_sha256 is not None:
+            raise LifecycleError(
+                "validation", "Managed rubric schedules use the original named audit"
+            )
+        return _write_managed_rubric_schedule(
+            run_id,
+            root,
+            destination=destination,
+            source_manifest_sha256=source_manifest_sha256,
+            bundle_id=bundle_id,
+            audit_manifest_sha256=audit_manifest_sha256,
+            require_settled=require_settled,
+            include_retries=include_retries,
+        )
+
     from judgmentllm.execution._openai_batch_admission import (
         _direct_manifest_scope,  # pyright: ignore[reportPrivateUsage]
         _has_direct_sender,  # pyright: ignore[reportPrivateUsage]
