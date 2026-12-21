@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Coroutine
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
@@ -138,6 +139,16 @@ _UNTOUCHED = (
     "AND r.scheduling_ordinal>? ORDER BY r.scheduling_ordinal LIMIT ?"
 )
 
+_MOCK_OUTSTANDING = (
+    "SELECT a.attempt_id, r.scheduling_ordinal FROM attempts a "
+    "JOIN requests r ON r.run_id=a.run_id AND r.request_uid=a.request_uid "
+    "JOIN submissions s ON s.run_id=a.run_id AND s.attempt_id=a.attempt_id "
+    "WHERE a.run_id=? AND a.attempt_number=1 "
+    "AND s.state IN ('submitting','uncertain','acknowledged','resolved') "
+    "AND a.state IN ('submitting','uncertain','acknowledged','response_saved') "
+    "AND r.scheduling_ordinal>? ORDER BY r.scheduling_ordinal LIMIT ?"
+)
+
 _FREE_SPACE_FLOOR = 64 * 1024**2
 
 _RECEIPTS = {
@@ -156,7 +167,7 @@ def settle_managed_decisions(
     expected_manifest_sha256: str | None,
     preparation_seal: str | None,
     start_prepared: bool,
-) -> tuple[ExecutableRunManifestV9, RunRecord] | None:
+) -> tuple[ExecutableRunManifestV8, RunRecord] | None:
     """Finish admitted work locally or identify original live work waiting to start."""
     with (
         managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as executor,
@@ -214,11 +225,15 @@ def settle_managed_decisions(
             or summary.unresolved_submissions
             or summary.tasks != manifest.logical_task_count
         ):
-            if (
-                isinstance(manifest, ExecutableRunManifestV9)
-                and repository.connection.execute(
-                    _UNTOUCHED, (run_id, -1, 1)
+            outstanding_mock = type(manifest) is ExecutableRunManifestV8 and (
+                repository.connection.execute(
+                    _MOCK_OUTSTANDING, (run_id, -1, 1)
                 ).fetchone()
+                is not None
+            )
+            if (
+                outstanding_mock
+                or repository.connection.execute(_UNTOUCHED, (run_id, -1, 1)).fetchone()
                 is not None
             ):
                 if run.state == "submitted" and not start_prepared:
@@ -271,9 +286,9 @@ async def execute_managed_decisions(
     spec: RunSpecification | None,
 ) -> None:
     """Schedule only original never-dispatched live attempts under checked ownership."""
-    if not isinstance(adapter, _LiveDecisions):
+    if not isinstance(adapter, _LiveDecisions | MockDecisionsAdapter):
         raise IntegrityError(
-            "Managed live scheduling requires a production Decisions route."
+            "Managed live scheduling requires a qualified Decisions route."
         )
     with (
         managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as executor,
@@ -300,13 +315,17 @@ async def execute_managed_decisions(
             if (
                 not isinstance(prepared, DecisionsPreparedRun)
                 or not isinstance(prepared.spec, RunSpecV4)
-                or not isinstance(prepared.manifest, ExecutableRunManifestV9)
+                or not isinstance(prepared.manifest, ExecutableRunManifestV8)
             ):
                 raise IntegrityError(
                     "Managed Decisions execution differs from its sealed route."
                 )
             execution_spec = prepared.spec
-            context = prepared.manifest.production_context
+            context = (
+                prepared.manifest.production_context
+                if isinstance(prepared.manifest, ExecutableRunManifestV9)
+                else None
+            )
             if isinstance(context, OpenAIDecisionsContextV1) and isinstance(
                 adapter, OpenAIDecisionsAdapter
             ):
@@ -319,7 +338,12 @@ async def execute_managed_decisions(
                 adapter, GeminiDecisionsAdapter
             ):
                 adapter.transport_context = context
-            else:
+            elif not (
+                type(prepared.manifest) is ExecutableRunManifestV8
+                and isinstance(adapter, MockDecisionsAdapter)
+                and adapter.transport_context.service_identity
+                == prepared.manifest.service_identity
+            ):
                 raise IntegrityError(
                     "Managed Decisions adapter differs from its sealed route."
                 )
@@ -327,7 +351,8 @@ async def execute_managed_decisions(
                 repository.root, run.created_at
             )
             adapter.validate(execution_spec)
-            adapter.validate_credentials()
+            if isinstance(adapter, _LiveDecisions):
+                adapter.validate_credentials()
             bulk = None
             if execution_spec.execution.mode == "bulk_live":
                 prior_debits = False
@@ -370,6 +395,14 @@ async def execute_managed_decisions(
                         preparation_seal=expected_seal,
                         bulk=bulk,
                     )
+                    if isinstance(adapter, MockDecisionsAdapter):
+                        response = await recover_managed_decisions_response(
+                            executor, adapter, work
+                        )
+                        if response is not None:
+                            retain_decisions_response(
+                                executor, execution_spec, work, response
+                            )
                 except BulkQuotaDeferred as deferred:
                     assert bulk is not None and changed is not None
                     await bulk.wait(deferred.wait, changed)
@@ -383,38 +416,75 @@ async def execute_managed_decisions(
                 else:
                     return
 
-        after = -1
-        while True:
-            with (
-                executor.repository(read_only=True) as repository,
-                prepared.use_managed_repository(repository),
-            ):
-                rows = repository.connection.execute(
-                    _UNTOUCHED, (run_id, after, execution_spec.execution.concurrency)
-                ).fetchall()
-                if not rows:
-                    break
-                work_page: list[ExecutionWork] = []
-                for row in rows:
-                    attempt = repository.get_attempt(run_id, row["attempt_id"])
-                    physical = physical_identity(
-                        run_id, attempt.request_uid, attempt.attempt_id
-                    )
-                    dependency = prepared.dependency_for_request(attempt.request_uid)
-                    wire = prepared.prepare_transport_attempt(dependency, physical)
-                    work_page.append(
-                        ExecutionWork(
-                            dependency,
-                            wire,
-                            attempt.attempt_id,
-                            physical.submission_id,
-                            physical.correlation_id,
+        async def process_pages(
+            query: str,
+            action: Callable[[ExecutionWork], Coroutine[object, object, None]],
+        ) -> None:
+            after = -1
+            while True:
+                with (
+                    executor.repository(read_only=True) as repository,
+                    prepared.use_managed_repository(repository),
+                ):
+                    rows = repository.connection.execute(
+                        query, (run_id, after, execution_spec.execution.concurrency)
+                    ).fetchall()
+                    if not rows:
+                        break
+                    work_page: list[ExecutionWork] = []
+                    for row in rows:
+                        attempt = repository.get_attempt(run_id, row["attempt_id"])
+                        physical = physical_identity(
+                            run_id, attempt.request_uid, attempt.attempt_id
                         )
+                        dependency = prepared.dependency_for_request(
+                            attempt.request_uid
+                        )
+                        wire = prepared.prepare_transport_attempt(dependency, physical)
+                        work_page.append(
+                            ExecutionWork(
+                                dependency,
+                                wire,
+                                attempt.attempt_id,
+                                physical.submission_id,
+                                physical.correlation_id,
+                            )
+                        )
+                    after = rows[-1]["scheduling_ordinal"]
+                async with asyncio.TaskGroup() as group:
+                    for work in work_page:
+                        group.create_task(action(work))
+
+        if isinstance(adapter, MockDecisionsAdapter):
+            original_service = adapter
+
+            async def reconcile(work: ExecutionWork) -> None:
+                if type(work.prepared) is not PreparedDecisionsRequestV1:
+                    raise IntegrityError(
+                        "Synthetic reconciliation differs from its original wire."
                     )
-                after = rows[-1]["scheduling_ordinal"]
-            async with asyncio.TaskGroup() as group:
-                for work in work_page:
-                    group.create_task(forward(work))
+                with executor.repository(read_only=True) as repository:
+                    _require_live_route(
+                        repository,
+                        prepared.manifest,
+                        original_service,
+                        work.prepared,
+                        expected_seal,
+                    )
+                response = await recover_managed_decisions_response(
+                    executor, original_service, work
+                )
+                if response is not None:
+                    retain_decisions_response(
+                        executor,
+                        execution_spec,
+                        work,
+                        response,
+                        synthetic_adapter=adapter,
+                    )
+
+            await process_pages(_MOCK_OUTSTANDING, reconcile)
+        await process_pages(_UNTOUCHED, forward)
 
         with executor.repository() as repository:
             summary = repository.summary(run_id)
@@ -956,6 +1026,7 @@ def retain_decisions_response(
     response: ProviderResponse,
     *,
     acceptance: tuple[_LiveDecisions, ProviderAcknowledgmentV2] | None = None,
+    synthetic_adapter: MockDecisionsAdapter | None = None,
 ) -> DecisionsEvidenceReceiptV2:
     """Record an accepted response from approved bytes with no transport under a fence."""
     wire = work.prepared
@@ -1018,7 +1089,7 @@ def retain_decisions_response(
         )
         prompt = (
             repository.get_registered_artifact(run_id, wire.prompt_sha256)
-            if acceptance is not None
+            if acceptance is not None or synthetic_adapter is not None
             else None
         )
     receipt_type = _RECEIPTS.get(type(acknowledgment))
@@ -1100,31 +1171,42 @@ def retain_decisions_response(
             )
         return evidence
     group = None
-    if acceptance is not None:
+    if acceptance is not None or synthetic_adapter is not None:
+        if not isinstance(work.dependency, DecisionsDependencyV1) or prompt is None:
+            raise IntegrityError("Managed results require their exact preparation.")
+        fallback = None
         if (
-            not isinstance(wire, PreparedDecisionsRequestV2)
-            or not isinstance(work.dependency, DecisionsDependencyV1)
+            synthetic_adapter is not None
+            and acceptance is None
+            and type(wire) is PreparedDecisionsRequestV1
+        ):
+            parsed = synthetic_adapter.parse_decisions(response, wire)
+        elif (
+            acceptance is None
+            or not isinstance(wire, PreparedDecisionsRequestV2)
             or not isinstance(evidence, DecisionsEvidenceReceiptV3)
-            or prompt is None
         ):
             raise IntegrityError("Managed results require their exact preparation.")
-        adapter = acceptance[0]
-        fallback = None
-        if isinstance(adapter, TypeSafeDecisionsAdapter) and isinstance(
-            wire, PreparedDecisionsRequestV3
-        ):
-            parsed = adapter.parse_decisions(response, wire)
-            fallback = matches_rounded_score
-        elif isinstance(adapter, GeminiDecisionsAdapter) and isinstance(
-            wire, PreparedDecisionsRequestV4
-        ):
-            parsed = adapter.parse_decisions(response, wire)
-        elif isinstance(adapter, OpenAIDecisionsAdapter) and type(wire) is (
-            PreparedDecisionsRequestV2
-        ):
-            parsed = adapter.parse_decisions(response, wire)
         else:
-            raise IntegrityError("Managed result parser differs from its sealed route.")
+            adapter = acceptance[0]
+            if isinstance(adapter, TypeSafeDecisionsAdapter) and isinstance(
+                wire, PreparedDecisionsRequestV3
+            ):
+                parsed = adapter.parse_decisions(response, wire)
+                fallback = matches_rounded_score
+            elif isinstance(adapter, GeminiDecisionsAdapter) and isinstance(
+                wire, PreparedDecisionsRequestV4
+            ):
+                parsed = adapter.parse_decisions(response, wire)
+            elif (
+                isinstance(adapter, OpenAIDecisionsAdapter)
+                and type(wire) is PreparedDecisionsRequestV2
+            ):
+                parsed = adapter.parse_decisions(response, wire)
+            else:
+                raise IntegrityError(
+                    "Managed result parser differs from its sealed route."
+                )
         if parsed.response_sha256 != original_sha256:
             raise IntegrityError("Managed parser lost its original response binding.")
         interpreted = interpret_decisions(
@@ -1137,7 +1219,10 @@ def retain_decisions_response(
                 manifest_sha256=manifest_sha256,
                 prompt_path=prompt.relative_path,
                 raw_path=raw.relative_path
-                if evidence.retained_kind != "filtered_replay"
+                if (
+                    not isinstance(evidence, DecisionsEvidenceReceiptV3)
+                    or evidence.retained_kind != "filtered_replay"
+                )
                 and evidence.response_retention != "omitted"
                 and raw.byte_length
                 else None,

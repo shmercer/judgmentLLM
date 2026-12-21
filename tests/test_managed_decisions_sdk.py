@@ -124,6 +124,67 @@ def test_managed_preparation_identity_and_seal_through_public_commands(
         assert tuple(repository.iter_submissions(run_id)) == ()
 
 
+def test_public_bound_managed_synthetic_recovers_acknowledged_work(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_decisions_lifecycle import native_spec
+
+    from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
+
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    spec = native_spec(private_directory / "input")
+    config = private_directory / "config.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    run = "synthetic"
+    args = ["--run", run, "--store", str(catalog.root), "--json"]
+    runner = CliRunner()
+    identity = runner.invoke(app, ["runs", "prepare-identity", *args])
+    assert identity.exit_code == 0, identity.output
+    prepared = runner.invoke(
+        app,
+        [
+            "runs",
+            "prepare",
+            *args,
+            "--config",
+            str(config),
+            "--preparation-identity",
+            json.loads(identity.stdout)["data"]["preparation_identity"],
+        ],
+    )
+    assert prepared.exit_code == 0, prepared.output
+    seal = json.loads(prepared.stdout)["data"]["preparation"]["source_manifest_sha256"]
+    command = ["runs", "start", *args, "--preparation-seal", seal]
+    with monkeypatch.context() as interrupted:
+
+        def lose_admission(*_args: object, **_kwargs: object) -> None:
+            raise AuthorityNotReady("Interrupted after the checked acknowledgment")
+
+        interrupted.setattr(
+            managed_decisions, "retain_decisions_response", lose_admission
+        )
+        stopped = runner.invoke(app, command)
+        assert stopped.exit_code != 0, stopped.output
+    with authority_repository(catalog, read_only=True) as repository:
+        assert repository.connection.execute("SELECT state FROM attempts").fetchone()[
+            0
+        ] in {"acknowledged", "response_saved"}
+        assert repository.connection.execute(
+            "SELECT state FROM submissions"
+        ).fetchone()[0] in {"acknowledged", "resolved"}
+    for _ in range(2):
+        completed = runner.invoke(app, command)
+        assert completed.exit_code == 0, completed.output
+        assert json.loads(completed.stdout)["data"]["results"] == 3
+    assert (
+        MockDecisionsAdapter(
+            catalog.root / "mock-service.sqlite3"
+        ).ledger.acceptance_count()
+        == 1
+    )
+
+
 @pytest.mark.parametrize("mode", ["live", "bulk_live"])
 def test_public_managed_run_continues_only_untouched_scoring(
     private_directory: Path,
