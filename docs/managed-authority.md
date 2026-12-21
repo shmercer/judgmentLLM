@@ -263,6 +263,12 @@ after successful terminal status and complete predecessor member admission.
 Managed Gemini keyring and Vertex execution, unsupported provider retry
 routes, and ordinary managed remote cancellation remain gated.
 
+`results provenance` publishes the existing provider-specific Batch audit from
+a pinned managed snapshot. Save its bundle ID to reopen the checked companion
+files, including earlier cuts after later admissions. The original catalog
+records the audit manifest and companion digests. Export files alone do not
+authorize a retry.
+
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and
 replaced names, unconfirmed activation/commit, real process interruption at

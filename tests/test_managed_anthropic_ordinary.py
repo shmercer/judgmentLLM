@@ -15,6 +15,8 @@ from judgmentllm.batch_models import AnthropicBatchContextV1, BatchControlOption
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
+    export_batch_provenance,
+    inspect_anthropic_batch_retry,
     prepare_batch,
     resume_batch,
     submit_batch,
@@ -123,6 +125,12 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
                 == 2
             )
         assert collect_batch("ordinary", store=catalog.root).run_status == "completed"
+        audit = export_batch_provenance("ordinary", store=catalog.root)
+        inspected = inspect_anthropic_batch_retry(
+            "ordinary", store=catalog.root, bundle_id=audit.manifest.bundle_id
+        )
+        assert len(inspected.requests) == 2
+        assert {candidate.reason for candidate in inspected.requests} == {"successful"}
     assert [event for event in ledger.events() if event[0] == "POST"] == [
         ("POST", "/v1/messages/batches")
     ] * jobs

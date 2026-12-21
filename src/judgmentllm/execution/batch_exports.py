@@ -139,6 +139,8 @@ from judgmentllm.gemini_batch_models import (
 from judgmentllm.io import export_results_csv, write_results_jsonl
 from judgmentllm.output_contracts import decode_assessment_output
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.authority_batch import read_batch_dispatch
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -155,6 +157,7 @@ from judgmentllm.persistence.native_batch import (
     detail,
     latest,
     read_reference,
+    read_registered_metadata,
     register,
     rows,
 )
@@ -242,6 +245,8 @@ def audit_records(
 def _read_audit_metadata(
     repository: Repository, store: ArtifactStore, run_id: str, digest: str
 ) -> bytes:
+    if repository.managed_authority:
+        return read_registered_metadata(repository, run_id, digest)
     if not store.bounded_reads:
         return store.read(repository.get_artifact(run_id, digest))
     return store.read(
@@ -859,7 +864,8 @@ def _study_member_source(
         )
     if verify_developer_terminal:
         _verify_study_developer_terminal_file(proof, create_raw, status_raw)
-    for position, row, _ in iter_result_index(store, proof.index):
+    reader = repository.receipt_store(run_id) if repository.managed_authority else store
+    for position, row, _ in iter_result_index(reader, proof.index):
         if row.key in positions:
             raise IntegrityError(
                 "Gemini Developer study File repeats an indexed member"
@@ -1192,41 +1198,6 @@ def export_batch_audit(
                 )
                 _verify_named_gemini_operations(inspection, store, named)
             return report(inspection, store, bundle, settled_cut)
-    job_model = (
-        StudyGeminiBatchJobProvenanceV1
-        if study_gemini
-        else GeminiBatchJobProvenanceV1
-        if gemini
-        else AnthropicBatchJobProvenanceV1
-        if anthropic
-        else OpenAIBatchJobProvenanceV1
-        if openai
-        else BatchJobProvenanceV1
-    )
-    member_model = (
-        AnthropicBatchMemberProvenanceV1 if anthropic else BatchMemberProvenanceV1
-    )
-    receipt_model = member_receipt_model(manifest.batch_context)
-    operation_model = (
-        StudyGeminiBatchOperationProvenanceV1
-        if study_gemini
-        else GeminiBatchOperationProvenanceV1
-        if gemini
-        else AnthropicBatchOperationProvenanceV1
-        if anthropic
-        else BatchOperationProvenanceV1
-    )
-    control_model = (
-        StudyGeminiBatchControlProvenanceV1
-        if study_gemini
-        else GeminiBatchControlProvenanceV1
-        if gemini
-        else AnthropicBatchControlProvenanceV1
-        if anthropic
-        else OpenAIBatchControlProvenanceV1
-        if openai
-        else BatchControlProvenanceV1
-    )
     with Repository(root) as repository:
         connection = repository.connection
 
@@ -1259,436 +1230,9 @@ def export_batch_audit(
                 ),
             )
             identifier = semantic_digest("native-batch-audit-v1", [run_id, cut])
-            wave_receipts: dict[str, AnthropicBatchCreateReceiptV1] = {}
-            if (
-                isinstance(manifest, ExecutableRunManifestV14)
-                and manifest.ordinary_partition is not None
-            ):
-                from judgmentllm.execution._anthropic_original_waves import (
-                    original_jobs,
-                    retry_create_receipts,
-                )
-
-                wave_receipts = {
-                    job.acceptance.submission_id: job.acceptance.create_receipt
-                    for job in original_jobs(
-                        repository, manifest, cut.source_manifest_sha256
-                    )
-                    if job.acceptance is not None
-                }
-                wave_receipts.update(
-                    (receipt.instance_id, receipt)
-                    for receipt in retry_create_receipts(
-                        repository, manifest, cut.source_manifest_sha256
-                    )
-                )
-            files: list[BatchAuditFileV1] = []
-            with tempfile.TemporaryDirectory(
-                prefix=".batch-export-", dir=store.root
-            ) as temporary:
-                directory = Path(temporary)
-
-                def companion(
-                    name: str,
-                    records: Iterator[EvidenceModel],
-                    record_type: type[EvidenceModel],
-                ) -> None:
-                    path, cells = (
-                        directory / (name + ".jsonl"),
-                        directory / (name + ".csv"),
-                    )
-                    count = 0
-                    with (
-                        path.open("wb") as stream,
-                        cells.open("w", encoding="utf-8", newline="") as cell_stream,
-                    ):
-                        writer = csv.writer(cell_stream)
-                        fields = tuple(record_type.model_fields)
-                        writer.writerow(fields)
-                        for record in records:
-                            stream.write(canonical_bytes(record) + b"\n")
-                            data = record.model_dump(mode="json")
-                            writer.writerow(
-                                canonical_bytes(data[field]).decode()
-                                for field in fields
-                            )
-                            count += 1
-                    files.extend(
-                        (
-                            BatchAuditFileV1(
-                                name=path.name,
-                                artifact=store.put_stream(
-                                    _chunks(path), "application/x-ndjson"
-                                ),
-                                rows=count,
-                            ),
-                            BatchAuditFileV1(
-                                name=cells.name,
-                                artifact=store.put_stream(_chunks(cells), "text/csv"),
-                                rows=count,
-                            ),
-                        )
-                    )
-
-                def jobs() -> Iterator[EvidenceModel]:
-                    for shard in (
-                        chain(
-                            iter_verified_gemini_study_shards(repository, manifest),
-                            gemini_retry_shards(repository, manifest),
-                        )
-                        if isinstance(
-                            manifest,
-                            (ExecutableRunManifestV20, ExecutableRunManifestV21),
-                        )
-                        else rows(
-                            repository,
-                            "batch_preparations",
-                            run_id,
-                            shard_model(manifest.batch_context),
-                        )
-                    ):
-                        row = connection.execute(
-                            "SELECT submission_id,remote_id FROM submissions WHERE run_id=? AND batch_uid=? AND certainty='accepted'",
-                            (run_id, shard.shard_id),
-                        ).fetchone()
-                        yield job_model.model_validate(
-                            dict(
-                                preparation=shard,
-                                submission_id=row[0] if row else None,
-                                remote_id=row[1] if row else None,
-                            )
-                        )
-
-                def members() -> Iterator[EvidenceModel]:
-                    @lru_cache(maxsize=1)
-                    def source(
-                        submission: str,
-                    ) -> tuple[str, dict[str, tuple[int, str, int | None]]]:
-                        return _study_member_source(
-                            repository,
-                            store,
-                            run_id,
-                            cut.fact_high_water_mark,
-                            submission,
-                            vertex=isinstance(manifest, ExecutableRunManifestV21),
-                        )
-
-                    fixture = True
-                    if gemini:
-                        carrier = connection.execute(
-                            "SELECT record_json FROM batch_facts WHERE run_id=? AND kind='cursor' "
-                            "AND entity_id='gemini-carrier' AND fact_seq<=? ORDER BY fact_seq DESC LIMIT 1",
-                            (run_id, cut.fact_high_water_mark),
-                        ).fetchone()
-                        fixture = (
-                            carrier is None
-                            or GeminiBatchCarrierV1.model_validate_json(
-                                carrier[0]
-                            ).carrier
-                            == "synthetic_fixture"
-                        )
-                    prepared_members = (
-                        (
-                            member
-                            for _, members in _sealed_gemini_shards(
-                                repository, manifest
-                            )
-                            for member in members
-                        )
-                        if isinstance(manifest, ExecutableRunManifestV16)
-                        and not study_gemini
-                        and binds_gemini_member_outputs(manifest)
-                        else rows(
-                            repository, "batch_prepared_members", run_id, BatchMemberV1
-                        )
-                    )
-                    for member in prepared_members:
-                        row = connection.execute(
-                            "SELECT record_json,receipt_sha256 FROM batch_member_receipts WHERE run_id=? AND attempt_id=?",
-                            (run_id, member.attempt_id),
-                        ).fetchone()
-                        evidence = (
-                            receipt_model.model_validate_json(row[0]) if row else None
-                        )
-                        if evidence is not None:
-                            if bytes_digest(canonical_bytes(evidence)) != row[1] or (
-                                evidence.identity.attempt_id,
-                                evidence.identity.request_uid,
-                                evidence.member_key,
-                            ) != (
-                                member.attempt_id,
-                                member.request_uid,
-                                member.member_key,
-                            ):
-                                raise IntegrityError(
-                                    "batch audit member differs from its bridge"
-                                )
-                            store.verify(repository.get_artifact(run_id, row[1]))
-                            if (
-                                isinstance(manifest, ExecutableRunManifestV16)
-                                and not study_gemini
-                                and evidence.retained.relative_path is not None
-                            ):
-                                _read_gemini_audit_member(
-                                    store,
-                                    evidence,
-                                    fixture=fixture,
-                                    file_version=manifest.gemini_file_version,
-                                    native_comparative=manifest.native_comparative,
-                                )
-                            else:
-                                store.verify(evidence.retained)
-                            if study_gemini:
-                                submission = evidence.identity.submission_id
-                                source_id, positions = source(submission)
-                                position = positions.get(member.member_key)
-                                if (
-                                    evidence.source_id != source_id
-                                    or position is None
-                                    or position[:2]
-                                    != (
-                                        evidence.source_position,
-                                        evidence.retained.sha256,
-                                    )
-                                ):
-                                    raise IntegrityError(
-                                        "Gemini study member differs from its original result source"
-                                    )
-                        result_ids = tuple(
-                            int(r[0])
-                            for r in repository.attempt_result_links(
-                                run_id,
-                                member.attempt_id,
-                                through=cut.result_high_water_mark,
-                            )
-                        )
-                        yield member_model.model_validate(
-                            dict(
-                                preparation=member,
-                                evidence=evidence,
-                                result_ids=result_ids,
-                            )
-                        )
-
-                def operations() -> Iterator[EvidenceModel]:
-                    for row in connection.execute(
-                        "SELECT record_json,intent_sha256 FROM batch_operations WHERE run_id=? ORDER BY rowid",
-                        (run_id,),
-                    ):
-                        intent = BatchOperationIntentV1.model_validate_json(row[0])
-                        if bytes_digest(canonical_bytes(intent)) != row[1]:
-                            raise IntegrityError(
-                                "batch audit intent differs from its commitment"
-                            )
-                        store.verify(repository.get_artifact(run_id, row[1]))
-                        receipt = latest(
-                            repository,
-                            run_id,
-                            "operation",
-                            intent.instance_id,
-                            operation_receipt_model(
-                                manifest.batch_context, intent.kind
-                            ),
-                        )
-                        if (
-                            (anthropic or gemini or study_gemini)
-                            and receipt is not None
-                            and (
-                                receipt.instance_id != intent.instance_id
-                                or receipt.intent_sha256 != row[1]
-                            )
-                        ):
-                            raise IntegrityError(
-                                "Anthropic Batch audit receipt differs from its intent"
-                                if anthropic
-                                else "Gemini Batch audit receipt differs from its intent"
-                            )
-                        if (
-                            anthropic_waves
-                            and receipt is not None
-                            and receipt != wave_receipts.get(intent.instance_id)
-                        ):
-                            raise IntegrityError(
-                                "Anthropic audit operation differs from its verified wave receipt"
-                            )
-                        yield operation_model(intent=intent, receipt=receipt)
-
-                companion("jobs", jobs(), job_model)
-                companion("members", members(), member_model)
-                companion("operations", operations(), operation_model)
-
-                def controls() -> Iterator[EvidenceModel]:
-                    models = {
-                        "operation": BatchOperationReceiptV1,
-                        "stop": BatchStopV1,
-                        "cancel_all": BatchStopV1,
-                        "status": BatchStatusEvidenceV1,
-                        "cursor": BatchCursorV1,
-                        "conflict": BatchDiagnosticV1,
-                        "withheld": BatchDiagnosticV1,
-                    }
-                    if openai:
-                        models["status"] = OpenAIBatchStatusV1
-                    elif anthropic:
-                        models["status"] = AnthropicBatchStatusV1
-                    elif gemini:
-                        models["status"] = GeminiBatchJobV1
-                    elif isinstance(manifest, ExecutableRunManifestV20):
-                        models["status"] = GeminiStudyBatchJobV1
-                    elif isinstance(manifest, ExecutableRunManifestV21):
-                        models["status"] = VertexBatchStatusV1
-                    for sequence, kind, entity, digest, raw in connection.execute(
-                        "SELECT fact_seq,kind,entity_id,receipt_sha256,record_json FROM batch_facts WHERE run_id=? AND fact_seq<=? ORDER BY fact_seq",
-                        (run_id, cut.fact_high_water_mark),
-                    ):
-                        fields = decode_assessment_output(raw)
-                        if not isinstance(fields, dict):
-                            if kind == "cursor":
-                                raise IntegrityError("batch cursor record is invalid")
-                            raise IntegrityError("batch control record is invalid")
-                        fields = cast(dict[str, object], fields)
-                        private = (
-                            {
-                                APPROVAL: StudyAnchor,
-                                SENDER: StudySender,
-                                COMPARATIVE_SENDER: ComparativeSender,
-                                DIRECT_SENDER: DirectSender,
-                            }.get(entity)
-                            if openai and kind == "cursor"
-                            else None
-                        )
-                        if (
-                            isinstance(manifest, ExecutableRunManifestV13)
-                            and manifest.ordinary_partition is not None
-                            and kind == "cursor"
-                        ):
-                            from judgmentllm.execution._openai_original_waves import (
-                                wave_record_type,
-                            )
-
-                            private = wave_record_type(entity) or private
-                        if (
-                            anthropic
-                            and kind == "cursor"
-                            and entity in (HAIKU_SENDER, SONNET_SENDER)
-                        ):
-                            private = BatchCredentialSenderV1
-                        if (
-                            isinstance(manifest, ExecutableRunManifestV14)
-                            and manifest.ordinary_partition is not None
-                            and kind == "cursor"
-                        ):
-                            from judgmentllm.execution._anthropic_original_waves import (
-                                wave_record_type as anthropic_wave_record_type,
-                            )
-
-                            private = anthropic_wave_record_type(entity) or private
-                        if private is not None:
-                            record = private.model_validate_json(raw)
-                        else:
-                            record = _read_namespaced_control(
-                                manifest, kind, entity, fields, raw
-                            )
-                        if record is None:
-                            model = models[kind]
-                            tag = fields.get("record_type")
-                            if study_gemini and kind == "cursor":
-                                model = _gemini_study_cursor_model(entity, tag)
-                            elif gemini and kind == "cursor" and isinstance(tag, str):
-                                model = _GEMINI_CURSORS.get(tag, BatchCursorV1)
-                            elif (
-                                (openai or anthropic)
-                                and kind == "cursor"
-                                and isinstance(tag, str)
-                            ):
-                                model = (
-                                    _OPENAI_CONTROLS if openai else _ANTHROPIC_CURSORS
-                                ).get(tag, BatchCursorV1)
-                            elif (
-                                anthropic or gemini or study_gemini
-                            ) and kind == "operation":
-                                intent_kind = connection.execute(
-                                    "SELECT kind FROM batch_operations WHERE run_id=? AND instance_id=?",
-                                    (run_id, entity),
-                                ).fetchone()
-                                if intent_kind is None:
-                                    raise IntegrityError(
-                                        "Anthropic Batch operation fact lacks its intent"
-                                        if anthropic
-                                        else "Gemini Batch operation fact lacks its intent"
-                                    )
-                                model = operation_receipt_model(
-                                    manifest.batch_context, intent_kind[0]
-                                )
-                            record = model.model_validate_json(raw)
-                        if (
-                            canonical_bytes(record).decode() != raw
-                            or bytes_digest(canonical_bytes(record)) != digest
-                        ):
-                            raise IntegrityError(
-                                "batch control evidence encoding conflicts"
-                            )
-                        store.verify(repository.get_artifact(run_id, digest))
-                        if private is not None:
-                            continue
-                        if isinstance(record, AnthropicBatchHTTPDiagnosticV1):
-                            _verify_http_diagnostic(
-                                repository,
-                                store,
-                                run_id,
-                                manifest.capture,
-                                cut.source_manifest_sha256,
-                                sequence,
-                                entity,
-                                record,
-                            )
-                        if (
-                            isinstance(manifest, ExecutableRunManifestV16)
-                            and not study_gemini
-                        ):
-                            _verify_gemini_control(
-                                repository,
-                                store,
-                                run_id,
-                                cut.source_manifest_sha256,
-                                sequence,
-                                kind,
-                                entity,
-                                record,
-                                expanded_file_route=manifest.expanded_file_route,
-                                file_version=manifest.gemini_file_version,
-                            )
-                        yield control_model.model_validate(
-                            dict(
-                                fact_seq=sequence,
-                                kind=kind,
-                                entity_id=entity,
-                                receipt_sha256=digest,
-                                record=record,
-                            )
-                        )
-
-                companion("controls", controls(), control_model)
-                for name in ("results.jsonl", "results.csv", "results_r.csv"):
-                    path = directory / name
-                    count = write_audit_results(
-                        repository, run_id, cut, manifest.task_kind, path
-                    )
-                    files.append(
-                        BatchAuditFileV1(
-                            name=name,
-                            artifact=store.put_stream(
-                                _chunks(path),
-                                "application/x-ndjson"
-                                if name == "results.jsonl"
-                                else "text/csv",
-                            ),
-                            rows=count,
-                        )
-                    )
-                bundle = bundle_model(
-                    run_id=run_id, bundle_id=identifier, cut=cut, files=tuple(files)
-                )
+            bundle = _render_audit(
+                repository, store, manifest, run_id, cut, bundle_model
+            )
         finally:
             connection.execute("ROLLBACK")
         identity = store.put(canonical_bytes(bundle), "application/json")
@@ -1803,6 +1347,480 @@ def export_batch_audit(
         return report(repository, store, bundle, settled_cut)
 
 
+def _render_audit(
+    repository: Repository,
+    store: ArtifactStore,
+    manifest: NativeBatchManifest,
+    run_id: str,
+    cut: BatchAuditCutV1,
+    bundle_model: type[BatchAuditManifestV1],
+) -> BatchAuditManifestV1:
+    """Serialize the existing provider audit contracts from one pinned read."""
+    openai = isinstance(manifest, ExecutableRunManifestV13)
+    anthropic = isinstance(manifest, ExecutableRunManifestV14)
+    anthropic_waves = anthropic and manifest.ordinary_partition is not None
+    study_gemini = isinstance(
+        manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
+    )
+    gemini = isinstance(manifest, ExecutableRunManifestV16) and not study_gemini
+    connection = repository.connection
+    identifier = semantic_digest("native-batch-audit-v1", [run_id, cut])
+    evidence_store = (
+        repository.receipt_store(run_id) if repository.managed_authority else store
+    )
+    job_model = (
+        StudyGeminiBatchJobProvenanceV1
+        if study_gemini
+        else GeminiBatchJobProvenanceV1
+        if gemini
+        else AnthropicBatchJobProvenanceV1
+        if anthropic
+        else OpenAIBatchJobProvenanceV1
+        if openai
+        else BatchJobProvenanceV1
+    )
+    member_model = (
+        AnthropicBatchMemberProvenanceV1 if anthropic else BatchMemberProvenanceV1
+    )
+    receipt_model = member_receipt_model(manifest.batch_context)
+    operation_model = (
+        StudyGeminiBatchOperationProvenanceV1
+        if study_gemini
+        else GeminiBatchOperationProvenanceV1
+        if gemini
+        else AnthropicBatchOperationProvenanceV1
+        if anthropic
+        else BatchOperationProvenanceV1
+    )
+    control_model = (
+        StudyGeminiBatchControlProvenanceV1
+        if study_gemini
+        else GeminiBatchControlProvenanceV1
+        if gemini
+        else AnthropicBatchControlProvenanceV1
+        if anthropic
+        else OpenAIBatchControlProvenanceV1
+        if openai
+        else BatchControlProvenanceV1
+    )
+    wave_receipts: dict[str, AnthropicBatchCreateReceiptV1] = {}
+    if (
+        isinstance(manifest, ExecutableRunManifestV14)
+        and manifest.ordinary_partition is not None
+    ):
+        from judgmentllm.execution._anthropic_original_waves import (
+            original_jobs,
+            retry_create_receipts,
+        )
+
+        wave_receipts = {
+            job.acceptance.submission_id: job.acceptance.create_receipt
+            for job in original_jobs(repository, manifest, cut.source_manifest_sha256)
+            if job.acceptance is not None
+        }
+        wave_receipts.update(
+            (receipt.instance_id, receipt)
+            for receipt in retry_create_receipts(
+                repository, manifest, cut.source_manifest_sha256
+            )
+        )
+    files: list[BatchAuditFileV1] = []
+    with tempfile.TemporaryDirectory(
+        prefix=".batch-export-", dir=store.root
+    ) as temporary:
+        directory = Path(temporary)
+
+        def companion(
+            name: str,
+            records: Iterator[EvidenceModel],
+            record_type: type[EvidenceModel],
+        ) -> None:
+            path, cells = (
+                directory / (name + ".jsonl"),
+                directory / (name + ".csv"),
+            )
+            count = 0
+            with (
+                path.open("wb") as stream,
+                cells.open("w", encoding="utf-8", newline="") as cell_stream,
+            ):
+                writer = csv.writer(cell_stream)
+                fields = tuple(record_type.model_fields)
+                writer.writerow(fields)
+                for record in records:
+                    stream.write(canonical_bytes(record) + b"\n")
+                    data = record.model_dump(mode="json")
+                    writer.writerow(
+                        canonical_bytes(data[field]).decode() for field in fields
+                    )
+                    count += 1
+            files.extend(
+                (
+                    BatchAuditFileV1(
+                        name=path.name,
+                        artifact=store.put_stream(
+                            _chunks(path), "application/x-ndjson"
+                        ),
+                        rows=count,
+                    ),
+                    BatchAuditFileV1(
+                        name=cells.name,
+                        artifact=store.put_stream(_chunks(cells), "text/csv"),
+                        rows=count,
+                    ),
+                )
+            )
+
+        def jobs() -> Iterator[EvidenceModel]:
+            for shard in (
+                chain(
+                    iter_verified_gemini_study_shards(repository, manifest),
+                    gemini_retry_shards(repository, manifest),
+                )
+                if isinstance(
+                    manifest,
+                    (ExecutableRunManifestV20, ExecutableRunManifestV21),
+                )
+                else rows(
+                    repository,
+                    "batch_preparations",
+                    run_id,
+                    shard_model(manifest.batch_context),
+                )
+            ):
+                row = connection.execute(
+                    "SELECT submission_id,remote_id FROM submissions WHERE run_id=? AND batch_uid=? AND certainty='accepted'",
+                    (run_id, shard.shard_id),
+                ).fetchone()
+                yield job_model.model_validate(
+                    dict(
+                        preparation=shard,
+                        submission_id=row[0] if row else None,
+                        remote_id=row[1] if row else None,
+                    )
+                )
+
+        def members() -> Iterator[EvidenceModel]:
+            @lru_cache(maxsize=1)
+            def source(
+                submission: str,
+            ) -> tuple[str, dict[str, tuple[int, str, int | None]]]:
+                return _study_member_source(
+                    repository,
+                    store,
+                    run_id,
+                    cut.fact_high_water_mark,
+                    submission,
+                    vertex=isinstance(manifest, ExecutableRunManifestV21),
+                    verify_developer_terminal=repository.managed_authority,
+                )
+
+            fixture = True
+            if gemini:
+                carrier = connection.execute(
+                    "SELECT record_json FROM batch_facts WHERE run_id=? AND kind='cursor' "
+                    "AND entity_id='gemini-carrier' AND fact_seq<=? ORDER BY fact_seq DESC LIMIT 1",
+                    (run_id, cut.fact_high_water_mark),
+                ).fetchone()
+                fixture = (
+                    carrier is None
+                    or GeminiBatchCarrierV1.model_validate_json(carrier[0]).carrier
+                    == "synthetic_fixture"
+                )
+            prepared_members = (
+                (
+                    member
+                    for _, members in _sealed_gemini_shards(repository, manifest)
+                    for member in members
+                )
+                if isinstance(manifest, ExecutableRunManifestV16)
+                and not study_gemini
+                and binds_gemini_member_outputs(manifest)
+                else rows(repository, "batch_prepared_members", run_id, BatchMemberV1)
+            )
+            for member in prepared_members:
+                row = connection.execute(
+                    "SELECT record_json,receipt_sha256 FROM batch_member_receipts WHERE run_id=? AND attempt_id=?",
+                    (run_id, member.attempt_id),
+                ).fetchone()
+                evidence = receipt_model.model_validate_json(row[0]) if row else None
+                if evidence is not None:
+                    if bytes_digest(canonical_bytes(evidence)) != row[1] or (
+                        evidence.identity.attempt_id,
+                        evidence.identity.request_uid,
+                        evidence.member_key,
+                    ) != (
+                        member.attempt_id,
+                        member.request_uid,
+                        member.member_key,
+                    ):
+                        raise IntegrityError(
+                            "batch audit member differs from its bridge"
+                        )
+                    evidence_store.verify(repository.get_artifact(run_id, row[1]))
+                    if (
+                        isinstance(manifest, ExecutableRunManifestV16)
+                        and not study_gemini
+                        and evidence.retained.relative_path is not None
+                    ):
+                        _read_gemini_audit_member(
+                            store,
+                            evidence,
+                            fixture=fixture,
+                            file_version=manifest.gemini_file_version,
+                            native_comparative=manifest.native_comparative,
+                        )
+                    else:
+                        evidence_store.verify(evidence.retained)
+                    if study_gemini:
+                        submission = evidence.identity.submission_id
+                        source_id, positions = source(submission)
+                        position = positions.get(member.member_key)
+                        if (
+                            evidence.source_id != source_id
+                            or position is None
+                            or position[:2]
+                            != (
+                                evidence.source_position,
+                                evidence.retained.sha256,
+                            )
+                        ):
+                            raise IntegrityError(
+                                "Gemini study member differs from its original result source"
+                            )
+                result_ids = tuple(
+                    int(r[0])
+                    for r in repository.attempt_result_links(
+                        run_id,
+                        member.attempt_id,
+                        through=cut.result_high_water_mark,
+                    )
+                )
+                yield member_model.model_validate(
+                    dict(
+                        preparation=member,
+                        evidence=evidence,
+                        result_ids=result_ids,
+                    )
+                )
+
+        def operations() -> Iterator[EvidenceModel]:
+            for row in connection.execute(
+                "SELECT record_json,intent_sha256 FROM batch_operations WHERE run_id=? ORDER BY rowid",
+                (run_id,),
+            ):
+                intent = BatchOperationIntentV1.model_validate_json(row[0])
+                if bytes_digest(canonical_bytes(intent)) != row[1]:
+                    raise IntegrityError(
+                        "batch audit intent differs from its commitment"
+                    )
+                evidence_store.verify(repository.get_artifact(run_id, row[1]))
+                if (
+                    isinstance(repository, AuthorityRepository)
+                    and manifest.generation.provider != "mock"
+                ):
+                    read_batch_dispatch(repository, intent)
+                receipt = latest(
+                    repository,
+                    run_id,
+                    "operation",
+                    intent.instance_id,
+                    operation_receipt_model(manifest.batch_context, intent.kind),
+                )
+                if (
+                    (anthropic or gemini or study_gemini)
+                    and receipt is not None
+                    and (
+                        receipt.instance_id != intent.instance_id
+                        or receipt.intent_sha256 != row[1]
+                    )
+                ):
+                    raise IntegrityError(
+                        "Anthropic Batch audit receipt differs from its intent"
+                        if anthropic
+                        else "Gemini Batch audit receipt differs from its intent"
+                    )
+                if (
+                    anthropic_waves
+                    and receipt is not None
+                    and receipt != wave_receipts.get(intent.instance_id)
+                ):
+                    raise IntegrityError(
+                        "Anthropic audit operation differs from its verified wave receipt"
+                    )
+                yield operation_model(intent=intent, receipt=receipt)
+
+        companion("jobs", jobs(), job_model)
+        companion("members", members(), member_model)
+        companion("operations", operations(), operation_model)
+
+        def controls() -> Iterator[EvidenceModel]:
+            models = {
+                "operation": BatchOperationReceiptV1,
+                "stop": BatchStopV1,
+                "cancel_all": BatchStopV1,
+                "status": BatchStatusEvidenceV1,
+                "cursor": BatchCursorV1,
+                "conflict": BatchDiagnosticV1,
+                "withheld": BatchDiagnosticV1,
+            }
+            if openai:
+                models["status"] = OpenAIBatchStatusV1
+            elif anthropic:
+                models["status"] = AnthropicBatchStatusV1
+            elif gemini:
+                models["status"] = GeminiBatchJobV1
+            elif isinstance(manifest, ExecutableRunManifestV20):
+                models["status"] = GeminiStudyBatchJobV1
+            elif isinstance(manifest, ExecutableRunManifestV21):
+                models["status"] = VertexBatchStatusV1
+            for sequence, kind, entity, digest, raw in connection.execute(
+                "SELECT fact_seq,kind,entity_id,receipt_sha256,record_json FROM batch_facts WHERE run_id=? AND fact_seq<=? ORDER BY fact_seq",
+                (run_id, cut.fact_high_water_mark),
+            ):
+                fields = decode_assessment_output(raw)
+                if not isinstance(fields, dict):
+                    if kind == "cursor":
+                        raise IntegrityError("batch cursor record is invalid")
+                    raise IntegrityError("batch control record is invalid")
+                fields = cast(dict[str, object], fields)
+                private = (
+                    {
+                        APPROVAL: StudyAnchor,
+                        SENDER: StudySender,
+                        COMPARATIVE_SENDER: ComparativeSender,
+                        DIRECT_SENDER: DirectSender,
+                    }.get(entity)
+                    if openai and kind == "cursor"
+                    else None
+                )
+                if (
+                    isinstance(manifest, ExecutableRunManifestV13)
+                    and manifest.ordinary_partition is not None
+                    and kind == "cursor"
+                ):
+                    from judgmentllm.execution._openai_original_waves import (
+                        wave_record_type,
+                    )
+
+                    private = wave_record_type(entity) or private
+                if (
+                    anthropic
+                    and kind == "cursor"
+                    and entity in (HAIKU_SENDER, SONNET_SENDER)
+                ):
+                    private = BatchCredentialSenderV1
+                if (
+                    isinstance(manifest, ExecutableRunManifestV14)
+                    and manifest.ordinary_partition is not None
+                    and kind == "cursor"
+                ):
+                    from judgmentllm.execution._anthropic_original_waves import (
+                        wave_record_type as anthropic_wave_record_type,
+                    )
+
+                    private = anthropic_wave_record_type(entity) or private
+                if private is not None:
+                    record = private.model_validate_json(raw)
+                else:
+                    record = _read_namespaced_control(
+                        manifest, kind, entity, fields, raw
+                    )
+                if record is None:
+                    model = models[kind]
+                    tag = fields.get("record_type")
+                    if study_gemini and kind == "cursor":
+                        model = _gemini_study_cursor_model(entity, tag)
+                    elif gemini and kind == "cursor" and isinstance(tag, str):
+                        model = _GEMINI_CURSORS.get(tag, BatchCursorV1)
+                    elif (
+                        (openai or anthropic)
+                        and kind == "cursor"
+                        and isinstance(tag, str)
+                    ):
+                        model = (
+                            _OPENAI_CONTROLS if openai else _ANTHROPIC_CURSORS
+                        ).get(tag, BatchCursorV1)
+                    elif (anthropic or gemini or study_gemini) and kind == "operation":
+                        intent_kind = connection.execute(
+                            "SELECT kind FROM batch_operations WHERE run_id=? AND instance_id=?",
+                            (run_id, entity),
+                        ).fetchone()
+                        if intent_kind is None:
+                            raise IntegrityError(
+                                "Anthropic Batch operation fact lacks its intent"
+                                if anthropic
+                                else "Gemini Batch operation fact lacks its intent"
+                            )
+                        model = operation_receipt_model(
+                            manifest.batch_context, intent_kind[0]
+                        )
+                    record = model.model_validate_json(raw)
+                if (
+                    canonical_bytes(record).decode() != raw
+                    or bytes_digest(canonical_bytes(record)) != digest
+                ):
+                    raise IntegrityError("batch control evidence encoding conflicts")
+                evidence_store.verify(repository.get_artifact(run_id, digest))
+                if private is not None:
+                    continue
+                if isinstance(record, AnthropicBatchHTTPDiagnosticV1):
+                    _verify_http_diagnostic(
+                        repository,
+                        store,
+                        run_id,
+                        manifest.capture,
+                        cut.source_manifest_sha256,
+                        sequence,
+                        entity,
+                        record,
+                    )
+                if isinstance(manifest, ExecutableRunManifestV16) and not study_gemini:
+                    _verify_gemini_control(
+                        repository,
+                        store,
+                        run_id,
+                        cut.source_manifest_sha256,
+                        sequence,
+                        kind,
+                        entity,
+                        record,
+                        expanded_file_route=manifest.expanded_file_route,
+                        file_version=manifest.gemini_file_version,
+                    )
+                yield control_model.model_validate(
+                    dict(
+                        fact_seq=sequence,
+                        kind=kind,
+                        entity_id=entity,
+                        receipt_sha256=digest,
+                        record=record,
+                    )
+                )
+
+        companion("controls", controls(), control_model)
+        for name in ("results.jsonl", "results.csv", "results_r.csv"):
+            path = directory / name
+            count = write_audit_results(
+                repository, run_id, cut, manifest.task_kind, path
+            )
+            files.append(
+                BatchAuditFileV1(
+                    name=name,
+                    artifact=store.put_stream(
+                        _chunks(path),
+                        "application/x-ndjson"
+                        if name == "results.jsonl"
+                        else "text/csv",
+                    ),
+                    rows=count,
+                )
+            )
+    return bundle_model(
+        run_id=run_id, bundle_id=identifier, cut=cut, files=tuple(files)
+    )
+
+
 def _verify_named_http_diagnostics(
     repository: Repository,
     store: ArtifactStore,
@@ -1890,7 +1908,9 @@ def _verify_http_diagnostic(
             run_id, record.body.sha256
         ) != record.body:
             raise IntegrityError("Anthropic Batch HTTP diagnostic retention differs")
-        store.verify(record.body)
+        (
+            repository.receipt_store(run_id) if repository.managed_authority else store
+        ).verify(record.body)
     if record.headers_sha256 is not None:
         row = repository.connection.execute(
             "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='status' AND entity_id=? AND receipt_sha256=? AND fact_seq<?",

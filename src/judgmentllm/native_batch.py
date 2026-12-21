@@ -3183,6 +3183,12 @@ def _retry_scope(
 def _is_anthropic_retry(  # pyright: ignore[reportUnusedFunction]
     run_id: str, store: Path, bundle_id: str
 ) -> bool:
+    if directory_uses_authority(store):
+        with _errors(run_id, store), status_repository(store) as repository:
+            return isinstance(
+                _load_manifest(repository, run_id, unsealed=False),
+                ExecutableRunManifestV14,
+            )
     identifier, root, scratch = _retry_scope(run_id, store, bundle_id)
     with (
         _errors(identifier, root),
@@ -3207,21 +3213,49 @@ def inspect_anthropic_batch_retry(
     """Inspect verified original Messages Batch expirations without credentials."""
     from judgmentllm.execution.anthropic_batch_retry import inspect
 
+    with _errors():
+        selected = discover_store(store)
+        managed = directory_uses_authority(selected)
+        if managed:
+            _require_sha256(bundle_id, "Batch audit bundle ID")
+    if managed:
+        from judgmentllm.persistence.authority import ManagedCatalog
+        from judgmentllm.persistence.authority_repository import AuthorityRepository
+
+        identifier = str(run_id)
+        catalog = ManagedCatalog(selected, wait_for_scope=True)
+        with _errors(identifier, selected), catalog.snapshot_session() as session:
+            repository = AuthorityRepository(session)
+            if expected_create_proof_sha256 is not None:
+                _require_sha256(expected_create_proof_sha256, "Original create proof")
+            manifest = _load_manifest(repository, identifier, unsealed=False)
+            if not isinstance(manifest, ExecutableRunManifestV14):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Retry requires an ordinary Anthropic Messages Batch",
+                )
+            return inspect(
+                repository,
+                manifest,
+                root=selected,
+                scratch=None,
+                bundle_id=bundle_id,
+                request_uids=request_uids,
+                expected_create_proof_sha256=expected_create_proof_sha256,
+            )[0]
     identifier, root, scratch = _retry_scope(run_id, store, bundle_id)
-    repository = ReadOnlyRepository(
-        root, preserve_files=True, scratch_directory=scratch
-    )
-    with _errors(identifier, root), repository:
+    legacy = ReadOnlyRepository(root, preserve_files=True, scratch_directory=scratch)
+    with _errors(identifier, root), legacy:
         if expected_create_proof_sha256 is not None:
             _require_sha256(expected_create_proof_sha256, "Original create proof")
-        manifest = _load_manifest(repository, identifier, unsealed=False)
+        manifest = _load_manifest(legacy, identifier, unsealed=False)
         if not isinstance(manifest, ExecutableRunManifestV14):
             raise LifecycleError(
                 "unsupported_capability",
                 "Retry requires an ordinary Anthropic Messages Batch",
             )
         return inspect(
-            repository,
+            legacy,
             manifest,
             root=root,
             scratch=scratch,
@@ -3870,6 +3904,24 @@ def export_batch_provenance(
     """Publish or reopen the normalized/provenance bundle from one audit cut."""
     from judgmentllm.execution.batch_exports import export_batch_audit
 
+    with _errors():
+        selected = discover_store(store)
+        if directory_uses_authority(selected):
+            from judgmentllm.execution.managed_batch_exports import (
+                export_managed_batch_audit,
+            )
+
+            if settled_audit_sha256 is not None:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Managed Batch does not accept historical settlement authority",
+                )
+            if bundle_id is not None:
+                _require_sha256(bundle_id, "bundle ID")
+            with _errors(str(run_id), selected):
+                return export_managed_batch_audit(
+                    str(run_id), selected, bundle_id=bundle_id
+                )
     if settled_audit_sha256 is not None:
         with _errors():
             _require_sha256(bundle_id, "bundle ID")

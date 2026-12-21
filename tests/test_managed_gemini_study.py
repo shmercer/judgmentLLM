@@ -9,10 +9,12 @@ from test_managed_decisions_cut import private_directory as private_directory
 
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import BatchControlOptionsV1
-from judgmentllm.lifecycle import export_run_results
+from judgmentllm.execution.batch_exports import BatchAuditReportV5
+from judgmentllm.lifecycle import export_run_provenance, export_run_results
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
+    export_batch_provenance,
     prepare_batch,
     resume_batch,
     submit_batch,
@@ -150,6 +152,9 @@ def test_managed_gemini_study_reconciles_original_and_advances_exactly_once(
         assert partial.outcome == "partial"
         cut = export_run_results(run, store=catalog.root)
         assert cut.row_count == (1 if comparative else 2)
+        audit = export_run_provenance(run, store=catalog.root)
+        assert isinstance(audit, BatchAuditReportV5)
+        assert audit.manifest.cut.member_receipt_count == 1
         resume_batch(run, **kwargs)
         assert not service.calls(1)
         collect_batch(run, wait=True, wait_seconds=1, advance_waves=True, **kwargs)
@@ -168,6 +173,12 @@ def test_managed_gemini_study_reconciles_original_and_advances_exactly_once(
         run, store=catalog.root, high_water_mark=cut.result_high_water_mark
     )
     assert earlier.files == cut.files
+    earlier_audit = export_batch_provenance(
+        run, store=catalog.root, bundle_id=audit.manifest.bundle_id
+    )
+    assert earlier_audit.manifest == audit.manifest
+    complete_audit = export_batch_provenance(run, store=catalog.root)
+    assert complete_audit.manifest.cut.member_receipt_count == 3
     exported = export_run_results(run, store=catalog.root, format="csv", view="r")
     assert exported.row_count == (3 if comparative else 6)
     with authority_repository(catalog, read_only=True) as repository:

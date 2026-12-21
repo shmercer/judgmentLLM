@@ -2886,7 +2886,7 @@ def _create_proof_mismatch() -> LifecycleError:
 
 
 def read_ordinary_create_proof(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     run_id: str,
     seal: str,
     expected_sha256: str | None,
@@ -2955,7 +2955,7 @@ def read_ordinary_create_proof(
 
 
 def verify_ordinary_ready_source(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     manifest: ExecutableRunManifestV14,
     seal: str,
     submission: SubmissionRecord,

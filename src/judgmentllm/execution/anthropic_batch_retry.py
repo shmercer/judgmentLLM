@@ -42,14 +42,18 @@ from judgmentllm.execution.anthropic_batch import (
 from judgmentllm.execution.batch_exports import (
     AnthropicBatchJobProvenanceV1,
     AnthropicBatchMemberProvenanceV1,
+    BatchAuditManifestV3,
     BatchAuditReportV3,
     audit_lines,
     export_batch_audit,
 )
+from judgmentllm.execution.batch_exports import report as audit_report
 from judgmentllm.execution.batch_settled import require_create_at_cut
+from judgmentllm.execution.managed_batch_exports import read_managed_batch_audit
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -455,11 +459,11 @@ def _settled_source(
 
 
 def inspect(
-    repository: ReadOnlyRepository,
+    repository: ReadOnlyRepository | AuthorityRepository,
     manifest: ExecutableRunManifestV14,
     *,
     root: Path,
-    scratch: Path,
+    scratch: Path | None,
     bundle_id: str,
     request_uids: Sequence[str] | None = None,
     expected_create_proof_sha256: str | None = None,
@@ -508,18 +512,24 @@ def inspect(
                 "Anthropic Batch retry original create proofs do not match",
                 reason="batch_create_proof_mismatch",
             )
-    report = export_batch_audit(
-        run_id,
-        root,
-        bundle_id=bundle_id,
-        scratch_directory=scratch,
-        _inspection=repository,
-    )
-    if not isinstance(report, BatchAuditReportV3):
-        raise IntegrityError("Anthropic Batch retry requires a named original audit")
     artifacts = ArtifactStore(
         repository.run_directory(run_id), create=False, bounded_reads=True
     )
+    if isinstance(repository, AuthorityRepository):
+        named = read_managed_batch_audit(
+            repository, artifacts, run_id, bundle_id, seal, BatchAuditManifestV3
+        )
+        report = audit_report(repository, artifacts, named)
+    else:
+        report = export_batch_audit(
+            run_id,
+            root,
+            bundle_id=bundle_id,
+            scratch_directory=scratch,
+            _inspection=repository,
+        )
+    if not isinstance(report, BatchAuditReportV3):
+        raise IntegrityError("Anthropic Batch retry requires a named original audit")
     jobs = tuple(_audit_rows(artifacts, report, "jobs", AnthropicBatchJobProvenanceV1))
     if report.manifest.cut.source_manifest_sha256 != seal or tuple(
         (job.preparation.shard_id, job.submission_id, job.remote_id) for job in jobs
@@ -620,7 +630,7 @@ def inspect(
 
 
 def _verified_failure(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     manifest: ExecutableRunManifestV14,
     member: AnthropicBatchMemberProvenanceV1,
     tasks: tuple[str, ...],

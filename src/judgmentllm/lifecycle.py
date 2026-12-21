@@ -2035,10 +2035,19 @@ def export_run_provenance(
     from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
     with _errors():
-        identifier, root = resolve_run(run_id, store)
+        selected = discover_store(store)
+        managed = directory_uses_authority(selected)
+        identifier, root = (
+            (str(run_id), selected) if managed else resolve_run(run_id, store)
+        )
     with _errors(identifier, root):
-        with ReadOnlyRepository(root) as repository:
-            preflight_run_write(repository, identifier, gemini_execution=True)
+        with (
+            status_repository(root)
+            if managed
+            else ReadOnlyRepository(root) as repository
+        ):
+            if not managed:
+                preflight_run_write(repository, identifier, gemini_execution=True)
             manifest = _load_manifest(repository, identifier, unsealed=False)
         if include_occurrences and not isinstance(manifest, ExecutableRunManifestV8):
             raise ValueError(

@@ -63,7 +63,7 @@ def inspect_member_retry_evidence(
 
 
 def _original_receipt(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     manifest: ExecutableRunManifestV14,
     *,
     attempt_id: str,
