@@ -1,7 +1,7 @@
 # Live qualification case sheets
 
 Use the [coverage matrix](../package-f-qualification-coverage.md) to close the
-exact cell or record a signed equivalence. These sheets propose paid work for
+exact cell or record a reviewed equivalence. These sheets propose paid work for
 separate review. The approving operator completes one record per exact model,
 workflow, schema and settings. Leave an unsupported required condition open.
 

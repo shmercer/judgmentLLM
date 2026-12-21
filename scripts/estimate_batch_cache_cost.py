@@ -72,7 +72,7 @@ def _estimate(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("usage", type=Path, help="Verified usage CSV for one cut")
-    parser.add_argument("output", type=Path, help="New estimates CSV")
+    parser.add_argument("output_csv", type=Path, help="New estimates CSV")
     parser.add_argument("--provider", choices=("openai", "anthropic"), required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--rate-date", type=date.fromisoformat, required=True)
@@ -146,7 +146,7 @@ def main() -> None:
                 )
         if len(runs) > 1:
             raise ValueError("Supply one saved cut for one run.")
-        with args.output.open("x", newline="", encoding="utf-8") as stream:
+        with args.output_csv.open("x", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             writer.writerow(fields)
             writer.writerows(tuple(row[field] for field in fields) for row in priced)
