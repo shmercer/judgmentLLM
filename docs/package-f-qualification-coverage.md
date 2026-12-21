@@ -3,7 +3,7 @@
 Use this register with the [study specification](study-qualification.md),
 [exact qualification index](https://github.com/shmercer/judgmentLLM/issues/112),
 [fixed comparative conditions](https://github.com/shmercer/pairwiseLLM/issues/354),
-and the Package F live case sheets. An evidence entry applies only to the
+and the [Package F live case sheets](study-handoff/live-case-sheets.md). An evidence entry applies only to the
 listed payload, endpoint and workflow. Link the exact prior receipt, source
 revision and settings in the executed case record. A representative live case
 may cover an adjacent execution condition only after source and contract review
@@ -84,8 +84,10 @@ off on Gemini Developer. [Explicit cache contract](prompt-caching.md)
 Run all 13 #39 criteria in the intended study as independent native
 winner-only questions. Keep the scheduled original orientation, reversal and
 intentional repeat identities. No ties, grouped comparisons, or explanations
-are in the approved generative comparative contract. Default generation
-controls are omitted. The retained three-occurrence examples establish their
+are in the approved generative comparative contract. Omit optional sampling,
+reasoning and tier overrides. The ordinary managed route requires a positive
+output cap. Use the retained 2,048-token cap for bounded comparative cases and
+record the exact cap in each authorized case. The retained three-occurrence examples establish their
 exact single-criterion scope; use offline criteria/schema coverage plus
 reviewed equivalence to select truly outstanding cases. Compare planned
 observations, admitted rows, recoverable failures, each physical attempt's
