@@ -12,7 +12,7 @@ import sqlite3
 import tempfile
 import uuid
 from collections.abc import Callable, Coroutine, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -108,7 +108,14 @@ from judgmentllm.lifecycle_models import (
 )
 from judgmentllm.models import ID, VersionedModel
 from judgmentllm.output_commitments import resolve_schema_selection
-from judgmentllm.persistence._authority_io import AuthorityVolumeError
+from judgmentllm.persistence._authority_io import (
+    AuthorityVolumeError,
+    FileIdentity,
+    named_identity,
+    sync_file,
+    verified_descriptor,
+)
+from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import (
     AuthorityBackpressure,
     AuthorityNotReady,
@@ -126,12 +133,14 @@ from judgmentllm.persistence.authority_capacity import (
 )
 from judgmentllm.persistence.authority_runtime import AuthorityRuntimeError
 from judgmentllm.persistence.models import (
+    SHA256,
     IntegrityError,
     NotFoundError,
     OwnershipError,
     PersistenceError,
     RetryAuthorizationError,
 )
+from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
     RegistryScratchUnavailable,
@@ -1564,6 +1573,40 @@ def grouped_decisions_preparation_identity(
         )
 
 
+class PreparationProjectionV1(VersionedModel):
+    preparation_projection_version: Literal[1] = 1
+    run_id: str
+    source_manifest_sha256: SHA256
+    artifacts: dict[Literal["manifest"], str]
+
+
+def export_managed_preparation(run_id: str, *, store: Path) -> PreparationProjectionV1:
+    """Emit the original sealed executable manifest as a read-only evidence projection."""
+    root = discover_store(store)
+    from judgmentllm.persistence.native_batch import BATCH_METADATA_MAX_BYTES
+
+    with _errors(run_id, root), status_repository(root) as repository:
+        if not repository.managed_authority:
+            raise LifecycleError(
+                "validation", "Manifest projection requires managed storage"
+            )
+        identity = repository.get_manifest(run_id).artifact
+        directory = repository.run_directory(run_id)
+        raw = repository.receipt_store(run_id).read(
+            identity, max_bytes=BATCH_METADATA_MAX_BYTES
+        )
+    output = ArtifactStore(directory, bounded_reads=True)
+    projected = output.put(raw, identity.media_type)
+    if projected != identity:
+        raise IntegrityError("Preparation projection differs from its original seal")
+    path = output.publish_manifest(projected)
+    return PreparationProjectionV1(
+        run_id=run_id,
+        source_manifest_sha256=identity.sha256,
+        artifacts={"manifest": str(path)},
+    )
+
+
 def prepare_grouped_decisions(
     config: str | Path,
     *,
@@ -1601,6 +1644,8 @@ def prepare_grouped_decisions(
             ) from None
         with prepared as result:
             seal = result.manifest_sha256
+        if directory_uses_authority(root):
+            export_managed_preparation(run_id, store=root)
         status = get_run(run_id, store=root)
         if (
             status.preparation is None
@@ -1648,11 +1693,7 @@ def prove_grouped_decisions_preparation(
                 raise LifecycleError(
                     "validation", "seal does not commit the saved preparation identity"
                 )
-            path = (
-                None
-                if managed
-                else str(repository.run_directory(run_id) / "manifest.json")
-            )
+            path = str(repository.run_directory(run_id) / "manifest.json")
         require_preparation_identity(root, run_id, preparation_identity)
         return DecisionsPreparationProofV1(
             run_id=run_id,
@@ -2116,6 +2157,47 @@ def initialize_managed_store(*, store: Path) -> AuthorityStorageReport:
         except AuthorityNotReady as error:
             raise LifecycleError("validation", str(error)) from None
         return inspect_authority_storage(catalog)
+
+
+_SCORING_RECEIPT_NAMES = frozenset(
+    (
+        "scoring.json",
+        "run-handle.json",
+        "preparation-proof.json",
+        "rubricllm-managed-result.json",
+    )
+)
+
+
+class ScoringReceiptsSyncedV1(VersionedModel):
+    scoring_receipts_synced_version: Literal[1] = 1
+    files: tuple[str, ...]
+
+
+def sync_managed_scoring_receipts(
+    *, store: Path, files: tuple[str, ...]
+) -> ScoringReceiptsSyncedV1:
+    """Synchronize known R metadata inside the checked original catalog root."""
+    if (
+        not files
+        or len(files) != len(set(files))
+        or not set(files) <= _SCORING_RECEIPT_NAMES
+    ):
+        raise LifecycleError("validation", "Provide only known scoring receipt names.")
+    with _errors(store=store):
+        catalog = ManagedCatalog(store, wait_for_scope=True)
+        with catalog.snapshot(), ExitStack() as stack:
+            identities: list[tuple[Path, FileIdentity]] = []
+            for name in files:
+                path = catalog.root / name
+                original = named_identity(path)
+                descriptor = stack.enter_context(verified_descriptor(path, original))
+                sync_file(descriptor)
+                identities.append((path, original))
+            sync_directory_path(catalog.root)
+            if any(named_identity(path) != original for path, original in identities):
+                raise IntegrityError("Scoring receipt changed during synchronization.")
+    return ScoringReceiptsSyncedV1(files=files)
 
 
 def backup_managed_store(*, store: Path, destination: Path) -> AuthorityBackupReport:

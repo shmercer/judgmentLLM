@@ -32,6 +32,7 @@ from judgmentllm.persistence.native_batch import (
 )
 from judgmentllm.preparation import _load_manifest
 from judgmentllm.preparation.manifest import (
+    ExecutableRunManifest,
     ExecutableRunManifestV12,
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
@@ -39,6 +40,36 @@ from judgmentllm.preparation.manifest import (
 )
 
 # pyright: reportPrivateUsage=false
+
+
+def _audit_model(manifest: ExecutableRunManifest) -> type[BatchAuditManifestV1]:
+    if isinstance(manifest, ExecutableRunManifestV20):
+        return BatchAuditManifestV5
+    if isinstance(manifest, ExecutableRunManifestV14):
+        return BatchAuditManifestV3
+    if isinstance(manifest, ExecutableRunManifestV13):
+        return BatchAuditManifestV2
+    if isinstance(manifest, ExecutableRunManifestV12):
+        return BatchAuditManifestV1
+    raise LifecycleError(
+        "unsupported_capability",
+        "Managed Batch audit requires a qualified execution scope",
+    )
+
+
+def inspect_managed_batch_audit(
+    reader: AuthorityRepository,
+    projection: ArtifactStore,
+    manifest: ExecutableRunManifest,
+    bundle_id: str,
+) -> BatchAuditReportV1:
+    """Verify a named audit within the caller's pinned managed read transaction."""
+    run_id = manifest.run_id
+    seal = reader.get_manifest(run_id).artifact.sha256
+    named = read_managed_batch_audit(
+        reader, projection, run_id, bundle_id, seal, _audit_model(manifest)
+    )
+    return report(reader, projection, named)
 
 
 def export_managed_batch_audit(
@@ -50,19 +81,7 @@ def export_managed_batch_audit(
         reader = AuthorityRepository(session)
         generation = reader.original_generation
         manifest = _load_manifest(reader, run_id, unsealed=False)
-        if isinstance(manifest, ExecutableRunManifestV20):
-            model = BatchAuditManifestV5
-        elif isinstance(manifest, ExecutableRunManifestV14):
-            model = BatchAuditManifestV3
-        elif isinstance(manifest, ExecutableRunManifestV13):
-            model = BatchAuditManifestV2
-        elif isinstance(manifest, ExecutableRunManifestV12):
-            model = BatchAuditManifestV1
-        else:
-            raise LifecycleError(
-                "unsupported_capability",
-                "Managed Batch audit requires a qualified execution scope",
-            )
+        model = _audit_model(manifest)
         seal = reader.get_manifest(run_id).artifact.sha256
         projection = ArtifactStore(
             reader.run_directory(run_id), create=bundle_id is None, bounded_reads=True

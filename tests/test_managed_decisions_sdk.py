@@ -114,7 +114,8 @@ def test_managed_preparation_identity_and_seal_through_public_commands(
     envelope = json.loads(proof.stdout)
     assert envelope["data"]["source_manifest_sha256"] == seal
     assert envelope["data"]["preparation_identity"] == identity
-    assert envelope["artifacts"]["manifest"] is None
+    projection = Path(envelope["artifacts"]["manifest"])
+    assert projection.is_file()
     recovery = runner.invoke(app, ["runs", "resume", *args])
     assert recovery.exit_code != 0 and "committed start" in recovery.stdout
     held = runner.invoke(app, ["runs", "start", *args, "--preparation-seal", seal])

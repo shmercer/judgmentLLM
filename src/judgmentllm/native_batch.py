@@ -86,11 +86,15 @@ from judgmentllm.lifecycle import (
     _checked_spec,  # pyright: ignore[reportPrivateUsage]
     _errors,  # pyright: ignore[reportPrivateUsage]
     _no_event_loop,  # pyright: ignore[reportPrivateUsage]
+    export_managed_preparation,
 )
 from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySelection
 from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
-from judgmentllm.persistence.models import IntegrityError, NotFoundError
+from judgmentllm.persistence.models import (
+    IntegrityError,
+    NotFoundError,
+)
 from judgmentllm.persistence.native_batch import (
     detail,
     latest,
@@ -487,6 +491,8 @@ def _prepare_batch(
         ):
             pass
         scope.close()
+        if managed:
+            export_managed_preparation(identifier, store=root)
         status = get_batch_status(identifier, store=root)
         if report is not None:
             report("prepared", status)
@@ -518,15 +524,20 @@ def _study_retry_selection_limit(  # pyright: ignore[reportUnusedFunction]
 ) -> int:
     """Extend the portable selector only for a sealed study capacity run."""
     try:
-        identifier, root = resolve_run_for_inspection(
-            run_id, store, allow_v12_posix_read=True, preserve_files=True
-        )
-        with ReadOnlyRepository(
-            root,
-            preserve_files=True,
-            scratch_directory=_batch_verification_scratch(root),
-        ) as repository:
-            manifest = _load_manifest(repository, identifier, unsealed=False)
+        root = discover_store(store)
+        if directory_uses_authority(root):
+            with status_repository(root) as repository:
+                manifest = _load_manifest(repository, str(run_id), unsealed=False)
+        else:
+            identifier, root = resolve_run_for_inspection(
+                run_id, store, allow_v12_posix_read=True, preserve_files=True
+            )
+            with ReadOnlyRepository(
+                root,
+                preserve_files=True,
+                scratch_directory=_batch_verification_scratch(root),
+            ) as repository:
+                manifest = _load_manifest(repository, identifier, unsealed=False)
     except (NotFoundError, FileNotFoundError):
         return 0
     except LifecycleError as error:
@@ -547,20 +558,25 @@ def _gemini_study_retry_backend(
     run_id: str, store: Path
 ) -> Literal["developer", "vertex"] | None:  # pyright: ignore[reportUnusedFunction]
     with _errors(run_id, store):
-        scratch = _batch_verification_scratch(store.resolve())
-        identifier, root = resolve_run_for_inspection(
-            run_id,
-            store,
-            allow_v12_posix_read=True,
-            preserve_files=True,
-            scratch_directory=scratch,
-        )
-        with ReadOnlyRepository(
-            root, preserve_files=True, scratch_directory=scratch
-        ) as repository:
-            manifest = _load_manifest(
-                repository, identifier, unsealed=False, allow_v12_posix_read=True
+        root = discover_store(store)
+        if directory_uses_authority(root):
+            with status_repository(root) as repository:
+                manifest = _load_manifest(repository, run_id, unsealed=False)
+        else:
+            scratch = _batch_verification_scratch(root)
+            identifier, root = resolve_run_for_inspection(
+                run_id,
+                root,
+                allow_v12_posix_read=True,
+                preserve_files=True,
+                scratch_directory=scratch,
             )
+            with ReadOnlyRepository(
+                root, preserve_files=True, scratch_directory=scratch
+            ) as repository:
+                manifest = _load_manifest(
+                    repository, identifier, unsealed=False, allow_v12_posix_read=True
+                )
         if isinstance(manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)):
             return manifest.batch_context.study_capacity.backend
     return None
@@ -631,6 +647,11 @@ async def aretry_gemini_batch(
     root = Path(store).resolve()
     entered = asyncio.get_running_loop().time()
     with _errors(run_id, root):
+        if directory_uses_authority(root):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Managed Gemini selected-member retry is unavailable",
+            )
         backend = _gemini_study_retry_backend(run_id, root)
         if backend is None:
             raise LifecycleError(
@@ -781,11 +802,16 @@ def get_batch_crosswalk(
     from judgmentllm.preparation.batch_crosswalk import read_batch_crosswalk
 
     with _errors():
-        identifier, root = resolve_run_for_inspection(
-            run_id, store, allow_v12_posix_read=True
+        root = discover_store(store)
+        managed = directory_uses_authority(root)
+        identifier, root = (
+            (str(run_id), root)
+            if managed
+            else resolve_run_for_inspection(run_id, store, allow_v12_posix_read=True)
         )
-    with _errors(identifier, root), ReadOnlyRepository(root) as repository:
-        repository.connection.execute("BEGIN")
+    with _errors(identifier, root), status_repository(root) as repository:
+        if not managed:
+            repository.connection.execute("BEGIN")
         manifest = _load_manifest(
             repository, identifier, unsealed=False, allow_v12_posix_read=True
         )
@@ -819,12 +845,17 @@ def export_batch_crosswalk(
                 else discover_store(store)
             )
             scratch = _batch_verification_scratch(root)
-        identifier, root = resolve_run_for_inspection(
-            run_id,
-            store,
-            allow_v12_posix_read=True,
-            preserve_files=True,
-            scratch_directory=scratch,
+        selected = discover_store(store)
+        identifier, root = (
+            (str(run_id), selected)
+            if directory_uses_authority(selected)
+            else resolve_run_for_inspection(
+                run_id,
+                store,
+                allow_v12_posix_read=True,
+                preserve_files=True,
+                scratch_directory=scratch,
+            )
         )
     with _errors(identifier, root):
         return publish_batch_crosswalk(
@@ -1194,7 +1225,7 @@ def _batch_status(
                 "store": str(root),
                 "run_directory": str(directory),
                 "registry": None if managed else str(root / "registry.sqlite3"),
-                "manifest": None if managed else str(directory / "manifest.json"),
+                "manifest": str(directory / "manifest.json"),
             },
         )
 

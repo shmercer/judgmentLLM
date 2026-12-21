@@ -60,6 +60,11 @@ free space and outstanding evidence reservations for the original managed store.
 preserves unresolved submissions for reconciliation. `runs resume
 --decisions-progress --json` reports local recovery progress on stderr.
 
+Use `runs preparation-manifest --run RUN --store STORE --json` to regenerate the sealed
+manifest projection if a local consumer's copy was lost. JudgmentLLM checks the
+original managed catalog and emits the committed bytes. Managed R clients may use
+`runs sync-scoring-receipts` to synchronize their scoring references before continuing.
+
 ## Grouped OpenAI Decisions preparation and start
 
 ```console

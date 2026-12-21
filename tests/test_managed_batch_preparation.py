@@ -30,7 +30,7 @@ from judgmentllm.openai_batch_transport import batch_context as openai_context
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_execution import managed_executor
 from judgmentllm.persistence.authority_repository import authority_repository
-from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
 from judgmentllm.preparation import prepare_managed_batch_run, prepare_run
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import (
@@ -58,6 +58,23 @@ def test_public_managed_store_initialization_requires_an_empty_directory(
     assert repeated.exit_code != 0
     assert "empty local directory" in json.loads(repeated.stdout)["error"]["message"]
     assert list(root.glob("authority*"))
+
+
+def test_managed_scoring_receipts_sync_only_known_regular_files(
+    private_directory: Path,
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    receipt = catalog.root / "run-handle.json"
+    receipt.write_bytes(b"{}")
+    runner = CliRunner()
+    args = ["runs", "sync-scoring-receipts", "--store", str(catalog.root), "--json"]
+    synced = runner.invoke(app, [*args, "--file", receipt.name])
+    assert synced.exit_code == 0, synced.output
+    assert json.loads(synced.stdout)["data"]["files"] == [receipt.name]
+    invalid = runner.invoke(app, [*args, "--file", "../run-handle.json"])
+    assert invalid.exit_code == 2
+    assert receipt.read_bytes() == b"{}"
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])
@@ -138,11 +155,32 @@ def test_public_managed_batch_preparation_and_local_stop(
     run_id = "public-batch"
     prepared = prepare_batch(spec, store=catalog.root, run_id=run_id)
     assert prepared.source_manifest_sha256 is not None
-    assert (
-        prepared.artifacts["registry"] is None
-        and prepared.artifacts["manifest"] is None
-    )
+    assert prepared.artifacts["registry"] is None
+    projection = prepared.artifacts["manifest"]
+    assert projection is not None
+    path = Path(projection)
+    assert bytes_digest(path.read_bytes()) == prepared.source_manifest_sha256
+    path.unlink()
     assert get_batch_status(run_id, store=catalog.root) == prepared
+    assert not path.exists()
+    proof = CliRunner().invoke(
+        app,
+        [
+            "runs",
+            "preparation-manifest",
+            "--run",
+            run_id,
+            "--store",
+            str(catalog.root),
+            "--json",
+        ],
+    )
+    assert proof.exit_code == 0, proof.output
+    assert (
+        json.loads(proof.stdout)["data"]["source_manifest_sha256"]
+        == prepared.source_manifest_sha256
+    )
+    assert bytes_digest(path.read_bytes()) == prepared.source_manifest_sha256
     with pytest.raises(
         LifecycleError,
         match="original Responses scope|native Responses settings|original direct scope",

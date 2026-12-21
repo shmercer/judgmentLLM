@@ -141,6 +141,9 @@ travel separately from the detached catalog copy.
   The file sizes and free space are point-in-time measurements. Retained and
   staged bytes are logical counts within the database and WAL. Private scratch
   files are outside these counts. The report performs no reclamation.
+  Allow for the measured WAL, retained data and the larger prospective reservation
+  when sizing study volumes. Compare reports before and after work and record the
+  outstanding reservation against the original operations during recovery.
 - Select a managed Decisions cut with `results publish-decisions --snapshot
   --destination <directory> --store <original-store> --run <id>`. If output
   publication fails after the retained projection is sealed, use the reported `--cut-id` with the

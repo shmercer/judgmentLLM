@@ -398,9 +398,7 @@ def inspect_run(
         "store": str(repository.root),
         "run_directory": str(directory) if directory.is_dir() else None,
         "registry": None if managed else str(repository.root / "registry.sqlite3"),
-        "manifest": str(directory / "manifest.json")
-        if manifest is not None and not managed
-        else None,
+        "manifest": str(directory / "manifest.json") if manifest is not None else None,
     }
     for format, view, digest in exports:
         name = (

@@ -44,6 +44,7 @@ from judgmentllm.lifecycle import (
     cancel_run,
     decisions_retry_eligibility,
     estimate_run,
+    export_managed_preparation,
     export_run_provenance,
     export_run_results,
     get_managed_storage,
@@ -59,6 +60,7 @@ from judgmentllm.lifecycle import (
     resume_run,
     retry_decisions,
     start_grouped_decisions,
+    sync_managed_scoring_receipts,
     validate_inputs,
     verify_managed_backup,
 )
@@ -431,7 +433,7 @@ def run_command(
         bool,
         typer.Option(
             "--decisions-progress",
-            help="Stream common Decisions progress on POSIX stderr.",
+            help="Stream common Decisions progress to a draining stderr pipe.",
         ),
     ] = False,
 ) -> None:
@@ -523,7 +525,7 @@ def resume_command(
         bool,
         typer.Option(
             "--decisions-progress",
-            help="Stream common Decisions progress on POSIX stderr.",
+            help="Stream common Decisions progress to a draining stderr pipe.",
         ),
     ] = False,
 ) -> None:
@@ -672,7 +674,7 @@ def runs_start(
         bool,
         typer.Option(
             "--decisions-progress",
-            help="Stream common Decisions progress on POSIX stderr.",
+            help="Stream common Decisions progress to a draining stderr pipe.",
         ),
     ] = False,
 ) -> None:
@@ -737,6 +739,34 @@ def runs_init(
 ) -> None:
     """Initialize an empty local directory with the qualified managed runtime."""
     perform(lambda: initialize_managed_store(store=store), inspect_on_error=False)
+
+
+@runs_app.command("preparation-manifest")
+def runs_preparation_manifest(
+    run: HandoffRunOption,
+    store: Annotated[Path, typer.Option(help="Original managed run store.")],
+    json_output: JsonOption = False,
+) -> None:
+    """Regenerate the sealed managed preparation manifest offline."""
+    perform(
+        lambda: export_managed_preparation(run, store=store), inspect_on_error=False
+    )
+
+
+@runs_app.command("sync-scoring-receipts")
+def runs_sync_scoring_receipts(
+    store: Annotated[Path, typer.Option(help="Original managed run store.")],
+    file: Annotated[
+        list[str],
+        typer.Option(help="Known R scoring receipt name. Repeat for each file."),
+    ],
+    json_output: JsonOption = False,
+) -> None:
+    """Synchronize scoring references in the original managed directory."""
+    perform(
+        lambda: sync_managed_scoring_receipts(store=store, files=tuple(file)),
+        inspect_on_error=False,
+    )
 
 
 @runs_app.command("storage")
@@ -833,7 +863,7 @@ def runs_retry_decisions(
         bool,
         typer.Option(
             "--decisions-progress",
-            help="Stream common Decisions progress on POSIX stderr.",
+            help="Stream common Decisions progress to a draining stderr pipe.",
         ),
     ] = False,
 ) -> None:

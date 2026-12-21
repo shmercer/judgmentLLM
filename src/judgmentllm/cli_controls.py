@@ -300,7 +300,11 @@ def _write_machine_stderr(
             typer.echo(frame.decode("ascii"), nl=False, err=True)
             return
         pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
-        if progress and (os.name != "posix" or not pipe):
+        if progress and (
+            not pipe
+            or os.name != "posix"
+            and not (os.name == "nt" and isinstance(record, DecisionsProgressEventV1))
+        ):
             return
         if pipe and os.name == "posix":
             if (

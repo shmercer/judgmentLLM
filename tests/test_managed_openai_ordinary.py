@@ -19,7 +19,9 @@ from judgmentllm.batch_models import (
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
+    export_batch_crosswalk,
     export_batch_provenance,
+    get_batch_crosswalk,
     inspect_openai_batch_retry,
     prepare_batch,
     resume_batch,
@@ -126,6 +128,11 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         ).batch.jobs
         == jobs
     )
+    if comparative:
+        inline = get_batch_crosswalk("ordinary", store=catalog.root)
+        streamed = export_batch_crosswalk("ordinary", store=catalog.root)
+        assert streamed.source_manifest_sha256 == inline.source_manifest_sha256
+        assert streamed.row_count == len(inline.rows) == 3
     with (
         authority_repository(catalog, read_only=True) as repository,
         service.connect() as ledger,
@@ -207,6 +214,13 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
     finished = collect_batch("ordinary", store=catalog.root)
     assert finished.run_status == ("partial" if expire else "completed")
     assert finished.batch.missing_members == 0
+    if comparative:
+        audit = export_batch_provenance("ordinary", store=catalog.root)
+        named = export_batch_crosswalk(
+            "ordinary", store=catalog.root, bundle_id=audit.manifest.bundle_id
+        )
+        assert named.audit is not None and named.audit.cut == audit.manifest.cut
+        assert named.row_count == 3
     if expire:
         report = export_batch_provenance("ordinary", store=catalog.root)
         inspected = inspect_openai_batch_retry(
