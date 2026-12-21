@@ -159,7 +159,9 @@ def test_managed_gemini_study_reconciles_original_and_advances_exactly_once(
         assert audit.manifest.cut.member_receipt_count == 1
         resume_batch(run, **kwargs)
         assert not service.calls(1)
-        collect_batch(run, wait=True, wait_seconds=1, advance_waves=True, **kwargs)
+        # Slow native full synchronization may consume a one-second pass
+        # before the accepted upload reaches the second create boundary.
+        collect_batch(run, wait=True, wait_seconds=30, advance_waves=True, **kwargs)
         assert service.calls(1).count("create") == 1
         service.set("hold_job", False, 1)
         completed = resume_batch(run, **kwargs)
