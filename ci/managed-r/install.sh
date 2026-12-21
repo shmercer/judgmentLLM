@@ -5,6 +5,13 @@ set -euo pipefail
 pin=$(realpath "$1")
 source=$(realpath "$2")
 stage=$(realpath "$3")
+sdk_set=${4:-anthropic}
+case "$sdk_set" in
+  anthropic) provider_extras=(--extra anthropic) ;;
+  study-batch) provider_extras=(--extra anthropic --extra openai --extra google) ;;
+  *) printf 'Unknown managed R provider SDK set: %s\n' "$sdk_set" >&2; exit 2 ;;
+esac
+printf 'Managed R provider SDK set: %s\n' "$sdk_set"
 runtime_name=cpython-3.12.16+20261211-x86_64-unknown-linux-gnu-install_only.tar.gz
 runtime_url=https://github.com/astral-sh/python-build-standalone/releases/download/20261211/${runtime_name/+/%2B}
 
@@ -43,7 +50,7 @@ uv export --locked --only-group dev --no-emit-project -o "$stage/build.txt" >/de
 uv build --python "$runtime" --wheel --force-pep517 \
   --build-constraints "$stage/build.txt" --require-hashes --out-dir "$stage/wheelhouse"
 verify "$(managed wheel_sha256)" "$stage/wheelhouse/$wheel_name"
-uv export --locked --no-default-groups --extra anthropic --no-emit-project \
+uv export --locked --no-default-groups "${provider_extras[@]}" --no-emit-project \
   -o "$stage/install.txt" >/dev/null
 "$runtime" -I -m pip --isolated download --only-binary=:all: --require-hashes \
   --index-url https://pypi.org/simple --dest "$stage/wheelhouse" --requirement "$stage/install.txt"
