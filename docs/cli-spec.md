@@ -20,6 +20,51 @@ If identity metadata is unavailable or invalid, including in editable installs,
 the command returns exit `2`, `unsupported_capability`, and empty `data`.
 Treat a missing command as an unidentified backend as well.
 
+### Managed installations and detached files
+
+`judgmentllm installed-identity --managed --json` verifies the installed
+wheel's payload and loaded native runtime. The version-1 control envelope
+retains command `installed-identity`. Its `data` contains
+`managed_installation_version`, `package_version`,
+`package_payload_sha256`, `managed_runtime_profile_id`,
+`runtime_archive_sha256` and `runtime_platform`. Compare the payload and
+profile identifiers with the reviewed offline manifest.
+
+```console
+judgmentllm runs init --store NEW_LOCAL_STORE --json
+judgmentllm results publish-decisions --run RUN --store STORE --snapshot --destination EXPORT --json
+judgmentllm results publish-decisions --run RUN --store STORE --cut-id CUT_ID --destination EXPORT --json
+judgmentllm results open-decisions --run RUN --destination EXPORT --handoff-sha256 SHA256 --json
+judgmentllm results read-decisions --run RUN --destination EXPORT --handoff-sha256 SHA256 --kind results --json
+judgmentllm runs storage --store STORE --json
+judgmentllm runs backup --store STORE --destination BACKUP --json
+judgmentllm runs verify-backup --destination BACKUP --receipt-sha256 SHA256 --json
+```
+
+Use `runs init` once to activate a new empty directory on a qualified local
+volume. Use the same directory with the existing preparation, execution and
+recovery commands. An existing historical store keeps its original format.
+
+Use `--snapshot` to select a new cut in a managed store. If publication
+fails after the projection seal has been committed, the error supplies its `CUT_ID`.
+Use that identifier and the original store to regenerate the same export.
+Save the resulting `handoff_sha256` and use it with the destination directory
+to verify or read the detached research data in another session. The archive
+commands separately copy and verify the whole managed catalog. Save
+`data.receipt_sha256` for the detached backup verifier. Backup custody
+includes retained private data from every run in the catalog.
+
+`runs storage` reports file sizes, logical retained and unsealed content,
+free space and outstanding evidence reservations for the original managed store.
+`runs cancel` on an idle managed Decisions run stops local scheduling and
+preserves unresolved submissions for reconciliation. `runs resume
+--decisions-progress --json` reports local recovery progress on stderr.
+
+Use `runs preparation-manifest --run RUN --store STORE --json` to regenerate the sealed
+manifest projection if a local consumer's copy was lost. JudgmentLLM checks the
+original managed catalog and emits the committed bytes. Managed R clients may use
+`runs sync-scoring-receipts` to synchronize their scoring references before continuing.
+
 ## Grouped OpenAI Decisions preparation and start
 
 ```console

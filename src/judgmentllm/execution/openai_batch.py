@@ -195,6 +195,80 @@ def merge_terminal(
     )
 
 
+def verify_ready_role(
+    ready: OpenAIBatchReadyV1,
+    pinned: OpenAIBatchStatusV1,
+    current: OpenAIBatchStatusV1,
+    run_id: str,
+    seal: str,
+    shard_id: str,
+    role: OpenAIBatchRole,
+) -> None:
+    if ready != OpenAIBatchReadyV1(
+        run_id=run_id,
+        manifest_sha256=seal,
+        shard_id=shard_id,
+        submission_id=current.submission_id,
+        source_id=source_id(seal, shard_id, current.submission_id, role),
+        role=role,
+        status_sha256=ready.status_sha256,
+    ):
+        raise IntegrityError("ready source differs from its accepted job")
+    if job_scope(pinned) != job_scope(current) or (
+        pinned.knows_role(role)
+        and (
+            not current.knows_role(role)
+            or pinned.file_for(role) != current.file_for(role)
+        )
+    ):
+        raise IntegrityError("ready source terminal association changed")
+
+
+def project_openai_status(
+    repository: Repository,
+    run_id: str,
+    token: str,
+    seal: str,
+    shard_id: str,
+    status: OpenAIBatchStatusV1,
+    projected_role: Callable[
+        [str, OpenAIBatchStatusV1, OpenAIBatchRole],
+        tuple[OpenAIBatchReadyV1, OpenAIBatchStatusV1] | None,
+    ],
+) -> None:
+    """Keep the first terminal association for each result-file role."""
+    with repository.execution_transaction(run_id, token):
+        digest = fact(repository, run_id, token, "status", status.submission_id, status)
+        if status.state == "running":
+            return
+        for role in OPENAI_BATCH_ROLES:
+            prior = projected_role(shard_id, status, role)
+            if not status.knows_role(role) or (
+                prior is not None and prior[1].knows_role(role)
+            ):
+                continue
+            source = source_id(seal, shard_id, status.submission_id, role)
+            ready = OpenAIBatchReadyV1(
+                run_id=run_id,
+                manifest_sha256=seal,
+                shard_id=shard_id,
+                submission_id=status.submission_id,
+                source_id=source,
+                role=role,
+                status_sha256=digest,
+            )
+            fact(repository, run_id, token, "cursor", "openai-ready:" + source, ready)
+            if role in status.absent_roles:
+                fact(
+                    repository,
+                    run_id,
+                    token,
+                    "cursor",
+                    "openai-absent:" + source,
+                    OpenAIBatchAbsentV1(ready=ready),
+                )
+
+
 def ready_sources(repository: Repository, run_id: str) -> Iterator[OpenAIBatchReadyV1]:
     for row in repository.connection.execute(
         "SELECT r.record_json FROM batch_facts r WHERE r.run_id=? AND r.kind='cursor' "
@@ -247,10 +321,12 @@ def source_done(repository: Repository, run_id: str, ready: OpenAIBatchReadyV1) 
     if absent is None or absent.ready != ready:
         return False
     # A legacy null could have come from an omitted field.
-    store = ArtifactStore(repository.run_directory(run_id), create=False)
-    status = OpenAIBatchStatusV1.model_validate_json(
-        store.read(repository.get_artifact(run_id, ready.status_sha256))
-    )
+    if repository.managed_authority:
+        raw = read_registered_metadata(repository, run_id, ready.status_sha256)
+    else:
+        store = ArtifactStore(repository.run_directory(run_id), create=False)
+        raw = store.read(repository.get_artifact(run_id, ready.status_sha256))
+    status = OpenAIBatchStatusV1.model_validate_json(raw)
     return ready.role in status.absent_roles
 
 
@@ -1103,53 +1179,15 @@ class OpenAIBatchSession(BatchSession):
         return merged.state != "running" and merged != previous
 
     def project_status(self, shard_id: str, status: OpenAIBatchStatusV1) -> None:
-        with self.repository.execution_transaction(self.run_id, self.token):
-            status_sha = fact(
-                self.repository,
-                self.run_id,
-                self.token,
-                "status",
-                status.submission_id,
-                status,
-            )
-            if status.state == "running":
-                return
-            for role in OPENAI_BATCH_ROLES:
-                prior = self.projected_role(shard_id, status, role)
-                # Existing bindings and cursors refer to the role's first verified digest.
-                if not status.knows_role(role) or (
-                    prior is not None and prior[1].knows_role(role)
-                ):
-                    continue
-                source = source_id(
-                    self.manifest_sha256, shard_id, status.submission_id, role
-                )
-                ready = OpenAIBatchReadyV1(
-                    run_id=self.run_id,
-                    manifest_sha256=self.manifest_sha256,
-                    shard_id=shard_id,
-                    submission_id=status.submission_id,
-                    source_id=source,
-                    role=role,
-                    status_sha256=status_sha,
-                )
-                fact(
-                    self.repository,
-                    self.run_id,
-                    self.token,
-                    "cursor",
-                    "openai-ready:" + source,
-                    ready,
-                )
-                if role in status.absent_roles:
-                    fact(
-                        self.repository,
-                        self.run_id,
-                        self.token,
-                        "cursor",
-                        "openai-absent:" + source,
-                        OpenAIBatchAbsentV1(ready=ready),
-                    )
+        project_openai_status(
+            self.repository,
+            self.run_id,
+            self.token,
+            self.manifest_sha256,
+            shard_id,
+            status,
+            self.projected_role,
+        )
 
     def recover_ready_projection(self) -> None:
         # Only screened immutable terminal receipts are replayed; this is local.
@@ -1484,26 +1522,9 @@ class OpenAIBatchSession(BatchSession):
         shard_id: str,
         role: OpenAIBatchRole,
     ) -> None:
-        if ready != OpenAIBatchReadyV1(
-            run_id=self.run_id,
-            manifest_sha256=self.manifest_sha256,
-            shard_id=shard_id,
-            submission_id=current.submission_id,
-            source_id=source_id(
-                self.manifest_sha256, shard_id, current.submission_id, role
-            ),
-            role=role,
-            status_sha256=ready.status_sha256,
-        ):
-            raise IntegrityError("ready source differs from its accepted job")
-        if job_scope(pinned) != job_scope(current) or (
-            pinned.knows_role(role)
-            and (
-                not current.knows_role(role)
-                or pinned.file_for(role) != current.file_for(role)
-            )
-        ):
-            raise IntegrityError("ready source terminal association changed")
+        verify_ready_role(
+            ready, pinned, current, self.run_id, self.manifest_sha256, shard_id, role
+        )
 
     def projected_role(
         self,

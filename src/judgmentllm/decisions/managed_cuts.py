@@ -1,0 +1,500 @@
+"""Durably select Decisions science before publishing a research projection."""
+
+from __future__ import annotations
+
+import csv
+import tempfile
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Annotated, Literal
+
+from pydantic import Field, TypeAdapter
+
+from judgmentllm.decisions._base import DecisionsModel
+from judgmentllm.decisions.handoff import (
+    DecisionsCutCoverageV1,
+    DecisionsDeliveryKind,
+    DecisionsDeliveryV1,
+    DecisionsHandoffReportV5,
+    DecisionsHandoffV5,
+    _report,  # pyright: ignore[reportPrivateUsage]
+    _verify_snapshot,  # pyright: ignore[reportPrivateUsage]
+    deliver_decisions_companion,
+    snapshot_coverage,
+)
+from judgmentllm.decisions.provenance import (
+    DecisionsProvenanceManifestV1,
+    QuestionProvenanceV1,
+    _parse_manifest,  # pyright: ignore[reportPrivateUsage]
+    _physical_columns,  # pyright: ignore[reportPrivateUsage]
+    _provenance_types,  # pyright: ignore[reportPrivateUsage]
+    project_managed_decisions_provenance,
+)
+from judgmentllm.io import write_results_jsonl
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence._authority_io import require_separate_output
+from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_content import ManagedContent, copy_verified
+from judgmentllm.persistence.authority_cuts import (
+    LogicalCutV1,
+    read_result_cut,
+    snapshot_result_cut,
+)
+from judgmentllm.persistence.authority_repository import (
+    AuthorityRepository,
+    authority_repository,
+)
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import (
+    SHA256,
+    ArtifactIdentity,
+    IntegrityError,
+    PersistenceError,
+)
+from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifestV8,
+    parse_executable_manifest,
+)
+from judgmentllm.preparation.store_identity import PreparationIdentity
+
+_METADATA_LIMIT = 1_048_576
+_ROWS_LIMIT = 16 * 1024**2
+_RECEIPT_LIMIT = 16_384
+_BLOCK = 65_536
+_CUT_ID = TypeAdapter(SHA256)
+
+
+class FrozenDecisionsCut(DecisionsModel):
+    projection_version: Literal[1] = 1
+    selection: LogicalCutV1
+    provenance: ArtifactIdentity
+    results: ArtifactIdentity
+    result_rows: Annotated[int, Field(ge=0)]
+    store_identity: PreparationIdentity
+    coverage: DecisionsCutCoverageV1
+
+
+def _prefix(cut_id: SHA256) -> str:
+    return f"decisions-cuts/{cut_id}"
+
+
+def _stream(path: Path, *, maximum: int, length: int | None = None) -> Iterator[bytes]:
+    with open_regular_file(path, byte_length=length, max_bytes=maximum) as stream:
+        while block := stream.read(_BLOCK):
+            yield block
+
+
+def _manifest(repository: AuthorityRepository, run_id: str) -> ExecutableRunManifestV8:
+    manifest = _load_manifest(
+        repository, run_id, unsealed=False, max_manifest_bytes=_METADATA_LIMIT
+    )
+    if not isinstance(manifest, ExecutableRunManifestV8):
+        raise IntegrityError("Decisions projection requires a sealed Decisions run.")
+    return manifest
+
+
+def freeze_decisions_cut(
+    catalog: ManagedCatalog,
+    run_id: str,
+    *,
+    max_companion_bytes: int,
+    fault: Callable[[str, str], None] | None = None,
+) -> FrozenDecisionsCut:
+    """Select one scientific cut and commit its canonical provenance rows.
+
+    Companions are serialized outside the writer fence from a pinned read view.
+    Only canonical rows need retention in the catalog. CSV is regenerated from
+    those rows, and normalized results already live in an append-only relation.
+    The final checked reference is the publication recovery boundary.
+    """
+    with tempfile.TemporaryDirectory(
+        prefix=".cut-", dir=catalog.root.parent
+    ) as scratch:
+        staging = ArtifactStore(scratch, create=False)
+        with snapshot_result_cut(catalog, run_id, role="decisions") as (
+            cut,
+            repository,
+        ):
+            try:
+                return _read_cut_seal(repository, cut)
+            except FileNotFoundError:
+                pass
+            manifest = _manifest(repository, run_id)
+            coverage = snapshot_coverage(repository, manifest)
+            store_identity = manifest.preparation_identity
+            if store_identity is None:
+                origin = semantic_digest(
+                    "managed-export-origin-v1",
+                    [run_id, repository.original_generation.hex()],
+                )
+                store_identity = f"v1.{origin[:32]}.{origin}"
+            bundle = project_managed_decisions_provenance(
+                repository,
+                manifest,
+                staging,
+                cut,
+                max_companion_bytes=max_companion_bytes,
+            )
+            results_path = staging.root / "results.jsonl"
+            count = write_results_jsonl(
+                results_path,
+                repository.iter_results(run_id, high_water_mark=cut.result_high_water),
+            )
+            results = staging.put_stream(
+                _stream(results_path, maximum=max_companion_bytes),
+                "application/x-ndjson",
+            )
+        content = ManagedContent(catalog)
+        canonical_files = [
+            file for file in bundle.files if file.name.endswith(".jsonl")
+        ]
+        for file in canonical_files:
+            identity = file.artifact
+            assert identity.relative_path is not None
+            content.put_stream(
+                _stream(
+                    staging.root / identity.relative_path,
+                    maximum=max_companion_bytes,
+                    length=identity.byte_length,
+                ),
+                identity.media_type,
+                max_bytes=max_companion_bytes,
+                expected_sha256=identity.sha256,
+                expected_length=identity.byte_length,
+            )
+        if fault is not None:
+            fault("before_cut_seal", cut.cut_id)
+        with authority_repository(catalog) as repository, repository.transaction():
+            if read_result_cut(repository, run_id, cut.cut_id) != cut:
+                raise IntegrityError(
+                    "Decisions cut changed before its projection was sealed."
+                )
+            receipts = repository.receipt_store(run_id)
+            prefix = _prefix(cut.cut_id)
+            for file in canonical_files:
+                receipts.publish_reference(file.artifact, f"{prefix}/{file.name}")
+            raw_bundle = canonical_bytes(bundle)
+            if len(raw_bundle) > _METADATA_LIMIT:
+                raise IntegrityError("Decisions provenance metadata exceeds its limit.")
+            bundle_artifact = receipts.put(raw_bundle, "application/json")
+            receipts.publish_reference(bundle_artifact, f"{prefix}/provenance.json")
+            frozen = FrozenDecisionsCut(
+                selection=cut,
+                provenance=bundle_artifact,
+                results=results,
+                result_rows=count,
+                store_identity=store_identity,
+                coverage=coverage,
+            )
+            identity = receipts.put(canonical_bytes(frozen), "application/json")
+            receipts.publish_reference(identity, f"{prefix}/selection.json")
+    if fault is not None:
+        fault("after_cut_seal", cut.cut_id)
+    return frozen
+
+
+def _regenerate_csv(
+    source: Path,
+    destination: Path,
+    *,
+    name: str,
+    manifest: ExecutableRunManifestV8,
+    max_bytes: int,
+) -> None:
+    _, physical_type, _ = _provenance_types(
+        manifest, manifest.pair_presentations is not None
+    )
+    if name == "questions.csv":
+        row_type = QuestionProvenanceV1
+        columns = tuple(QuestionProvenanceV1.model_fields)
+    else:
+        row_type = physical_type
+        columns = _physical_columns(manifest, physical_type)
+    with (
+        open_regular_file(source, max_bytes=max_bytes) as stream,
+        destination.open("w", encoding="utf-8", newline="") as output,
+    ):
+        writer = csv.writer(output)
+        writer.writerow(columns)
+        for line in stream:
+            record = row_type.model_validate_json(line).model_dump(mode="json")
+            writer.writerow(
+                canonical_bytes(record.get(column)).decode("utf-8")
+                for column in columns
+            )
+
+
+def materialize_decisions_cut(
+    catalog: ManagedCatalog,
+    run_id: str,
+    cut_id: SHA256,
+    output: ArtifactStore,
+    *,
+    max_companion_bytes: int,
+) -> tuple[FrozenDecisionsCut, DecisionsProvenanceManifestV1]:
+    """Rebuild the selected bytes from the original catalog in a fresh process."""
+    require_separate_output(catalog.root, output.root)
+    with tempfile.TemporaryDirectory(
+        prefix=".cut-", dir=catalog.root.parent
+    ) as scratch:
+        paths = Path(scratch)
+        frozen, bundle, bundle_bytes, source, source_bytes = _collect_cut(
+            catalog, run_id, cut_id, paths, max_companion_bytes
+        )
+        manifest = _parse_source_seal(source_bytes)
+        if output.put(source_bytes, source.media_type) != source:
+            raise IntegrityError("Decisions export source seal differs from its cut.")
+        for file in bundle.files:
+            path = paths / file.name
+            if file.name.endswith(".csv"):
+                _regenerate_csv(
+                    path.with_suffix(".jsonl"),
+                    path,
+                    name=file.name,
+                    manifest=manifest,
+                    max_bytes=max_companion_bytes,
+                )
+            _publish_expected(output, path, file.artifact, max_companion_bytes)
+        _publish_expected(
+            output, paths / "results.jsonl", frozen.results, max_companion_bytes
+        )
+        output.put(bundle_bytes, frozen.provenance.media_type)
+    return frozen, bundle
+
+
+def _read_cut_seal(
+    repository: AuthorityRepository, cut: LogicalCutV1
+) -> FrozenDecisionsCut:
+    raw = repository.receipt_store(cut.run_id).read_reference(
+        f"{_prefix(cut.cut_id)}/selection.json", max_bytes=_METADATA_LIMIT
+    )
+    frozen = FrozenDecisionsCut.model_validate_json(raw)
+    if frozen.selection != cut or canonical_bytes(frozen) != raw:
+        raise IntegrityError("Decisions projection seal differs from its selected cut.")
+    return frozen
+
+
+def _collect_cut(
+    catalog: ManagedCatalog,
+    run_id: str,
+    cut_id: SHA256,
+    paths: Path,
+    max_companion_bytes: int,
+) -> tuple[
+    FrozenDecisionsCut, DecisionsProvenanceManifestV1, bytes, ArtifactIdentity, bytes
+]:
+    # Keep the pinned SQLite view off the export filesystem, which may be slow
+    # or temporarily unavailable. Only the read of selected data pins the WAL.
+    with catalog.snapshot_session() as session:
+        repository = AuthorityRepository(session)
+        cut = read_result_cut(repository, run_id, cut_id)
+        store = repository.receipt_store(run_id)
+        try:
+            frozen = _read_cut_seal(repository, cut)
+        except FileNotFoundError as exc:
+            raise LifecycleError(
+                "not_found", f"Decisions cut {cut_id} has no committed projection seal."
+            ) from exc
+        bundle_bytes = store.read(frozen.provenance, max_bytes=_METADATA_LIMIT)
+        bundle = _parse_manifest(bundle_bytes)
+        if (
+            canonical_bytes(bundle) != bundle_bytes
+            or bundle.run_id != run_id
+            or bundle.source_manifest_sha256 != cut.manifest_sha256
+            or (
+                bundle.result_high_water_mark,
+                bundle.usage_high_water_mark,
+                bundle.event_high_water_mark,
+            )
+            != (cut.result_high_water, cut.usage_high_water, cut.event_high_water)
+            or bundle.bundle_id
+            != semantic_digest(
+                f"decisions-provenance-v{bundle.provenance_manifest_version}",
+                [
+                    run_id,
+                    cut.manifest_sha256,
+                    cut.result_high_water,
+                    cut.usage_high_water,
+                    cut.event_high_water,
+                ],
+            )
+        ):
+            raise IntegrityError("Decisions provenance differs from its selected cut.")
+        source = repository.get_manifest(run_id).artifact
+        source_bytes = store.read(source, max_bytes=_METADATA_LIMIT)
+        for file in bundle.files:
+            if file.name.endswith(".jsonl"):
+                path = paths / file.name
+                with path.open("wb") as stream:
+                    copy_verified(
+                        repository.connection,
+                        file.artifact,
+                        stream,
+                        max_bytes=max_companion_bytes,
+                    )
+        results_path = paths / "results.jsonl"
+        result_count = write_results_jsonl(
+            results_path,
+            repository.iter_results(run_id, high_water_mark=cut.result_high_water),
+        )
+        if result_count != frozen.result_rows:
+            raise IntegrityError("Decisions cut result membership changed.")
+    return frozen, bundle, bundle_bytes, source, source_bytes
+
+
+def _portable_bytes(directory: Path, artifact: ArtifactIdentity, limit: int) -> bytes:
+    return ArtifactStore(directory, create=False, bounded_reads=True).read(
+        artifact, max_bytes=limit
+    )
+
+
+def _read_portable_seal(
+    store: ArtifactStore, expected: SHA256
+) -> ExecutableRunManifestV8:
+    with open_regular_file(
+        store.reference_path(f"objects/{expected[:2]}/{expected}"),
+        max_bytes=_METADATA_LIMIT,
+    ) as stream:
+        raw = stream.read(_METADATA_LIMIT + 1)
+    if bytes_digest(raw) != expected:
+        raise IntegrityError("Decisions export source seal differs from its cut.")
+    return _parse_source_seal(raw)
+
+
+def _parse_source_seal(raw: bytes) -> ExecutableRunManifestV8:
+    manifest = parse_executable_manifest(raw)
+    if (
+        not isinstance(manifest, ExecutableRunManifestV8)
+        or canonical_bytes(manifest) != raw
+    ):
+        raise IntegrityError("Decisions export requires a canonical Decisions seal.")
+    return manifest
+
+
+def publish_managed_decisions_handoff(
+    catalog: ManagedCatalog,
+    run_id: str,
+    destination: Path,
+    *,
+    cut_id: SHA256 | None = None,
+) -> DecisionsHandoffReportV5:
+    """Publish a verified research-only receipt after an immutable authority cut."""
+    require_separate_output(catalog.root, destination)
+    cut_id = (
+        freeze_decisions_cut(
+            catalog, run_id, max_companion_bytes=_ROWS_LIMIT
+        ).selection.cut_id
+        if cut_id is None
+        else _CUT_ID.validate_python(cut_id)
+    )
+    try:
+        output = ArtifactStore(destination, bounded_reads=True)
+        frozen, bundle = materialize_decisions_cut(
+            catalog, run_id, cut_id, output, max_companion_bytes=_ROWS_LIMIT
+        )
+        selection = frozen.selection
+        receipt = DecisionsHandoffV5(
+            run_id=run_id,
+            store_identity=frozen.store_identity,
+            source_manifest_sha256=selection.manifest_sha256,
+            bundle_id=bundle.bundle_id,
+            provenance_manifest=frozen.provenance,
+            result_high_water_mark=selection.result_high_water,
+            usage_high_water_mark=selection.usage_high_water,
+            event_high_water_mark=selection.event_high_water,
+            result_rows=frozen.result_rows,
+            results=frozen.results,
+            coverage=frozen.coverage,
+        )
+        manifest = _read_portable_seal(output, receipt.source_manifest_sha256)
+        _verify_snapshot(output.root, receipt, manifest, read_object=_portable_bytes)
+        raw = canonical_bytes(receipt)
+        if len(raw) > _RECEIPT_LIMIT:
+            raise IntegrityError("Decisions handoff metadata exceeds its limit.")
+        identity = output.put(raw, "application/json")
+        output.publish_reference(identity, "handoff.json")
+    except (OSError, PersistenceError) as exc:
+        raise LifecycleError(
+            "execution",
+            f"Decisions export publication did not complete. Recover cut {cut_id} "
+            "with --cut-id and use a new destination if it contains another cut.",
+        ) from exc
+    report = _report(output.root, receipt, identity.sha256)
+    assert isinstance(report, DecisionsHandoffReportV5)
+    return report
+
+
+def open_portable_decisions_handoff(
+    run_id: str, destination: Path, handoff_sha256: SHA256
+) -> DecisionsHandoffReportV5:
+    """Verify an export without credentials, its active store, or SQLite."""
+    root, receipt = _verify_portable_handoff(run_id, destination, handoff_sha256)
+    report = _report(root, receipt, handoff_sha256)
+    assert isinstance(report, DecisionsHandoffReportV5)
+    return report
+
+
+def read_portable_decisions_delivery(
+    run_id: str,
+    destination: Path,
+    handoff_sha256: SHA256,
+    *,
+    kind: DecisionsDeliveryKind,
+    max_bytes: int,
+) -> DecisionsDeliveryV1:
+    root, receipt = _verify_portable_handoff(run_id, destination, handoff_sha256)
+    return deliver_decisions_companion(
+        root,
+        receipt,
+        handoff_sha256,
+        kind=kind,
+        max_bytes=max_bytes,
+        read_object=_portable_bytes,
+    )
+
+
+def _verify_portable_handoff(
+    run_id: str, destination: Path, handoff_sha256: SHA256
+) -> tuple[Path, DecisionsHandoffV5]:
+    output = ArtifactStore(destination, create=False, bounded_reads=True)
+    raw = output.read_reference("handoff.json", max_bytes=_RECEIPT_LIMIT)
+    if bytes_digest(raw) != handoff_sha256:
+        raise IntegrityError("Decisions export differs from the pinned receipt.")
+    receipt = DecisionsHandoffV5.model_validate_json(raw)
+    if receipt.run_id != run_id or canonical_bytes(receipt) != raw:
+        raise IntegrityError("Decisions export differs from the selected run.")
+    if (
+        output.read(
+            ArtifactIdentity(
+                sha256=handoff_sha256,
+                byte_length=len(raw),
+                media_type="application/json",
+                relative_path=f"objects/{handoff_sha256[:2]}/{handoff_sha256}",
+            ),
+            max_bytes=_RECEIPT_LIMIT,
+        )
+        != raw
+    ):
+        raise IntegrityError("Decisions export receipt differs from its object.")
+    manifest = _read_portable_seal(output, receipt.source_manifest_sha256)
+    _verify_snapshot(output.root, receipt, manifest, read_object=_portable_bytes)
+    return output.root, receipt
+
+
+def _publish_expected(
+    output: ArtifactStore, path: Path, expected: ArtifactIdentity, max_bytes: int
+) -> None:
+    actual = output.put_stream(
+        _stream(path, maximum=max_bytes, length=expected.byte_length),
+        expected.media_type,
+        expected_sha256=expected.sha256,
+        expected_length=expected.byte_length,
+    )
+    if actual != expected:
+        raise IntegrityError("Regenerated Decisions artifact differs from its cut.")

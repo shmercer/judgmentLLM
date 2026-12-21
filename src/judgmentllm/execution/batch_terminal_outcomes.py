@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from judgmentllm._lifecycle_store import status_repository
 from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
     AnthropicBatchMemberReceiptV1,
@@ -37,9 +38,12 @@ from judgmentllm.execution.batch_exports import (
     audit_records,
     export_batch_audit,
 )
+from judgmentllm.execution.managed_batch_exports import inspect_managed_batch_audit
 from judgmentllm.gemini_batch_models import RPCCode
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import directory_uses_authority
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -47,8 +51,9 @@ from judgmentllm.persistence.hashing import (
 )
 from judgmentllm.persistence.models import ID, SHA256, ArtifactIdentity, IntegrityError
 from judgmentllm.persistence.native_batch import latest, read_registered_metadata
-from judgmentllm.persistence.repository import ReadOnlyRepository
+from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
 from judgmentllm.planning import stable_id
+from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.providers.openai_batch_response import OpenAIBatchFailureCategory
 
 MAX_OUTCOME_RECORDS = 1_000_000
@@ -88,7 +93,7 @@ class BatchTerminalOutcomesV1(EvidenceModel):
 
 
 def _verify_original_receipt(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     cut: BatchAuditCutV1,
     member: BatchMemberV1,
     receipt: BatchMemberReceiptV1,
@@ -146,7 +151,7 @@ def _verify_original_receipt(
 
 
 def _anthropic_diagnostic(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     cut: BatchAuditCutV1,
     member: BatchMemberV1,
     receipt: AnthropicBatchMemberReceiptV1,
@@ -222,7 +227,7 @@ def _anthropic_diagnostic(
 
 
 def _verify_pinned_gemini_controls(
-    repository: ReadOnlyRepository,
+    repository: Repository,
     directory: Path,
     run_id: str,
     cut: BatchAuditCutV1,
@@ -276,8 +281,13 @@ def write_batch_terminal_outcomes(
     destination: Path,
     scratch_directory: Path,
 ) -> BatchTerminalOutcomesV1:
-    repository = ReadOnlyRepository(
-        root, preserve_files=True, scratch_directory=scratch_directory
+    managed = directory_uses_authority(root)
+    reader = (
+        status_repository(root)
+        if managed
+        else ReadOnlyRepository(
+            root, preserve_files=True, scratch_directory=scratch_directory
+        )
     )
     output = ArtifactStore(destination, create=False, bounded_reads=True)
     if output.root != destination:
@@ -285,8 +295,9 @@ def write_batch_terminal_outcomes(
             "Batch terminal outcomes destination changed before export"
         )
     with ExitStack() as staging:
-        with repository:
-            repository.connection.execute("BEGIN")
+        with reader as repository:
+            if not managed:
+                repository.connection.execute("BEGIN")
             run = repository.get_run(run_id)
             if run.manifest_sha256 != source_manifest_sha256:
                 raise IntegrityError("Batch preparation differs from its pin")
@@ -309,14 +320,30 @@ def write_batch_terminal_outcomes(
                 raise IntegrityError(
                     "Batch terminal outcomes require the original run directory"
                 )
-            audit = export_batch_audit(
-                run_id,
-                root,
-                bundle_id=bundle_id,
-                scratch_directory=scratch_directory,
-                _expected_manifest_sha256=audit_manifest_sha256,
-                _inspection=repository,
-            )
+            store = ArtifactStore(directory, create=False, bounded_reads=True)
+            if isinstance(repository, AuthorityRepository):
+                manifest = _load_manifest(repository, run_id, unsealed=False)
+                audit = inspect_managed_batch_audit(
+                    repository, store, manifest, bundle_id
+                )
+                if (
+                    bytes_digest(canonical_bytes(audit.manifest))
+                    != audit_manifest_sha256
+                ):
+                    raise IntegrityError(
+                        "Batch terminal outcomes differ from the pinned audit"
+                    )
+            elif isinstance(repository, ReadOnlyRepository):
+                audit = export_batch_audit(
+                    run_id,
+                    root,
+                    bundle_id=bundle_id,
+                    scratch_directory=scratch_directory,
+                    _expected_manifest_sha256=audit_manifest_sha256,
+                    _inspection=repository,
+                )
+            else:
+                raise IntegrityError("Batch terminal outcomes lack a checked reader")
             if not (
                 (provider == "openai" and isinstance(audit, BatchAuditReportV2))
                 or (provider == "anthropic" and isinstance(audit, BatchAuditReportV3))
@@ -327,7 +354,6 @@ def write_batch_terminal_outcomes(
                     "Unsupported Batch terminal diagnostics audit",
                 )
             cut = audit.manifest.cut
-            store = ArtifactStore(directory, create=False, bounded_reads=True)
             files = {file.name: file for file in audit.manifest.files}
             companion = files["members.jsonl"]
             if provider == "gemini":

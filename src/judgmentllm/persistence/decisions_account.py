@@ -12,8 +12,12 @@ from typing import Literal
 from pydantic import Field
 
 from judgmentllm.decisions._base import DecisionsModel
-from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
-from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
 from judgmentllm.persistence.models import SHA256, IntegrityError, NotFoundError
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.transport import PhysicalRequestIdentityV1, physical_identity
@@ -142,13 +146,44 @@ def _verify_original(
 
 def register_account_proof(
     repository: Repository,
-    store: ArtifactStore,
+    store: ArtifactStore | None,
     proof: OpenAIDecisionsAccountProofV1,
     *,
     owner_token: str,
 ) -> None:
     run_id = proof.identity.run_id
     repository.require_owner(run_id, owner_token)
+    if repository.managed_authority:
+        from judgmentllm.persistence.authority import ReservedEvidence
+        from judgmentllm.persistence.authority_repository import AuthorityRepository
+
+        assert isinstance(repository, AuthorityRepository)
+        data = canonical_bytes(proof)
+
+        def register() -> None:
+            _verify_original(repository, proof, sending=True)
+            receipts = repository.receipt_store(run_id)
+            artifact = receipts.put(data, _MEDIA)
+            receipts.publish_reference(
+                artifact, account_proof_reference(proof.identity.submission_id)
+            )
+            repository._register_artifact(  # pyright: ignore[reportPrivateUsage]
+                run_id, artifact, event_state=_DOMAIN
+            )
+
+        repository.record_reserved_fact(
+            ReservedEvidence(
+                run_id,
+                proof.identity.submission_id,
+                semantic_digest("managed-openai-account-proof-v1", proof),
+                32 * 1024 + 4 * len(data),
+            ),
+            owner_token,
+            register,
+        )
+        return
+    if store is None:
+        raise IntegrityError("Historical credential proof requires its original store.")
     artifact = store.put(canonical_bytes(proof), _MEDIA)
     store.publish_reference(
         artifact, account_proof_reference(proof.identity.submission_id)
@@ -161,15 +196,18 @@ def register_account_proof(
 
 
 def read_account_proof(
-    repository: Repository, store: ArtifactStore, run_id: str, submission_id: str
+    repository: Repository, store: ArtifactStore | None, run_id: str, submission_id: str
 ) -> OpenAIDecisionsAccountProofV1 | None:
     """Open the owned commitment. Absence is never proof for a historical send."""
+    receipts = (
+        repository.receipt_store(run_id) if repository.managed_authority else store
+    )
+    if receipts is None:
+        raise IntegrityError("Historical credential proof requires its original store.")
     try:
-        with open_regular_file(
-            store.reference_path(account_proof_reference(submission_id)),
-            max_bytes=_MAX_BYTES,
-        ) as stream:
-            raw = stream.read(_MAX_BYTES + 1)
+        raw = receipts.read_reference(
+            account_proof_reference(submission_id), max_bytes=_MAX_BYTES
+        )
     except FileNotFoundError:
         return None
     except OSError:
@@ -191,7 +229,8 @@ def read_account_proof(
         or registered.byte_length != len(raw)
     ):
         raise IntegrityError("OpenAI Decisions credential proof is invalid")
-    store.verify(registered)
+    if not repository.managed_authority:
+        receipts.verify(registered)
     _verify_original(repository, proof)
     event = repository.connection.execute(
         """SELECT 1 FROM events binding

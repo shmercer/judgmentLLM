@@ -8,7 +8,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from judgmentllm._gemini_batch_wire import drain_controlled_close
 from judgmentllm.batch_models import (
@@ -30,12 +30,17 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.evidence._base import EvidenceIdentity
-from judgmentllm.evidence.usage import ProviderUsage
+from judgmentllm.evidence.usage import ProviderUsage, ReportedUsageInput
 from judgmentllm.execution.processing import interpret
 from judgmentllm.gemini_batch_models import ScreenedBatchRow
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.output_contracts import AssessmentOutputContract
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import ReservedEvidence
+from judgmentllm.persistence.authority_batch import (
+    ManagedBatchDispatchV1,
+    read_batch_dispatch,
+)
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -53,6 +58,8 @@ from judgmentllm.persistence.native_batch import (
     latest,
     put,
     read_reference,
+    read_registered_metadata,
+    record_operation_intent,
     record_stop,
     register,
     require_storage,
@@ -83,6 +90,7 @@ from judgmentllm.providers.batch_protocol import (
     BatchAdapter,
     BatchCreateBody,
     BatchEvidenceWithheld,
+    BatchReceiptDecoder,
     BatchUpload,
     DirectCreateBatchAdapter,
     FileUploadBatchAdapter,
@@ -90,6 +98,10 @@ from judgmentllm.providers.batch_protocol import (
     result_index_scope,
 )
 from judgmentllm.providers.protocol import ProviderResponse
+
+if TYPE_CHECKING:
+    from judgmentllm.persistence.authority_execution import ManagedExecutor
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
 
 T = TypeVar("T")
 Fault = Callable[[str, str], None]
@@ -655,16 +667,9 @@ class BatchSession(AbstractContextManager["BatchSession"]):
     def accept_receipt(
         self, intent: BatchOperationIntentV1, receipt: BatchOperationReceiptV1
     ) -> None:
-        receipt = self.adapter.decode_receipt(canonical_bytes(receipt), intent)
+        receipt = verify_operation_receipt(self.adapter, intent, receipt)
         if receipt.outcome == "unresolved":
             return
-        if receipt.fence is not None and (
-            receipt.fence.instance_id != intent.instance_id
-            or receipt.fence.service_id != intent.service_id
-            or receipt.fence.intent_sha256 != bytes_digest(canonical_bytes(intent))
-            or receipt.fence.sender_token != intent.owner_token
-        ):
-            raise IntegrityError("nonacceptance fence differs from earlier sender")
         artifact = self.publish_receipt(intent, receipt)
         self.project_receipt(intent, receipt, artifact)
 
@@ -691,87 +696,9 @@ class BatchSession(AbstractContextManager["BatchSession"]):
         receipt: BatchOperationReceiptV1,
         artifact: ArtifactIdentity,
     ) -> None:
-        with self.repository.execution_transaction(self.run_id, self.token):
-            register(self.repository, self.run_id, artifact)
-            if (
-                self.repository.connection.execute(
-                    "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='operation' AND entity_id=? AND receipt_sha256=?",
-                    (self.run_id, intent.instance_id, artifact.sha256),
-                ).fetchone()
-                is None
-            ):
-                self.repository.connection.execute(
-                    "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) VALUES (?,'operation',?,?,?)",
-                    (
-                        self.run_id,
-                        intent.instance_id,
-                        artifact.sha256,
-                        canonical_bytes(receipt).decode(),
-                    ),
-                )
-            if intent.kind == "create":
-                submission = self.repository.get_submission(
-                    self.run_id, intent.instance_id
-                )
-                target = (
-                    "acknowledged"
-                    if receipt.outcome == "accepted"
-                    else "confirmed_not_submitted"
-                )
-                if submission.state in ("submitting", "uncertain"):
-                    self.repository.transition(
-                        "submission",
-                        self.run_id,
-                        intent.instance_id,
-                        target,
-                        remote_id=receipt.remote_id,
-                    )
-                if receipt.outcome == "accepted":
-                    self.repository.connection.execute(
-                        "UPDATE batches SET remote_id=?,state='submitted' WHERE run_id=? AND batch_uid=? AND (remote_id IS NULL OR remote_id=?)",
-                        (
-                            receipt.remote_id,
-                            self.run_id,
-                            intent.shard_id,
-                            receipt.remote_id,
-                        ),
-                    )
-                    for member in members_for_manifest(
-                        self.repository, self.run_id, intent.shard_id
-                    ):
-                        attempt = self.repository.get_attempt(
-                            self.run_id, member.attempt_id
-                        )
-                        if attempt.state == "prepared":
-                            for state in ("claimed", "submitting", "acknowledged"):
-                                self.repository.transition(
-                                    "attempt", self.run_id, member.attempt_id, state
-                                )
-                            request = self.repository.get_request(
-                                self.run_id, member.request_uid
-                            )
-                            if request.state != "active":
-                                self.repository.transition(
-                                    "request",
-                                    self.run_id,
-                                    member.request_uid,
-                                    "active",
-                                    authorization_id=attempt.authorization_id,
-                                )
-                            for task in self.repository.attempt_task_ids(
-                                self.run_id, member.attempt_id
-                            ):
-                                if (
-                                    self.repository.get_task(self.run_id, task).state
-                                    != "active"
-                                ):
-                                    self.repository.transition(
-                                        "task",
-                                        self.run_id,
-                                        task,
-                                        "active",
-                                        authorization_id=attempt.authorization_id,
-                                    )
+        project_operation_receipt(
+            self.repository, intent, receipt, artifact, owner_token=self.token
+        )
         self.checkpoint("after_batch_operation_commit", intent.instance_id)
 
     async def recover_operations(self) -> None:
@@ -893,20 +820,9 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             def guard() -> None:
                 self.forward_guard(intent)
 
-            if isinstance(payload, BatchCreateBody):
-                if not isinstance(self.adapter, DirectCreateBatchAdapter):
-                    raise IntegrityError(
-                        "Batch adapter cannot send a verified create body"
-                    )
-                raw = await self.adapter.invoke_direct_create(intent, payload, guard)
-            elif isinstance(payload, BatchUpload):
-                if not isinstance(self.adapter, FileUploadBatchAdapter):
-                    raise IntegrityError("Batch adapter cannot send a verified upload")
-                raw = await self.adapter.invoke_file_upload(intent, payload, guard)
-            else:
-                raw = await self.adapter.invoke(
-                    intent, self.budget.payload(payload), guard
-                )
+            raw = await invoke_prepared_operation(
+                self.adapter, intent, payload, self.budget, guard
+            )
             self.checkpoint("after_batch_forward", instance)
             receipt = self.adapter.decode_receipt(raw, intent)
             self.accept_receipt(intent, receipt)
@@ -960,35 +876,14 @@ class BatchSession(AbstractContextManager["BatchSession"]):
             body = self.store.hash_only(
                 intent.payload_sha256, len(payload), "application/json"
             )
-        with self.repository.execution_transaction(self.run_id, self.token):
-            register(self.repository, self.run_id, artifact)
-            register(self.repository, self.run_id, body)
-            self.repository.connection.execute(
-                "INSERT INTO batch_operations VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    self.run_id,
-                    logical,
-                    instance,
-                    sequence,
-                    kind,
-                    shard.shard_id,
-                    artifact.sha256,
-                    canonical_bytes(intent).decode(),
-                ),
-            )
-            if kind == "create":
-                record = SubmissionRecord(
-                    run_id=self.run_id,
-                    submission_id=instance,
-                    correlation_id=instance,
-                    payload_sha256=intent.payload_sha256,
-                    batch_uid=shard.shard_id,
-                )
-                self.repository._insert("submissions", record)  # pyright: ignore[reportPrivateUsage]
-                self.repository.transition(
-                    "submission", self.run_id, instance, "submitting"
-                )
-            self.bind_intent(intent)
+        record_operation_intent(
+            self.repository,
+            intent,
+            artifact,
+            body,
+            owner_token=self.token,
+            bind=self.bind_intent,
+        )
         self.checkpoint("after_batch_intent", instance)
         return intent
 
@@ -1014,25 +909,7 @@ class BatchSession(AbstractContextManager["BatchSession"]):
 
     def shard_payload(self, shard: BatchShardV1) -> bytes:
         assert self.prepared is not None
-        if shard.context != self.adapter.context():
-            raise IntegrityError("unfinished shard requires its original fixture")
-        payload, media = frame_shard(
-            self.manifest.batch_context,
-            (
-                encode_row(
-                    member.member_key,
-                    reconstruct(self.prepared, self.adapter, member)[1],
-                )
-                for member in members_for(self.prepared, shard.shard_id)
-            ),
-        )
-        if (bytes_digest(payload), len(payload), media) != (
-            shard.input.sha256,
-            shard.input.byte_length,
-            shard.input.media_type,
-        ):
-            raise IntegrityError("batch shard bytes differ from seal")
-        return payload
+        return verified_batch_payload(self.prepared, self.adapter, shard)
 
     async def submit_shard(
         self, shard: BatchShardV1, payload: bytes
@@ -1339,43 +1216,11 @@ class BatchSession(AbstractContextManager["BatchSession"]):
     ) -> str:
         assert self.prepared is not None
         _, response, reported, safe, exact = screened
-        expected_key = semantic_digest(
-            "batch-observation-v1",
-            [member.member_key, "error" if response.kind != "response" else "output"],
+        identity, usage = screened_batch_facts(
+            self.manifest, member, submission, response, reported
         )
-        if response.observation_key != expected_key:
-            raise IntegrityError(
-                "batch observation key differs from sealed attribution"
-            )
-        observation_id = semantic_digest(
-            "batch-observation-id-v1", [submission.submission_id, member.member_key]
-        )
-        identity = EvidenceIdentity(
-            run_id=self.run_id,
-            request_uid=member.request_uid,
-            attempt_id=member.attempt_id,
-            submission_id=submission.submission_id,
-            observation_id=observation_id,
-        )
-        usage = ProviderUsage.model_validate(
-            {
-                **identity.model_dump(exclude={"schema_version"}),
-                **reported.model_dump(exclude={"schema_version"}),
-                "provider": self.manifest.generation.provider,
-                "endpoint": self.manifest.generation.endpoint,
-                "requested_model": self.manifest.generation.model,
-                "observation_kind": response.kind,
-                "invocation_kind": "native_batch",
-                **(
-                    response.evidence.observation_context.model_dump(
-                        exclude={"schema_version"}
-                    )
-                    if response.evidence is not None
-                    and response.evidence.observation_context is not None
-                    else {}
-                ),
-            }
-        )
+        observation_id = identity.observation_id
+        assert observation_id is not None
         prior = read_reference(
             self.repository,
             self.run_id,
@@ -1886,24 +1731,26 @@ class BatchSession(AbstractContextManager["BatchSession"]):
                     return
 
     def finish(self) -> None:
-        if stopped(self.repository, self.run_id):
-            return
-        summary = self.repository.summary(self.run_id)
-        if summary.results:
-            target = (
-                "completed"
-                if summary.logical_completed_tasks == summary.tasks
-                else "partial"
-            )
-            with self.repository.execution_transaction(self.run_id, self.token):
-                state = self.repository.get_run(self.run_id).state
-                if state in ("submitted", "partial", "failed"):
-                    self.repository.transition(
-                        "run", self.run_id, self.run_id, "running"
-                    )
-                    state = "running"
-                if state == "running":
-                    self.repository.transition("run", self.run_id, self.run_id, target)
+        project_batch_finish(self.repository, self.run_id, self.token)
+
+
+def project_batch_finish(repository: Repository, run_id: str, owner_token: str) -> None:
+    if stopped(repository, run_id):
+        return
+    summary = repository.summary(run_id)
+    if summary.results:
+        target = (
+            "completed"
+            if summary.logical_completed_tasks == summary.tasks
+            else "partial"
+        )
+        with repository.execution_transaction(run_id, owner_token):
+            state = repository.get_run(run_id).state
+            if state in ("submitted", "partial", "failed"):
+                repository.transition("run", run_id, run_id, "running")
+                state = "running"
+            if state == "running":
+                repository.transition("run", run_id, run_id, target)
 
 
 def members_for_manifest(
@@ -1914,3 +1761,356 @@ def members_for_manifest(
         (run_id, shard_id),
     ):
         yield BatchMemberV1.model_validate_json(row[0])
+
+
+def screened_batch_facts(
+    manifest: NativeBatchManifest,
+    member: BatchMemberV1,
+    submission: SubmissionRecord,
+    response: ProviderResponse,
+    reported: ReportedUsageInput,
+) -> tuple[EvidenceIdentity, ProviderUsage]:
+    """Bind screened usage and observation to the original scientific member."""
+    expected_key = semantic_digest(
+        "batch-observation-v1",
+        [member.member_key, "error" if response.kind != "response" else "output"],
+    )
+    if response.observation_key != expected_key:
+        raise IntegrityError("batch observation key differs from sealed attribution")
+    observation_id = semantic_digest(
+        "batch-observation-id-v1", [submission.submission_id, member.member_key]
+    )
+    identity = EvidenceIdentity(
+        run_id=member.run_id,
+        request_uid=member.request_uid,
+        attempt_id=member.attempt_id,
+        submission_id=submission.submission_id,
+        observation_id=observation_id,
+    )
+    usage = ProviderUsage.model_validate(
+        {
+            **identity.model_dump(exclude={"schema_version"}),
+            **reported.model_dump(exclude={"schema_version"}),
+            "provider": manifest.generation.provider,
+            "endpoint": manifest.generation.endpoint,
+            "requested_model": manifest.generation.model,
+            "observation_kind": response.kind,
+            "invocation_kind": "native_batch",
+            **(
+                response.evidence.observation_context.model_dump(
+                    exclude={"schema_version"}
+                )
+                if response.evidence is not None
+                and response.evidence.observation_context is not None
+                else {}
+            ),
+        }
+    )
+    return identity, usage
+
+
+def project_operation_receipt(
+    repository: Repository,
+    intent: BatchOperationIntentV1,
+    receipt: BatchOperationReceiptV1,
+    artifact: ArtifactIdentity,
+    *,
+    owner_token: str,
+) -> None:
+    """Project an independently validated provider disposition under ownership."""
+    run_id = intent.run_id
+    with repository.execution_transaction(run_id, owner_token):
+        register(repository, run_id, artifact)
+        if (
+            repository.connection.execute(
+                "SELECT 1 FROM batch_facts WHERE run_id=? AND kind='operation' AND entity_id=? AND receipt_sha256=?",
+                (run_id, intent.instance_id, artifact.sha256),
+            ).fetchone()
+            is None
+        ):
+            repository.connection.execute(
+                "INSERT INTO batch_facts(run_id,kind,entity_id,receipt_sha256,record_json) VALUES (?,'operation',?,?,?)",
+                (
+                    run_id,
+                    intent.instance_id,
+                    artifact.sha256,
+                    canonical_bytes(receipt).decode(),
+                ),
+            )
+        if intent.kind == "create":
+            submission = repository.get_submission(run_id, intent.instance_id)
+            target = (
+                "acknowledged"
+                if receipt.outcome == "accepted"
+                else "confirmed_not_submitted"
+            )
+            if submission.state in ("submitting", "uncertain"):
+                repository.transition(
+                    "submission",
+                    run_id,
+                    intent.instance_id,
+                    target,
+                    remote_id=receipt.remote_id,
+                )
+            if receipt.outcome == "accepted":
+                repository.connection.execute(
+                    "UPDATE batches SET remote_id=?,state='submitted' WHERE run_id=? AND batch_uid=? AND (remote_id IS NULL OR remote_id=?)",
+                    (
+                        receipt.remote_id,
+                        run_id,
+                        intent.shard_id,
+                        receipt.remote_id,
+                    ),
+                )
+                for member in members_for_manifest(repository, run_id, intent.shard_id):
+                    attempt = repository.get_attempt(run_id, member.attempt_id)
+                    if attempt.state == "prepared":
+                        for state in ("claimed", "submitting", "acknowledged"):
+                            repository.transition(
+                                "attempt", run_id, member.attempt_id, state
+                            )
+                        request = repository.get_request(run_id, member.request_uid)
+                        if request.state != "active":
+                            repository.transition(
+                                "request",
+                                run_id,
+                                member.request_uid,
+                                "active",
+                                authorization_id=attempt.authorization_id,
+                            )
+                        for task in repository.attempt_task_ids(
+                            run_id, member.attempt_id
+                        ):
+                            if repository.get_task(run_id, task).state != "active":
+                                repository.transition(
+                                    "task",
+                                    run_id,
+                                    task,
+                                    "active",
+                                    authorization_id=attempt.authorization_id,
+                                )
+
+
+def verify_operation_receipt(
+    adapter: BatchReceiptDecoder,
+    intent: BatchOperationIntentV1,
+    receipt: BatchOperationReceiptV1,
+) -> BatchOperationReceiptV1:
+    """Apply the provider's receipt validator and original nonacceptance fence."""
+    checked = adapter.decode_receipt(canonical_bytes(receipt), intent)
+    fence = checked.fence
+    if (
+        checked.outcome != "unresolved"
+        and fence is not None
+        and (
+            fence.instance_id != intent.instance_id
+            or fence.service_id != intent.service_id
+            or fence.intent_sha256 != bytes_digest(canonical_bytes(intent))
+            or fence.sender_token != intent.owner_token
+        )
+    ):
+        raise IntegrityError("nonacceptance fence differs from earlier sender")
+    return checked
+
+
+def original_operation_id(
+    run_id: str, shard_id: str, kind: str, remote_id: str | None
+) -> tuple[str, str]:
+    logical = semantic_digest(
+        "batch-logical-operation-v1", [run_id, shard_id, kind, remote_id]
+    )
+    return logical, semantic_digest("batch-operation-instance-v1", [logical, 1])
+
+
+def verified_batch_payload(
+    prepared: PreparedRun, adapter: BatchAdapter, shard: BatchShardV1
+) -> bytes:
+    """Reconstruct sealed outbound bytes under the owning local read scope."""
+    manifest = prepared.manifest
+    if (
+        not isinstance(manifest, NativeBatchManifest)
+        or shard.context != adapter.context()
+    ):
+        raise IntegrityError("unfinished shard requires its original fixture")
+    payload, media = frame_shard(
+        manifest.batch_context,
+        (
+            encode_row(member.member_key, reconstruct(prepared, adapter, member)[1])
+            for member in members_for(prepared, shard.shard_id)
+        ),
+    )
+    if (bytes_digest(payload), len(payload), media) != (
+        shard.input.sha256,
+        shard.input.byte_length,
+        shard.input.media_type,
+    ):
+        raise IntegrityError("batch shard bytes differ from seal")
+    return payload
+
+
+async def invoke_prepared_operation(
+    adapter: BatchAdapter,
+    intent: BatchOperationIntentV1,
+    payload: bytes | BatchUpload | BatchCreateBody,
+    budget: InvocationBudget,
+    guard: Callable[[], None],
+) -> bytes:
+    """Use the existing provider-specific forwarding boundary."""
+    if isinstance(payload, BatchCreateBody):
+        if not isinstance(adapter, DirectCreateBatchAdapter):
+            raise IntegrityError("Batch adapter cannot send a verified create body")
+        return await adapter.invoke_direct_create(intent, payload, guard)
+    if isinstance(payload, BatchUpload):
+        if not isinstance(adapter, FileUploadBatchAdapter):
+            raise IntegrityError("Batch adapter cannot send a verified upload")
+        return await adapter.invoke_file_upload(intent, payload, guard)
+    return await adapter.invoke(intent, budget.payload(payload), guard)
+
+
+async def invoke_managed_batch_operation(
+    executor: ManagedExecutor,
+    adapter: BatchAdapter,
+    budget: InvocationBudget,
+    intent: BatchOperationIntentV1,
+    body: ArtifactIdentity,
+    payload: bytes | BatchUpload | BatchCreateBody,
+    *,
+    evidence_bytes: int,
+    admission_limit: int,
+    free_space_floor: int,
+    bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
+    fault: Fault | None = None,
+    dispatch: ManagedBatchDispatchV1 | None = None,
+    bind_receipt: Callable[[AuthorityRepository, BatchOperationReceiptV1], None]
+    | None = None,
+) -> BatchOperationReceiptV1 | None:
+    """Forward a route-admitted operation using its checked, one-use authority."""
+    from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
+    from judgmentllm.providers.batch_mock import MockBatchAdapter
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+    if not (
+        isinstance(adapter, MockBatchAdapter)
+        or isinstance(adapter, OpenAIBatchAdapter)
+        and dispatch is not None
+        and dispatch.action in ("submit", "advance", "retry")
+        and intent.kind in ("upload", "create")
+        or isinstance(adapter, AnthropicBatchAdapter)
+        and dispatch is not None
+        and dispatch.action in ("submit", "advance", "retry")
+        and intent.kind == "create"
+        and isinstance(payload, BatchCreateBody)
+    ):
+        raise LifecycleError(
+            "unsupported_capability",
+            "Managed production Batch operations require their qualified provider controller.",
+        )
+    if intent.service_id != adapter.identity or (
+        payload.identity != body
+        if isinstance(payload, (BatchUpload, BatchCreateBody))
+        else (bytes_digest(payload), len(payload)) != (body.sha256, body.byte_length)
+    ):
+        raise IntegrityError(
+            "Managed Batch transport differs from the admitted intent."
+        )
+    permit = executor.commit_batch_intent(
+        intent,
+        body,
+        evidence_bytes=evidence_bytes,
+        admission_limit=admission_limit,
+        free_space_floor=free_space_floor,
+        bind=bind,
+        dispatch=dispatch,
+    )
+
+    async def record() -> BatchOperationReceiptV1:
+        raw = await invoke_prepared_operation(
+            adapter, intent, payload, budget, lambda: permit.consume(intent.instance_id)
+        )
+        if fault is not None:
+            fault("after_batch_forward", intent.instance_id)
+        receipt = adapter.decode_receipt(raw, intent)
+        commit_managed_operation_receipt(
+            executor, adapter, intent, receipt, bind=bind_receipt
+        )
+        return receipt
+
+    try:
+        return await budget.call(record)
+    except (TimeoutError, OSError):
+        return None
+
+
+def commit_managed_operation_receipt(
+    executor: ManagedExecutor,
+    adapter: BatchReceiptDecoder,
+    intent: BatchOperationIntentV1,
+    receipt: BatchOperationReceiptV1,
+    *,
+    bind: Callable[[AuthorityRepository, BatchOperationReceiptV1], None] | None = None,
+) -> bool:
+    """Bind a terminal Batch receipt and its projection in one reserved commit."""
+    if intent.run_id != executor.run_id or adapter.identity != intent.service_id:
+        raise IntegrityError(
+            "Managed Batch receipt differs from its original operation."
+        )
+    receipt = verify_operation_receipt(adapter, intent, receipt)
+    if receipt.outcome == "unresolved":
+        return False
+    run_id = executor.run_id
+    raw = canonical_bytes(receipt)
+    with executor.repository() as repository:
+        if repository.get_run(run_id).provider != "mock":
+            read_batch_dispatch(repository, intent)
+        record = repository.connection.execute(
+            "SELECT intent_sha256, record_json FROM batch_operations WHERE run_id=? AND instance_id=?",
+            (run_id, intent.instance_id),
+        ).fetchone()
+        encoded = canonical_bytes(intent)
+        if record is None or tuple(record) != (bytes_digest(encoded), encoded.decode()):
+            raise IntegrityError(
+                "Managed Batch receipt lacks its exact checked intent."
+            )
+        if read_registered_metadata(repository, run_id, record[0]) != encoded:
+            raise IntegrityError(
+                "Managed Batch receipt differs from its retained intent."
+            )
+        members = 0
+        if intent.kind == "create" and receipt.outcome == "accepted":
+            existing = repository.connection.execute(
+                "SELECT 1 FROM submissions WHERE run_id=? AND remote_id=? "
+                "AND certainty='accepted' AND submission_id<>? LIMIT 1",
+                (run_id, receipt.remote_id, intent.instance_id),
+            ).fetchone()
+            if existing is not None:
+                raise IntegrityError(
+                    "Managed Batch job belongs to another accepted submission."
+                )
+            (members,) = repository.connection.execute(
+                "SELECT count(*) FROM batch_prepared_members WHERE run_id=? AND shard_id=?",
+                (run_id, intent.shard_id),
+            ).fetchone()
+        charged = ReservedEvidence(
+            run_id,
+            intent.instance_id,
+            semantic_digest("managed-batch-operation-receipt-v1", receipt),
+            64 * 1024 + 32 * 1024 * members + 4 * len(raw),
+        )
+
+        def project() -> None:
+            artifact = put(
+                repository,
+                run_id,
+                receipt,
+                reference=BatchSession.receipt_reference(intent.instance_id),
+            )
+            if bind is not None:
+                register(repository, run_id, artifact)
+                bind(repository, receipt)
+            project_operation_receipt(
+                repository, intent, receipt, artifact, owner_token=executor.owner.token
+            )
+            if intent.kind != "create" or receipt.outcome == "not_accepted":
+                repository.release_operation_capacity(run_id, intent.instance_id)
+
+        return repository.record_reserved_fact(charged, executor.owner.token, project)

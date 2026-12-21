@@ -18,7 +18,11 @@ from judgmentllm.evidence import (
 )
 from judgmentllm.evidence.assessment import AssessmentDiagnosticV1
 from judgmentllm.evidence.usage import InvocationFailureCode
-from judgmentllm.execution.evidence import committed_authorization
+from judgmentllm.execution.evidence import (
+    committed_authorization,
+    failed_invocation_receipt,
+    received_evidence_receipt,
+)
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV2,
@@ -27,6 +31,7 @@ from judgmentllm.persistence.evidence import (
     DecisionsEvidenceReceiptV5,
     DecisionsEvidenceWithRejection,
     EvidenceReceipt,
+    commit_received_observation,
     publish_evidence_receipt,
     read_evidence_receipt,
 )
@@ -89,21 +94,6 @@ class DurableEvidence:
                 capture=session.spec.capture,
                 adapter=session.adapter,
             )
-
-    def register_response(self, artifact: ArtifactIdentity) -> None:
-        """Shared content keeps its original registry metadata and capture policy.
-
-        The response receipt independently commits its permitted body identity.
-        Byte verification precedes the transaction through prepare_evidence_commit.
-        """
-        row = self.repository.connection.execute(
-            "SELECT byte_length FROM artifacts WHERE run_id=? AND sha256=?",
-            (self.session.run_id, artifact.sha256),
-        ).fetchone()
-        if row is None:
-            self.repository._register_artifact(self.session.run_id, artifact)  # pyright: ignore[reportPrivateUsage]
-        elif row["byte_length"] != artifact.byte_length:
-            raise IntegrityError("shared response artifact length conflicts")
 
     def identity(
         self, work: ExecutionWork, observation_id: str | None
@@ -198,18 +188,14 @@ class DurableEvidence:
         self.session.acknowledge(work, ack)
         publish_receipt(self.store, response)
         verified = self.repository.prepare_evidence_commit(evidence)
-        with self.session.transaction():
-            self.register_response(response.raw)
-            prior = self.repository.get_observation_for_submission(
-                self.session.run_id, work.submission_id
-            )
-            if prior is None:
-                self.repository.record_observation(response.observation())
-            elif prior != response.observation():
-                raise IntegrityError("evidence observation conflicts")
-            self.repository.record_evidence(
-                evidence, owner_token=self.session.token, prepared=verified
-            )
+        commit_received_observation(
+            self.repository,
+            response,
+            owner_token=self.session.token,
+            evidence=evidence,
+            verified=verified,
+            mark_saved=False,
+        )
         return evidence
 
     def prepare(
@@ -431,54 +417,15 @@ class DurableEvidence:
                 )
             ack = read_acknowledgment(self.store, work.submission_id)
             assert ack is not None and self.authorization_sha256 is not None
-            production = issubclass(self.receipt_type, DecisionsEvidenceReceiptV3)
-            validation = (
-                response.evidence.decisions_validation
-                if response.evidence is not None
-                else None
-            )
-            companion = self.receipt_type.model_validate(
-                dict(
-                    **(
-                        {
-                            "validation": validation,
-                            "retained_kind": response.evidence.decisions_retained_kind,
-                        }
-                        if production and response.evidence is not None
-                        else {}
-                    ),
-                    identity=self.identity(work, observation_id),
-                    correlation_id=work.correlation_id,
-                    payload_sha256=work.prepared.payload_sha256,
-                    acknowledgment_sha256=bytes_digest(canonical_bytes(ack)),
-                    response_receipt_sha256=bytes_digest(canonical_bytes(receipt)),
-                    response_receipt=receipt,
-                    observation_key=response.observation_key,
-                    remote_id=ack.remote_id,
-                    capture=session.spec.capture,
-                    authorization=self.authorization,
-                    authorization_sha256=self.authorization_sha256,
-                    usage=prepared.usage,
-                    service_tier=prepared.service_tier,
-                    assessment_diagnostic=diagnostic,
-                    order=prepared.order,
-                    reasoning=prepared.reasoning,
-                    original=ArtifactStore.hash_only(
-                        validation.original_sha256,
-                        validation.original_byte_length,
-                        "application/json",
-                    )
-                    if production and validation is not None
-                    else ArtifactStore.hash_only(
-                        prepared.original_sha256, len(response.raw), "application/json"
-                    )
-                    if prepared.original_sha256
-                    else None,
-                    retained=raw,
-                    response_retention="omitted"
-                    if prepared.disposition == "withheld"
-                    else prepared.disposition,
-                )
+            companion = received_evidence_receipt(
+                self.receipt_type,
+                self.identity(work, observation_id),
+                response,
+                prepared,
+                receipt,
+                ack,
+                self.authorization_sha256,
+                assessment_diagnostic=diagnostic,
             )
             if previous is not None and previous != companion:
                 raise IntegrityError("replayed evidence conflicts")
@@ -698,39 +645,19 @@ class DurableEvidence:
             ):
                 raise IntegrityError(f"{provider} rejection evidence conflicts")
             return previous
-        identity = self.identity(work, None)
-        usage = extract_provider_usage(
-            identity,
-            UsageContext.model_validate(
-                {
-                    "provider": session.spec.provider,
-                    "endpoint": session.spec.endpoint,
-                    "requested_model": session.spec.model,
-                    "observation_kind": "invocation",
-                    "definitive_failure_id": stable_id("failure", work.submission_id),
-                    "invocation_failure_code": diagnostic_code,
-                    "invocation_kind": "managed_bulk_live"
-                    if session.bulk_live
-                    else "unknown",
-                }
-            ),
-            reported,
-        )
         assert self.authorization_sha256 is not None
-        evidence = self.receipt_type.model_validate(
-            dict(
-                **({"rejection": rejection} if rejection is not None else {}),
-                identity=identity,
-                correlation_id=work.correlation_id,
-                payload_sha256=work.prepared.payload_sha256,
-                capture=session.spec.capture,
-                authorization=self.authorization,
-                authorization_sha256=self.authorization_sha256,
-                usage=usage,
-                response_retention="omitted",
-                failure_transient=transient,
-                failure_retry_after=retry_after,
-            )
+        evidence = failed_invocation_receipt(
+            self.receipt_type,
+            work,
+            session.spec,
+            session.run_id,
+            self.authorization,
+            self.authorization_sha256,
+            reported,
+            transient=transient,
+            retry_after=retry_after,
+            diagnostic_code=diagnostic_code,
+            rejection=rejection,
         )
         publish_evidence_receipt(self.store, evidence)
         session.checkpoint("after_failure_evidence_receipt", work.prepared.request_uid)

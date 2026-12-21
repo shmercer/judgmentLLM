@@ -1439,9 +1439,14 @@ def test_installed_prepared_preview_bounds_selection_before_body_reads(
     selected_digests = {entry[name]["sha256"] for name in ("prompt", "payload")}
     read = ArtifactStore.read
 
-    def reject_body_read(store: ArtifactStore, identity: ArtifactIdentity) -> bytes:
+    def reject_body_read(
+        store: ArtifactStore,
+        identity: ArtifactIdentity,
+        *,
+        max_bytes: int | None = None,
+    ) -> bytes:
         assert identity.sha256 not in selected_digests
-        return read(store, identity)
+        return read(store, identity, max_bytes=max_bytes)
 
     monkeypatch.setattr(ArtifactStore, "read", reject_body_read)
     with pytest.raises(LifecycleError, match="--trait"):

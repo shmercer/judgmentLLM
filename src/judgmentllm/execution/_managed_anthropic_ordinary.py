@@ -1,0 +1,743 @@
+"""Checked ordinary direct Messages Batch dispatch and keyed collection."""
+
+from __future__ import annotations
+
+import secrets
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
+from functools import partial
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryFile
+
+from judgmentllm.anthropic_batch_transport import (
+    batch_source_id,
+    is_native_comparative,
+    ordinary_result_limits,
+    require_anthropic_batch,
+)
+from judgmentllm.batch_models import (
+    AnthropicBatchCreateReceiptV1,
+    AnthropicBatchReadyV1,
+    AnthropicBatchShardV1,
+    BatchCredentialSenderV1,
+    BatchCursorV1,
+    BatchOperationIntentV1,
+    BatchOperationReceiptV1,
+)
+from judgmentllm.config import RunSpecification
+from judgmentllm.execution._anthropic_original_waves import (
+    _ACCOUNT,
+    _CLAIM,
+    _SENDER,
+    OriginalJob,
+    OriginalWaveClaim,
+    ReleasedJob,
+    WaveAccount,
+    _account,
+    _owned_fact,
+    _read_jobs,
+)
+from judgmentllm.execution._managed_anthropic_retry import drive_managed_anthropic_retry
+from judgmentllm.execution._managed_anthropic_sources import (
+    collect_anthropic_original,
+    publish_anthropic_diagnostic,
+)
+from judgmentllm.execution._openai_batch_admission import _direct_store_identity
+from judgmentllm.execution.anthropic_batch import (
+    _HAIKU,
+    _READY,
+    OrdinaryBatchScope,
+    _authenticate_ordinary_batch,
+    _bound_ordinary_receipt,
+    _CreateBinding,
+    _fixture_create,
+    _ordinary_sender,
+    collector_eof_event,
+    ordinary_batch_scope,
+)
+from judgmentllm.execution.anthropic_batch_retry import RetryCommand, read_plan
+from judgmentllm.execution.native_batch import (
+    Fault,
+    InvocationBudget,
+    invoke_managed_batch_operation,
+)
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_batch import (
+    ManagedBatchApprovalV1,
+    ManagedBatchDispatchV1,
+    read_batch_dispatch,
+    register_batch_approval,
+    require_registered_batch_approval,
+)
+from judgmentllm.persistence.authority_execution import (
+    ManagedExecutor,
+    managed_executor,
+)
+from judgmentllm.persistence.authority_repository import AuthorityRepository
+from judgmentllm.persistence.hashing import (
+    bytes_digest,
+    canonical_bytes,
+    semantic_digest,
+)
+from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.native_batch import (
+    fact,
+    latest,
+    put,
+    register,
+    stopped,
+)
+from judgmentllm.preparation import _load_manifest, _reopen_prepared_run
+from judgmentllm.preparation.batch import (
+    encode_row,
+    iter_verified_batch_shards,
+    members_for,
+    reconstruct,
+    shard_framing,
+)
+from judgmentllm.preparation.manifest import ExecutableRunManifestV14
+from judgmentllm.preparation.session import PreparedRun
+from judgmentllm.providers.anthropic_batch import (
+    AnthropicBatchAdapter,
+)
+from judgmentllm.providers.batch_protocol import BatchCreateBody
+
+# pyright: reportPrivateUsage=false
+
+
+async def run_managed_anthropic_ordinary(
+    action: str,
+    root: Path,
+    run_id: str,
+    budget: InvocationBudget,
+    *,
+    spec: RunSpecification | None,
+    fault: Fault | None,
+    retry_command: RetryCommand | None = None,
+    executor: ManagedExecutor | None = None,
+) -> BatchOperationReceiptV1 | None:
+    if action not in ("submit", "poll", "collect", "resume", "wait", "retry") or (
+        (retry_command is not None) != (action == "retry")
+    ):
+        raise LifecycleError(
+            "unsupported_capability",
+            "Managed Anthropic remote Batch control is unavailable",
+        )
+    with (
+        (
+            managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id)
+            if executor is None
+            else nullcontext(executor)
+        ) as owner,
+        ExitStack() as cleanup,
+    ):
+        with owner.repository(read_only=True) as repository:
+            manifest = _load_manifest(repository, run_id, unsealed=False)
+            if (
+                not isinstance(manifest, ExecutableRunManifestV14)
+                or manifest.cache_policy_version == 3
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Managed ordinary Anthropic Batch requires its original direct scope",
+                )
+            scope = ordinary_batch_scope(manifest)
+            if scope is None:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Managed ordinary Anthropic Batch requires its original direct scope",
+                )
+            options = budget.options
+            max_steps, max_rows = 1024, 128
+            partition = manifest.ordinary_partition
+            deadline_limit = 30
+            if partition is not None and partition.envelope_version == 2:
+                source_steps = (partition.max_result_source_bytes or 0) // 65_536
+                max_steps = max(max_steps, 128 + 4 * source_steps)
+                max_rows = max(max_rows, partition.max_requests)
+                if budget.scheduled is not None:
+                    deadline_limit = 86_400
+            if (
+                options.deadline_seconds > deadline_limit
+                or options.max_polls > 30
+                or options.max_io_steps > max_steps
+                or options.max_result_rows > max_rows
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Ordinary Anthropic Batch exceeds its invocation bounds",
+                )
+            readonly = AnthropicBatchAdapter(manifest.batch_context)
+            prepared = cleanup.enter_context(
+                _reopen_prepared_run(
+                    repository,
+                    run_id,
+                    scope=None,
+                    spec=spec,
+                    capability_resolver=readonly.capabilities,
+                    owner_token=owner.owner.token,
+                )
+            )
+            frozen = require_anthropic_batch(
+                prepared.spec,
+                for_dispatch=(
+                    not manifest.native_comparative
+                    and (
+                        scope == _HAIKU
+                        or partition is not None
+                        and manifest.batch_context.model == "claude-haiku-5-5"
+                    )
+                ),
+            )
+            if (
+                frozen.prompt.structured_output != "native"
+                or frozen.prompt.native_mechanism
+                != "anthropic.messages.output_config.format"
+                or is_native_comparative(frozen) != manifest.native_comparative
+            ):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Managed ordinary Anthropic Batch requires its sealed native output settings",
+                )
+            prepared.detach_managed_sources()
+        if manifest.ordinary_partition is not None:
+            return await _drive_waves(
+                action,
+                owner,
+                budget,
+                prepared,
+                manifest,
+                scope,
+                readonly,
+                fault,
+                retry_command,
+            )
+        return await _drive_direct(
+            action,
+            owner,
+            budget,
+            prepared,
+            manifest,
+            scope,
+            readonly,
+            fault,
+            retry_command,
+        )
+
+
+def _approval(
+    repository: AuthorityRepository,
+    manifest: ExecutableRunManifestV14,
+    seal: str,
+    account: BatchCredentialSenderV1,
+) -> ManagedBatchApprovalV1:
+    return ManagedBatchApprovalV1(
+        run_id=manifest.run_id,
+        catalog_generation_sha256=bytes_digest(repository.original_generation),
+        manifest_sha256=seal,
+        provider="anthropic",
+        endpoint=manifest.batch_context.endpoint,
+        model=manifest.batch_context.model,
+        service_id=manifest.batch_context.service_id,
+        provider_approval_sha256=bytes_digest(canonical_bytes(account)),
+    )
+
+
+async def _drive_direct(
+    action: str,
+    owner: ManagedExecutor,
+    budget: InvocationBudget,
+    prepared: PreparedRun,
+    manifest: ExecutableRunManifestV14,
+    scope: OrdinaryBatchScope,
+    readonly: AnthropicBatchAdapter,
+    fault: Fault | None,
+    retry_command: RetryCommand | None,
+) -> BatchOperationReceiptV1 | None:
+    run_id, seal = owner.run_id, prepared.manifest_sha256
+    with owner.repository(read_only=True) as repository:
+        ((shard, _),) = tuple(
+            iter_verified_batch_shards(
+                repository, manifest, through=0, bounded_reads=True
+            )
+        )
+        if not isinstance(shard, AnthropicBatchShardV1):
+            raise IntegrityError(
+                "Managed Anthropic Batch differs from its sealed input."
+            )
+        sender = _ordinary_sender(repository, run_id, scope)
+        remote = repository.connection.execute(
+            "SELECT remote_id FROM batches WHERE run_id=? AND batch_uid=?",
+            (run_id, shard.shard_id),
+        ).fetchone()
+        if remote is None:
+            raise IntegrityError("Managed Anthropic Batch lacks its original shard.")
+        create = _fixture_create(
+            repository,
+            seal,
+            shard,
+            remote[0],
+            readonly,
+            waiting=sender is not None,
+            bound=sender is not None,
+            scoped=read_plan(repository, run_id) is not None,
+        )
+        receipt = _bound_ordinary_receipt(
+            repository, run_id, sender, create, readonly, scope
+        )
+        if retry_command is not None and receipt is None:
+            raise LifecycleError(
+                "validation", "Anthropic Batch retry requires its original accepted job"
+            )
+        if (sender is None and (action != "submit" or stopped(repository, run_id))) or (
+            sender is not None and receipt is None
+        ):
+            return None
+    nonce = sender.nonce if sender is not None else secrets.token_hex(32)
+    adapter, mac = _authenticate_ordinary_batch(
+        scope,
+        budget,
+        seal,
+        shard,
+        nonce,
+        sender,
+        create,
+        receipt,
+        native_comparative=manifest.native_comparative,
+    )
+    try:
+        account = sender or BatchCredentialSenderV1(
+            owner_token=owner.owner.token, nonce=nonce, key_mac=mac
+        )
+        with owner.repository(read_only=True) as repository:
+            approval = _approval(repository, manifest, seal, account)
+            if (
+                create is not None
+                and read_batch_dispatch(repository, create.intent).approval != approval
+            ):
+                raise IntegrityError(
+                    "Managed Anthropic Batch changed its original approval."
+                )
+        adapter.budget = budget
+        adapter.publish_diagnostic = partial(
+            publish_anthropic_diagnostic, owner, manifest
+        )
+        if receipt is not None:
+            if action not in ("submit", "retry"):
+                await collect_anthropic_original(
+                    owner,
+                    budget,
+                    prepared,
+                    manifest,
+                    adapter,
+                    shard,
+                    receipt,
+                    collect=action in ("collect", "resume", "wait"),
+                    bind_responses=scope.bind_responses or manifest.native_comparative,
+                )
+            if action != "submit":
+                retry = await drive_managed_anthropic_retry(
+                    action,
+                    owner,
+                    budget,
+                    prepared,
+                    manifest,
+                    adapter,
+                    scope,
+                    account,
+                    approval,
+                    retry_command,
+                    fault,
+                )
+                if retry_command is not None:
+                    return retry
+            return receipt
+
+        def bind(
+            repository: AuthorityRepository, _intent: BatchOperationIntentV1
+        ) -> None:
+            if _ordinary_sender(repository, run_id, scope) is not None:
+                raise IntegrityError(
+                    "Managed Anthropic Batch already has an original sender."
+                )
+            fact(
+                repository,
+                run_id,
+                owner.owner.token,
+                "cursor",
+                scope.sender_entity,
+                account,
+            )
+            register_batch_approval(repository, approval)
+
+        return await _send(
+            owner,
+            budget,
+            prepared,
+            adapter,
+            shard,
+            scope,
+            approval,
+            account,
+            bind,
+            fault,
+        )
+    finally:
+        await budget.close_reader(adapter)
+
+
+async def _send(
+    owner: ManagedExecutor,
+    budget: InvocationBudget,
+    prepared: PreparedRun,
+    adapter: AnthropicBatchAdapter,
+    shard: AnthropicBatchShardV1,
+    scope: OrdinaryBatchScope,
+    approval: ManagedBatchApprovalV1,
+    sender: BatchCredentialSenderV1,
+    bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
+    fault: Fault | None,
+    *,
+    retry: bool = False,
+) -> BatchOperationReceiptV1 | None:
+    minimum = budget.payload_steps(shard.input.byte_length) + 5
+    if budget.options.max_io_steps - budget.steps < minimum:
+        raise LifecycleError(
+            "validation", "Anthropic Batch I/O budget cannot fit the original create"
+        )
+    run_id = owner.run_id
+    logical = semantic_digest(
+        "batch-logical-operation-v1", [run_id, shard.shard_id, "create", None]
+    )
+    instance = semantic_digest("batch-operation-instance-v1", [logical, 1])
+    intent = BatchOperationIntentV1(
+        run_id=run_id,
+        shard_id=shard.shard_id,
+        logical_id=logical,
+        instance_id=instance,
+        sequence=1,
+        kind="create",
+        service_id=adapter.identity,
+        manifest_sha256=prepared.manifest_sha256,
+        owner_token=owner.owner.token,
+        payload_sha256=shard.input.sha256,
+    )
+
+    def bind_receipt(
+        repository: AuthorityRepository, received: BatchOperationReceiptV1
+    ) -> None:
+        if not isinstance(received, AnthropicBatchCreateReceiptV1):
+            raise IntegrityError(
+                "Managed Messages Batch requires its typed create acknowledgment."
+            )
+        proof = _CreateBinding.for_create(
+            bytes_digest(canonical_bytes(sender)), intent, received
+        )
+        artifact = put(repository, run_id, proof, reference=scope.create_binding)
+        register(repository, run_id, artifact)
+
+    with _sealed_create_body(owner, adapter, budget, prepared, shard) as payload:
+        response = await invoke_managed_batch_operation(
+            owner,
+            adapter,
+            budget,
+            intent,
+            shard.input,
+            payload,
+            bind=bind,
+            fault=fault,
+            bind_receipt=bind_receipt,
+            evidence_bytes=16 * 1024**2
+            + shard.member_count * (16 * adapter.max_record_bytes + 128 * 1024),
+            admission_limit=2**63 - 1,
+            free_space_floor=64 * 1024**2,
+            dispatch=ManagedBatchDispatchV1(
+                approval=approval,
+                action=(
+                    "retry"
+                    if retry
+                    else "advance"
+                    if budget.advances_original_waves
+                    else "submit"
+                ),
+                intent_sha256=bytes_digest(canonical_bytes(intent)),
+            ),
+        )
+    if response is not None:
+        adapter._finish_create_diagnostic(instance)
+    return response
+
+
+async def _drive_waves(
+    action: str,
+    owner: ManagedExecutor,
+    budget: InvocationBudget,
+    prepared: PreparedRun,
+    manifest: ExecutableRunManifestV14,
+    scope: OrdinaryBatchScope,
+    readonly: AnthropicBatchAdapter,
+    fault: Fault | None,
+    retry_command: RetryCommand | None,
+) -> BatchOperationReceiptV1 | None:
+    run_id, seal = owner.run_id, prepared.manifest_sha256
+    with owner.repository(read_only=True) as repository:
+        account = _account(repository, run_id)
+        jobs = _read_jobs(repository, manifest, seal, account, readonly)
+        store = _direct_store_identity(repository)
+        sends = (action == "submit" or budget.advances_original_waves) and not stopped(
+            repository, run_id
+        )
+    if not jobs or account is None and not sends:
+        if retry_command is not None:
+            raise LifecycleError(
+                "validation",
+                "Anthropic Batch retry requires its original accepted waves",
+            )
+        return None
+    nonce = account.nonce if account is not None else secrets.token_hex(32)
+    adapter, mac = _authenticate_ordinary_batch(
+        replace(scope, sender_entity=_ACCOUNT + ":" + store),
+        budget,
+        seal,
+        jobs[0].shard,
+        nonce,
+        account,
+        None,
+        None,
+        native_comparative=manifest.native_comparative,
+        result_limits=ordinary_result_limits(
+            native_comparative=manifest.native_comparative,
+            partition=manifest.ordinary_partition,
+        ),
+    )
+    try:
+        introduced = account is None
+        account = account or WaveAccount(
+            owner_token=owner.owner.token, nonce=nonce, key_mac=mac, store_sha256=store
+        )
+        with owner.repository(read_only=True) as repository:
+            approval = _approval(repository, manifest, seal, account)
+            if not introduced:
+                require_registered_batch_approval(repository, approval)
+        adapter.budget = budget
+        adapter.publish_diagnostic = partial(
+            publish_anthropic_diagnostic, owner, manifest
+        )
+        prior = None
+        candidate = None
+        for job in jobs:
+            if job.receipt is None:
+                candidate = job
+                break
+            assert job.intent is not None
+            with owner.repository(read_only=True) as repository:
+                if read_batch_dispatch(repository, job.intent).approval != approval:
+                    raise IntegrityError(
+                        "Managed Anthropic original wave approval changed."
+                    )
+            adapter.decode_receipt(canonical_bytes(job.receipt), job.intent)
+            if action not in ("submit", "retry"):
+                await collect_anthropic_original(
+                    owner,
+                    budget,
+                    prepared,
+                    manifest,
+                    adapter,
+                    job.shard,
+                    job.receipt,
+                    collect=action in ("collect", "resume", "wait"),
+                    bind_responses=job.scope.bind_responses
+                    or manifest.native_comparative,
+                )
+            prior = job
+        if retry_command is not None and candidate is not None:
+            raise LifecycleError(
+                "validation",
+                "Collect and verify all original Anthropic Batch jobs before retrying",
+            )
+        if candidate is None and action != "submit":
+            child = await drive_managed_anthropic_retry(
+                action,
+                owner,
+                budget,
+                prepared,
+                manifest,
+                adapter,
+                scope,
+                account,
+                approval,
+                retry_command,
+                fault,
+            )
+            if retry_command is not None:
+                return child
+        if budget.scheduled is not None:
+            budget.scheduled.pending = candidate is not None
+        if not sends or candidate is None or candidate.intent is not None:
+            return prior.receipt if prior is not None else None
+        seal = prepared.manifest_sha256
+        with (
+            owner.repository() as repository,
+            repository.execution_transaction(run_id, owner.owner.token),
+        ):
+            release = (
+                _wave_release(repository, seal, prior) if prior is not None else None
+            )
+            if candidate.shard.ordinal > 0 and release is None:
+                return prior.receipt if prior is not None else None
+            if (
+                stopped(repository, run_id)
+                or _direct_store_identity(repository) != store
+            ):
+                raise IntegrityError(
+                    "Managed Anthropic wave lost its original authority."
+                )
+            if introduced:
+                if _account(repository, run_id) is not None:
+                    raise IntegrityError(
+                        "Managed Anthropic wave already has an original account."
+                    )
+                fact(repository, run_id, owner.owner.token, "cursor", _ACCOUNT, account)
+                register_batch_approval(repository, approval)
+            elif _account(repository, run_id) != account:
+                raise IntegrityError("Managed Anthropic wave account changed.")
+            claim = OriginalWaveClaim(
+                source_manifest_sha256=seal,
+                shard_id=candidate.shard.shard_id,
+                account_sha256=bytes_digest(canonical_bytes(account)),
+                requests=candidate.shard.member_count,
+                previous_release=release,
+            )
+            entity = _CLAIM + candidate.shard.shard_id
+            if candidate.claim is None:
+                fact(repository, run_id, owner.owner.token, "cursor", entity, claim)
+            elif candidate.claim != claim:
+                raise IntegrityError("Managed Anthropic wave claim changed.")
+        sender = BatchCredentialSenderV1(
+            owner_token=owner.owner.token, nonce=nonce, key_mac=mac
+        )
+
+        def bind(
+            repository: AuthorityRepository, intent: BatchOperationIntentV1
+        ) -> None:
+            if (
+                _account(repository, run_id) != account
+                or _owned_fact(repository, run_id, entity, OriginalWaveClaim) != claim
+            ):
+                raise IntegrityError(
+                    "Managed Anthropic wave release changed before dispatch."
+                )
+            fact(
+                repository,
+                run_id,
+                owner.owner.token,
+                "cursor",
+                _SENDER + intent.shard_id,
+                sender,
+            )
+
+        result = await _send(
+            owner,
+            budget,
+            prepared,
+            adapter,
+            candidate.shard,
+            candidate.scope,
+            approval,
+            sender,
+            bind,
+            fault,
+        )
+        if result is not None and budget.scheduled is not None:
+            budget.scheduled.local_progress = True
+        return result
+    finally:
+        await budget.close_reader(adapter)
+
+
+def _wave_release(
+    repository: AuthorityRepository, seal: str, prior: OriginalJob
+) -> ReleasedJob | None:
+    if prior.receipt is None or not prior.projected:
+        return None
+    run_id, job = prior.shard.run_id, prior.receipt.instance_id
+    source = batch_source_id(seal, prior.shard.shard_id, job)
+    ready = latest(
+        repository,
+        run_id,
+        "cursor",
+        _READY + job,
+        AnthropicBatchReadyV1,
+        require_retained=True,
+    )
+    cursor = latest(
+        repository, run_id, "cursor", source, BatchCursorV1, require_retained=True
+    )
+    if ready is None or cursor is None or not cursor.exhausted:
+        return None
+    digest = bytes_digest(canonical_bytes(cursor))
+    if not repository.connection.execute(
+        "SELECT 1 FROM events WHERE run_id=? AND entity_id=? AND new_state=? "
+        "AND kind='artifact_registered' AND owner_token IS NOT NULL",
+        (run_id, digest, collector_eof_event(ready)),
+    ).fetchone():
+        raise IntegrityError(
+            "Managed Anthropic wave release lacks its collector-owned EOF."
+        )
+    return ReleasedJob(
+        create_sha256=bytes_digest(canonical_bytes(prior.receipt)),
+        ready_sha256=bytes_digest(canonical_bytes(ready)),
+        cursor_sha256=digest,
+    )
+
+
+@contextmanager
+def _sealed_create_body(
+    owner: ManagedExecutor,
+    adapter: AnthropicBatchAdapter,
+    budget: InvocationBudget,
+    prepared: PreparedRun,
+    shard: AnthropicBatchShardV1,
+) -> Generator[BatchCreateBody]:
+    prefix, separator, suffix, media = shard_framing(shard.context)
+    signature = sha256()
+    with TemporaryFile("w+b", buffering=0, dir=owner.root) as spool:
+
+        def append(data: bytes) -> None:
+            if spool.write(data) != len(data):
+                raise OSError(
+                    "Managed Anthropic Batch create body write was incomplete."
+                )
+            signature.update(data)
+
+        with (
+            owner.repository(read_only=True) as repository,
+            prepared.use_managed_repository(repository),
+        ):
+            append(prefix)
+            count = 0
+            for member in members_for(prepared, shard.shard_id):
+                budget.read_ready()
+                row = encode_row(
+                    member.member_key, reconstruct(prepared, adapter, member)[1]
+                )
+                adapter._screen_control_evidence(row)
+                if count:
+                    append(separator)
+                append(row)
+                count += 1
+            append(suffix)
+            if (signature.hexdigest(), spool.tell(), media, count) != (
+                shard.input.sha256,
+                shard.input.byte_length,
+                shard.input.media_type,
+                shard.member_count,
+            ):
+                raise IntegrityError(
+                    "Managed Anthropic Batch body differs from its sealed input."
+                )
+        spool.seek(0)
+        yield BatchCreateBody(shard.input, spool, count)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack
+from collections.abc import Callable, Generator, Iterator
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from shutil import copyfileobj
+from tempfile import TemporaryFile
 from typing import TYPE_CHECKING, BinaryIO, Literal
 
 from judgmentllm import decisions_types, gemini_types, vertex_types
@@ -32,6 +34,7 @@ from judgmentllm.persistence.models import (
     ExecutionModel,
     NotFoundError,
 )
+from judgmentllm.persistence.receipt_store import RetainedContentReader
 from judgmentllm.persistence.repository import Repository
 from judgmentllm.planning import (
     CapabilityProfile,
@@ -59,6 +62,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV5,
     ExecutableRunManifestV15,
     ExecutableRunManifestV21,
+    SourceCommitment,
     configuration_digest,
 )
 from judgmentllm.preparation.records import (  # pyright: ignore[reportPrivateUsage]
@@ -195,10 +199,21 @@ class PreparedRun:
         self.transport_context = transport_context
         self._transport_index_verified = False
         self._inspection_artifacts = artifacts
-        self.store = artifacts or ArtifactStore(
-            repository.run_directory(manifest.run_id),
-            create=not isinstance(manifest, ExecutableRunManifestV15),
-        )
+        if repository.managed_authority:
+            if artifacts is not None:
+                raise PreparationError(
+                    "Managed preparation requires its original catalog."
+                )
+            self._legacy_store = None
+            self.retained_content: RetainedContentReader = repository.receipt_store(
+                manifest.run_id
+            )
+        else:
+            self._legacy_store = artifacts or ArtifactStore(
+                repository.run_directory(manifest.run_id),
+                create=not isinstance(manifest, ExecutableRunManifestV15),
+            )
+            self.retained_content = self._legacy_store
         self._historical_wire = historical_wire
         self.manifest_sha256 = bytes_digest(
             historical_wire.manifest.encode(manifest)
@@ -208,9 +223,18 @@ class PreparedRun:
         self._sealed_manifest_sha256 = self.manifest_sha256
         self._context: _VerifiedContext | None = None
         self._handles: dict[str, BinaryIO] = {}
+        self._detached_sources: dict[str, BinaryIO] = {}
         self._by_id = {s.source_id: s for s in manifest.sources}
         self._closed = False
         self._authorized_sources = authorized_sources
+
+    @property
+    def store(self) -> ArtifactStore:
+        if self._legacy_store is None:
+            raise PreparationError(
+                "Managed preparation uses catalog content references."
+            )
+        return self._legacy_store
 
     def _source_guard(self) -> None:
         if self._historical_wire is not None:
@@ -225,25 +249,99 @@ class PreparedRun:
                     raise PreparationError("foreign original source is unavailable")
                 require_signature(Path(source.original_location), source.generation)
 
+    def _close_source_handles(self) -> None:
+        handles = tuple(self._handles.values())
+        self._handles.clear()
+        with ExitStack() as cleanup:
+            for handle in handles:
+                cleanup.callback(handle.close)
+
+    @contextmanager
+    def use_managed_repository(self, repository: Repository) -> Generator[None]:
+        """Borrow a verified scope without carrying its chunk readers into transport."""
+        run_id = self.manifest.run_id
+        if (
+            self._closed
+            or not self.repository.managed_authority
+            or not repository.managed_authority
+            or self.repository.root != repository.root
+            or repository.get_manifest(run_id).artifact.sha256 != self.manifest_sha256
+        ):
+            raise PreparationError(
+                "Managed source scope differs from its sealed preparation."
+            )
+        self._close_source_handles()
+        prior = self.repository, self.retained_content
+        self.repository = repository
+        self.retained_content = repository.receipt_store(run_id)
+        try:
+            yield
+        finally:
+            self.repository, self.retained_content = prior
+            self._close_source_handles()
+
     def close(self) -> None:
         if self._closed:
             return
-        handles = tuple(self._handles.values())
-        self._handles.clear()
         self._context = None
         self._closed = True
         # ExitStack runs every closer even when an earlier descriptor close
         # fails. The repository must outlive, then close after, all source files.
         with ExitStack() as cleanup:
             cleanup.callback(self.repository.close)
-            for handle in handles:
-                cleanup.callback(handle.close)
+            for stream in self._detached_sources.values():
+                cleanup.callback(stream.close)
+            self._detached_sources.clear()
+            self._close_source_handles()
 
     def __enter__(self) -> PreparedRun:
         return self
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+    def _managed_source_stream(self, source: SourceCommitment) -> BinaryIO:
+        assert source.snapshot is not None
+        if self._closed:
+            raise PreparationError("prepared run session is closed")
+        if source.source_id in self._detached_sources:
+            return self._detached_sources[source.source_id]
+        if source.source_id not in self._handles:
+            self._handles[source.source_id] = self.repository.open_retained_artifact(
+                self.manifest.run_id, source.snapshot, max_bytes=source.byte_length
+            )
+        return self._handles[source.source_id]
+
+    def detach_managed_sources(self) -> None:
+        """Copy already verified retained sources to private bounded-memory streams."""
+        if (
+            not self.repository.managed_authority
+            or self._closed
+            or self._detached_sources
+        ):
+            raise PreparationError(
+                "Verified managed sources are required for detached reads."
+            )
+        with ExitStack() as cleanup:
+            detached: dict[str, BinaryIO] = {}
+            for source in self.manifest.sources:
+                if source.snapshot is None:
+                    continue
+                original = self._managed_source_stream(source)
+                original.seek(0)
+                spool = cleanup.enter_context(
+                    TemporaryFile("w+b", dir=self.repository.root)
+                )
+                copyfileobj(original, spool, length=64 * 1024)
+                if spool.tell() != source.snapshot.byte_length:
+                    raise PreparationError(
+                        "Detached managed source differs from its seal."
+                    )
+                spool.seek(0)
+                detached[source.source_id] = spool
+            self._close_source_handles()
+            self._detached_sources = detached
+            cleanup.pop_all()
 
     def _get(
         self, kind: Literal["response", "pair"], identifier: str
@@ -257,6 +355,15 @@ class PreparedRun:
         source = self._by_id[indexed.source_id]
         spec = self.manifest.input if kind == "response" else self.manifest.pairs
         assert spec is not None and source.parsing is not None
+        if source.snapshot is not None and self.repository.managed_authority:
+            record = self._read_record(
+                self._managed_source_stream(source),
+                spec,
+                record_locator(indexed),
+                source.parsing,
+            )
+            check_record(record, indexed)
+            return record
         path = (
             self.store.root / source.snapshot.relative_path
             if source.snapshot and source.snapshot.relative_path
@@ -664,7 +771,7 @@ class PreparedRun:
         ):
             raise PreparationError("historical preparation has no native transport")
         attempt = self.repository.get_attempt(self.manifest.run_id, attempt_id)
-        receipt = read_transport_commitment(self.store, attempt_id)
+        receipt = read_transport_commitment(self.retained_content, attempt_id)
         from judgmentllm.decisions.transport import DecisionsCommitmentV1
 
         if isinstance(receipt, DecisionsCommitmentV1):
@@ -710,11 +817,13 @@ class PreparedRun:
                 "transport receipt protocol differs from sealed manifest"
             )
         raw = canonical_bytes(receipt)
-        artifact = self.repository.get_artifact(self.manifest.run_id, bytes_digest(raw))
+        artifact = self.repository.get_registered_artifact(
+            self.manifest.run_id, bytes_digest(raw)
+        )
         if (
             artifact.relative_path is None
             or artifact.byte_length != len(raw)
-            or self.store.read(artifact) != raw
+            or self.retained_content.read(artifact) != raw
         ):
             raise PreparationError(
                 "committed transport metadata is not retained exactly"
@@ -875,7 +984,8 @@ class PreparedRun:
                     raise PreparationError(
                         "committed transport artifact capture differs"
                     )
-                self.store.verify(artifact)
+                if not self.repository.managed_authority:
+                    self.store.verify(artifact)
         return wire
 
     def verify_transport_index(self) -> None:

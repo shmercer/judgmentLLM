@@ -1,0 +1,175 @@
+"""Checked named Batch audit publication using the original managed catalog."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from judgmentllm.execution.batch_exports import (
+    _V1_COMPANIONS,
+    BatchAuditCutV1,
+    BatchAuditManifestV1,
+    BatchAuditManifestV2,
+    BatchAuditManifestV3,
+    BatchAuditManifestV5,
+    BatchAuditReportV1,
+    _render_audit,
+    report,
+)
+from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_repository import (
+    AuthorityRepository,
+    authority_repository,
+)
+from judgmentllm.persistence.hashing import canonical_bytes, semantic_digest
+from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.native_batch import (
+    BATCH_METADATA_MAX_BYTES,
+    put,
+    read_reference,
+    register,
+)
+from judgmentllm.preparation import _load_manifest
+from judgmentllm.preparation.manifest import (
+    ExecutableRunManifest,
+    ExecutableRunManifestV12,
+    ExecutableRunManifestV13,
+    ExecutableRunManifestV14,
+    ExecutableRunManifestV20,
+    NativeBatchManifest,
+)
+
+# pyright: reportPrivateUsage=false
+
+
+def _audit_model(manifest: ExecutableRunManifest) -> type[BatchAuditManifestV1]:
+    if isinstance(manifest, ExecutableRunManifestV20):
+        return BatchAuditManifestV5
+    if isinstance(manifest, ExecutableRunManifestV14):
+        return BatchAuditManifestV3
+    if isinstance(manifest, ExecutableRunManifestV13):
+        return BatchAuditManifestV2
+    if isinstance(manifest, ExecutableRunManifestV12):
+        return BatchAuditManifestV1
+    raise LifecycleError(
+        "unsupported_capability",
+        "Managed Batch audit requires a qualified execution scope",
+    )
+
+
+def inspect_managed_batch_audit(
+    reader: AuthorityRepository,
+    projection: ArtifactStore,
+    manifest: ExecutableRunManifest,
+    bundle_id: str,
+) -> BatchAuditReportV1:
+    """Verify a named audit within the caller's pinned managed read transaction."""
+    run_id = manifest.run_id
+    seal = reader.get_manifest(run_id).artifact.sha256
+    named = read_managed_batch_audit(
+        reader, projection, run_id, bundle_id, seal, _audit_model(manifest)
+    )
+    return report(reader, projection, named)
+
+
+def export_managed_batch_audit(
+    run_id: str, root: Path, *, bundle_id: str | None
+) -> BatchAuditReportV1:
+    """Check the immutable catalog receipt before accepting any projection files."""
+    catalog = ManagedCatalog(root, wait_for_scope=True)
+    with catalog.snapshot_session() as session:
+        reader = AuthorityRepository(session)
+        generation = reader.original_generation
+        manifest = _load_manifest(reader, run_id, unsealed=False)
+        if not isinstance(manifest, NativeBatchManifest):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Managed Batch audit requires its sealed native run",
+            )
+        model = _audit_model(manifest)
+        seal = reader.get_manifest(run_id).artifact.sha256
+        projection = ArtifactStore(
+            reader.run_directory(run_id), create=bundle_id is None, bounded_reads=True
+        )
+        if bundle_id is not None:
+            named = read_managed_batch_audit(
+                reader, projection, run_id, bundle_id, seal, model
+            )
+            return report(reader, projection, named)
+
+        def high(table: str, column: str) -> int:
+            return int(
+                reader.connection.execute(
+                    f"SELECT coalesce(max({column}),0) FROM {table} WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()[0]
+            )
+
+        def count(table: str) -> int:
+            return int(
+                reader.connection.execute(
+                    f"SELECT count(*) FROM {table} WHERE run_id=?", (run_id,)
+                ).fetchone()[0]
+            )
+
+        cut = BatchAuditCutV1(
+            source_manifest_sha256=seal,
+            event_high_water_mark=high("events", "event_seq"),
+            result_high_water_mark=high("results", "result_seq"),
+            fact_high_water_mark=high("batch_facts", "fact_seq"),
+            operation_count=count("batch_operations"),
+            member_receipt_count=count("batch_member_receipts"),
+        )
+        bundle = _render_audit(reader, projection, manifest, run_id, cut, model)
+    raw = canonical_bytes(bundle)
+    reference = f"batch/audits/{bundle.bundle_id}.json"
+    identity = projection.put(raw, "application/json")
+    projection.publish_reference(identity, reference)
+    with authority_repository(catalog) as writer, writer.transaction():
+        if (
+            writer.original_generation != generation
+            or writer.get_run(run_id).manifest_sha256 != seal
+        ):
+            raise IntegrityError(
+                "Managed Batch audit differs from its original catalog or run seal"
+            )
+        stored = read_reference(writer, run_id, reference, model, registered=True)
+        if stored is None:
+            artifact = put(writer, run_id, bundle, reference=reference)
+            register(writer, run_id, artifact)
+        elif stored != bundle:
+            raise IntegrityError("Managed Batch audit differs from its published cut")
+        return report(writer, projection, bundle)
+
+
+def read_managed_batch_audit(
+    reader: AuthorityRepository,
+    projection: ArtifactStore,
+    run_id: str,
+    bundle_id: str,
+    seal: str,
+    model: type[BatchAuditManifestV1],
+) -> BatchAuditManifestV1:
+    """Admit only companions of the exact original published cut."""
+    reference = f"batch/audits/{bundle_id}.json"
+    bundle = read_reference(reader, run_id, reference, model, registered=True)
+    if (
+        bundle is None
+        or (bundle.run_id, bundle.bundle_id, bundle.cut.source_manifest_sha256)
+        != (run_id, bundle_id, seal)
+        or semantic_digest("native-batch-audit-v1", [run_id, bundle.cut]) != bundle_id
+        or len(bundle.files) != len(_V1_COMPANIONS)
+        or {file.name for file in bundle.files} != _V1_COMPANIONS
+    ):
+        raise IntegrityError("Managed Batch audit lacks its original published cut")
+    published = projection.read_reference(reference, max_bytes=BATCH_METADATA_MAX_BYTES)
+    raw = canonical_bytes(bundle)
+    if published != raw:
+        raise IntegrityError(
+            "Managed Batch audit manifest differs from the catalog receipt"
+        )
+    for file in bundle.files:
+        if projection.verify(file.artifact) is None:
+            raise IntegrityError("Managed Batch audit lacks its checked companion")
+    return bundle

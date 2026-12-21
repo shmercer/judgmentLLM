@@ -171,6 +171,7 @@ def _command_name(args: Sequence[str]) -> str:
             ("runs", "preparation-proof"),
             ("runs", "start"),
             ("runs", "status"),
+            ("runs", "storage"),
             ("runs", "resume"),
             ("runs", "cancel"),
             ("results", "export"),
@@ -287,6 +288,7 @@ def _write_machine_stderr(
     if stream is None or stream.closed:
         return
     progress = not isinstance(record, Diagnostic)
+    windows_progress = isinstance(record, DecisionsProgressEventV1)
     frame = _stderr_frame(record)
     limit = 1024 if isinstance(record, DecisionsProgressEventV1) else 512
     if progress and len(frame) > limit:
@@ -299,7 +301,11 @@ def _write_machine_stderr(
             typer.echo(frame.decode("ascii"), nl=False, err=True)
             return
         pipe = stat.S_ISFIFO(os.fstat(fd).st_mode)
-        if progress and (os.name != "posix" or not pipe):
+        if progress and (
+            not pipe
+            or os.name != "posix"
+            and not (os.name == "nt" and windows_progress)
+        ):
             return
         if pipe and os.name == "posix":
             if (

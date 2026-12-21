@@ -372,7 +372,7 @@ async def test_guarded_unsafe_body_keeps_transport_uncertain(
     spec = gemini_spec(native_spec(tmp_path, traits=1))
     wire = wire_for(spec)
     if kind == "oversized":
-        monkeypatch.setattr(adapter_module, "_RESPONSE_LIMIT", 128)
+        monkeypatch.setattr(adapter_module, "DECISIONS_RESPONSE_MAX_BYTES", 128)
 
     def respond(_request: httpx2.Request) -> httpx2.Response:
         if kind == "oversized":
@@ -977,7 +977,7 @@ async def test_gemini_guard_does_not_acknowledge_unverifiable_or_unretained_byte
     elif boundary == "filtered_retention":
         replay, safe, _, _ = analyze(raw, wire)
         assert not safe and len(raw) < len(canonical_bytes(replay))
-        monkeypatch.setattr(adapter_module, "_RESPONSE_LIMIT", len(raw))
+        monkeypatch.setattr(adapter_module, "DECISIONS_RESPONSE_MAX_BYTES", len(raw))
 
     received: list[httpx2.Response] = []
 

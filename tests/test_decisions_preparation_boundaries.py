@@ -533,11 +533,13 @@ def test_seal_checks_typed_run_and_retained_specification_authorities(
         else:
             original_read = ArtifactStore.read
 
-            def changed(self: ArtifactStore, identity: Any) -> bytes:
+            def changed(
+                self: ArtifactStore, identity: Any, *, max_bytes: int | None = None
+            ) -> bytes:
                 return (
                     b"different"
                     if identity.sha256 == manifest.specification.sha256
-                    else original_read(self, identity)
+                    else original_read(self, identity, max_bytes=max_bytes)
                 )
 
             monkeypatch.setattr(ArtifactStore, "read", changed)
@@ -675,7 +677,7 @@ def test_native_reconstruction_checks_content_and_request_start_without_repackin
         receipt = prepared.transport_for_attempt(attempt.attempt_id)
         wire = prepared.prepare_transport_attempt(dependency, receipt.identity)
         target = bytes_digest(next(iter(wire.content_artifacts().values())))
-        original = prepared.repository.get_artifact
+        original = prepared.repository.get_registered_artifact
 
         def altered(run_id: str, digest: str) -> ArtifactIdentity:
             artifact = original(run_id, digest)
@@ -685,7 +687,7 @@ def test_native_reconstruction_checks_content_and_request_start_without_repackin
                 else artifact
             )
 
-        monkeypatch.setattr(prepared.repository, "get_artifact", altered)
+        monkeypatch.setattr(prepared.repository, "get_registered_artifact", altered)
         with pytest.raises(PreparationError, match="content artifact changed"):
             prepared.prepare_transport_attempt(dependency, receipt.identity)
 

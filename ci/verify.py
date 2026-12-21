@@ -46,7 +46,7 @@ def offline_environment(
     )
     environment = {key: os.environ[key] for key in keys if key in os.environ}
     home = scratch / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     return {
         **environment,
         "PATH": str(Path(python).parent) + os.pathsep + environment.get("PATH", ""),
@@ -100,9 +100,14 @@ def verify(
         scratch = Path(directory).resolve()
         environment = offline_environment(scratch)
 
-        def run(*command: str) -> None:
+        def run(*command: str, child_env: dict[str, str] | None = None) -> None:
             print("+", subprocess.list2cmdline(command), flush=True)
-            subprocess.run(command, cwd=ROOT, env=environment, check=True)
+            subprocess.run(
+                command,
+                cwd=ROOT,
+                env=environment if child_env is None else child_env,
+                check=True,
+            )
 
         def pytest(name: str, marker: str, *options: str) -> None:
             run(
@@ -154,6 +159,29 @@ def verify(
                 partition = ordinary if lane == "ordinary" else serial
                 partition(*COVERAGE)
                 shutil.copyfile(environment["COVERAGE_FILE"], coverage_files[0])
+            elif lane == "managed-coverage":
+                run(
+                    sys.executable,
+                    "-c",
+                    "from judgmentllm.persistence.authority_runtime import require_authority_runtime; "
+                    "print(require_authority_runtime().profile_id)",
+                )
+                pytest(
+                    "managed",
+                    "not resource and not r_interop",
+                    "-n",
+                    "0",
+                    *COVERAGE,
+                    *(
+                        str(path)
+                        for path in sorted(ROOT.glob("tests/test_managed*.py"))
+                    ),
+                )
+                combined = scratch / "combined-serial.data"
+                merge_coverage(
+                    combined, (coverage_files[0], Path(environment["COVERAGE_FILE"]))
+                )
+                shutil.copyfile(combined, coverage_files[0])
             elif lane == "report":
                 merge_coverage(Path(environment["COVERAGE_FILE"]), coverage_files)
                 run(sys.executable, *COVERAGE_REPORT)
@@ -164,9 +192,38 @@ def verify(
                     "-e",
                     'stopifnot(requireNamespace("jsonlite", quietly=TRUE))',
                 )
+                wheel_python = os.environ.get("JUDGMENTLLM_R_CONSOLE_PYTHON")
+                if not wheel_python:
+                    wheel_env = scratch / "r-wheel"
+                    run(
+                        "uv",
+                        "sync",
+                        "--offline",
+                        "--locked",
+                        "--no-editable",
+                        "--all-extras",
+                        "--group",
+                        "dev",
+                        "--python",
+                        sys.executable,
+                        child_env={
+                            **environment,
+                            "UV_PROJECT_ENVIRONMENT": str(wheel_env),
+                        },
+                    )
+                    wheel_python = str(
+                        wheel_env
+                        / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+                    )
+                wheel_python = str(Path(wheel_python).absolute())
+                console = Path(wheel_python).with_name(
+                    "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
+                )
+                run(str(console), "installed-identity", "--json")
+                environment["JUDGMENTLLM_R_CONSOLE_PYTHON"] = wheel_python
                 pytest("r", "r_interop and not resource", "-n", "0")
                 run(
-                    sys.executable,
+                    wheel_python,
                     "scripts/cli_lifecycle_r_gate.py",
                     "--output",
                     str(scratch / "cli-r"),
@@ -194,6 +251,7 @@ def main() -> int:
             "resources",
             "ordinary",
             "serial",
+            "managed-coverage",
             "report",
         ),
     )
@@ -202,7 +260,7 @@ def main() -> int:
         type=Path,
         action="append",
         default=[],
-        help="Output for ordinary/serial or one of three inputs for report.",
+        help="Ordinary or serial output, serial data to augment, or a report input.",
     )
     parser.add_argument("--workers", type=int, choices=range(1, 9), default=4)
     parser.add_argument(
@@ -211,7 +269,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.shard is not None and args.lane not in ("ordinary", "python-ordinary"):
         parser.error("--shard requires the ordinary or python-ordinary lane")
-    coverage_count = {"ordinary": 1, "serial": 1, "report": 3}.get(args.lane, 0)
+    coverage_count = {
+        "ordinary": 1,
+        "serial": 1,
+        "managed-coverage": 1,
+        "report": 3,
+    }.get(args.lane, 0)
     coverage_files = [path.resolve() for path in args.coverage_file]
     if (
         len(set(coverage_files)) != coverage_count

@@ -1,5 +1,7 @@
 """The offline CLI reports wheel metadata and fails closed without it."""
 
+import base64
+import hashlib
 import json
 from importlib import metadata
 from pathlib import Path
@@ -11,6 +13,7 @@ from judgmentllm import __version__, installed_identity
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
 from judgmentllm.installed_identity import InstalledIdentityV1
+from judgmentllm.persistence.authority_runtime import AuthorityRuntime
 
 _HASH = "sha256=" + "A" * 43
 _PACKAGE_RECORDS = (
@@ -130,3 +133,38 @@ def test_installed_identity_fails_closed(
     )
     assert envelope.error.retryable is False
     assert "sensitive marker" not in result.output
+
+
+def test_managed_identity_verifies_the_actual_wheel_payload(
+    distribution: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = AuthorityRuntime("linux", "unix", "1" * 64, "2" * 64, "3" * 64, "4" * 64)
+    monkeypatch.setattr(
+        installed_identity, "require_authority_runtime", lambda: profile
+    )
+    payload = b"fixture for installed package verification"
+    digest = (
+        base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode().rstrip("=")
+    )
+    rows: list[str] = []
+    for row in _PACKAGE_RECORDS:
+        name, _, _ = row.split(",")
+        path = distribution.parent / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(payload)
+        rows.append(f"{name},sha256={digest},{len(payload)}")
+    (distribution / "RECORD").write_text("\n".join(rows), encoding="utf-8")
+    invoke = CliRunner().invoke
+    arguments = ["installed-identity", "--managed", "--json"]
+    result = invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    data = ControlEnvelope.model_validate_json(result.stdout).data
+    assert data["managed_runtime_profile_id"] == profile.profile_id
+    assert data["runtime_archive_sha256"] == profile.archive_sha256
+
+    (distribution.parent / "judgmentllm/cli.py").write_bytes(b"changed payload")
+    result = invoke(app, arguments)
+    assert result.exit_code == 2, result.output
+    error = ControlEnvelope.model_validate_json(result.stdout).error
+    assert error is not None and "payload failed verification" in error.message
+    assert invoke(app, ["installed-identity", "--json"]).exit_code == 0

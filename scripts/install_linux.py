@@ -70,14 +70,29 @@ def install(
     manifest: object = json.loads(
         manifest_path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields
     )
+    manifest_fields = {
+        "schema_version",
+        "wheels",
+        "package_version",
+        "package_payload_sha256",
+    }
     if (
         not is_json_object(manifest)
-        or set(manifest)
-        != {"schema_version", "wheels", "package_version", "package_payload_sha256"}
-        or type(manifest["schema_version"]) is not int
-        or manifest["schema_version"] != 1
+        or type(manifest.get("schema_version")) is not int
+        or (manifest.get("schema_version") == 1 and set(manifest) != manifest_fields)
+        or (
+            manifest.get("schema_version") == 2
+            and set(manifest) != manifest_fields | {"managed_runtime_profile_id"}
+        )
+        or manifest.get("schema_version") not in (1, 2)
     ):
         fail("invalid manifest fields or schema version")
+    managed = manifest["schema_version"] == 2
+    profile_id = manifest.get("managed_runtime_profile_id")
+    if managed and (
+        not isinstance(profile_id, str) or not re.fullmatch(r"[0-9a-f]{64}", profile_id)
+    ):
+        fail("invalid expected managed runtime profile")
     wheels = manifest["wheels"]
     version = manifest["package_version"]
     payload = manifest["package_payload_sha256"]
@@ -207,8 +222,11 @@ def install(
                 [str(python), "-I", "-m", "pip", "check"], check=True, env=env
             )
             try:
+                identity_args = [str(console), "installed-identity", "--json"]
+                if managed:
+                    identity_args.append("--managed")
                 result = subprocess.run(
-                    [str(console), "installed-identity", "--json"],
+                    identity_args,
                     check=False,
                     env=env,
                     capture_output=True,
@@ -234,6 +252,7 @@ def install(
                 or identity.get("status") != "ok"
                 or data.get("package_version") != version
                 or data.get("package_payload_sha256") != payload
+                or (managed and data.get("managed_runtime_profile_id") != profile_id)
             ):
                 fail("installed console identity does not match the manifest")
         except Exception as exc:

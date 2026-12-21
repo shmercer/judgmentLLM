@@ -150,6 +150,7 @@ def inspect_terminal_candidates(
     *,
     existing_retry: str | None = None,
 ) -> GeminiBatchRetryInspectionV1:
+    from judgmentllm._lifecycle_store import status_repository
     from judgmentllm.batch_models import (
         BatchCursorV1,
         BatchMemberReceiptV1,
@@ -168,10 +169,14 @@ def inspect_terminal_candidates(
         export_batch_audit,
     )
     from judgmentllm.execution.gemini_batch import SOURCE
+    from judgmentllm.execution.managed_batch_exports import inspect_managed_batch_audit
     from judgmentllm.execution.native_batch import members_for_manifest
     from judgmentllm.persistence.artifacts import ArtifactStore
+    from judgmentllm.persistence.authority import directory_uses_authority
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
     from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
     from judgmentllm.persistence.models import IntegrityError
+    from judgmentllm.persistence.native_batch import read_registered_metadata
     from judgmentllm.persistence.repository import ReadOnlyRepository
     from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
     from judgmentllm.preparation.batch import (
@@ -184,12 +189,10 @@ def inspect_terminal_candidates(
     )
     from judgmentllm.vertex_batch_models import VertexBatchStatusV1
 
-    report = export_batch_audit(run_id, root, bundle_id=bundle_id)
-    if not isinstance(report, BatchAuditReportV5):
-        raise LifecycleError(
-            "validation", "Gemini retry inspection requires a study Batch audit"
-        )
-    cut = report.manifest.cut
+    managed = directory_uses_authority(root)
+    historical_audit = (
+        None if managed else export_batch_audit(run_id, root, bundle_id=bundle_id)
+    )
     selected = set(request_uids or ())
     if request_uids is not None and (
         not selected or len(selected) != len(request_uids)
@@ -199,7 +202,12 @@ def inspect_terminal_candidates(
             "Gemini retry selection must contain unique original request UIDs",
         )
     candidates: list[GeminiBatchRetryCandidateV1] = []
-    with ReadOnlyRepository(root, preserve_files=True) as repository:
+    reader = (
+        status_repository(root)
+        if managed
+        else ReadOnlyRepository(root, preserve_files=True)
+    )
+    with reader as repository:
         manifest = _load_manifest(repository, run_id, unsealed=False)
         if not isinstance(
             manifest, (ExecutableRunManifestV20, ExecutableRunManifestV21)
@@ -209,7 +217,20 @@ def inspect_terminal_candidates(
             )
         backend = manifest.batch_context.study_capacity.backend
         vertex = backend == "vertex"
-        store = ArtifactStore(repository.run_directory(run_id), create=False)
+        store = ArtifactStore(
+            repository.run_directory(run_id), create=False, bounded_reads=managed
+        )
+        report = (
+            inspect_managed_batch_audit(repository, store, manifest, bundle_id)
+            if isinstance(repository, AuthorityRepository)
+            else historical_audit
+        )
+        if not isinstance(report, BatchAuditReportV5):
+            raise LifecycleError(
+                "validation", "Gemini retry inspection requires a study Batch audit"
+            )
+        cut = report.manifest.cut
+
         for shard in iter_verified_gemini_study_shards(repository, manifest):
             submission = repository.connection.execute(
                 "SELECT s.submission_id FROM submissions s JOIN events e "
@@ -264,6 +285,7 @@ def inspect_terminal_candidates(
                 cut.fact_high_water_mark,
                 identifier,
                 vertex=vertex,
+                verify_developer_terminal=managed,
             )
             if cursor.submission_id != identifier or cursor.source_id != source_id:
                 raise IntegrityError(
@@ -308,7 +330,13 @@ def inspect_terminal_candidates(
                     or positions[key][:2]
                     != (receipt.source_position, receipt.retained.sha256)
                     or bytes_digest(canonical_bytes(receipt)) != digest
-                    or store.read(repository.get_registered_artifact(run_id, digest))
+                    or (
+                        read_registered_metadata(repository, run_id, digest)
+                        if managed
+                        else store.read(
+                            repository.get_registered_artifact(run_id, digest)
+                        )
+                    )
                     != raw.encode()
                 ):
                     raise IntegrityError(

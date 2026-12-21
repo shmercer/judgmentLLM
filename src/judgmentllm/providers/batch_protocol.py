@@ -96,9 +96,15 @@ def result_index_scope(
     )
 
 
-class BatchAdapter(Protocol):
-    identity: str
+class BatchReceiptDecoder(Protocol):
+    @property
+    def identity(self) -> str: ...
+    def decode_receipt(
+        self, raw: bytes, intent: BatchOperationIntentV1
+    ) -> BatchOperationReceiptV1: ...
 
+
+class BatchAdapter(BatchReceiptDecoder, Protocol):
     def context(self) -> BatchContext: ...
     def capabilities(self, spec: RunSpecification) -> CapabilityProfile: ...
     def validate(self, spec: RunSpecification) -> None: ...
@@ -126,9 +132,6 @@ class BatchAdapter(Protocol):
         payload: AsyncIterator[bytes],
         guard: Callable[[], None],
     ) -> bytes: ...
-    def decode_receipt(
-        self, raw: bytes, intent: BatchOperationIntentV1
-    ) -> BatchOperationReceiptV1: ...
     def screen_result(
         self, raw: bytes, expected_keys: Mapping[str, Any]
     ) -> tuple[str, ProviderResponse, ReportedUsageInput, bytes, bool] | None: ...

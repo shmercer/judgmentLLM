@@ -17,6 +17,7 @@ from judgmentllm.persistence.models import (
     ExecutionModel,
     IntegrityError,
 )
+from judgmentllm.persistence.receipt_store import ReceiptWriter
 from judgmentllm.persistence.repository import Repository
 
 _MEDIA_TYPE = "application/vnd.judgmentllm.bulk-reservation+json"
@@ -61,7 +62,7 @@ def reservation_reference(submission_id: str) -> str:
 
 
 def publish_reservation(
-    store: ArtifactStore, receipt: BulkReservation
+    store: ReceiptWriter[object], receipt: BulkReservation
 ) -> ArtifactIdentity:
     raw = canonical_bytes(receipt)
     if len(raw) > _MAX_RECEIPT:
@@ -95,8 +96,13 @@ def committed_reservations(
         raise IntegrityError("bulk reservation journal counts differ")
     if not counts[0]:
         return
-    store = ArtifactStore(
-        repository.run_directory(run_id), create=False, bounded_reads=True
+    managed = repository.receipt_store(run_id) if repository.managed_authority else None
+    historical = (
+        ArtifactStore(
+            repository.run_directory(run_id), create=False, bounded_reads=True
+        )
+        if managed is None
+        else None
     )
     events = connection.execute(
         """
@@ -137,12 +143,23 @@ def committed_reservations(
                 for key in ("sha256", "byte_length", "media_type", "relative_path")
             }
         )
-        raw = store.read(artifact)
-        reference = store.reference_path(reservation_reference(row["submission_id"]))
         try:
-            with open_regular_file(reference, byte_length=len(raw)) as stream:
-                if stream.read(_MAX_RECEIPT + 1) != raw:
+            name = reservation_reference(row["submission_id"])
+            if managed is not None:
+                raw = managed.read_reference(name, max_bytes=artifact.byte_length)
+                if (
+                    len(raw) != artifact.byte_length
+                    or bytes_digest(raw) != artifact.sha256
+                ):
                     raise IntegrityError("bulk reservation reference differs")
+            else:
+                assert historical is not None
+                raw = historical.read(artifact)
+                with open_regular_file(
+                    historical.reference_path(name), byte_length=len(raw)
+                ) as stream:
+                    if stream.read(_MAX_RECEIPT + 1) != raw:
+                        raise IntegrityError("bulk reservation reference differs")
             receipt = BulkReservation.model_validate_json(raw)
         except (OSError, ValueError):
             raise IntegrityError(

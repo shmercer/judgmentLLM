@@ -20,6 +20,7 @@ from judgmentllm.persistence.models import (
     ArtifactIntegrityError,
     PersistenceError,
 )
+from judgmentllm.persistence.namespace import sync_directory_path
 
 
 def _fsync_directory(path: Path) -> None:
@@ -45,6 +46,17 @@ def _file_digest(path: Path) -> tuple[str, int]:
             digest.update(chunk)
             length += len(chunk)
     return digest.hexdigest(), length
+
+
+def _file_generation(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
 
 
 @contextmanager
@@ -113,13 +125,13 @@ class StagedArtifact:
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
             self.store._path(self.identity)  # pyright: ignore[reportPrivateUsage]
-            _fsync_directory(destination.parent.parent)
-            _fsync_directory(self.store.root)
+            self.store._sync_directory(destination.parent.parent)  # pyright: ignore[reportPrivateUsage]
+            self.store._sync_directory(self.store.root)  # pyright: ignore[reportPrivateUsage]
             try:
                 os.link(self.path, destination)
             except FileExistsError:
                 self.store.verify(self.identity)
-            _fsync_directory(destination.parent)
+            self.store._sync_directory(destination.parent)  # pyright: ignore[reportPrivateUsage]
             self.store.verify(self.identity)
             return self.identity
         except OSError:
@@ -140,11 +152,13 @@ class ArtifactStore:
         *,
         create: bool = True,
         bounded_reads: bool = False,
+        require_namespace_sync: bool = False,
         verify_open: Callable[[Path, int], AbstractContextManager[BufferedReader]]
         | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.bounded_reads = bounded_reads
+        self._require_namespace_sync = require_namespace_sync
         self._verify_open = verify_open
         if not create:
             try:
@@ -162,10 +176,16 @@ class ArtifactStore:
                 parent = parent.parent
             self.root.mkdir(parents=True, exist_ok=True)
             for created in reversed(missing):
-                _fsync_directory(created.parent)
+                self._sync_directory(created.parent)
             self._root_identity = self.root.stat()
         except OSError:
             raise PersistenceError("artifact store could not be opened") from None
+
+    def _sync_directory(self, directory: Path) -> None:
+        if self._require_namespace_sync:
+            sync_directory_path(directory)
+        else:
+            _fsync_directory(directory)
 
     @staticmethod
     def hash_only(
@@ -258,24 +278,51 @@ class ArtifactStore:
         """Read verified retained bytes; hash-only content cannot be reconstructed."""
         if max_bytes is not None and identity.byte_length > max_bytes:
             raise ArtifactIntegrityError("retained input exceeds its byte limit")
-        path = self.verify(identity)
+        path = self._path(identity)
         if path is None:
             raise ArtifactIntegrityError(
                 "artifact bytes were intentionally not retained"
             )
         try:
+            named = path.lstat()
+            if stat.S_ISREG(named.st_mode) and named.st_size != identity.byte_length:
+                raise ArtifactIntegrityError(
+                    "retained artifact failed content verification"
+                )
             with (
-                open_regular_file(path, byte_length=identity.byte_length)
-                if self.bounded_reads
-                else path.open("rb")
+                self._verify_open(path, identity.byte_length)
+                if self._verify_open is not None
+                else open_regular_file(path, byte_length=identity.byte_length)
             ) as stream:
+                opened = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(named.st_mode)
+                    or not stat.S_ISREG(opened.st_mode)
+                    or not named.st_ino
+                    or not os.path.samestat(named, opened)
+                    or named.st_size != opened.st_size
+                ):
+                    raise ArtifactIntegrityError(
+                        "retained artifact changed while being read"
+                    )
                 data = stream.read(identity.byte_length + 1)
+                if _file_generation(opened) != _file_generation(
+                    os.fstat(stream.fileno())
+                ):
+                    raise ArtifactIntegrityError(
+                        "retained artifact changed while being read"
+                    )
+            if _file_generation(named) != _file_generation(
+                path.lstat()
+            ) or not self._contains(path.parent):
+                raise ArtifactIntegrityError(
+                    "retained artifact changed while being read"
+                )
         except OSError:
             raise ArtifactIntegrityError(
                 "retained artifact is missing or unreadable"
             ) from None
-        # Protect the returned content against a change between verification and
-        # the second open. A digest is never evidence for absent original bytes.
+        # The digest covers the exact bytes returned from the same open file.
         if len(data) != identity.byte_length or bytes_digest(data) != identity.sha256:
             raise ArtifactIntegrityError("retained artifact changed while being read")
         return data
@@ -382,7 +429,7 @@ class ArtifactStore:
                     raise ArtifactIntegrityError(
                         "fixed manifest already has different content"
                     ) from None
-            _fsync_directory(self.root)
+            self._sync_directory(self.root)
             if _file_digest(target) != (identity.sha256, identity.byte_length):
                 raise ArtifactIntegrityError(
                     "fixed manifest failed content verification"
@@ -413,6 +460,13 @@ class ArtifactStore:
             current = current.parent
         return target
 
+    def read_reference(self, name: str, *, max_bytes: int) -> bytes:
+        """Read bounded legacy reference bytes for the typed receipt validators."""
+        with open_regular_file(
+            self.reference_path(name), max_bytes=max_bytes
+        ) as stream:
+            return stream.read(max_bytes + 1)
+
     def publish_reference(self, identity: ArtifactIdentity, relative_path: str) -> Path:
         """Atomically publish a named verified object without replacing evidence."""
         source = self.verify(identity)
@@ -422,7 +476,8 @@ class ArtifactStore:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target = self.reference_path(relative_path)
-            _fsync_directory(target.parent.parent)
+            if not self._require_namespace_sync:
+                self._sync_directory(target.parent.parent)
             try:
                 os.link(source, target)
             except FileExistsError:
@@ -432,7 +487,14 @@ class ArtifactStore:
                     raise ArtifactIntegrityError(
                         "reference already has conflicting content"
                     ) from None
-            _fsync_directory(target.parent)
+            self._sync_directory(target.parent)
+            if self._require_namespace_sync:
+                # A concurrently created reference directory also needs its
+                # entry persisted before the named receipt can be acknowledged.
+                parent = target.parent
+                while parent != self.root:
+                    parent = parent.parent
+                    self._sync_directory(parent)
             self._verify_at(target, identity)
         except OSError:
             raise PersistenceError("reference could not be durably published") from None

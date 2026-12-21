@@ -1,0 +1,305 @@
+# Managed execution authority
+
+Package E uses one versioned transactional store for new managed runs. The
+connection layer is internal to JudgmentLLM. Provider handlers supply verified
+facts and perform transport. The R packages use the versioned backend CLI and
+verified exports.
+
+## Store and runtime
+
+Managed format v1 expects a private, local researcher-owned directory and
+the approved standalone CPython 3.12.16 / SQLite 3.55.0 distribution. The
+runtime allowlist binds the executable, loaded SQLite component, SQLite
+source and complete compile-options list. The Windows profile also binds
+the loaded SQLite and CPython DLLs and the stock virtual-environment launcher.
+Windows checks the native machine and process via
+[`IsWow64Process2`](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2)
+so the offline install does not rely on environment machine hints.
+Use the exact architecture archive recorded in `authority_runtime.py`. Linux
+ext4, Intel macOS APFS and fixed local Windows NTFS are the initial native
+qualification targets. Do not advertise Apple Silicon or Windows ARM64 on
+the basis of an x86-64 result. A user's project, cloud or institution storage
+and verified exports can be separate from the active local run location.
+
+When selecting the active directory from R, choose a private folder on the
+qualified local volume. For example, use
+`file.path(Sys.getenv("LOCALAPPDATA"), "JudgmentLLM", "runs")` on fixed local
+NTFS or `path.expand("~/Library/Application Support/JudgmentLLM/runs")` on
+local APFS. On Linux, choose a private directory on writable ext4 with
+barriers. Use the same directory on restart. The CLI accepts this directory
+as `--store`. In R workflows the corresponding location arguments are
+`run_dir` for rubric scoring and `store` for pairwise Decisions. RStudio projects,
+input and configuration files can stay in their ordinary locations.
+
+The shared offline installer accepts a version 2 manifest with
+`managed_runtime_profile_id`. It verifies the exact wheel bytes before
+installation and calls `judgmentllm installed-identity --managed --json`
+in the new environment. The check verifies the installed Python payload
+against the wheel record and reports the native profile and archive
+identities. Both R clients compare the same backend payload identity and qualified runtime
+profile. Version 1 manifests remain available for historical workflows. See
+[Install JudgmentLLM for R](install-judgmentllm-for-r.md) for the qualified
+platforms and researcher setup.
+
+The managed SQLite file is `authority.sqlite3`. Bootstrap exclusively creates
+the stable owner lock, DB, retained WAL and activation marker. It checks
+native file and namespace barriers, then records the activation marker's
+digest in a checked database transaction. A marker left visible by an
+interruption cannot activate the catalog on its own. The original canonical
+location, directory, lock, database and WAL identities must match at reopen.
+The reserved historical registry filename is a directory in a managed store,
+which prevents older releases from initializing a second registry there.
+
+Historical schema 1–4 readers continue on their existing runtime and
+connections. Managed schema 5 introduced the authority tables. New stores use
+schema 6, which indexes outstanding reservations so admission work scales with
+unsettled operations. The original managed schema remains readable through its
+exact checks. Opening an existing store performs no schema migration.
+Copies of managed authority are not executable catalogs. A verified research
+backup or export must have its own read contract independent of activation.
+
+## Connection and execution rules
+
+- Open managed stores only with the authority connection factory. Configure
+  the stock SQLite WAL policy before the first authority read. Set
+  `SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`, disable automatic checkpoints and
+  extension loading, and enforce the checked journal and synchronous modes
+  for every connection, including readers.
+- Keep the native descriptors open until after the SQLite connection closes.
+  The same process must not open another managed handle set for that DB
+  generation. On POSIX an unrelated close on the inode can release SQLite's
+  process-owned locks. Never unlink the permanent owner lock, WAL or catalog.
+- Use short local write scopes. A checked commit includes an explicit
+  barrier on the verified WAL descriptor. On Darwin the managed layer checks
+  `F_FULLFSYNC` directly. SQLite's fallback to ordinary sync must not satisfy
+  that barrier. A failed transition poisons the scope. Opening a visible row
+  later does not give permission to repeat an earlier physical send.
+- Preserve the per-run executor lock and owner token across transport, with no
+  network call inside a managed database scope. Bind the original executor lock
+  identity in the catalog. Grant a live, one-use send permit after the checked
+  intent and capacity commit. A later checked reopen can see an unsettled intent
+  for recovery, but cannot reconstruct its permit. Report uncertain operations
+  under the existing provider and retry contracts. Collection, recovery and
+  export never authorize a replacement send.
+- Check the WAL before backfill and the DB after backfill. At the admission
+  threshold require a bounded non-truncating restart checkpoint. A passive
+  checkpoint can copy every frame while a reader still pins the WAL
+  generation. Open after interruption only through checked recovery.
+- Before new dispatch, reserve storage using the route's bounded evidence
+  and result requirements in the same transaction as intent. Reserved
+  evidence can be recorded under reader pressure while new admissions wait.
+  Charge an immutable local evidence write once and release unused capacity
+  only with the verified disposition. The capacity calculation must include
+  staged fragments, journal headroom and existing reservations.
+- Keep recovery ownership headroom separate from response and result bytes. A
+  successor that acquires the original executor lock can charge a bounded
+  recovery-only ownership epoch while a reader pins the WAL. That epoch
+  cannot issue a dispatch permit. When a verified result group settles an
+  operation, release both remaining reservations with that group. The current
+  internal profile reserves two takeover writes per physical submission.
+  Additional takeovers under pressure require the pinned reader to finish.
+  A native Batch member leaves the parent job's reservation available to
+  other members. Reclamation requires verified job settlement and exhausted
+  source cursors.
+- Store approved, retained authority content as sealed exact digests over
+  bounded chunks. Stage from a local validated source. A stage provides no
+  authority until it is sealed and a checked reference binds the exact
+  content. Apply the existing provider and capture privacy rules first.
+  Optional artifacts, published exports and research archives are projections
+  and do not grant execution authority.
+
+Managed `results export` serializes canonical or R-compatible rows from one
+pinned result high-water mark. The checked publication records the exact digest
+and row count after the projected file has been verified. Reopening an export
+checks its file against that identity. Backups reconcile the original scientific
+rows, attempts, usage revisions, Batch operation and member evidence, and
+historical selections against their pinned snapshot. Projected export files
+travel separately from the detached catalog copy.
+
+## Staging and detached files
+
+- A reserved stage belongs to one admitted physical operation and one
+  retained component. Recover the exact validated source for that component.
+  Complete groups retained before interruption can be replayed without
+  another capacity debit. A short final group leaves no committed partial
+  ordinal. If capacity runs out, preserve the original store and the
+  already accepted evidence. Reconcile the operation under its original lock
+  before admitting further work.
+- Incomplete preparation remains closed until the ordinary verification
+  and seal commit succeeds. The transient file contexts remove their own
+  private scratch files on ordinary exit. After process interruption, a
+  private staging file or unsealed catalog stage remains inert. A subsequent
+  process does not discover or promote it. Sealed content and saved cuts
+  remain retained. Automatic orphan reclamation is disabled pending a
+  checked reachability inventory for manifests, receipt links, accepted
+  operations and every historical cut. Age or absence from a named-reference
+  table cannot establish that a retained object is disposable.
+- `runs storage --store <original-store> --json` reports the original database
+  and retained WAL file sizes in bytes, SQLite freelist space, free space on the
+  volume, sealed object bytes, unsealed chunk bytes and outstanding reservations.
+  The file sizes and free space are point-in-time measurements. Retained and
+  staged bytes are logical counts within the database and WAL. Private scratch
+  files are outside these counts. The report performs no reclamation.
+  Allow for the measured WAL, retained data and the larger prospective reservation
+  when sizing study volumes. Compare reports before and after work and record the
+  outstanding reservation against the original operations during recovery.
+- Select a managed Decisions cut with `results publish-decisions --snapshot
+  --destination <directory> --store <original-store> --run <id>`. If output
+  publication fails after the retained projection is sealed, use the reported `--cut-id` with the
+  original store and an appropriate destination. A separate process can
+  reopen a successful research export using `results open-decisions
+  --destination <directory> --run <id> --handoff-sha256 <digest>`.
+  Projects and input files can stay in their ordinary locations. When a
+  destination does not support publishing the export's retained objects,
+  publish locally and copy the completed export directory, then verify it at
+  the destination using the original receipt digest.
+  A process interruption before the retained projection seal can leave a
+  logical selection and staged content. Reopening that selection by ID reports
+  the missing seal. A new snapshot request selects the current committed state.
+- `runs backup` makes a checked copy of a pinned catalog using the SQLite
+  backup API. Before releasing the original snapshot, it compares exact result,
+  attempt, submission, Batch membership, usage revision, cut and reference rows.
+  It then verifies the detached database, foreign keys and retained object
+  content before publishing its receipt. `runs verify-backup`
+  rechecks the detached database and every retained object's digest using
+  the caller's pinned receipt. A backup can contain the retained data from
+  all runs in the active store. Keep it private. The active store requires
+  its original qualified location and activation binding for continuation.
+
+## Integration and acceptance
+
+The internal Decisions preparation path uses the existing index, transport,
+capture and original-input checks. Full-capture sources are verified through
+bounded catalog streams. Minimal-capture sources keep the original-input
+requirement. A managed bound preparation commits the original catalog
+generation using a distinct identity domain. The historical binding digest
+continues to use its existing objects and encoding.
+
+Registered Decisions seal preflight, bounded account and invocation facts,
+accepted acknowledgments, observations, initial usage and selected Batch facts
+share the managed read and write primitives. The shared observation commit
+binds retained response and evidence metadata atomically. Managed Decisions
+result admission binds the retained response, transport, named answers and
+exact normalized group before using reserved capacity. The internal OpenAI
+Decisions path checks the registered credential proof before transport. It
+admits complete responses, acknowledgment, initial usage and the normalized
+group in one checked transaction. This lets a restart recover an admitted
+minimal-capture result after the adapter's response buffer is gone. A process
+interruption before local admission can leave the original OpenAI operation
+unresolved. That operation does not regain permission to dispatch. A selected
+cut retains canonical scientific provenance and coverage. It replays exact
+normalized results through its result watermark, even after new results or
+usage revisions arrive. The CLI can regenerate an earlier export and reopen
+it without the active catalog. An initialized managed catalog supports the
+offline Decisions preparation identity, seal and proof commands. Public
+`runs resume` can also derive final local status from a fully admitted
+Decisions run, using its original catalog and no provider credentials.
+Managed live and bulk-live OpenAI, TypeSafe and Gemini Decisions use the public
+run, sealed start and resume controls. Bulk-live verifies the sealed request quota
+and commits each debit alongside its storage reservation and scoring intent.
+The scheduler releases each catalog scope before
+contacting the provider. Continuation schedules untouched original attempts
+after a committed start and preserves ambiguous submissions for reconciliation.
+Production retry remains subject to the existing route and account proof gates.
+
+The internal TypeSafe and Gemini Decisions routes use the same atomic
+admission and the existing typed provider gates. The checked store can also
+retain a definitive typed rejection and its usage and errored result group
+after complete response bytes have arrived. A withheld or incomplete
+response does not establish acceptance. Explicit retry still requires
+the existing account proof.
+
+The internal synthetic native Batch path preserves the exact existing
+preparation seal and membership for full and minimal capture. It captures
+original operation intent and verified receipts and retains the typed result
+sources. After a create acknowledgment is lost, reconciliation can restore the
+original accepted job. Verified member admission advances the respective
+source cursor in the same checked transaction as its retained evidence,
+normalized group and reported usage. Capacity remains reserved until both
+sources are exhausted and the exact membership is settled.
+
+Managed OpenAI and Anthropic `batch prepare`, local `batch status` and local
+stop use their scoped adapters and scientific indexes. Local stop records a
+checked scheduling stop and retains the original seal.
+
+The Linux single-shard OpenAI Responses study route uses the existing
+`batch approve-openai-submit` control. Approval retains the original provider
+proof and adds a versioned binding to the verified managed catalog generation.
+The checked transaction records each explicit send intent and its evidence
+reserve before the SDK may upload or create. Established historical approvals
+retain their original registry scope.
+
+For this route, public poll, collect and resume reconcile existing intents and
+can admit results for the original accepted job. Collection checks the pinned
+terminal file roles, commits each result with its usage and cursor, and keeps
+capacity reserved until verified exhaustion. An interrupted upload by itself
+can recover the original remote file. Recovery leaves the create step
+undispatched.
+
+Ordinary native OpenAI Responses and Anthropic Messages Batch use the
+existing explicit submit control to bind the original account and catalog.
+They verify and stream sealed inputs from private temporary files. Collection
+looks up each returned member by key and commits exact science, physical usage
+and cursor progress together. On a wave run, an explicit submit or
+`batch collect --wait --advance-waves` can send the next sealed job after
+verified predecessor settlement. Poll, collect and resume can settle known
+jobs. Ambiguous ordinary create acknowledgments remain held under the original
+provider rules. These ordinary controls use their own account predicates.
+The private OpenAI comparative approval keeps its independently issued budget
+requirement.
+
+Configured Gemini Developer Batch uses the original V20 native JSON Schema
+seal for single-job and partitioned rubric and comparative runs. Set the same
+configured credential and supply the seal with each remote control. Explicit
+submit binds that credential to the original managed catalog. An admitted
+upload can resume from its named File receipt. A lost upload or create
+acknowledgment without the checked receipt leaves that operation unresolved.
+
+Gemini collection pins the accepted job and generated File, screens the
+stream through EOF, and commits each member's scientific results, physical
+usage and cursor together. Full capture retains approved File evidence.
+Minimal capture retains the index and screened digests and checks a fresh
+read of the same File when resuming an incomplete pass. An explicit submit
+or `batch collect --wait --advance-waves` can advance a partitioned run
+after successful terminal status and complete predecessor member admission.
+Managed Gemini keyring and Vertex execution, unsupported provider retry
+routes, and ordinary managed remote cancellation remain gated.
+
+`results provenance` publishes the existing provider-specific Batch audit from
+a pinned managed snapshot. Save its bundle ID to reopen the checked companion
+files, including earlier cuts after later admissions. The original catalog
+records the audit manifest and companion digests. Export files alone do not
+authorize a retry.
+
+Ordinary Anthropic retry uses the existing verified failure selection and
+the original credential and create proofs. The explicit retry control binds
+the selected second attempts to the named original audit before sending a
+new job. With a saved multi-job selection, explicit retry advancement waits
+for checked predecessor settlement. Ordinary collect and resume can settle
+already accepted retry jobs.
+
+Ordinary OpenAI Responses retry requires a verified expired original job and
+eligible original members from its named audit. The explicit retry control
+binds the selected attempts to the original account and saved partition.
+Recovery checks the exact existing upload or create intent. Only explicit
+retry controls can send an eligible successor, after verifying the applicable
+predecessor release and remaining job capacity.
+
+Requalification uses the same focused suite on the exact candidate build
+and supported filesystem under an ordinary user. Exercise missing and
+replaced names, unconfirmed activation/commit, real process interruption at
+checkpoint, clean close, checked WAL reuse, reader contention, evidence
+backpressure, historical compatibility and a complete checked backup. The
+coordinated release additionally requires the A1–A11 installed public R and
+RStudio workflows, exact common artifact and native runtime, immutable
+science and usage comparisons, no-extra-attempt recovery and independent
+review. Native process interruption does not establish actual
+power-interruption behavior.
+
+The managed architecture PR starts from the reviewed main baseline and
+reuses the native namespace and retained-content safeguards from draft
+PR #291. PR #291 remains the separate checkpoint at `1701d6e`.
+Its failed Standard shard exposed a changed retained-length diagnostic and a
+test that injected a failure on a redundant second open. The architecture
+branch restores the diagnostic and injects at the single open. Review the draft
+checkpoint's hosted status and disposition separately before any integration.

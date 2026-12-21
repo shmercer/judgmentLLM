@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from pydantic import Field
 
+from judgmentllm.persistence.authority import ManagedCatalog, directory_uses_authority
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.preparation.freezing import PreparationError, regular_file_stat
 
@@ -41,6 +42,11 @@ def _store_objects(store: Path) -> tuple[os.stat_result, os.stat_result]:
 
 def bound_start_identity_digest(store: Path, run_created_at: str) -> str:
     """Reproduce the existing V9 binding byte for byte."""
+    if directory_uses_authority(store):
+        return semantic_digest(
+            "decisions-managed-bound-start-v1",
+            [str(store), run_created_at, ManagedCatalog(store).generation_digest()],
+        )
     root, registry = _store_objects(store)
     return semantic_digest(
         "decisions-bound-start-identity-v2",
@@ -129,6 +135,14 @@ def _birth_time(path: Path, current: os.stat_result) -> int:
 def _preparation_identity(
     store: Path, run_id: str, nonce: str, opened_registry: os.stat_result | None = None
 ) -> str:
+    if directory_uses_authority(store):
+        if opened_registry is not None:
+            raise PreparationError("Managed preparation requires its catalog binding.")
+        digest = semantic_digest(
+            "decisions-managed-prepare-identity-v1",
+            [str(store), run_id, nonce, ManagedCatalog(store).generation_digest()],
+        )
+        return f"v1.{nonce}.{digest}"
     root, registry = _store_objects(store)
     if opened_registry is not None:
         # The snapshot source stays open, so its file ID cannot be recycled

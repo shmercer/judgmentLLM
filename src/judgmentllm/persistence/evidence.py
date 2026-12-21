@@ -27,7 +27,6 @@ from judgmentllm.evidence.reasoning import (
 )
 from judgmentllm.evidence.usage import ProviderUsage
 from judgmentllm.models import ID
-from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
@@ -35,6 +34,7 @@ from judgmentllm.persistence.models import (
     ArtifactIntegrityError,
     IntegrityError,
 )
+from judgmentllm.persistence.receipt_store import ReceiptReader, ReceiptWriter
 from judgmentllm.persistence.receipts import (
     AcknowledgmentReceipt,
     GeminiDecisionsRejectionEvidenceV1,
@@ -446,12 +446,9 @@ def _reference(submission_id: str) -> str:
     return f"evidence/{bytes_digest(submission_id.encode('utf-8'))}.json"
 
 
-def _read(store: ArtifactStore, path: str, model: type[ModelT]) -> ModelT | None:
+def _read(store: ReceiptReader, path: str, model: type[ModelT]) -> ModelT | None:
     try:
-        with open_regular_file(
-            store.reference_path(path), max_bytes=_MAX_RECEIPT_BYTES
-        ) as stream:
-            data = stream.read(_MAX_RECEIPT_BYTES + 1)
+        data = store.read_reference(path, max_bytes=_MAX_RECEIPT_BYTES)
     except FileNotFoundError:
         return None
     except OSError:
@@ -481,7 +478,7 @@ def _read(store: ArtifactStore, path: str, model: type[ModelT]) -> ModelT | None
 
 
 def publish_authorization(
-    store: ArtifactStore, commitment: AuthorizationCommitment
+    store: ReceiptWriter[object], commitment: AuthorizationCommitment
 ) -> ArtifactIdentity:
     """Publish once before submission, independently of mutable adapter state."""
     commitment = AuthorizationCommitment.model_validate_json(
@@ -492,11 +489,11 @@ def publish_authorization(
     return identity
 
 
-def read_authorization(store: ArtifactStore) -> AuthorizationCommitment | None:
+def read_authorization(store: ReceiptReader) -> AuthorizationCommitment | None:
     return _read(store, "evidence-authorization.json", AuthorizationCommitment)
 
 
-def _verify_artifacts(store: ArtifactStore, receipt: EvidenceReceipt) -> None:
+def _verify_artifacts(store: ReceiptReader, receipt: EvidenceReceipt) -> None:
     authorization = read_authorization(store)
     if (
         authorization is None
@@ -529,7 +526,7 @@ def _verify_artifacts(store: ArtifactStore, receipt: EvidenceReceipt) -> None:
 
 
 def publish_evidence_receipt(
-    store: ArtifactStore, receipt: EvidenceReceipt
+    store: ReceiptWriter[object], receipt: EvidenceReceipt
 ) -> ArtifactIdentity:
     """Durably publish metadata before observation/evidence database commit."""
     receipt = parse_evidence_receipt(canonical_bytes(receipt))
@@ -540,7 +537,7 @@ def publish_evidence_receipt(
 
 
 def read_evidence_receipt(
-    store: ArtifactStore, submission_id: str
+    store: ReceiptReader, submission_id: str
 ) -> EvidenceReceipt | None:
     receipt = _read(store, _reference(submission_id), EvidenceReceipt)
     if receipt is not None:
@@ -551,11 +548,7 @@ def read_evidence_receipt(
 
 
 def _supports(repository: Repository) -> bool:
-    return repository.connection.execute("PRAGMA user_version").fetchone()[0] in (
-        2,
-        3,
-        4,
-    )
+    return repository.evidence_supported
 
 
 _VERIFICATION_AUTHORITY = object()
@@ -620,7 +613,8 @@ def prepare_evidence_commit(
 ) -> VerifiedEvidenceCommit:
     """Verify published bytes before starting an observation/evidence transaction."""
     if (
-        repository.connection.in_transaction
+        not repository.managed_authority
+        and repository.connection.in_transaction
         and not repository.connection.execute("PRAGMA query_only").fetchone()[0]
     ):
         raise IntegrityError(
@@ -632,9 +626,7 @@ def prepare_evidence_commit(
         )
     receipt = parse_evidence_receipt(canonical_bytes(receipt))
     identity = receipt.identity
-    store = ArtifactStore(
-        repository.run_directory(identity.run_id), create=False, bounded_reads=True
-    )
+    store = repository.receipt_store(identity.run_id)
     published = read_evidence_receipt(store, identity.submission_id)
     if published != receipt:
         raise IntegrityError("published evidence receipt does not match")
@@ -718,6 +710,54 @@ def _validate_links(repository: Repository, receipt: EvidenceReceipt) -> None:
     """Complete inspection verification; readers need no write transaction."""
     prepared = prepare_evidence_commit(repository, receipt)
     _validate_commit_links(repository, prepared)
+
+
+def commit_received_observation(
+    repository: Repository,
+    response: ResponseReceipt,
+    *,
+    owner_token: str,
+    evidence: EvidenceReceipt | None = None,
+    verified: VerifiedEvidenceCommit | None = None,
+    during_evidence: Callable[[], None] | None = None,
+    mark_saved: bool = True,
+) -> None:
+    """Register immutable accepted evidence through one owned local transaction."""
+    if evidence is not None and evidence.response_receipt != response:
+        raise IntegrityError("response receipt differs from its evidence")
+    run_id = response.run_id
+    observation = response.observation()
+    with repository.execution_transaction(run_id, owner_token):
+        prior = repository.get_observation_for_submission(
+            run_id, response.submission_id
+        )
+        if prior is None:
+            known = repository.connection.execute(
+                "SELECT byte_length FROM artifacts WHERE run_id=? AND sha256=?",
+                (run_id, response.raw.sha256),
+            ).fetchone()
+            if known is None:
+                repository._register_artifact(run_id, response.raw)  # pyright: ignore[reportPrivateUsage]
+            elif known["byte_length"] != response.raw.byte_length:
+                raise IntegrityError("shared response artifact length conflicts")
+            repository.record_observation(observation)
+        elif prior != observation:
+            raise IntegrityError("observation conflicts with recorded evidence")
+        if evidence is not None:
+            repository.record_evidence(
+                evidence, owner_token=owner_token, prepared=verified
+            )
+            if during_evidence is not None:
+                during_evidence()
+        if mark_saved and repository.get_attempt(
+            run_id, response.attempt_id
+        ).state not in {
+            "response_saved",
+            "normalized",
+        }:
+            repository.transition(
+                "attempt", run_id, response.attempt_id, "response_saved"
+            )
 
 
 def record_evidence(
@@ -820,9 +860,7 @@ def get_evidence_for_submission(
     ).fetchone()
     if row is None:
         return None
-    store = ArtifactStore(
-        repository.run_directory(run_id), create=False, bounded_reads=True
-    )
+    store = repository.receipt_store(run_id)
     receipt = read_evidence_receipt(store, submission_id)
     if (
         receipt is None
@@ -980,11 +1018,7 @@ def usage_revision_history(
                         source=row["source"],
                         source_version=row["source_version"],
                     )
-                    store = ArtifactStore(
-                        repository.run_directory(run_id),
-                        create=False,
-                        bounded_reads=True,
-                    )
+                    store = repository.receipt_store(run_id)
                     if (
                         _read(
                             store,
@@ -1031,7 +1065,7 @@ def _revision_reference(submission_id: str, revision_id: str) -> str:
 
 
 def publish_usage_revision(
-    store: ArtifactStore, revision: UsageRevision
+    store: ReceiptWriter[object], revision: UsageRevision
 ) -> ArtifactIdentity:
     revision = UsageRevision.model_validate_json(canonical_bytes(revision))
     artifact = store.put(canonical_bytes(revision), "application/json")
@@ -1070,7 +1104,7 @@ def append_usage_revision(
     ):
         raise IntegrityError("usage revision scope does not match")
     prepared = prepare_evidence_commit(repository, receipt)
-    store = ArtifactStore(repository.run_directory(identity.run_id), create=False)
+    store = repository.receipt_store(identity.run_id)
     if (
         _read(
             store,

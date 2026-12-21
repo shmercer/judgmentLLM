@@ -12,7 +12,7 @@ import sqlite3
 import tempfile
 import uuid
 from collections.abc import Callable, Coroutine, Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -27,6 +27,7 @@ from judgmentllm._lifecycle_store import (
     require_store,
     resolve_control_run,
     resolve_run,
+    status_repository,
 )
 from judgmentllm._live_progress import DecisionsProgressReporter, LiveProgressReporter
 from judgmentllm.config import (
@@ -47,6 +48,11 @@ from judgmentllm.decisions.handoff import (
     open_decisions_handoff,
     publish_decisions_handoff,
     read_decisions_delivery,
+)
+from judgmentllm.decisions.managed_cuts import (
+    open_portable_decisions_handoff,
+    publish_managed_decisions_handoff,
+    read_portable_decisions_delivery,
 )
 from judgmentllm.decisions.provenance import (
     DecisionsProvenanceReportV1,
@@ -102,13 +108,39 @@ from judgmentllm.lifecycle_models import (
 )
 from judgmentllm.models import ID, VersionedModel
 from judgmentllm.output_commitments import resolve_schema_selection
+from judgmentllm.persistence._authority_io import (
+    AuthorityVolumeError,
+    FileIdentity,
+    named_identity,
+    sync_file,
+    verified_descriptor,
+)
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import (
+    AuthorityBackpressure,
+    AuthorityNotReady,
+    ManagedCatalog,
+    directory_uses_authority,
+)
+from judgmentllm.persistence.authority_backup import (
+    AuthorityBackupReport,
+    create_verified_backup,
+    verify_detached_backup,
+)
+from judgmentllm.persistence.authority_capacity import (
+    AuthorityStorageReport,
+    inspect_authority_storage,
+)
+from judgmentllm.persistence.authority_runtime import AuthorityRuntimeError
 from judgmentllm.persistence.models import (
+    SHA256,
     IntegrityError,
     NotFoundError,
     OwnershipError,
     PersistenceError,
     RetryAuthorizationError,
 )
+from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
     RegistryScratchUnavailable,
@@ -496,6 +528,10 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             )
         elif isinstance(error, RegistryScratchUnavailable):
             category, message = "validation", str(error)
+        elif isinstance(error, (AuthorityRuntimeError, AuthorityVolumeError)):
+            category, message = "unsupported_capability", str(error)
+        elif isinstance(error, AuthorityBackpressure):
+            category, message = "execution", str(error)
         elif isinstance(error, (IntegrityError, PersistenceError, sqlite3.Error)):
             category, message = (
                 "execution",
@@ -1133,6 +1169,16 @@ async def _arun(
             _production_context(spec)
         _require_presentation(spec)
         root = discover_store(store, spec)
+        managed = directory_uses_authority(root)
+        if managed and not (
+            isinstance(spec, RunSpecV4)
+            and (spec.provider, spec.endpoint)
+            in {("openai", "decisions"), TYPESAFE_ROUTE, GEMINI_DECISIONS_ROUTE}
+        ):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Use the managed controls for this execution route",
+            )
         adapter = _execution_adapter(
             spec.provider,
             spec.endpoint,
@@ -1242,18 +1288,28 @@ async def _arun(
             if decisions_reporter is not None:
                 decisions_reporter.emit("prepared", await decisions_reporter.read())
                 decisions_reporter.emit("executing")
-            if live_progress is not None and not bulk:
+            if live_progress is not None and (managed or not bulk):
                 live_progress.emit("executing")
-            executor_closes = bulk
-            await execute_run(
-                run_id,
-                store=root,
-                adapter=adapter,
-                spec=spec,
-                bulk_progress=live_progress if bulk else None,
-                expected_manifest_sha256=manifest_sha256,
-                resumable_interrupt=isinstance(spec, RunSpecV4),
-            )
+            if managed:
+                from judgmentllm.execution.managed_decisions import (
+                    execute_managed_decisions,
+                )
+
+                assert manifest_sha256 is not None
+                await execute_managed_decisions(
+                    root, run_id, adapter, expected_seal=manifest_sha256, spec=spec
+                )
+            else:
+                executor_closes = bulk
+                await execute_run(
+                    run_id,
+                    store=root,
+                    adapter=adapter,
+                    spec=spec,
+                    bulk_progress=live_progress if bulk else None,
+                    expected_manifest_sha256=manifest_sha256,
+                    resumable_interrupt=isinstance(spec, RunSpecV4),
+                )
             result = _summary(run_id, root)
             _progress(progress, "finished", run_id, root)
             return result
@@ -1277,7 +1333,10 @@ def _prepare(
     if decisions_context is not None:
         from judgmentllm.decisions.records import OpenAIDecisionsContextV1
         from judgmentllm.decisions.transport import DecisionsContextV1
-        from judgmentllm.preparation.decisions import prepare_decisions_run
+        from judgmentllm.preparation.decisions import (
+            prepare_decisions_run,
+            prepare_managed_decisions_run,
+        )
 
         assert isinstance(
             decisions_context,
@@ -1288,6 +1347,14 @@ def _prepare(
                 GeminiDecisionsContextV1,
             ),
         )
+        if directory_uses_authority(root):
+            with prepare_managed_decisions_run(
+                cast(RunSpecV4 | str | Path, spec_or_path),
+                store=root,
+                run_id=run_id,
+                context=decisions_context,
+            ) as prepared:
+                return prepared.manifest_sha256
         with prepare_decisions_run(
             cast(RunSpecV4 | str | Path, spec_or_path),
             store=root,
@@ -1482,10 +1549,14 @@ def grouped_decisions_preparation_identity(
     root = Path(store).resolve()
     with _errors(run_id, root):
         TypeAdapter(ID).validate_python(run_id)
-        if (root / "registry.sqlite3").is_symlink():
-            raise LifecycleError("validation", "preparation requires a local registry")
-        _preflight_prepare_destination(root, run_id, only_gemini_batch=False)
-        with Repository(root) as repository:
+        managed = directory_uses_authority(root)
+        if not managed:
+            if (root / "registry.sqlite3").is_symlink():
+                raise LifecycleError(
+                    "validation", "preparation requires a local registry"
+                )
+            _preflight_prepare_destination(root, run_id, only_gemini_batch=False)
+        with status_repository(root) if managed else Repository(root) as repository:
             repository.require_decisions_storage()
             try:
                 repository.get_run(run_id)
@@ -1502,6 +1573,40 @@ def grouped_decisions_preparation_identity(
         )
 
 
+class PreparationProjectionV1(VersionedModel):
+    preparation_projection_version: Literal[1] = 1
+    run_id: str
+    source_manifest_sha256: SHA256
+    artifacts: dict[Literal["manifest"], str]
+
+
+def export_managed_preparation(run_id: str, *, store: Path) -> PreparationProjectionV1:
+    """Emit the original sealed executable manifest as a read-only evidence projection."""
+    root = discover_store(store)
+    from judgmentllm.persistence.native_batch import BATCH_METADATA_MAX_BYTES
+
+    with _errors(run_id, root), status_repository(root) as repository:
+        if not repository.managed_authority:
+            raise LifecycleError(
+                "validation", "Manifest projection requires managed storage"
+            )
+        identity = repository.get_manifest(run_id).artifact
+        directory = repository.run_directory(run_id)
+        raw = repository.receipt_store(run_id).read(
+            identity, max_bytes=BATCH_METADATA_MAX_BYTES
+        )
+    output = ArtifactStore(directory, bounded_reads=True)
+    projected = output.put(raw, identity.media_type)
+    if projected != identity:
+        raise IntegrityError("Preparation projection differs from its original seal")
+    path = output.publish_manifest(projected)
+    return PreparationProjectionV1(
+        run_id=run_id,
+        source_manifest_sha256=identity.sha256,
+        artifacts={"manifest": str(path)},
+    )
+
+
 def prepare_grouped_decisions(
     config: str | Path,
     *,
@@ -1514,12 +1619,18 @@ def prepare_grouped_decisions(
     from judgmentllm.preparation.decisions import (
         PreparationBindingMismatch,
         prepare_decisions_run,
+        prepare_managed_decisions_run,
     )
 
     root = Path(store).resolve()
     with _errors(run_id, root):
         try:
-            prepared = prepare_decisions_run(
+            prepare = (
+                prepare_managed_decisions_run
+                if directory_uses_authority(root)
+                else prepare_decisions_run
+            )
+            prepared = prepare(
                 config,
                 store=root,
                 run_id=run_id,
@@ -1531,8 +1642,10 @@ def prepare_grouped_decisions(
             raise LifecycleError(
                 "validation", f"{error} from the expected preparation binding"
             ) from None
-        with prepared:
-            seal = prepared.manifest_sha256
+        with prepared as result:
+            seal = result.manifest_sha256
+        if directory_uses_authority(root):
+            export_managed_preparation(run_id, store=root)
         status = get_run(run_id, store=root)
         if (
             status.preparation is None
@@ -1558,10 +1671,16 @@ def prove_grouped_decisions_preparation(
         )
 
     with _errors(run_id, root):
-        require_store(root)
+        managed = directory_uses_authority(root)
+        if not managed:
+            require_store(root)
         require_preparation_identity(root, run_id, preparation_identity)
-        with ReadOnlyRepository(
-            root, preserve_files=True, verify_registry=verify_registry
+        with (
+            status_repository(root)
+            if managed
+            else ReadOnlyRepository(
+                root, preserve_files=True, verify_registry=verify_registry
+            )
         ) as repository:
             run = repository.get_run(run_id)
             if run.manifest_sha256 is None:
@@ -1574,13 +1693,13 @@ def prove_grouped_decisions_preparation(
                 raise LifecycleError(
                     "validation", "seal does not commit the saved preparation identity"
                 )
-            path = repository.run_directory(run_id) / "manifest.json"
+            path = str(repository.run_directory(run_id) / "manifest.json")
         require_preparation_identity(root, run_id, preparation_identity)
         return DecisionsPreparationProofV1(
             run_id=run_id,
             preparation_identity=preparation_identity,
             source_manifest_sha256=run.manifest_sha256,
-            artifacts=ArtifactPaths(store=str(root), manifest=str(path)),
+            artifacts=ArtifactPaths(store=str(root), manifest=path),
         )
 
 
@@ -1627,6 +1746,71 @@ async def aresume_run(
 ) -> RunSummary:
     """Recover original work and optionally authorize one exact retry subset."""
     start_prepared = _start_prepared or _preparation_seal is not None
+    managed_root = discover_store(store, spec)
+    if not (start_prepared and store is None) and directory_uses_authority(
+        managed_root
+    ):
+        from judgmentllm.execution.managed_decisions import (
+            execute_managed_decisions,
+            settle_managed_decisions,
+        )
+
+        identifier = str(run_id)
+        with _errors(identifier, managed_root):
+            if retry is not None or mock is not None or use_frozen_snapshot:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Managed local recovery uses the original store and saved evidence.",
+                )
+            if _decisions_reporter is not None:
+                status = get_run(identifier, store=managed_root)
+                if status.saved_run is not None:
+                    _decisions_reporter.begin(
+                        status.saved_run.mode,
+                        lambda: (
+                            get_run(identifier, store=managed_root).decisions_progress
+                        ),
+                        stage="recovering",
+                        local=status.decisions_progress,
+                    )
+            _progress(progress, "started", identifier, managed_root)
+            pending = await asyncio.to_thread(
+                settle_managed_decisions,
+                managed_root,
+                identifier,
+                spec=spec,
+                expected_manifest_sha256=expected_manifest_sha256,
+                preparation_seal=_preparation_seal,
+                start_prepared=start_prepared,
+            )
+            if pending is not None:
+                manifest, run = pending
+                assert run.manifest_sha256 is not None
+                adapter = _execution_adapter(
+                    run.provider,
+                    run.endpoint,
+                    run.model,
+                    managed_root,
+                    None,
+                    resume=True,
+                    concurrency=manifest.execution.concurrency,
+                    decisions=True,
+                )
+                try:
+                    if _decisions_reporter is not None:
+                        _decisions_reporter.emit("executing")
+                    await execute_managed_decisions(
+                        managed_root,
+                        identifier,
+                        adapter,
+                        expected_seal=run.manifest_sha256,
+                        spec=spec,
+                    )
+                finally:
+                    await _close_adapter(adapter)
+            result = _summary(identifier, managed_root)
+            _progress(progress, "finished", identifier, managed_root)
+            return result
     with _errors():
         if start_prepared:
             if store is None:
@@ -1893,10 +2077,19 @@ def export_run_provenance(
     from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
     with _errors():
-        identifier, root = resolve_run(run_id, store)
+        selected = discover_store(store)
+        managed = directory_uses_authority(selected)
+        identifier, root = (
+            (str(run_id), selected) if managed else resolve_run(run_id, store)
+        )
     with _errors(identifier, root):
-        with ReadOnlyRepository(root) as repository:
-            preflight_run_write(repository, identifier, gemini_execution=True)
+        with (
+            status_repository(root)
+            if managed
+            else ReadOnlyRepository(root) as repository
+        ):
+            if not managed:
+                preflight_run_write(repository, identifier, gemini_execution=True)
             manifest = _load_manifest(repository, identifier, unsealed=False)
         if include_occurrences and not isinstance(manifest, ExecutableRunManifestV8):
             raise ValueError(
@@ -1920,9 +2113,26 @@ def publish_decisions_results(
     destination: Path | None = None,
     source_quiescent: bool = False,
     snapshot: bool = False,
+    cut_id: str | None = None,
 ) -> DecisionsHandoffReport:
     """Publish a comparative V5 cut or a settled Decisions rubric cut."""
     with _errors(run_id, store):
+        if directory_uses_authority(store):
+            if (
+                destination is None
+                or source_quiescent
+                or snapshot == (cut_id is not None)
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Managed Decisions publication requires --destination and "
+                    "either --snapshot or a saved --cut-id.",
+                )
+            return publish_managed_decisions_handoff(
+                ManagedCatalog(store), run_id, destination, cut_id=cut_id
+            )
+        if cut_id is not None:
+            raise LifecycleError("validation", "--cut-id requires a managed run store.")
         return publish_decisions_handoff(
             run_id,
             store=store,
@@ -1932,11 +2142,94 @@ def publish_decisions_results(
         )
 
 
+def get_managed_storage(*, store: Path) -> AuthorityStorageReport:
+    """Inspect storage use and outstanding reserves in the original managed store."""
+    with _errors(store=store):
+        return inspect_authority_storage(ManagedCatalog(store))
+
+
+def initialize_managed_store(*, store: Path) -> AuthorityStorageReport:
+    """Initialize a new local store without opening historical execution authority."""
+    with _errors(store=store):
+        catalog = ManagedCatalog(store)
+        try:
+            catalog.bootstrap()
+        except AuthorityNotReady as error:
+            raise LifecycleError("validation", str(error)) from None
+        return inspect_authority_storage(catalog)
+
+
+_SCORING_RECEIPT_NAMES = frozenset(
+    (
+        "scoring.json",
+        "run-handle.json",
+        "preparation-proof.json",
+        "rubricllm-managed-result.json",
+    )
+)
+
+
+class ScoringReceiptsSyncedV1(VersionedModel):
+    scoring_receipts_synced_version: Literal[1] = 1
+    files: tuple[str, ...]
+
+
+def sync_managed_scoring_receipts(
+    *, store: Path, files: tuple[str, ...]
+) -> ScoringReceiptsSyncedV1:
+    """Synchronize known R metadata inside the checked original catalog root."""
+    if (
+        not files
+        or len(files) != len(set(files))
+        or not set(files) <= _SCORING_RECEIPT_NAMES
+    ):
+        raise LifecycleError("validation", "Provide only known scoring receipt names.")
+    with _errors(store=store):
+        catalog = ManagedCatalog(store, wait_for_scope=True)
+        with catalog.snapshot(), ExitStack() as stack:
+            identities: list[tuple[Path, FileIdentity]] = []
+            for name in files:
+                path = catalog.root / name
+                original = named_identity(path)
+                descriptor = stack.enter_context(verified_descriptor(path, original))
+                sync_file(descriptor)
+                identities.append((path, original))
+            sync_directory_path(catalog.root)
+            if any(named_identity(path) != original for path, original in identities):
+                raise IntegrityError("Scoring receipt changed during synchronization.")
+    return ScoringReceiptsSyncedV1(files=files)
+
+
+def backup_managed_store(*, store: Path, destination: Path) -> AuthorityBackupReport:
+    """Seal a verified detached copy of the original managed catalog."""
+    with _errors(store=store):
+        return create_verified_backup(ManagedCatalog(store), destination)
+
+
+def verify_managed_backup(
+    *, destination: Path, receipt_sha256: str
+) -> AuthorityBackupReport:
+    """Verify detached custody with no active-store handle."""
+    with _errors():
+        return verify_detached_backup(destination, receipt_sha256)
+
+
 def open_decisions_results(
-    run_id: str, *, store: Path, handoff_sha256: str, destination: Path | None = None
+    run_id: str,
+    *,
+    store: Path | None,
+    handoff_sha256: str,
+    destination: Path | None = None,
 ) -> DecisionsHandoffReport:
     """Verify an exact Decisions publication without querying current run state."""
     with _errors(run_id, store):
+        if store is None:
+            if destination is None:
+                raise LifecycleError(
+                    "validation",
+                    "Provide --destination for a portable Decisions export.",
+                )
+            return open_portable_decisions_handoff(run_id, destination, handoff_sha256)
         return open_decisions_handoff(
             run_id, store=store, handoff_sha256=handoff_sha256, destination=destination
         )
@@ -1945,13 +2238,23 @@ def open_decisions_results(
 def read_decisions_results(
     run_id: str,
     *,
-    store: Path,
+    store: Path | None,
     handoff_sha256: str,
     kind: DecisionsDeliveryKind = "results",
     max_bytes: int = 16 * 1024 * 1024,
+    destination: Path | None = None,
 ) -> DecisionsDeliveryV1:
     """Deliver verified immutable Decisions data without consulting mutable results."""
     with _errors():
+        if store is None and destination is not None:
+            return read_portable_decisions_delivery(
+                run_id, destination, handoff_sha256, kind=kind, max_bytes=max_bytes
+            )
+        if store is None or destination is not None:
+            raise LifecycleError(
+                "validation",
+                "Provide --store for an original run or --destination for a portable export.",
+            )
         return read_decisions_delivery(
             run_id,
             store=store,
@@ -2090,6 +2393,19 @@ def cancel_run(run_id: str | Path, *, store: str | Path | None = None) -> RunSta
     from judgmentllm.execution.cancellation import cancel_run as cancel_idle
     from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
 
+    selected = discover_store(store)
+    if directory_uses_authority(selected):
+        from judgmentllm.execution.managed_decisions import cancel_managed_decisions
+
+        identifier = str(run_id)
+        with _errors(identifier, selected):
+            if get_run(identifier, store=selected).batch is not None:
+                from judgmentllm.native_batch import stop_batch
+
+                stop_batch(identifier, store=selected)
+            else:
+                cancel_managed_decisions(selected, identifier)
+            return get_run(identifier, store=selected)
     with _errors():
         identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):
@@ -2119,7 +2435,10 @@ def _get_run_status(
     run_id: str | Path, *, store: str | Path | None, control_preflight: bool
 ) -> RunStatus:
     with _errors():
-        if control_preflight:
+        selected = discover_store(store)
+        if directory_uses_authority(selected):
+            identifier, root, preserve = str(run_id), selected, False
+        elif control_preflight:
             identifier, root, preserve = resolve_control_run(
                 run_id, store, allow_v12_posix_read=True
             )
@@ -2128,9 +2447,7 @@ def _get_run_status(
             preserve = False
     with (
         _errors(identifier, root),
-        ReadOnlyRepository(
-            root, preserve_files=preserve, allow_wal_appends=preserve
-        ) as repository,
+        status_repository(root, preserve=preserve) as repository,
     ):
         return inspect_run(repository, identifier, allow_v12_posix_read=True)
 
@@ -2144,10 +2461,11 @@ def list_runs(
             raise LifecycleError("usage", "limit must be an integer between 1 and 1000")
         root = discover_store(store)
         boundary = decode_cursor(cursor, root) if cursor is not None else None
-        if not (root / "registry.sqlite3").exists():
-            return RunPage(runs=(), next_cursor=None)
-        require_store(root)
-        with ReadOnlyRepository(root) as repository:
+        if not directory_uses_authority(root):
+            if not (root / "registry.sqlite3").exists():
+                return RunPage(runs=(), next_cursor=None)
+            require_store(root)
+        with status_repository(root) as repository:
             rows = repository.connection.execute(
                 "SELECT run_id,created_at FROM runs "
                 + ("WHERE (created_at,run_id)<(?,?) " if boundary else "")
@@ -2179,7 +2497,11 @@ def export_run_results(
 ) -> ResultManifest:
     """Publish all recorded attempts via existing immutable export serializers."""
     with _errors():
-        identifier, root = resolve_run(run_id, store)
+        selected = discover_store(store)
+        if directory_uses_authority(selected):
+            identifier, root = str(run_id), selected
+        else:
+            identifier, root = resolve_run(run_id, store)
     with _errors(identifier, root):
         report = export_run(
             identifier,

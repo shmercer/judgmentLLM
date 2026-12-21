@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import base64
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -25,8 +26,11 @@ from judgmentllm.lifecycle_models import (
     SubmissionCounts,
 )
 from judgmentllm.models import VersionedModel
+from judgmentllm.persistence.authority import ManagedCatalog, directory_uses_authority
+from judgmentllm.persistence.authority_execution import managed_executor_is_active
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import bytes_digest
-from judgmentllm.persistence.models import NotFoundError
+from judgmentllm.persistence.models import IntegrityError, NotFoundError
 from judgmentllm.persistence.ownership import executor_is_active
 from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
@@ -61,6 +65,19 @@ def discover_store(
 def require_store(store: Path) -> None:
     if not (store / "registry.sqlite3").is_file():
         raise LifecycleError("not_found", "run store was not found", store=str(store))
+
+
+@contextmanager
+def status_repository(root: Path, *, preserve: bool = False) -> Generator[Repository]:
+    """Select the reader used for a short, credential-free status query."""
+    if directory_uses_authority(root):
+        with ManagedCatalog(root, wait_for_scope=True).snapshot_session() as scoped:
+            yield AuthorityRepository(scoped)
+    else:
+        with ReadOnlyRepository(
+            root, preserve_files=preserve, allow_wal_appends=preserve
+        ) as repository:
+            yield repository
 
 
 def _directory_id(
@@ -260,8 +277,14 @@ def inspect_run(
     repository: Repository, run_id: str, *, allow_v12_posix_read: bool = False
 ) -> RunStatus:
     """Read a short WAL snapshot; source files and result payloads stay unopened."""
-    active = executor_is_active(repository, run_id)
-    repository.connection.execute("BEGIN")
+    managed = isinstance(repository, AuthorityRepository)
+    if managed:
+        if not repository.connection.in_transaction:
+            raise IntegrityError("Managed status requires a checked read snapshot.")
+        active = managed_executor_is_active(repository, run_id)
+    else:
+        active = executor_is_active(repository, run_id)
+        repository.connection.execute("BEGIN")
     try:
         run = repository.get_run(run_id)
         manifest = (
@@ -350,7 +373,8 @@ def inspect_run(
             if latest is not None:
                 exports.append((str(latest[0]), str(latest[1]), str(latest[2])))
     finally:
-        repository.connection.execute("ROLLBACK")
+        if not managed:
+            repository.connection.execute("ROLLBACK")
     planned_tasks = planned_requests = None
     if isinstance(manifest, ExecutableRunManifestV8):
         planned_tasks, planned_requests = (
@@ -373,7 +397,7 @@ def inspect_run(
     paths: dict[str, str | None] = {
         "store": str(repository.root),
         "run_directory": str(directory) if directory.is_dir() else None,
-        "registry": str(repository.root / "registry.sqlite3"),
+        "registry": None if managed else str(repository.root / "registry.sqlite3"),
         "manifest": str(directory / "manifest.json") if manifest is not None else None,
     }
     for format, view, digest in exports:

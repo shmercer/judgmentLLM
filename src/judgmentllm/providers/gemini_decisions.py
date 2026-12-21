@@ -15,6 +15,7 @@ from judgmentllm._auth import _resolve_credentials  # pyright: ignore[reportPriv
 from judgmentllm._bulk_dispatch import scoring_forward
 from judgmentllm.config import RunSpecification, RunSpecV4, validate_run_spec
 from judgmentllm.decisions.records import (
+    DECISIONS_RESPONSE_MAX_BYTES,
     GEMINI_DECISIONS_BODY_CAP,
     GEMINI_DECISIONS_CONTEXT_WARNING,
     GEMINI_DECISIONS_MODEL,
@@ -60,7 +61,6 @@ from judgmentllm.providers.protocol import (
     SubmissionUncertain,
 )
 
-_RESPONSE_LIMIT = 8_388_608
 _QUESTION_KEY = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _CHOICES = dict(
     zip(
@@ -290,7 +290,7 @@ class GeminiDecisionsAdapter:
                             raise SubmissionUncertain(invoked=True)
                         # Capture EOF before closing so cancellation cannot discard a complete response.
                         async for chunk in stream:
-                            if len(body) + len(chunk) > _RESPONSE_LIMIT:
+                            if len(body) + len(chunk) > DECISIONS_RESPONSE_MAX_BYTES:
                                 raise SubmissionUncertain(invoked=True)
                             body.extend(chunk)
                         lengths = response.headers.get_list("content-length")
@@ -404,7 +404,7 @@ class GeminiDecisionsAdapter:
             if status == 200:
                 replay, safe, usage, kind = analyze(raw, wire)
                 permitted = raw if safe else canonical_bytes(replay)
-                if len(permitted) <= _RESPONSE_LIMIT:
+                if len(permitted) <= DECISIONS_RESPONSE_MAX_BYTES:
                     response = ProviderResponse(
                         observation_key=observation_key(wire),
                         kind=kind,

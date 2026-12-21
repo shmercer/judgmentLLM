@@ -71,195 +71,210 @@ from judgmentllm.persistence.schema import (
 )
 
 
-@pytest.fixture
-def prepared(
-    tmp_path: Path, request: pytest.FixtureRequest
-) -> Iterator[tuple[Repository, EvidenceReceipt]]:
-    variant = getattr(request, "param", "default")
-    provider = "anthropic" if variant == "anthropic" else "mock"
-    endpoint = "messages" if variant == "anthropic" else "judgments"
-    with Repository(tmp_path) as repo:
-        repo.create_run(
-            RunRecord(
-                run_id="r",
-                task_kind="rubric",
-                provider=provider,
-                endpoint=endpoint,
-                model="fixture",
-            )
-        )
-        store = ArtifactStore(repo.run_directory("r"))
-        manifest = store.put(b"synthetic manifest")
-        repo.seal_run("r", ManifestReference(artifact=manifest))
-        repo.create_task(
-            TaskRecord(
-                run_id="r",
-                task_id="t",
-                trait_id="quality",
-                item_id="001",
-                scheduling_ordinal=0,
-            )
-        )
-        repo.create_request(
-            RequestRecord(
-                run_id="r",
-                request_uid="q",
-                scheduling_ordinal=0,
-                dependency_sha256=bytes_digest(b"dep"),
-            ),
-            ("t",),
-        )
-        repo.transition("request", "r", "q", "prepared")
-        payload = store.put(b"synthetic payload")
-        repo.register_artifact("r", payload)
-        repo.create_attempt(
-            AttemptRecord(
-                run_id="r",
-                attempt_id="a",
-                request_uid="q",
-                attempt_number=1,
-                prompt_sha256=payload.sha256,
-                payload_sha256=payload.sha256,
-                membership_sha256=semantic_digest("attempt-membership", ["t"]),
-            ),
-            ("t",),
-        )
-        repo.create_submission(
-            SubmissionRecord(
-                run_id="r",
-                submission_id="s",
-                attempt_id="a",
-                correlation_id="c",
-                payload_sha256=payload.sha256,
-            )
-        )
-        for state in ("claimed", "submitting"):
-            repo.transition("attempt", "r", "a", state)
-        repo.transition("submission", "r", "s", "submitting")
-        repo.transition("submission", "r", "s", "acknowledged", remote_id="remote")
-        repo.transition("attempt", "r", "a", "acknowledged")
-        acknowledgment = AcknowledgmentReceipt(
+def seed_physical_attempt(
+    repo: Repository, provider: str, endpoint: str
+) -> tuple[ArtifactIdentity, ArtifactIdentity, SubmissionRecord]:
+    repo.create_run(
+        RunRecord(
             run_id="r",
-            attempt_id="a",
-            submission_id="s",
-            correlation_id="c",
-            payload_sha256=payload.sha256,
-            remote_id="remote",
-            observation_key="key",
-        )
-        publish_acknowledgment(store, acknowledgment)
-        authorization = ReasoningAuthorization(
-            capture="full",
-            retention="provider_text" if variant == "thinking" else "none",
-        )
-        auth = AuthorizationCommitment(
-            run_id="r",
-            manifest_sha256=manifest.sha256,
-            provider=provider,
-            authorization=authorization,
-            source="synthetic_fixture" if variant == "thinking" else "ordinary",
-        )
-        auth_artifact = publish_authorization(store, auth)
-        raw = store.put(b'{"scores":[]}', "application/json")
-        response = ResponseReceipt(
-            run_id="r",
-            attempt_id="a",
-            submission_id="s",
-            correlation_id="c",
-            payload_sha256=payload.sha256,
-            observation_id="o",
-            observation_key="key",
-            kind="response",
-            capture="full",
-            raw=raw,
-            received_at="2026-11-06T00:00:00Z",
-        )
-        identity = EvidenceIdentity(
-            run_id="r",
-            request_uid="q",
-            attempt_id="a",
-            submission_id="s",
-            observation_id="o",
-        )
-        usage = ProviderUsage(
-            **identity.model_dump(),
+            task_kind="rubric",
             provider=provider,
             endpoint=endpoint,
-            requested_model="fixture",
-            observation_kind="response",
-            usage_source="unknown"
-            if variant == "anthropic"
-            else "synthetic.reported_usage",
-            input_tokens=11,
-            output_tokens=7,
+            model="fixture",
         )
-        if variant == "anthropic":
-            usage = extract_anthropic_messages_usage(
-                identity,
-                UsageContext(
-                    provider="anthropic",
-                    endpoint="messages",
-                    requested_model="fixture",
-                    observation_kind="response",
-                ),
-                AnthropicMessagesUsageInput(
-                    cache_creation_input_tokens=100,
-                    cache_creation=AnthropicCacheCreationInput(
-                        ephemeral_5m_input_tokens=60, ephemeral_1h_input_tokens=40
-                    ),
-                ),
-            )
-        reasoning = ()
-        if variant == "thinking":
-            artifact = store.put(
-                b"explicit synthetic protected reasoning", "text/plain; charset=utf-8"
-            )
-            reasoning = (
-                ReasoningEvidence(
-                    **identity.model_dump(),
-                    kind="thinking_block",
-                    provider_field="anthropic.messages.thinking",
-                    block_ordinal=0,
-                    availability="retained",
-                    artifact=ReasoningArtifactReference(
-                        sha256=artifact.sha256, byte_length=artifact.byte_length
-                    ),
-                    source_bytes_sha256=artifact.sha256,
-                ),
-            )
-        order = ProviderObservationMetadata(
-            **identity.model_dump(),
-            requested_order="together",
-            order_adherence="unknown",
-            order_evidence="unavailable",
-            unknown_reason="sdk_object_only",
+    )
+    store = (
+        repo.receipt_store("r")
+        if repo.managed_authority
+        else ArtifactStore(repo.run_directory("r"))
+    )
+    manifest = store.put(b"synthetic manifest")
+    repo.seal_run("r", ManifestReference(artifact=manifest))
+    repo.create_task(
+        TaskRecord(
+            run_id="r",
+            task_id="t",
+            trait_id="quality",
+            item_id="001",
+            scheduling_ordinal=0,
         )
-        receipt = EvidenceReceipt(
-            identity=identity,
-            correlation_id="c",
+    )
+    repo.create_request(
+        RequestRecord(
+            run_id="r",
+            request_uid="q",
+            scheduling_ordinal=0,
+            dependency_sha256=bytes_digest(b"dep"),
+        ),
+        ("t",),
+    )
+    repo.transition("request", "r", "q", "prepared")
+    payload = store.put(b"synthetic payload")
+    repo.register_artifact("r", payload)
+    repo.create_attempt(
+        AttemptRecord(
+            run_id="r",
+            attempt_id="a",
+            request_uid="q",
+            attempt_number=1,
+            prompt_sha256=payload.sha256,
             payload_sha256=payload.sha256,
-            acknowledgment_sha256=bytes_digest(canonical_bytes(acknowledgment)),
-            response_receipt_sha256=bytes_digest(canonical_bytes(response)),
-            response_receipt=response,
-            observation_key="key",
-            remote_id="remote",
-            capture="full",
-            authorization=authorization,
-            authorization_sha256=auth_artifact.sha256,
-            usage=usage,
-            order=order,
-            reasoning=reasoning,
-            original=ArtifactStore.hash_only(
-                raw.sha256, raw.byte_length, raw.media_type
+            membership_sha256=semantic_digest("attempt-membership", ["t"]),
+        ),
+        ("t",),
+    )
+    submission = SubmissionRecord(
+        run_id="r",
+        submission_id="s",
+        attempt_id="a",
+        correlation_id="c",
+        payload_sha256=payload.sha256,
+    )
+    repo.create_submission(submission)
+    repo.transition("attempt", "r", "a", "claimed")
+    return manifest, payload, submission
+
+
+def seed_evidence(
+    repo: Repository, variant: str = "default", *, save_observation: bool = True
+) -> EvidenceReceipt:
+    provider = "anthropic" if variant == "anthropic" else "mock"
+    endpoint = "messages" if variant == "anthropic" else "judgments"
+    manifest, payload, _ = seed_physical_attempt(repo, provider, endpoint)
+    store = repo.receipt_store("r")
+    repo.transition("attempt", "r", "a", "submitting")
+    repo.transition("submission", "r", "s", "submitting")
+    repo.transition("submission", "r", "s", "acknowledged", remote_id="remote")
+    repo.transition("attempt", "r", "a", "acknowledged")
+    acknowledgment = AcknowledgmentReceipt(
+        run_id="r",
+        attempt_id="a",
+        submission_id="s",
+        correlation_id="c",
+        payload_sha256=payload.sha256,
+        remote_id="remote",
+        observation_key="key",
+    )
+    publish_acknowledgment(store, acknowledgment)
+    authorization = ReasoningAuthorization(
+        capture="full",
+        retention="provider_text" if variant == "thinking" else "none",
+    )
+    auth = AuthorizationCommitment(
+        run_id="r",
+        manifest_sha256=manifest.sha256,
+        provider=provider,
+        authorization=authorization,
+        source="synthetic_fixture" if variant == "thinking" else "ordinary",
+    )
+    auth_artifact = publish_authorization(store, auth)
+    raw = store.put(b'{"scores":[]}', "application/json")
+    response = ResponseReceipt(
+        run_id="r",
+        attempt_id="a",
+        submission_id="s",
+        correlation_id="c",
+        payload_sha256=payload.sha256,
+        observation_id="o",
+        observation_key="key",
+        kind="response",
+        capture="full",
+        raw=raw,
+        received_at="2026-11-06T00:00:00Z",
+    )
+    identity = EvidenceIdentity(
+        run_id="r",
+        request_uid="q",
+        attempt_id="a",
+        submission_id="s",
+        observation_id="o",
+    )
+    usage = ProviderUsage(
+        **identity.model_dump(),
+        provider=provider,
+        endpoint=endpoint,
+        requested_model="fixture",
+        observation_kind="response",
+        usage_source="unknown"
+        if variant == "anthropic"
+        else "synthetic.reported_usage",
+        input_tokens=11,
+        output_tokens=7,
+    )
+    if variant == "anthropic":
+        usage = extract_anthropic_messages_usage(
+            identity,
+            UsageContext(
+                provider="anthropic",
+                endpoint="messages",
+                requested_model="fixture",
+                observation_kind="response",
             ),
-            retained=raw,
-            response_retention="exact",
+            AnthropicMessagesUsageInput(
+                cache_creation_input_tokens=100,
+                cache_creation=AnthropicCacheCreationInput(
+                    ephemeral_5m_input_tokens=60, ephemeral_1h_input_tokens=40
+                ),
+            ),
         )
+    reasoning = ()
+    if variant == "thinking":
+        artifact = store.put(
+            b"explicit synthetic protected reasoning", "text/plain; charset=utf-8"
+        )
+        reasoning = (
+            ReasoningEvidence(
+                **identity.model_dump(),
+                kind="thinking_block",
+                provider_field="anthropic.messages.thinking",
+                block_ordinal=0,
+                availability="retained",
+                artifact=ReasoningArtifactReference(
+                    sha256=artifact.sha256, byte_length=artifact.byte_length
+                ),
+                source_bytes_sha256=artifact.sha256,
+            ),
+        )
+    order = ProviderObservationMetadata(
+        **identity.model_dump(),
+        requested_order="together",
+        order_adherence="unknown",
+        order_evidence="unavailable",
+        unknown_reason="sdk_object_only",
+    )
+    receipt = EvidenceReceipt(
+        identity=identity,
+        correlation_id="c",
+        payload_sha256=payload.sha256,
+        acknowledgment_sha256=bytes_digest(canonical_bytes(acknowledgment)),
+        response_receipt_sha256=bytes_digest(canonical_bytes(response)),
+        response_receipt=response,
+        observation_key="key",
+        remote_id="remote",
+        capture="full",
+        authorization=authorization,
+        authorization_sha256=auth_artifact.sha256,
+        usage=usage,
+        order=order,
+        reasoning=reasoning,
+        original=ArtifactStore.hash_only(raw.sha256, raw.byte_length, raw.media_type),
+        retained=raw,
+        response_retention="exact",
+    )
+    if save_observation:
         publish_evidence_receipt(store, receipt)
         publish_receipt(store, response)
         repo.register_artifact("r", raw)
         repo.record_observation(response.observation())
-        yield repo, receipt
+    return receipt
+
+
+@pytest.fixture
+def prepared(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[tuple[Repository, EvidenceReceipt]]:
+    with Repository(tmp_path) as repo:
+        yield repo, seed_evidence(repo, getattr(request, "param", "default"))
 
 
 def test_owned_commit_is_idempotent_and_reopens_read_only(

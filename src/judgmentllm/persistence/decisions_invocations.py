@@ -8,13 +8,13 @@ from pydantic import model_validator
 
 from judgmentllm.decisions._base import DecisionsModel
 from judgmentllm.evidence.usage import ProviderUsage
-from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import (
     SHA256,
     ArtifactIdentity,
     ArtifactIntegrityError,
 )
+from judgmentllm.persistence.receipt_store import ReceiptReader, ReceiptWriter
 from judgmentllm.transport import PhysicalRequestIdentityV1
 
 INVOCATION_RECEIPT_MAX_BYTES = 1_048_576
@@ -65,7 +65,7 @@ def invocation_reference(submission_id: str) -> str:
 
 
 def publish_invocation(
-    store: ArtifactStore, fact: DecisionsInvocationV1
+    store: ReceiptWriter[object], fact: DecisionsInvocationV1
 ) -> ArtifactIdentity:
     raw = canonical_bytes(fact)
     artifact = store.put(raw, "application/json")
@@ -74,14 +74,12 @@ def publish_invocation(
 
 
 def read_invocation(
-    store: ArtifactStore, submission_id: str
+    store: ReceiptReader, submission_id: str
 ) -> DecisionsInvocationV1 | None:
     try:
-        with open_regular_file(
-            store.reference_path(invocation_reference(submission_id)),
-            max_bytes=INVOCATION_RECEIPT_MAX_BYTES,
-        ) as stream:
-            raw = stream.read(INVOCATION_RECEIPT_MAX_BYTES + 1)
+        raw = store.read_reference(
+            invocation_reference(submission_id), max_bytes=INVOCATION_RECEIPT_MAX_BYTES
+        )
     except FileNotFoundError:
         return None
     except OSError:

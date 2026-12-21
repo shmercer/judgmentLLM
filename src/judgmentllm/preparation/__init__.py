@@ -192,7 +192,7 @@ def _manifest(
     else:
         raw = canonical_bytes(spec)
     identity = (
-        builder.store.put(raw)
+        builder.retain_bytes(raw)
         if spec.capture == "full"
         else ArtifactStore.hash_only(bytes_digest(raw), len(raw))
     )
@@ -481,6 +481,7 @@ def prepare_run(
     _gemini_stream_result_file: bool = False,
     _batch_phase: Callable[[Literal["indexing_inputs", "building_shards"]], None]
     | None = None,
+    _managed_scope: ExitStack | None = None,
 ) -> PreparedRun:
     """Freeze, validate, index and seal a new run under exclusive OS ownership.
 
@@ -515,6 +516,10 @@ def prepare_run(
             "The expanded Gemini File requires configured Batch preparation"
         )
     if isinstance(spec_or_path, RunSpecV4):
+        if _managed_scope is not None:
+            raise PreparationError(
+                "Managed Batch preparation requires a Batch configuration."
+            )
         if configured_file:
             raise PreparationError(
                 "The expanded Gemini File requires native JSON Schema Batch"
@@ -558,6 +563,10 @@ def prepare_run(
                 raise PreparationError("configuration must contain an object")
             version = cast(dict[str, object], data).get("schema_version")
             if type(version) is int and version == 4:
+                if _managed_scope is not None:
+                    raise PreparationError(
+                        "Managed Batch preparation requires a Batch configuration."
+                    )
                 if _batch_job_targets is not None:
                     raise PreparationError(
                         "Decisions cannot acquire staged Batch targets"
@@ -589,6 +598,31 @@ def prepare_run(
         # builder later verifies these discovered bytes during capture.
         if _batch_job_targets is not None:
             _require_staged_batch_scope(spec)
+        if _managed_scope is not None:
+            from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
+            from judgmentllm.providers.batch_mock import MockBatchAdapter
+            from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+
+            supported = {
+                "mock": MockBatchAdapter,
+                "openai": OpenAIBatchAdapter,
+                "anthropic": AnthropicBatchAdapter,
+            }.get(spec.provider)
+            managed_developer = spec.provider == "gemini" and _batch_adapter is None
+            if spec.execution.mode != "batch_native" or (
+                not managed_developer
+                and (
+                    supported is None
+                    or not isinstance(_batch_adapter, supported)
+                    or _gemini_execution
+                )
+            ):
+                raise PreparationError(
+                    "Managed Batch preparation requires its supported Batch adapter."
+                )
+            if _batch_adapter is not None:
+                capabilities = _batch_adapter.capabilities(spec)
+                _batch_adapter.validate(spec)
         gemini_batch = None
         if _gemini_execution or (
             spec.provider == "gemini" and spec.execution.mode == "batch_native"
@@ -650,14 +684,15 @@ def prepare_run(
                 raise PreparationError(
                     "Gemini Batch preparation cannot acquire execution authority"
                 )
-        _preflight_prepare_destination(
-            store,
-            run_id,
-            only_gemini_batch=gemini_batch is None,
-            gemini_execution=_gemini_execution,
-        )
-        repository = Repository(store)
-        _require_new_run(repository, run_id)
+        if _managed_scope is None:
+            _preflight_prepare_destination(
+                store,
+                run_id,
+                only_gemini_batch=gemini_batch is None,
+                gemini_execution=_gemini_execution,
+            )
+            repository = Repository(store)
+            _require_new_run(repository, run_id)
         profile = _revalidate_record(capabilities) if capabilities else None
         if spec.execution.mode == "batch_native":
             from judgmentllm.persistence.native_batch import require_storage
@@ -675,12 +710,14 @@ def prepare_run(
                 require_anthropic_batch(spec)
             elif gemini_batch is None:
                 require_mock_batch(spec)
-            require_storage(repository)
+            if repository is not None:
+                require_storage(repository)
             if _batch_adapter is None and gemini_batch is None:
                 raise PreparationError(
                     "native batch requires explicit batch preparation"
                 )
         if spec.execution.mode == "bulk_live":
+            assert repository is not None
             repository.require_bulk_storage()
             if transport_context is not None and getattr(
                 transport_context, "kind", ""
@@ -734,27 +771,54 @@ def prepare_run(
             model=spec.model,
             capture=spec.capture,
         )
-        if isinstance(
-            gemini_batch, (GeminiBatchExecutionContextV1, VertexStudyExecutionContextV1)
-        ):
-            repository.create_run(record, _gemini_batch_execution=gemini_batch)
-        elif gemini_batch is None:
-            repository.create_run(record)
-        else:
-            # Generic controls must see the preparation marker even after an interruption.
-            with repository.transaction():
-                repository.create_run(record)
-                repository.connection.execute(
-                    "INSERT INTO batch_runs VALUES (?,?)",
-                    (run_id, canonical_bytes(gemini_batch).decode()),
+        with ExitStack() as stack:
+            if _managed_scope is not None:
+                from judgmentllm.persistence.authority_execution import managed_executor
+                from judgmentllm.persistence.authority_repository import (
+                    authority_repository,
                 )
-        with ExecutorOwnership(repository, run_id) as ownership, ExitStack() as stack:
-            assert ownership.owner is not None
+
+                with authority_repository(store) as catalog:
+                    _require_new_run(catalog, run_id)
+                    if isinstance(gemini_batch, GeminiBatchExecutionContextV1):
+                        catalog.create_run(record, _gemini_batch_execution=gemini_batch)
+                    elif gemini_batch is None:
+                        catalog.create_run(record)
+                    else:
+                        with catalog.transaction():
+                            catalog.create_run(record)
+                            catalog.connection.execute(
+                                "INSERT INTO batch_runs VALUES (?,?)",
+                                (run_id, canonical_bytes(gemini_batch).decode()),
+                            )
+                executor = _managed_scope.enter_context(managed_executor(store, run_id))
+                repository = _managed_scope.enter_context(executor.repository())
+                token = executor.owner.token
+            else:
+                assert repository is not None
+                if isinstance(
+                    gemini_batch,
+                    (GeminiBatchExecutionContextV1, VertexStudyExecutionContextV1),
+                ):
+                    repository.create_run(record, _gemini_batch_execution=gemini_batch)
+                elif gemini_batch is None:
+                    repository.create_run(record)
+                else:
+                    # Generic controls see the marker even after an interruption.
+                    with repository.transaction():
+                        repository.create_run(record)
+                        repository.connection.execute(
+                            "INSERT INTO batch_runs VALUES (?,?)",
+                            (run_id, canonical_bytes(gemini_batch).decode()),
+                        )
+                ownership = stack.enter_context(ExecutorOwnership(repository, run_id))
+                assert ownership.owner is not None
+                token = ownership.owner.token
             builder = _Builder(
                 repository,
                 run_id,
                 spec.capture,
-                ownership.owner.token,
+                token,
                 stack,
                 checkpoint=_checkpoint,
                 memory_source=_memory_source,
@@ -991,10 +1055,24 @@ def prepare_run(
                 )
                 prepared.verify_compatibility(capabilities=profile)
                 prepared.verify_transport_index()
-            artifact = builder.store.put(canonical_bytes(manifest), "application/json")
-            repository.register_artifact(run_id, artifact)
-            builder.store.publish_manifest(artifact)
-            _checkpoint("manifest_published")
+            if repository.managed_authority and prepared is None:
+                prepared = PreparedRun(
+                    repository,
+                    manifest,
+                    spec,
+                    template,
+                    profile,
+                    record_reader=_read_record,
+                )
+                prepared.verify_compatibility(capabilities=profile)
+                prepared.verify_transport_index()
+            artifact = builder.retain_bytes(
+                canonical_bytes(manifest), "application/json"
+            )
+            if not repository.managed_authority:
+                repository.register_artifact(run_id, artifact)
+                builder.store.publish_manifest(artifact)
+                _checkpoint("manifest_published")
             _checkpoint("before_seal")
             # Hashes were checked across the complete source set. Close the
             # publication window with a final generation sweep immediately
@@ -1013,7 +1091,9 @@ def prepare_run(
                 record_reader=_read_record,
                 transport_context=transport_context,
             )
-        if not isinstance(prepared.manifest, ExecutableRunManifestV15):
+        if not repository.managed_authority and not isinstance(
+            prepared.manifest, ExecutableRunManifestV15
+        ):
             prepared.verify_compatibility(capabilities=profile)
             prepared.verify_transport_index()
         if (
@@ -1034,6 +1114,28 @@ def prepare_run(
                 "source/configuration validation failed during preparation"
             ) from None
         raise
+
+
+@contextmanager
+def prepare_managed_batch_run(
+    spec: RunSpecification | str | Path,
+    *,
+    store: str | Path,
+    run_id: str,
+    adapter: BatchAdapter,
+) -> Generator[PreparedRun]:
+    """Seal a supported native Batch preparation in its original catalog."""
+    with (
+        ExitStack() as scope,
+        prepare_run(
+            spec,
+            store=store,
+            run_id=run_id,
+            _batch_adapter=adapter,
+            _managed_scope=scope,
+        ) as prepared,
+    ):
+        yield prepared
 
 
 def _compatible_package_version(producer: str, consumer: str) -> bool:
@@ -1062,46 +1164,70 @@ def _load_manifest(
     artifacts: ArtifactStore | None = None,
     published_raw: bytes | None = None,
 ) -> ExecutableManifest:
-    directory = repository.run_directory(run_id)
-    fixed = directory / "manifest.json"
-    if fixed.is_symlink() or not fixed.is_file():
-        raise PreparationError(
-            "no complete published manifest; incomplete preparation requires a new run"
-        )
-    store = artifacts or ArtifactStore(
-        directory, create=False, bounded_reads=registered_manifest
-    )
+    run = repository.get_run(run_id)
+    store: ArtifactStore | None = None
     try:
-        if registered_manifest:
+        if repository.managed_authority:
+            if unsealed or run.manifest_sha256 is None or published_raw is not None:
+                raise PreparationError(
+                    "managed preparation requires its sealed manifest"
+                )
             from judgmentllm.persistence.native_batch import BATCH_METADATA_MAX_BYTES
 
-            sealed = repository.get_run(run_id).manifest_sha256
-            if sealed is None:
-                raise PreparationError("run has no sealed manifest")
-            identity = repository.get_registered_artifact(run_id, sealed)
-            with open_regular_file(
-                fixed,
-                byte_length=identity.byte_length,
-                max_bytes=(
-                    BATCH_METADATA_MAX_BYTES
-                    if max_manifest_bytes is None
-                    else min(max_manifest_bytes, BATCH_METADATA_MAX_BYTES)
-                ),
-            ) as stream:
-                raw = stream.read(identity.byte_length + 1)
-            if len(raw) != identity.byte_length or bytes_digest(raw) != sealed:
+            limit = BATCH_METADATA_MAX_BYTES
+            if max_manifest_bytes is not None:
+                limit = min(limit, max_manifest_bytes)
+            identity = repository.get_manifest(run_id).artifact
+            raw = repository.receipt_store(run_id).read_reference(
+                "manifest.json", max_bytes=limit
+            )
+            if len(raw) != identity.byte_length or bytes_digest(raw) != identity.sha256:
                 raise PreparationError(
-                    "published manifest differs from its registered identity"
+                    "managed manifest differs from its committed seal"
                 )
-            if store.verify(identity) is None:
-                raise PreparationError("published manifest lacks its retained object")
         else:
-            raw = fixed.read_bytes() if published_raw is None else published_raw
+            directory = repository.run_directory(run_id)
+            fixed = directory / "manifest.json"
+            if fixed.is_symlink() or not fixed.is_file():
+                raise PreparationError(
+                    "no complete published manifest; incomplete preparation requires a new run"
+                )
+            store = artifacts or ArtifactStore(
+                directory, create=False, bounded_reads=registered_manifest
+            )
+            if registered_manifest:
+                from judgmentllm.persistence.native_batch import (
+                    BATCH_METADATA_MAX_BYTES,
+                )
+
+                sealed = run.manifest_sha256
+                if sealed is None:
+                    raise PreparationError("run has no sealed manifest")
+                identity = repository.get_registered_artifact(run_id, sealed)
+                with open_regular_file(
+                    fixed,
+                    byte_length=identity.byte_length,
+                    max_bytes=(
+                        BATCH_METADATA_MAX_BYTES
+                        if max_manifest_bytes is None
+                        else min(max_manifest_bytes, BATCH_METADATA_MAX_BYTES)
+                    ),
+                ) as stream:
+                    raw = stream.read(identity.byte_length + 1)
+                if len(raw) != identity.byte_length or bytes_digest(raw) != sealed:
+                    raise PreparationError(
+                        "published manifest differs from its registered identity"
+                    )
+                if store.verify(identity) is None:
+                    raise PreparationError(
+                        "published manifest lacks its retained object"
+                    )
+            else:
+                raw = fixed.read_bytes() if published_raw is None else published_raw
         manifest = parse_executable_manifest(raw)
     except (ValueError, OSError):
         raise PreparationError("published manifest is invalid or incomplete") from None
     encoding = canonical_bytes(manifest)
-    run = repository.get_run(run_id)
     storage_schema = repository.connection.execute("PRAGMA user_version").fetchone()[0]
     if encoding != raw and (
         not unsealed
@@ -1125,7 +1251,7 @@ def _load_manifest(
         raise PreparationError(
             "published manifest identity or encoding is inconsistent"
         )
-    if not registered_manifest:
+    if store is not None and not registered_manifest:
         identity = repository.get_artifact(run_id, bytes_digest(raw))
         if store.read(identity) != raw:
             raise PreparationError(
@@ -1137,9 +1263,12 @@ def _load_manifest(
             )
     if isinstance(manifest, ExecutableRunManifestV8):
         manifest.verify_bound_start_identity(repository.root, run.created_at)
-    if isinstance(manifest, ExecutableRunManifestV15) and storage_schema != 4:
+    if (
+        isinstance(manifest, ExecutableRunManifestV15)
+        and not repository.native_batch_supported
+    ):
         raise PreparationError("Gemini Batch preparation requires schema 4")
-    if storage_schema == 4:
+    if repository.native_batch_supported:
         marker = repository.connection.execute(
             "SELECT context_json FROM batch_runs WHERE run_id=?", (run_id,)
         ).fetchone()
@@ -1334,10 +1463,15 @@ def _restore_context(
     read_only: bool = False,
     artifacts: ArtifactStore | None = None,
 ) -> tuple[RunSpecification, str | None]:
-    store = artifacts or ArtifactStore(
-        repository.run_directory(manifest.run_id),
-        create=not read_only and not isinstance(manifest, ExecutableRunManifestV15),
-        bounded_reads=read_only,
+    store = (
+        repository.receipt_store(manifest.run_id)
+        if repository.managed_authority
+        else artifacts
+        or ArtifactStore(
+            repository.run_directory(manifest.run_id),
+            create=not read_only and not isinstance(manifest, ExecutableRunManifestV15),
+            bounded_reads=read_only,
+        )
     )
     if manifest.capture == "full":
         frozen = (
@@ -1656,6 +1790,12 @@ def _reopen_prepared_run(
                 "pass capabilities or a current capability resolver, not both"
             )
         unsealed = run.manifest_sha256 is None
+        if repository.managed_authority and (
+            unsealed or use_frozen_snapshot or checked_manifest is not None
+        ):
+            raise PreparationError(
+                "managed reopen requires a sealed run and its originals"
+            )
         with ExitStack() as stack:
             if gemini_owner_token is not None:
                 repository.require_owner(run_id, gemini_owner_token)
@@ -1683,8 +1823,13 @@ def _reopen_prepared_run(
             ):
                 raise PreparationError("Gemini Batch seal scope changed during reopen")
             _verify_metadata(repository, manifest)
-            artifacts = checked_artifacts or ArtifactStore(
-                repository.run_directory(run_id), create=not gemini_batch
+            artifacts = (
+                repository.receipt_store(run_id)
+                if repository.managed_authority
+                else checked_artifacts
+                or ArtifactStore(
+                    repository.run_directory(run_id), create=not gemini_batch
+                )
             )
             historical_wire = None
             if unsealed and any(
@@ -1694,7 +1839,7 @@ def _reopen_prepared_run(
                 raise PreparationError("foreign originals require a sealed preparation")
             raw_manifest = (
                 None
-                if unsealed
+                if unsealed or repository.managed_authority
                 else artifacts.read(repository.get_manifest(run_id).artifact)
             )
             if raw_manifest is not None and canonical_bytes(manifest) != raw_manifest:
@@ -1715,9 +1860,10 @@ def _reopen_prepared_run(
                     raw_manifest,
                     artifacts.read(manifest.specification),
                 )
-            for source in manifest.sources:
-                if source.snapshot is not None:
-                    artifacts.verify(source.snapshot)
+            if not repository.managed_authority:
+                for source in manifest.sources:
+                    if source.snapshot is not None:
+                        artifacts.verify(source.snapshot)
             discrepancies = _source_discrepancies(manifest)
             if discrepancies and (
                 manifest.capture == "minimal" or not use_frozen_snapshot
@@ -1783,6 +1929,10 @@ def _reopen_prepared_run(
                 if use_frozen_snapshot and manifest.capture == "full"
                 else frozenset(),
             )
+            if repository.managed_authority:
+                for source in manifest.sources:
+                    if source.snapshot is not None:
+                        prepared._managed_source_stream(source)  # pyright: ignore[reportPrivateUsage]
             prepared.verify_compatibility(capabilities=profile)
             if indexed_openai_batch:
                 from judgmentllm.preparation.batch import (

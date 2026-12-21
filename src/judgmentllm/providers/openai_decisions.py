@@ -13,7 +13,11 @@ from typing import Any, Literal, cast
 from judgmentllm._auth import _resolve_credentials, _ResolvedCredentials
 from judgmentllm._bulk_dispatch import scoring_forward
 from judgmentllm.config import RunSpecification, RunSpecV4, validate_run_spec
-from judgmentllm.decisions.records import DecisionQuestionV1, OpenAIDecisionsContextV1
+from judgmentllm.decisions.records import (
+    DECISIONS_RESPONSE_MAX_BYTES,
+    DecisionQuestionV1,
+    OpenAIDecisionsContextV1,
+)
 from judgmentllm.decisions.responses import ParsedDecisionsResponseV2
 from judgmentllm.decisions.transport import PreparedDecisionsRequestV2
 from judgmentllm.evidence.usage import (
@@ -296,7 +300,7 @@ class OpenAIDecisionsAdapter:
                     body = bytearray()
                     try:
                         async for chunk in response.aiter_bytes():
-                            if len(body) + len(chunk) > 8_388_608:
+                            if len(body) + len(chunk) > DECISIONS_RESPONSE_MAX_BYTES:
                                 raise SubmissionUncertain(invoked=True)
                             body.extend(chunk)
                     finally:

@@ -36,6 +36,7 @@ from judgmentllm.lifecycle_models import (
 )
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.authority_cuts import LogicalCutV1
 from judgmentllm.persistence.bulk import (
     CommittedBulkReservation,
     ReservationRows,
@@ -67,6 +68,7 @@ from judgmentllm.persistence.models import (
     ArtifactIdentity,
     IntegrityError,
 )
+from judgmentllm.persistence.receipt_store import RetainedContentReader
 from judgmentllm.persistence.receipts import (
     AcknowledgmentReceiptV2,
     AcknowledgmentReceiptV4,
@@ -470,7 +472,7 @@ class _Totals:
 
 def _verify_registered_receipt(
     repository: Repository,
-    artifacts: ArtifactStore,
+    artifacts: RetainedContentReader,
     run_id: str,
     receipt: DecisionsInvocationV1 | DecisionsOutcomeVectorV1,
 ) -> None:
@@ -482,7 +484,7 @@ def _verify_registered_receipt(
 
 
 def _committed_forwarding_registrations(
-    repository: Repository, artifacts: ArtifactStore, run_id: str
+    repository: Repository, artifacts: RetainedContentReader, run_id: str
 ) -> dict[str, int]:
     # Legacy registrations have no receipt-specific media type or submission
     # key. Classify verified execution JSON from this run's pinned registry.
@@ -556,9 +558,7 @@ def physical_rows(
     require_retained_metadata: bool = False,
 ) -> Iterator[PhysicalProvenanceV1]:
     run_id = manifest.run_id
-    artifacts = ArtifactStore(
-        repository.run_directory(run_id), create=False, bounded_reads=True
-    )
+    artifacts = repository.receipt_store(run_id)
     gemini = isinstance(manifest, ExecutableRunManifestV11)
     typesafe = isinstance(manifest, ExecutableRunManifestV10)
     reservations = (
@@ -784,7 +784,7 @@ def decisions_status(
         else 0
     )
     totals = _Totals()
-    artifacts = ArtifactStore(repository.run_directory(manifest.run_id), create=False)
+    artifacts = repository.receipt_store(manifest.run_id)
     rows = repository.connection.execute(
         "SELECT a.attempt_id,a.request_uid,a.payload_sha256,"
         "s.submission_id,s.state,s.certainty,"
@@ -879,7 +879,14 @@ def decisions_status(
             observed=row["observation_id"] is not None,
         )
     detail = totals.detail(manifest)
-    directory = artifacts.root / "decisions-provenance"
+    if repository.managed_authority:
+        return detail.model_copy(
+            update={"held_account_unverified_retries": held or None}
+        )
+    directory = repository.run_directory(manifest.run_id) / "decisions-provenance"
+    file_artifacts = ArtifactStore(
+        repository.run_directory(manifest.run_id), create=False
+    )
     latest: tuple[int, int, int, int, str] | None = None
     if directory.is_dir():
         with os.scandir(directory) as entries:
@@ -888,7 +895,7 @@ def decisions_status(
                     follow_symlinks=False
                 ):
                     raise IntegrityError("Decisions provenance reference is invalid")
-                with artifacts.reference_path(
+                with file_artifacts.reference_path(
                     f"decisions-provenance/{entry.name}"
                 ).open("rb") as stream:
                     raw = stream.read(1_048_577)
@@ -931,9 +938,7 @@ def _question_rows(
     physical: PhysicalProvenanceV1,
     result_high: int,
 ) -> Iterator[QuestionProvenanceV1]:
-    artifacts = ArtifactStore(
-        repository.run_directory(manifest.run_id), create=False, bounded_reads=True
-    )
+    artifacts = repository.receipt_store(manifest.run_id)
     commitment = read_transport_commitment(artifacts, physical.identity.attempt_id)
     assert isinstance(commitment, DecisionsCommitmentV1)
     results = repository.get_results_for_attempt(
@@ -1025,7 +1030,9 @@ def _reference(bundle_id: str) -> str:
 
 
 def _occurrence_rows(
-    repository: Repository, manifest: ExecutableRunManifestV8, artifacts: ArtifactStore
+    repository: Repository,
+    manifest: ExecutableRunManifestV8,
+    artifacts: RetainedContentReader,
 ) -> Iterator[DecisionsOccurrenceV1]:
     receipts = iter_initial_decisions_commitments(repository, manifest, artifacts)
     ordinal = presentation_count = 0
@@ -1215,6 +1222,16 @@ def _provenance_types(
     return physical_version, physical_type, manifest_type
 
 
+def _physical_columns(
+    manifest: ExecutableRunManifestV8, physical_type: type[PhysicalProvenanceV1]
+) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name in physical_type.model_fields
+        if name != "reservation" or manifest.execution.mode == "bulk_live"
+    )
+
+
 @dataclass(frozen=True)
 class _DecisionsCut:
     bundle_id: str
@@ -1262,11 +1279,8 @@ def comparative_publication_cut(repository: Repository, run_id: str) -> _Decisio
     registrations = None
     for submission_id, state in unresolved:
         if registrations is None:
-            artifacts = ArtifactStore(
-                repository.run_directory(run_id), create=False, bounded_reads=True
-            )
             registrations = _committed_forwarding_registrations(
-                repository, artifacts, run_id
+                repository, repository.receipt_store(run_id), run_id
             )
             if not registrations:
                 break
@@ -1288,7 +1302,7 @@ def comparative_publication_cut(repository: Repository, run_id: str) -> _Decisio
 def _project_provenance(
     repository: Repository,
     manifest: ExecutableRunManifestV8,
-    artifacts: ArtifactStore,
+    artifacts: RetainedContentReader,
     output: ArtifactStore,
     cut: _DecisionsCut,
     *,
@@ -1321,11 +1335,7 @@ def _project_provenance(
                 csv.writer(physicals_csv),
             )
             question_writer.writerow(QuestionProvenanceV1.model_fields)
-            physical_columns = tuple(
-                name
-                for name in physical_type.model_fields
-                if name != "reservation" or manifest.execution.mode == "bulk_live"
-            )
+            physical_columns = _physical_columns(manifest, physical_type)
             physical_writer.writerow(physical_columns)
             for physical in physical_rows(
                 repository,
@@ -1438,9 +1448,7 @@ def project_comparative_provenance(
     max_companion_bytes: int,
 ) -> DecisionsProvenanceManifestV5:
     """Project the pinned registry snapshot into a separate handoff directory."""
-    source = ArtifactStore(
-        repository.run_directory(manifest.run_id), create=False, bounded_reads=True
-    )
+    source = repository.receipt_store(manifest.run_id)
     bundle = _project_provenance(
         repository,
         manifest,
@@ -1453,6 +1461,56 @@ def project_comparative_provenance(
     )
     assert isinstance(bundle, DecisionsProvenanceManifestV5)
     return bundle
+
+
+def project_managed_decisions_provenance(
+    repository: Repository,
+    manifest: ExecutableRunManifestV8,
+    output: ArtifactStore,
+    selection: LogicalCutV1,
+    *,
+    max_companion_bytes: int,
+    fault: Callable[[str], None] | None = None,
+) -> DecisionsProvenanceManifestV1:
+    """Materialize research provenance from the cut's pinned managed view."""
+    run_id = manifest.run_id
+    if (
+        not repository.managed_authority
+        or selection.role != "decisions"
+        or selection.run_id != run_id
+        or selection.manifest_sha256 != bytes_digest(canonical_bytes(manifest))
+    ):
+        raise IntegrityError(
+            "Decisions projection requires its exact managed result cut."
+        )
+    include_occurrences = manifest.pair_presentations is not None
+    physical_version, _, _ = _provenance_types(manifest, include_occurrences)
+    cut = (
+        comparative_publication_cut(repository, run_id)
+        if include_occurrences
+        else _decisions_cut(repository, run_id, physical_version)
+    )
+    if (cut.result_high, cut.usage_high, cut.event_high) != (
+        selection.result_high_water,
+        selection.usage_high_water,
+        selection.event_high_water,
+    ):
+        raise IntegrityError("Decisions projection requires the selected read view.")
+    if output.root.is_relative_to(repository.root.resolve()):
+        raise IntegrityError(
+            "Decisions research projection requires a separate directory."
+        )
+    return _project_provenance(
+        repository,
+        manifest,
+        repository.receipt_store(run_id),
+        output,
+        cut,
+        include_occurrences=include_occurrences,
+        max_companion_bytes=max_companion_bytes,
+        require_retained_metadata=True,
+        fault=fault,
+    )
 
 
 def export_decisions_provenance(

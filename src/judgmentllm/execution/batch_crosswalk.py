@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from judgmentllm._lifecycle_store import status_repository
 from judgmentllm.batch_models import BatchMemberV1
 from judgmentllm.execution.batch_exports import (
     AnthropicBatchMemberProvenanceV1,
@@ -17,6 +18,7 @@ from judgmentllm.execution.batch_exports import (
     BatchAuditManifestV2,
     BatchAuditManifestV3,
     BatchAuditManifestV4,
+    BatchAuditManifestV5,
     BatchAuditReportV1,
     BatchAuditReportV2,
     BatchAuditReportV3,
@@ -30,6 +32,8 @@ from judgmentllm.installed_identity import InstalledIdentityV1
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import directory_uses_authority
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -93,6 +97,7 @@ class BatchResultCutV1(ExecutionModel):
         | BatchAuditManifestV2
         | BatchAuditManifestV3
         | BatchAuditManifestV4
+        | BatchAuditManifestV5
     )
     crosswalk: BatchCrosswalkFileV1
     artifacts: dict[Literal["store", "audit_manifest", "crosswalk"], str]
@@ -185,15 +190,25 @@ def _batch_crosswalk(
             )
         if not directory.is_dir():
             raise LifecycleError("validation", "crosswalk directory must already exist")
+    managed = directory_uses_authority(root)
     with ExitStack() as staging:
-        with ReadOnlyRepository(
-            root, preserve_files=True, scratch_directory=scratch_directory
-        ) as repository:
-            repository.connection.execute("BEGIN")
+        reader = (
+            status_repository(root)
+            if managed
+            else ReadOnlyRepository(
+                root, preserve_files=True, scratch_directory=scratch_directory
+            )
+        )
+        with reader as repository:
+            if not managed:
+                repository.connection.execute("BEGIN")
             store = ArtifactStore(
                 repository.run_directory(run_id),
-                create=False,
-                bounded_reads=scratch_directory is not None,
+                create=managed
+                and directory is None
+                and not read_only
+                and bundle_id is None,
+                bounded_reads=managed or scratch_directory is not None,
             )
             if store.root == root or not store.root.is_relative_to(root):
                 raise IntegrityError(
@@ -220,12 +235,21 @@ def _batch_crosswalk(
             members = None
             through = None
             if bundle_id is not None:
-                saved = export_batch_audit(
-                    run_id,
-                    root,
-                    bundle_id=bundle_id,
-                    scratch_directory=scratch_directory,
-                )
+                if isinstance(repository, AuthorityRepository):
+                    from judgmentllm.execution.managed_batch_exports import (
+                        inspect_managed_batch_audit,
+                    )
+
+                    saved = inspect_managed_batch_audit(
+                        repository, store, manifest, bundle_id
+                    )
+                else:
+                    saved = export_batch_audit(
+                        run_id,
+                        root,
+                        bundle_id=bundle_id,
+                        scratch_directory=scratch_directory,
+                    )
                 bundle = saved.manifest
                 digest = bytes_digest(canonical_bytes(bundle))
                 if (

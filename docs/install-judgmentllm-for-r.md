@@ -1,50 +1,54 @@
 # Install JudgmentLLM for R
 
-**Preview.** The Linux, macOS and Windows installers require a reviewed offline bundle. Native macOS and Windows installation and R setup are still awaiting verification. Clean installation for the coordinated study builds is still awaiting verification.
+## Set up your study in RStudio
 
-## Get the builds for your study
-
-Ask your study maintainer for the reviewed `rubricLLM` and `pairwiseLLM` builds, their R dependencies, and the matching JudgmentLLM backend for your workflow. The two R packages share one backend. Ask for the complete offline bundle for your platform and keep its files together. Use the Python version and architecture specified with the bundle.
-
-## Install on Linux
-
-Install the two reviewed R packages in your project using the maintainer's instructions. Open a terminal and use the path to the versioned Python executable specified for your bundle. The example uses Python 3.12. Use the exact version for your bundle with `venv` and `ensurepip` available. Replace the example paths with the paths to that executable, the supplied script, and the manifest. Choose a new backend directory under an existing parent you can write to.
-
-```sh
-"/path/to/python3.12" "/path/to/bundle/install_linux.py" "/path/to/bundle/manifest.json" "$HOME/judgmentllm-study-backend"
-```
-
-If the installer lists missing wheels, send the filenames to the maintainer and wait for the complete bundle. If it reports an incompatible wheel, check the supplied Python version and architecture before retrying. If installation leaves an incomplete directory, choose a fresh destination when you retry.
-
-## Install on macOS
-
-Install the two reviewed R packages using your maintainer's instructions. Open Terminal and use the full path to the Python executable your maintainer specifies for your Mac and bundle. Replace the example paths below. Choose a new backend folder inside an existing folder you can write to.
-
-```sh
-"/path/to/python3.12" -I "/path/to/Study Bundle/install_macos.py" "/path/to/Study Bundle/manifest.json" "$HOME/Library/Application Support/JudgmentLLM Study Backend"
-```
-
-If Python fails to start, check the path with your maintainer. If a file is missing or incompatible, ask for the complete bundle matched to your Mac and Python. If installation leaves an incomplete folder, choose a fresh destination when you retry.
-
-## Install on Windows
-
-Install the two reviewed R packages in your project using the maintainer's instructions. Open PowerShell and run the supplied installer with the full path to your already-installed Python executable. Use the Python version and architecture specified for the bundle, with `venv` and `ensurepip` available. The example uses Python 3.12. Replace all four paths and choose a new backend folder under an existing folder you can write to.
-
-```powershell
-& 'C:\Program Files\Python312\python.exe' -I 'C:\Study Bundle\install_windows.py' 'C:\Study Bundle\manifest.json' 'C:\Study Files\JudgmentLLM Backend'
-```
-
-If Python cannot be started, check the path with your maintainer. If the installer reports a missing or incompatible file, ask for the complete bundle matched to your Python. If it reports an incomplete installation, choose a fresh destination when you retry.
-
-## Check both packages in R or RStudio
-
-Open a fresh session in the project you will use. Paste the `Sys.setenv(...)` line printed by the installer, then run both checks:
+1. Ask the study maintainer for the reviewed parts for your computer: the two R
+   packages and their dependencies, plus one matching JudgmentLLM offline bundle.
+   The current managed builds were verified on x86-64 Linux, Intel macOS, and
+   standard-user x86-64 Windows. Use the bundle supplied for your platform. A
+   public download or one-click installer for all three platforms is pending. Use the reviewed bundle supplied by the maintainer.
+2. Install the supplied R packages in the library for your project. Keep the
+   backend bundle together and run the platform install command supplied with
+   it. Use the interpreter included with or named by that bundle. The installer
+   creates its own isolated directory and verifies the installed backend and
+   runtime. Pick a new directory under an existing folder you can write to.
+3. Restart R or RStudio. If the backend is already on your PATH, run the setup
+   checks below. Otherwise paste the `Sys.setenv(...)` line printed by the
+   installer. The line selects the same executable for both R packages in that
+   session.
 
 ```r
 rubricLLM::check_setup(quiet = FALSE)
 pairwiseLLM::check_setup(quiet = FALSE)
+rubricLLM::rubricllm_backend(managed = TRUE)
+pairwiseLLM::pairwisellm_backend(managed = TRUE)
 ```
 
-Confirm that both checks find the executable printed by the installer and recognize the build. If either check reports a problem, share the setup message with your study maintainer. Repeat the selection and checks in each fresh R or RStudio session where you plan to work. The setup checks are local. Confirm with your maintainer that the build is approved for your specific study workflow before using it with study data.
+Both setup checks should identify the same reviewed executable. The two
+managed selectors verify that it can open new managed runs for each package.
+Run the checks again after restarting your session or changing the installed
+bundle. If a file is missing or a check fails, send its setup message to the
+maintainer and ask for the matching bundle. If the installer left an incomplete
+directory, choose a fresh destination when you retry.
 
-For credential checks and setup diagnostics, see [R interoperability](r-interoperability.md#shared-setup-for-r-and-rstudio). For bundle preparation, see the [Linux](linux-offline-installer.md), [macOS](macos-offline-installer.md) and [Windows](windows-offline-installer.md) technical guides.
+## Try a local study
+
+Start with the package's installed offline example and invented inputs. Use a
+private folder on local ext4 with barriers (Linux), APFS (Intel macOS), or a
+fixed local NTFS volume (Windows) for the active run. You can keep your RStudio
+project and inputs elsewhere. Keep the original run reference and directory
+for status and continuation. Save the result receipt or reference with its
+detached export so you can open the same result in fresh R without credentials.
+
+Use the rubricLLM **Live and bulk scoring** vignette for direct scores and the
+pairwiseLLM **Provider controls and recovery** vignette for fixed comparisons.
+Separate provider and study approval is required before submitting real work.
+
+## Bundle preparation and historical installation
+
+Maintainers can use the [Linux](linux-offline-installer.md),
+[Intel macOS](macos-offline-installer.md), or
+[Windows](windows-offline-installer.md) instructions to prepare and verify a
+bundle. Those guides describe the interpreter, manifests and wheel sets and
+explain the historical installation format. See [R interoperability](r-interoperability.md#shared-setup-for-r-and-rstudio)
+for diagnostic and credential setup details.

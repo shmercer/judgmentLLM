@@ -17,6 +17,8 @@ from pydantic import Field
 
 from judgmentllm.config import RunSpecification
 from judgmentllm.lifecycle_models import LifecycleError
+from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -426,6 +428,11 @@ def prepare_subset_retry(
     policy = RetryPolicy.model_validate_json(canonical_bytes(policy))
     run_id = prepared_run.manifest.run_id
     repository = prepared_run.repository
+    managed = repository.managed_authority
+    if managed and type(prepared_run.manifest) is not ExecutableRunManifestV8:
+        raise RetryAuthorizationError(
+            "Managed retry requires its qualified Decisions route."
+        )
     request_uid = dependency.request.request_uid
     subset = subset_dependency(dependency, task_ids)
     selected = tuple(t.task_id for t in subset.request.tasks)
@@ -630,9 +637,10 @@ def prepare_subset_retry(
             from judgmentllm.preparation.decisions import publish_decisions_request
 
             assert isinstance(wire, PreparedDecisionsRequestV1)
-            native_artifacts = publish_decisions_request(
-                repository, prepared_run.store, wire, prepared_run.spec.capture
-            )
+            if not managed:
+                native_artifacts = publish_decisions_request(
+                    repository, prepared_run.store, wire, prepared_run.spec.capture
+                )
         elif version not in (10, 11):
             from judgmentllm.decisions.transport import PreparedDecisionsRequestV1
             from judgmentllm.preparation.native import publish_prepared_transport
@@ -669,8 +677,9 @@ def prepare_subset_retry(
         or wire.generation != prepared_run.spec.generation
     ):
         raise IntegrityError("retry preparation differs from its frozen subset")
-    store = prepared_run.store
+    store = None if managed else prepared_run.store
     if version in (10, 11):
+        assert store is not None
         from judgmentllm.decisions.transport import (
             PreparedDecisionsRequestV3,
             PreparedDecisionsRequestV4,
@@ -697,13 +706,17 @@ def prepare_subset_retry(
         )
     prompt = (
         store.put(prompt_bytes, "text/plain")
-        if prepared_run.spec.capture == "full"
-        else store.hash_only(wire.prompt_sha256, len(prompt_bytes), "text/plain")
+        if prepared_run.spec.capture == "full" and store is not None
+        else ArtifactStore.hash_only(
+            wire.prompt_sha256, len(prompt_bytes), "text/plain"
+        )
     )
     payload = (
         store.put(wire.payload, "application/json")
-        if prepared_run.spec.capture == "full"
-        else store.hash_only(wire.payload_sha256, len(wire.payload), "application/json")
+        if prepared_run.spec.capture == "full" and store is not None
+        else ArtifactStore.hash_only(
+            wire.payload_sha256, len(wire.payload), "application/json"
+        )
     )
     checkpoint("after_retry_preparation_artifacts", request_uid)
     attempt = AttemptRecord(
@@ -737,6 +750,20 @@ def prepare_subset_retry(
             )
         )
         checkpoint("during_retry_authorization", request_uid)
+        if managed:
+            from judgmentllm.decisions.transport import PreparedDecisionsRequestV1
+            from judgmentllm.persistence.transport_receipts import (
+                publish_transport_commitment,
+            )
+
+            assert isinstance(wire, PreparedDecisionsRequestV1)
+            retained = repository.receipt_store(run_id)
+            if prepared_run.spec.capture == "full":
+                prompt = retained.put(prompt_bytes, "text/plain")
+                payload = retained.put(wire.payload, "application/json")
+            native_artifacts = (
+                publish_transport_commitment(retained, wire.transport_commitment),
+            )
         repository._register_artifact(run_id, prompt)  # pyright: ignore[reportPrivateUsage]
         repository._register_artifact(run_id, payload)  # pyright: ignore[reportPrivateUsage]
         for artifact in native_artifacts:
@@ -790,6 +817,46 @@ def authorize_subset_retry(
         )
     if not selected or len(set(selected)) != len(selected):
         raise RetryAuthorizationError("retry selection requires unique task IDs")
+    if directory_uses_authority(Path(store)):
+        from judgmentllm.persistence.authority_execution import managed_executor
+        from judgmentllm.preparation import _reopen_prepared_run  # pyright: ignore[reportPrivateUsage]
+        from judgmentllm.preparation.decisions import DecisionsPreparedRun
+        from judgmentllm.providers.decisions_mock import MockDecisionsAdapter
+
+        if use_frozen_snapshot or not isinstance(adapter, MockDecisionsAdapter):
+            raise RetryAuthorizationError(
+                "Managed retry requires its original synthetic preparation and service."
+            )
+        with (
+            managed_executor(store, run_id) as executor,
+            executor.repository() as repository,
+            _reopen_prepared_run(
+                repository,
+                run_id,
+                scope=None,
+                spec=spec,
+                capability_resolver=adapter.capabilities,
+                owner_token=executor.owner.token,
+            ) as prepared,
+        ):
+            if (
+                not isinstance(prepared, DecisionsPreparedRun)
+                or prepared.context() != adapter.transport_context
+            ):
+                raise RetryAuthorizationError(
+                    "Managed retry requires its original Decisions service."
+                )
+            return prepare_subset_retry(
+                prepared,
+                adapter,
+                dependency=_selected_dependency(prepared, selected),
+                task_ids=selected,
+                operation_id=operation_id,
+                owner_token=executor.owner.token,
+                allow_completed=allow_completed,
+                policy=policy,
+                fault=fault,
+            )
     with ReadOnlyRepository(store) as inspection:
         preflight_run_write(inspection, run_id)
     with Repository(store) as bootstrap, ExecutorOwnership(bootstrap, run_id) as owner:
@@ -805,27 +872,10 @@ def authorize_subset_retry(
             transport_context=getattr(adapter, "transport_context", None),
         ) as prepared:
             require_explicit_retry_account(prepared.manifest)
-            request_uid: str | None = None
-            for task_id in selected:
-                rows = prepared.repository.connection.execute(
-                    "SELECT request_uid FROM request_tasks WHERE run_id=? AND task_id=? LIMIT 2",
-                    (run_id, task_id),
-                ).fetchall()
-                if len(rows) != 1:
-                    raise RetryAuthorizationError(
-                        "retry task has no unique original request"
-                    )
-                parent = cast(str, rows[0][0])
-                if request_uid is not None and parent != request_uid:
-                    raise RetryAuthorizationError(
-                        "retry operation must select one original request"
-                    )
-                request_uid = parent
-            assert request_uid is not None
             return prepare_subset_retry(
                 prepared,
                 adapter,
-                dependency=prepared.dependency_for_request(request_uid),
+                dependency=_selected_dependency(prepared, selected),
                 task_ids=selected,
                 operation_id=operation_id,
                 owner_token=owner_token,
@@ -833,3 +883,24 @@ def authorize_subset_retry(
                 policy=policy,
                 fault=fault,
             )
+
+
+def _selected_dependency(
+    prepared: PreparedRun, selected: tuple[str, ...]
+) -> RequestDependency:
+    request_uid: str | None = None
+    for task_id in selected:
+        rows = prepared.repository.connection.execute(
+            "SELECT request_uid FROM request_tasks WHERE run_id=? AND task_id=? LIMIT 2",
+            (prepared.manifest.run_id, task_id),
+        ).fetchall()
+        if len(rows) != 1:
+            raise RetryAuthorizationError("retry task has no unique original request")
+        parent = cast(str, rows[0][0])
+        if request_uid is not None and parent != request_uid:
+            raise RetryAuthorizationError(
+                "retry operation must select one original request"
+            )
+        request_uid = parent
+    assert request_uid is not None
+    return prepared.dependency_for_request(request_uid)

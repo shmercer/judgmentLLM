@@ -1,5 +1,12 @@
 # Internal persistence contracts — Milestone 2 mock execution and lifecycle
 
+## Package E managed authority
+
+The [managed execution authority contract](managed-authority.md) defines the
+versioned new-run format and the centralized connection, storage and
+recovery boundaries. The legacy contracts below continue to govern their
+versioned historical formats.
+
 ## Managed bulk-live reservations
 
 New bulk-live runs require SQLite schema 3. A submission-keyed canonical

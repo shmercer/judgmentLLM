@@ -62,7 +62,25 @@ jobs:
       - *python
       - *uv
       - *sync
+      - name: Select private ext4 scratch for managed tests
+        id: managed-scratch
+        run: bash ci/managed-r/scratch.sh
       - run: uv run --offline --no-sync python ci/verify.py serial --coverage-file "$RUNNER_TEMP/coverage-serial.data"
+      - name: Measure managed branch coverage on the qualified Linux runtime
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/managed-venv
+          MANAGED_SCRATCH: ${{ steps.managed-scratch.outputs.directory }}
+        run: |
+          runtime="$RUNNER_TEMP/managed-python"
+          mkdir -p "$runtime"
+          archive="$runtime/runtime.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 \
+            'https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.12.16%2B20261211-x86_64-unknown-linux-gnu-install_only.tar.gz' \
+            --output "$archive"
+          printf '%s  %s\n' 'cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7' "$archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --directory "$runtime"
+          uv sync --locked --all-extras --group dev --no-python-downloads --python "$runtime/python/bin/python3.12"
+          TMPDIR="$MANAGED_SCRATCH" "$UV_PROJECT_ENVIRONMENT/bin/python" ci/verify.py managed-coverage --coverage-file "$RUNNER_TEMP/coverage-serial.data"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: standard-coverage-serial
@@ -70,6 +88,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: true
+      - name: Release the managed fixture filesystem
+        if: ${{ always() && steps.managed-scratch.outputs.mounted-directory != '' }}
+        env:
+          MOUNTED_SCRATCH: ${{ steps.managed-scratch.outputs.mounted-directory }}
+        run: sudo -n umount "$MOUNTED_SCRATCH"
 
   standard:
     name: Standard verification

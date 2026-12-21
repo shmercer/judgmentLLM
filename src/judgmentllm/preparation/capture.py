@@ -6,7 +6,9 @@ import json
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import BinaryIO, Literal, cast
 
 from judgmentllm.config import (
@@ -18,9 +20,11 @@ from judgmentllm.config import (
 from judgmentllm.models import PairTask, ResponseItem
 from judgmentllm.persistence.artifacts import ArtifactStore, StagedArtifact
 from judgmentllm.persistence.hashing import (
+    bytes_digest,
     semantic_digest,
 )
 from judgmentllm.persistence.models import (
+    ArtifactIdentity,
     NotFoundError,
 )
 from judgmentllm.persistence.repository import Repository
@@ -99,10 +103,34 @@ class SourceBuilder:
         self.capture = capture
         self.owner_token = owner_token
         self.stack = stack
-        self.store = ArtifactStore(repository.run_directory(run_id))
+        directory = (
+            stack.enter_context(
+                TemporaryDirectory(prefix=".prepare-", dir=repository.root)
+            )
+            if repository.managed_authority
+            else repository.run_directory(run_id)
+        )
+        self.store = ArtifactStore(directory)
         self.sources: list[_Frozen] = []
         self.initial_root: tuple[FileSignature, str] | None = None
         self.discovered: dict[str, tuple[FileSignature, str]] = {}
+
+    def retain_bytes(
+        self, data: bytes, media_type: str = "application/octet-stream"
+    ) -> ArtifactIdentity:
+        if not self.repository.managed_authority:
+            return self.store.put(data, media_type)
+        digest = bytes_digest(data)
+        return self.repository.retain_prepared_content(
+            self.run_id,
+            ArtifactIdentity(
+                sha256=digest,
+                byte_length=len(data),
+                media_type=media_type,
+                relative_path=f"objects/{digest[:2]}/{digest}",
+            ),
+            BytesIO(data),
+        )
 
     def freeze(
         self,
@@ -457,7 +485,13 @@ class SourceBuilder:
         for frozen in self.sources:
             source = frozen.commitment
             if frozen.stage is not None:
-                identity = frozen.stage.publish()
+                if self.repository.managed_authority:
+                    with frozen.stage.verify().open("rb") as stream:
+                        identity = self.repository.retain_prepared_content(
+                            self.run_id, frozen.stage.identity, stream
+                        )
+                else:
+                    identity = frozen.stage.publish()
                 self.repository.register_artifact(self.run_id, identity)
                 self.repository.update_source_snapshot(
                     self.run_id,
