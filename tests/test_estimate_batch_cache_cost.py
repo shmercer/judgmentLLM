@@ -254,3 +254,25 @@ def test_requires_nonnegative_finite_reviewed_rates(
         in completed.stderr
     )
     assert not output.exists()
+
+
+@pytest.mark.parametrize("version", ["", "2", "NA"])
+def test_messages_leaves_unknown_counter_semantics_unpriced(
+    tmp_path: Path, version: str
+) -> None:
+    row = usage_row("anthropic", semantics_version=version, cache_write_tokens="0")
+    (result,) = read_estimates(*run_estimator(tmp_path, "anthropic", [row]))
+    assert result["cost_status"] == "unverified_or_inconsistent_counter_semantics"
+    assert result["estimated_amount"] == ""
+
+
+@pytest.mark.parametrize("second_cut", ["different-verified-cut", "", "NA"])
+def test_available_saved_cut_identity_must_be_complete_and_unique(
+    tmp_path: Path, second_cut: str
+) -> None:
+    first = usage_row("openai", bundle_id="verified-cut")
+    second = usage_row("openai", bundle_id=second_cut, attempt_id="008")
+    completed, output = run_estimator(tmp_path, "openai", [first, second])
+    assert completed.returncode == 2
+    assert "saved cut" in completed.stderr
+    assert not output.exists()

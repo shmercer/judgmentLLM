@@ -35,13 +35,15 @@ def _estimate(
     if counts is None:
         return None, "unavailable_counter"
     input_tokens, output_tokens, read_tokens, write_tokens = counts
+    version = row.get("usage_semantics_version", row.get("semantics_version"))
     if scope[0] == "openai":
-        version = row.get("usage_semantics_version", row.get("semantics_version"))
         if version != "2" or read_tokens + write_tokens > input_tokens:
             return None, "unverified_or_inconsistent_counter_semantics"
         uncached = input_tokens - read_tokens - write_tokens
         writes = write_tokens * rates["write_30m"]
     else:
+        if version != "1":
+            return None, "unverified_or_inconsistent_counter_semantics"
         uncached = input_tokens
         subdivision = _counts(row, "cache_write_5m_tokens", "cache_write_1h_tokens")
         if write_tokens:
@@ -108,6 +110,7 @@ def main() -> None:
     )
     seen: set[tuple[str, str]] = set()
     runs: set[str] = set()
+    cuts: set[str] = set()
     priced: list[dict[str, str]] = []
     try:
         with args.usage.open(newline="", encoding="utf-8-sig") as stream:
@@ -117,6 +120,11 @@ def main() -> None:
                     raise ValueError("Missing or duplicate physical attempt identity.")
                 seen.add(identity)
                 runs.add(identity[0])
+                if "bundle_id" in row:
+                    bundle_id = row["bundle_id"]
+                    if not bundle_id or bundle_id == "NA":
+                        raise ValueError("Missing saved cut identity.")
+                    cuts.add(bundle_id)
                 source = row["usage_source"]
                 amount = None
                 status = "unavailable_usage"
@@ -148,7 +156,7 @@ def main() -> None:
                         billing_scope=args.billing_scope,
                     )
                 )
-        if len(runs) > 1:
+        if len(runs) > 1 or len(cuts) > 1:
             raise ValueError("Supply one saved cut for one run.")
         with args.output_csv.open("x", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
