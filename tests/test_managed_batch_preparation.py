@@ -52,11 +52,11 @@ def test_public_managed_store_initialization_requires_an_empty_directory(
     runner = CliRunner()
     initialized = runner.invoke(app, ["runs", "init", "--store", str(root), "--json"])
     assert initialized.exit_code == 0, initialized.output
-    data = json.loads(initialized.output)["data"]
+    data = json.loads(initialized.stdout)["data"]
     assert data["database_bytes"] > 0 and data["reserved_bytes"] == 0
     repeated = runner.invoke(app, ["runs", "init", "--store", str(root), "--json"])
     assert repeated.exit_code != 0
-    assert "empty local directory" in json.loads(repeated.output)["error"]["message"]
+    assert "empty local directory" in json.loads(repeated.stdout)["error"]["message"]
     assert list(root.glob("authority*"))
 
 
