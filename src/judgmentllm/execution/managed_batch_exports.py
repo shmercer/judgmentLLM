@@ -37,6 +37,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV20,
+    NativeBatchManifest,
 )
 
 # pyright: reportPrivateUsage=false
@@ -81,6 +82,11 @@ def export_managed_batch_audit(
         reader = AuthorityRepository(session)
         generation = reader.original_generation
         manifest = _load_manifest(reader, run_id, unsealed=False)
+        if not isinstance(manifest, NativeBatchManifest):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Managed Batch audit requires its sealed native run",
+            )
         model = _audit_model(manifest)
         seal = reader.get_manifest(run_id).artifact.sha256
         projection = ArtifactStore(
