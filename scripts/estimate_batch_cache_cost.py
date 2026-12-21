@@ -147,9 +147,9 @@ def main() -> None:
         if len(runs) > 1:
             raise ValueError("Supply one saved cut for one run.")
         with args.output.open("x", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fields)
-            writer.writeheader()
-            writer.writerows(priced)
+            writer = csv.writer(stream)
+            writer.writerow(fields)
+            writer.writerows(tuple(row[field] for field in fields) for row in priced)
     except (KeyError, OSError, ValueError, InvalidOperation) as error:
         parser.error(str(error))
 

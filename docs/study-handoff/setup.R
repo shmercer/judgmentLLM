@@ -55,8 +55,21 @@ open_study <- function(folder = ".", use_bundled_backend = FALSE) {
       stop("The prepared R library is incomplete. Ask the maintainer for a fresh bundle.", call. = FALSE)
     }
   }
+  manifest_path <- file.path(folder, "backend", "manifest.json")
+  if (!file.exists(manifest_path)) {
+    stop("Extract the complete study bundle for this computer.", call. = FALSE)
+  }
+  manifest <- jsonlite::read_json(manifest_path)
+  if (!is.character(manifest$package_payload_sha256) ||
+      !is.character(manifest$managed_runtime_profile_id)) {
+    stop("The bundle could not be verified. Ask the maintainer for a fresh copy.", call. = FALSE)
+  }
   if (use_bundled_backend) {
-    console <- normalizePath(study_backend_path(folder), winslash = "/", mustWork = TRUE)
+    console <- study_backend_path(folder)
+    if (!file.exists(console)) {
+      stop("Run install_study_backend() to finish setup for this study folder.", call. = FALSE)
+    }
+    console <- normalizePath(console, winslash = "/", mustWork = TRUE)
     options(rubricllm.backend = console, pairwisellm.backend = console)
   }
   rubric <- rubricLLM::check_setup(details = TRUE, quiet = TRUE)
@@ -66,14 +79,15 @@ open_study <- function(folder = ".", use_bundled_backend = FALSE) {
     !is.null(rubric$build$managed) && !is.null(comparative$build$managed) &&
     identical(normalizePath(rubric$backend$executable, winslash = "/", mustWork = TRUE),
               normalizePath(comparative$backend$executable, winslash = "/", mustWork = TRUE)) &&
-    !is.null(rubric$build$package_payload_sha256) &&
+    identical(rubric$build$package_payload_sha256, manifest$package_payload_sha256) &&
     identical(rubric$build$package_payload_sha256, comparative$build$package_payload_sha256) &&
+    identical(rubric$build$managed$managed_runtime_profile_id, manifest$managed_runtime_profile_id) &&
     identical(rubric$build$managed$managed_runtime_profile_id,
               comparative$build$managed$managed_runtime_profile_id)
   checks <- list(rubric = rubric, comparative = comparative)
   saveRDS(checks, file.path(folder, "setup-diagnostics.rds"))
   if (!same) {
-    stop(paste("The two packages could not verify the same backend.",
+    stop(paste("The two packages could not verify the backend for this study bundle.",
       "Restart RStudio and use open_study(use_bundled_backend = TRUE).",
       "If setup still fails, send setup-diagnostics.rds to the maintainer."), call. = FALSE)
   }
