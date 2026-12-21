@@ -1553,9 +1553,11 @@ async def _control(
                     original_only
                     or publish_settled_cut
                     or gemini_retry_download
+                    or use_frozen_snapshot
                     or any(
                         value is not None
                         for value in (
+                            mock,
                             retry,
                             gemini_keyring_seal,
                             gemini_developer_seal,

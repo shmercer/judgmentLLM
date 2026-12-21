@@ -10,7 +10,11 @@ from openai_batch_fixture import Service, install, specification
 from test_managed_decisions_cut import private_directory as private_directory
 from test_openai_comparative_batch_cli import study_config
 
-from judgmentllm.batch_models import BatchControlOptionsV1, OpenAIJobOptionsV1
+from judgmentllm.batch_models import (
+    BatchControlOptionsV1,
+    BatchMockOptions,
+    OpenAIJobOptionsV1,
+)
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
@@ -125,6 +129,10 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         )
 
     assert collect_batch("ordinary", store=catalog.root).batch.accepted_jobs == 0
+    with pytest.raises(LifecycleError, match="qualified provider controller"):
+        submit_batch("ordinary", store=catalog.root, use_frozen_snapshot=True)
+    with pytest.raises(LifecycleError, match="qualified provider controller"):
+        submit_batch("ordinary", store=catalog.root, mock=BatchMockOptions())
     assert service.events() == []
     if lose_create:
         service.set("lose_create_ack", True)
