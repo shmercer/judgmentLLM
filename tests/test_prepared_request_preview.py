@@ -1440,7 +1440,10 @@ def test_installed_prepared_preview_bounds_selection_before_body_reads(
     read = ArtifactStore.read
 
     def reject_body_read(
-        store: ArtifactStore, identity: ArtifactIdentity, *, max_bytes: int | None = None
+        store: ArtifactStore,
+        identity: ArtifactIdentity,
+        *,
+        max_bytes: int | None = None,
     ) -> bytes:
         assert identity.sha256 not in selected_digests
         return read(store, identity, max_bytes=max_bytes)

@@ -229,20 +229,25 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         assert named.row_count == 3
     if not comparative:
         audit = export_batch_provenance("ordinary", store=catalog.root)
-        pinned = {
-            "store": catalog.root,
-            "bundle_id": audit.manifest.bundle_id,
-            "source_manifest_sha256": audit.manifest.cut.source_manifest_sha256,
-            "audit_manifest_sha256": bytes_digest(canonical_bytes(audit.manifest)),
-        }
+        audit_sha256 = bytes_digest(canonical_bytes(audit.manifest))
         output = root / "verified-schedule"
         output.mkdir()
         projected = export_batch_rubric_schedule(
-            "ordinary", destination=output, **pinned
+            "ordinary",
+            store=catalog.root,
+            destination=output,
+            bundle_id=audit.manifest.bundle_id,
+            source_manifest_sha256=audit.manifest.cut.source_manifest_sha256,
+            audit_manifest_sha256=audit_sha256,
         )
         assert projected.row_count == 3
         outcomes = export_batch_terminal_outcomes(
-            "ordinary", destination=output, **pinned
+            "ordinary",
+            store=catalog.root,
+            destination=output,
+            bundle_id=audit.manifest.bundle_id,
+            source_manifest_sha256=audit.manifest.cut.source_manifest_sha256,
+            audit_manifest_sha256=audit_sha256,
         )
         assert outcomes.row_count == expire
     if expire:
