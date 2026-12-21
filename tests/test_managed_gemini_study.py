@@ -8,7 +8,7 @@ import pytest
 from test_managed_decisions_cut import private_directory as private_directory
 
 from judgmentllm.batch_job_plan import BatchJobSizeV1
-from judgmentllm.batch_models import BatchControlOptionsV1
+from judgmentllm.batch_models import BatchControlOptionsV1, GeminiStudyOriginalJobV1
 from judgmentllm.execution.batch_exports import BatchAuditReportV5
 from judgmentllm.lifecycle import export_run_provenance, export_run_results
 from judgmentllm.lifecycle_models import LifecycleError
@@ -22,6 +22,7 @@ from judgmentllm.native_batch import (
     submit_batch,
 )
 from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_capacity import inspect_authority_storage
 from judgmentllm.persistence.authority_repository import (
     AuthorityRepository,
     authority_repository,
@@ -289,3 +290,30 @@ def test_managed_gemini_inspects_terminal_failure_without_dispatch_authority(
                 request_uids=(candidate.request_uid,),
             )
         assert [service.calls(slot) for slot in range(2)] == calls
+
+
+@pytest.mark.parametrize("terminal", ["FAILED", "CANCELLED", "EXPIRED"])
+def test_managed_gemini_terminal_no_file_releases_only_unused_capacity(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, terminal: str
+) -> None:
+    service, catalog, kwargs = _case(private_directory, monkeypatch, False)
+    service.set("study_terminal_state", f"BATCH_STATE_{terminal}", 0)
+    with installed(service, developer_wire=True, configured=True):
+        submitted = submit_batch("001", **kwargs)
+        assert submitted.batch.accepted_jobs == 1
+        assert inspect_authority_storage(catalog).reserved_bytes > 0
+        for control in (resume_batch, collect_batch, resume_batch):
+            current = control("001", **kwargs)
+            assert current.outcome == "error"
+            assert current.batch.accepted_jobs == 1
+            assert current.original_jobs is not None
+            first_job = current.original_jobs[0]
+            assert isinstance(first_job, GeminiStudyOriginalJobV1)
+            assert first_job.state == (
+                "cancelled" if terminal == "CANCELLED" else "failed"
+            )
+            assert inspect_authority_storage(catalog).reserved_bytes == 0
+        calls = service.calls(0)
+        assert calls.count("create") == calls.count("job") == 1
+        assert "file" not in calls and "results" not in calls
+        assert not service.calls(1)

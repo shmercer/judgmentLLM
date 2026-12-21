@@ -21,6 +21,7 @@ from judgmentllm.execution._managed_gemini_results import (
     collect_gemini_study_file,
     fail_gemini_source,
     poll_gemini_job,
+    settle_gemini_terminal_job,
 )
 from judgmentllm.execution.gemini_batch import FAILURE
 from judgmentllm.execution.native_batch import (
@@ -199,6 +200,7 @@ async def run_managed_gemini(
                                 )
                                 status = await poll_gemini_job(ops, receipt)
                     if status.state in ("failed", "cancelled"):
+                        settle_gemini_terminal_job(ops, receipt, status)
                         return False, True
                     if status.state == "running" or action == "poll":
                         return True, False

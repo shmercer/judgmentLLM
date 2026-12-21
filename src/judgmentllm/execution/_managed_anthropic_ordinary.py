@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Callable, Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
@@ -117,6 +117,7 @@ async def run_managed_anthropic_ordinary(
     spec: RunSpecification | None,
     fault: Fault | None,
     retry_command: RetryCommand | None = None,
+    executor: ManagedExecutor | None = None,
 ) -> BatchOperationReceiptV1 | None:
     if action not in ("submit", "poll", "collect", "resume", "wait", "retry") or (
         (retry_command is not None) != (action == "retry")
@@ -126,7 +127,11 @@ async def run_managed_anthropic_ordinary(
             "Managed Anthropic remote Batch control is unavailable",
         )
     with (
-        managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as owner,
+        (
+            managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id)
+            if executor is None
+            else nullcontext(executor)
+        ) as owner,
         ExitStack() as cleanup,
     ):
         with owner.repository(read_only=True) as repository:

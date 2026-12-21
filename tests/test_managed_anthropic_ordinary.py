@@ -26,6 +26,7 @@ from judgmentllm.native_batch import (
 )
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_repository import authority_repository
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case
 
@@ -138,6 +139,19 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
         gathered = collect_batch("ordinary", store=catalog.root)
         assert gathered.run_status == ("partial" if expire else "completed")
         audit = export_batch_provenance("ordinary", store=catalog.root)
+        if jobs == 2:
+            original_pass = collect_batch(
+                "ordinary", store=catalog.root, original_only=True
+            )
+            assert original_pass.original_audit is not None
+            named = export_batch_provenance(
+                "ordinary",
+                store=catalog.root,
+                bundle_id=original_pass.original_audit.bundle_id,
+            )
+            assert original_pass.original_audit.audit_manifest_sha256 == bytes_digest(
+                canonical_bytes(named.manifest)
+            )
         inspected = inspect_anthropic_batch_retry(
             "ordinary", store=catalog.root, bundle_id=audit.manifest.bundle_id
         )
@@ -187,6 +201,11 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
                 expected_create_proof_sha256=inspected.create_proof_sha256,
             )
             assert accepted_retry.retried_requests == 1
+            if jobs == 2:
+                events = ledger.events()
+                with pytest.raises(LifecycleError, match="a retry is registered"):
+                    collect_batch("ordinary", store=catalog.root, original_only=True)
+                assert ledger.events() == events
             repeated = retry_anthropic_batch(
                 "ordinary",
                 store=catalog.root,

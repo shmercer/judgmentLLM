@@ -204,8 +204,23 @@ def settle_managed_decisions(
                 "validation", "Configuration differs from the original run"
             )
         manifest.verify_bound_start_identity(repository.root, run.created_at)
+        outstanding_mock = type(manifest) is ExecutableRunManifestV8 and (
+            repository.connection.execute(_MOCK_OUTSTANDING, (run_id, -1, 1)).fetchone()
+            is not None
+        )
         if run.state == "cancelled":
-            return
+            if not outstanding_mock:
+                return None
+            if (
+                manifest.bound_start_identity_sha256 is not None
+                and not manifest.public_bound_rubric_start
+                and preparation_seal is None
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Use runs start with the original preparation seal",
+                )
+            return manifest, run
         summary = repository.summary(run_id)
         pending = repository.connection.execute(
             "SELECT 1 FROM attempts WHERE run_id=? AND state IN "
@@ -225,12 +240,6 @@ def settle_managed_decisions(
             or summary.unresolved_submissions
             or summary.tasks != manifest.logical_task_count
         ):
-            outstanding_mock = type(manifest) is ExecutableRunManifestV8 and (
-                repository.connection.execute(
-                    _MOCK_OUTSTANDING, (run_id, -1, 1)
-                ).fetchone()
-                is not None
-            )
             if (
                 outstanding_mock
                 or repository.connection.execute(_UNTOUCHED, (run_id, -1, 1)).fetchone()
@@ -300,7 +309,8 @@ async def execute_managed_decisions(
                 raise IntegrityError(
                     "Managed Decisions run seal changed before scheduling."
                 )
-            if run.state == "cancelled":
+            cancelled = run.state == "cancelled"
+            if cancelled and not isinstance(adapter, MockDecisionsAdapter):
                 return
             prepared = opened.enter_context(
                 _reopen_prepared_run(
@@ -370,7 +380,7 @@ async def execute_managed_decisions(
                     prior_debits=prior_debits,
                 )
             with repository.execution_transaction(run_id, executor.owner.token):
-                if run.state != "running":
+                if not cancelled and run.state != "running":
                     repository.transition("run", run_id, run_id, "running")
 
         async def forward(work: ExecutionWork) -> None:
@@ -488,6 +498,8 @@ async def execute_managed_decisions(
                     )
 
             await process_pages(_MOCK_OUTSTANDING, reconcile)
+        if cancelled:
+            return
         await process_pages(_UNTOUCHED, forward)
 
         with executor.repository() as repository:

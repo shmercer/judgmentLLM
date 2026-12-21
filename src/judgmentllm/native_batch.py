@@ -29,6 +29,7 @@ from judgmentllm.batch_models import (
     BatchMockOptions,
     BatchOccurrenceCrosswalkV1,
     BatchOperationReceiptV1,
+    BatchOriginalAuditV1,
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
@@ -1268,10 +1269,12 @@ async def _control_managed_batch(
     other_scope: bool,
     limits: BatchSubmitLimitsV1 | None,
     fault: Fault | None,
+    original_only: bool,
 ) -> BatchRunStatusV1:
     if (
         other_scope
         or (seal is not None and (limits is not None or action == "wait"))
+        or (original_only and (seal is not None or limits is not None))
         or action not in ("submit", "poll", "collect", "resume", "wait")
     ):
         raise LifecycleError(
@@ -1285,7 +1288,32 @@ async def _control_managed_batch(
         run_managed_openai_study,
     )
 
-    with _errors(identifier, root):
+    with _errors(identifier, root), ExitStack() as ownership:
+        original_owner = None
+        if original_only:
+            from judgmentllm.execution.anthropic_batch_retry import read_plan
+            from judgmentllm.persistence.authority import ManagedCatalog
+            from judgmentllm.persistence.authority_execution import managed_executor
+
+            original_owner = ownership.enter_context(
+                managed_executor(ManagedCatalog(root, wait_for_scope=True), identifier)
+            )
+            with original_owner.repository(read_only=True) as repository:
+                manifest = _load_manifest(repository, identifier, unsealed=False)
+                if (
+                    not isinstance(manifest, ExecutableRunManifestV14)
+                    or manifest.ordinary_partition is None
+                    or manifest.cache_policy_version == 3
+                ):
+                    raise LifecycleError(
+                        "unsupported_capability",
+                        "Original-only mode requires an Anthropic original wave run",
+                    )
+                if read_plan(repository, identifier) is not None:
+                    raise LifecycleError(
+                        "validation",
+                        "Original-only Anthropic Batch operation refused: a retry is registered",
+                    )
         interrupted = False
         receipt = None
         try:
@@ -1304,6 +1332,7 @@ async def _control_managed_batch(
                         budget,
                         spec=spec,
                         fault=fault,
+                        executor=original_owner,
                     )
                 else:
                     receipt = await run_managed_openai_ordinary(
@@ -1350,8 +1379,44 @@ async def _control_managed_batch(
             or action in ("collect", "resume", "wait")
             and status.batch.recovery_required
         ):
-            return status.model_copy(update={"outcome": "partial"})
+            status = status.model_copy(update={"outcome": "partial"})
+        if original_only:
+            return _managed_original_anthropic_audit(identifier, root, budget, status)
         return status
+
+
+def _managed_original_anthropic_audit(
+    identifier: str, root: Path, budget: InvocationBudget, status: BatchRunStatusV1
+) -> BatchRunStatusV1:
+    """Publish the exact original projection before releasing the run executor."""
+    from judgmentllm.execution.managed_batch_exports import export_managed_batch_audit
+
+    scheduled = budget.scheduled
+    if scheduled is not None and _batch_wait_pending(status, scheduled):
+        next_poll = asyncio.get_running_loop().time()
+        if not scheduled.local_progress:
+            next_poll += max(
+                _MIN_COLLECT_PASS_INTERVAL, budget.options.poll_interval_seconds
+            )
+        if next_poll < scheduled.deadline:
+            scheduled.original_next_poll_at = next_poll
+            return status
+    if not status.batch.accepted_jobs or status.outcome == "error":
+        return status
+    audit = export_managed_batch_audit(identifier, root, bundle_id=None)
+    if (
+        not isinstance(audit, BatchAuditReportV3)
+        or audit.manifest.cut.source_manifest_sha256 != status.source_manifest_sha256
+    ):
+        raise IntegrityError("Original-only Batch audit differs from the owned pass")
+    return status.model_copy(
+        update={
+            "original_audit": BatchOriginalAuditV1(
+                bundle_id=audit.manifest.bundle_id,
+                audit_manifest_sha256=bytes_digest(canonical_bytes(audit.manifest)),
+            )
+        }
+    )
 
 
 async def _control_managed_gemini_batch(
@@ -1648,9 +1713,9 @@ async def _control(
                 keyring=openai_keyring_seal is not None,
                 fault=_fault,
                 limits=submit_limits,
+                original_only=original_only,
                 other_scope=bool(
-                    original_only
-                    or publish_settled_cut
+                    publish_settled_cut
                     or gemini_retry_download
                     or use_frozen_snapshot
                     or any(

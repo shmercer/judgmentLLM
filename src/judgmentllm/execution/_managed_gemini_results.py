@@ -576,3 +576,59 @@ def fail_gemini_source(ops: ManagedGeminiOperations, job: str) -> None:
         FAILURE + job,
         GeminiBatchFailureV1(submission_id=job, code="source_integrity"),
     )
+
+
+def settle_gemini_terminal_job(
+    ops: ManagedGeminiOperations,
+    receipt: GeminiBatchCreateReceiptV1,
+    status: GeminiBatchJobV1,
+) -> None:
+    """Release unused headroom for a verified terminal job with no result File."""
+    owner = ops.owner
+    run, job = owner.run_id, receipt.instance_id
+    if (
+        status.state not in ("failed", "cancelled")
+        or status.output_file is not None
+        or (
+            status.submission_id,
+            status.remote_id,
+            status.model,
+            status.input_file,
+            status.member_count,
+        )
+        != (
+            job,
+            receipt.remote_id,
+            receipt.model,
+            receipt.input.file,
+            receipt.member_count,
+        )
+    ):
+        raise IntegrityError(
+            "Managed Gemini terminal disposition differs from its accepted job"
+        )
+    with owner.repository() as repository:
+        if (
+            latest(
+                repository,
+                run,
+                "status",
+                job,
+                GeminiStudyBatchJobV1,
+                require_retained=True,
+            )
+            != status
+        ):
+            raise IntegrityError(
+                "Managed Gemini terminal disposition lacks its original status"
+            )
+        repository.record_reserved_fact(
+            ReservedEvidence(
+                run,
+                job,
+                semantic_digest("managed-gemini-terminal-no-source-v1", status),
+                64 * 1024,
+            ),
+            owner.owner.token,
+            lambda: repository.release_operation_capacity(run, job),
+        )

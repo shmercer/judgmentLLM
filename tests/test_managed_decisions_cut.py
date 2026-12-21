@@ -39,6 +39,7 @@ from judgmentllm.lifecycle import (
     list_runs,
     publish_decisions_results,
     read_decisions_results,
+    resume_run,
 )
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -495,11 +496,11 @@ def test_managed_nonacceptance_requires_original_reconciliation(
     private_directory: Path,
 ) -> None:
     spec = native_spec(private_directory / "inputs")
-    ledger = private_directory / "mock-service.sqlite3"
-    scenario = DecisionsScenarioV1(transport="not_submitted")
-    adapter = MockDecisionsAdapter(ledger, scenario=scenario)
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
+    ledger = catalog.root / "mock-service.sqlite3"
+    scenario = DecisionsScenarioV1(transport="not_submitted")
+    adapter = MockDecisionsAdapter(ledger, scenario=scenario)
     run_id = "not-accepted"
     with prepare_managed_decisions_run(
         spec, store=catalog.root, run_id=run_id, context=adapter.transport_context
@@ -556,24 +557,19 @@ def test_managed_nonacceptance_requires_original_reconciliation(
     cancelled = cancel_run(run_id, store=catalog.root)
     assert cancelled.run_status == "cancelled" and cancelled.unresolved_submissions == 1
     assert cancel_run(run_id, store=catalog.root).run_status == "cancelled"
-    recovered = MockDecisionsAdapter(ledger, scenario=scenario)
-    with managed_executor(
-        catalog, run_id, recovery_operation=work.submission_id
-    ) as owner:
-        assert (
-            asyncio.run(recover_managed_decisions_response(owner, recovered, work))
-            is None
+    recovered = resume_run(run_id, store=catalog.root)
+    assert recovered.run_status == "cancelled"
+    assert recovered.unresolved_submissions == 0
+    repeated = resume_run(run_id, store=catalog.root)
+    assert repeated.run_status == "cancelled" and repeated.unresolved_submissions == 0
+    assert repeated.decisions_progress == recovered.decisions_progress
+    with authority_repository(catalog, read_only=True) as repository:
+        assert repository.get_attempt(run_id, work.attempt_id).state == "not_submitted"
+        name = semantic_digest(
+            "managed-decisions-nonacceptance-v1", submission.submission_id
         )
-        with owner.repository(read_only=True) as repository:
-            assert (
-                repository.get_attempt(run_id, work.attempt_id).state == "not_submitted"
-            )
-            name = semantic_digest(
-                "managed-decisions-nonacceptance-v1", submission.submission_id
-            )
-            proof = repository.receipt_store(run_id).read_reference(
-                f"decisions-nonacceptance/{name}.json", max_bytes=4096
-            )
-            assert b'"outcome":"not_submitted"' in proof
-    assert get_run(run_id, store=catalog.root).unresolved_submissions == 0
-    assert adapter.forward_entries == 1 and recovered.forward_entries == 0
+        proof = repository.receipt_store(run_id).read_reference(
+            f"decisions-nonacceptance/{name}.json", max_bytes=4096
+        )
+        assert b'"outcome":"not_submitted"' in proof
+    assert adapter.forward_entries == 1
