@@ -111,6 +111,7 @@ from judgmentllm.output_commitments import resolve_schema_selection
 from judgmentllm.persistence._authority_io import AuthorityVolumeError
 from judgmentllm.persistence.authority import (
     AuthorityBackpressure,
+    AuthorityNotReady,
     ManagedCatalog,
     directory_uses_authority,
 )
@@ -2104,6 +2105,17 @@ def get_managed_storage(*, store: Path) -> AuthorityStorageReport:
     """Inspect storage use and outstanding reserves in the original managed store."""
     with _errors(store=store):
         return inspect_authority_storage(ManagedCatalog(store))
+
+
+def initialize_managed_store(*, store: Path) -> AuthorityStorageReport:
+    """Initialize a new local store without opening historical execution authority."""
+    with _errors(store=store):
+        catalog = ManagedCatalog(store)
+        try:
+            catalog.bootstrap()
+        except AuthorityNotReady as error:
+            raise LifecycleError("validation", str(error)) from None
+        return inspect_authority_storage(catalog)
 
 
 def backup_managed_store(*, store: Path, destination: Path) -> AuthorityBackupReport:

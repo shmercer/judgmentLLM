@@ -1993,11 +1993,11 @@ async def invoke_managed_batch_operation(
         isinstance(adapter, MockBatchAdapter)
         or isinstance(adapter, OpenAIBatchAdapter)
         and dispatch is not None
-        and dispatch.action in ("submit", "advance")
+        and dispatch.action in ("submit", "advance", "retry")
         and intent.kind in ("upload", "create")
         or isinstance(adapter, AnthropicBatchAdapter)
         and dispatch is not None
-        and dispatch.action in ("submit", "advance")
+        and dispatch.action in ("submit", "advance", "retry")
         and intent.kind == "create"
         and isinstance(payload, BatchCreateBody)
     ):
@@ -2077,6 +2077,15 @@ def commit_managed_operation_receipt(
             )
         members = 0
         if intent.kind == "create" and receipt.outcome == "accepted":
+            existing = repository.connection.execute(
+                "SELECT 1 FROM submissions WHERE run_id=? AND remote_id=? "
+                "AND certainty='accepted' AND submission_id<>? LIMIT 1",
+                (run_id, receipt.remote_id, intent.instance_id),
+            ).fetchone()
+            if existing is not None:
+                raise IntegrityError(
+                    "Managed Batch job belongs to another accepted submission."
+                )
             (members,) = repository.connection.execute(
                 "SELECT count(*) FROM batch_prepared_members WHERE run_id=? AND shard_id=?",
                 (run_id, intent.shard_id),

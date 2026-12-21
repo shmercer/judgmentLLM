@@ -8,10 +8,12 @@ from typing import Literal
 import pytest
 from openai_batch_fixture import specification
 from test_managed_decisions_cut import private_directory as private_directory
+from typer.testing import CliRunner
 
 from judgmentllm.anthropic_batch_transport import batch_context as anthropic_context
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import BatchControlOptionsV1, BatchOperationIntentV1
+from judgmentllm.cli import app
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution.native_batch import (
     InvocationBudget,
@@ -41,6 +43,21 @@ from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from scripts.anthropic_batch_fixture import write_case
 from scripts.gemini_batch_fixture import write_case as gemini_case
+
+
+def test_public_managed_store_initialization_requires_an_empty_directory(
+    private_directory: Path,
+) -> None:
+    root = private_directory / "active"
+    runner = CliRunner()
+    initialized = runner.invoke(app, ["runs", "init", "--store", str(root), "--json"])
+    assert initialized.exit_code == 0, initialized.output
+    data = json.loads(initialized.output)["data"]
+    assert data["database_bytes"] > 0 and data["reserved_bytes"] == 0
+    repeated = runner.invoke(app, ["runs", "init", "--store", str(root), "--json"])
+    assert repeated.exit_code != 0
+    assert "empty local directory" in json.loads(repeated.output)["error"]["message"]
+    assert list(root.glob("authority*"))
 
 
 @pytest.mark.parametrize("capture", ["full", "minimal"])

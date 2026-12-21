@@ -41,6 +41,7 @@ from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.openai_batch_transport import row_framing
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -74,9 +75,12 @@ from judgmentllm.preparation.freezing import FileGenerationWitnesses
 
 if TYPE_CHECKING:
     from judgmentllm.config import RunSpecification
+    from judgmentllm.execution.native_batch import InvocationBudget
     from judgmentllm.execution.openai_batch import OpenAIBatchSession
     from judgmentllm.persistence.repository import Repository
     from judgmentllm.preparation.manifest import ExecutableRunManifestV13
+    from judgmentllm.preparation.session import PreparedRun
+    from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 
 # pyright: reportPrivateUsage=false
 
@@ -602,8 +606,42 @@ def _verify_job_size(
         raise IntegrityError("OpenAI Batch retry exceeds the saved job limits")
 
 
+@dataclass(frozen=True)
+class ManagedRetryPreparation:
+    repository: AuthorityRepository
+    run_id: str
+    token: str
+    manifest: ExecutableRunManifestV13
+    prepared: PreparedRun
+    adapter: OpenAIBatchAdapter
+    budget: InvocationBudget
+    checkpoint: Callable[[str, str], None]
+
+
+if TYPE_CHECKING:
+    RetryPreparationSession = OpenAIBatchSession | ManagedRetryPreparation
+
+
+def prepare_managed_retry(
+    session: ManagedRetryPreparation,
+    command: OpenAIBatchRetryCommand,
+    selection: OpenAIBatchRetrySelection,
+    candidates: tuple[OpenAIBatchRetryRequest, ...],
+    prior: RetryAuthorizationPlan | None,
+) -> RetryAuthorizationPlan:
+    plan = prior
+    if plan is None:
+        partition = session.manifest.ordinary_partition
+        if partition is None or partition.envelope_version < 3:
+            return _prepare(session, command, selection, candidates)
+        plan = _begin_registration(session, command, selection, candidates)
+    if isinstance(plan, RegisteredRetryPreparation) and not plan.complete:
+        return _continue_registration(session, plan)
+    return plan
+
+
 def _original_member(
-    session: OpenAIBatchSession, candidate: OpenAIBatchRetryRequest
+    session: RetryPreparationSession, candidate: OpenAIBatchRetryRequest
 ) -> BatchMemberV1:
     repository, run_id = session.repository, session.run_id
     indexed = repository.connection.execute(
@@ -635,7 +673,7 @@ def _original_member(
 
 
 def _partition_retry_inputs(
-    session: OpenAIBatchSession,
+    session: RetryPreparationSession,
     candidates: tuple[OpenAIBatchRetryRequest, ...],
 ) -> Iterator[list[tuple[OpenAIBatchRetryRequest, BatchMemberV1]]]:
     """Use sealed row lengths to pack contiguous jobs before rebuilding bodies."""
@@ -677,7 +715,7 @@ def _partition_retry_inputs(
 
 
 def _retry_rows(
-    session: OpenAIBatchSession,
+    session: RetryPreparationSession,
     command: OpenAIBatchRetryCommand,
     originals: list[tuple[OpenAIBatchRetryRequest, BatchMemberV1]],
     shard_id: str,
@@ -738,7 +776,7 @@ def _retry_rows(
 
 
 def _prepare_job(
-    session: OpenAIBatchSession,
+    session: RetryPreparationSession,
     command: OpenAIBatchRetryCommand,
     selection: OpenAIBatchRetrySelection,
     eligible_requests: int,
@@ -753,15 +791,31 @@ def _prepare_job(
     members: list[tuple[AttemptRecord, BatchMemberV1, tuple[str, ...]]] = []
     rows = _retry_rows(session, command, originals, shard_id, position, members)
     context = session.manifest.batch_context
-    body, media = frame_shard(context, rows)
-    _verify_job_size(
-        session.manifest, len(body), tuple(original for _, original in originals)
-    )
-    source = (
-        prepared.store.put(body, media)
-        if session.manifest.capture == "full"
-        else prepared.store.hash_only(bytes_digest(body), len(body), media)
-    )
+    if isinstance(session, ManagedRetryPreparation):
+        size = sum(original.row_bytes for _, original in originals)
+        _verify_job_size(
+            session.manifest, size, tuple(original for _, original in originals)
+        )
+        media = "application/x-ndjson"
+        if session.manifest.capture == "full":
+            source = session.repository.stage_batch_retry_content(
+                run_id, rows, media, size, owner_token=session.token
+            )
+        else:
+            digest = sha256()
+            for row in rows:
+                digest.update(row)
+            source = ArtifactStore.hash_only(digest.hexdigest(), size, media)
+    else:
+        body, media = frame_shard(context, rows)
+        _verify_job_size(
+            session.manifest, len(body), tuple(original for _, original in originals)
+        )
+        source = (
+            prepared.store.put(body, media)
+            if session.manifest.capture == "full"
+            else prepared.store.hash_only(bytes_digest(body), len(body), media)
+        )
     shard = OpenAIBatchShardV1(
         run_id=run_id,
         shard_id=shard_id,
@@ -788,7 +842,7 @@ def _prepare_job(
 
 
 def _prepare(
-    session: OpenAIBatchSession,
+    session: RetryPreparationSession,
     command: OpenAIBatchRetryCommand,
     selection: OpenAIBatchRetrySelection,
     candidates: tuple[OpenAIBatchRetryRequest, ...],
@@ -874,7 +928,7 @@ def _prepare(
 
 
 def _project_prepared_job(
-    session: OpenAIBatchSession,
+    session: RetryPreparationSession,
     job: RetryPlan,
     shard_artifact: ArtifactIdentity,
     members: list[
@@ -890,7 +944,9 @@ def _project_prepared_job(
 
 
 def _project_retry_shard(
-    session: OpenAIBatchSession, shard: OpenAIBatchShardV1, artifact: ArtifactIdentity
+    session: RetryPreparationSession,
+    shard: OpenAIBatchShardV1,
+    artifact: ArtifactIdentity,
 ) -> None:
     repository, run_id = session.repository, session.run_id
     shard_id = shard.shard_id
@@ -914,7 +970,7 @@ def _project_retry_shard(
 
 
 def _project_retry_member(
-    session: OpenAIBatchSession, member: BatchMemberV1, digest: str, offset: int
+    session: RetryPreparationSession, member: BatchMemberV1, digest: str, offset: int
 ) -> None:
     repository, run_id = session.repository, session.run_id
     repository.connection.execute(
@@ -956,7 +1012,7 @@ def _candidate_pages(
 
 
 def _begin_registration(
-    session: OpenAIBatchSession,
+    session: RetryPreparationSession,
     command: OpenAIBatchRetryCommand,
     selection: OpenAIBatchRetrySelection,
     candidates: tuple[OpenAIBatchRetryRequest, ...],
@@ -1043,7 +1099,7 @@ def _begin_registration(
 
 
 def _stage_retry_page(
-    session: OpenAIBatchSession,
+    session: RetryPreparationSession,
     registered: RegisteredRetryPreparation,
     page: RetrySelectionPage,
     shard_id: str,
@@ -1121,21 +1177,30 @@ def _stage_retry_page(
 
 
 def _staged_retry_payload(
-    session: OpenAIBatchSession, members: list[BatchMemberV1], store: ArtifactStore
+    session: RetryPreparationSession,
+    members: list[BatchMemberV1],
+    store: ArtifactStore | None,
 ) -> Iterator[bytes]:
     for member in members:
         session.budget.remaining()
         prefix, suffix = row_framing(
             member.member_key, session.manifest.batch_context.endpoint
         )
-        path = store.verify(member.payload)
-        if path is None:
-            raise IntegrityError("OpenAI Batch retry input was not retained")
+        if isinstance(session, ManagedRetryPreparation):
+            media = session.repository.open_retained_artifact(
+                session.run_id, member.payload, max_bytes=member.payload.byte_length
+            )
+        else:
+            assert store is not None
+            path = store.verify(member.payload)
+            if path is None:
+                raise IntegrityError("OpenAI Batch retry input was not retained")
+            media = open_regular_file(path, max_bytes=member.payload.byte_length)
         digest = sha256(prefix)
         wire_digest = sha256()
-        yield prefix
         length = len(prefix) + len(suffix)
-        with open_regular_file(path, max_bytes=member.payload.byte_length) as stream:
+        with media as stream:
+            yield prefix
             while chunk := stream.read(65_536):
                 session.budget.remaining()
                 digest.update(chunk)
@@ -1155,7 +1220,7 @@ def _staged_retry_payload(
 
 
 def _continue_registration(
-    session: OpenAIBatchSession, registered: RegisteredRetryPreparation
+    session: RetryPreparationSession, registered: RegisteredRetryPreparation
 ) -> RegisteredRetryPreparation:
     repository, run_id = session.repository, session.run_id
     preparation = registered.preparation
@@ -1164,7 +1229,11 @@ def _continue_registration(
     position = preparation.first_position + sum(
         selection.count for selection in preparation.selections[:first]
     )
-    store = ArtifactStore(session.store.root, create=False, bounded_reads=True)
+    store = (
+        None
+        if isinstance(session, ManagedRetryPreparation)
+        else ArtifactStore(session.store.root, create=False, bounded_reads=True)
+    )
     for index in range(first, len(preparation.selections)):
         selection = preparation.selections[index]
         shard_id = _retry_shard_id(run_id, preparation.retry_id, index)
@@ -1178,11 +1247,16 @@ def _continue_registration(
             members.extend(staged.members)
         size = sum(member.row_bytes for member in members)
         _verify_job_size(session.manifest, size, tuple(members))
-        source = store.put_stream(
-            _staged_retry_payload(session, members, store),
-            "application/x-ndjson",
-            expected_length=size,
-        )
+        pieces = _staged_retry_payload(session, members, store)
+        if isinstance(session, ManagedRetryPreparation):
+            source = session.repository.stage_batch_retry_content(
+                run_id, pieces, "application/x-ndjson", size, owner_token=session.token
+            )
+        else:
+            assert store is not None
+            source = store.put_stream(
+                pieces, "application/x-ndjson", expected_length=size
+            )
         shard = OpenAIBatchShardV1(
             run_id=run_id,
             shard_id=shard_id,

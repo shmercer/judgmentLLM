@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from openai_batch_fixture import Service, install, specification
 from test_managed_decisions_cut import private_directory as private_directory
+from test_openai_batch_retry_selection import error_row
 from test_openai_comparative_batch_cli import study_config
 
 from judgmentllm.batch_models import (
@@ -18,22 +19,30 @@ from judgmentllm.batch_models import (
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
+    export_batch_provenance,
+    inspect_openai_batch_retry,
     prepare_batch,
     resume_batch,
+    retry_openai_batch,
     submit_batch,
 )
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_repository import authority_repository
+from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.planning import stable_id
 
 
 @pytest.mark.parametrize(
-    "comparative,capture,lose_create",
+    "comparative,capture,lose_create,expire",
     [
-        (False, "minimal", False),
-        (True, "minimal", False),
-        (False, "full", False),
-        (True, "full", False),
-        pytest.param(False, "minimal", True, id="unknown-create"),
+        (False, "minimal", False, 0),
+        (True, "minimal", False, 0),
+        (False, "full", False, 0),
+        (True, "full", False, 0),
+        pytest.param(False, "minimal", True, 0, id="unknown-create"),
+        pytest.param(True, "minimal", False, 1, id="comparative-expired-retry"),
+        pytest.param(False, "full", False, 1, id="wave-expired-retry"),
+        pytest.param(False, "full", False, 3, id="two-expired-retry-waves"),
     ],
 )
 def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
@@ -42,6 +51,7 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
     comparative: bool,
     capture: str,
     lose_create: bool,
+    expire: int,
 ) -> None:
     root = private_directory
     catalog = ManagedCatalog(root / "active")
@@ -148,8 +158,25 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         )
         assert service.events() == activity
         return
+    if expire:
+        service.set("initial_status", "expired")
     accepted = submit_batch("ordinary", store=catalog.root)
     assert accepted.batch.accepted_jobs == 1 and accepted.create_receipt is not None
+
+    def expire_members(ordinal: int, all_members: bool) -> None:
+        original = service.file(f"file-output_{ordinal}")[0].splitlines(keepends=True)
+        failed = original if all_members else original[-1:]
+        output = b"" if all_members else b"".join(original[:-1])
+        errors = b"".join(
+            error_row(json.loads(line)["custom_id"], "batch_expired") for line in failed
+        )
+        service.file(f"file-output_{ordinal}", body=output, declared=len(output))
+        service.file(f"file-error_{ordinal}", body=errors, declared=len(errors))
+
+    if expire:
+        expire_members(1, expire == 3)
+        if expire == 1:
+            service.set("initial_status", "completed")
     first = collect_batch(
         "ordinary", store=catalog.root, options=BatchControlOptionsV1(max_result_rows=1)
     )
@@ -164,31 +191,84 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
     assert second.batch.accepted_jobs == 1
     if jobs == 2:
         assert second.batch.missing_members == 1
-        advanced = collect_batch(
-            "ordinary",
-            store=catalog.root,
-            wait=True,
-            wait_seconds=5,
-            advance_waves=True,
-        )
+        if expire == 3:
+            advanced = submit_batch("ordinary", store=catalog.root)
+            expire_members(2, True)
+            service.set("initial_status", "completed")
+        else:
+            advanced = collect_batch(
+                "ordinary",
+                store=catalog.root,
+                wait=True,
+                wait_seconds=5,
+                advance_waves=True,
+            )
         assert advanced.batch.accepted_jobs == 2
     finished = collect_batch("ordinary", store=catalog.root)
-    assert finished.run_status == "completed" and finished.batch.missing_members == 0
+    assert finished.run_status == ("partial" if expire else "completed")
+    assert finished.batch.missing_members == 0
+    if expire:
+        report = export_batch_provenance("ordinary", store=catalog.root)
+        inspected = inspect_openai_batch_retry(
+            "ordinary", store=catalog.root, bundle_id=report.manifest.bundle_id
+        )
+        assert len(inspected.candidates) == expire, [
+            (x.reason, x.failure_category) for x in inspected.requests
+        ]
+        assert all(
+            candidate.failure_category == "batch_expired"
+            for candidate in inspected.candidates
+        )
+        with service.connect() as ledger:
+            for candidate in inspected.candidates:
+                retry_attempt = stable_id(
+                    "attempt", "ordinary", candidate.request_uid, 2
+                )
+                retry_key = semantic_digest(
+                    "batch-member-key-v1",
+                    ["ordinary", candidate.request_uid, retry_attempt],
+                )
+                ledger.execute(
+                    "INSERT INTO outputs VALUES (?,?)", (retry_key, json.dumps(answer))
+                )
+        selected = tuple(candidate.request_uid for candidate in inspected.candidates)
+        for _ in range(2):
+            retried = retry_openai_batch(
+                "ordinary",
+                store=catalog.root,
+                bundle_id=inspected.bundle_id,
+                retry_id="expired-only",
+                request_uids=selected,
+            )
+            assert retried.retried_requests == min(expire, 2)
+        if expire == 3:
+            resume_batch("ordinary", store=catalog.root)
+            assert service.events().count(("POST", "/v1/batches")) == jobs + 1
+            advanced_retry = retry_openai_batch(
+                "ordinary",
+                store=catalog.root,
+                bundle_id=inspected.bundle_id,
+                retry_id="expired-only",
+                request_uids=selected,
+                wait_seconds=5,
+            )
+            assert advanced_retry.retried_requests == 3
+        assert resume_batch("ordinary", store=catalog.root).run_status == "completed"
+
     collect_batch("ordinary", store=catalog.root)
     assert [event for event in service.events() if event[0] == "POST"] == [
         ("POST", "/v1/files"),
         ("POST", "/v1/batches"),
-    ] * jobs
+    ] * (jobs + (2 if expire == 3 else expire))
     with authority_repository(catalog, read_only=True) as repository:
         results = list(repository.iter_results("ordinary"))
-        assert len(results) == 3 and all(
-            result.status == "complete" for result in results
-        )
+        assert len(results) == 3 + expire
+        assert sum(result.status == "errored" for result in results) == expire
         assert (
             repository.connection.execute(
                 "SELECT COUNT(*) FROM batch_member_receipts"
             ).fetchone()[0]
-            == 3
+            == 3 + expire
         )
         assert (
             repository.connection.execute(

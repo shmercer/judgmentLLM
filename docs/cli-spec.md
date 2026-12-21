@@ -31,6 +31,7 @@ retains command `installed-identity`. Its `data` contains
 profile identifiers with the reviewed offline manifest.
 
 ```console
+judgmentllm runs init --store NEW_LOCAL_STORE --json
 judgmentllm results publish-decisions --run RUN --store STORE --snapshot --destination EXPORT --json
 judgmentllm results publish-decisions --run RUN --store STORE --cut-id CUT_ID --destination EXPORT --json
 judgmentllm results open-decisions --run RUN --destination EXPORT --handoff-sha256 SHA256 --json
@@ -39,6 +40,10 @@ judgmentllm runs storage --store STORE --json
 judgmentllm runs backup --store STORE --destination BACKUP --json
 judgmentllm runs verify-backup --destination BACKUP --receipt-sha256 SHA256 --json
 ```
+
+Use `runs init` once to activate a new empty directory on a qualified local
+volume. Use the same directory with the existing preparation, execution and
+recovery commands. An existing historical store keeps its original format.
 
 Use `--snapshot` to select a new cut in a managed store. If publication
 fails after the projection seal has been committed, the error supplies its `CUT_ID`.

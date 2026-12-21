@@ -21,6 +21,7 @@ from judgmentllm.execution._managed_openai_operations import (
     managed_openai_input,
     read_openai_original_receipt,
 )
+from judgmentllm.execution._managed_openai_retry import drive_managed_openai_retry
 from judgmentllm.execution._managed_openai_sources import (
     collect_openai_sources,
     poll_accepted_openai_job,
@@ -39,6 +40,7 @@ from judgmentllm.execution._openai_batch_admission import (
     has_study_approval,
     requires_study_approval,
 )
+from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryCommand
 from judgmentllm.execution.native_batch import Fault, InvocationBudget
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.openai_batch_transport import require_sdk
@@ -138,9 +140,12 @@ async def run_managed_openai_ordinary(
     spec: RunSpecification | None,
     limits: BatchSubmitLimitsV1 | None,
     fault: Fault | None,
+    retry_command: OpenAIBatchRetryCommand | None = None,
 ) -> BatchOperationReceiptV1 | None:
     """Run the ordinary scope with the explicit submit as the existing approval."""
-    if action not in ("submit", "poll", "collect", "resume", "wait"):
+    if action not in ("submit", "poll", "collect", "resume", "wait", "retry") or (
+        (retry_command is not None) != (action == "retry")
+    ):
         raise LifecycleError(
             "unsupported_capability",
             "Managed OpenAI remote Batch control is unavailable",
@@ -214,6 +219,7 @@ async def run_managed_openai_ordinary(
                     manifest,
                     limits=limits,
                     fault=fault,
+                    retry_command=retry_command,
                 )
             return await _drive_direct(
                 action,
@@ -224,6 +230,7 @@ async def run_managed_openai_ordinary(
                 manifest,
                 limits=limits,
                 fault=fault,
+                retry_command=retry_command,
             )
         finally:
             await budget.close_reader(adapter)
@@ -239,6 +246,7 @@ async def _drive_direct(
     *,
     limits: BatchSubmitLimitsV1 | None,
     fault: Fault | None,
+    retry_command: OpenAIBatchRetryCommand | None,
 ) -> BatchOperationReceiptV1 | None:
     run_id, seal = owner.run_id, prepared.manifest_sha256
     with owner.repository(read_only=True) as repository:
@@ -257,6 +265,11 @@ async def _drive_direct(
             bounded_reads=True,
         )
         if sender is None and (action != "submit" or stopped(repository, run_id)):
+            if retry_command is not None:
+                raise LifecycleError(
+                    "validation",
+                    "OpenAI Batch retry requires its original accepted create receipt",
+                )
             return None
         if (
             sender is None
@@ -275,6 +288,7 @@ async def _drive_direct(
         )
         if original is not None:
             require_registered_batch_approval(repository, original)
+    known = None
     if original is not None:
         known = await collect_original(
             "submit",
@@ -288,6 +302,11 @@ async def _drive_direct(
             intents,
         )
         if known is None or action == "submit":
+            if retry_command is not None:
+                raise LifecycleError(
+                    "validation",
+                    "OpenAI Batch retry requires its original accepted create receipt",
+                )
             return known
     budget.remaining()
     key = _resolve_credentials("openai")._api_key()
@@ -360,9 +379,24 @@ async def _drive_direct(
             fault=fault,
         )
 
-    return await collect_original(
-        action, owner, budget, adapter, prepared, manifest, shard, approval, intents
+    assert original is not None and known is not None
+    if action != "retry":
+        await collect_original(
+            action, owner, budget, adapter, prepared, manifest, shard, approval, intents
+        )
+    result = await drive_managed_openai_retry(
+        action,
+        owner,
+        budget,
+        adapter,
+        prepared,
+        manifest,
+        approval,
+        ((shard, known),),
+        retry_command,
+        fault,
     )
+    return result if retry_command is not None else known
 
 
 async def collect_original(

@@ -594,6 +594,25 @@ class AuthorityRepository(Repository):
             expected_length=artifact.byte_length,
         )
 
+    def stage_batch_retry_content(
+        self,
+        run_id: str,
+        pieces: Iterable[bytes],
+        media_type: str,
+        byte_length: int,
+        *,
+        owner_token: str,
+    ) -> ArtifactIdentity:
+        """Stage exact locally compiled bytes before committing a retry plan."""
+        self.require_owner(run_id, owner_token)
+        if self.connection.in_transaction:
+            raise IntegrityError(
+                "Batch retry content staging requires a bounded writer."
+            )
+        return ManagedContent(self._session).put_stream(
+            pieces, media_type, max_bytes=byte_length, expected_length=byte_length
+        )
+
     def bind_sealed_manifest(self, run_id: str, artifact: ArtifactIdentity) -> None:
         bind_reference(self.connection, run_id, "manifest.json", artifact)
 

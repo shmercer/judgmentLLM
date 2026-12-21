@@ -28,6 +28,7 @@ from judgmentllm.batch_models import (
     BatchDiagnosticV1,
     BatchMockOptions,
     BatchOccurrenceCrosswalkV1,
+    BatchOperationReceiptV1,
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
@@ -42,6 +43,7 @@ from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryS
 from judgmentllm.execution.anthropic_batch_retry import (
     AnthropicBatchRetrySelectionV1,
     AnthropicBatchRetryStatusV1,
+    RetryCommand,
 )
 from judgmentllm.execution.batch_crosswalk import (
     BatchCrosswalkFileV1,
@@ -89,7 +91,12 @@ from judgmentllm.lifecycle_models import BatchProgress, LifecycleError, RetrySel
 from judgmentllm.persistence.authority import directory_uses_authority
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import IntegrityError, NotFoundError
-from judgmentllm.persistence.native_batch import detail, record_stop, require_storage
+from judgmentllm.persistence.native_batch import (
+    detail,
+    latest,
+    record_stop,
+    require_storage,
+)
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.repository import (
     ReadOnlyRepository,
@@ -3054,8 +3061,18 @@ def _allows_anthropic_study_pass(
         return False
     try:
         with _errors():
-            identifier, root = resolve_run_for_inspection(run_id, store)
-            with ReadOnlyRepository(root) as repository:
+            selected = discover_store(store)
+            managed = directory_uses_authority(selected)
+            identifier, root = (
+                (str(run_id), selected)
+                if managed
+                else resolve_run_for_inspection(run_id, store)
+            )
+            with (
+                status_repository(root)
+                if managed
+                else ReadOnlyRepository(root) as repository
+            ):
                 manifest = _load_manifest(repository, identifier, unsealed=False)
     except LifecycleError as error:
         if error.category == "not_found":
@@ -3321,6 +3338,20 @@ async def _retry_anthropic_batch_pass(
     fault: Fault | None,
     scheduled: CollectWaitPass | None,
 ) -> AnthropicBatchRetryStatusV1:
+    selected = discover_store(store)
+    if directory_uses_authority(selected):
+        return await _retry_managed_anthropic_batch_pass(
+            str(run_id),
+            selected,
+            bundle_id,
+            retry_id,
+            request_uids,
+            expected_create_proof_sha256,
+            spec,
+            options,
+            fault,
+            scheduled,
+        )
     from judgmentllm.execution._anthropic_original_waves import control_original_waves
     from judgmentllm.execution.anthropic_batch import (
         control_ordinary_batch,
@@ -3328,8 +3359,6 @@ async def _retry_anthropic_batch_pass(
     )
     from judgmentllm.execution.anthropic_batch_retry import (
         command,
-        create_commitment,
-        read_plan,
     )
 
     identifier, root, scratch = _retry_scope(run_id, store, bundle_id)
@@ -3404,49 +3433,134 @@ async def _retry_anthropic_batch_pass(
         with ReadOnlyRepository(
             root, preserve_files=True, scratch_directory=scratch
         ) as repository:
-            plan = read_plan(repository, identifier)
-            if plan is None or plan.command != retry:
-                raise LifecycleError(
-                    "partial_completion",
-                    "Anthropic Batch retry ended before attempt registration",
-                )
-            # Result keys are indexed by task before attempt. Use the attempt's
-            # sealed task membership to avoid scanning the run for each attempt.
-            successes = repository.connection.execute(
-                "SELECT count(*) FROM attempts a WHERE a.run_id=? AND a.authorization_id=? "
-                "AND a.state='normalized' AND NOT EXISTS ("
-                "SELECT 1 FROM attempt_tasks t CROSS JOIN results r "
-                "ON r.run_id=t.run_id AND r.task_id=t.task_id AND r.attempt_id=t.attempt_id "
-                "WHERE t.run_id=a.run_id AND t.attempt_id=a.attempt_id AND r.status<>'complete')",
-                (identifier, retry_id),
-            ).fetchone()[0]
-            retried = repository.connection.execute(
-                "SELECT coalesce(sum(json_extract(p.record_json,'$.member_count')),0) "
-                "FROM batch_preparations p WHERE p.run_id=? AND p.ordinal>=? "
-                "AND EXISTS (SELECT 1 FROM submissions s WHERE s.run_id=p.run_id "
-                "AND s.batch_uid=p.shard_id AND s.certainty='accepted')",
-                (identifier, manifest.batch_shard_count),
-            ).fetchone()[0]
-        selected = len(plan.request_uids)
-        status = _anthropic_control_status(identifier, root, budget, result)
-        return AnthropicBatchRetryStatusV1.model_validate(
-            {
-                **status.model_dump(),
-                "retry_id": retry_id,
-                "bundle_id": bundle_id,
-                "audit_manifest_sha256": plan.audit_manifest_sha256,
-                "retry_shard_id": plan.shards[0].shard_id,
-                "retry_shard_ids": tuple(shard.shard_id for shard in plan.shards)
-                if len(plan.shards) > 1
-                else (),
-                "create_proof_sha256": create_commitment(plan.original),
-                "eligible_requests": plan.eligible_requests,
-                "selected_requests": selected,
-                "successful_requests": successes,
-                "remaining_failed_requests": selected - successes,
-                "retried_requests": retried,
-            }
+            return _anthropic_retry_report(
+                repository,
+                manifest,
+                retry,
+                _anthropic_control_status(identifier, root, budget, result),
+            )
+
+
+async def _retry_managed_anthropic_batch_pass(
+    run_id: str,
+    root: Path,
+    bundle_id: str,
+    retry_id: str,
+    request_uids: Sequence[str] | None,
+    expected_create_proof_sha256: str | None,
+    spec: RunSpecification | None,
+    options: BatchControlOptionsV1,
+    fault: Fault | None,
+    scheduled: CollectWaitPass | None,
+) -> AnthropicBatchRetryStatusV1:
+    from judgmentllm.execution._managed_anthropic_ordinary import (
+        run_managed_anthropic_ordinary,
+    )
+    from judgmentllm.execution.anthropic_batch_retry import command
+
+    with _errors(run_id, root):
+        _require_sha256(bundle_id, "Batch audit bundle ID")
+        retry = command(retry_id, bundle_id, request_uids, expected_create_proof_sha256)
+        with status_repository(root) as repository:
+            manifest = _load_manifest(repository, run_id, unsealed=False)
+        if not isinstance(manifest, ExecutableRunManifestV14):
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry requires an ordinary Anthropic Messages Batch",
+            )
+        if scheduled is not None and manifest.ordinary_partition is None:
+            raise LifecycleError(
+                "unsupported_capability",
+                "Retry wait requires ordinary Anthropic Messages Batch waves",
+            )
+        budget = InvocationBudget(options, waiting=scheduled is not None)
+        if scheduled is not None:
+            budget.schedule_pass(scheduled)
+        receipt = None
+        interrupted = False
+        try:
+            receipt = await run_managed_anthropic_ordinary(
+                "retry",
+                root,
+                run_id,
+                budget,
+                spec=spec,
+                fault=fault,
+                retry_command=retry,
+            )
+        except (BudgetExhausted, OSError, BatchEvidenceWithheld):
+            interrupted = True
+        status = _batch_status(run_id, root)
+        if receipt is not None:
+            status = status.model_copy(update={"create_receipt": receipt})
+        with status_repository(root) as repository:
+            response = _anthropic_retry_report(repository, manifest, retry, status)
+        pending = bool(
+            response.retried_requests < response.selected_requests
+            or response.batch.unresolved_operations
+            or scheduled is not None
+            and response.batch.recovery_required
         )
+        if scheduled is not None:
+            scheduled.pending |= pending
+            scheduled.local_progress |= budget.result_rows > 0
+            scheduled.interrupted |= interrupted
+        if (pending or interrupted) and response.outcome == "ok":
+            return response.model_copy(update={"outcome": "partial"})
+        return response
+
+
+def _anthropic_retry_report(
+    repository: Repository,
+    manifest: ExecutableRunManifestV14,
+    retry: RetryCommand,
+    status: BatchRunStatusV1,
+) -> AnthropicBatchRetryStatusV1:
+    from judgmentllm.execution.anthropic_batch_retry import create_commitment, read_plan
+
+    identifier, retry_id, bundle_id = manifest.run_id, retry.retry_id, retry.bundle_id
+    plan = read_plan(repository, identifier)
+    if plan is None or plan.command != retry:
+        raise LifecycleError(
+            "partial_completion",
+            "Anthropic Batch retry ended before attempt registration",
+        )
+    # Result keys are indexed by task before attempt. Use the attempt's
+    # sealed task membership to avoid scanning the run for each attempt.
+    successes = repository.connection.execute(
+        "SELECT count(*) FROM attempts a WHERE a.run_id=? AND a.authorization_id=? "
+        "AND a.state='normalized' AND NOT EXISTS ("
+        "SELECT 1 FROM attempt_tasks t CROSS JOIN results r "
+        "ON r.run_id=t.run_id AND r.task_id=t.task_id AND r.attempt_id=t.attempt_id "
+        "WHERE t.run_id=a.run_id AND t.attempt_id=a.attempt_id AND r.status<>'complete')",
+        (identifier, retry_id),
+    ).fetchone()[0]
+    retried = repository.connection.execute(
+        "SELECT coalesce(sum(json_extract(p.record_json,'$.member_count')),0) "
+        "FROM batch_preparations p WHERE p.run_id=? AND p.ordinal>=? "
+        "AND EXISTS (SELECT 1 FROM submissions s WHERE s.run_id=p.run_id "
+        "AND s.batch_uid=p.shard_id AND s.certainty='accepted')",
+        (identifier, manifest.batch_shard_count),
+    ).fetchone()[0]
+    selected = len(plan.request_uids)
+    return AnthropicBatchRetryStatusV1.model_validate(
+        {
+            **status.model_dump(),
+            "retry_id": retry_id,
+            "bundle_id": bundle_id,
+            "audit_manifest_sha256": plan.audit_manifest_sha256,
+            "retry_shard_id": plan.shards[0].shard_id,
+            "retry_shard_ids": tuple(shard.shard_id for shard in plan.shards)
+            if len(plan.shards) > 1
+            else (),
+            "create_proof_sha256": create_commitment(plan.original),
+            "eligible_requests": plan.eligible_requests,
+            "selected_requests": selected,
+            "successful_requests": successes,
+            "remaining_failed_requests": selected - successes,
+            "retried_requests": retried,
+        }
+    )
 
 
 def retry_anthropic_batch(
@@ -3487,6 +3601,22 @@ def inspect_openai_batch_retry(
     """Read the evidence for all or selected original requests without credentials."""
     with _errors():
         _require_sha256(bundle_id, "Batch audit bundle ID")
+        selected = discover_store(store)
+        if directory_uses_authority(selected):
+            from judgmentllm.execution.openai_batch_retry import (
+                select_managed_openai_batch_retry,
+            )
+            from judgmentllm.persistence.authority import ManagedCatalog
+            from judgmentllm.persistence.authority_repository import AuthorityRepository
+
+            catalog = ManagedCatalog(selected, wait_for_scope=True)
+            with _errors(str(run_id), selected), catalog.snapshot_session() as session:
+                return select_managed_openai_batch_retry(
+                    AuthorityRepository(session),
+                    str(run_id),
+                    bundle_id=bundle_id,
+                    request_uids=request_uids,
+                )
         scratch = _batch_verification_scratch(Path(store).resolve())
         identifier, root = resolve_run_for_inspection(
             run_id,
@@ -3522,12 +3652,22 @@ async def aretry_openai_batch(
     with _errors():
         command = retry_command(retry_id, bundle_id, request_uids)
         spec = _checked_spec(spec) if spec is not None else None
-        identifier, root, _ = resolve_run(run_id, store, spec)
-        scratch = _batch_verification_scratch(root)
+        selected = discover_store(store, spec)
+        managed = directory_uses_authority(selected)
+        if managed:
+            identifier, root, scratch = str(run_id), selected, None
+        else:
+            identifier, root, _ = resolve_run(run_id, store, spec)
+            scratch = _batch_verification_scratch(root)
 
     async def retry_pass(
         scheduled: CollectWaitPass | None, pass_options: BatchControlOptionsV1
     ) -> OpenAIBatchRetryStatusV1:
+        if managed:
+            return await _retry_managed_openai_batch_pass(
+                identifier, root, command, spec, pass_options, scheduled
+            )
+        assert scratch is not None
         return await _retry_openai_batch_pass(
             identifier, root, command, scratch, spec, pass_options, scheduled
         )
@@ -3537,6 +3677,142 @@ async def aretry_openai_batch(
     return await _schedule_batch_wait(
         retry_pass, wait_seconds, entered=entered, options=options, advance_retry=True
     )
+
+
+async def _retry_managed_openai_batch_pass(
+    run_id: str,
+    root: Path,
+    command: OpenAIBatchRetryCommand,
+    spec: RunSpecification | None,
+    options: BatchControlOptionsV1,
+    scheduled: CollectWaitPass | None,
+) -> OpenAIBatchRetryStatusV1:
+    from judgmentllm.execution._managed_openai_ordinary import (
+        run_managed_openai_ordinary,
+    )
+    from judgmentllm.execution._openai_batch_retry_dispatch import (
+        RegisteredRetryPreparation,
+        matches_retry_command,
+        read_plan,
+        retry_jobs,
+        retry_journal,
+        retry_shard_ids,
+    )
+
+    with _errors(run_id, root):
+        with status_repository(root) as repository:
+            manifest = _load_manifest(repository, run_id, unsealed=False)
+            if not isinstance(manifest, ExecutableRunManifestV13):
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Retry requires an ordinary OpenAI Responses Batch run",
+                )
+            if scheduled is not None and manifest.ordinary_partition is None:
+                raise LifecycleError(
+                    "unsupported_capability",
+                    "Retry wait requires ordinary OpenAI Responses Batch waves",
+                )
+        budget = InvocationBudget(options, waiting=scheduled is not None)
+        if scheduled is not None:
+            budget.schedule_pass(scheduled)
+        interrupted = False
+        try:
+            await run_managed_openai_ordinary(
+                "retry",
+                root,
+                run_id,
+                budget,
+                spec=spec,
+                limits=None,
+                fault=None,
+                retry_command=command,
+            )
+        except (BudgetExhausted, OSError, BatchEvidenceWithheld):
+            interrupted = True
+        with status_repository(root) as repository:
+            plan = read_plan(repository, run_id, command.retry_id)
+            if plan is None or not matches_retry_command(plan, command):
+                raise LifecycleError(
+                    "partial_completion",
+                    "OpenAI Batch retry ended before checked authorization",
+                )
+            jobs = retry_jobs(plan)
+            if isinstance(plan, RegisteredRetryPreparation):
+                selected = sum(part.count for part in plan.preparation.selections)
+                eligible = plan.preparation.eligible_requests
+            else:
+                selected = sum(len(job.request_uids) for job in jobs)
+                eligible = jobs[0].eligible_requests
+            accepted = successful = 0
+            create = None
+            for job in jobs:
+                intents = retry_journal(repository, job)
+                if len(intents) < 2:
+                    break
+                create_intent = intents[-1]
+                submission = repository.get_submission(
+                    run_id, create_intent.instance_id
+                )
+                if submission.certainty != "accepted":
+                    break
+                committed = latest(
+                    repository,
+                    run_id,
+                    "operation",
+                    submission.submission_id,
+                    BatchOperationReceiptV1,
+                    require_retained=True,
+                )
+                if (
+                    committed is None
+                    or committed.outcome != "accepted"
+                    or committed.remote_id != submission.remote_id
+                ):
+                    raise IntegrityError(
+                        "Managed OpenAI Batch retry acceptance differs from its receipt"
+                    )
+                create = committed
+                accepted += job.shard.member_count
+                successful += repository.connection.execute(
+                    "SELECT count(*) FROM batch_prepared_members m WHERE m.run_id=? AND m.shard_id=? "
+                    "AND NOT EXISTS (SELECT 1 FROM attempt_tasks t WHERE t.run_id=m.run_id AND t.attempt_id=m.attempt_id "
+                    "AND NOT EXISTS (SELECT 1 FROM results r WHERE r.run_id=t.run_id AND r.attempt_id=t.attempt_id "
+                    "AND r.task_id=t.task_id AND r.status='complete'))",
+                    (run_id, job.shard.shard_id),
+                ).fetchone()[0]
+        status = _batch_status(run_id, root)
+        pending = (
+            accepted != selected
+            or scheduled is not None
+            and status.batch.recovery_required
+        )
+        if scheduled is not None:
+            scheduled.pending |= pending
+            scheduled.local_progress |= budget.result_rows > 0
+            scheduled.interrupted |= interrupted
+        outcome = status.outcome
+        if status.batch.conflicts:
+            outcome = "error"
+        elif outcome == "ok" and (pending or interrupted):
+            outcome = "partial"
+        shard_ids = retry_shard_ids(plan)
+        return OpenAIBatchRetryStatusV1.model_validate(
+            {
+                **status.model_dump(),
+                "outcome": outcome,
+                "create_receipt": create,
+                "retry_id": command.retry_id,
+                "bundle_id": command.bundle_id,
+                "audit_manifest_sha256": plan.audit_manifest_sha256,
+                "retry_shard_id": shard_ids[0],
+                "retry_shard_ids": shard_ids if len(shard_ids) > 1 else (),
+                "eligible_requests": eligible,
+                "selected_requests": selected,
+                "retried_requests": accepted,
+                "successful_requests": successful,
+                "remaining_failed_requests": selected - successful,
+            }
+        )
 
 
 async def _retry_openai_batch_pass(

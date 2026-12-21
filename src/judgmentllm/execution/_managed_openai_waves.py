@@ -15,6 +15,7 @@ from judgmentllm.batch_models import (
     BatchOperationReceiptV1,
     BatchSubmitLimitsV1,
     OpenAIBatchReadyV1,
+    OpenAIBatchShardV1,
     OpenAIBatchStatusV1,
 )
 from judgmentllm.execution._managed_openai_operations import (
@@ -26,15 +27,16 @@ from judgmentllm.execution._managed_openai_ordinary import (
     ordinary_approval,
     require_submit_limits,
 )
+from judgmentllm.execution._managed_openai_retry import drive_managed_openai_retry
 from judgmentllm.execution._openai_batch_admission import (
     DirectSender,
     _direct_store_identity,
 )
+from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryCommand
 from judgmentllm.execution._openai_batch_wave import require_collector_eof
 from judgmentllm.execution._openai_original_waves import (
     ACCOUNT,
     CLAIM,
-    OriginalJob,
     OriginalWaveClaim,
     ReleasedJob,
     _account,
@@ -85,6 +87,7 @@ async def run_managed_openai_waves(
     *,
     limits: BatchSubmitLimitsV1 | None,
     fault: Fault | None,
+    retry_command: OpenAIBatchRetryCommand | None,
 ) -> BatchOperationReceiptV1 | None:
     run_id, seal = owner.run_id, prepared.manifest_sha256
     advancing = budget.advances_original_waves
@@ -97,6 +100,10 @@ async def run_managed_openai_waves(
             manifest, sum(job.shard.input.byte_length for job in jobs), limits
         )
     if not jobs or account is None and not sends:
+        if retry_command is not None:
+            raise LifecycleError(
+                "validation", "OpenAI Batch retry requires its original accepted waves"
+            )
         return None
     budget.remaining()
     key = _resolve_credentials("openai")._api_key()
@@ -120,12 +127,13 @@ async def run_managed_openai_waves(
     adapter.reconcile_uploads = False
 
     accepted = None
+    originals: list[tuple[OpenAIBatchShardV1, BatchOperationReceiptV1]] = []
     prior = None
     candidate = None
     for job in jobs:
         if job.create is not None:
             accepted = await collect_original(
-                action,
+                "submit" if action == "retry" else action,
                 owner,
                 budget,
                 adapter,
@@ -137,12 +145,33 @@ async def run_managed_openai_waves(
             )
             if accepted is not None:
                 prior = (job, accepted)
+                originals.append((job.shard, accepted))
                 continue
         candidate = job
         break
 
     if budget.scheduled is not None:
         budget.scheduled.pending = candidate is not None
+    if retry_command is not None and candidate is not None:
+        raise LifecycleError(
+            "validation",
+            "Collect and verify all original OpenAI Batch waves before retrying",
+        )
+    if candidate is None and action != "submit":
+        result = await drive_managed_openai_retry(
+            action,
+            owner,
+            budget,
+            adapter,
+            prepared,
+            manifest,
+            approval,
+            tuple(originals),
+            retry_command,
+            fault,
+        )
+        if retry_command is not None:
+            return result
     if (
         not sends
         or candidate is None
@@ -153,7 +182,9 @@ async def run_managed_openai_waves(
     release = None
     if prior is not None:
         with owner.repository(read_only=True) as repository:
-            release = _released(repository, manifest, seal, prior[0], prior[1], budget)
+            release = verified_openai_wave_release(
+                repository, manifest, seal, prior[0].shard, prior[1], budget
+            )
         if release is None:
             return accepted
     if candidate.shard.ordinal and release is None:
@@ -234,11 +265,11 @@ async def run_managed_openai_waves(
     return result
 
 
-def _released(
+def verified_openai_wave_release(
     repository: AuthorityRepository,
     manifest: ExecutableRunManifestV13,
     seal: str,
-    job: OriginalJob,
+    shard: OpenAIBatchShardV1,
     receipt: BatchOperationReceiptV1,
     budget: InvocationBudget,
 ) -> ReleasedJob | None:
@@ -266,7 +297,7 @@ def _released(
     cursors: list[str] = []
     count = 0
     for role in OPENAI_BATCH_ROLES:
-        name = source_id(seal, job.shard.shard_id, job_id, role)
+        name = source_id(seal, shard.shard_id, job_id, role)
         ready = latest(
             repository,
             run_id,
@@ -280,7 +311,7 @@ def _released(
         pinned = OpenAIBatchStatusV1.model_validate_json(
             read_registered_metadata(repository, run_id, ready.status_sha256)
         )
-        verify_ready_role(ready, pinned, status, run_id, seal, job.shard.shard_id, role)
+        verify_ready_role(ready, pinned, status, run_id, seal, shard.shard_id, role)
         if status.file_for(role) is None:
             continue
         cursor = latest(
@@ -345,7 +376,7 @@ def _released(
             return None
         count += position
         cursors.append(_digest(cursor))
-    if count != job.shard.member_count:
+    if count != shard.member_count:
         return None
     return ReleasedJob(
         create_sha256=_digest(receipt),

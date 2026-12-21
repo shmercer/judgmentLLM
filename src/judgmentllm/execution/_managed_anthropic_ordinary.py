@@ -39,6 +39,7 @@ from judgmentllm.execution._anthropic_original_waves import (
     _owned_fact,
     _read_jobs,
 )
+from judgmentllm.execution._managed_anthropic_retry import drive_managed_anthropic_retry
 from judgmentllm.execution._managed_anthropic_sources import (
     collect_anthropic_original,
     publish_anthropic_diagnostic,
@@ -56,6 +57,7 @@ from judgmentllm.execution.anthropic_batch import (
     collector_eof_event,
     ordinary_batch_scope,
 )
+from judgmentllm.execution.anthropic_batch_retry import RetryCommand, read_plan
 from judgmentllm.execution.native_batch import (
     Fault,
     InvocationBudget,
@@ -114,8 +116,11 @@ async def run_managed_anthropic_ordinary(
     *,
     spec: RunSpecification | None,
     fault: Fault | None,
+    retry_command: RetryCommand | None = None,
 ) -> BatchOperationReceiptV1 | None:
-    if action not in ("submit", "poll", "collect", "resume", "wait"):
+    if action not in ("submit", "poll", "collect", "resume", "wait", "retry") or (
+        (retry_command is not None) != (action == "retry")
+    ):
         raise LifecycleError(
             "unsupported_capability",
             "Managed Anthropic remote Batch control is unavailable",
@@ -143,12 +148,15 @@ async def run_managed_anthropic_ordinary(
             options = budget.options
             max_steps, max_rows = 1024, 128
             partition = manifest.ordinary_partition
+            deadline_limit = 30
             if partition is not None and partition.envelope_version == 2:
                 source_steps = (partition.max_result_source_bytes or 0) // 65_536
                 max_steps = max(max_steps, 128 + 4 * source_steps)
                 max_rows = max(max_rows, partition.max_requests)
+                if budget.scheduled is not None:
+                    deadline_limit = 86_400
             if (
-                options.deadline_seconds > 30
+                options.deadline_seconds > deadline_limit
                 or options.max_polls > 30
                 or options.max_io_steps > max_steps
                 or options.max_result_rows > max_rows
@@ -192,10 +200,26 @@ async def run_managed_anthropic_ordinary(
             prepared.detach_managed_sources()
         if manifest.ordinary_partition is not None:
             return await _drive_waves(
-                action, owner, budget, prepared, manifest, scope, readonly, fault
+                action,
+                owner,
+                budget,
+                prepared,
+                manifest,
+                scope,
+                readonly,
+                fault,
+                retry_command,
             )
         return await _drive_direct(
-            action, owner, budget, prepared, manifest, scope, readonly, fault
+            action,
+            owner,
+            budget,
+            prepared,
+            manifest,
+            scope,
+            readonly,
+            fault,
+            retry_command,
         )
 
 
@@ -226,11 +250,14 @@ async def _drive_direct(
     scope: OrdinaryBatchScope,
     readonly: AnthropicBatchAdapter,
     fault: Fault | None,
+    retry_command: RetryCommand | None,
 ) -> BatchOperationReceiptV1 | None:
     run_id, seal = owner.run_id, prepared.manifest_sha256
     with owner.repository(read_only=True) as repository:
         ((shard, _),) = tuple(
-            iter_verified_batch_shards(repository, manifest, bounded_reads=True)
+            iter_verified_batch_shards(
+                repository, manifest, through=0, bounded_reads=True
+            )
         )
         if not isinstance(shard, AnthropicBatchShardV1):
             raise IntegrityError(
@@ -251,10 +278,15 @@ async def _drive_direct(
             readonly,
             waiting=sender is not None,
             bound=sender is not None,
+            scoped=read_plan(repository, run_id) is not None,
         )
         receipt = _bound_ordinary_receipt(
             repository, run_id, sender, create, readonly, scope
         )
+        if retry_command is not None and receipt is None:
+            raise LifecycleError(
+                "validation", "Anthropic Batch retry requires its original accepted job"
+            )
         if (sender is None and (action != "submit" or stopped(repository, run_id))) or (
             sender is not None and receipt is None
         ):
@@ -289,7 +321,7 @@ async def _drive_direct(
             publish_anthropic_diagnostic, owner, manifest
         )
         if receipt is not None:
-            if action != "submit":
+            if action not in ("submit", "retry"):
                 await collect_anthropic_original(
                     owner,
                     budget,
@@ -301,6 +333,22 @@ async def _drive_direct(
                     collect=action in ("collect", "resume", "wait"),
                     bind_responses=scope.bind_responses or manifest.native_comparative,
                 )
+            if action != "submit":
+                retry = await drive_managed_anthropic_retry(
+                    action,
+                    owner,
+                    budget,
+                    prepared,
+                    manifest,
+                    adapter,
+                    scope,
+                    account,
+                    approval,
+                    retry_command,
+                    fault,
+                )
+                if retry_command is not None:
+                    return retry
             return receipt
 
         def bind(
@@ -347,6 +395,8 @@ async def _send(
     sender: BatchCredentialSenderV1,
     bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
     fault: Fault | None,
+    *,
+    retry: bool = False,
 ) -> BatchOperationReceiptV1 | None:
     minimum = budget.payload_steps(shard.input.byte_length) + 5
     if budget.options.max_io_steps - budget.steps < minimum:
@@ -401,7 +451,13 @@ async def _send(
             free_space_floor=64 * 1024**2,
             dispatch=ManagedBatchDispatchV1(
                 approval=approval,
-                action="advance" if budget.advances_original_waves else "submit",
+                action=(
+                    "retry"
+                    if retry
+                    else "advance"
+                    if budget.advances_original_waves
+                    else "submit"
+                ),
                 intent_sha256=bytes_digest(canonical_bytes(intent)),
             ),
         )
@@ -419,6 +475,7 @@ async def _drive_waves(
     scope: OrdinaryBatchScope,
     readonly: AnthropicBatchAdapter,
     fault: Fault | None,
+    retry_command: RetryCommand | None,
 ) -> BatchOperationReceiptV1 | None:
     run_id, seal = owner.run_id, prepared.manifest_sha256
     with owner.repository(read_only=True) as repository:
@@ -429,6 +486,11 @@ async def _drive_waves(
             repository, run_id
         )
     if not jobs or account is None and not sends:
+        if retry_command is not None:
+            raise LifecycleError(
+                "validation",
+                "Anthropic Batch retry requires its original accepted waves",
+            )
         return None
     nonce = account.nonce if account is not None else secrets.token_hex(32)
     adapter, mac = _authenticate_ordinary_batch(
@@ -472,7 +534,7 @@ async def _drive_waves(
                         "Managed Anthropic original wave approval changed."
                     )
             adapter.decode_receipt(canonical_bytes(job.receipt), job.intent)
-            if action != "submit":
+            if action not in ("submit", "retry"):
                 await collect_anthropic_original(
                     owner,
                     budget,
@@ -486,6 +548,27 @@ async def _drive_waves(
                     or manifest.native_comparative,
                 )
             prior = job
+        if retry_command is not None and candidate is not None:
+            raise LifecycleError(
+                "validation",
+                "Collect and verify all original Anthropic Batch jobs before retrying",
+            )
+        if candidate is None and action != "submit":
+            child = await drive_managed_anthropic_retry(
+                action,
+                owner,
+                budget,
+                prepared,
+                manifest,
+                adapter,
+                scope,
+                account,
+                approval,
+                retry_command,
+                fault,
+            )
+            if retry_command is not None:
+                return child
         if budget.scheduled is not None:
             budget.scheduled.pending = candidate is not None
         if not sends or candidate is None or candidate.intent is not None:

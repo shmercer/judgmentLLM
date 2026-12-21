@@ -49,6 +49,7 @@ from judgmentllm.lifecycle import (
     get_managed_storage,
     get_run,
     grouped_decisions_preparation_identity,
+    initialize_managed_store,
     list_runs,
     open_decisions_results,
     prepare_grouped_decisions,
@@ -727,6 +728,15 @@ def runs_cancel(
 ) -> None:
     """Stop an idle run under exclusive ownership."""
     perform(lambda: cancel_run(run, store=store))
+
+
+@runs_app.command("init")
+def runs_init(
+    store: Annotated[Path, typer.Option(help="New private managed run directory.")],
+    json_output: JsonOption = False,
+) -> None:
+    """Initialize an empty local directory with the qualified managed runtime."""
+    perform(lambda: initialize_managed_store(store=store), inspect_on_error=False)
 
 
 @runs_app.command("storage")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -14,11 +15,13 @@ from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import AnthropicBatchContextV1, BatchControlOptionsV1
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
+    aretry_anthropic_batch,
     collect_batch,
     export_batch_provenance,
     inspect_anthropic_batch_retry,
     prepare_batch,
     resume_batch,
+    retry_anthropic_batch,
     submit_batch,
 )
 from judgmentllm.persistence.authority import ManagedCatalog
@@ -28,13 +31,16 @@ from scripts.anthropic_batch_fixture import Service, installed, write_case
 
 
 @pytest.mark.parametrize(
-    "comparative,capture,lose_create",
+    "comparative,capture,lose_create,expire",
     [
-        (False, "minimal", False),
-        (True, "minimal", False),
-        (False, "full", False),
-        (True, "full", False),
-        pytest.param(False, "minimal", True, id="unknown-create"),
+        (False, "minimal", False, 0),
+        (True, "minimal", False, 0),
+        (False, "full", False, 0),
+        (True, "full", False, 0),
+        pytest.param(False, "minimal", True, 0, id="unknown-create"),
+        pytest.param(False, "minimal", False, 1, id="direct-expired-retry"),
+        pytest.param(True, "full", False, 1, id="comparative-wave-expired-retry"),
+        pytest.param(False, "full", False, 2, id="two-expired-retry-waves"),
     ],
 )
 def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
@@ -43,6 +49,7 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
     comparative: bool,
     capture: str,
     lose_create: bool,
+    expire: int,
 ) -> None:
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
@@ -57,6 +64,10 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
     )
     config.write_text(json.dumps(spec), encoding="utf-8")
     ledger = Service(root / "service.sqlite")
+    if expire == 1:
+        ledger.set("first_result", "expired")
+    elif expire == 2:
+        ledger.set("expire_entire_jobs", [1, 2])
     original = AnthropicBatchAdapter.__init__
 
     def initialize(
@@ -124,25 +135,103 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
                 ).batch.accepted_jobs
                 == 2
             )
-        assert collect_batch("ordinary", store=catalog.root).run_status == "completed"
+        gathered = collect_batch("ordinary", store=catalog.root)
+        assert gathered.run_status == ("partial" if expire else "completed")
         audit = export_batch_provenance("ordinary", store=catalog.root)
         inspected = inspect_anthropic_batch_retry(
             "ordinary", store=catalog.root, bundle_id=audit.manifest.bundle_id
         )
         assert len(inspected.requests) == 2
-        assert {candidate.reason for candidate in inspected.requests} == {"successful"}
+        if expire:
+            eligible = tuple(
+                candidate.request_uid
+                for candidate in inspected.requests
+                if candidate.eligible
+            )
+            assert len(eligible) == expire
+            assert all(
+                candidate.reason
+                == ("verified_expiration" if candidate.eligible else "successful")
+                for candidate in inspected.requests
+            )
+            if jobs == 1:
+
+                def stop_after_registration(stage: str, _identity: str) -> None:
+                    if stage == "after_anthropic_retry_attempts":
+                        raise RuntimeError(
+                            "synthetic interruption after retry registration"
+                        )
+
+                with pytest.raises(LifecycleError):
+                    asyncio.run(
+                        aretry_anthropic_batch(
+                            "ordinary",
+                            store=catalog.root,
+                            bundle_id=inspected.bundle_id,
+                            retry_id="selected",
+                            request_uids=eligible,
+                            expected_create_proof_sha256=inspected.create_proof_sha256,
+                            _fault=stop_after_registration,
+                        )
+                    )
+                resume_batch("ordinary", store=catalog.root)
+                assert (
+                    len([event for event in ledger.events() if event[0] == "POST"]) == 1
+                )
+            accepted_retry = retry_anthropic_batch(
+                "ordinary",
+                store=catalog.root,
+                bundle_id=inspected.bundle_id,
+                retry_id="selected",
+                request_uids=eligible,
+                expected_create_proof_sha256=inspected.create_proof_sha256,
+            )
+            assert accepted_retry.retried_requests == 1
+            repeated = retry_anthropic_batch(
+                "ordinary",
+                store=catalog.root,
+                bundle_id=inspected.bundle_id,
+                retry_id="selected",
+                request_uids=eligible,
+                expected_create_proof_sha256=inspected.create_proof_sha256,
+            )
+            assert repeated.retried_requests == 1
+            resume_batch("ordinary", store=catalog.root)
+            assert (
+                len([event for event in ledger.events() if event[0] == "POST"])
+                == jobs + 1
+            )
+            if expire == 2:
+                advanced = retry_anthropic_batch(
+                    "ordinary",
+                    store=catalog.root,
+                    bundle_id=inspected.bundle_id,
+                    retry_id="selected",
+                    request_uids=eligible,
+                    expected_create_proof_sha256=inspected.create_proof_sha256,
+                    wait_seconds=5,
+                )
+                assert advanced.retried_requests == 2
+            assert (
+                resume_batch("ordinary", store=catalog.root).run_status == "completed"
+            )
+        else:
+            assert {candidate.reason for candidate in inspected.requests} == {
+                "successful"
+            }
     assert [event for event in ledger.events() if event[0] == "POST"] == [
         ("POST", "/v1/messages/batches")
-    ] * jobs
+    ] * (jobs + expire)
     with authority_repository(catalog, read_only=True) as repository:
         results = list(repository.iter_results("ordinary"))
-        assert len(results) == (2 if comparative else 4) and all(
-            result.status == "complete" for result in results
+        assert len(results) == (2 + expire) * (1 if comparative else 2)
+        assert sum(result.status == "errored" for result in results) == expire * (
+            1 if comparative else 2
         )
         receipts = repository.connection.execute(
             "SELECT record_json FROM batch_member_receipts"
         ).fetchall()
-        assert len(receipts) == 2
-        assert {json.loads(row[0])["provider_result"] for row in receipts} == {
-            "succeeded"
-        }
+        assert len(receipts) == 2 + expire
+        assert {json.loads(row[0])["provider_result"] for row in receipts} == (
+            {"succeeded", "expired"} if expire else {"succeeded"}
+        )

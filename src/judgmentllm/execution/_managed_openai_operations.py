@@ -95,6 +95,7 @@ async def dispatch_openai_original(
     bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
     fault: Fault | None,
     advancing: bool = False,
+    retry: bool = False,
 ) -> BatchOperationReceiptV1 | None:
     run_id, seal = owner.run_id, approval.manifest_sha256
     remote_id = None
@@ -170,7 +171,7 @@ async def dispatch_openai_original(
         fault=fault,
         dispatch=ManagedBatchDispatchV1(
             approval=approval,
-            action="advance" if advancing else "submit",
+            action="retry" if retry else "advance" if advancing else "submit",
             intent_sha256=bytes_digest(canonical_bytes(intent)),
         ),
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from hashlib import sha256
 from itertools import islice
 from pathlib import Path
@@ -50,6 +51,7 @@ from judgmentllm.execution.batch_exports import (
 from judgmentllm.execution.batch_exports import report as audit_report
 from judgmentllm.execution.batch_settled import require_create_at_cut
 from judgmentllm.execution.managed_batch_exports import read_managed_batch_audit
+from judgmentllm.execution.native_batch import InvocationBudget
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -87,6 +89,8 @@ from judgmentllm.preparation.batch import (
     shard_framing,
 )
 from judgmentllm.preparation.manifest import ExecutableRunManifestV14
+from judgmentllm.preparation.session import PreparedRun
+from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 
 RETRY_SENDER_REFERENCE = "batch/ordinary-anthropic-retry-sender.json"
 RETRY_CREATE_REFERENCE = "batch/ordinary-anthropic-retry-create.json"
@@ -256,9 +260,14 @@ def read_plan(
             != reference.body
         ):
             raise IntegrityError("Anthropic study retry plan lost its body")
-        body = ArtifactStore(
-            repository.run_directory(run_id), create=False, bounded_reads=True
-        ).read(reference.body)
+        if repository.managed_authority:
+            body = repository.read_retained_artifact(
+                run_id, reference.body, max_bytes=reference.body.byte_length
+            )
+        else:
+            body = ArtifactStore(
+                repository.run_directory(run_id), create=False, bounded_reads=True
+            ).read(reference.body)
     else:
         body = metadata
     plan = _PLAN.validate_json(body)
@@ -695,8 +704,37 @@ def _retry_attempt(member: BatchMemberV1, retry_id: str) -> AttemptRecord:
     )
 
 
+@dataclass(frozen=True)
+class ManagedRetryPreparation:
+    repository: AuthorityRepository
+    run_id: str
+    token: str
+    manifest: ExecutableRunManifestV14
+    prepared: PreparedRun
+    adapter: AnthropicBatchAdapter
+    budget: InvocationBudget
+    checkpoint: Callable[[str, str], None]
+
+
+RetryPreparation = AnthropicBatchSession | ManagedRetryPreparation
+
+
+def _retain_retry_input(
+    session: RetryPreparation,
+    pieces: Iterable[bytes],
+    media_type: str,
+    length: int,
+) -> ArtifactIdentity:
+    if isinstance(session, ManagedRetryPreparation):
+        return session.repository.stage_batch_retry_content(
+            session.run_id, pieces, media_type, length, owner_token=session.token
+        )
+    assert session.prepared is not None
+    return session.prepared.store.put_stream(pieces, media_type, expected_length=length)
+
+
 def _prepare_member(
-    session: AnthropicBatchSession,
+    session: RetryPreparation,
     parent: BatchMemberV1,
     shard_id: str,
     position: int,
@@ -734,7 +772,7 @@ def _prepare_member(
 
 
 def _register_staging(
-    session: AnthropicBatchSession,
+    session: RetryPreparation,
     command: RetryCommand,
     original: OriginalCreates,
     selection: AnthropicBatchRetrySelectionV1,
@@ -770,7 +808,7 @@ def _register_staging(
 
 
 def _study_retry_members(
-    session: AnthropicBatchSession,
+    session: RetryPreparation,
     selected: Sequence[AnthropicBatchRetryRequestV1],
     parents: dict[str, BatchMemberV1],
     shard_id: str,
@@ -831,7 +869,7 @@ def _study_retry_members(
 
 
 def _prepare_shard(
-    session: AnthropicBatchSession,
+    session: RetryPreparation,
     command: RetryCommand,
     manifest: ExecutableRunManifestV14,
     selected: Sequence[AnthropicBatchRetryRequestV1],
@@ -863,9 +901,9 @@ def _prepare_shard(
                 "Anthropic Batch retry differs from its sealed row lengths"
             )
         source = (
-            prepared.store.put(body, media)
+            _retain_retry_input(session, (body,), media, len(body))
             if prepared.spec.capture == "full"
-            else prepared.store.hash_only(bytes_digest(body), len(body), media)
+            else ArtifactStore.hash_only(bytes_digest(body), len(body), media)
         )
         keys = [member.member_key for _, member, _ in attempts]
 
@@ -900,9 +938,14 @@ def _prepare_shard(
             for member, candidate in staged_members():
                 session.budget.remaining()
                 if prepared.spec.capture == "full":
-                    row = frame_member(
-                        member.member_key, prepared.store.read(member.payload)
+                    payload = (
+                        session.repository.read_retained_artifact(
+                            run_id, member.payload, max_bytes=member.payload.byte_length
+                        )
+                        if session.repository.managed_authority
+                        else prepared.store.read(member.payload)
                     )
+                    row = frame_member(member.member_key, payload)
                 else:
                     _, wire = reconstruct(
                         prepared, session.adapter, parents[candidate.request_uid]
@@ -922,9 +965,7 @@ def _prepare_shard(
             yield suffix
 
         if prepared.spec.capture == "full":
-            source = prepared.store.put_stream(
-                chunks(), media, expected_length=expected_bytes
-            )
+            source = _retain_retry_input(session, chunks(), media, expected_bytes)
         else:
             digest = sha256()
             length = 0
@@ -935,7 +976,7 @@ def _prepare_shard(
                 raise IntegrityError(
                     "Anthropic Batch retry differs from its sealed row lengths"
                 )
-            source = prepared.store.hash_only(digest.hexdigest(), length, media)
+            source = ArtifactStore.hash_only(digest.hexdigest(), length, media)
 
     shard = AnthropicBatchShardV1(
         run_id=run_id,
@@ -950,7 +991,7 @@ def _prepare_shard(
 
 
 def prepare(
-    session: AnthropicBatchSession,
+    session: RetryPreparation,
     command: RetryCommand,
     selection: AnthropicBatchRetrySelectionV1,
     original: OriginalCreates,
@@ -1066,7 +1107,8 @@ def prepare(
     )
     body = None
     if study:
-        body = prepared.store.put(canonical_bytes(plan), "application/json")
+        raw = canonical_bytes(plan)
+        body = _retain_retry_input(session, (raw,), "application/json", len(raw))
         plan_artifact = put(repository, run_id, RetryPlanReference(body=body))
     else:
         if len(canonical_bytes(plan)) > BATCH_METADATA_MAX_BYTES:

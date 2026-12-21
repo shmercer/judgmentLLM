@@ -269,6 +269,20 @@ files, including earlier cuts after later admissions. The original catalog
 records the audit manifest and companion digests. Export files alone do not
 authorize a retry.
 
+Ordinary Anthropic retry uses the existing verified failure selection and
+the original credential and create proofs. The explicit retry control binds
+the selected second attempts to the named original audit before sending a
+new job. With a saved multi-job selection, explicit retry advancement waits
+for checked predecessor settlement. Ordinary collect and resume can settle
+already accepted retry jobs.
+
+Ordinary OpenAI Responses retry requires a verified expired original job and
+eligible original members from its named audit. The explicit retry control
+binds the selected attempts to the original account and saved partition.
+Recovery checks the exact existing upload or create intent. Only explicit
+retry controls can send an eligible successor, after verifying the applicable
+predecessor release and remaining job capacity.
+
 Requalification uses the same focused suite on the exact candidate build
 and supported filesystem under an ordinary user. Exercise missing and
 replaced names, unconfirmed activation/commit, real process interruption at

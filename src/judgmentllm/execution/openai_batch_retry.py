@@ -41,6 +41,8 @@ from judgmentllm.execution.batch_exports import (
     audit_lines,
     export_batch_audit,
 )
+from judgmentllm.execution.managed_batch_exports import read_managed_batch_audit
+from judgmentllm.execution.native_batch import BatchSession, verify_operation_receipt
 from judgmentllm.execution.openai_batch import (
     extend_result_prefix,
     job_scope,
@@ -50,6 +52,8 @@ from judgmentllm.execution.openai_batch import (
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ID
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority_batch import read_batch_dispatch
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -128,7 +132,7 @@ def _fact_at_cut(
     repository: Repository,
     run_id: str,
     cut: BatchAuditCutV1,
-    kind: Literal["status", "cursor"],
+    kind: Literal["status", "cursor", "operation"],
     entity: str,
     model: type[_Record],
 ) -> _Record | None:
@@ -217,64 +221,104 @@ def _settled_expiration_source(
         != (submission_id, job.remote_id)
     ):
         return None
-    try:
-        # Named wave audits already check each intent against its owned claim.
-        # Upload and create can belong to different owners.
-        intents = (
-            [upload.intent, create.intent]
-            if original_waves
-            else _sender_intents(
-                repository,
-                seal,
-                shard,
-                upload.intent.owner_token,
-                [
-                    (
-                        canonical_bytes(row.intent).decode(),
-                        bytes_digest(canonical_bytes(row.intent)),
-                    )
-                    for row in operations
-                ],
-                bounded_reads=True,
-            )
-        )
-        for intent in intents:
-            logical = semantic_digest(
-                "batch-logical-operation-v1",
-                [run_id, shard.shard_id, intent.kind, intent.remote_id],
-            )
-            if (intent.logical_id, intent.instance_id) != (
-                logical,
-                semantic_digest("batch-operation-instance-v1", [logical, 1]),
-            ):
-                return None
-        receipt = _read_original_create_receipt(
-            repository,
-            seal,
-            OpenAIBatchAdapter(shard.context),
-            shard,
-            intents,
-            allow_missing=True,
-            direct=original_waves,
-            bounded_reads=True,
-            per_shard=original_waves,
-        )
+    if isinstance(repository, AuthorityRepository):
+        adapter = OpenAIBatchAdapter(shard.context)
+        upload_approval = read_batch_dispatch(repository, upload.intent)
+        create_approval = read_batch_dispatch(repository, create.intent)
         if (
-            receipt != create.receipt
-            or latest(
-                repository,
-                run_id,
-                "operation",
-                upload.intent.instance_id,
-                type(upload.receipt),
-                require_retained=True,
-                bounded_reads=True,
-            )
-            != upload.receipt
+            upload_approval.approval != create_approval.approval
+            or upload_approval.action not in ("submit", "advance")
+            or create_approval.action not in ("submit", "advance")
+            or upload.intent.payload_sha256 != shard.input.sha256
+            or create.intent.remote_id != upload.receipt.remote_id
+            or repository.get_submission(run_id, submission_id).certainty != "accepted"
         ):
             return None
-    except CREATE_EVIDENCE_ERRORS:
-        return None
+        for operation in (upload, create):
+            assert operation.receipt is not None
+            proof = read_reference(
+                repository,
+                run_id,
+                BatchSession.receipt_reference(operation.intent.instance_id),
+                type(operation.receipt),
+                registered=True,
+            )
+            if (
+                proof != operation.receipt
+                or verify_operation_receipt(
+                    adapter, operation.intent, operation.receipt
+                )
+                != proof
+                or _fact_at_cut(
+                    repository,
+                    run_id,
+                    cut,
+                    "operation",
+                    operation.intent.instance_id,
+                    type(operation.receipt),
+                )
+                != proof
+            ):
+                return None
+    else:
+        try:
+            # Named wave audits already check each intent against its owned claim.
+            # Upload and create can belong to different owners.
+            intents = (
+                [upload.intent, create.intent]
+                if original_waves
+                else _sender_intents(
+                    repository,
+                    seal,
+                    shard,
+                    upload.intent.owner_token,
+                    [
+                        (
+                            canonical_bytes(row.intent).decode(),
+                            bytes_digest(canonical_bytes(row.intent)),
+                        )
+                        for row in operations
+                    ],
+                    bounded_reads=True,
+                )
+            )
+            for intent in intents:
+                logical = semantic_digest(
+                    "batch-logical-operation-v1",
+                    [run_id, shard.shard_id, intent.kind, intent.remote_id],
+                )
+                if (intent.logical_id, intent.instance_id) != (
+                    logical,
+                    semantic_digest("batch-operation-instance-v1", [logical, 1]),
+                ):
+                    return None
+            receipt = _read_original_create_receipt(
+                repository,
+                seal,
+                OpenAIBatchAdapter(shard.context),
+                shard,
+                intents,
+                allow_missing=True,
+                direct=original_waves,
+                bounded_reads=True,
+                per_shard=original_waves,
+            )
+            if (
+                receipt != create.receipt
+                or latest(
+                    repository,
+                    run_id,
+                    "operation",
+                    upload.intent.instance_id,
+                    type(upload.receipt),
+                    require_retained=True,
+                    bounded_reads=True,
+                )
+                != upload.receipt
+            ):
+                return None
+        except CREATE_EVIDENCE_ERRORS:
+            return None
 
     status = _fact_at_cut(
         repository, run_id, cut, "status", submission_id, OpenAIBatchStatusV1
@@ -361,7 +405,11 @@ def _settled_expiration_source(
             or (cursor.run_id, cursor.submission_id, cursor.source_id)
             != (run_id, submission_id, source)
             or not cursor.exhausted
-            or admission is None
+            or not covers_openai_source(repository, cut, cursor)
+        ):
+            return None
+        if not repository.managed_authority and (
+            admission is None
             or (
                 admission.run_id,
                 admission.source_id,
@@ -369,10 +417,9 @@ def _settled_expiration_source(
                 admission.code,
             )
             != (run_id, source, cursor.position, "source_exhausted")
-            or not covers_openai_source(repository, cut, cursor)
         ):
             return None
-        if original_waves:
+        if original_waves or repository.managed_authority:
             require_collector_eof(
                 repository,
                 cursor,
@@ -628,85 +675,136 @@ def _select(
                 "unsupported_capability",
                 "retry inspection requires an OpenAI Responses Batch audit",
             )
-        artifacts = ArtifactStore(run_directory, create=False, bounded_reads=True)
-        jobs = {
-            row.preparation.shard_id: row
-            for row in _companion_rows(
-                artifacts, report.manifest, "jobs", OpenAIBatchJobProvenanceV1
-            )
-        }
-        if not jobs or any(
-            row.preparation.context.endpoint != "responses" for row in jobs.values()
-        ):
-            raise LifecycleError(
-                "unsupported_capability",
-                "retry inspection requires an OpenAI Responses Batch audit",
-            )
-        operations: dict[str, list[BatchOperationProvenanceV1]] = defaultdict(list)
-        for row in _companion_rows(
-            artifacts, report.manifest, "operations", BatchOperationProvenanceV1
-        ):
-            if row.intent.kind in ("upload", "create"):
-                operations[row.intent.shard_id].append(row)
-        cut = report.manifest.cut
-        manifest = ExecutableRunManifestV13.model_validate_json(
-            read_registered_metadata(repository, run_id, cut.source_manifest_sha256)
+        return _select_audit(
+            repository,
+            ArtifactStore(run_directory, create=False, bounded_reads=True),
+            report.manifest,
+            selected if request_uids is not None else None,
+            operation_id,
         )
-        is_stopped = _has_stop_command(repository, run_id)
-        verified_sources: dict[str, str | None] = {}
-        requests: list[OpenAIBatchRetryRequest] = []
-        for member in _companion_rows(
-            artifacts, report.manifest, "members", BatchMemberProvenanceV1
-        ):
-            original = member.preparation
-            if original.parent_receipt_sha256 is not None or (
-                request_uids is not None and original.request_uid not in selected
-            ):
-                continue
-            job = jobs[original.shard_id]
-            tasks = repository.request_task_ids(run_id, original.request_uid)
-            reason, category = _evaluate(
-                repository, cut, member, tasks, is_stopped, operation_id
-            )
-            if reason is None:
-                if original.shard_id not in verified_sources:
-                    verified_sources[original.shard_id] = _settled_expiration_source(
-                        repository,
-                        cut,
-                        job,
-                        operations[original.shard_id],
-                        original_waves=manifest.ordinary_partition is not None,
-                    )
-                reason = (
-                    "verified_expiration"
-                    if member.evidence is not None
-                    and member.evidence.source_id == verified_sources[original.shard_id]
-                    else "original_job_or_sources_unverified"
-                )
-            requests.append(
-                OpenAIBatchRetryRequest(
-                    request_uid=original.request_uid,
-                    task_ids=tasks,
-                    original_attempt_id=original.attempt_id,
-                    member_key=original.member_key,
-                    shard_id=original.shard_id,
-                    submission_id=job.submission_id,
-                    reason=reason,
-                    failure_category=category,
-                )
-            )
-        if request_uids is not None and len(requests) != len(selected):
-            raise ValueError(
-                "retry inspection selection contains a request outside the named audit"
-            )
-        if len({row.request_uid for row in requests}) != len(requests):
-            raise IntegrityError(
-                "retry inspection found duplicate original physical requests"
-            )
-        return OpenAIBatchRetrySelection(
-            run_id=run_id,
-            bundle_id=bundle_id,
-            audit_manifest_sha256=bytes_digest(canonical_bytes(report.manifest)),
-            source_manifest_sha256=cut.source_manifest_sha256,
-            requests=tuple(requests),
+
+
+def select_managed_openai_batch_retry(
+    repository: AuthorityRepository,
+    run_id: str,
+    *,
+    bundle_id: str,
+    request_uids: Sequence[str] | None,
+    operation_id: str | None = None,
+) -> OpenAIBatchRetrySelection:
+    seal = repository.get_run(run_id).manifest_sha256
+    if seal is None:
+        raise IntegrityError("Managed OpenAI Batch retry requires its original seal")
+    selected = set(request_uids or ())
+    if request_uids is not None and (
+        isinstance(request_uids, str)
+        or not selected
+        or len(selected) != len(request_uids)
+    ):
+        raise ValueError(
+            "retry inspection requires a nonempty selection of unique request UIDs"
         )
+    artifacts = ArtifactStore(
+        repository.run_directory(run_id), create=False, bounded_reads=True
+    )
+    audit = read_managed_batch_audit(
+        repository, artifacts, run_id, bundle_id, seal, BatchAuditManifestV2
+    )
+    if not isinstance(audit, BatchAuditManifestV2):
+        raise IntegrityError(
+            "Managed OpenAI Batch requires its original Responses audit"
+        )
+    return _select_audit(
+        repository,
+        artifacts,
+        audit,
+        selected if request_uids is not None else None,
+        operation_id,
+    )
+
+
+def _select_audit(
+    repository: Repository,
+    artifacts: ArtifactStore,
+    audit: BatchAuditManifestV2,
+    selected: set[str] | None,
+    operation_id: str | None,
+) -> OpenAIBatchRetrySelection:
+    run_id, bundle_id = audit.run_id, audit.bundle_id
+    jobs = {
+        row.preparation.shard_id: row
+        for row in _companion_rows(artifacts, audit, "jobs", OpenAIBatchJobProvenanceV1)
+    }
+    if not jobs or any(
+        row.preparation.context.endpoint != "responses" for row in jobs.values()
+    ):
+        raise LifecycleError(
+            "unsupported_capability",
+            "retry inspection requires an OpenAI Responses Batch audit",
+        )
+    operations: dict[str, list[BatchOperationProvenanceV1]] = defaultdict(list)
+    for row in _companion_rows(
+        artifacts, audit, "operations", BatchOperationProvenanceV1
+    ):
+        if row.intent.kind in ("upload", "create"):
+            operations[row.intent.shard_id].append(row)
+    cut = audit.cut
+    manifest = ExecutableRunManifestV13.model_validate_json(
+        read_registered_metadata(repository, run_id, cut.source_manifest_sha256)
+    )
+    is_stopped = _has_stop_command(repository, run_id)
+    verified_sources: dict[str, str | None] = {}
+    requests: list[OpenAIBatchRetryRequest] = []
+    for member in _companion_rows(artifacts, audit, "members", BatchMemberProvenanceV1):
+        original = member.preparation
+        if original.parent_receipt_sha256 is not None or (
+            selected is not None and original.request_uid not in selected
+        ):
+            continue
+        job = jobs[original.shard_id]
+        tasks = repository.request_task_ids(run_id, original.request_uid)
+        reason, category = _evaluate(
+            repository, cut, member, tasks, is_stopped, operation_id
+        )
+        if reason is None:
+            if original.shard_id not in verified_sources:
+                verified_sources[original.shard_id] = _settled_expiration_source(
+                    repository,
+                    cut,
+                    job,
+                    operations[original.shard_id],
+                    original_waves=manifest.ordinary_partition is not None,
+                )
+            reason = (
+                "verified_expiration"
+                if member.evidence is not None
+                and member.evidence.source_id == verified_sources[original.shard_id]
+                else "original_job_or_sources_unverified"
+            )
+        requests.append(
+            OpenAIBatchRetryRequest(
+                request_uid=original.request_uid,
+                task_ids=tasks,
+                original_attempt_id=original.attempt_id,
+                member_key=original.member_key,
+                shard_id=original.shard_id,
+                submission_id=job.submission_id,
+                reason=reason,
+                failure_category=category,
+            )
+        )
+    if selected is not None and len(requests) != len(selected):
+        raise ValueError(
+            "retry inspection selection contains a request outside the named audit"
+        )
+    if len({row.request_uid for row in requests}) != len(requests):
+        raise IntegrityError(
+            "retry inspection found duplicate original physical requests"
+        )
+    return OpenAIBatchRetrySelection(
+        run_id=run_id,
+        bundle_id=bundle_id,
+        audit_manifest_sha256=bytes_digest(canonical_bytes(audit)),
+        source_manifest_sha256=cut.source_manifest_sha256,
+        requests=tuple(requests),
+    )

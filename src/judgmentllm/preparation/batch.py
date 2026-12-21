@@ -1403,6 +1403,7 @@ def verify_child_shard(
     from judgmentllm.execution.retry import subset_dependency
 
     members = tuple(members_for(prepared, shard.shard_id))
+    content = prepared.retained_content
     if isinstance(manifest, ExecutableRunManifestV13):
         from judgmentllm.execution._openai_batch_retry_dispatch import (
             has_legacy_retry_authorization,
@@ -1414,9 +1415,9 @@ def verify_child_shard(
         ):
             verify_retry_members(prepared.repository, manifest, shard, members)
             for member in members:
-                prepared.store.verify(member.prompt)
-                prepared.store.verify(member.payload)
-            prepared.store.verify(shard.input)
+                content.verify(member.prompt)
+                content.verify(member.payload)
+            content.verify(shard.input)
             return
     if isinstance(manifest, ExecutableRunManifestV14):
         from judgmentllm.execution.anthropic_batch_retry import (
@@ -1429,9 +1430,9 @@ def verify_child_shard(
                 raise IntegrityError("Anthropic Batch retry has another provider shard")
             verify_retry_members(prepared.repository, manifest, shard, members)
             for member in members:
-                prepared.store.verify(member.prompt)
-                prepared.store.verify(member.payload)
-            prepared.store.verify(shard.input)
+                content.verify(member.prompt)
+                content.verify(member.payload)
+            content.verify(shard.input)
             return
         if manifest.ordinary_partition is not None:
             raise IntegrityError("Anthropic Batch wave retry lacks its authorization")
