@@ -26,13 +26,19 @@ from typer.testing import CliRunner
 
 from judgmentllm.cli import app
 from judgmentllm.config import BulkLimits, RunSpecV4
+from judgmentllm.decisions.handoff import DecisionsHandoffReportV5
 from judgmentllm.execution import managed_decisions
 from judgmentllm.execution.managed_decisions import (
     claim_managed_decisions_work,
     forward_managed_decisions,
 )
 from judgmentllm.execution.session import ExecutionWork
-from judgmentllm.lifecycle import get_managed_storage, run_bulk_live
+from judgmentllm.lifecycle import (
+    get_managed_storage,
+    publish_decisions_results,
+    read_decisions_results,
+    run_bulk_live,
+)
 from judgmentllm.persistence import authority
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import AuthorityNotReady, ManagedCatalog
@@ -122,6 +128,36 @@ def test_managed_preparation_identity_and_seal_through_public_commands(
     assert held.exit_code != 0
     with authority_repository(catalog, read_only=True) as repository:
         assert tuple(repository.iter_submissions(run_id)) == ()
+
+
+def test_managed_unstarted_bulk_cut_regenerates_absent_reservation_cells(
+    private_directory: Path,
+) -> None:
+    spec = spec_for(private_directory / "inputs")
+    spec = spec.model_copy(
+        update={"execution": spec.execution.model_copy(update={"mode": "bulk_live"})}
+    )
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    run_id = "unstarted-bulk"
+    with prepare_managed_decisions_run(spec, store=catalog.root, run_id=run_id):
+        pass
+
+    destination = private_directory / "unstarted-cut"
+    cut = publish_decisions_results(
+        run_id, store=catalog.root, destination=destination, snapshot=True
+    )
+    assert isinstance(cut, DecisionsHandoffReportV5)
+    assert cut.coverage.planned_requests == 1
+    assert cut.coverage.admitted_assessments == cut.result_high_water_mark == 0
+    assert not cut.coverage.execution_settled
+    delivered = read_decisions_results(
+        run_id,
+        store=None,
+        handoff_sha256=cut.handoff_sha256,
+        destination=destination,
+    )
+    assert delivered.coverage == cut.coverage and delivered.jsonl == ""
 
 
 @pytest.mark.parametrize("interrupt", [False, True])

@@ -225,7 +225,8 @@ def _regenerate_csv(
         for line in stream:
             record = row_type.model_validate_json(line).model_dump(mode="json")
             writer.writerow(
-                canonical_bytes(record[column]).decode("utf-8") for column in columns
+                canonical_bytes(record.get(column)).decode("utf-8")
+                for column in columns
             )
 
 
