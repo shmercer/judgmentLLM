@@ -8,6 +8,10 @@ from typing import Literal
 import pytest
 from openai_batch_fixture import specification
 from test_managed_decisions_cut import private_directory as private_directory
+from test_prepared_request_preview import (  # pyright: ignore[reportPrivateUsage]
+    _explicit_choice_config,  # pyright: ignore[reportPrivateUsage]
+    _explicit_config,  # pyright: ignore[reportPrivateUsage]
+)
 from typer.testing import CliRunner
 
 from judgmentllm.anthropic_batch_transport import batch_context as anthropic_context
@@ -272,3 +276,61 @@ def test_managed_batch_preparation_preserves_production_seal(
                 )
 
     asyncio.run(require_existing_controller())
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+@pytest.mark.parametrize("pairwise", [False, True])
+def test_managed_explicit_cache_prepares_and_reopens_without_dispatch(
+    private_directory: Path, provider: str, pairwise: bool
+) -> None:
+    materials = private_directory / "inputs"
+    materials.mkdir()
+    config = (
+        _explicit_choice_config(materials, provider=provider)
+        if pairwise
+        else _explicit_config(materials, provider=provider)
+    )
+    if pairwise:
+        cfg = json.loads(config.read_text())
+        cfg["generation"] = {"max_output_tokens": 2048}
+        config.write_text(json.dumps(cfg))
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    status = prepare_batch(
+        config,
+        store=catalog.root,
+        run_id="explicit",
+        job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
+    )
+    assert status.source_manifest_sha256 is not None
+    assert status.batch.jobs == 2
+    assert status.batch.accepted_jobs == 0
+    assert get_batch_status("explicit", store=catalog.root) == status
+    with authority_repository(catalog, read_only=True) as repository:
+        seal = repository.get_manifest("explicit").artifact
+        manifest = parse_executable_manifest(
+            repository.read_retained_artifact("explicit", seal)
+        )
+        assert isinstance(
+            manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+        )
+        assert manifest.cache_policy_version == 3
+        assert manifest.ordinary_partition is not None
+        assert manifest.batch_shard_count == 2
+        for _, (member,) in iter_verified_batch_shards(repository, manifest):
+            payload = json.loads(
+                repository.read_retained_artifact("explicit", member.payload)
+            )
+            if provider == "openai":
+                assert payload["prompt_cache_options"] == {"mode": "explicit"}
+                content = payload["input"][0]["content"]
+                marker = "prompt_cache_breakpoint"
+            else:
+                content = payload["messages"][0]["content"]
+                marker = "cache_control"
+            assert all(marker in block for block in content[:-1])
+            assert marker not in content[-1]
+    with pytest.raises(LifecycleError, match="original.*scope|separate qualification"):
+        submit_batch("explicit", store=catalog.root)
+    with authority_repository(catalog, read_only=True) as repository:
+        assert tuple(repository.iter_submissions("explicit")) == ()

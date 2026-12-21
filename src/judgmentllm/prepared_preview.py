@@ -78,10 +78,9 @@ _BATCH_ARTIFACT_LIMIT = 16 * 1024 * 1024
 _BATCH_SCHEMA_LIMIT = 1024 * 1024
 _PRIVACY_CHAR_LIMIT = 16 * 1024 * 1024
 _UNSUPPORTED_ROUTE = (
-    "Prepared request preview supports production V4 Decisions and V3 OpenAI "
-    "Responses native Batch rubric scoring on gpt-6.1-terra or gpt-6-luna "
-    "with native output and built-in or simple templates, plus V3 Gemini Developer "
-    "native Batch forced-choice comparisons and supported explicit-cache Batch candidates."
+    "Prepared request preview supports production V4 Decisions and supported V3 "
+    "native Batch rubric scoring and forced-choice comparisons on OpenAI Responses, "
+    "Anthropic Messages, and Gemini Developer, including supported explicit-cache candidates."
 )
 _DECISIONS_ROUTES = (
     ("openai", "decisions"),
@@ -716,11 +715,13 @@ def _openai_batch_preview(
     return report.model_copy(update={"requests": tuple(entries)})
 
 
-def _charge_cache_report_entry(entry: PreparedRequestEntry, remaining: int) -> int:
-    assert entry.cache is not None and entry.prompt_text is not None
+def _charge_batch_report_entry(entry: PreparedRequestEntry, remaining: int) -> int:
+    assert entry.prompt_text is not None
     # Reserve space for the separately counted fields, task separators,
     # and cohort warnings and counts added to the marker records later.
-    remaining -= 64 + 2 * len(entry.tasks) + 32 * len(entry.cache.prefixes)
+    remaining -= 64 + 2 * len(entry.tasks)
+    if entry.cache is not None:
+        remaining -= 32 * len(entry.cache.prefixes)
     encoder = json.JSONEncoder()
     metadata = entry.model_dump(
         mode="json", exclude={"tasks", "prompt_text", "payload_text"}
@@ -745,7 +746,7 @@ def _charge_cache_report_entry(entry: PreparedRequestEntry, remaining: int) -> i
     return remaining
 
 
-def _explicit_batch_preview(
+def _responses_or_messages_batch_preview(
     spec: RunSpecV3,
     source_bytes: int,
     sources: dict[Path, FileSignature],
@@ -839,9 +840,10 @@ def _explicit_batch_preview(
     report_remaining = (
         _PREVIEW_BYTE_LIMIT - 1024 - len(json.dumps(report.model_dump(mode="json")))
     )
+    explicit = spec.execution.cache_policy == "explicit"
     _, estimate = (
         _estimator()
-        if spec.provider == "openai" and spec.capture == "full"
+        if explicit and spec.provider == "openai" and spec.capture == "full"
         else (None, None)
     )
     preview_warnings: dict[WarningCode, PreparedCacheWarning] = {
@@ -921,59 +923,74 @@ def _explicit_batch_preview(
                 position += 1
                 continue
 
-            wire_blocks: tuple[str, ...] = ()
-            if (
-                isinstance(rendered, RenderedProductionPromptV1)
-                and rendered.explicit_cache
-            ):
-                prefixes = rendered.explicit_cache.prefixes
-                ttl, minimum = rendered.explicit_cache.effective_ttl, 1024
-                if estimate is not None:
-                    wire_blocks = rendered.explicit_cache.blocks(rendered.text)[:-1]
-            elif (
-                isinstance(rendered, RenderedAnthropicPromptV1)
-                and rendered.cache_prefixes
-            ):
-                prefixes = rendered.cache_prefixes
-                ttl, minimum = rendered.output_commitment.request_policy.cache_ttl, 512
-            else:
-                raise IntegrityError("Explicit Batch preview lacks protected prefixes.")
-            assert ttl is not None and spec.prompt.cache_breakpoints is not None
-            marks: list[PreparedCachePrefixV1] = []
-            history: list[str] = []
-            for index, (selector, prefix) in enumerate(
-                zip(spec.prompt.cache_breakpoints, prefixes, strict=True), 1
-            ):
-                history.append(prefix.prefix_sha256)
-                cohort = semantic_digest(
-                    "batch-explicit-cache-cohort-v1",
-                    [
-                        context,
-                        ttl,
-                        rendered.output_commitment.sdk_config_fragment_text,
-                        rendered.output_commitment.reasoning_policy,
-                        spec.generation,
-                        history,
-                    ],
-                )
-                counts[cohort] += 1
-                cohorts[selector].add(cohort)
-                joined, separate = estimate_prefix_tokens(wire_blocks[:index], estimate)
-                marks.append(
-                    PreparedCachePrefixV1(
-                        marker=selector,
-                        prefix=ByteCommitment(
-                            sha256=prefix.prefix_sha256, byte_length=prefix.prefix_bytes
-                        ),
-                        cohort_sha256=cohort,
-                        matching_requests=1,
-                        estimated_tokens=joined,
-                        wire_block_estimated_tokens=separate,
-                        warnings=tuple(
-                            preview_warnings[warning]
-                            for warning in prefix_token_warnings(joined, separate)
-                        ),
+            cache = None
+            if explicit:
+                wire_blocks: tuple[str, ...] = ()
+                if (
+                    isinstance(rendered, RenderedProductionPromptV1)
+                    and rendered.explicit_cache
+                ):
+                    prefixes = rendered.explicit_cache.prefixes
+                    ttl, minimum = rendered.explicit_cache.effective_ttl, 1024
+                    if estimate is not None:
+                        wire_blocks = rendered.explicit_cache.blocks(rendered.text)[:-1]
+                elif (
+                    isinstance(rendered, RenderedAnthropicPromptV1)
+                    and rendered.cache_prefixes
+                ):
+                    prefixes = rendered.cache_prefixes
+                    ttl, minimum = (
+                        rendered.output_commitment.request_policy.cache_ttl,
+                        512,
                     )
+                else:
+                    raise IntegrityError(
+                        "Explicit Batch preview lacks protected prefixes."
+                    )
+                assert ttl is not None and spec.prompt.cache_breakpoints is not None
+                marks: list[PreparedCachePrefixV1] = []
+                history: list[str] = []
+                for index, (selector, prefix) in enumerate(
+                    zip(spec.prompt.cache_breakpoints, prefixes, strict=True), 1
+                ):
+                    history.append(prefix.prefix_sha256)
+                    cohort = semantic_digest(
+                        "batch-explicit-cache-cohort-v1",
+                        [
+                            context,
+                            ttl,
+                            rendered.output_commitment.sdk_config_fragment_text,
+                            rendered.output_commitment.reasoning_policy,
+                            spec.generation,
+                            history,
+                        ],
+                    )
+                    counts[cohort] += 1
+                    cohorts[selector].add(cohort)
+                    joined, separate = estimate_prefix_tokens(
+                        wire_blocks[:index], estimate
+                    )
+                    marks.append(
+                        PreparedCachePrefixV1(
+                            marker=selector,
+                            prefix=ByteCommitment(
+                                sha256=prefix.prefix_sha256,
+                                byte_length=prefix.prefix_bytes,
+                            ),
+                            cohort_sha256=cohort,
+                            matching_requests=1,
+                            estimated_tokens=joined,
+                            wire_block_estimated_tokens=separate,
+                            warnings=tuple(
+                                preview_warnings[warning]
+                                for warning in prefix_token_warnings(joined, separate)
+                            ),
+                        )
+                    )
+                cache = PreparedBatchCacheV1(
+                    effective_ttl=ttl,
+                    provider_reference_tokens=minimum,
+                    prefixes=tuple(marks),
                 )
             if matches:
                 entry = _entry(
@@ -1006,11 +1023,6 @@ def _explicit_batch_preview(
                         choice_aliases=ESSAY_ALIASES,
                     ),
                 )
-                cache = PreparedBatchCacheV1(
-                    effective_ttl=ttl,
-                    provider_reference_tokens=minimum,
-                    prefixes=tuple(marks),
-                )
                 selected_entry = entry.model_copy(
                     update={
                         "prompt_text": rendered.text,
@@ -1018,7 +1030,7 @@ def _explicit_batch_preview(
                         "cache": cache,
                     }
                 )
-                report_remaining = _charge_cache_report_entry(
+                report_remaining = _charge_batch_report_entry(
                     selected_entry, report_remaining
                 )
                 selected.append(selected_entry)
@@ -1034,7 +1046,9 @@ def _explicit_batch_preview(
         return PreparedRequestPreviewV1(availability="minimal_capture")
     entries: list[PreparedRequestEntry] = []
     for entry in selected:
-        assert entry.cache is not None
+        if entry.cache is None:
+            entries.append(entry)
+            continue
         cache = entry.cache.model_copy(
             update={
                 "prefixes": tuple(
@@ -1058,14 +1072,25 @@ def _gemini_batch_preview(
     spec: RunSpecV3,
     source_bytes: int,
     sources: dict[Path, FileSignature],
-    pair_uid: str,
+    item_id: str | None,
+    pair_uid: str | None,
     trait_id: str | None,
 ) -> PreparedRequestPreviewV1:
-    from judgmentllm.gemini_batch_transport import batch_context, compile_member
+    from judgmentllm.gemini_batch_transport import (
+        batch_context,
+        compile_member,
+        execution_context,
+    )
 
+    execution_context(spec)
     context = batch_context(spec)
     template, source_bytes = _batch_sources(spec, source_bytes, sources)
-    _validate_batch_templates(spec, template, plan_run(spec))
+    plan = plan_run(spec)
+    _validate_batch_templates(spec, template, plan)
+    max_responses = None
+    if spec.rubric is not None:
+        _bound_batch_schemas(spec, plan.trait_groups)
+        max_responses = _rubric_response_limit(spec, plan, context.limits.max_members)
 
     def read_records(
         source: InputSpec, kind: Literal["response", "pair"]
@@ -1083,119 +1108,155 @@ def _gemini_batch_preview(
     responses: dict[str, ResponseItem] = {}
     for response in read_records(spec.input, "response"):
         assert isinstance(response, ResponseItem)
+        if max_responses is not None and len(responses) >= max_responses:
+            raise _PreviewLimitError(_BATCH_RUBRIC_LIMIT)
         if response.item_id in responses:
             raise ValueError("Duplicate response ID.")
         responses[response.item_id] = response
 
-    assert spec.pairs is not None
     criteria = {criterion.trait_id for criterion in spec.criteria}
     seen: set[str] = set()
     report = _report(spec, context.protocol)
     config_digest = configuration_digest(spec)
     shard_id = stable_id("native-batch-shard", _PREVIEW_RUN_ID, 0)
     remaining = min(_BATCH_ARTIFACT_LIMIT, context.limits.max_input_bytes)
-    entry = None
+    report_remaining = (
+        _PREVIEW_BYTE_LIMIT - 1024 - len(json.dumps(report.model_dump(mode="json")))
+    )
+    entries: list[PreparedRequestEntry] = []
     found = False
-    for position, pair in enumerate(read_records(spec.pairs, "pair")):
-        assert isinstance(pair, PairTask)
-        if position >= min(64, context.limits.max_members):
-            raise _PreviewLimitError("Gemini Batch preview allows up to 64 requests.")
-        if pair.pair_uid in seen:
-            raise ValueError("Duplicate presented pair UID.")
-        seen.add(pair.pair_uid)
-        if pair.trait_id not in criteria:
-            raise ValueError("Pair references an unknown criterion.")
-        if pair.left_item_id not in responses or pair.right_item_id not in responses:
-            raise ValueError("Pair references a missing response.")
+    position = 0
+    inputs = (
+        responses.values() if spec.pairs is None else read_records(spec.pairs, "pair")
+    )
+    for record in inputs:
+        pair = record if isinstance(record, PairTask) else None
+        if pair is not None:
+            if pair.pair_uid in seen:
+                raise ValueError("Duplicate presented pair UID.")
+            seen.add(pair.pair_uid)
+            if pair.trait_id not in criteria:
+                raise ValueError("Pair references an unknown criterion.")
+            if (
+                pair.left_item_id not in responses
+                or pair.right_item_id not in responses
+            ):
+                raise ValueError("Pair references a missing response.")
 
         def lookup(
-            kind: Literal["response", "pair"], identifier: str, record: PairTask = pair
+            kind: Literal["response", "pair"],
+            identifier: str,
+            record: PairTask | ResponseItem = record,
         ) -> ResponseItem | PairTask:
-            if kind == "pair" and identifier == record.pair_uid:
+            if (
+                kind == "pair"
+                and isinstance(record, PairTask)
+                and identifier == record.pair_uid
+            ):
                 return record
+            if kind != "response" or identifier not in responses:
+                raise ValueError("Assessment references a missing input.")
             return responses[identifier]
 
-        (request,) = plan_record(spec, pair, template_text=template)
-        attempt_id, key = initial_batch_member_ids(_PREVIEW_RUN_ID, request.request_uid)
-        # Reserve space for the fixed forced-choice schema, settings and row
-        # framing. ASCII JSON can use six bytes per prompt byte in both body and row.
-        prompt_limit = min(
-            spec.prompt.limits.max_output_bytes, (remaining - 1024) // 13
+        matches_input = (
+            pair.pair_uid == pair_uid
+            if pair is not None
+            else isinstance(record, ResponseItem) and record.item_id == item_id
         )
-        if prompt_limit <= 0:
-            raise _PreviewLimitError(_BATCH_LIMIT)
-        limits = spec.prompt.limits.model_copy(
-            update={"max_output_bytes": prompt_limit}
-        )
-        render_spec = spec.model_copy(
-            update={"prompt": spec.prompt.model_copy(update={"limits": limits})}
-        )
-        try:
-            compiled = compile_member(
-                render_spec, request, lookup, member_key=key, template=template
+        for request in plan_record(spec, record, template_text=template):
+            if position >= min(64, context.limits.max_members):
+                raise _PreviewLimitError(
+                    "Gemini Batch preview allows up to 64 requests."
+                )
+            attempt_id, key = initial_batch_member_ids(
+                _PREVIEW_RUN_ID, request.request_uid
             )
-        except PromptError:
-            raise _PreviewLimitError(
-                "Batch preview could not render within its prompt and Batch byte limits."
-            ) from None
-        remaining -= len(compiled.prompt) + len(compiled.payload) + len(compiled.row)
-        if remaining < 0:
-            raise _PreviewLimitError(_BATCH_LIMIT)
-        prompt_text = compiled.prompt.decode("utf-8")
-        payload_text = compiled.payload.decode("utf-8")
-        if private_preview_content(prompt_text) or private_preview_content(
-            parse_json(payload_text)
-        ):
-            raise _Withheld
-        if pair.pair_uid != pair_uid or (
-            trait_id is not None and trait_id != pair.trait_id
-        ):
-            continue
-        found = True
-        if spec.capture == "minimal":
-            continue
-        dependency = _request_dependency(
-            config_digest,
-            request,
-            pair,
-            responses[pair.left_item_id],
-            responses[pair.right_item_id],
-        )
-        entry = _entry(
-            dependency,
-            attempt_id=attempt_id,
-            membership_sha256=semantic_digest(
-                "attempt-membership", [task.task_id for task in request.tasks]
-            ),
-            prompt=ByteCommitment(
-                sha256=bytes_digest(compiled.prompt), byte_length=len(compiled.prompt)
-            ),
-            payload=ByteCommitment(
-                sha256=bytes_digest(compiled.payload), byte_length=len(compiled.payload)
-            ),
-            batch_member=BatchPreviewMember(
-                shard_id=shard_id,
-                member_key=key,
-                position=position,
-                row_sha256=bytes_digest(compiled.row),
-                row_bytes=len(compiled.row),
-            ),
-            batch_choice=BatchChoicePreview(
-                original_order=(pair.left_item_id, pair.right_item_id),
-                presented_order=(pair.presented_order[0], pair.presented_order[1]),
-                choice_aliases=ESSAY_ALIASES,
-            ),
-        )
-        if (
-            1024
-            + len(json.dumps(entry.model_dump(mode="json")))
-            + 6 * (len(compiled.prompt) + len(compiled.payload))
-            > _PREVIEW_BYTE_LIMIT
-        ):
-            raise _PreviewLimitError(_REPORT_LIMIT)
-        entry = entry.model_copy(
-            update={"prompt_text": prompt_text, "payload_text": payload_text}
-        )
+            # Account for initial framing and potential JSON escaping in both body and row.
+            prompt_limit = min(
+                spec.prompt.limits.max_output_bytes, (remaining - 1024) // 13
+            )
+            if prompt_limit <= 0:
+                raise _PreviewLimitError(_BATCH_LIMIT)
+            bounded = spec.model_copy(
+                update={
+                    "prompt": spec.prompt.model_copy(
+                        update={
+                            "limits": spec.prompt.limits.model_copy(
+                                update={"max_output_bytes": prompt_limit}
+                            ),
+                        }
+                    ),
+                }
+            )
+            try:
+                compiled = compile_member(
+                    bounded, request, lookup, member_key=key, template=template
+                )
+            except PromptError:
+                raise _PreviewLimitError(
+                    "Batch preview could not render within its prompt and Batch byte limits."
+                ) from None
+            remaining -= (
+                len(compiled.prompt) + len(compiled.payload) + len(compiled.row)
+            )
+            if remaining < 0:
+                raise _PreviewLimitError(_BATCH_LIMIT)
+            prompt_text = compiled.prompt.decode("utf-8")
+            payload_text = compiled.payload.decode("utf-8")
+            if private_preview_content(prompt_text) or private_preview_content(
+                parse_json(payload_text)
+            ):
+                raise _Withheld
+
+            member_position = position
+            position += 1
+            if not matches_input or (
+                trait_id is not None and trait_id not in request.trait_ids
+            ):
+                continue
+            found = True
+            if spec.capture == "minimal":
+                continue
+            dependency = _request_dependency(
+                config_digest,
+                request,
+                record,
+                None if pair is None else responses[pair.left_item_id],
+                None if pair is None else responses[pair.right_item_id],
+            )
+            entry = _entry(
+                dependency,
+                attempt_id=attempt_id,
+                membership_sha256=semantic_digest(
+                    "attempt-membership", [task.task_id for task in request.tasks]
+                ),
+                prompt=ByteCommitment(
+                    sha256=bytes_digest(compiled.prompt),
+                    byte_length=len(compiled.prompt),
+                ),
+                payload=ByteCommitment(
+                    sha256=bytes_digest(compiled.payload),
+                    byte_length=len(compiled.payload),
+                ),
+                batch_member=BatchPreviewMember(
+                    shard_id=shard_id,
+                    member_key=key,
+                    position=member_position,
+                    row_sha256=bytes_digest(compiled.row),
+                    row_bytes=len(compiled.row),
+                ),
+                batch_choice=None
+                if pair is None
+                else BatchChoicePreview(
+                    original_order=(pair.left_item_id, pair.right_item_id),
+                    presented_order=(pair.presented_order[0], pair.presented_order[1]),
+                    choice_aliases=ESSAY_ALIASES,
+                ),
+            ).model_copy(
+                update={"prompt_text": prompt_text, "payload_text": payload_text}
+            )
+            report_remaining = _charge_batch_report_entry(entry, report_remaining)
+            entries.append(entry)
 
     for path, generation in sources.items():
         require_signature(path, generation)
@@ -1203,9 +1264,9 @@ def _gemini_batch_preview(
         raise LifecycleError(
             "not_found", "Selection is absent from prepared membership."
         )
-    if entry is None:
+    if spec.capture == "minimal":
         return PreparedRequestPreviewV1(availability="minimal_capture")
-    return report.model_copy(update={"requests": (entry,)})
+    return report.model_copy(update={"requests": tuple(entries)})
 
 
 def _bounded_artifacts(
@@ -1229,7 +1290,9 @@ def _bounded_artifacts(
 
 def _root_scope(
     document: object,
-) -> Literal["openai_batch", "gemini_batch", "explicit_batch", "decisions"]:
+) -> Literal[
+    "openai_batch", "gemini_batch", "responses_or_messages_batch", "decisions"
+]:
     if not isinstance(document, dict):
         raise ValueError("Prepared preview configuration must contain a mapping.")
     fields = cast(dict[str, object], document)
@@ -1253,41 +1316,47 @@ def _root_scope(
     prompt = cast(dict[str, object], prompt)
     if prompt.get("structured_output") != "native":
         raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
-    if (
-        route == ("gemini", "models.generate_content")
-        and fields.get("task_kind") == "pairwise"
-    ):
+    kind = fields.get("task_kind")
+    if kind not in ("rubric", "pairwise"):
+        raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
+
+    policy = execution.get("cache_policy")
+    model = fields.get("model")
+    openai = (
+        route == ("openai", "responses")
+        and isinstance(model, str)
+        and model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
+        and prompt.get("native_mechanism") == OPENAI_CACHE_MECHANISM
+    )
+    anthropic = (
+        route == ("anthropic", "messages")
+        and isinstance(model, str)
+        and model in ANTHROPIC_EXPLICIT_BATCH_MODELS
+        and prompt.get("native_mechanism") == ANTHROPIC_CACHE_MECHANISM
+    )
+    markers = prompt.get("cache_breakpoints")
+    if route == ("gemini", "models.generate_content"):
         scope = "gemini_batch"
     elif (
-        execution.get("cache_policy") == "explicit"
-        and isinstance(model := fields.get("model"), str)
+        (openai or anthropic)
         and execution.get("tier") is None
         and execution.get("bulk_limits") is None
-        and isinstance(prompt.get("cache_breakpoints"), list)
-        and 1 <= len(cast(list[object], prompt["cache_breakpoints"])) <= 4
         and prompt.get("advanced", False) is False
-        and (
-            route == ("openai", "responses")
-            and model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
-            and prompt.get("native_mechanism") == OPENAI_CACHE_MECHANISM
-            or route == ("anthropic", "messages")
-            and model in ANTHROPIC_EXPLICIT_BATCH_MODELS
-            and prompt.get("native_mechanism") == ANTHROPIC_CACHE_MECHANISM
-        )
     ):
-        scope = "explicit_batch"
-    elif (
-        route == ("openai", "responses")
-        and fields.get("model") in ("gpt-6.1-terra", "gpt-6-luna")
-        and fields.get("task_kind") == "rubric"
-        and prompt.get("native_mechanism") == OPENAI_CACHE_MECHANISM
-        and prompt.get("advanced", False) is False
-        and prompt.get("cache_breakpoints") is None
-        and execution.get("cache_policy") in (None, "off")
-        and execution.get("tier") is None
-        and execution.get("bulk_limits") is None
-    ):
-        scope = "openai_batch"
+        if (
+            policy == "explicit"
+            and isinstance(markers, list)
+            and 1 <= len(cast(list[object], markers)) <= 4
+        ):
+            scope = "responses_or_messages_batch"
+        elif policy in (None, "off") and markers is None:
+            scope = (
+                "openai_batch"
+                if openai and kind == "rubric"
+                else "responses_or_messages_batch"
+            )
+        else:
+            raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
     else:
         raise LifecycleError("unsupported_capability", _UNSUPPORTED_ROUTE)
 
@@ -1392,17 +1461,20 @@ def _preview(
     ):
         raise ValueError("select item_id for rubric or an exact pair_uid for pairwise")
     if isinstance(spec, RunSpecV3):
-        if spec.execution.cache_policy == "explicit":
-            return _explicit_batch_preview(
+        if is_gemini_developer_batch(spec):
+            return _gemini_batch_preview(
                 spec, source_bytes, sources, item_id, pair_uid, trait_id
             )
-        if is_gemini_developer_batch(spec):
-            assert pair_uid is not None
-            return _gemini_batch_preview(
-                spec, source_bytes, sources, pair_uid, trait_id
-            )
-        assert item_id is not None
-        return _openai_batch_preview(spec, source_bytes, sources, item_id, trait_id)
+        if (
+            spec.provider == "openai"
+            and spec.task_kind == "rubric"
+            and spec.execution.cache_policy == "off"
+        ):
+            assert item_id is not None
+            return _openai_batch_preview(spec, source_bytes, sources, item_id, trait_id)
+        return _responses_or_messages_batch_preview(
+            spec, source_bytes, sources, item_id, pair_uid, trait_id
+        )
     with tempfile.TemporaryDirectory(
         prefix="judgmentllm-prepared-preview-"
     ) as temporary:

@@ -389,6 +389,8 @@ def _prepare_batch(
             raise ValueError(
                 "OpenAI job options require ordinary OpenAI Batch preparation"
             )
+        root = discover_store(store, spec)
+        managed = directory_uses_authority(root)
         if openai:
             from judgmentllm.openai_batch_transport import (
                 ordinary_partition_override,
@@ -400,7 +402,9 @@ def _prepare_batch(
                 options = OpenAIJobOptionsV1.model_validate_json(
                     openai_job_options.model_dump_json()
                 )
-                partition_override = ordinary_partition_override(spec, options)
+                partition_override = ordinary_partition_override(
+                    spec, options, offline_explicit=managed
+                )
             if mock is not None:
                 raise ValueError("mock controls cannot configure an OpenAI Batch run")
         elif spec.provider == "anthropic":
@@ -435,8 +439,6 @@ def _prepare_batch(
             require_vertex_batch(spec)
         else:
             require_mock_batch(spec)
-        root = discover_store(store, spec)
-        managed = directory_uses_authority(root)
         if managed and spec.provider == "vertex":
             raise LifecycleError(
                 "unsupported_capability",

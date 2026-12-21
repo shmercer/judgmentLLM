@@ -16,6 +16,10 @@ inputs:
   socket-filter:
     description: Existing R Linux harness with a block_sockets function
     required: true
+  sdk-set:
+    description: Install the Anthropic SDK or the three study Batch provider SDKs
+    required: false
+    default: anthropic
 
 runs:
   using: composite
@@ -46,10 +50,11 @@ runs:
       shell: bash
       env:
         PIN: ${{ inputs.pin }}
+        SDK_SET: ${{ inputs.sdk-set }}
       run: |
         stage=$(mktemp -d "$RUNNER_TEMP/jllm-managed-r.XXXXXXXX")
         printf 'directory=%s\n' "$stage" >> "$GITHUB_OUTPUT"
-        bash "$GITHUB_ACTION_PATH/install.sh" "$PIN" "$GITHUB_WORKSPACE/managed-r-backend-source" "$stage"
+        bash "$GITHUB_ACTION_PATH/install.sh" "$PIN" "$GITHUB_WORKSPACE/managed-r-backend-source" "$stage" "$SDK_SET"
     - name: Run the installed R interruption, recovery and Batch witnesses offline
       shell: bash
       env:

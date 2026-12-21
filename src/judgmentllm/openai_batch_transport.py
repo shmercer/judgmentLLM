@@ -128,14 +128,19 @@ def require_openai_batch(spec: RunSpecification) -> RunSpecV3:
     return spec
 
 
-def ordinary_partition(spec: RunSpecification) -> OpenAIOrdinaryPartitionV1 | None:
+def ordinary_partition(
+    spec: RunSpecification, *, offline_explicit: bool = False
+) -> OpenAIOrdinaryPartitionV1 | None:
     if (
         isinstance(spec, RunSpecV3)
         and spec.provider == "openai"
         and spec.endpoint == "responses"
         and spec.model in OPENAI_RESPONSES_BATCH_NATIVE_MODELS
         and spec.prompt.structured_output == "native"
-        and spec.execution.cache_policy == "off"
+        and (
+            spec.execution.cache_policy == "off"
+            or (offline_explicit and spec.cache_policy_version == 3)
+        )
         and spec.capture == "full"
         and spec.generation is not None
         and spec.generation.max_output_tokens is not None
@@ -167,9 +172,12 @@ def _ordinary_job_partition(
 
 
 def ordinary_partition_override(
-    spec: RunSpecification, options: OpenAIJobOptionsV1
+    spec: RunSpecification,
+    options: OpenAIJobOptionsV1,
+    *,
+    offline_explicit: bool = False,
 ) -> OpenAIOrdinaryPartitionV1:
-    if ordinary_partition(spec) is None:
+    if ordinary_partition(spec, offline_explicit=offline_explicit) is None:
         raise ValueError(
             "OpenAI job options require native Responses Batch, full capture and an output cap"
         )

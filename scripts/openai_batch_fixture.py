@@ -1141,8 +1141,16 @@ def main() -> None:
                 if service.get("original_wave_members") is not None:
                     ordinary_partition = openai_batch_transport.ordinary_partition
 
-                    def reduced_partition(spec: Any) -> Any:
-                        partition = ordinary_partition(spec)
+                    def reduced_partition(
+                        spec: Any, *, offline_explicit: bool = False
+                    ) -> Any:
+                        # Earlier pinned wheels call the fixture without this
+                        # option. Preserve the real admission decision in both.
+                        partition = (
+                            ordinary_partition(spec, offline_explicit=True)
+                            if offline_explicit
+                            else ordinary_partition(spec)
+                        )
                         if partition is not None:
                             return OpenAIOrdinaryPartitionV1(
                                 max_requests=service.get("original_wave_members"),

@@ -914,24 +914,39 @@ def prepare_run(
                 )
                 from judgmentllm.openai_batch_transport import ordinary_partition
 
+                managed_explicit = (
+                    repository.managed_authority and manifest.cache_policy_version == 3
+                )
                 partition = (
-                    (_openai_partition_override or ordinary_partition(spec))
+                    (
+                        _openai_partition_override
+                        or (
+                            ordinary_partition(spec, offline_explicit=True)
+                            if managed_explicit
+                            else ordinary_partition(spec)
+                        )
+                    )
                     if _ordinary_openai_batch
                     and isinstance(manifest, ExecutableRunManifestV13)
                     and manifest.batch_context.limits == BatchLimitsV1()
                     else None
                 )
-                messages_partition = (
-                    (
-                        anthropic_partition(spec, _anthropic_job_targets)
-                        if _anthropic_job_targets is not None
-                        else anthropic_partition(spec)
-                    )
-                    if _ordinary_anthropic_batch
+                messages_partition = None
+                if (
+                    _ordinary_anthropic_batch
                     and isinstance(manifest, ExecutableRunManifestV14)
                     and _batch_job_targets is None
-                    else None
-                )
+                ):
+                    if managed_explicit:
+                        messages_partition = anthropic_partition(
+                            spec, _anthropic_job_targets, offline_explicit=True
+                        )
+                    elif _anthropic_job_targets is not None:
+                        messages_partition = anthropic_partition(
+                            spec, _anthropic_job_targets
+                        )
+                    else:
+                        messages_partition = anthropic_partition(spec)
                 if _anthropic_job_targets is not None and messages_partition is None:
                     raise ValueError(
                         "Job targets require ordinary Anthropic Batch preparation"
@@ -959,6 +974,7 @@ def prepare_run(
                         shard_count > 1
                         or member_count > 32
                         or _openai_partition_override is not None
+                        or manifest.cache_policy_version == 3
                     )
                     if not wave_run:
                         ((shard, _),) = iter_verified_batch_shards(repository, manifest)

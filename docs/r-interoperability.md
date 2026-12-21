@@ -1577,9 +1577,10 @@ provider body, where shared input and question instructions are separate.
 For OpenAI Responses native Batch
 on `gpt-6.1-terra` or `gpt-6-luna`, `prompt_text` is the committed prompt and
 the parsed body contains `text$format$schema`. Keep its property order, the
-ordered traits and exemplar IDs, and the `batch_member` identity when comparing
-with a local preparation using run ID `preview`. For Gemini Developer native
-Batch forced choice, read the winner schema from
+ordered traits and exemplar IDs. Compare the framed row commitment using run
+ID `preview` and verify actual job/shard binding from the sealed preparation.
+For Anthropic Messages, inspect `output_config$format$schema`. For Gemini
+Developer native Batch, read the rubric or winner schema from
 `generationConfig$responseJsonSchema` in the parsed body. Keep
 `batch_choice$original_order` and `batch_choice$presented_order` in their
 supplied order and map the aliases in `batch_choice$choice_aliases` by

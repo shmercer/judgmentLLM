@@ -581,6 +581,35 @@ def original_job_page(
     offset: int,
 ) -> tuple[tuple[AnthropicOriginalJobV1, ...], int]:
     """Verify the whole directory but retain only one page and its aggregate."""
+    if manifest.cache_policy_version == 3:
+        # The unqualified explicit-cache run has a sealed schedule but no
+        # authority to issue a create. Inspect its original plan without
+        # acquiring a sender or deriving ordinary wave authority.
+        if (
+            any(repository.iter_submissions(manifest.run_id))
+            or repository.connection.execute(
+                "SELECT 1 FROM batch_operations WHERE run_id=? LIMIT 1",
+                (manifest.run_id,),
+            ).fetchone()
+            is not None
+        ):
+            raise IntegrityError(
+                "Offline explicit-cache Batch contains remote operation evidence"
+            )
+        return (
+            tuple(
+                AnthropicOriginalJobV1(
+                    ordinal=shard.ordinal,
+                    shard_id=shard.shard_id,
+                    state="ready" if shard.ordinal == 0 else "capacity_waiting",
+                )
+                for shard, _ in iter_verified_batch_shards(
+                    repository, manifest, bounded_reads=True
+                )
+                if offset <= shard.ordinal < offset + STUDY_STATUS_PAGE_SIZE
+            ),
+            0,
+        )
     accepted = 0
     report: list[AnthropicOriginalJobV1] = []
     for job in _iter_jobs(
