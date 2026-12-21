@@ -180,14 +180,17 @@ def kill_after_create(directory: Path) -> dict[str, Any]:
                     raise RuntimeError("fixture cannot terminate itself")
                 process.terminate()
                 ended = time.monotonic() + 10
-                while (
-                    process.is_running()
-                    and process.status() != psutil.STATUS_ZOMBIE
-                    and time.monotonic() < ended
-                ):
-                    time.sleep(0.01)
-                if process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
-                    raise RuntimeError("synthetic executor did not terminate")
+                try:
+                    while (
+                        process.is_running()
+                        and process.status() != psutil.STATUS_ZOMBIE
+                    ):
+                        if time.monotonic() >= ended:
+                            raise RuntimeError("synthetic executor did not terminate")
+                        time.sleep(0.01)
+                except psutil.NoSuchProcess:
+                    # The verified executor can exit between is_running and status.
+                    pass
                 return {"terminated_owned_executor": True, "jobs": evidence["jobs"]}
         except (sqlite3.Error, FileNotFoundError, psutil.NoSuchProcess):
             pass

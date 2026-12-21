@@ -63,6 +63,20 @@ jobs:
       - *uv
       - *sync
       - run: uv run --offline --no-sync python ci/verify.py serial --coverage-file "$RUNNER_TEMP/coverage-serial.data"
+      - name: Measure managed branch coverage on the qualified Linux runtime
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/managed-venv
+        run: |
+          runtime="$RUNNER_TEMP/managed-python"
+          mkdir -p "$runtime"
+          archive="$runtime/runtime.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 \
+            'https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.12.16%2B20261211-x86_64-unknown-linux-gnu-install_only.tar.gz' \
+            --output "$archive"
+          printf '%s  %s\n' 'cd959f38722c05b785b263c2514ef9fae32ee0f216de415986e673d6af73dda7' "$archive" | sha256sum --check
+          tar --extract --gzip --file "$archive" --directory "$runtime"
+          uv sync --locked --all-extras --group dev --no-python-downloads --python "$runtime/python/bin/python3.12"
+          "$UV_PROJECT_ENVIRONMENT/bin/python" ci/verify.py managed-coverage --coverage-file "$RUNNER_TEMP/coverage-serial.data"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: standard-coverage-serial

@@ -30,8 +30,12 @@ uv run --offline --no-sync python ci/verify.py standard
 
 The runner uses a fresh temporary coverage dataset per run. The ordinary
 partition measures branches and the serial partition appends to that dataset.
-Coverage is reported once and the combined 85% floor applies. A failed test
-returns a failing exit status before the final report.
+Coverage is reported once and the combined 85% floor applies. Hosted Standard
+also augments the serial dataset with coverage from the managed tests on the
+qualified Linux runtime. To reproduce that step from the qualified runtime's
+development environment, run `python ci/verify.py managed-coverage
+--coverage-file <existing-serial-dataset>`. A failed test returns a failing
+exit status before the final report.
 
 ## Verify affected contracts
 
@@ -41,8 +45,12 @@ returns a failing exit status before the final report.
 - Verify actual R consumption of generated exports when changing affected
   cross-language contracts. Check IDs, ordering, attempts, probabilities,
   missingness and provenance. With Rscript and jsonlite installed, run
-  `uv run --offline --no-sync python ci/verify.py r`. Missing dependencies or
-  failed assertions fail the lane. The installed CLI/R lifecycle runs here too.
+  `uv run --offline --no-sync python ci/verify.py r`. The lane uses the source
+  checkout for test fixtures and a separate non-editable wheel for console
+  checks that require installed metadata. Set `JUDGMENTLLM_TEST_WHEEL_PYTHON`
+  to the Python executable in an existing wheel installation with the locked
+  test dependencies to verify an exact artifact. Missing dependencies or failed
+  assertions fail the lane.
   If jsonlite is in a personal R library, set `R_LIBS_USER` to that library
   before running the command. The test processes use a temporary home.
 - On the affected native OS, run the relevant pytest modules. For the full
