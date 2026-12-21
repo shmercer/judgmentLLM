@@ -2698,8 +2698,10 @@ def test_original_wave_retry_rechecks_evidence_under_ownership(
     ids=["single", "partitioned", "partitioned-wait"],
 )
 def test_r_reads_installed_comparative_wave_retry(
-    tmp_path: Path, partitioned: bool, wait: bool
+    tmp_path: Path, partitioned: bool, wait: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if (console_python := os.environ.get("JUDGMENTLLM_R_CONSOLE_PYTHON")) is not None:
+        monkeypatch.setenv("JUDGMENTLLM_TEST_WHEEL_PYTHON", console_python)
     original, combined = (
         exercise_partitioned_wave_retry(tmp_path, comparative=True, wait=wait)
         if partitioned

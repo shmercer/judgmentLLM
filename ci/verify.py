@@ -192,7 +192,7 @@ def verify(
                     "-e",
                     'stopifnot(requireNamespace("jsonlite", quietly=TRUE))',
                 )
-                wheel_python = os.environ.get("JUDGMENTLLM_TEST_WHEEL_PYTHON")
+                wheel_python = os.environ.get("JUDGMENTLLM_R_CONSOLE_PYTHON")
                 if not wheel_python:
                     wheel_env = scratch / "r-wheel"
                     run(
@@ -220,7 +220,7 @@ def verify(
                     "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
                 )
                 run(str(console), "installed-identity", "--json")
-                environment["JUDGMENTLLM_TEST_WHEEL_PYTHON"] = wheel_python
+                environment["JUDGMENTLLM_R_CONSOLE_PYTHON"] = wheel_python
                 pytest("r", "r_interop and not resource", "-n", "0")
                 run(
                     wheel_python,

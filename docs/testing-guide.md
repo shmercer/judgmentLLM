@@ -47,7 +47,7 @@ exit status before the final report.
   missingness and provenance. With Rscript and jsonlite installed, run
   `uv run --offline --no-sync python ci/verify.py r`. The lane uses the source
   checkout for test fixtures and a separate non-editable wheel for console
-  checks that require installed metadata. Set `JUDGMENTLLM_TEST_WHEEL_PYTHON`
+  checks that require installed metadata. Set `JUDGMENTLLM_R_CONSOLE_PYTHON`
   to the Python executable in an existing wheel installation with the locked
   test dependencies to verify an exact artifact. Missing dependencies or failed
   assertions fail the lane.
