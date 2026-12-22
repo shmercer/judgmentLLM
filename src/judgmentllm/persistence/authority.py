@@ -48,7 +48,7 @@ _BINDING = "authority-v1.json"
 _LEGACY = "registry.sqlite3"
 _FILES = (_DATABASE, _WAL, _LOCK)
 _FORMAT = "judgmentllm-managed-authority-v1"
-_CATALOG_SCOPE_WAIT_SECONDS = 0.25
+_CATALOG_SCOPE_WAIT_SECONDS = 0.5
 _CHECKPOINTS = {
     "PASSIVE": "PRAGMA main.wal_checkpoint(PASSIVE)",
     "RESTART": "PRAGMA main.wal_checkpoint(RESTART)",

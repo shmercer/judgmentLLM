@@ -467,6 +467,16 @@ def batch_scheduling_witnesses(
                 ]
             assert measurement[-1][1] == benchmark_requests
             total = sum(seconds for seconds, _ in measurement)
+            (work / "benchmark-timing.json").write_text(
+                json.dumps(
+                    {
+                        "public_collection_seconds": total,
+                        "collection_phase_seconds": phase_wall,
+                    }
+                )
+                + "\n",
+                encoding="ascii",
+            )
             print(
                 f"Full public R collection: {benchmark_requests} requests in "
                 f"{total:.2f}s ({benchmark_requests / total:.3f} physical results/s).",
