@@ -108,6 +108,46 @@ can be selected explicitly through `retry_scoring_batch()` or
 `retry_pairwise_batch()`. Keep the original results and usage receipt when
 reopening the cumulative result after retry.
 
+### Reopen a one-job Gemini Developer Batch
+
+Use native Gemini JSON Schema with `cache_policy = "off"` when preparing
+the grouped rubric or fixed comparative spec. Submit once through the
+public function with the configured `GEMINI_API_KEY` or `GOOGLE_API_KEY`.
+Keep the original store, the comparative reference and pairs, and the
+credential used for submission. After an interruption, inspect local
+status before continuing collection from the same run.
+
+```r
+# Collect from the accepted original jobs using the configured key.
+rubricLLM::scoring_status(rubric_dir)
+scoring <- rubricLLM::collect_scoring_batch(rubric_dir, wait_seconds = 600)
+cut_id <- attr(scoring, "bundle_id")
+if (identical(scoring$status, "ok") && !is.null(cut_id)) {
+  saveRDS(cut_id, "gemini-rubric-cut.rds")
+}
+
+pairwiseLLM::pairwise_batch_status(reference)
+comparison <- pairwiseLLM::collect_pairwise_batch(reference, pairs = pairs, wait_seconds = 600)
+if (identical(comparison$status, "ok") && !is.null(comparison$result_cut)) {
+  saveRDS(list(reference = reference, pairs = pairs, result_cut = comparison$result_cut),
+          "gemini-comparison-original.rds")
+}
+```
+
+In a fresh R session the named rubric cut and comparative result cut allow
+local result and usage reopening without a provider credential.
+
+```r
+coverage <- rubricLLM::scoring_batch_coverage(
+  rubric_dir, bundle_id = readRDS("gemini-rubric-cut.rds")
+)
+saved <- readRDS("gemini-comparison-original.rds")
+results <- pairwiseLLM::import_pairwise_batch_results(
+  saved$pairs, reference = saved$reference, result_cut = saved$result_cut
+)
+pairwiseLLM::pairwise_request_usage(results)
+```
+
 ## Decisions
 
 For native rubric Decisions, use `score_responses()` with the supported V4 provider, mode and question grouping on the managed build. Keep the saved run directory for eligible `resume_scoring()`. For provider-backed fixed Choice, use `write_pairwise_decisions_schedule()`, set its bound presentations in the V4 spec, write it with `write_pairwise_spec()`, then use `prepare_pairwise_decisions_run()` and explicitly invoke `start_pairwise_decisions_run()` with the saved reference. Use the route-appropriate original continuation path. The `run_pairwise_decisions()` shortcut is for the synthetic Decisions exercise.
