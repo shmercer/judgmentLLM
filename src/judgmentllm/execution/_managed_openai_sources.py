@@ -345,7 +345,7 @@ async def _collect_file(
                 raise IntegrityError(
                     "Managed OpenAI Batch result record exceeds its byte limit."
                 )
-            scope.close()
+            scope.before_source_read()
             try:
                 read_chunk = partial(anext, stream)
                 with adapter.diagnose("file_content", key):
@@ -360,7 +360,7 @@ async def _collect_file(
                     )
                 buffered.extend(chunk)
         scope.close()
-    except (BudgetExhausted, IntegrityError):
+    except (BudgetExhausted, IntegrityError, OSError):
         scope.flush()
         raise
     finally:

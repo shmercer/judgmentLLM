@@ -408,7 +408,7 @@ async def collect_anthropic_original(
             else:
                 if len(buffer) >= adapter.max_record_bytes:
                     raise SourceError("source_limit")
-                scope.close()
+                scope.before_source_read()
                 try:
                     chunk = await budget.call(partial(anext, stream))
                 except StopAsyncIteration:
@@ -419,7 +419,7 @@ async def collect_anthropic_original(
                         raise SourceError("source_limit")
                     buffer.extend(chunk)
         scope.close()
-    except (BudgetExhausted, IntegrityError, SourceError):
+    except (BudgetExhausted, IntegrityError, OSError):
         scope.flush()
         raise
     finally:

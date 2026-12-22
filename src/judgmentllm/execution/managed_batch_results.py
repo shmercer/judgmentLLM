@@ -72,6 +72,8 @@ from judgmentllm.providers.protocol import ParsedResponse, PreparedRequestV2
 _EMPTY_PREFIX = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
 _BATCH_RESULT_TRANSACTION_ROWS = 16
 _BATCH_RESULT_SCOPE_ROWS = 256
+_BATCH_RESULT_BYTES = 1024 * 1024
+_BATCH_RESULT_SECONDS = 0.05
 
 
 class BatchResultScope:
@@ -83,7 +85,11 @@ class BatchResultScope:
         self._transaction_rows: int = _BATCH_RESULT_TRANSACTION_ROWS
         self._stack = ExitStack()
         self._repository: AuthorityRepository | None = None
-        self._pending: list[tuple[ReservedEvidence, Callable[[], None]]] = []
+        self._pending: list[
+            tuple[ReservedEvidence, Callable[[AuthorityRepository], None]]
+        ] = []
+        self._pending_bytes = 0
+        self._pending_deadline = 0.0
         self._rows = 0
         self._bytes = 0
         self._deadline = 0.0
@@ -111,10 +117,16 @@ class BatchResultScope:
         )
 
     def start_row(self, size: int) -> None:
-        if (
+        now = monotonic()
+        if self._pending and (
+            self._pending_bytes + size > _BATCH_RESULT_BYTES
+            or now >= self._pending_deadline
+        ):
+            self.close()
+        elif self._repository is not None and (
             self._rows >= _BATCH_RESULT_SCOPE_ROWS
-            or self._bytes + size > 1024 * 1024
-            or monotonic() >= self._deadline
+            or self._bytes + size > _BATCH_RESULT_BYTES
+            or now >= self._deadline
         ):
             self.close()
         self._rows += 1
@@ -123,20 +135,27 @@ class BatchResultScope:
     @property
     def repository(self) -> AuthorityRepository:
         if self._repository is None:
-            self._deadline = monotonic() + 0.05
+            self._deadline = monotonic() + _BATCH_RESULT_SECONDS
             self._repository = self._stack.enter_context(self.executor.repository())
         return self._repository
 
     def admit(
-        self, evidence: ReservedEvidence, record: Callable[[], None]
+        self,
+        evidence: ReservedEvidence,
+        record: Callable[[AuthorityRepository], None],
+        size: int,
     ) -> bool | None:
         if self._transaction_rows == 1:
-            committed = self.repository.record_reserved_fact(
-                evidence, self.executor.owner.token, record
+            repository = self.repository
+            committed = repository.record_reserved_fact(
+                evidence, self.executor.owner.token, lambda: record(repository)
             )
             self.budget.result_rows += 1
             return committed
+        if not self._pending:
+            self._pending_deadline = monotonic() + _BATCH_RESULT_SECONDS
         self._pending.append((evidence, record))
+        self._pending_bytes += size
         if len(self._pending) >= self._transaction_rows:
             self.flush()
         return None
@@ -145,10 +164,15 @@ class BatchResultScope:
         if not self._pending:
             return
         entries, self._pending = self._pending, []
+        self._pending_bytes = 0
         self.executor.require_live()
         repository = self.repository
         count, failure = repository.record_reserved_batch_members(
-            entries, self.executor.owner.token
+            [
+                (evidence, lambda record=record: record(repository))
+                for evidence, record in entries
+            ],
+            self.executor.owner.token,
         )
         self.budget.result_rows += count
         if failure is not None:
@@ -162,6 +186,18 @@ class BatchResultScope:
 
     def discard(self) -> None:
         self._pending.clear()
+        self._pending_bytes = 0
+        self._release()
+
+    def before_source_read(self) -> None:
+        """Release all repository handles while a provider read can block."""
+        try:
+            if self._pending and monotonic() >= self._pending_deadline:
+                self.flush()
+        finally:
+            self._release()
+
+    def _release(self) -> None:
         self._repository = None
         self._rows = self._bytes = 0
         self._deadline = 0.0
@@ -586,7 +622,7 @@ def commit_screened_batch_row(
         ):
             raise IntegrityError("Managed Batch member differs from its checked job.")
 
-        def admit() -> None:
+        def admit(repository: AuthorityRepository) -> None:
             cursor = latest(
                 repository,
                 run_id,
@@ -607,7 +643,7 @@ def commit_screened_batch_row(
                 registered=True,
             )
             if prior is None:
-                commit_member()
+                commit_member(repository)
             else:
                 if (prior.identity, prior.retained, prior.usage, prior.kind) != (
                     receipt.identity,
@@ -645,7 +681,7 @@ def commit_screened_batch_row(
                 next_cursor,
             )
 
-        def commit_member() -> None:
+        def commit_member(repository: AuthorityRepository) -> None:
             if (
                 anthropic_bind_responses
                 and isinstance(receipt, AnthropicBatchMemberReceiptV1)
@@ -719,9 +755,9 @@ def commit_screened_batch_row(
             )
 
         if admission_scope is not None:
-            return admission_scope.admit(charged, admit)
+            return admission_scope.admit(charged, admit, len(original))
         committed = repository.record_reserved_fact(
-            charged, executor.owner.token, admit
+            charged, executor.owner.token, lambda: admit(repository)
         )
         if scope is not None:
             scope.budget.result_rows += 1
