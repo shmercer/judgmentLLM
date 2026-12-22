@@ -27,6 +27,29 @@ billed reasoning cannot be bounded using the verified provider contract, the
 cost ceiling is unresolved. For this reason no dollar ceiling or study-scale
 count is implied by this document.
 
+## Retained Batch preparation on Pop!_OS
+
+The [offline preparation script](prepare-retained-batch.R) prepares the
+default-control 24 rubric conditions and six 13-criterion comparison schedules
+through the installed public R interfaces. It uses the archived study rubric,
+criteria and prompt templates with invented writing. Each comparison has an
+original, a reversal and an intentional repeat. Record separately reviewed
+exemplar sets, explanation orders and non-default controls in their own cases.
+
+Use an isolated offline session with the reviewed R libraries and backend.
+For each provider (`openai`, `anthropic` or `gemini`), use a new output folder
+under a private local ext4 directory with trusted ancestry.
+
+```bash
+Rscript --vanilla docs/study-handoff/prepare-retained-batch.R \
+  PROVIDER NEW_OUTPUT_FOLDER REVIEWED_BACKEND examples/study-native
+```
+
+The script prepares, inspects and previews original work without submitting
+it. It records a failure if a required preparation or preview stops. Retain
+the case manifests and original stores for same-reference verification.
+Measure the sealed wire bytes separately from provider billable tokens.
+
 ## Ordinary direct scoring cases
 
 Use the matrix's exact applicable model/endpoint and original rubric trait
