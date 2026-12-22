@@ -154,6 +154,29 @@ For native rubric Decisions, use `score_responses()` with the supported V4 provi
 
 OpenAI has bound grouped live Choice. Gemini Developer and TypeSafe Jev have bound grouped live Choice and bound single-question live or managed bulk-live Choice. The bound path does not admit OpenAI independent Choice or grouped managed bulk-live Choice. Use the published Decisions cut or route-specific scientific reader where the installed runtime supports it. Preserve native probabilities and confidence evidence and the correct original essay mapping. [Decisions modes and recovery](../decisions-study-execution.md)
 
+For a settled managed fixed Choice run, publish its verified cut to a new
+local directory outside the original store. Keep the saved result reference
+and the original run and schedule. In a fresh R session, open the result
+reference without a provider credential.
+
+```r
+# choice_reference is the original managed run reference.
+output_dir <- normalizePath("path/to/existing/output-directory", mustWork = TRUE)
+result_reference <- file.path(output_dir, "choice-original-result.json")
+pairwiseLLM::publish_pairwise_decisions_result_cut(
+  reference = choice_reference,
+  destination = file.path(output_dir, "choice-original-export"),
+  reference_out = result_reference
+)
+choice <- pairwiseLLM::import_pairwise_decisions_result_cut(result_reference)
+choice$scientific
+pairwiseLLM::pairwise_request_usage(choice)
+```
+
+In the Jev workflow, a reported confidence of zero remains a valid value.
+Omitted or null confidence leaves a judgment out of scientific admission.
+The question audit distinguishes the two cases.
+
 ## Qualification records
 
 The [preparation script](prepare-generative-witnesses.R) stages the fixed
