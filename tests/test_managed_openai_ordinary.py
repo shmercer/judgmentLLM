@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -56,6 +57,7 @@ from judgmentllm.planning import stable_id
         pytest.param(True, "full", False, 0, "all", id="provider-capacity-comparative"),
         pytest.param(False, "full", False, 0, "two", id="queue-allowance-rubric"),
         pytest.param(True, "full", False, 0, "two", id="queue-allowance-comparative"),
+        pytest.param(False, "full", False, 0, "rate", id="job-creation-rate"),
     ],
 )
 def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
@@ -130,6 +132,10 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
     service.set("stream_uploads", True)
     install(monkeypatch, service)
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
+    if provider_capacity == "rate":
+        from judgmentllm.execution import _batch_processing
+
+        monkeypatch.setattr(_batch_processing, "OPENAI_CREATES_PER_HOUR", 2)
     jobs = 3 if provider_capacity else 2 if capture == "full" else 1
     if not provider_capacity:
         monkeypatch.setattr(
@@ -191,13 +197,13 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         service.set("initial_status", "in_progress")
     accepted = submit_batch("ordinary", store=catalog.root)
     if provider_capacity:
-        admitted = 2 if provider_capacity == "two" else 3
+        admitted = 3 if provider_capacity == "all" else 2
         assert accepted.batch.accepted_jobs == admitted
         assert (
             service.events()
             == [("POST", "/v1/files"), ("POST", "/v1/batches")] * admitted
         )
-        if admitted == 2:
+        if provider_capacity == "two":
             with service.connect() as ledger:
                 job = json.loads(
                     ledger.execute(
@@ -225,6 +231,21 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
             assert not any(
                 path.endswith("/content") for _, path in events[:third_create]
             )
+        if provider_capacity == "rate":
+            assert (
+                submit_batch("ordinary", store=catalog.root).batch.accepted_jobs
+                == admitted
+            )
+            assert service.events().count(("POST", "/v1/files")) == admitted
+
+            class NextHour(datetime):
+                @classmethod
+                def now(cls, tz=UTC):
+                    return datetime.now(tz) + timedelta(hours=1, seconds=1)
+
+            monkeypatch.setattr(_batch_processing, "datetime", NextHour)
+            assert submit_batch("ordinary", store=catalog.root).batch.accepted_jobs == 3
+            assert service.events().count(("POST", "/v1/batches")) == 3
         return
     assert accepted.batch.accepted_jobs == 1 and accepted.create_receipt is not None
 

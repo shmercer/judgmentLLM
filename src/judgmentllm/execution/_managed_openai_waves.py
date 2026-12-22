@@ -21,6 +21,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.execution._batch_processing import (
     ProcessingCapacityBusy,
+    require_processing_room,
     reserve_processing,
 )
 from judgmentllm.execution._managed_openai_operations import (
@@ -404,6 +405,17 @@ async def _submit_original_wave(
     ):
         if stopped(repository, run_id) or _direct_store_identity(repository) != store:
             raise IntegrityError("Managed OpenAI wave lost its original authority.")
+        if processing_key is not None:
+            require_processing_room(
+                repository,
+                run_id,
+                provider="openai",
+                key=processing_key,
+                model=candidate.shard.context.model,
+                demand=estimate,
+                capacity=capacity,
+                job_limit=None,
+            )
         if introduced:
             if _account(repository, run_id) is not None:
                 raise IntegrityError("Managed OpenAI wave already has an account.")

@@ -30,6 +30,7 @@ from judgmentllm.batch_models import (
     BatchOccurrenceCrosswalkV1,
     BatchOperationReceiptV1,
     BatchOriginalAuditV1,
+    BatchProcessingCapacityStatusV1,
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
@@ -1216,12 +1217,33 @@ def _batch_status(
             if not managed:
                 repository.connection.execute("ROLLBACK")
         directory = repository.run_directory(identifier)
+        capacity = (
+            manifest.execution.batch_capacity
+            if isinstance(
+                manifest,
+                (
+                    ExecutableRunManifestV13,
+                    ExecutableRunManifestV14,
+                    ExecutableRunManifestV20,
+                ),
+            )
+            else None
+        )
         return BatchRunStatusV1(
             collection=collection,
             original_jobs=original,
             openai_capacity=openai_capacity,
             gemini_capacity=gemini_capacity,
             anthropic_capacity=anthropic_capacity,
+            processing_capacity=BatchProcessingCapacityStatusV1(
+                basis=capacity.basis,
+                amount=capacity.amount,
+                unit="physical_requests"
+                if run.provider == "anthropic"
+                else "estimated_model_input_tokens",
+            )
+            if capacity is not None
+            else None,
             run_id=identifier,
             run_status=run.state,
             source_manifest_sha256=run.manifest_sha256,

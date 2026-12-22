@@ -390,6 +390,12 @@ class GeminiStudyCapacityStatusV1(EvidenceModel):
     next_job_ordinal: int | None = Field(default=None, ge=0)
 
 
+class BatchProcessingCapacityStatusV1(EvidenceModel):
+    basis: Literal["total", "available"]
+    amount: int = Field(gt=0)
+    unit: Literal["physical_requests", "estimated_model_input_tokens"]
+
+
 class BatchRunStatusV1(EvidenceModel):
     run_id: ID
     run_status: RunState
@@ -427,6 +433,9 @@ class BatchRunStatusV1(EvidenceModel):
         default=None, exclude_if=lambda value: value is None
     )
     gemini_capacity: GeminiStudyCapacityStatusV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    processing_capacity: BatchProcessingCapacityStatusV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

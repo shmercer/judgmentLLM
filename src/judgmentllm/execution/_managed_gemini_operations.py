@@ -24,7 +24,10 @@ from judgmentllm.batch_models import (
 )
 
 # pyright: reportPrivateUsage=false
-from judgmentllm.execution._batch_processing import reserve_processing
+from judgmentllm.execution._batch_processing import (
+    require_processing_room,
+    reserve_processing,
+)
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution.gemini_batch import (
     _CONFIGURED_BINDING,
@@ -414,6 +417,26 @@ class ManagedGeminiOperations:
             raise IntegrityError(
                 "Managed Gemini Batch requires an explicit submit or wave advance"
             )
+        if (
+            isinstance(self.manifest, ExecutableRunManifestV20)
+            and self.manifest.original_admission is not None
+        ):
+            if (
+                not isinstance(shard, GeminiStudyExecutionShardV1)
+                or shard.estimated_input_tokens is None
+            ):
+                raise IntegrityError("Gemini study job lacks its processing estimate")
+            with self.owner.repository(read_only=True) as repository:
+                require_processing_room(
+                    repository,
+                    self.owner.run_id,
+                    provider="gemini",
+                    key=self._processing_key,
+                    model=self.model,
+                    demand=shard.estimated_input_tokens,
+                    capacity=self.manifest.execution.batch_capacity,
+                    job_limit=None,
+                )
         if uploaded is None:
             self.transport._prepare_upload()
             with self._input(prepared, shard) as payload:

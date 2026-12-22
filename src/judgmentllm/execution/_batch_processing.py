@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 
 
 PROCESSING = "batch-processing:"
+OPENAI_CREATES_PER_HOUR = 2000
 Provider = Literal["openai", "anthropic", "gemini"]
 _STATUS = {
     "openai": OpenAIBatchStatusV1,
@@ -59,6 +61,42 @@ def reserve_processing(
     job_limit: int | None,
 ) -> None:
     """Check and record a create reservation in the original intent transaction."""
+    if intent.kind != "create":
+        raise IntegrityError("Only Batch creates can reserve processing capacity")
+    scope = require_processing_room(
+        repository,
+        intent.run_id,
+        provider=provider,
+        key=key,
+        model=model,
+        demand=demand,
+        capacity=capacity,
+        job_limit=job_limit,
+    )
+    fact(
+        repository,
+        intent.run_id,
+        intent.owner_token,
+        "cursor",
+        PROCESSING + intent.instance_id,
+        BatchProcessingReservationV1(
+            scope_sha256=scope, model=model, intent_id=intent.instance_id, demand=demand
+        ),
+    )
+
+
+def require_processing_room(
+    repository: AuthorityRepository,
+    run_id: str,
+    *,
+    provider: Provider,
+    key: str,
+    model: str,
+    demand: int,
+    capacity: BatchProcessingCapacity | None,
+    job_limit: int | None,
+) -> str:
+    """Check known queue and rate limits before starting provider work."""
     scope = hmac.digest(
         key.encode(),
         canonical_bytes(
@@ -66,15 +104,25 @@ def reserve_processing(
         ),
         "sha256",
     ).hex()
-    run_id, instance = intent.run_id, intent.instance_id
-    if intent.kind != "create":
-        raise IntegrityError("Only Batch creates can reserve processing capacity")
     if capacity is not None and demand > capacity.amount:
         raise LifecycleError(
             "validation",
             f"This prepared job needs {demand} queue units. "
             f"The original run allows {capacity.amount} units.",
         )
+    if provider == "openai":
+        # Count committed creates, including uncertain forwards. The provider
+        # also enforces this limit across other keys and clients in the scope.
+        (creations,) = repository.connection.execute(
+            "SELECT count(*) FROM batch_facts f JOIN events e "
+            "ON e.run_id=f.run_id AND f.entity_id=?||e.entity_id "
+            "WHERE f.kind='cursor' AND json_extract(f.record_json,'$.scope_sha256')=? "
+            "AND e.entity_kind='submission' AND e.kind='transition' "
+            "AND e.new_state='submitting' AND julianday(e.occurred_at)>=julianday(?)",
+            (PROCESSING, scope, (datetime.now(UTC) - timedelta(hours=1)).isoformat()),
+        ).fetchone()
+        if creations >= OPENAI_CREATES_PER_HOUR:
+            raise ProcessingCapacityBusy
     if capacity is not None or job_limit is not None or provider == "gemini":
         queued = own_jobs = project_jobs = 0
         for sibling, entity in repository.connection.execute(
@@ -142,13 +190,4 @@ def reserve_processing(
             and project_jobs >= 100
         ):
             raise ProcessingCapacityBusy
-    fact(
-        repository,
-        run_id,
-        intent.owner_token,
-        "cursor",
-        PROCESSING + instance,
-        BatchProcessingReservationV1(
-            scope_sha256=scope, model=model, intent_id=instance, demand=demand
-        ),
-    )
+    return scope
