@@ -63,7 +63,7 @@ def verify_benchmark_capture(store: Path, capture: str, expected: int) -> str:
         rows = repository.connection.execute(
             "SELECT run_id,record_json FROM batch_member_receipts ORDER BY run_id,attempt_id"
         )
-        runs = set()
+        runs: set[str] = set()
         count = 0
         for run_id, raw in rows:
             runs.add(run_id)

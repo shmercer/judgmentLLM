@@ -185,7 +185,6 @@ async def run_managed_openai_ordinary(
                 raise IntegrityError(
                     "Managed ordinary OpenAI Batch lacks its sealed wave plan."
                 )
-            require_sdk()
             adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
             prepared = sources.enter_context(
                 _reopen_prepared_run(
@@ -208,6 +207,7 @@ async def run_managed_openai_ordinary(
                 _require_direct_generation(manifest)
             prepared.detach_managed_sources()
         try:
+            require_sdk()
             if manifest.ordinary_partition is not None:
                 from judgmentllm.execution._managed_openai_waves import (
                     run_managed_openai_waves,

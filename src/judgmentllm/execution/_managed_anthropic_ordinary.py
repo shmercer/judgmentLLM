@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryFile
 
 from judgmentllm.anthropic_batch_transport import (
+    batch_capabilities,
     batch_source_id,
     is_native_comparative,
     ordinary_result_limits,
@@ -213,7 +214,7 @@ async def run_managed_anthropic_ordinary(
                     run_id,
                     scope=None,
                     spec=spec,
-                    capability_resolver=readonly.capabilities,
+                    capability_resolver=batch_capabilities,
                     owner_token=owner.owner.token,
                 )
             )
@@ -239,6 +240,7 @@ async def run_managed_anthropic_ordinary(
                     "Managed ordinary Anthropic Batch requires its sealed native output settings",
                 )
             prepared.detach_managed_sources()
+        readonly.validate(prepared.spec)
         if manifest.ordinary_partition is not None:
             return await _drive_waves(
                 action,
