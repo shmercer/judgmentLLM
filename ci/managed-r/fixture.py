@@ -231,6 +231,17 @@ def batch_scheduling(source: Path, root: Path) -> None:
         transport: httpx2.MockTransport, request: httpx2.Request
     ) -> httpx2.Response:
         nonlocal active, peak
+        interrupt = root / "interrupt-collection"
+        if (
+            interrupt.is_file()
+            and request.method == "GET"
+            and (
+                request.url.path.endswith(("/content", "/results"))
+                or request.url.params.get("alt") == "media"
+            )
+        ):
+            interrupt.rename(root / "interrupted-collection")
+            os._exit(77)
         active += 1
         try:
             if active > peak:

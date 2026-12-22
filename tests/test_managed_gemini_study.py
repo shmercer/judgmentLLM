@@ -130,7 +130,7 @@ def test_managed_gemini_admits_originals_before_any_processing_finishes(
     comparative: bool,
     allowance: int | None,
 ) -> None:
-    service, _, kwargs = _case(
+    service, catalog, kwargs = _case(
         private_directory,
         monkeypatch,
         comparative,
@@ -139,11 +139,46 @@ def test_managed_gemini_admits_originals_before_any_processing_finishes(
     )
     for slot in range(3):
         service.set("hold_job", True, slot)
+    config = private_directory / "config.json"
+    target = BatchJobSizeV1(max_requests=1, max_input_bytes=65536)
+    available = (
+        prepare_batch(
+            config, store=catalog.root, run_id="available-peer", job_size=target
+        )
+        if allowance is not None
+        else None
+    )
     with installed(service, developer_wire=True, configured=True):
         status = submit_batch("001", **kwargs)
         jobs = 3 if allowance is None else 2
         assert status.batch.accepted_jobs == jobs
         assert service.calls() == ["start", "finalize", "input", "create"] * jobs
+        if allowance is not None:
+            assert available is not None
+            peer_config = private_directory / "total.json"
+            total_spec = json.loads(config.read_bytes())
+            total_spec["execution"]["batch_capacity"]["basis"] = "total"
+            peer_config.write_text(json.dumps(total_spec), encoding="utf-8")
+            total = prepare_batch(
+                peer_config, store=catalog.root, run_id="total-peer", job_size=target
+            )
+            for peer in (available, total):
+                assert peer.source_manifest_sha256 is not None
+                deferred = submit_batch(
+                    peer.run_id,
+                    store=catalog.root,
+                    gemini_developer_seal=peer.source_manifest_sha256,
+                )
+                assert (
+                    deferred.batch.accepted_jobs
+                    == deferred.batch.unresolved_operations
+                    == 0
+                )
+                assert deferred.original_progress is not None
+                assert deferred.original_progress.previously_capacity_deferred == 1
+                assert deferred.processing_capacity is not None
+                assert deferred.processing_capacity.known_remaining is None
+            assert service.calls() == ["start", "finalize", "input", "create"] * jobs
         service.set("hold_job", False, 1)
         partial = resume_batch("001", **kwargs)
         assert partial.original_jobs is not None
@@ -281,6 +316,34 @@ def test_managed_gemini_can_collect_after_temporary_accepted_job_poll_failure(
         service.set("hold_job", False, 1)
         assert resume_batch("001", **kwargs).run_status == "completed"
         assert service.calls().count("create") == 3
+
+
+def test_managed_gemini_collects_an_accepted_original_after_later_create_pressure(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    service.set("hold_job", True, 0)
+
+    def pressure(slot: int, stage: str, _: bytes) -> httpx2.Response | None:
+        if slot == 1 and stage == "create":
+            return httpx2.Response(
+                429, json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
+            )
+        return None
+
+    service.override_shard = pressure
+    with installed(service, developer_wire=True, configured=True):
+        partial = submit_batch("001", **kwargs)
+        assert partial.batch.accepted_jobs == partial.batch.unresolved_operations == 1
+        assert partial.batch.accepted_collection_pending
+        service.set("hold_job", False, 0)
+        settled = collect_batch("001", wait=True, wait_seconds=10, **kwargs)
+        assert settled.batch.accepted_jobs == settled.batch.unresolved_operations == 1
+        assert settled.batch.missing_members == 2
+        assert not settled.batch.accepted_collection_pending
+        assert service.calls().count("create") == 2
 
 
 @pytest.mark.parametrize("comparative", [False, True])

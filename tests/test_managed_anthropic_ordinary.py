@@ -366,9 +366,26 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
             assert partial.batch.unresolved_operations == 1
             assert not partial.batch.accepted_collection_pending
             assert partial.provider_pressure[0].operation == "create"
-            assert sum(path.endswith("/results") for _, path in ledger.events()) == 2
+            assert {
+                path
+                for method, path in ledger.events()
+                if method == "GET" and path.endswith("/results")
+            } == {
+                "/v1/messages/batches/msgbatch_1/results",
+                "/v1/messages/batches/msgbatch_2/results",
+            }
+            with authority_repository(catalog, read_only=True) as repository:
+                assert (
+                    repository.connection.execute(
+                        "SELECT count(*) FROM batch_member_receipts WHERE run_id=?",
+                        ("default",),
+                    ).fetchone()[0]
+                    == 2
+                )
+            activity = ledger.events()
             collect_batch("default", store=catalog.root)
             assert pressure_calls == 1
+            assert ledger.events() == activity
             return
         if allowance is not None:
             sibling = submit_batch("available-peer", store=catalog.root)

@@ -62,6 +62,9 @@ from judgmentllm.planning import stable_id
         pytest.param(
             False, "full", False, 0, "pressure", id="provider-create-pressure"
         ),
+        pytest.param(
+            False, "full", False, 0, "later-pressure", id="pressure-after-acceptance"
+        ),
     ],
 )
 def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
@@ -129,7 +132,7 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
             ]
         }
     spec = root / "spec.json"
-    if provider_capacity == "two":
+    if provider_capacity in ("two", "later-pressure"):
         config["execution"]["batch_capacity"] = {"basis": "available", "amount": 16_384}
     spec.write_text(json.dumps(config), encoding="utf-8")
     service = Service(root / "synthetic.sqlite")
@@ -187,6 +190,13 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
     with pytest.raises(LifecycleError, match="qualified provider controller"):
         submit_batch("ordinary", store=catalog.root, mock=BatchMockOptions())
     assert service.events() == []
+    if provider_capacity == "two":
+        prepare_batch(
+            spec,
+            store=catalog.root,
+            run_id="available-peer",
+            openai_job_options=OpenAIJobOptionsV1(max_requests=1),
+        )
     if lose_create:
         service.set("lose_create_ack", True)
         first = submit_batch("ordinary", store=catalog.root)
@@ -225,7 +235,31 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
             service.events()
             == [("POST", "/v1/files"), ("POST", "/v1/batches")] * admitted
         )
-        if provider_capacity == "two":
+        if provider_capacity in ("two", "later-pressure"):
+            if provider_capacity == "two":
+                before = service.events()
+                for peer in ("available-peer", "total-peer"):
+                    if peer == "total-peer":
+                        config["execution"]["batch_capacity"]["basis"] = "total"
+                        peer_config = root / "peer.json"
+                        peer_config.write_text(json.dumps(config), encoding="utf-8")
+                        prepare_batch(
+                            peer_config,
+                            store=catalog.root,
+                            run_id=peer,
+                            openai_job_options=OpenAIJobOptionsV1(max_requests=1),
+                        )
+                    deferred = submit_batch(peer, store=catalog.root)
+                    assert (
+                        deferred.batch.accepted_jobs
+                        == deferred.batch.unresolved_operations
+                        == 0
+                    )
+                    assert deferred.original_progress is not None
+                    assert deferred.original_progress.previously_capacity_deferred == 1
+                    assert deferred.processing_capacity is not None
+                    assert deferred.processing_capacity.known_remaining is None
+                assert service.events() == before
             with service.connect() as ledger:
                 job = json.loads(
                     ledger.execute(
@@ -236,6 +270,8 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
                 ledger.execute(
                     "UPDATE jobs SET body=? WHERE id='batch_2'", (json.dumps(job),)
                 )
+            if provider_capacity == "later-pressure":
+                service.set("reject_create_for_capacity", True)
             # Releasing a processing allowance requires a terminal provider
             # status. Scientific result collection can happen later.
             advanced = collect_batch(
@@ -245,6 +281,30 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
                 wait_seconds=4,
                 advance_waves=True,
             )
+            if provider_capacity == "later-pressure":
+                assert advanced.batch.accepted_jobs == 2
+                assert advanced.batch.unresolved_operations == 1
+                assert advanced.provider_pressure[0].operation == "create"
+                assert advanced.original_progress is not None
+                assert advanced.original_progress.observed_terminal == 1
+                with service.connect() as ledger:
+                    job = json.loads(
+                        ledger.execute(
+                            "SELECT body FROM jobs WHERE id='batch_1'"
+                        ).fetchone()[0]
+                    )
+                    job["status"] = "completed"
+                    ledger.execute(
+                        "UPDATE jobs SET body=? WHERE id='batch_1'", (json.dumps(job),)
+                    )
+                settled = collect_batch(
+                    "ordinary", store=catalog.root, wait=True, wait_seconds=4
+                )
+                assert settled.batch.accepted_jobs == 2
+                assert not settled.batch.accepted_collection_pending
+                assert settled.batch.missing_members == 1
+                assert service.events().count(("POST", "/v1/batches")) == 3
+                return
             assert advanced.batch.accepted_jobs == 3
             events = service.events()
             third_create = [

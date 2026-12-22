@@ -1127,7 +1127,7 @@ def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:
             f"Still unsubmitted after a recorded local capacity deferral: {jobs.previously_capacity_deferred}."
         )
         lines.append(
-            f"Known local reservations: {capacity.known_reserved}; remaining: {capacity.known_remaining}."
+            f"Known local reservations: {capacity.known_reserved}. Known local remaining: {capacity.known_remaining}."
             if capacity.known_reserved is not None
             else "The local credential scope has no verified reservation yet."
         )

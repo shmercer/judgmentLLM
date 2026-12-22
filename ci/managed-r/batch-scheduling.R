@@ -65,16 +65,30 @@ create_run <- function() {
   list(reference = run$reference, pairs = pairs, seal = run$reference$source_manifest_sha256)
 }
 
-check_status <- function(saved, accepted, missing) {
+check_status <- function(saved, accepted, missing = NULL) {
   status <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
+  jobs <- status$data$original_progress
+  if (!is.null(missing)) stopifnot(status$data$batch$missing_members == missing)
   stopifnot(identical(status$data$source_manifest_sha256, saved$seal),
             status$data$batch$jobs == 3L, status$data$batch$accepted_jobs == accepted,
-            status$data$batch$missing_members == missing,
-            status$data$batch$unresolved_operations == 0L)
+            status$data$batch$unresolved_operations == 0L,
+            jobs$prepared == 3L, jobs$accepted == accepted, jobs$uncertain == 0L,
+            jobs$unsubmitted == 3L - accepted,
+            jobs$observed_processing + jobs$observed_terminal + jobs$accepted_without_status == accepted)
+  if (status$data$batch$missing_members == 0L) {
+    stopifnot(jobs$observed_terminal == accepted, !status$data$batch$accepted_collection_pending)
+  }
+  if (limited && accepted == initial_jobs) {
+    stopifnot(jobs$previously_capacity_deferred == 3L - accepted,
+              status$data$processing_capacity$basis == "total",
+              status$data$processing_capacity$unit == "physical_requests",
+              status$data$processing_capacity$known_remaining >= 0L)
+  }
+  invisible(status)
 }
 
-collect <- function(saved, advance = FALSE, final = FALSE) {
-  wait <- if (final && study_scale) 600 else if (final || advance) 7 else 2
+collect <- function(saved, advance = FALSE, final = FALSE, seconds = NULL) {
+  wait <- if (!is.null(seconds)) seconds else if (final && study_scale) 1800 else if (final || advance) 7 else 2
   if (direct) {
     result <- collect_scoring_batch(saved$reference, advance_waves = advance, progress = FALSE,
                                     save_reference = final, wait_seconds = wait,
@@ -106,11 +120,32 @@ if (phase == "prepare") {
   } else if (phase == "advance") {
     collect(saved, advance = TRUE)
     check_status(saved, 3L, 2L)
+  } else if (phase == "third-finished") {
+    stopifnot(study_scale)
+    collect(saved, seconds = 90)
+    check_status(saved, 3L, members - 1L)
+  } else if (phase == "interrupt-collection") {
+    stopifnot(study_scale)
+    tryCatch(collect(saved, seconds = 120), error = function(e) message(conditionMessage(e)))
+    stopifnot(file.exists("interrupted-collection"))
+    check_status(saved, 3L, members - 1L)
   } else if (phase == "collect") {
     cut <- collect(saved, final = TRUE)
-    stopifnot(!is.null(cut))
-    saveRDS(cut, "saved-cut.rds")
-    check_status(saved, 3L, 0L)
+    if (study_scale) {
+      status <- check_status(saved, 3L)
+      missing <- status$data$batch$missing_members
+      message(sprintf("Saved study-scale cut has %d of %d physical members.",
+                      members - missing, members))
+      if (!is.null(cut)) saveRDS(cut, "saved-cut.rds")
+      if (missing == 0L) {
+        stopifnot(!is.null(cut))
+        file.create("study-scale-completed")
+      }
+    } else {
+      stopifnot(!is.null(cut))
+      saveRDS(cut, "saved-cut.rds")
+      check_status(saved, 3L, 0L)
+    }
   } else if (phase == "reopen") {
     check_status(saved, 3L, 0L)
     cut <- readRDS("saved-cut.rds")

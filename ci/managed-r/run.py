@@ -238,7 +238,7 @@ def batch_scheduling_witnesses(
                 provider,
                 cwd=work,
                 env=local,
-                timeout=1800 if study_scale else 180,
+                timeout=2100 if study_scale else 180,
             )
 
         phase("prepare")
@@ -248,7 +248,36 @@ def batch_scheduling_witnesses(
         assert events().count(create) == expected_outstanding
         phase("pending", with_key=True)
         assert events().count(create) == expected_outstanding
-        if provider == "gemini":
+        if study_scale:
+            if provider == "gemini":
+                assert "media" not in events()
+                service.set("hold_job", False, 2)
+            elif provider == "openai":
+                assert not any(path.endswith("/content") for _, path in events())
+                with service.connect() as db:
+                    db.execute(
+                        "UPDATE jobs SET body=json_set(body,'$.status','completed') WHERE id='batch_3'"
+                    )
+            else:
+                assert not any(path.endswith("/results") for _, path in events())
+                service.set("status_by_job", {"3": "ended"})
+            phase("third-finished", with_key=True)
+            assert events().count(create) == 3
+            (work / "interrupt-collection").touch()
+            if provider == "gemini":
+                for slot in (0, 1):
+                    service.set("hold_job", False, slot)
+            elif provider == "openai":
+                with service.connect() as db:
+                    db.execute(
+                        "UPDATE jobs SET body=json_set(body,'$.status','completed')"
+                    )
+            else:
+                service.set("status", "ended")
+            phase("interrupt-collection", with_key=True)
+            assert (work / "interrupted-collection").is_file()
+            assert events().count(create) == 3
+        elif provider == "gemini":
             assert "media" not in events()
             for slot in range(3):
                 service.set("hold_job", False, slot)
@@ -268,7 +297,15 @@ def batch_scheduling_witnesses(
         else:
             assert not any(path.endswith("/results") for _, path in events())
             service.set("status", "ended")
-        phase("collect", with_key=True)
+        for _ in range(6 if study_scale else 1):
+            phase("collect", with_key=True)
+            assert events().count(create) == 3
+            if not study_scale or (work / "study-scale-completed").is_file():
+                break
+        else:
+            raise RuntimeError(
+                "Study-scale collection exhausted its six bounded public waits"
+            )
         before_reopen = events()
         assert before_reopen.count(create) == 3
         if provider == "gemini":
