@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 from judgmentllm.providers.ledger import MockAcceptanceLedger
@@ -46,11 +47,115 @@ def execute(
     print(f"Passed in {time.monotonic() - start:.1f}s", flush=True)
 
 
+def generative_witnesses(
+    package: str,
+    stage: Path,
+    source: Path,
+    scratch: Path,
+    rscript: str,
+    env: dict[str, str],
+    *,
+    require_current_workflows: bool = False,
+) -> None:
+    driver = scratch / "generative-witness.R"
+    driver.write_bytes((HERE / "generative.R").read_bytes())
+    routes = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "gemini": "GOOGLE_API_KEY",
+    }
+    cases = [
+        ("openai", "live", "one-call"),
+        ("anthropic", "bulk_live", "resume"),
+        ("gemini", "live", "resume"),
+        ("openai", "live", "lose-response"),
+    ]
+    if package == "rubricLLM":
+        cases.append(("openai", "live", "stop"))
+
+    def run_case(provider: str, mode: str, exercise: str) -> None:
+        work = scratch / f"generative-{provider}-{exercise}"
+        work.mkdir()
+        fixture = launcher(stage, source, "generative", work)
+        log = work / "generative-wire.jsonl"
+        if exercise in {"one-call", "lose-response"}:
+            (work / exercise).touch(exist_ok=False)
+
+        def phase(name: str, *, key: str | None = None) -> None:
+            local = {**env, "MANAGED_R_CONSOLE": str(fixture)}
+            if require_current_workflows:
+                local["MANAGED_R_REQUIRE_CURRENT"] = "true"
+            if key is not None:
+                local[routes[provider]] = key
+            execute(
+                rscript,
+                "--vanilla",
+                driver,
+                package,
+                name,
+                provider,
+                mode,
+                cwd=work,
+                env=local,
+            )
+
+        def events(event: str) -> list[dict[str, str | int]]:
+            return [
+                row
+                for line in log.read_text(encoding="ascii").splitlines()
+                if (row := json.loads(line))["event"] == event
+            ]
+
+        phase("prepare")
+        assert not log.exists()
+        expected = (work / "expected-wire.txt").read_text(encoding="ascii").splitlines()
+        if exercise == "stop":
+            phase("stop")
+            assert not log.exists()
+            return
+        if exercise == "resume" and mode == "bulk_live":
+            phase("zero")
+            assert not log.exists()
+            overlap_marker = work / "concurrent-checkpoint"
+            overlap_marker.touch(exist_ok=False)
+            phase("checkpoint", key="synthetic-managed-r-generative")
+            overlap_marker.unlink()
+            before_continue = log.read_bytes()
+            assert len(events("send")) == 2
+            assert max(int(row["active"]) for row in events("send")) == 2
+            phase("partial")
+            phase("wrong-key", key="synthetic-managed-r-wrong")
+            assert log.read_bytes() == before_continue
+        if exercise == "lose-response":
+            phase("interrupt", key="synthetic-managed-r-generative")
+            at_interruption = log.read_bytes()
+            assert len(events("send")) == len(events("lost")) == 1
+            assert not events("end")
+            phase("hold", key="synthetic-managed-r-generative")
+            assert log.read_bytes() == at_interruption
+            assert [row["sha256"] for row in events("send")] == expected
+            return
+        phase(
+            "launch" if exercise == "one-call" else "resume",
+            key="synthetic-managed-r-generative",
+        )
+        sends = events("send")
+        assert len(sends) == len(events("end")) == len(expected)
+        assert Counter(row["sha256"] for row in sends) == Counter(expected)
+        before_reopen = log.read_bytes()
+        phase("reopen")
+        assert log.read_bytes() == before_reopen
+
+    for provider, mode, exercise in cases:
+        run_case(provider, mode, exercise)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=["rubricLLM", "pairwiseLLM"])
     for name in ("checkout", "stage", "scratch", "r_driver", "socket_filter"):
         parser.add_argument(name, type=lambda value: Path(value).resolve())
+    parser.add_argument("--require-public-generative", action="store_true")
     options = parser.parse_args()
     os.umask(0o077)
     package = options.package
@@ -84,7 +189,7 @@ def main() -> None:
         "PACKAGE_E_MANAGED_TEST_CONSOLE": str(console),
     }
     block_sockets = runpy.run_path(str(options.socket_filter))["block_sockets"]
-    block_sockets()
+    block_sockets(allow_unix=True)
 
     r, rscript = (
         os.environ.get("MANAGED_R", "R"),
@@ -187,6 +292,30 @@ def main() -> None:
         "Messages Batch collected without submitting another job, then advanced and reopened.",
         flush=True,
     )
+    capabilities = json.loads(
+        subprocess.check_output(
+            [str(console), "--capabilities"], cwd=scratch, env=env, timeout=30
+        )
+    )
+    if "generative-original-live-v1" in capabilities:
+        generative_witnesses(
+            package,
+            stage,
+            source,
+            scratch,
+            rscript,
+            env,
+            require_current_workflows=options.require_public_generative,
+        )
+    elif options.require_public_generative:
+        raise RuntimeError(
+            "The installed common backend lacks public generative saved-run execution."
+        )
+    else:
+        print(
+            "The historical backend pin does not qualify public generative execution.",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

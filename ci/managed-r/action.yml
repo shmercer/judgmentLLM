@@ -17,9 +17,13 @@ inputs:
     description: Existing R Linux harness with a block_sockets function
     required: true
   sdk-set:
-    description: Install the Anthropic SDK or the three study Batch provider SDKs
+    description: Install the Anthropic SDK or all three study provider SDKs
     required: false
     default: anthropic
+  require-public-generative:
+    description: Require the Package G public generative saved-run witnesses on the installed pin
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -55,7 +59,7 @@ runs:
         stage=$(mktemp -d "$RUNNER_TEMP/jllm-managed-r.XXXXXXXX")
         printf 'directory=%s\n' "$stage" >> "$GITHUB_OUTPUT"
         bash "$GITHUB_ACTION_PATH/install.sh" "$PIN" "$GITHUB_WORKSPACE/managed-r-backend-source" "$stage" "$SDK_SET"
-    - name: Run the installed R interruption, recovery and Batch witnesses offline
+    - name: Run the installed public R witnesses offline
       shell: bash
       env:
         STAGE: ${{ steps.install.outputs.directory }}
@@ -64,11 +68,16 @@ runs:
         CHECKOUT: ${{ inputs.checkout }}
         DRIVER: ${{ inputs.driver }}
         FILTER: ${{ inputs.socket-filter }}
+        REQUIRE_PUBLIC_GENERATIVE: ${{ inputs.require-public-generative }}
       run: |
         set -euo pipefail
         findmnt -n -o TARGET,FSTYPE,OPTIONS -T "$SCRATCH"
+        flags=()
+        if [[ "$REQUIRE_PUBLIC_GENERATIVE" == true ]]; then
+          flags+=(--require-public-generative)
+        fi
         "$STAGE/backend/bin/python" -IB "$GITHUB_ACTION_PATH/run.py" "$PACKAGE" "$CHECKOUT" \
-          "$STAGE" "$SCRATCH" "$DRIVER" "$FILTER" 2>&1 | tee "$STAGE/managed-r.log"
+          "$STAGE" "$SCRATCH" "$DRIVER" "$FILTER" "${flags[@]}" 2>&1 | tee "$STAGE/managed-r.log"
     - name: Retain managed R identity and verification log
       if: ${{ always() && steps.install.outputs.directory != '' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

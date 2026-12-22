@@ -53,6 +53,15 @@ exit status before the final report.
   assertions fail the lane.
   If jsonlite is in a personal R library, set `R_LIBS_USER` to that library
   before running the command. The test processes use a temporary home.
+- Run the managed installed R workflow in each R repository for changes that
+  affect public generative execution. The shared `ci/managed-r` action rebuilds
+  the exact pinned backend, installs the R candidate and blocks IP sockets
+  during the witnesses. The generative phases use the installed provider SDKs
+  and synthetic replies to verify exact preview bytes, physical concurrency,
+  recovery and reopening in fresh R sessions. Set `require-public-generative`
+  on the coordinated Package G workflows with the final common backend pin and
+  `sdk-set` set to `study-batch`. Older pins that lack the generative protocol
+  still exercise their existing Batch and Decisions witnesses.
 - On the affected native OS, run the relevant pytest modules. For the full
   native Python run without coverage, use
   `uv run --offline --no-sync python ci/verify.py python --workers 2`.
