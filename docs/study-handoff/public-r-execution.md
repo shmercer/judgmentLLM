@@ -50,8 +50,11 @@ for review if the provider evidence is insufficient.
 
 ### Managed Anthropic Messages Batch
 
-Set `concurrency` when building an Anthropic Messages native Batch spec.
-It limits outstanding original jobs in that saved run. The default is one.
+Set `concurrency` when building an Anthropic Messages native Batch spec to
+limit outstanding original jobs in that saved run. When omitted for a new
+managed cache-off run, the controller admits eligible jobs within provider
+capacity and the local invocation limits. Earlier saved runs retain their
+sealed scheduling policy.
 Each job defaults to at most 5,000 physical requests or 32 MiB of encoded
 input, whichever comes first. A grouped rubric request counts once even
 when it scores several traits. The ordinary managed backend accepts larger
@@ -87,8 +90,8 @@ Keep the original rubric directory and save the comparative `reference`
 and `pairs`. Submit once with the configured `ANTHROPIC_API_KEY`. Use the
 same key for remote collection, eligible continuation and retry. An
 explicit collection call with `advance_waves = TRUE` can send queued jobs
-and incur charges. It uses the saved concurrency limit, starts queued jobs
-in sealed order and advances as verified slots become available. Use a
+and incur charges. It honors any saved concurrency limit, starts queued
+jobs in sealed order and advances as verified capacity becomes available. Use a
 bounded wait and check local status before continuing that same run.
 
 ```r

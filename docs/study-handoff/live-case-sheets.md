@@ -158,9 +158,10 @@ the installed public rubricLLM and pairwiseLLM functions for both.
   5,000 + 5,000 + 1 when the encoded body fits, and exercise the 32 MiB
   default byte limit and the configurable 25,000-request and 128 MiB targets.
   At concurrency two, observe two outstanding originals and verify
-  automatic advancement when a slot becomes available. Also verify the
-  one-job default, keyed collection, interruption recovery, eligible
-  retry, per-attempt usage and fresh-session result reopening.
+  automatic advancement when a slot becomes available. Verify multi-job
+  admission with the setting omitted and continued support for earlier
+  sealed single-job scheduling. Check keyed collection, interruption
+  recovery, eligible retry, per-attempt usage and fresh-session result reopening.
 - For the actual provider pilot, use two sequential jobs with the reviewed
   task-aligned native cases. The proposed cases are one Haiku grouped
   rubric request and three Sonnet comparisons for the original, reversed
