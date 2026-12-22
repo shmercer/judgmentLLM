@@ -303,6 +303,7 @@ def _console(
     key_name: str | None = None,
     ok: bool = True,
     stderr_events: list[dict[str, Any]] | None = None,
+    crash_after_forward: bool = False,
 ) -> dict[str, Any]:
     executable = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
@@ -331,6 +332,8 @@ def _console(
     )
     if key_name is not None:
         env[key_name] = "synthetic-key-never-real"
+    if crash_after_forward:
+        env["JUDGMENTLLM_SDK_FIXTURE_CRASH_AFTER_FORWARD"] = "1"
     result = subprocess.run(
         [str(executable), *args, "--store", str(root / "store"), "--json"],
         cwd=root,
@@ -340,6 +343,9 @@ def _console(
         timeout=30,
     )
     assert "Error in sitecustomize" not in result.stderr
+    if crash_after_forward:
+        assert result.returncode == 97
+        return {}
     assert (result.returncode == 0) is ok, (result.stdout, result.stderr)
     assert "synthetic-key-never-real" not in result.stdout + result.stderr
     if stderr_events is not None:
@@ -438,6 +444,57 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     report = _console(tmp_path, "results", "provenance", *ref)["data"]["manifest"]
     assert report["usage_high_water_mark"] == 2 == report["files"][0]["rows"]
     assert len(wire.read_bytes().splitlines()) == 2
+
+
+def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
+    tmp_path: Path,
+) -> None:
+    source = specification(tmp_path / "inputs", capture="full", explanations=False)
+    config = json.loads(source.read_text(encoding="utf-8"))
+    config.update(
+        schema_version=3, provider="openai", endpoint="responses", model="gpt-6-luna"
+    )
+    config["prompt"]["structured_output"] = "text"
+    config["execution"].update(mode="bulk_live", concurrency=1, original_only=True)
+    with Path(config["input"]).open("a", encoding="utf-8") as responses:
+        responses.write('{"item_id":"009","text":"A second invented response."}\n')
+    (tmp_path / "run.json").write_text(json.dumps(config), encoding="utf-8")
+    run = ("--run", "001")
+    prepared = _console(tmp_path, "runs", "prepare", *run, "--config", "run.json")
+    seal = prepared["data"]["generative_run"]["source_manifest_sha256"]
+    _console(
+        tmp_path,
+        "runs",
+        "start",
+        *run,
+        "--preparation-seal",
+        seal,
+        key_name="OPENAI_API_KEY",
+        crash_after_forward=True,
+    )
+    wire = tmp_path / "wire.jsonl"
+    original = wire.read_bytes()
+    assert len(original.splitlines()) == 1
+    status = _console(tmp_path, "runs", "status", *run)["data"]
+    assert not status["executor_active"] and status["unresolved_submissions"] == 1
+    assert status["untouched_original_requests"] == 1
+    assert wire.read_bytes() == original
+    for _ in range(2):
+        recovered = _console(
+            tmp_path,
+            "runs",
+            "resume",
+            *run,
+            "--expected-seal",
+            seal,
+            key_name="OPENAI_API_KEY",
+            ok=False,
+        )
+        assert recovered["run_status"] == "partial"
+        assert recovered["data"]["unresolved_submissions"] == 1
+        assert recovered["data"]["results"] == 2
+        assert recovered["data"]["untouched_original_requests"] == 0
+        assert len(wire.read_bytes().splitlines()) == 2
 
 
 @pytest.mark.parametrize(

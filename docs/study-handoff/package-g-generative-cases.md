@@ -6,7 +6,7 @@ These cases augment [the native Batch and Decisions case sheets](live-case-sheet
 
 ## Mandatory matrix on each platform
 
-Use the task-aligned invented public-library writing in [the preparation script](prepare-generative-witnesses.R). The direct case requests grouped ordered rubric categories with separate traits inside a physical request. The fixed comparative case uses one criterion and winner-only JSON. In the bulk comparative run, retain the original order, reversal and intentional repeat as three occurrences with separate IDs, use two active slots and preserve the schedule. Correctly map every returned winner to the original essay ID. Agreement across presentations is optional.
+Use the invented essays on the archived internet and travel writing task in [the preparation script](prepare-generative-witnesses.R). The direct case requests grouped ordered categories for the archived 12-trait rubric. The fixed comparative case uses the archived Support criterion and winner-only JSON. In the bulk comparative run, retain the original order, reversal and intentional repeat as three occurrences with separate IDs, use two active slots and preserve the schedule. Correctly map every returned winner to the original essay ID. Agreement across presentations is optional.
 
 | Endpoint and exact model | Ordinary rubric | Ordinary comparative | Bulk rubric | Bulk comparative | Per platform |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -20,7 +20,7 @@ Freeze the exact native schema, neutral scientific output contract and each stab
 | Platform | Normal smoke tranche | Separate targeted recovery | Maximum physical requests |
 | --- | --- | --- | ---: |
 | Pop!_OS | 12 cases, 21 sends | OpenAI Responses grouped rubric, 3 sends, concurrency 1 | 24 |
-| Intel macOS | 12 cases, 21 sends | Anthropic Messages grouped rubric, 3 sends, concurrency 1 | 24 |
+| Intel macOS | 12 cases, 21 sends | Anthropic Messages fixed comparative, 3 sends, concurrency 1 | 24 |
 | Windows | 12 cases, 21 sends | Gemini Developer grouped rubric, 3 sends, concurrency 1 | 24 |
 | Total | 63 sends | 9 sends | 72 |
 
@@ -39,12 +39,15 @@ Public standard prices checked on December 21, 2026, in USD per million tokens a
 
 Responses and Messages include their charged reasoning in the output cap. Gemini's `max_output_tokens` caps combined thinking and response output. Verify the installed wire field for each case and retain the dated contract. A local estimator or wire length alone is insufficient to prove the billable input bound. If the exact applicable count requires contacting a counting endpoint, include that operation in separately authorized preparation or use a documented provider bound. [OpenAI output limits](https://developers.openai.com/api/docs/guides/token-counting), [Anthropic context and caps](https://platform.claude.com/docs/en/build-with-claude/context-windows), [Gemini thinking and token limits](https://aistudio.google.com/docs/thinking#token-limits).
 
-| Item | Pop!_OS | Intel macOS | Windows | Total |
+| Tranche | Physical requests | Estimated USD | Modeled maximum USD | Proposed ceiling USD |
 | --- | ---: | ---: | ---: | ---: |
-| Smoke proposed ceiling | $0.15 | $0.15 | $0.15 | $0.45 |
-| Recovery proposed ceiling | $0.03 | $0.03 | $0.04 | $0.10 |
-| Combined planning ceiling | $0.18 | $0.18 | $0.19 | $0.55 |
+| Ordinary on each platform | 6 | $0.0113 | $0.0297 | $0.05 |
+| Normal bulk on each platform | 15 | $0.0282 | $0.0707 | $0.10 |
+| Pop!_OS targeted recovery | 3 | $0.0028 | $0.0087 | $0.02 |
+| Intel macOS targeted recovery | 3 | $0.0028 | $0.0056 | $0.02 |
+| Windows targeted recovery | 3 | $0.0114 | $0.0381 | $0.06 |
+| Total across three platforms | 72 | about $0.135 | about $0.354 | $0.55 |
 
-For illustration, assuming 4,096 input tokens and the 2,048 billed-output cap per request, the 21 normal sends total $0.064512 per platform. The three recovery sends are $0.004301 on each Luna and Haiku tranche after rounding up to a microdollar, and $0.019047 for Flash-Lite. These are estimates using a planning input allowance. The approval record must replace it with individually verified billable input bounds tied to the exact sealed payloads. Confirm plan, region, tier, retry behaviour, any minimum charges or separately priced operations, and spend for the exact credential scope. The operator must confirm applicable account terms before approval. Keep proposed spend and maximum approved spend in distinct fields.
+The estimate assumes 4,096 input and 1,024 billed output tokens per request. The modeled maximum requires a verified input bound of 8,192 tokens and exact billed output caps of 4,096 for direct scoring and 2,048 for comparative judgment. Verify those bounds per exact sealed payload, including schema and provider overhead. Confirm plan, region, tier, retry behaviour, any minimum charges or separately priced operations, and spend for the exact credential scope. Keep proposed spend and maximum approved spend in distinct fields. Any prerequisite native provider admission case has its own scope and approval outside these 72 sends.
 
-Approve six named generative tranches independently. Combine the normal smoke cases with the corresponding platform live-testing approval batch as separately itemized lines. Give each recovery case its own authorization, expiry and exact scope. Leave every provider-bearing execution pending until the signed-off local case, installed artifacts and named authorization match.
+Approve ordinary and bulk allocations as separate lines within each platform live-testing approval batch. Give each recovery case its own authorization, expiry and exact scope. Leave every provider-bearing execution pending until the signed-off local case, installed artifacts and named authorization match.
