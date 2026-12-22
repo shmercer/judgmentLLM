@@ -177,9 +177,9 @@ async def run_managed_anthropic_ordinary(
                         if key not in options.model_fields_set
                     }
                     if (
-                        action in ("submit", "wait")
-                        and "deadline_seconds" not in options.model_fields_set
-                    ):
+                        action == "submit"
+                        or (action == "wait" and budget.scheduled is not None)
+                    ) and "deadline_seconds" not in options.model_fields_set:
                         budget.deadline += (
                             _STUDY_SUBMIT_DEADLINE_SECONDS - options.deadline_seconds
                         )

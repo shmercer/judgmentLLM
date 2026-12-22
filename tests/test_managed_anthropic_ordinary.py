@@ -159,7 +159,11 @@ def test_managed_messages_batch_fills_two_sealed_slots(
         ]
         submitted = submit_batch("parallel", store=catalog.root)
         assert submitted.batch.accepted_jobs == creates == 1
-        assert collect_batch("parallel", store=catalog.root).batch.accepted_jobs == 1
+        # Study rubricLLM uses the wait control for a single bounded pass.
+        pending = collect_batch("parallel", store=catalog.root, wait=True)
+        assert pending.outcome == "partial"
+        assert pending.batch.accepted_jobs == creates == 1
+        assert ("GET", "/v1/messages/batches/msgbatch_1") in ledger.events()
         if lose_second:
             with pytest.raises(LifecycleError):
                 advance(8, lose_receipt)
