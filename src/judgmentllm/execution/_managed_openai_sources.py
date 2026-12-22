@@ -275,7 +275,7 @@ async def _collect_file(
         eof = False
         while not eof or buffered:
             budget.read_ready()
-            if b"\n" in buffered or eof:
+            if eof or scope.source_rows_ready(buffered, record_limit):
                 if cursor.position >= current.position and scope.at_limit:
                     scope.close()
                     return False

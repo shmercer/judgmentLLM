@@ -328,7 +328,7 @@ async def collect_anthropic_original(
             scope.load_response_ids()
         while not done or buffer:
             budget.read_ready()
-            if b"\n" in buffer or done:
+            if done or scope.source_rows_ready(buffer, adapter.max_record_bytes):
                 if current.position >= cursor.position and scope.at_limit:
                     scope.close()
                     return

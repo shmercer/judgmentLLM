@@ -99,6 +99,8 @@ class BatchResultScope:
         ] = []
         self._pending_bytes = 0
         self._pending_deadline = 0.0
+        self._source_deadline = 0.0
+        self._draining_source = False
         self._rows = 0
         self._bytes = 0
         self._deadline = 0.0
@@ -128,6 +130,25 @@ class BatchResultScope:
             >= self.budget.options.max_result_rows
         )
 
+    def source_rows_ready(self, buffer: bytearray, record_limit: int) -> bool:
+        """Gather a bounded set of complete rows before opening a checked scope."""
+        if b"\n" not in buffer:
+            self._source_deadline = 0.0
+            self._draining_source = False
+            return False
+        if not self._draining_source:
+            now = monotonic()
+            if not self._source_deadline:
+                self._source_deadline = now + _BATCH_RESULT_SECONDS
+            lines = buffer.count(b"\n")
+            self._draining_source = (
+                len(buffer) >= min(record_limit, _BATCH_RESULT_BYTES)
+                or lines >= _BATCH_RESULT_TRANSACTION_ROWS
+                or now >= self._source_deadline
+                or self.budget.result_rows + lines >= self.budget.options.max_result_rows
+            )
+        return self._draining_source
+
     def start_row(self, size: int) -> None:
         now = monotonic()
         if self._pending and (
@@ -147,8 +168,8 @@ class BatchResultScope:
     @property
     def repository(self) -> AuthorityRepository:
         if self._repository is None:
-            self._deadline = monotonic() + _BATCH_RESULT_SECONDS
             self._repository = self._stack.enter_context(self.executor.repository())
+            self._deadline = monotonic() + _BATCH_RESULT_SECONDS
         return self._repository
 
     def admit(
