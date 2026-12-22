@@ -1259,6 +1259,14 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
                 (self.capture != "full" and partition.envelope_version == 1)
                 or self.batch_shard_count < 1
                 or (
+                    partition.max_in_flight_jobs != 1
+                    and (
+                        partition.envelope_version != 2
+                        or self.cache_policy_version == 3
+                        or partition.max_in_flight_jobs != self.execution.concurrency
+                    )
+                )
+                or (
                     partition.envelope_version == 1
                     and self.batch_shard_count > ORDINARY_MAX_JOBS
                 )

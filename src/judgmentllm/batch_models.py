@@ -850,6 +850,9 @@ class OpenAIBatchCollectionV1(EvidenceModel):
 class AnthropicStudyCapacityV1(EvidenceModel):
     max_requests: int = Field(gt=0)
     max_input_bytes: int = Field(gt=0)
+    max_in_flight_jobs: int = Field(
+        default=1, gt=0, exclude_if=lambda value: value == 1
+    )
     result_record_bytes: int = Field(gt=0)
     max_result_source_bytes: int = Field(gt=0)
     original_job_count: int = Field(gt=0)
@@ -858,7 +861,7 @@ class AnthropicStudyCapacityV1(EvidenceModel):
 
 
 class AnthropicOrdinaryPartitionV1(EvidenceModel):
-    """Sealed per-job targets for serial original Messages Batch waves."""
+    """Sealed per-job targets and outstanding slots for original Messages Batch."""
 
     envelope_version: Literal[1, 2] = Field(
         default=1, exclude_if=lambda value: value == 1
@@ -868,6 +871,9 @@ class AnthropicOrdinaryPartitionV1(EvidenceModel):
     max_input_bytes: int = Field(gt=0)
     max_result_source_bytes: int | None = Field(
         default=None, gt=0, exclude_if=lambda value: value is None
+    )
+    max_in_flight_jobs: int = Field(
+        default=1, gt=0, exclude_if=lambda value: value == 1
     )
 
 

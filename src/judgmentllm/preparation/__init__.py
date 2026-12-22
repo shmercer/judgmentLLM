@@ -572,8 +572,12 @@ def prepare_run(
         )
         initial: tuple[FileSignature, str] | None = None
         discovered: dict[str, tuple[FileSignature, str]] = {}
+        concurrency_supplied: bool | None = None
         if origin is None:
             assert isinstance(spec_or_path, (RunSpec, RunSpecV2, RunSpecV3))
+            concurrency_supplied = (
+                "concurrency" in spec_or_path.execution.model_fields_set
+            )
             spec = validate_run_spec(
                 spec_or_path,
                 _cache_policy_version=2
@@ -977,6 +981,20 @@ def prepare_run(
                         )
                     else:
                         messages_partition = anthropic_partition(spec)
+                    original_concurrency_supplied = (
+                        concurrency_supplied
+                        if concurrency_supplied is not None
+                        else "concurrency" in spec.execution.model_fields_set
+                    )
+                    if (
+                        messages_partition is not None
+                        and repository.managed_authority
+                        and not managed_explicit
+                        and original_concurrency_supplied
+                    ):
+                        messages_partition = messages_partition.model_copy(
+                            update={"max_in_flight_jobs": spec.execution.concurrency}
+                        )
                 if _anthropic_job_targets is not None and messages_partition is None:
                     raise ValueError(
                         "Job targets require ordinary Anthropic Batch preparation"

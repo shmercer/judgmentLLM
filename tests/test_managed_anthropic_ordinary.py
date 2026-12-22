@@ -13,6 +13,8 @@ from test_managed_decisions_cut import private_directory as private_directory
 
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import AnthropicBatchContextV1, BatchControlOptionsV1
+from judgmentllm.config import load_run_spec
+from judgmentllm.execution.native_batch import Fault
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     aretry_anthropic_batch,
@@ -29,6 +31,184 @@ from judgmentllm.persistence.authority_repository import authority_repository
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case
+
+
+@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+@pytest.mark.parametrize("lose_second", [False, True], ids=["settled", "uncertain"])
+def test_managed_messages_batch_fills_two_sealed_slots(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    comparative: bool,
+    lose_second: bool,
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    config = write_case(
+        private_directory / "inputs", capture="full", pairwise=comparative, count=3
+    )
+    spec = json.loads(config.read_bytes())
+    if comparative:
+        pairs = Path(spec["pairs"])
+        with pairs.open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "pair_id": "02",
+                        "pair_uid": "03",
+                        "left_item_id": "001",
+                        "right_item_id": "003",
+                        "trait_id": "01",
+                        "presented_order": ["001", "003"],
+                    }
+                )
+                + "\n"
+            )
+    spec["model"] = "claude-haiku-5-5"
+    spec["generation"] = {"max_output_tokens": 1024}
+    spec["execution"]["concurrency"] = 2
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    ledger = Service(private_directory / "provider.sqlite")
+    ledger.set("pairwise", comparative)
+    ledger.set("first_result", "expired")
+    open_jobs: set[int] = set()
+    ended: set[int] = set()
+    peak = 0
+    creates = 0
+
+    async def forward(request: httpx2.Request) -> httpx2.Response:
+        nonlocal peak, creates
+        if request.method == "POST":
+            creates += 1
+            if creates == 3:
+                assert ended == {1}
+                assert any(
+                    path.endswith("msgbatch_1/results") for _, path in ledger.events()
+                )
+            open_jobs.add(creates)
+            peak = max(peak, len(open_jobs))
+            assert peak <= 2
+        elif request.url.path.endswith("/results"):
+            job = int(request.url.path.split("/")[-2].removeprefix("msgbatch_"))
+            assert job in ended
+        else:
+            job = int(request.url.path.split("/")[-1].removeprefix("msgbatch_"))
+            terminal = (job == 1 and creates >= 2) or creates >= 3
+            ledger.set("status", "ended" if terminal else "in_progress")
+            if terminal:
+                open_jobs.discard(job)
+                ended.add(job)
+        return await ledger.request(request)
+
+    original = AnthropicBatchAdapter.__init__
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(forward)
+        original(self, context, **kwargs)
+
+    def lose_receipt(stage: str, _instance: str) -> None:
+        if lose_second and stage == "after_batch_forward" and creates == 2:
+            raise RuntimeError("synthetic interruption after second Messages create")
+
+    def advance(seconds: float, fault: Fault | None = None):
+        return collect_batch(
+            "parallel",
+            store=catalog.root,
+            wait=True,
+            advance_waves=True,
+            wait_seconds=seconds,
+            _fault=fault,
+        )
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    with installed(ledger, admit_legacy=False):
+        prepared = prepare_batch(
+            load_run_spec(config),
+            store=catalog.root,
+            run_id="parallel",
+            job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
+        )
+        assert prepared.anthropic_capacity is not None
+        assert prepared.anthropic_capacity.max_in_flight_jobs == 2
+        assert prepared.original_jobs is not None
+        assert [job.state for job in prepared.original_jobs] == [
+            "ready",
+            "ready",
+            "capacity_waiting",
+        ]
+        submitted = submit_batch("parallel", store=catalog.root)
+        assert submitted.batch.accepted_jobs == creates == 1
+        assert collect_batch("parallel", store=catalog.root).batch.accepted_jobs == 1
+        if lose_second:
+            with pytest.raises(LifecycleError):
+                advance(8, lose_receipt)
+            pending = advance(2)
+            assert pending.batch.unresolved_operations == 1
+            assert pending.batch.accepted_jobs == 1
+            assert peak == creates == 2
+        else:
+            settled = advance(10)
+            assert settled.run_status == "partial"
+            assert settled.batch.missing_members == 0
+            assert settled.batch.accepted_jobs == creates == 3
+            assert peak == 2
+            assert not open_jobs
+            provenance = export_batch_provenance("parallel", store=catalog.root)
+            inspected = inspect_anthropic_batch_retry(
+                "parallel", store=catalog.root, bundle_id=provenance.manifest.bundle_id
+            )
+            (expired,) = [row for row in inspected.requests if row.eligible]
+            assert expired.reason == "verified_expiration"
+            retried = retry_anthropic_batch(
+                "parallel",
+                store=catalog.root,
+                bundle_id=inspected.bundle_id,
+                retry_id="selected",
+                request_uids=(expired.request_uid,),
+                expected_create_proof_sha256=inspected.create_proof_sha256,
+            )
+            assert retried.retried_requests == 1
+            assert (
+                resume_batch("parallel", store=catalog.root).run_status == "completed"
+            )
+            assert creates == 4 and peak == 2 and not open_jobs
+
+
+def test_typed_managed_messages_batch_defaults_to_one_slot(
+    private_directory: Path,
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    config = write_case(private_directory / "inputs", capture="full", count=2)
+    data = json.loads(config.read_bytes())
+    data["model"] = "claude-haiku-5-5"
+    data["generation"] = {"max_output_tokens": 1024}
+    data["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    config.write_text(json.dumps(data), encoding="utf-8")
+    spec = load_run_spec(config)
+    assert "concurrency" not in spec.execution.model_fields_set
+    prepared = prepare_batch(
+        spec,
+        store=catalog.root,
+        run_id="default",
+        job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
+    )
+    assert prepared.anthropic_capacity is not None
+    assert prepared.anthropic_capacity.max_in_flight_jobs == 1
+    assert prepared.original_jobs is not None
+    assert [job.state for job in prepared.original_jobs] == [
+        "ready",
+        "capacity_waiting",
+    ]
 
 
 @pytest.mark.parametrize(

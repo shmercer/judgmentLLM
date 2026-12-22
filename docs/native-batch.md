@@ -1341,9 +1341,11 @@ run store. Full capture retains permitted artifacts for later inspection.
 The documented Standard Start tier allows 200,000 queued physical requests
 across models and 1,000 Batch API calls per minute. Evaluation organizations
 and workspaces can have lower limits, and other activity can occupy the same
-queue. Original wave execution uses one outstanding job per run, with no
-tier or headroom assumption from the local ledger. It uses the original
-configured credential and store. The provider's 24-hour processing window and
+queue. Managed original wave execution defaults to one outstanding job per
+run. Set `execution.concurrency` before preparation to seal a different
+per-run limit. An unverified create holds its slot and pauses new submits.
+The scheduler uses the original configured credential and store without
+requiring account quota information. The provider's 24-hour processing window and
 29-day result availability period are independent of the invocation deadline.
 [Messages Batch limits](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 [Shared rate and queue limits](https://platform.claude.com/docs/en/api/rate-limits#message-batches-api)
@@ -1356,11 +1358,10 @@ read offline, including after a receipt is retained and before its job is
 projected. An intent with uncertain acceptance keeps its slot across
 reopens. The original create is issued at most once.
 
-Advancement and final completion require a cumulative verified release.
-Each owned collection or advancement pass rechecks earlier releases against
-their stored claims before provider interaction. At the create boundary, opt-in
-wait rereads every predecessor's named create binding and operation receipt
-and rechecks the cumulative release before checking the remaining deadline.
+Each additional original job uses the slot of the job that preceded it by
+the sealed concurrency limit. Before reusing a slot, the managed controller
+verifies the earlier job's release and binds it to the new job's create claim.
+Historical serial waves retain their cumulative release checks.
 
 The partial collection code
 `original_wave_release_unverified` means the run lacks the evidence needed

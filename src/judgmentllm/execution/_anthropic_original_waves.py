@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import islice
@@ -241,7 +241,9 @@ def _iter_jobs(
         raise IntegrityError(
             "Anthropic Batch retry differs from the original wave count"
         )
-    previous = None
+    slots: deque[OriginalJob] = deque(
+        maxlen=min(partition.max_in_flight_jobs, manifest.batch_shard_count)
+    )
     remote_ids: set[str] = set()
     shards = iter_verified_batch_shards(
         repository, manifest, through=manifest.batch_shard_count - 1, bounded_reads=True
@@ -280,6 +282,7 @@ def _iter_jobs(
         claim = _owned_fact(
             repository, run_id, _CLAIM + shard.shard_id, OriginalWaveClaim
         )
+        previous = slots[0] if shard.ordinal >= partition.max_in_flight_jobs else None
         if claim is not None and (
             account is None
             or (
@@ -391,7 +394,7 @@ def _iter_jobs(
             raise IntegrityError(
                 "Anthropic Batch retry differs from the original wave creates"
             )
-        previous = job
+        slots.append(job)
         yield job
 
 
@@ -542,7 +545,9 @@ def wave_create_receipts_at_cut(
 STUDY_STATUS_PAGE_SIZE = 128
 
 
-def _original_job_report(job: OriginalJob, seal: str) -> AnthropicOriginalJobV1:
+def _original_job_report(
+    job: OriginalJob, seal: str, max_in_flight_jobs: int
+) -> AnthropicOriginalJobV1:
     acceptance = job.acceptance(seal)
     return AnthropicOriginalJobV1(
         ordinal=job.shard.ordinal,
@@ -552,7 +557,7 @@ def _original_job_report(job: OriginalJob, seal: str) -> AnthropicOriginalJobV1:
         else "acceptance_uncertain"
         if job.intent is not None
         else "ready"
-        if job.claim is not None or job.shard.ordinal == 0
+        if job.claim is not None or job.shard.ordinal < max_in_flight_jobs
         else "capacity_waiting",
         acceptance=acceptance,
         create_proof_sha256=acceptance.sha256 if acceptance is not None else None,
@@ -562,8 +567,10 @@ def _original_job_report(job: OriginalJob, seal: str) -> AnthropicOriginalJobV1:
 def original_jobs(
     repository: Repository, manifest: ExecutableRunManifestV14, seal: str
 ) -> tuple[AnthropicOriginalJobV1, ...]:
+    partition = manifest.ordinary_partition
+    assert partition is not None
     return tuple(
-        _original_job_report(job, seal)
+        _original_job_report(job, seal, partition.max_in_flight_jobs)
         for job in _iter_jobs(
             repository,
             manifest,
@@ -612,6 +619,8 @@ def original_job_page(
         )
     accepted = 0
     report: list[AnthropicOriginalJobV1] = []
+    partition = manifest.ordinary_partition
+    assert partition is not None
     for job in _iter_jobs(
         repository,
         manifest,
@@ -621,7 +630,7 @@ def original_job_page(
     ):
         accepted += job.receipt is not None
         if offset <= job.shard.ordinal < offset + STUDY_STATUS_PAGE_SIZE:
-            report.append(_original_job_report(job, seal))
+            report.append(_original_job_report(job, seal, partition.max_in_flight_jobs))
     return tuple(report), accepted
 
 
@@ -1485,6 +1494,11 @@ async def control_original_waves(
         )
     partition = manifest.ordinary_partition
     assert partition is not None
+    if partition.max_in_flight_jobs != 1:
+        raise LifecycleError(
+            "unsupported_capability",
+            "Parallel original Anthropic Batch requires its managed store.",
+        )
     options = budget.options
     source_bytes = partition.max_result_source_bytes
     max_steps, max_rows = 1024, 128

@@ -483,6 +483,9 @@ async def _drive_waves(
     retry_command: RetryCommand | None,
 ) -> BatchOperationReceiptV1 | None:
     run_id, seal = owner.run_id, prepared.manifest_sha256
+    partition = manifest.ordinary_partition
+    assert partition is not None
+    slots = partition.max_in_flight_jobs
     with owner.repository(read_only=True) as repository:
         account = _account(repository, run_id)
         jobs = _read_jobs(repository, manifest, seal, account, readonly)
@@ -526,20 +529,28 @@ async def _drive_waves(
         adapter.publish_diagnostic = partial(
             publish_anthropic_diagnostic, owner, manifest
         )
-        prior = None
-        candidate = None
-        for job in jobs:
-            if job.receipt is None:
-                candidate = job
-                break
-            assert job.intent is not None
+        ordinal = next(
+            (index for index, job in enumerate(jobs) if job.receipt is None), len(jobs)
+        )
+        candidate = jobs[ordinal] if ordinal < len(jobs) else None
+        prior = jobs[ordinal - 1] if ordinal else None
+        predecessor = jobs[ordinal - slots] if ordinal >= slots else None
+        fill_slot = (
+            budget.advances_original_waves
+            and sends
+            and candidate is not None
+            and candidate.intent is None
+            and 0 < ordinal < slots
+        )
+        for job in jobs[:ordinal]:
+            assert job.intent is not None and job.receipt is not None
             with owner.repository(read_only=True) as repository:
                 if read_batch_dispatch(repository, job.intent).approval != approval:
                     raise IntegrityError(
                         "Managed Anthropic original wave approval changed."
                     )
             adapter.decode_receipt(canonical_bytes(job.receipt), job.intent)
-            if action not in ("submit", "retry"):
+            if action not in ("submit", "retry") and not fill_slot:
                 await collect_anthropic_original(
                     owner,
                     budget,
@@ -552,7 +563,6 @@ async def _drive_waves(
                     bind_responses=job.scope.bind_responses
                     or manifest.native_comparative,
                 )
-            prior = job
         if retry_command is not None and candidate is not None:
             raise LifecycleError(
                 "validation",
@@ -576,7 +586,12 @@ async def _drive_waves(
                 return child
         if budget.scheduled is not None:
             budget.scheduled.pending = candidate is not None
-        if not sends or candidate is None or candidate.intent is not None:
+        if (
+            not sends
+            or candidate is None
+            or candidate.intent is not None
+            or (action == "submit" and ordinal != 0)
+        ):
             return prior.receipt if prior is not None else None
         seal = prepared.manifest_sha256
         with (
@@ -584,9 +599,11 @@ async def _drive_waves(
             repository.execution_transaction(run_id, owner.owner.token),
         ):
             release = (
-                _wave_release(repository, seal, prior) if prior is not None else None
+                _wave_release(repository, seal, predecessor)
+                if predecessor is not None
+                else None
             )
-            if candidate.shard.ordinal > 0 and release is None:
+            if predecessor is not None and release is None:
                 return prior.receipt if prior is not None else None
             if (
                 stopped(repository, run_id)
@@ -626,6 +643,10 @@ async def _drive_waves(
             if (
                 _account(repository, run_id) != account
                 or _owned_fact(repository, run_id, entity, OriginalWaveClaim) != claim
+                or (
+                    predecessor is not None
+                    and _wave_release(repository, seal, predecessor) != release
+                )
             ):
                 raise IntegrityError(
                     "Managed Anthropic wave release changed before dispatch."
