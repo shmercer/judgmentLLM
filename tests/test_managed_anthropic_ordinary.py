@@ -231,9 +231,9 @@ def test_managed_messages_batch_fills_two_sealed_slots(
 
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
 @pytest.mark.parametrize(
-    "allowance,slots",
-    [(None, None), (2, None), (None, 2)],
-    ids=["uncapped", "two-requests", "two-jobs"],
+    "allowance,slots,pressure",
+    [(None, None, False), (2, None, False), (None, 2, False), (2, None, True)],
+    ids=["uncapped", "two-requests", "two-jobs", "pressure-after-two"],
 )
 def test_managed_messages_submit_uses_provider_capacity_by_default(
     private_directory: Path,
@@ -241,6 +241,7 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
     comparative: bool,
     allowance: int | None,
     slots: int | None,
+    pressure: bool,
 ) -> None:
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
@@ -295,8 +296,27 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
     ledger.set("pairwise", comparative)
     ledger.set("status", "in_progress")
     original = AnthropicBatchAdapter.__init__
+    pressure_calls = 0
 
     async def forward(request: httpx2.Request) -> httpx2.Response:
+        nonlocal pressure_calls
+        if (
+            pressure
+            and request.method == "POST"
+            and ledger.events().count(("POST", "/v1/messages/batches")) == 2
+        ):
+            pressure_calls += 1
+            ledger.set("status_by_job", {"1": "ended", "2": "ended"})
+            return httpx2.Response(
+                429,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "rate_limit_error",
+                        "message": "synthetic pressure",
+                    },
+                },
+            )
         response = await ledger.request(request)
         if (
             slots is not None
@@ -332,6 +352,24 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
         expected = allowance or slots or count
         assert submitted.batch.accepted_jobs == expected
         assert ledger.events() == [("POST", "/v1/messages/batches")] * expected
+        if pressure:
+            ledger.set("status_by_job", {"1": "ended", "2": "in_progress"})
+            partial = collect_batch(
+                "default",
+                store=catalog.root,
+                wait=True,
+                wait_seconds=10,
+                advance_waves=True,
+            )
+            assert pressure_calls == 1
+            assert partial.batch.accepted_jobs == 2
+            assert partial.batch.unresolved_operations == 1
+            assert not partial.batch.accepted_collection_pending
+            assert partial.provider_pressure[0].operation == "create"
+            assert sum(path.endswith("/results") for _, path in ledger.events()) == 2
+            collect_batch("default", store=catalog.root)
+            assert pressure_calls == 1
+            return
         if allowance is not None:
             sibling = submit_batch("available-peer", store=catalog.root)
             assert (

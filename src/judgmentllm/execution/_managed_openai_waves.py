@@ -23,8 +23,10 @@ from judgmentllm.batch_models import (
 from judgmentllm.execution._batch_processing import (
     ProcessingCapacityBusy,
     openai_processing_capacity,
+    record_capacity_deferral,
     require_processing_room,
     reserve_processing,
+    unresolved_provider_pressure,
 )
 from judgmentllm.execution._managed_openai_operations import (
     dispatch_openai_original,
@@ -76,6 +78,7 @@ from judgmentllm.persistence.native_batch import (
     read_registered_metadata,
     stopped,
 )
+from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -319,6 +322,7 @@ async def _drive_provider_capacity(
             if job.intents and (len(job.intents) != 1 or job.upload is None):
                 break
             if queue_budget is not None and reserved + estimate > queue_budget:
+                record_capacity_deferral(owner, job.shard.shard_id)
                 break
             minimum = budget.payload_steps(job.shard.input.byte_length) + 8
             if budget.options.max_io_steps - budget.steps < minimum:
@@ -329,6 +333,14 @@ async def _drive_provider_capacity(
             try:
                 result = await submit(job, None)
             except ProcessingCapacityBusy:
+                record_capacity_deferral(owner, job.shard.shard_id)
+                break
+            except BatchEvidenceWithheld:
+                with owner.repository(read_only=True) as repository:
+                    if not unresolved_provider_pressure(
+                        repository, owner.run_id, shard_id=job.shard.shard_id
+                    ):
+                        raise
                 break
             if result is None or result.outcome != "accepted":
                 break

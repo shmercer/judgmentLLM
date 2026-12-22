@@ -30,6 +30,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.evidence._base import EvidenceModel
+from judgmentllm.execution._batch_processing import was_capacity_deferred
 from judgmentllm.execution._openai_batch_admission import (
     DirectSender,
     _direct_create_identity,
@@ -533,6 +534,8 @@ def original_jobs(
                 if (len(job.intents) == 2 or (job.intents and job.upload is None))
                 else "upload_accepted"
                 if job.upload is not None
+                else "capacity_waiting"
+                if was_capacity_deferred(repository, run_id, job.shard.shard_id)
                 else "ready"
                 if job.claim is not None
                 or job.shard.ordinal == 0

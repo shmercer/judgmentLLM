@@ -31,6 +31,23 @@ In the installed managed study setup use `prepare_scoring_batch()` followed by `
 
 For the current cache-off managed candidate, the public operations reach the ordinary OpenAI Responses and Anthropic Messages controllers and the original Gemini Developer controller. The packages check the original preparation, and dispatch uses the normally configured provider key. Earlier provider-specific approval records apply to their historical routes. Explicit cache cases use a separate qualification controller. Gemini Developer selected-member retry has its own qualification gate. [Exact Batch case sheets](live-case-sheets.md) · [Cache qualification authority](cache-qualification-authority.md)
 
+Saved status shows prepared and accepted originals, the retained observations
+of provider processing and terminal status, and unsubmitted or uncertain
+originals. Missing local results are counted separately. A configured
+processing allowance can show verified reservations and remaining capacity
+for the same credential in this managed store. Other stores, clients and
+keys can use additional provider capacity.
+
+After the original public submit call, use
+`collect_scoring_batch(run, wait_seconds = 300, advance_waves = TRUE)` or
+`collect_pairwise_batch(reference, wait_seconds = 300, advance_waves = TRUE)`
+to advance eligible originals. Omit wave advancement to collect only accepted
+work. A rate-limit response alone supplies no verified negative receipt for
+an uncertain upload or create. Keep the saved run and its original credential,
+collect independently accepted work, and reconcile any checked provider
+receipt before submitting replacement work. Hold unresolved acceptance
+for review if the provider evidence is insufficient.
+
 ### Managed Anthropic Messages Batch
 
 Set `concurrency` when building an Anthropic Messages native Batch spec.

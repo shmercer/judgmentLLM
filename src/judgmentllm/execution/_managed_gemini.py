@@ -20,6 +20,7 @@ from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.execution._batch_processing import (
     ProcessingCapacityBusy,
     ProviderProcessingPressure,
+    record_capacity_deferral,
 )
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution._managed_gemini_operations import ManagedGeminiOperations
@@ -276,6 +277,7 @@ async def _drive_provider_capacity(
             and demand is not None
             and active_tokens + demand > capacity.amount
         ):
+            record_capacity_deferral(owner, shard.shard_id)
             pending = True
             continue
         # A new file needs start, finalize and metadata, followed by create.
@@ -288,7 +290,11 @@ async def _drive_provider_capacity(
                 continue
         try:
             receipt = await ops.submit(prepared, shard, uploaded)
-        except (ProcessingCapacityBusy, ProviderProcessingPressure):
+        except ProcessingCapacityBusy:
+            record_capacity_deferral(owner, shard.shard_id)
+            pending = True
+            continue
+        except ProviderProcessingPressure:
             pending = True
             continue
         existing.append((shard, receipt, None))

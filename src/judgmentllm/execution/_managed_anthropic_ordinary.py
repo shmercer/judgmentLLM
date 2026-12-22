@@ -42,7 +42,9 @@ from judgmentllm.execution._anthropic_original_waves import (
 )
 from judgmentllm.execution._batch_processing import (
     ProcessingCapacityBusy,
+    record_capacity_deferral,
     reserve_processing,
+    unresolved_provider_pressure,
 )
 from judgmentllm.execution._managed_anthropic_retry import drive_managed_anthropic_retry
 from judgmentllm.execution._managed_anthropic_sources import (
@@ -108,7 +110,7 @@ from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.anthropic_batch import (
     AnthropicBatchAdapter,
 )
-from judgmentllm.providers.batch_protocol import BatchCreateBody
+from judgmentllm.providers.batch_protocol import BatchCreateBody, BatchEvidenceWithheld
 
 # pyright: reportPrivateUsage=false
 
@@ -789,6 +791,7 @@ async def _drive_waves(
                 or job_limit is not None
                 and outstanding_jobs >= job_limit
             ):
+                record_capacity_deferral(owner, job.shard.shard_id)
                 break
             minimum = budget.payload_steps(job.shard.input.byte_length) + 5
             if (
@@ -799,9 +802,17 @@ async def _drive_waves(
             try:
                 receipt = await submit_next(job, introduced)
             except ProcessingCapacityBusy:
+                record_capacity_deferral(owner, job.shard.shard_id)
+                break
+            except BatchEvidenceWithheld:
+                with owner.repository(read_only=True) as repository:
+                    if not unresolved_provider_pressure(
+                        repository, run_id, shard_id=job.shard.shard_id
+                    ):
+                        raise
                 break
             if receipt is None or receipt.outcome != "accepted":
-                return receipt
+                break
             introduced = False
             result = receipt
             outstanding_requests += job.shard.member_count
@@ -809,7 +820,7 @@ async def _drive_waves(
         else:
             if budget.scheduled is not None:
                 budget.scheduled.pending = False
-        if processing_limited and can_advance:
+        if can_advance:
             for job in accepted:
                 assert job.receipt is not None
                 await collect_anthropic_original(
@@ -823,7 +834,7 @@ async def _drive_waves(
                     collect=True,
                     bind_responses=job.scope.bind_responses
                     or manifest.native_comparative,
-                    reuse_status=True,
+                    reuse_status=processing_limited,
                 )
         return result
     finally:

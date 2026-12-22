@@ -41,6 +41,7 @@ from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._anthropic_batch_retry_evidence import (
     committed_member_receipt,
 )
+from judgmentllm.execution._batch_processing import was_capacity_deferred
 from judgmentllm.execution._openai_batch_admission import _direct_store_identity
 from judgmentllm.execution._original_batch_operation import operation_is_unsent
 from judgmentllm.execution.anthropic_batch import (
@@ -547,7 +548,7 @@ STUDY_STATUS_PAGE_SIZE = 128
 
 
 def _original_job_report(
-    job: OriginalJob, seal: str, max_in_flight_jobs: int | None
+    repository: Repository, job: OriginalJob, seal: str, max_in_flight_jobs: int | None
 ) -> AnthropicOriginalJobV1:
     acceptance = job.acceptance(seal)
     return AnthropicOriginalJobV1(
@@ -557,6 +558,8 @@ def _original_job_report(
         if acceptance is not None
         else "acceptance_uncertain"
         if job.intent is not None
+        else "capacity_waiting"
+        if was_capacity_deferred(repository, job.shard.run_id, job.shard.shard_id)
         else "ready"
         if (
             job.claim is not None
@@ -575,7 +578,7 @@ def original_jobs(
     partition = manifest.ordinary_partition
     assert partition is not None
     return tuple(
-        _original_job_report(job, seal, partition.original_job_limit)
+        _original_job_report(repository, job, seal, partition.original_job_limit)
         for job in _iter_jobs(
             repository,
             manifest,
@@ -635,7 +638,11 @@ def original_job_page(
     ):
         accepted += job.receipt is not None
         if offset <= job.shard.ordinal < offset + STUDY_STATUS_PAGE_SIZE:
-            report.append(_original_job_report(job, seal, partition.original_job_limit))
+            report.append(
+                _original_job_report(
+                    repository, job, seal, partition.original_job_limit
+                )
+            )
     return tuple(report), accepted
 
 

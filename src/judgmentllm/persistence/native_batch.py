@@ -428,6 +428,7 @@ def detail(
     shard_count: int,
     *,
     gemini_file_version: Literal[1, 2, 3] = 1,
+    report_accepted_collection: bool = False,
 ) -> BatchDetailV1:
     connection = repository.connection
     shard_count = int(
@@ -521,6 +522,9 @@ def detail(
         unresolved_operations=unresolved,
         missing_members=missing,
         conflicts=conflicts,
+        accepted_collection_pending=unread_sources
+        if report_accepted_collection
+        else None,
         recovery_required=protocol != GEMINI_BATCH_PREPARATION
         and bool(unresolved or missing or conflicts or unread_sources),
     )

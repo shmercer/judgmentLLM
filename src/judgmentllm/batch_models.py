@@ -290,6 +290,9 @@ class BatchDetailV1(EvidenceModel):
     missing_members: int = Field(ge=0)
     conflicts: int = Field(ge=0)
     recovery_required: bool
+    accepted_collection_pending: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class BatchSettledCutV1(EvidenceModel):
@@ -394,6 +397,12 @@ class BatchProcessingCapacityStatusV1(EvidenceModel):
     basis: Literal["total", "available"]
     amount: int = Field(gt=0)
     unit: Literal["physical_requests", "estimated_model_input_tokens"]
+    known_reserved: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    known_remaining: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 class BatchProviderPressureV1(EvidenceModel):
@@ -401,6 +410,19 @@ class BatchProviderPressureV1(EvidenceModel):
     operation_id: SHA256
     operation: Literal["upload", "create"]
     http_status: Literal[429] = 429
+
+
+class BatchOriginalProgressV1(EvidenceModel):
+    """Original jobs as described by locally retained provider evidence."""
+
+    prepared: int = Field(ge=0)
+    accepted: int = Field(ge=0)
+    observed_processing: int = Field(ge=0)
+    observed_terminal: int = Field(ge=0)
+    accepted_without_status: int = Field(ge=0)
+    unsubmitted: int = Field(ge=0)
+    uncertain: int = Field(ge=0)
+    previously_capacity_deferred: int = Field(ge=0)
 
 
 class BatchRunStatusV1(EvidenceModel):
@@ -447,6 +469,9 @@ class BatchRunStatusV1(EvidenceModel):
     )
     provider_pressure: tuple[BatchProviderPressureV1, ...] = Field(
         default=(), exclude_if=lambda value: not value
+    )
+    original_progress: BatchOriginalProgressV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
 
 

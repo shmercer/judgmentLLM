@@ -617,6 +617,7 @@ def perform(
     processing: bool = False,
     validation: bool = False,
     present: Callable[[_Model], None] | None = None,
+    human_summary: Callable[[_Model], tuple[str, ...]] | None = None,
     inspect_on_error: bool = True,
     max_response_bytes: int | None = None,
 ) -> None:
@@ -729,6 +730,11 @@ def perform(
             )
             error = ControlError(category=category, message=message, retryable=False)
             diagnostic(category, message)
+    lines = (
+        human_summary(result)
+        if human_summary is not None and not invocation.machine
+        else ()
+    )
     _emit(
         ControlEnvelope(
             command=invocation.command,
@@ -740,6 +746,7 @@ def perform(
             error=error,
         ),
         code,
+        human=(lambda: typer.echo("\n".join(lines))) if lines else None,
         max_response_bytes=max_response_bytes,
     )
 

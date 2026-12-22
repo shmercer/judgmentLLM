@@ -12,6 +12,8 @@ from judgmentllm.batch_models import (
     AnthropicBatchStatusV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchOriginalProgressV1,
+    BatchProcessingCapacityStatusV1,
     BatchProviderPressureV1,
     OpenAIBatchStatusV1,
     OpenAIOrdinaryPartitionV1,
@@ -25,11 +27,14 @@ from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.native_batch import fact, latest
 
 if TYPE_CHECKING:
+    from judgmentllm.persistence.authority_execution import ManagedExecutor
     from judgmentllm.persistence.authority_repository import AuthorityRepository
+    from judgmentllm.persistence.repository import Repository
 
 
 PROCESSING = "batch-processing:"
 PRESSURE = "batch-provider-pressure:"
+DEFERRAL = "batch-capacity-deferral:"
 FILE_SPACE = "gemini-batch-file-space:"
 OPENAI_CREATES_PER_HOUR = 2000
 GEMINI_FILE_STORAGE_BYTES = 20_000_000_000
@@ -47,6 +52,38 @@ class ProcessingCapacityBusy(Exception):
 
 class ProviderProcessingPressure(Exception):
     """The original remote operation returned checked capacity pressure."""
+
+
+class BatchCapacityDeferralV1(EvidenceModel):
+    record_type: Literal["batch_capacity_deferral_v1"] = "batch_capacity_deferral_v1"
+    shard_id: str
+
+
+def record_capacity_deferral(owner: ManagedExecutor, shard_id: str) -> None:
+    """Retain the local decision to defer a shard without a remote create."""
+    with owner.repository() as repository:
+        fact(
+            repository,
+            owner.run_id,
+            owner.owner.token,
+            "cursor",
+            DEFERRAL + shard_id,
+            BatchCapacityDeferralV1(shard_id=shard_id),
+        )
+
+
+def was_capacity_deferred(repository: Repository, run_id: str, shard_id: str) -> bool:
+    deferral = latest(
+        repository,
+        run_id,
+        "cursor",
+        DEFERRAL + shard_id,
+        BatchCapacityDeferralV1,
+        require_retained=True,
+    )
+    if deferral is not None and deferral.shard_id != shard_id:
+        raise IntegrityError("Batch capacity deferral differs from its prepared job")
+    return deferral is not None
 
 
 def openai_processing_capacity(
@@ -182,6 +219,34 @@ def retain_provider_pressure(
     )
 
 
+def unresolved_provider_pressure(
+    repository: Repository, run_id: str, *, shard_id: str | None = None
+) -> tuple[BatchProviderPressureV1, ...]:
+    """Report checked pressure attached to the still-unresolved operation."""
+    notes: list[BatchProviderPressureV1] = []
+    for instance, operation in repository.connection.execute(
+        "SELECT o.instance_id,o.kind FROM batch_operations o JOIN batch_facts f "
+        "ON f.run_id=o.run_id AND f.kind='cursor' AND f.entity_id=?||o.instance_id "
+        "WHERE o.run_id=? AND (? IS NULL OR o.shard_id=?) "
+        "AND NOT EXISTS(SELECT 1 FROM batch_facts r WHERE r.run_id=o.run_id "
+        "AND r.kind='operation' AND r.entity_id=o.instance_id) "
+        "GROUP BY o.instance_id,o.kind ORDER BY max(f.fact_seq) DESC LIMIT 16",
+        (PRESSURE, run_id, shard_id, shard_id),
+    ):
+        note = latest(
+            repository,
+            run_id,
+            "cursor",
+            PRESSURE + instance,
+            BatchProviderPressureV1,
+            require_retained=True,
+        )
+        if note is None or (note.operation_id, note.operation) != (instance, operation):
+            raise IntegrityError("Batch pressure differs from its original operation")
+        notes.append(note)
+    return tuple(notes)
+
+
 def reserve_processing(
     repository: AuthorityRepository,
     intent: BatchOperationIntentV1,
@@ -251,82 +316,14 @@ def require_processing_room(
         if creations >= OPENAI_CREATES_PER_HOUR:
             raise ProcessingCapacityBusy
     if capacity is not None or job_limit is not None or provider == "gemini":
-        queued = own_jobs = project_jobs = 0
-        baseline = 0
-        if capacity is not None and capacity.basis == "available":
-            opened = repository.connection.execute(
-                "SELECT event_seq FROM events WHERE run_id=? "
-                "AND entity_kind='run' AND kind='created' ORDER BY event_seq LIMIT 1",
-                (run_id,),
-            ).fetchone()
-            if opened is None:
-                raise IntegrityError(
-                    "Batch availability lacks an original preparation baseline"
-                )
-            baseline = opened[0]
-        for sibling, entity, admitted in repository.connection.execute(
-            "SELECT DISTINCT f.run_id,f.entity_id,e.event_seq FROM batch_facts f "
-            "LEFT JOIN events e ON e.run_id=f.run_id AND f.entity_id=?||e.entity_id "
-            "AND e.entity_kind='submission' AND e.kind='transition' AND e.new_state='submitting' "
-            "WHERE f.kind='cursor' AND f.entity_id LIKE ? "
-            "AND json_extract(f.record_json,'$.scope_sha256')=?",
-            (PROCESSING, PROCESSING + "%", scope),
-        ):
-            reservation = latest(
-                repository,
-                sibling,
-                "cursor",
-                entity,
-                BatchProcessingReservationV1,
-                require_retained=True,
-            )
-            if (
-                admitted is None
-                or reservation is None
-                or (
-                    reservation.scope_sha256,
-                    PROCESSING + reservation.intent_id,
-                )
-                != (scope, entity)
-            ):
-                raise IntegrityError(
-                    "Batch processing reservation differs from its intent"
-                )
-            status = latest(
-                repository,
-                sibling,
-                "status",
-                reservation.intent_id,
-                _STATUS[provider],
-                require_retained=True,
-            )
-            demand_remaining = reservation.demand
-            if status is not None:
-                submission = repository.get_submission(sibling, reservation.intent_id)
-                if (status.submission_id, status.remote_id, submission.certainty) != (
-                    reservation.intent_id,
-                    submission.remote_id,
-                    "accepted",
-                ):
-                    raise IntegrityError(
-                        "Batch processing status differs from its acceptance"
-                    )
-                if status.state != "running":
-                    continue
-                if isinstance(status, AnthropicBatchStatusV1):
-                    if status.counts.total != reservation.demand:
-                        raise IntegrityError(
-                            "Messages processing counts differ from the original job"
-                        )
-                    demand_remaining = status.counts.processing
-            own_jobs += sibling == run_id
-            project_jobs += 1
-            if (
-                capacity is not None
-                and (sibling == run_id or admitted > baseline)
-                and (provider == "anthropic" or reservation.model == model)
-            ):
-                queued += demand_remaining
+        queued, own_jobs, project_jobs = _processing_usage(
+            repository,
+            run_id,
+            provider=provider,
+            scope=scope,
+            model=model,
+            capacity=capacity,
+        )
         if (
             capacity is not None
             and queued + demand > capacity.amount
@@ -337,3 +334,192 @@ def require_processing_room(
         ):
             raise ProcessingCapacityBusy
     return scope
+
+
+def _processing_usage(
+    repository: Repository,
+    run_id: str,
+    *,
+    provider: Provider,
+    scope: str,
+    model: str,
+    capacity: BatchProcessingCapacity | None,
+) -> tuple[int, int, int]:
+    queued = own_jobs = project_jobs = 0
+    baseline = 0
+    if capacity is not None and capacity.basis == "available":
+        opened = repository.connection.execute(
+            "SELECT event_seq FROM events WHERE run_id=? "
+            "AND entity_kind='run' AND kind='created' ORDER BY event_seq LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if opened is None:
+            raise IntegrityError(
+                "Batch availability lacks an original preparation baseline"
+            )
+        baseline = opened[0]
+    for sibling, entity, admitted in repository.connection.execute(
+        "SELECT DISTINCT f.run_id,f.entity_id,e.event_seq FROM batch_facts f "
+        "LEFT JOIN events e ON e.run_id=f.run_id AND f.entity_id=?||e.entity_id "
+        "AND e.entity_kind='submission' AND e.kind='transition' AND e.new_state='submitting' "
+        "WHERE f.kind='cursor' AND f.entity_id LIKE ? "
+        "AND json_extract(f.record_json,'$.scope_sha256')=?",
+        (PROCESSING, PROCESSING + "%", scope),
+    ):
+        reservation = latest(
+            repository,
+            sibling,
+            "cursor",
+            entity,
+            BatchProcessingReservationV1,
+            require_retained=True,
+        )
+        if (
+            admitted is None
+            or reservation is None
+            or (
+                reservation.scope_sha256,
+                PROCESSING + reservation.intent_id,
+            )
+            != (scope, entity)
+        ):
+            raise IntegrityError("Batch processing reservation differs from its intent")
+        status = latest(
+            repository,
+            sibling,
+            "status",
+            reservation.intent_id,
+            _STATUS[provider],
+            require_retained=True,
+        )
+        demand_remaining = reservation.demand
+        if status is not None:
+            submission = repository.get_submission(sibling, reservation.intent_id)
+            if (status.submission_id, status.remote_id, submission.certainty) != (
+                reservation.intent_id,
+                submission.remote_id,
+                "accepted",
+            ):
+                raise IntegrityError(
+                    "Batch processing status differs from its acceptance"
+                )
+            if status.state != "running":
+                continue
+            if isinstance(status, AnthropicBatchStatusV1):
+                if status.counts.total != reservation.demand:
+                    raise IntegrityError(
+                        "Messages processing counts differ from the original job"
+                    )
+                demand_remaining = status.counts.processing
+        own_jobs += sibling == run_id
+        project_jobs += 1
+        if (
+            capacity is not None
+            and (sibling == run_id or admitted > baseline)
+            and (provider == "anthropic" or reservation.model == model)
+        ):
+            queued += demand_remaining
+    return queued, own_jobs, project_jobs
+
+
+def processing_capacity_report(
+    repository: Repository,
+    run_id: str,
+    *,
+    provider: Provider,
+    model: str,
+    capacity: BatchProcessingCapacity,
+) -> BatchProcessingCapacityStatusV1:
+    """Report the same locally known allowance used by the scheduler."""
+    anchor = repository.connection.execute(
+        "SELECT entity_id FROM batch_facts WHERE run_id=? AND kind='cursor' "
+        "AND entity_id LIKE ? ORDER BY fact_seq LIMIT 1",
+        (run_id, PROCESSING + "%"),
+    ).fetchone()
+    reserved: int | None = None
+    if anchor is not None:
+        original = latest(
+            repository,
+            run_id,
+            "cursor",
+            anchor[0],
+            BatchProcessingReservationV1,
+            require_retained=True,
+        )
+        if original is None or PROCESSING + original.intent_id != anchor[0]:
+            raise IntegrityError("Batch processing scope lacks its original intent")
+        reserved, _, _ = _processing_usage(
+            repository,
+            run_id,
+            provider=provider,
+            scope=original.scope_sha256,
+            model=model,
+            capacity=capacity,
+        )
+    return BatchProcessingCapacityStatusV1(
+        basis=capacity.basis,
+        amount=capacity.amount,
+        unit="physical_requests"
+        if provider == "anthropic"
+        else "estimated_model_input_tokens",
+        known_reserved=reserved,
+        known_remaining=max(0, capacity.amount - reserved)
+        if reserved is not None
+        else None,
+    )
+
+
+def original_processing_progress(
+    repository: Repository, run_id: str, provider: Provider, prepared: int
+) -> BatchOriginalProgressV1:
+    accepted = processing = terminal = 0
+    for submission, remote in repository.connection.execute(
+        "SELECT s.submission_id,s.remote_id FROM submissions s JOIN batch_preparations p "
+        "ON p.run_id=s.run_id AND p.shard_id=s.batch_uid WHERE s.run_id=? "
+        "AND p.ordinal<? AND s.certainty='accepted'",
+        (run_id, prepared),
+    ):
+        accepted += 1
+        status = latest(
+            repository,
+            run_id,
+            "status",
+            submission,
+            _STATUS[provider],
+            require_retained=True,
+        )
+        if status is not None:
+            if (status.submission_id, status.remote_id) != (submission, remote):
+                raise IntegrityError("Batch status differs from its accepted original")
+            processing += status.state == "running"
+            terminal += status.state != "running"
+    (uncertain,) = repository.connection.execute(
+        "SELECT count(DISTINCT p.shard_id) FROM batch_preparations p JOIN batch_operations o "
+        "ON o.run_id=p.run_id AND o.shard_id=p.shard_id WHERE p.run_id=? AND p.ordinal<? "
+        "AND o.kind IN ('upload','create') AND NOT EXISTS(SELECT 1 FROM batch_facts f "
+        "WHERE f.run_id=o.run_id AND f.kind='operation' AND f.entity_id=o.instance_id)",
+        (run_id, prepared),
+    ).fetchone()
+    deferred = sum(
+        was_capacity_deferred(repository, run_id, shard)
+        for (shard,) in repository.connection.execute(
+            "SELECT p.shard_id FROM batch_preparations p JOIN batch_facts f "
+            "ON f.run_id=p.run_id AND f.entity_id=?||p.shard_id AND f.kind='cursor' "
+            "WHERE p.run_id=? AND p.ordinal<? AND NOT EXISTS("
+            "SELECT 1 FROM batch_operations o WHERE o.run_id=p.run_id "
+            "AND o.shard_id=p.shard_id AND (o.kind='create' OR NOT EXISTS("
+            "SELECT 1 FROM batch_facts r WHERE r.run_id=o.run_id "
+            "AND r.kind='operation' AND r.entity_id=o.instance_id)))",
+            (DEFERRAL, run_id, prepared),
+        )
+    )
+    return BatchOriginalProgressV1(
+        prepared=prepared,
+        accepted=accepted,
+        observed_processing=processing,
+        observed_terminal=terminal,
+        accepted_without_status=accepted - processing - terminal,
+        unsubmitted=prepared - accepted - uncertain,
+        uncertain=uncertain,
+        previously_capacity_deferred=deferred,
+    )
