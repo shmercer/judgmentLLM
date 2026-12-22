@@ -149,12 +149,28 @@ reopening. No invented confidence or selected-attempt production retry.
 
 ## Anthropic intended-size acceptance and recovery
 
-Create a separate exact case for each required unmocked native Messages size
-condition. Use the frozen intended rows, bytes, physical requests, in-flight
-and budget limit and exact task-aligned synthetic material outside production.
-Record the acceptance receipt at the approved size and recover the same
-original accepted jobs after a deliberate client interruption. Confirm no
-duplicate creates, admitted and unresolved observations, size and timing,
-and per-attempt usage. Small exact-mode receipts and offline size tests
-retain their narrower scopes. Handle any separate paid lost-acknowledgment or
-retry test under its own bounded approval.
+For Package G, combine offline study-scale evidence with a separately
+authorized representative Messages Batch pilot. Use synthetic writing and
+the installed public rubricLLM and pairwiseLLM functions for both.
+
+- Offline, exercise 10,001 physical requests per workflow on each of the
+  selected Haiku and Sonnet study models. Verify the default split of
+  5,000 + 5,000 + 1 when the encoded body fits, and exercise the 32 MiB
+  default byte limit and the configurable 25,000-request and 128 MiB targets.
+  At concurrency two, observe two outstanding originals and verify
+  automatic advancement when a slot becomes available. Also verify the
+  one-job default, keyed collection, interruption recovery, eligible
+  retry, per-attempt usage and fresh-session result reopening.
+- For the actual provider pilot, use two sequential jobs with the reviewed
+  task-aligned native cases. The proposed cases are one Haiku grouped
+  rubric request and three Sonnet comparisons for the original, reversed
+  and repeated presentations. Record the exact installed artifacts,
+  models, request counts, job counts, limits and spend before seeking
+  authorization. Interrupt the client after verified acceptance, then
+  collect from the same originals in a fresh R session. Verify no duplicate
+  creates, correct rubric scores and original essay mapping, one usage
+  record per physical attempt and credential-free result reopening.
+
+A larger paid workload requires a specific unresolved provider behavior
+and separate approval. Preserve any ambiguous create for review on its
+original run. The pilot scope excludes paid retries and token-count calls.

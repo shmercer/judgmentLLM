@@ -32,12 +32,15 @@ provider-document or synthetic protocol evidence.
   Keep Decisions out of this native Batch route. Preparation and a synthetic SDK
   probe establish only their tested offline boundaries.
 - **Anthropic** — [Messages Batch V14](../../../docs/native-batch.md#anthropic-messages-batch-m5-pr4)
-  supports offline preparation and audit, with a synthetic adapter fixture.
-  Public remote controls are disabled and not live-qualified. Recover from a
-  retained acceptance receipt; if create acknowledgment is lost without one,
+  supports ordinary public submission and eligible continuation for the
+  admitted managed cache-off rubric and comparative study scopes. Exercise
+  the documented scheduler, partition and lifecycle boundaries in offline
+  fixtures. Use the [study case sheet](../../../docs/study-handoff/live-case-sheets.md#anthropic-intended-size-acceptance-and-recovery)
+  for the separately authorized actual provider pilot. Recover from a
+  retained acceptance receipt. If create acknowledgment is lost without one,
   listing cannot exactly correlate the job, so keep the submission unresolved
-  and do not repeat the POST. Verify keyed results and stream settlement before
-  activation. [R acceptance](../../../docs/r-interoperability.md#m5-pr4-anthropic-batch-acceptance)
+  and do not repeat the POST. Verify keyed results and stream settlement.
+  [R acceptance](../../../docs/r-interoperability.md#m5-pr4-anthropic-batch-acceptance)
 - **Vertex** — Scope planned work to the separately reviewed Vertex Gemini route.
   Establish project, location, storage input/output and IAM boundaries against
   the provider contract. GCS and BigQuery are integration choices to verify.
