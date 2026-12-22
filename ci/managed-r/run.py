@@ -16,6 +16,9 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_repository import AuthorityRepository
+from judgmentllm.persistence.models import ArtifactIdentity
 from judgmentllm.providers.ledger import MockAcceptanceLedger
 
 HERE = Path(__file__).resolve().parent
@@ -51,6 +54,37 @@ def sample_batch_storage(store: Path, report: Path, done: threading.Event) -> No
                     )
                 )
                 return
+
+
+def verify_benchmark_capture(store: Path, capture: str, expected: int) -> None:
+    """Reconcile all member capture flags and check representative stored bodies."""
+    with ManagedCatalog(store).snapshot_session() as session:
+        repository = AuthorityRepository(session)
+        rows = repository.connection.execute(
+            "SELECT run_id,record_json FROM batch_member_receipts ORDER BY run_id,attempt_id"
+        )
+        count = 0
+        for run_id, raw in rows:
+            receipt = json.loads(raw)
+            retained = ArtifactIdentity.model_validate(receipt["retained"])
+            assert receipt["capture"] == capture
+            assert (retained.relative_path is not None) == (capture == "full")
+            if count < 16:
+                if capture == "full":
+                    body = repository.read_retained_artifact(
+                        run_id, retained, max_bytes=retained.byte_length
+                    )
+                    assert hashlib.sha256(body).hexdigest() == retained.sha256
+                else:
+                    assert (
+                        repository.connection.execute(
+                            "SELECT 1 FROM authority_objects WHERE sha256=?",
+                            (retained.sha256,),
+                        ).fetchone()
+                        is None
+                    )
+            count += 1
+        assert count == expected
 
 
 def launcher(stage: Path, source: Path, mode: str, root: Path) -> Path:
@@ -438,6 +472,13 @@ def batch_scheduling_witnesses(
         assert len({key for job in members for key in job}) == sum(sizes)
         phase("reopen")
         assert events() == before_reopen
+        if benchmark_requests is not None:
+            verify_benchmark_capture(
+                work / "batch-store", benchmark_capture, benchmark_requests
+            )
+            print(
+                f"Verified {benchmark_capture} capture on {benchmark_requests} member receipts."
+            )
         print(
             f"Batch scheduling {package} {provider}: {expected_outstanding} outstanding before release, collected {sizes} physical requests per job.",
             flush=True,
