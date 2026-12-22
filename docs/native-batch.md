@@ -145,14 +145,20 @@ deducts that run's active reservations and known overlapping reservations
 created since preparation began. Unknown creates retain their reservations.
 Capacity held by another saved run uses its latest verified status. Refresh
 that original to recognize a completion the backend has yet to observe.
-An optional allowance does not reserve capacity at the provider.
-Omit it for ordinary provider admission. Use an explicitly advancing wait
-to start queued originals and a collect-only pass to read accepted work.
+The optional allowance describes local scheduling. The provider determines
+whether to accept each new job. Omit the allowance for ordinary provider
+admission. Use an explicitly advancing wait to start queued originals and a
+collect-only pass to read accepted work. A local time or work limit can end
+either kind of pass while jobs or results remain pending. Continue from the
+same saved run. Status describes locally retained provider observations and
+reports any verified local reservations within the configured scope.
 For Responses, the scheduler also checks the documented create rate against
 recent managed creates it can attribute to that credential in the same store.
 A recorded HTTP 429 on upload or create is visible in Batch status as
-`provider_pressure`. The scheduler ends that pass and keeps the exact
-operation held when acceptance or nonacceptance is still unresolved.
+`provider_pressure`. The scheduler stops further submissions in that pass
+and keeps the exact operation held when acceptance or nonacceptance is still
+unresolved. Collection can continue for verified accepted jobs. Keep the
+original run and reconcile the uncertain operation before replacing its work.
 Gemini Developer applies the published concurrent-job and File storage limits
 to known work within the same credential scope in the managed store. Uploads
 with uncertain acceptance hold space. Acknowledged upload reservations account

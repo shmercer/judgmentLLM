@@ -12,6 +12,7 @@ from test_managed_decisions_cut import private_directory as private_directory
 from test_openai_batch_retry_selection import error_row
 from test_openai_comparative_batch_cli import study_config
 
+from judgmentllm.batch_cli import _batch_status_summary  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchMockOptions,
@@ -59,6 +60,7 @@ from judgmentllm.planning import stable_id
         pytest.param(False, "full", False, 0, "two", id="queue-allowance-rubric"),
         pytest.param(True, "full", False, 0, "two", id="queue-allowance-comparative"),
         pytest.param(False, "full", False, 0, "rate", id="job-creation-rate"),
+        pytest.param(False, "full", False, 0, "queue-limit", id="legacy-queue-limit"),
         pytest.param(
             False, "full", False, 0, "pressure", id="provider-create-pressure"
         ),
@@ -160,7 +162,10 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
             store=catalog.root,
             run_id="ordinary",
             openai_job_options=OpenAIJobOptionsV1(
-                max_requests=1 if provider_capacity else 2
+                max_requests=1 if provider_capacity else 2,
+                queue_input_tokens=32_768
+                if provider_capacity == "queue-limit"
+                else None,
             )
             if jobs > 1
             else None,
@@ -223,18 +228,34 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         assert partial.batch.unresolved_operations == 1
         (pressure,) = partial.provider_pressure
         assert pressure.http_status == 429 and pressure.operation == "create"
+        message = "\n".join(_batch_status_summary(partial))
+        assert (
+            "rate-limit response" in message
+            and "Acceptance remains uncertain" in message
+        )
         service.set("reject_create_for_capacity", False)
         assert submit_batch("ordinary", store=catalog.root).batch.accepted_jobs == 0
         assert service.events() == [("POST", "/v1/files"), ("POST", "/v1/batches")]
         return
     accepted = submit_batch("ordinary", store=catalog.root)
     if provider_capacity:
-        admitted = 3 if provider_capacity == "all" else 2
+        admitted = 3 if provider_capacity in ("all", "queue-limit") else 2
         assert accepted.batch.accepted_jobs == admitted
         assert (
             service.events()
             == [("POST", "/v1/files"), ("POST", "/v1/batches")] * admitted
         )
+        if provider_capacity == "queue-limit":
+            capacity = accepted.processing_capacity
+            assert capacity is not None and capacity.basis == "total"
+            assert capacity.amount == 26_214 and capacity.known_reserved == 24_576
+            assert accepted.original_progress is not None
+            assert not accepted.original_progress.previously_capacity_deferred
+            message = "\n".join(_batch_status_summary(accepted))
+            assert (
+                "Known local reservations: 24576. Known local remaining: 1638."
+                in message
+            )
         if provider_capacity in ("two", "later-pressure"):
             if provider_capacity == "two":
                 before = service.events()
@@ -314,6 +335,10 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
                 path.endswith("/content") for _, path in events[:third_create]
             )
         if provider_capacity == "rate":
+            assert accepted.processing_capacity is None
+            assert "recorded local capacity deferral: 1" in "\n".join(
+                _batch_status_summary(accepted)
+            )
             assert (
                 submit_batch("ordinary", store=catalog.root).batch.accepted_jobs
                 == admitted

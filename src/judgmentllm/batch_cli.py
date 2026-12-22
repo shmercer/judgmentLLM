@@ -1122,14 +1122,20 @@ def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:
         lines.append(
             f"Configured {capacity.basis} allowance: {capacity.amount} {capacity.unit.replace('_', ' ')}."
         )
-    if jobs.previously_capacity_deferred:
-        lines.append(
-            f"Still unsubmitted after a recorded local capacity deferral: {jobs.previously_capacity_deferred}."
-        )
         lines.append(
             f"Known local reservations: {capacity.known_reserved}. Known local remaining: {capacity.known_remaining}."
             if capacity.known_reserved is not None
             else "The local credential scope has no verified reservation yet."
+        )
+    if jobs.previously_capacity_deferred:
+        lines.append(
+            f"Still unsubmitted after a recorded local capacity deferral: {jobs.previously_capacity_deferred}."
+        )
+    if status.batch.accepted_collection_pending:
+        lines.append("Accepted jobs still have results to collect locally.")
+    if status.provider_pressure:
+        lines.append(
+            "A rate-limit response was recorded for an unresolved provider operation. Acceptance remains uncertain."
         )
     if jobs.uncertain:
         lines.append(
@@ -1137,7 +1143,7 @@ def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:
         )
     elif jobs.unsubmitted:
         lines.append(
-            "Use an explicit original-job advancement control when capacity is available. Collect-only leaves unsubmitted jobs queued."
+            "Use batch collect --wait --advance-waves on this run when capacity is available. Collect-only leaves unsubmitted jobs queued."
         )
     return tuple(lines)
 

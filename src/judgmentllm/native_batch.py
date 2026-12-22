@@ -1257,10 +1257,18 @@ def _batch_status(
             and run.provider in ("openai", "anthropic", "gemini")
         ):
             from judgmentllm.execution._batch_processing import (
+                openai_processing_capacity,
                 original_processing_progress,
                 processing_capacity_report,
             )
 
+            if (
+                isinstance(manifest, ExecutableRunManifestV13)
+                and manifest.ordinary_partition is not None
+            ):
+                capacity = openai_processing_capacity(
+                    capacity, manifest.ordinary_partition
+                )
             original_progress = original_processing_progress(
                 repository, identifier, run.provider, manifest.batch_shard_count
             )
