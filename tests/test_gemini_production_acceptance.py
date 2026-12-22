@@ -31,7 +31,7 @@ from judgmentllm.gemini_transport import (
     production_context_digest,
 )
 from judgmentllm.models import PairTask, ResponseItem
-from judgmentllm.native_selection import NativeFeature
+from judgmentllm.native_selection import NativeExecutionScopeUnavailable, NativeFeature
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.planning import plan_record
@@ -171,7 +171,7 @@ def test_exact_profile_and_provenance() -> None:
 
 def test_historical_profile_cannot_authorize_new_service_policy(tmp_path: Path) -> None:
     for policy, strict in (("native", False), ("auto", True)):
-        with pytest.raises(TransportIntegrityError):
+        with pytest.raises(NativeExecutionScopeUnavailable):
             prepare(tmp_path, policy=policy, strict=strict, service_policy_version=2)
     fresh, _, _, _ = prepare(tmp_path, policy="auto", service_policy_version=2)
     assert fresh.output_commitment.service_policy is not None
@@ -456,7 +456,7 @@ async def test_current_native_runtime_requires_its_own_profile_at_forwarding(
     from judgmentllm.providers import gemini as provider
 
     historical = registry._QUALIFIED_PROFILES
-    with pytest.raises(TransportIntegrityError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         prepare(tmp_path, policy="native", current_runtime=True)
     text, _, _, context = prepare(tmp_path, policy="auto", current_runtime=True)
     assert text.output_commitment.selection.authority_kind == "unqualified"

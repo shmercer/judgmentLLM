@@ -416,13 +416,13 @@ def test_decisions_provenance_republishes_disappearing_reference(
     assert reference.read_bytes() == original
 
 
-def test_generative_live_has_no_bulk_provenance(tmp_path: Path) -> None:
+def test_legacy_generative_live_has_no_bulk_provenance(tmp_path: Path) -> None:
     doc = bulk_spec(tmp_path).model_dump()
     doc["execution"]["mode"] = "live"
     root = tmp_path / "store"
     with prepare_run(validate_run_spec(doc), store=root, run_id="001"):
         pass
-    with pytest.raises(ValueError, match="requires a sealed bulk-live run"):
+    with pytest.raises(ValueError, match="requires a sealed live or bulk-live run"):
         export_bulk_provenance("001", root=root)
 
 
