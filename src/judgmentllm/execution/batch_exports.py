@@ -1780,14 +1780,20 @@ def _render_audit(
                     or bytes_digest(canonical_bytes(record)) != digest
                 ):
                     raise IntegrityError("batch control evidence encoding conflicts")
-                if (
-                    isinstance(record, BatchCapacityDeferralV1)
-                    and entity != DEFERRAL + record.shard_id
+                artifact = repository.get_artifact(run_id, digest)
+                if isinstance(record, BatchCapacityDeferralV1) and (
+                    entity != DEFERRAL + record.shard_id
+                    or artifact.relative_path is None
+                    or connection.execute(
+                        "SELECT 1 FROM batch_preparations WHERE run_id=? AND shard_id=? AND ordinal<?",
+                        (run_id, record.shard_id, manifest.batch_shard_count),
+                    ).fetchone()
+                    is None
                 ):
                     raise IntegrityError(
                         "Batch capacity deferral differs from its prepared job"
                     )
-                evidence_store.verify(repository.get_artifact(run_id, digest))
+                evidence_store.verify(artifact)
                 if private is not None:
                     continue
                 if isinstance(record, AnthropicBatchHTTPDiagnosticV1):

@@ -18,6 +18,8 @@ from judgmentllm.batch_models import (
     BatchControlOptionsV1,
 )
 from judgmentllm.config import load_run_spec
+from judgmentllm.execution._batch_processing import DEFERRAL, BatchCapacityDeferralV1
+from judgmentllm.execution.managed_batch_exports import export_managed_batch_audit
 from judgmentllm.execution.native_batch import CollectWaitPass, Fault, InvocationBudget
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
@@ -31,8 +33,11 @@ from judgmentllm.native_batch import (
     submit_batch,
 )
 from judgmentllm.persistence.authority import ManagedCatalog
+from judgmentllm.persistence.authority_execution import managed_executor
 from judgmentllm.persistence.authority_repository import authority_repository
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
+from judgmentllm.persistence.models import IntegrityError
+from judgmentllm.persistence.native_batch import fact
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case
 
@@ -454,6 +459,24 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
         if allowance is not None:
             resumed = submit_batch("peer", store=catalog.root)
             assert resumed.batch.accepted_jobs == allowance
+            if not comparative:
+                with (
+                    managed_executor(catalog.root, "peer") as owner,
+                    owner.repository() as repository,
+                ):
+                    shard = "unprepared-original"
+                    fact(
+                        repository,
+                        "peer",
+                        owner.owner.token,
+                        "cursor",
+                        DEFERRAL + shard,
+                        BatchCapacityDeferralV1(shard_id=shard),
+                    )
+                with pytest.raises(
+                    IntegrityError, match="differs from its prepared job"
+                ):
+                    export_managed_batch_audit("peer", catalog.root, bundle_id=None)
 
 
 @pytest.mark.parametrize("explicit_deadline", [False, True], ids=["sized", "explicit"])
