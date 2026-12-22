@@ -174,3 +174,11 @@ the installed public rubricLLM and pairwiseLLM functions for both.
 A larger paid workload requires a specific unresolved provider behavior
 and separate approval. Preserve any ambiguous create for review on its
 original run. The pilot scope excludes paid retries and token-count calls.
+
+Track intended-size provider submission and recovery timings separately.
+The existing study-readiness criterion calls for these timings at the
+planned job sizes with verified same-original recovery. Keep it open until
+equivalent retained live evidence is accepted or the maintainer explicitly
+changes the criterion. The offline scale rehearsal and compact pilot each
+retain their own scope. [Study-readiness criterion](https://github.com/shmercer/judgmentLLM/issues/112#issuecomment-7761761701) ·
+[Integrated Batch acceptance](https://github.com/shmercer/judgmentLLM/issues/221)
