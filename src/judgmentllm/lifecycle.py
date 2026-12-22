@@ -164,9 +164,11 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
 )
 from judgmentllm.preparation.store_identity import (
+    OriginalLiveStorePathTooLong,
     PreparationIdentityUnavailable,
     new_preparation_identity,
     original_live_store_digest,
+    require_original_live_store_path,
     require_preparation_identity,
 )
 from judgmentllm.providers import MockAdapter, MockScenario, ProviderError
@@ -529,6 +531,8 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
                 "filesystem creation identity for grouped preparation proof is unavailable",
             )
         elif isinstance(error, RegistryScratchUnavailable):
+            category, message = "validation", str(error)
+        elif isinstance(error, OriginalLiveStorePathTooLong):
             category, message = "validation", str(error)
         elif isinstance(error, (AuthorityRuntimeError, AuthorityVolumeError)):
             category, message = "unsupported_capability", str(error)
@@ -1624,6 +1628,7 @@ def prepare_original_live(
                 "Original-only live preparation requires an explicit V3 store and run specification.",
             )
         _require_presentation(spec)
+        require_original_live_store_path(root, identifier)
         with prepare_run(
             config,
             store=root,

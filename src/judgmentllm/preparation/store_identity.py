@@ -17,6 +17,7 @@ from pydantic import Field
 
 from judgmentllm.persistence.authority import ManagedCatalog, directory_uses_authority
 from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.persistence.repository import run_directory_path
 from judgmentllm.preparation.freezing import PreparationError, regular_file_stat
 
 _IDENTITY_PATTERN = r"v1\.[0-9a-f]{32}\.[0-9a-f]{64}"
@@ -25,6 +26,24 @@ PreparationIdentity = Annotated[str, Field(pattern=f"^{_IDENTITY_PATTERN}$")]
 
 class PreparationIdentityUnavailable(PreparationError):
     """The runtime filesystem cannot establish the stronger store binding."""
+
+
+class OriginalLiveStorePathTooLong(PreparationError):
+    """The original store cannot publish its Windows receipt names."""
+
+
+def require_original_live_store_path(store: Path, run_id: str) -> None:
+    if sys.platform != "win32":
+        return
+    # V3 publishes receipts with native hard links, which must work with the
+    # qualified runtime's Windows path limit including the terminating NUL.
+    receipt = (
+        run_directory_path(store, run_id) / "usage-revisions" / ("0" * 64 + ".json")
+    )
+    if len(os.fspath(receipt).encode("utf-16-le")) // 2 >= 260:
+        raise OriginalLiveStorePathTooLong(
+            "Choose a shorter original V3 store path for durable Windows live receipts."
+        )
 
 
 def _store_objects(store: Path) -> tuple[os.stat_result, os.stat_result]:
@@ -160,6 +179,7 @@ def _registry_generation(
 def original_live_store_digest(store: Path, run_id: str) -> str:
     if directory_uses_authority(store):
         raise PreparationError("original generative live execution requires a V3 store")
+    require_original_live_store_path(store, run_id)
     return semantic_digest(
         "generative-original-live-store-v1",
         [str(store), run_id, _registry_generation(store)],
