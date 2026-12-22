@@ -48,8 +48,13 @@ Responses and Messages include their charged reasoning in the output cap. The Ge
 | Windows targeted recovery | 3 | $0.0114 | $0.0381 | $0.06 |
 | Total across three platforms | 72 | about $0.135 | about $0.354 | $0.55 |
 
-The estimate assumes 4,096 input and 1,024 billed output tokens per request. The modeled maximum requires a verified input bound of 8,192 tokens and exact billed output caps of 4,096 for direct scoring and 2,048 for comparative judgment. Verify those bounds per exact sealed payload, including schema and provider overhead. Confirm plan, region, tier, retry behaviour, any minimum charges or separately priced operations, and spend for the exact credential scope. Keep proposed spend and maximum approved spend in distinct fields. Any prerequisite native provider admission case has its own scope and approval outside these 72 sends.
+The estimate assumes 4,096 input and 1,024 billed output tokens per request. The modeled maximum requires a verified input bound of 8,192 tokens and exact billed output caps of 4,096 for direct scoring and 2,048 for comparative judgment. Verify those bounds per exact sealed payload, including schema and provider overhead. Confirm plan, region, tier, retry behaviour, any minimum charges or separately priced operations, and spend for the exact credential scope. Keep proposed spend and maximum approved spend in distinct fields. The six first native qualifications are the Pop!_OS ordinary cases within these 72 sends. Use the separate first-qualification allocation for these cases and count each successful witness once.
 
 Approve ordinary and bulk allocations as separate lines within each platform live-testing approval batch. Give each recovery case its own authorization, expiry and exact scope. Leave every provider-bearing execution pending until the signed-off local case, installed artifacts and named authorization match.
 
-The [six-case native admission prerequisite](../../examples/study-native/live-qualification.md#package-g-native-admission-prerequisite) uses the separate guarded ordinary study runner to gather native route evidence before activating the installed matrix. Its draft and evidence bundle carry their own approval scope and ceiling.
+The first six starts run through installed `rubricLLM` and `pairwiseLLM`
+on the private candidate with normal credentials, one physical request per
+case and zero retries. The conditional USD $0.10 allocation requires a verified
+bound. If billing evidence cannot establish that bound, the maintainer must
+approve a revised six-call allocation before these starts. The historical
+source-runner record remains available as [earlier qualification planning](../../examples/study-native/live-qualification.md#package-g-native-admission-prerequisite).

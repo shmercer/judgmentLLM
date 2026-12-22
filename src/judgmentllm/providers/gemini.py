@@ -22,7 +22,7 @@ from typing import Any, Literal, cast
 from judgmentllm import gemini_types
 from judgmentllm._auth import ExecutionApiKey, _resolve_credentials
 from judgmentllm._bulk_dispatch import scoring_forward
-from judgmentllm.config import RunSpecification
+from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.evidence.reasoning import ReasoningBlockMetadata
 from judgmentllm.evidence.usage import (
     InvocationFailureCode,
@@ -455,6 +455,7 @@ class GeminiAdapter:
                 self._submission_guard, self.transport_context, spec
             )
 
+        from judgmentllm.native_capabilities import documented_native_grouping
         from judgmentllm.providers.reasoning import generation_capabilities
 
         profile = self.capabilities_for(
@@ -464,6 +465,15 @@ class GeminiAdapter:
             mechanism=getattr(spec.prompt, "native_mechanism", None),
             sdk_version=self.transport_context.required_sdk_version,
         )
+        if (
+            profile.grouped is None
+            and isinstance(spec, RunSpecV3)
+            and self.transport_context.kind == "gemini-production-v1"
+            and documented_native_grouping(
+                spec, self.transport_context.capability_scope
+            )
+        ):
+            profile = profile.model_copy(update={"grouped": True})
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(
@@ -579,12 +589,39 @@ class GeminiAdapter:
             prepared is not None
             and prepared.output_commitment.selection.mechanism != "text"
         ):
-            from judgmentllm.gemini_transport import _authority_sha256, _support
+            from judgmentllm.gemini_transport import (
+                _authority_sha256,
+                _reviewed_profile,
+                _support,
+            )
+            from judgmentllm.native_capabilities import native_capability_sha256
             from judgmentllm.native_selection import _features
 
             output = prepared.output_commitment
             selection = output.selection
             features = _features(output.contract)
+            if selection.authority_kind == "documented":
+                authority = native_capability_sha256(
+                    self.transport_context.capability_scope,
+                    output.contract,
+                    selection.mechanism,
+                    output.service_policy,
+                    prepared.generation,
+                )
+                if (
+                    authority is None
+                    or selection.authority_sha256 != authority
+                    or selection.features != features
+                    or selection.policy != "native"
+                    or output.request_policy.cache != "off"
+                    or _reviewed_profile(self.transport_context, selection.mechanism)
+                    is not None
+                ):
+                    raise ProviderIntegrityError(
+                        "Gemini documented native scope differs"
+                    )
+                return
+
             if (
                 selection.features != features
                 or selection.authority_kind != "reviewed"

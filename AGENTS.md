@@ -26,7 +26,7 @@ they preserve the contract. Verify the normal entry point for the change.
 7. Never silently truncate text or exemplars, collapse categories, switch providers/models/priorities, or rescore failed completions.
 8. Batch submissions must be recoverable and duplicate-safe: journal local intent, record remote IDs, and reconcile ambiguous submissions before retry.
 9. Capture immutable run manifests, exact rendered prompts, raw responses, and provenance by default, with a documented privacy opt-out. Never persist API keys in manifests, raw logs, fixtures, or examples.
-10. Use mocked, synthetic provider fixtures in all standard tests and CI. Real/paid API tests must be explicitly opt-in and budget-limited.
+10. Use mocked, synthetic provider fixtures in all standard tests and CI. Development agents need separate authorization and bounded expenditure for real API tests, and must use only approved credential sources.
 11. Treat model catalogs as informative and capability-tested, not hardcoded allowlists. Unknown model IDs may be passed to providers subject to validation.
 12. Python>=3.11; support Linux, Windows, macOS; keep the core pure Python.
 13. After cutover, hosted Standard verification supplies the full Standard result for ordinary PRs. Use focused local tests during development and the local Standard command for reproduction or troubleshooting. Run additional R, native platform or isolated resource checks for affected contracts outside Standard. Record results and any applicable checks still pending.
@@ -86,3 +86,23 @@ members and source cursors for a native Batch job.
 ## Public API governance
 
 The names in `docs/cli-spec.md` and `docs/data-contracts.md` are draft contracts. Introduce or change public names deliberately, with tests and doc updates; do not silently diverge from the approved design.
+
+### Ordinary provider execution
+
+[Public execution and capability support](docs/public-execution.md) governs
+Python, CLI and both installed R integrations. Explicit invocation of a
+supported public scoring, launch, submission or eligible continuation function
+expresses user intent. Normal provider credentials suffice for supported API-key
+routes. Keep planning, validation, preview, local status and reopening offline.
+
+Describe capability by route, model, mode, schema constructs and applicable
+features and controls. Reuse support across valid scientific inputs. Keep
+scientific admission, study qualification, development-agent permissions and
+experimental qualification distinct. Never require a developer grant or billing
+attestation for ordinary supported execution. Preserve optional enforceable
+limits, preparation identity, credential continuity and duplicate-safe recovery.
+
+Implement the complete public researcher workflow in both R integrations.
+Prefer actual installed public R requests for researcher-facing live acceptance.
+Use experimental qualification only for its reviewed scope. Once a capability is
+admitted for ordinary use, expose it through the normal public interfaces.

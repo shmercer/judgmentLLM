@@ -376,6 +376,7 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
         "structured_output": "native",
         "native_mechanism": "openai.responses.text.format",
     }
+    native["execution"] = {**config["execution"], "grouping": "independent"}
     (tmp_path / "native.json").write_text(json.dumps(native), encoding="utf-8")
     refusal = _console(
         tmp_path,
@@ -390,7 +391,7 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     assert refusal["error"]["category"] == "unsupported_capability"
     assert (
         refusal["error"]["message"]
-        == "Native output requires reviewed exact-scope qualification."
+        == "Native output is unavailable for this provider, model, schema and settings."
     )
     assert not (tmp_path / "wire.jsonl").exists()
 

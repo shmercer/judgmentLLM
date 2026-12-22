@@ -59,7 +59,7 @@ class NativeExecutionScopeUnavailable(ValueError):
         super().__init__(
             "The reviewed native output scope excludes this assessment shape."
             if support == "unsupported"
-            else "Native output requires reviewed exact-scope qualification."
+            else "Native output is unavailable for this provider, model, schema and settings."
         )
 
 

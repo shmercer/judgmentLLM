@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from judgmentllm._auth import ExecutionApiKey, _resolve_credentials
 from judgmentllm._bulk_dispatch import scoring_forward
-from judgmentllm.config import RunSpecification
+from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.evidence.reasoning import ReasoningBlockMetadata
 from judgmentllm.evidence.usage import (
     InvocationFailureCode,
@@ -332,9 +332,17 @@ class AnthropicAdapter:
                 self._submission_guard, self.transport_context, spec
             )
 
+        from judgmentllm.native_capabilities import documented_native_grouping
         from judgmentllm.providers.reasoning import generation_capabilities
 
         profile = self.capabilities_for(spec.provider, spec.endpoint, spec.model)
+        if (
+            profile.grouped is None
+            and isinstance(spec, RunSpecV3)
+            and self.transport_context.kind == "anthropic-production-v1"
+            and documented_native_grouping(spec, self.transport_context.scope)
+        ):
+            profile = profile.model_copy(update={"grouped": True})
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(

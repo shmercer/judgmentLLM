@@ -39,4 +39,4 @@ OpenAI has bound grouped live Choice. Gemini Developer and TypeSafe Jev have bou
 
 ## Qualification records
 
-The 36-cell generative matrix and three targeted recoveries use the public R functions above. Each of the exact native output scopes needs reviewed capability evidence before preparation can succeed. Source probes may gather that evidence separately. Public R live qualification requires a successful installed R invocation against the real provider, once-only physical usage, scientific admission and fresh-session reopening. [Generative case sheets](package-g-generative-cases.md)
+The 36-cell generative matrix and three targeted recoveries use the public R functions above. The six Pop!_OS ordinary live cases are the first actual provider tests of the private native capability candidate. Their public R evidence counts toward the matrix if independently accepted. Record once-only physical usage, scientific admission and fresh-session reopening. [Generative case sheets](package-g-generative-cases.md)

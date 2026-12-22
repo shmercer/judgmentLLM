@@ -9,10 +9,49 @@ refresh or collection is an explicit read of existing provider work.
 
 For installed researcher workflows, see [the public R execution guide](study-handoff/public-r-execution.md).
 
-A reviewed native production profile can admit a specific assessment shape on
-the route's ordinary default service with the tier and account label omitted.
-The exact feature set and separate generation-control checks still apply.
-Explicit tiers retain the applicable reviewed account and service checks.
+## Capability and qualification
+
+The executable checks support for the provider, endpoint, model, execution
+mode, schema constructs and selected features and controls. Native projectors
+and result validators check each request's rubric membership, category labels
+or comparison presentations. Changes to scientific content within a supported
+shape use the same capability. An explicitly requested native mechanism is
+either used or rejected before dispatch.
+
+Supported API-key workflows use normal credential discovery. Separate account
+labels, billing attestations, token-count requests, grants, issuer services,
+consent files and execution-enabling variables are unnecessary for ordinary
+execution. A user can request an enforceable limit. The backend refuses to
+execute under that limit when a required bound is unavailable. Provider-reported
+usage and estimated charges have separate meanings. Missing evidence remains
+unavailable.
+
+The private Package G candidate adds documented native support for these
+ordinary V3 routes in `live` and `bulk_live`:
+
+| Route and model | SDK and API | Native request field |
+| --- | --- | --- |
+| OpenAI Responses, GPT-6 Luna | `openai` 3.42.1, OpenAI v1 | `text.format` |
+| Anthropic Messages, Claude Haiku 5.5 | `anthropic` 2.3.0, 2026-10-21 | `output_config.format` |
+| Gemini Developer GenerateContent, Gemini 3.5 Flash-Lite | `google-genai` 3.5.0, v1beta | `generationConfig.responseJsonSchema` |
+
+The candidate covers grouped score-only rubrics with two through twelve traits
+and fixed forced-choice comparisons with explanations disabled, using
+presentation V2, explicit native output, default service and sampling/reasoning,
+and caching set to `off`. The grouped schema uses a required score array with
+a union of closed objects and exact category enums. The comparative schema uses
+a closed winner object with a presented-essay alias enum. Backend validation
+enforces each expected score, score order and original essay mapping. Existing
+schema-construct and projector size limits still apply. [OpenAI schema guide](https://developers.openai.com/api/docs/guides/structured-outputs) · [Anthropic schema guide](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) · [Gemini schema guide](https://aistudio.google.com/docs/structured-output)
+
+Provider model and schema documentation and exact-wire fixtures establish the
+candidate capability basis. Accepted study qualification requires independent
+review of actual installed public R results. Those receipts belong to the study
+record. Older reviewed scopes, including explicit service and account scopes and
+historical preparation identities, retain their original checks. Experimental
+cache qualification and Gemini selected-member retry retain their separate gates.
+
+## Prepared Decisions
 
 The first [#113 slice](https://github.com/shmercer/judgmentllm/issues/113)
 applies this rule to prepared OpenAI Decisions rubric runs in `live` and
@@ -34,7 +73,7 @@ the original store can publish and reopen a pinned settled result and usage cut.
 
 | Route | Current public boundary |
 | --- | --- |
-| Ordinary generative live and managed bulk-live | `run` and eligible `resume` use the configured credential on supported V3 routes. The saved original-only V3 workflow also supports explicit `runs start` with the saved local seal. A private credential commitment protects continuation of untouched originals. Route, SDK, model feature, tier, cache and schema checks still apply. Evidence for a particular native feature remains a capability requirement. |
+| Ordinary generative live and managed bulk-live | `run` and eligible `resume` use the configured credential on supported V3 routes. The saved original-only V3 workflow also supports explicit `runs start` with the saved local seal. A private credential commitment protects continuation of untouched originals. Route, SDK, model feature, tier, cache and schema checks still apply. Native support is limited to admitted capability profiles, including the private candidate scopes above. |
 | OpenAI Decisions V4 | Ordinary `run` supports single and grouped requests in live and managed bulk-live. Prepared rubric runs in either grouping mode use `runs start` or eligible `resume`. The existing bound grouped comparative workflow uses its exact caller-supplied seal. Decisions native Batch and unverified options such as strict context admission remain unsupported. |
 | Gemini Developer Decisions V4 | Ordinary live and managed bulk-live use the route's existing capabilities. Prepared `gemini-decision-1` rubric runs in either grouping mode can start and recover in their original store using the caller-supplied preparation seal. In the original store on supported Linux filesystems, they can publish and reopen a verified settled result cut without credentials. |
 | TypeSafe Jev | Ordinary live and managed bulk-live use the route's existing capabilities. Bound `jev-1.14.0` rubric runs in either grouping mode and comparative runs with explicit pair presentations use the caller-supplied preparation seal to start and recover in the original store. Bound Choice supports grouped live, independent live and independent managed bulk-live. On supported Linux filesystems these runs can publish and reopen a verified settled cut without credentials. |

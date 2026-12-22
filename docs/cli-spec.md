@@ -1,5 +1,12 @@
 # Command-line interface
 
+An explicit execution command expresses user intent for supported routes. Set
+normal provider credentials using the selected user credential source.
+Validation, planning, preview, preparation, local status and reopening are
+offline. The same execution contract applies to Python and both R packages.
+[Public execution and capability support](public-execution.md)
+
+
 ## Installed backend identity
 
 ```console

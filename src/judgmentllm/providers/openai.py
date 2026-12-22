@@ -301,13 +301,33 @@ class OpenAIAdapter:
                 self._submission_guard, self.transport_context, spec
             )
 
+        from judgmentllm.native_capabilities import (
+            documented_native_grouping,
+            openai_native_generation_capabilities,
+        )
         from judgmentllm.providers.reasoning import generation_capabilities
 
         profile = self.capabilities_for(spec.provider, spec.endpoint, spec.model)
+        existing = profile.generation
+        if (
+            existing is None
+            and isinstance(spec, RunSpecV3)
+            and (self.transport_context.kind == "openai-production-v1")
+        ):
+            existing = openai_native_generation_capabilities(
+                spec, self.transport_context.scope
+            )
+        if (
+            profile.grouped is None
+            and isinstance(spec, RunSpecV3)
+            and self.transport_context.kind == "openai-production-v1"
+            and documented_native_grouping(spec, self.transport_context.scope)
+        ):
+            profile = profile.model_copy(update={"grouped": True})
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(
-                    spec, self.transport_context.scope, profile.generation
+                    spec, self.transport_context.scope, existing
                 )
             }
         )

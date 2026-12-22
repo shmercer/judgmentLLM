@@ -34,6 +34,10 @@ from judgmentllm.config import (
 )
 from judgmentllm.generation import GenerationCapabilities, GenerationParameterCapability
 from judgmentllm.models import PairTask, ResponseItem
+from judgmentllm.native_capabilities import (
+    openai_native_generation_capabilities,
+    ordinary_native_authority,
+)
 from judgmentllm.native_schema import NativeProjectionScopeV1, NativeSchemaProjectionV1
 from judgmentllm.native_selection import (
     NativeExecutionScopeUnavailable,
@@ -264,7 +268,9 @@ class ProductionSelectionV1(_TransportModel):
     requested_mechanism: NativeTransportMechanism | None
     mechanism: OpenAIMechanism | Literal["text"]
     native_support: Literal["supported", "unsupported", "unknown"]
-    authority_kind: Literal["reviewed", "unqualified", "qualification_probe"]
+    authority_kind: Literal[
+        "reviewed", "documented", "unqualified", "qualification_probe"
+    ]
     features: tuple[NativeFeature, ...]
     authority_sha256: SHA256
     parent_commitment_sha256: SHA256 | None = None
@@ -337,9 +343,16 @@ def _verify_selection(
         else "openai.chat.response_format"
     )
     qualifier = context.kind != "openai-production-v1" or spec.cache_policy_version == 3
+    documented = (
+        ordinary_native_authority(spec, context.scope, contract, service)
+        if not qualifier and _profile_for(context.scope) is None
+        else None
+    )
     authority_kind = (
         "qualification_probe"
         if qualifier
+        else "documented"
+        if documented is not None
         else "reviewed"
         if _profile_for(context.scope) is not None
         else "unqualified"
@@ -348,7 +361,7 @@ def _verify_selection(
         selection.policy != spec.prompt.structured_output
         or selection.requested_mechanism != spec.prompt.native_mechanism
         or selection.features != _features(contract)
-        or selection.authority_sha256 != _authority_sha256(context)
+        or selection.authority_sha256 != (documented or _authority_sha256(context))
         or selection.authority_kind != authority_kind
         or selection.mechanism not in {"text", expected_route}
         or (parent is None) != (selection.parent_commitment_sha256 is None)
@@ -368,6 +381,8 @@ def _verify_selection(
         if spec.cache_policy_version == 3
         else _support(context, selection.features, service, spec.generation)
     )
+    if documented is not None:
+        support = "supported"
     if selection.native_support != support:
         raise TransportIntegrityError()
     if selection.mechanism != "text":
@@ -405,6 +420,13 @@ def _selection(
         else _support(context, features, service, spec.generation)
     )
     qualifier = context.kind != "openai-production-v1" or spec.cache_policy_version == 3
+    documented = (
+        ordinary_native_authority(spec, context.scope, contract, service)
+        if not qualifier and _profile_for(context.scope) is None
+        else None
+    )
+    if documented is not None:
+        support = "supported"
     if parent is not None:
         mechanism = parent.mechanism
     elif policy == "text":
@@ -430,11 +452,13 @@ def _selection(
         native_support=support,
         authority_kind="qualification_probe"
         if qualifier
+        else "documented"
+        if documented is not None
         else "reviewed"
         if _profile_for(context.scope) is not None
         else "unqualified",
         features=features,
-        authority_sha256=_authority_sha256(context),
+        authority_sha256=documented or _authority_sha256(context),
         parent_commitment_sha256=None if parent is None else parent.commitment_sha256,
     )
     _verify_selection(result, spec, contract, context, parent, service)
@@ -1128,7 +1152,14 @@ def _validate_scope(spec: RunSpecV3, context: ProductionContext) -> None:
         generation_profile = study_generation(checked, context.scope)
     else:
         generation_profile = generation_capabilities(
-            checked, context.scope, production_generation_capabilities(context.scope)
+            checked,
+            context.scope,
+            production_generation_capabilities(context.scope)
+            or (
+                openai_native_generation_capabilities(checked, context.scope)
+                if context.kind == "openai-production-v1"
+                else None
+            ),
         )
     report = validate_generation(checked, capabilities=generation_profile)
     if not report.valid:

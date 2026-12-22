@@ -7,6 +7,11 @@ package's synthetic essays. Never repair or rescore an invalid returned assessme
 
 ## Package G native admission prerequisite
 
+This section records the earlier source-runner proposal. Package G now uses the
+six [installed public R cases](../../docs/study-handoff/package-g-generative-cases.md#price-and-authorization-reconciliation)
+for first native qualification on Pop!_OS.
+
+
 `package_g_native_admission` is a separate ordinary-live qualification suite.
 It compiles one original grouped 12-trait score-only request and one original
 Support comparison for each of GPT-6 Luna Responses, Claude Haiku 5.5 Messages,
