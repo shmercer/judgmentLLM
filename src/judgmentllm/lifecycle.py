@@ -164,6 +164,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV15,
 )
 from judgmentllm.preparation.store_identity import (
+    OriginalLiveStoreIdentityUnavailable,
     OriginalLiveStorePathTooLong,
     PreparationIdentityUnavailable,
     new_preparation_identity,
@@ -539,6 +540,8 @@ def _errors(run_id: str | None = None, store: Path | None = None) -> Generator[N
             )
         elif isinstance(error, RegistryScratchUnavailable):
             category, message = "validation", str(error)
+        elif isinstance(error, OriginalLiveStoreIdentityUnavailable):
+            category, message = "unsupported_capability", str(error)
         elif isinstance(error, OriginalLiveStorePathTooLong):
             category, message = "validation", str(error)
         elif isinstance(error, (AuthorityRuntimeError, AuthorityVolumeError)):
@@ -1936,7 +1939,11 @@ async def aresume_run(
                 or run.manifest_sha256 != expected_manifest_sha256
                 or use_frozen_snapshot
                 or sealed.original_live_store_sha256
-                != original_live_store_digest(root, identifier)
+                != original_live_store_digest(
+                    root,
+                    identifier,
+                    version=sealed.original_live_store_identity_version,
+                )
             ):
                 raise LifecycleError(
                     "validation",

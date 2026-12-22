@@ -8,15 +8,17 @@ import re
 import stat
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import Field
 
 from judgmentllm.persistence.authority import ManagedCatalog, directory_uses_authority
 from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.persistence.namespace import apfs_volume_uuid
 from judgmentllm.persistence.repository import run_directory_path
 from judgmentllm.preparation.freezing import PreparationError, regular_file_stat
 
@@ -30,6 +32,10 @@ class PreparationIdentityUnavailable(PreparationError):
 
 class OriginalLiveStorePathTooLong(PreparationError):
     """The original store cannot publish its Windows receipt names."""
+
+
+class OriginalLiveStoreIdentityUnavailable(PreparationError):
+    """A new APFS original cannot use a transient mount identifier."""
 
 
 def require_original_live_store_path(store: Path, run_id: str) -> None:
@@ -176,9 +182,59 @@ def _registry_generation(
         raise PreparationIdentityUnavailable from None
 
 
-def original_live_store_digest(store: Path, run_id: str) -> str:
+def new_original_live_store_identity_version() -> Literal[2] | None:
+    """Select the durable APFS binding for newly sealed macOS originals."""
+    return 2 if sys.platform == "darwin" else None
+
+
+def _apfs_registry_generation(store: Path) -> tuple[str, list[list[int]]]:
+    if sys.platform != "darwin":
+        raise OriginalLiveStoreIdentityUnavailable(
+            "original live APFS identity requires macOS"
+        )
+    registry_path = store / "registry.sqlite3"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        with ExitStack() as descriptors:
+            root_fd = os.open(store, flags | os.O_DIRECTORY)
+            descriptors.callback(os.close, root_fd)
+            registry_fd = os.open(registry_path.name, flags, dir_fd=root_fd)
+            descriptors.callback(os.close, registry_fd)
+            root, registry = os.fstat(root_fd), os.fstat(registry_fd)
+            if (
+                not stat.S_ISREG(registry.st_mode)
+                or not root.st_ino
+                or not registry.st_ino
+                or root.st_dev != registry.st_dev
+            ):
+                raise PreparationIdentityUnavailable
+            volume = apfs_volume_uuid(root_fd)
+            current_root, current_registry = _store_objects(store)
+            if not os.path.samestat(root, current_root) or not os.path.samestat(
+                registry, current_registry
+            ):
+                raise PreparationIdentityUnavailable
+            return volume, [
+                [root.st_ino, _birth_time(store, root)],
+                [registry.st_ino, _birth_time(registry_path, registry)],
+            ]
+    except (AttributeError, OSError, OverflowError, PreparationError):
+        raise OriginalLiveStoreIdentityUnavailable(
+            "original live APFS store identity is unavailable"
+        ) from None
+
+
+def original_live_store_digest(
+    store: Path, run_id: str, *, version: Literal[2] | None = None
+) -> str:
     if directory_uses_authority(store):
         raise PreparationError("original generative live execution requires a V3 store")
+    if version == 2:
+        volume, generation = _apfs_registry_generation(store)
+        return semantic_digest(
+            "generative-original-live-store-v2",
+            [str(store), run_id, volume, generation],
+        )
     return semantic_digest(
         "generative-original-live-store-v1",
         [str(store), run_id, _registry_generation(store)],

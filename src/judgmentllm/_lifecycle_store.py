@@ -313,7 +313,11 @@ def inspect_run(
                 run.manifest_sha256 is None
                 or manifest.execution.mode == "batch_native"
                 or manifest.original_live_store_sha256
-                != original_live_store_digest(repository.root, run_id)
+                != original_live_store_digest(
+                    repository.root,
+                    run_id,
+                    version=manifest.original_live_store_identity_version,
+                )
             ):
                 raise IntegrityError(
                     "original live reference differs from its sealed store"

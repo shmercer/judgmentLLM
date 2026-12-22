@@ -393,7 +393,11 @@ class ExecutionSession:
             require_original_live_store_path(self.repository.root, self.run_id)
             if (
                 self.prepared.manifest.original_live_store_sha256
-                != original_live_store_digest(self.repository.root, self.run_id)
+                != original_live_store_digest(
+                    self.repository.root,
+                    self.run_id,
+                    version=self.prepared.manifest.original_live_store_identity_version,
+                )
             ):
                 raise IntegrityError("original live store changed during execution")
         current = self.adapter.capabilities(self.spec)

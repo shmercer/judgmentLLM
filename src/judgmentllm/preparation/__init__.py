@@ -369,13 +369,17 @@ def _manifest(
         )
         if spec.execution.original_only:
             from judgmentllm.preparation.store_identity import (
+                new_original_live_store_identity_version,
                 original_live_store_digest,
                 require_original_live_store_path,
             )
 
             require_original_live_store_path(builder.repository.root, builder.run_id)
+            version = new_original_live_store_identity_version()
+            if version is not None:
+                manifest_data["original_live_store_identity_version"] = version
             manifest_data["original_live_store_sha256"] = original_live_store_digest(
-                builder.repository.root, builder.run_id
+                builder.repository.root, builder.run_id, version=version
             )
     if isinstance(spec, RunSpecV3) and manifest_type in (
         ExecutableRunManifestV4,
@@ -1846,7 +1850,11 @@ def _reopen_prepared_run(
                     unsealed
                     or use_frozen_snapshot
                     or manifest.original_live_store_sha256
-                    != original_live_store_digest(repository.root, run_id)
+                    != original_live_store_digest(
+                        repository.root,
+                        run_id,
+                        version=manifest.original_live_store_identity_version,
+                    )
                 ):
                     raise PreparationError(
                         "original live execution requires its committed seal and original store"
