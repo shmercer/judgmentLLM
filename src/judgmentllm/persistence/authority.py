@@ -48,6 +48,7 @@ _BINDING = "authority-v1.json"
 _LEGACY = "registry.sqlite3"
 _FILES = (_DATABASE, _WAL, _LOCK)
 _FORMAT = "judgmentllm-managed-authority-v1"
+_CATALOG_SCOPE_WAIT_SECONDS = 0.25
 _CHECKPOINTS = {
     "PASSIVE": "PRAGMA main.wal_checkpoint(PASSIVE)",
     "RESTART": "PRAGMA main.wal_checkpoint(RESTART)",
@@ -226,7 +227,9 @@ class ManagedCatalog:
         self.root = Path(root).absolute()
         self.wal_threshold = wal_threshold
         self._timeout = busy_timeout_ms / 1000
-        self._scope_wait = self._timeout if wait_for_scope else 0
+        self._scope_wait = (
+            max(self._timeout, _CATALOG_SCOPE_WAIT_SECONDS) if wait_for_scope else 0
+        )
         self._database = self.root / _DATABASE
 
     def _connect(
