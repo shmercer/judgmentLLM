@@ -48,6 +48,58 @@ def _serial_wave_seal(
     return partition.model_copy(update={"max_in_flight_jobs": job_limit or 1})
 
 
+@pytest.mark.parametrize("resume", [False, True], ids=["same-pass", "fresh-pass"])
+def test_managed_messages_rejects_reused_response_id(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, resume: bool
+) -> None:
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    root = private_directory / "inputs"
+    config = write_case(root, capture="full", pairwise=True)
+    spec = json.loads(config.read_bytes())
+    spec["model"] = "claude-haiku-5-5"
+    spec["generation"] = {"max_output_tokens": 512}
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    ledger = Service(root / "service.sqlite")
+    original = AnthropicBatchAdapter.__init__
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        original(self, context, **kwargs)
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    with installed(ledger, admit_legacy=False):
+        prepare_batch(config, store=catalog.root, run_id="ordinary")
+        assert submit_batch("ordinary", store=catalog.root).batch.accepted_jobs == 1
+        requests = json.loads(ledger.body(1))["requests"]
+        first, second = ledger.result_rows(1, requests, False)
+        second["result"]["message"]["id"] = first["result"]["message"]["id"]
+        ledger.set("last_wire_row", json.dumps(second))
+        if resume:
+            first_pass = collect_batch(
+                "ordinary",
+                store=catalog.root,
+                options=BatchControlOptionsV1(max_result_rows=1),
+            )
+            assert first_pass.batch.missing_members == 1
+        with pytest.raises(LifecycleError, match="durable run integrity"):
+            collect_batch("ordinary", store=catalog.root)
+        with authority_repository(catalog, read_only=True) as repository:
+            assert len(tuple(repository.iter_results("ordinary"))) == 1
+            rows = repository.connection.execute(
+                "SELECT member_key FROM batch_member_receipts WHERE run_id='ordinary'"
+            ).fetchall()
+            assert [row[0] for row in rows] == [first["custom_id"]]
+        assert ledger.events().count(("POST", "/v1/messages/batches")) == 1
+
+
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
 @pytest.mark.parametrize(
     "first_to_finish,lose_second",

@@ -324,6 +324,8 @@ async def collect_anthropic_original(
     done = False
     scope = BatchResultScope(owner, budget)
     try:
+        if bind_responses:
+            scope.load_response_ids()
         while not done or buffer:
             budget.read_ready()
             if b"\n" in buffer or done:

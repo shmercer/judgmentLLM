@@ -74,6 +74,12 @@ _BATCH_RESULT_TRANSACTION_ROWS = 16
 _BATCH_RESULT_SCOPE_ROWS = 256
 _BATCH_RESULT_BYTES = 1024 * 1024
 _BATCH_RESULT_SECONDS = 0.05
+_BATCH_RESPONSE_LOOKUP_ROWS = 128 * 1024
+_BATCH_RESPONSE_LOOKUP_BYTES = 16 * 1024 * 1024
+_RESPONSE_ID_QUERY = (
+    "SELECT 1 FROM batch_member_receipts WHERE run_id=? "
+    "AND json_extract(record_json,'$.usage.remote_response_id')=? LIMIT 1"
+)
 
 
 class BatchResultScope:
@@ -93,6 +99,8 @@ class BatchResultScope:
         self._rows = 0
         self._bytes = 0
         self._deadline = 0.0
+        self._response_ids: set[str] | None = None
+        self._response_id_bytes = 0
 
     def __enter__(self) -> BatchResultScope:
         return self
@@ -145,7 +153,7 @@ class BatchResultScope:
         record: Callable[[AuthorityRepository], None],
         size: int,
     ) -> bool | None:
-        if self._transaction_rows == 1:
+        if self._transaction_rows == 1 or size > _BATCH_RESULT_BYTES:
             repository = self.repository
             committed = repository.record_reserved_fact(
                 evidence, self.executor.owner.token, lambda: record(repository)
@@ -202,6 +210,48 @@ class BatchResultScope:
         self._rows = self._bytes = 0
         self._deadline = 0.0
         self._stack.close()
+
+    def load_response_ids(self) -> None:
+        """Index receipt IDs in one read snapshot while this collector owns the run."""
+        self._response_ids = set()
+        self._response_id_bytes = 0
+        with self.executor.snapshot_repository() as repository:
+            rows = repository.connection.execute(
+                "SELECT json_extract(record_json,'$.usage.remote_response_id') "
+                "FROM batch_member_receipts WHERE run_id=?",
+                (self.executor.run_id,),
+            )
+            for index, (value,) in enumerate(rows):
+                if index % 256 == 0:
+                    self.budget.read_ready()
+                if isinstance(value, str) and not self.note_response_id(value):
+                    break
+
+    def response_id_seen(self, repository: AuthorityRepository, message: str) -> bool:
+        if self._response_ids is not None:
+            return message in self._response_ids
+        return (
+            repository.connection.execute(
+                _RESPONSE_ID_QUERY, (self.executor.run_id, message)
+            ).fetchone()
+            is not None
+        )
+
+    def note_response_id(self, message: str) -> bool:
+        identities = self._response_ids
+        if identities is None:
+            return False
+        if message in identities:
+            return True
+        self._response_id_bytes += len(message.encode())
+        if (
+            len(identities) >= _BATCH_RESPONSE_LOOKUP_ROWS
+            or self._response_id_bytes > _BATCH_RESPONSE_LOOKUP_BYTES
+        ):
+            self._response_ids = None
+            return False
+        identities.add(message)
+        return True
 
 
 def _source_id(job: str, label: str, shard: BatchShardV1) -> str:
@@ -682,6 +732,7 @@ def commit_screened_batch_row(
             )
 
         def commit_member(repository: AuthorityRepository) -> None:
+            message = None
             if (
                 anthropic_bind_responses
                 and isinstance(receipt, AnthropicBatchMemberReceiptV1)
@@ -691,12 +742,14 @@ def commit_screened_batch_row(
                 if (
                     message is None
                     or receipt.usage.reported_model != manifest.generation.model
-                    or repository.connection.execute(
-                        "SELECT 1 FROM batch_member_receipts WHERE run_id=? "
-                        "AND json_extract(record_json,'$.usage.remote_response_id')=? LIMIT 1",
-                        (run_id, message),
-                    ).fetchone()
-                    is not None
+                    or (
+                        scope.response_id_seen(repository, message)
+                        if scope is not None
+                        else repository.connection.execute(
+                            _RESPONSE_ID_QUERY, (run_id, message)
+                        ).fetchone()
+                        is not None
+                    )
                 ):
                     raise IntegrityError(
                         "Managed Anthropic Batch response differs from its original member."
@@ -753,6 +806,8 @@ def commit_screened_batch_row(
                 results,
                 observation_id=observation.observation_id,
             )
+            if scope is not None and message is not None:
+                scope.note_response_id(message)
 
         if admission_scope is not None:
             return admission_scope.admit(charged, admit, len(original))

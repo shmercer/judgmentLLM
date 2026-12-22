@@ -144,6 +144,20 @@ class ManagedExecutor:
             repository.require_owner(self.run_id, self.owner.token)
             yield repository
 
+    @contextmanager
+    def snapshot_repository(self) -> Generator[AuthorityRepository]:
+        """Read the owned run from its original checked snapshot without blocking writers."""
+        self.require_live()
+        with self._catalog.snapshot_session() as session:
+            repository = AuthorityRepository(session)
+            if repository.original_generation != self._binding:
+                raise AuthorityNotReady(
+                    "Managed execution requires the original store."
+                )
+            repository.require_owner(self.run_id, self.owner.token)
+            yield repository
+        self.require_live()
+
     def commit_scoring_intent(
         self,
         prepared: SubmissionRecord,
