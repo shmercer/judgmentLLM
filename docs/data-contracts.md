@@ -378,7 +378,7 @@ An unresolved member supplies no retry eligibility evidence.
 ## Original live rubric assessment schedule
 
 For a sealed V3 original-only rubric run in ordinary or managed bulk-live,
-`results provenance` adds `assessments.jsonl`. Each row links `item_id`,
+`results provenance` adds `assessments.jsonl`. Each `schema_version: 1` row links `item_id`,
 `trait_id`, `task_id` and `request_uid` in original preparation order. The
 backend verifies the source index, each original request and membership,
 and the initial transport digest. The file includes planned work with no
