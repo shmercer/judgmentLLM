@@ -143,7 +143,7 @@ async def run_managed_anthropic_ordinary(
         ) as owner,
         ExitStack() as cleanup,
     ):
-        with owner.repository(read_only=True) as repository:
+        with owner.snapshot_repository() as repository:
             manifest = _load_manifest(repository, run_id, unsealed=False)
             if (
                 not isinstance(manifest, ExecutableRunManifestV14)

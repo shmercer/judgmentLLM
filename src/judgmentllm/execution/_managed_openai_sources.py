@@ -119,7 +119,7 @@ async def collect_openai_sources(
     )
     if indexed is not None and isinstance(members, PreparedRun):
         with (
-            owner.repository(read_only=True) as repository,
+            owner.snapshot_repository() as repository,
             members.use_managed_repository(repository),
         ):
             indexed.verify_roster(budget.read_ready)

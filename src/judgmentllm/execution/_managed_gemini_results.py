@@ -337,7 +337,7 @@ async def collect_gemini_study_file(
     run, job = owner.run_id, receipt.instance_id
     assert isinstance(prepared.spec, RunSpecV3)
     with (
-        owner.repository(read_only=True) as repository,
+        owner.snapshot_repository() as repository,
         prepared.use_managed_repository(repository),
     ):
         submission = repository.get_submission(run, job)
@@ -398,7 +398,7 @@ async def collect_gemini_study_file(
                 )
         else:
             with (
-                owner.repository(read_only=True) as repository,
+                owner.snapshot_repository() as repository,
                 repository.open_retained_artifact(
                     run, proof.media, max_bytes=proof.media.byte_length
                 ) as source,

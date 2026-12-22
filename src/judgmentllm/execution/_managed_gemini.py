@@ -75,7 +75,7 @@ async def run_managed_gemini(
         ) as owner,
         ExitStack() as cleanup,
     ):
-        with owner.repository(read_only=True) as repository:
+        with owner.snapshot_repository() as repository:
             manifest = _load_manifest(repository, identifier, unsealed=False)
             if not isinstance(manifest, ExecutableRunManifestV20):
                 raise LifecycleError(

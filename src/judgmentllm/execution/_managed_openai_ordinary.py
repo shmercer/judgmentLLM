@@ -159,7 +159,7 @@ async def run_managed_openai_ordinary(
         managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as owner,
         ExitStack() as sources,
     ):
-        with owner.repository(read_only=True) as repository:
+        with owner.snapshot_repository() as repository:
             manifest = _load_manifest(repository, run_id, unsealed=False)
             if (
                 not isinstance(manifest, ExecutableRunManifestV13)
