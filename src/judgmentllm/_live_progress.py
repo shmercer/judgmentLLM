@@ -1,4 +1,4 @@
-"""Advisory progress for ordinary Decisions live and managed bulk-live runs."""
+"""Advisory progress for live and managed bulk-live runs."""
 
 import asyncio
 from collections.abc import Callable
@@ -105,6 +105,9 @@ class LiveProgressReporter:
 
     def __init__(self, callback: LiveProgress) -> None:
         self.callback = callback
+        self.mode: Literal["live", "bulk_live"] = "live"
+        self.physical_in_flight: int | None = None
+        self.peak_physical_concurrency: int | None = None
         self.entered: float | None = None
         self.planned_tasks: int | None = None
         self.planned_requests: int | None = None
@@ -121,9 +124,12 @@ class LiveProgressReporter:
                 return
             self.callback(
                 LiveProgressEventV1(
+                    mode=self.mode,
                     stage=stage,
                     elapsed_seconds=min(_MAX_COUNT, int(monotonic() - self.entered)),
                     local=local,
+                    physical_in_flight=_count(self.physical_in_flight),
+                    peak_physical_concurrency=_count(self.peak_physical_concurrency),
                 )
             )
         except Exception:
@@ -132,6 +138,9 @@ class LiveProgressReporter:
 
     def complete(self, summary: RunSummary) -> None:
         if self.entered is not None:
+            if summary.peak_physical_concurrency is not None:
+                self.physical_in_flight = 0
+                self.peak_physical_concurrency = summary.peak_physical_concurrency
             self.emit(
                 _OUTCOME_STAGE[summary.outcome],
                 LiveProgressCountsV1(
@@ -142,6 +151,13 @@ class LiveProgressReporter:
                     unresolved_submissions=_count(summary.unresolved_submissions),
                 ),
             )
+
+    def transport_activity(self, in_flight: int, peak: int) -> None:
+        previous_peak = self.peak_physical_concurrency
+        self.physical_in_flight = in_flight
+        self.peak_physical_concurrency = peak
+        if peak != previous_peak:
+            self._bulk_snapshot(completed=self.completed_tasks)
 
     def bulk_started(
         self, planned_tasks: int, planned_requests: int, *, prior_debits: bool

@@ -8,6 +8,7 @@ import csv
 import json
 import multiprocessing
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -297,7 +298,11 @@ def _response(
 
 
 def _console(
-    root: Path, *args: str, key_name: str | None = None, ok: bool = True
+    root: Path,
+    *args: str,
+    key_name: str | None = None,
+    ok: bool = True,
+    stderr_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     executable = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
@@ -337,7 +342,102 @@ def _console(
     assert "Error in sitecustomize" not in result.stderr
     assert (result.returncode == 0) is ok, (result.stdout, result.stderr)
     assert "synthetic-key-never-real" not in result.stdout + result.stderr
+    if stderr_events is not None:
+        stderr_events.extend(
+            json.loads(line)
+            for line in result.stderr.splitlines()
+            if line.startswith("{")
+        )
     return json.loads(result.stdout)
+
+
+def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
+    source = specification(tmp_path / "inputs", capture="full", explanations=False)
+    config = json.loads(source.read_text(encoding="utf-8"))
+    config.update(
+        schema_version=3, provider="openai", endpoint="responses", model="gpt-6-luna"
+    )
+    config["prompt"]["structured_output"] = "text"
+    config["execution"].update(mode="bulk_live", concurrency=1, original_only=True)
+    with Path(config["input"]).open("a", encoding="utf-8") as responses:
+        responses.write('{"item_id":"009","text":"A second invented response."}\n')
+    (tmp_path / "run.json").write_text(json.dumps(config), encoding="utf-8")
+
+    ref = ("--run", "001")
+    prepared = _console(tmp_path, "runs", "prepare", *ref, "--config", "run.json")
+    saved = prepared["data"]["generative_run"]
+    assert saved["run_id"] == "001"
+    assert saved["configuration_file_sha256"] == bytes_digest(
+        (tmp_path / "run.json").read_bytes()
+    )
+    assert not (tmp_path / "wire.jsonl").exists()
+    status = _console(tmp_path, "runs", "status", *ref)["data"]
+    assert status["generative_run"] == saved
+    assert status["untouched_original_requests"] == 2
+    seal = saved["source_manifest_sha256"]
+    preview = _console(
+        tmp_path, "runs", "preview", *ref, "--expected-seal", seal, "--item-id", "001"
+    )["data"]
+    assert preview["availability"] == "exact" and preview["preparation_run_id"] == "001"
+    (shown,) = preview["requests"]
+    assert bytes_digest(shown["payload_text"].encode()) == shown["payload"]["sha256"]
+    _console(tmp_path, "runs", "start", *ref, "--preparation-seal", "0" * 64, ok=False)
+    assert not (tmp_path / "wire.jsonl").exists()
+
+    events: list[dict[str, Any]] = []
+    start = _console(
+        tmp_path,
+        "runs",
+        "start",
+        *ref,
+        "--preparation-seal",
+        seal,
+        "--max-new-requests",
+        "1",
+        "--progress-jsonl",
+        key_name="OPENAI_API_KEY",
+        ok=False,
+        stderr_events=events,
+    )
+    assert start["run_status"] == "partial"
+    assert start["data"]["peak_physical_concurrency"] == 1
+    assert start["data"]["untouched_original_requests"] == 1
+    wire = tmp_path / "wire.jsonl"
+    first_send = wire.read_bytes()
+    assert len(first_send.splitlines()) == 1
+    assert json.loads(first_send)["body"] == shown["payload_text"]
+    updates = [event for event in events if event.get("event") == "live_progress"]
+    assert any(event.get("physical_in_flight") == 1 for event in updates)
+    assert updates[-1]["mode"] == "bulk_live"
+    assert updates[-1]["peak_physical_concurrency"] == 1
+
+    moved = tmp_path / "another-location"
+    moved.mkdir()
+    shutil.copytree(tmp_path / "store", moved / "store")
+    _console(moved, "runs", "resume", *ref, "--expected-seal", seal, ok=False)
+    assert not (moved / "wire.jsonl").exists()
+    assert _console(tmp_path, "runs", "status", *ref)["data"]["generative_run"] == saved
+    _console(tmp_path, "runs", "resume", *ref, ok=False)
+    assert wire.read_bytes() == first_send
+
+    settled = _console(
+        tmp_path,
+        "runs",
+        "resume",
+        *ref,
+        "--expected-seal",
+        seal,
+        key_name="OPENAI_API_KEY",
+    )
+    assert settled["run_status"] == "completed"
+    assert settled["data"]["results"] == 4
+    assert settled["data"]["attempts"] == 2
+    assert settled["data"]["untouched_original_requests"] == 0
+    assert len(wire.read_bytes().splitlines()) == 2
+    _console(tmp_path, "runs", "resume", *ref, "--expected-seal", seal)
+    report = _console(tmp_path, "results", "provenance", *ref)["data"]["manifest"]
+    assert report["usage_high_water_mark"] == 2 == report["files"][0]["rows"]
+    assert len(wire.read_bytes().splitlines()) == 2
 
 
 @pytest.mark.parametrize(
@@ -808,6 +908,38 @@ async def test_sdk_send_delay_stays_charged_past_one_minute(
             run.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["responses", "anthropic", "gemini"])
+async def test_generative_bulk_sdk_reports_actual_transport_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    spec = _bulk(_case(tmp_path / "inputs", route, monkeypatch))
+    assert isinstance(spec, RunSpecV3)
+    spec.execution.concurrency = 2
+    with spec.input.path.open("a", encoding="utf-8") as source:
+        source.write(
+            json.dumps({"item_id": "9999", "text": "Second synthetic input."}) + "\n"
+        )
+    both = asyncio.Event()
+    forwarded = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal forwarded
+        forwarded += 1
+        if forwarded == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), timeout=10)
+        return _response(spec, request, partial=False)
+
+    root = tmp_path / "runtime"
+    adapter = _adapter(spec, httpx2.MockTransport(respond))
+    _prepare(spec, root, adapter)
+    report = await execute_run("001", spec=spec, store=root, adapter=adapter)
+    assert forwarded == report.peak_physical_concurrency == 2
+    assert report.summary.successful_results == 4
+    assert not report.recovery_required
 
 
 @pytest.mark.asyncio

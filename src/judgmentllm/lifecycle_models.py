@@ -166,10 +166,16 @@ class LiveProgressEventV1(VersionedModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["live_progress"] = "live_progress"
-    mode: Literal["live"] = "live"
+    mode: Literal["live", "bulk_live"] = "live"
     stage: LiveProgressStage
     elapsed_seconds: ProgressCount
     local: LiveProgressCountsV1 | None
+    physical_in_flight: ProgressCount | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    peak_physical_concurrency: ProgressCount | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 LiveProgress = Callable[[LiveProgressEventV1], None]
@@ -398,6 +404,17 @@ class DecisionsRunReferenceV1(PublicModel):
     continuation: Literal["resume", "start"]
 
 
+class GenerativeRunReferenceV1(PublicModel):
+    """A committed address for original-only generative execution."""
+
+    reference_version: Literal[1] = 1
+    run_id: ID
+    store: str
+    mode: Literal["live", "bulk_live"]
+    source_manifest_sha256: SHA256
+    configuration_file_sha256: SHA256 | None
+
+
 class RunStatus(ExecutionModel):
     """Bounded persisted inspection; historical outcomes differ from tasks."""
 
@@ -440,6 +457,12 @@ class RunStatus(ExecutionModel):
         default=None, exclude_if=lambda value: value is None
     )
     saved_run: DecisionsRunReferenceV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    generative_run: GenerativeRunReferenceV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    untouched_original_requests: Count | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     decisions_progress: DecisionsProgressCountsV1 | None = Field(
@@ -490,6 +513,9 @@ class RunSummary(RunStatus):
 
     outcome: Literal["ok", "partial", "error"]
     retry_operation_id: str | None = None
+    peak_physical_concurrency: Count | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RunPage(ExecutionModel):

@@ -21,6 +21,7 @@ from judgmentllm.lifecycle_models import (
     DecisionsBoundPreparationV1,
     DecisionsProgressCountsV1,
     DecisionsRunReferenceV1,
+    GenerativeRunReferenceV1,
     LifecycleError,
     RunStatus,
     SubmissionCounts,
@@ -42,6 +43,7 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV2,
     ExecutableRunManifestV8,
 )
+from judgmentllm.preparation.store_identity import original_live_store_digest
 
 
 class _Cursor(VersionedModel):
@@ -305,6 +307,31 @@ def inspect_run(
             if isinstance(manifest, ExecutableRunManifestV8)
             else None
         )
+        generative_run = None
+        if manifest is not None and manifest.original_live_store_sha256 is not None:
+            if (
+                run.manifest_sha256 is None
+                or manifest.execution.mode == "batch_native"
+                or manifest.original_live_store_sha256
+                != original_live_store_digest(repository.root, run_id)
+            ):
+                raise IntegrityError(
+                    "original live reference differs from its sealed store"
+                )
+            generative_run = GenerativeRunReferenceV1(
+                run_id=run_id,
+                store=str(repository.root),
+                mode=manifest.execution.mode,
+                source_manifest_sha256=run.manifest_sha256,
+                configuration_file_sha256=next(
+                    (
+                        source.raw_sha256
+                        for source in manifest.sources
+                        if source.role == "configuration"
+                    ),
+                    None,
+                ),
+            )
         untouched = (
             repository.connection.execute(
                 "SELECT COUNT(*) FROM attempts a LEFT JOIN submissions s "
@@ -315,7 +342,7 @@ def inspect_run(
                 (run_id,),
             ).fetchone()[0]
             + repository.local_untouched_requests(run_id)
-            if decisions is not None
+            if decisions is not None or generative_run is not None
             else None
         )
         from judgmentllm.persistence.native_batch import detail
@@ -467,6 +494,11 @@ def inspect_run(
             summary.unresolved_submissions
             or (batch is not None and batch.recovery_required)
             or (
+                generative_run is not None
+                and run.state in {"running", "partial", "failed"}
+                and untouched
+            )
+            or (
                 active is False
                 and (
                     run.state == "running"
@@ -476,6 +508,8 @@ def inspect_run(
             )
         ),
         decisions=decisions,
+        generative_run=generative_run,
+        untouched_original_requests=untouched if generative_run is not None else None,
         preparation=preparation,
         saved_run=DecisionsRunReferenceV1(
             run_id=run_id,

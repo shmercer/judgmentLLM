@@ -1,4 +1,4 @@
-"""Filesystem bindings for grouped Decisions preparation and start."""
+"""Filesystem bindings for prepared execution and start."""
 
 from __future__ import annotations
 
@@ -132,6 +132,40 @@ def _birth_time(path: Path, current: os.stat_result) -> int:
     return birth
 
 
+def _registry_generation(
+    store: Path, opened_registry: os.stat_result | None = None
+) -> list[list[int]]:
+    root, registry = _store_objects(store)
+    if opened_registry is not None:
+        # The snapshot source stays open, so its file ID cannot be recycled
+        # while the birth time is checked against the same object.
+        if not stat.S_ISREG(opened_registry.st_mode) or not os.path.samestat(
+            registry, opened_registry
+        ):
+            raise PreparationError("opened registry differs from the original store")
+        registry = opened_registry
+    try:
+        return [
+            [root.st_dev, root.st_ino, _birth_time(store, root)],
+            [
+                registry.st_dev,
+                registry.st_ino,
+                _birth_time(store / "registry.sqlite3", registry),
+            ],
+        ]
+    except (AttributeError, OSError, OverflowError):
+        raise PreparationIdentityUnavailable from None
+
+
+def original_live_store_digest(store: Path, run_id: str) -> str:
+    if directory_uses_authority(store):
+        raise PreparationError("original generative live execution requires a V3 store")
+    return semantic_digest(
+        "generative-original-live-store-v1",
+        [str(store), run_id, _registry_generation(store)],
+    )
+
+
 def _preparation_identity(
     store: Path, run_id: str, nonce: str, opened_registry: os.stat_result | None = None
 ) -> str:
@@ -143,26 +177,7 @@ def _preparation_identity(
             [str(store), run_id, nonce, ManagedCatalog(store).generation_digest()],
         )
         return f"v1.{nonce}.{digest}"
-    root, registry = _store_objects(store)
-    if opened_registry is not None:
-        # The snapshot source stays open, so its file ID cannot be recycled
-        # while the birth time is checked against the same object.
-        if not stat.S_ISREG(opened_registry.st_mode) or not os.path.samestat(
-            registry, opened_registry
-        ):
-            raise PreparationError("opened registry differs from the original store")
-        registry = opened_registry
-    try:
-        generation = [
-            [root.st_dev, root.st_ino, _birth_time(store, root)],
-            [
-                registry.st_dev,
-                registry.st_ino,
-                _birth_time(store / "registry.sqlite3", registry),
-            ],
-        ]
-    except (AttributeError, OSError, OverflowError):
-        raise PreparationIdentityUnavailable from None
+    generation = _registry_generation(store, opened_registry)
     digest = semantic_digest(
         "decisions-prepare-identity-v1", [str(store), run_id, nonce, generation]
     )

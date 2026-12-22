@@ -167,6 +167,7 @@ def _command_name(args: Sequence[str]) -> str:
             ("providers", "models"),
             ("runs", "list"),
             ("runs", "prepare"),
+            ("runs", "preview"),
             ("runs", "prepare-identity"),
             ("runs", "preparation-proof"),
             ("runs", "start"),
@@ -288,7 +289,9 @@ def _write_machine_stderr(
     if stream is None or stream.closed:
         return
     progress = not isinstance(record, Diagnostic)
-    windows_progress = isinstance(record, DecisionsProgressEventV1)
+    windows_progress = isinstance(
+        record, (DecisionsProgressEventV1, LiveProgressEventV1)
+    )
     frame = _stderr_frame(record)
     limit = 1024 if isinstance(record, DecisionsProgressEventV1) else 512
     if progress and len(frame) > limit:

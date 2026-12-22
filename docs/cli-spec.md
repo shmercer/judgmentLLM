@@ -673,6 +673,31 @@ judgmentllm batch result-cut --run RUN --store STORE --bundle-id BUNDLE_ID --rea
 
 ## Managed bulk-live
 
+### Original V3 generative runs
+
+For a supported Responses, Messages, or Gemini Developer GenerateContent
+route, set `execution.original_only = true` in a V3 live or bulk-live
+configuration with cache off. Select an original local V3 store explicitly.
+Use `runs prepare --config FILE --run RUN --store STORE --json` without
+credentials. Retain `data.generative_run` and the original sources. For
+full capture, inspect a committed `--item-id` or `--pair-uid` with
+`runs preview --run RUN --store STORE --expected-seal SHA256 --json`.
+
+Use `runs start --run RUN --store STORE --preparation-seal SHA256 --json`
+with the configured credential, or `runs resume --expected-seal SHA256`
+with the same run and store. Only untouched original requests are eligible.
+Optionally limit new admissions in the invocation with `--max-new-requests`.
+This stops new scheduling and lets admitted work settle. A lost or uncertain
+submission remains visible for reconciliation. Keep the original directory
+and registry. Copies do not inherit execution authority.
+
+Bulk progress reports the actual in-flight physical send count and running
+peak observed at the SDK boundary. `--progress-jsonl` sends advisory frames
+to a draining standard-error stream. The final invocation reply also
+includes `peak_physical_concurrency`. Credential-free status reports the
+untouched original count. Reopen the same scientific and physical cut using
+`results provenance` and its linked canonical result export.
+
 `judgmentllm run --config FILE` selects `live` or `bulk_live` from the
 configuration. Bulk-live uses the same scoring requests and route-specific
 controls as live. `execution.bulk_limits.requests_per_minute` is an optional

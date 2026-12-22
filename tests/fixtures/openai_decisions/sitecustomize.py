@@ -277,7 +277,7 @@ if _queued_schedule := os.environ.get("DECISIONS_FIXTURE_QUEUED_SCHEDULE"):
         self: ExecutionSession,
         work: "ExecutionWork",
         bulk: "BulkDispatch | None" = None,
-    ) -> "bool | BulkPermit":
+    ) -> "bool | BulkPermit | None":
         # The worker has dequeued the sealed request but has yet to admit it.
         document = json.loads(_queued_schedule_path.read_bytes())
         assert document["schedule"]["seed"] == 41

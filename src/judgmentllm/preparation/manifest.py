@@ -173,9 +173,31 @@ class ExecutableRunManifest(ExecutionModel):
     serializer_version: Literal[1] = 1
     index_version: Literal[1] = 1
     request_identity_version: Literal[1] = 1
+    original_live_store_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def complete(self) -> ExecutableRunManifest:
+        if bool(getattr(self.execution, "original_only", False)) != (
+            self.original_live_store_sha256 is not None
+        ) or (
+            self.original_live_store_sha256 is not None
+            and (
+                not isinstance(
+                    self,
+                    (
+                        ExecutableRunManifestV4,
+                        ExecutableRunManifestV5,
+                        ExecutableRunManifestV6,
+                    ),
+                )
+                or self.execution.mode == "batch_native"
+            )
+        ):
+            raise ValueError(
+                "original live store binding differs from the execution scope"
+            )
         if self.cache_policy_version == 3 and (
             self.execution.cache_policy != "explicit"
             or not (

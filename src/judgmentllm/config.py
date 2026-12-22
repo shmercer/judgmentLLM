@@ -148,6 +148,7 @@ class ExecutionSpec(StrictModel):
     bulk_limits: BulkLimits | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    original_only: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def validate_group_configuration(self) -> ExecutionSpec:
@@ -156,6 +157,15 @@ class ExecutionSpec(StrictModel):
         if self.groups is not None and self.grouping != "grouped":
             raise ValueError("execution.groups requires grouping: grouped")
         return self
+
+
+ORIGINAL_LIVE_ROUTES = frozenset(
+    {
+        ("openai", "responses"),
+        ("anthropic", "messages"),
+        ("gemini", "models.generate_content"),
+    }
+)
 
 
 class PromptSpec(StrictModel):
@@ -304,6 +314,15 @@ class _RunSpecFields(StrictModel, Generic[_Version, _Prompt]):
     def validate_assessment(
         self, info: ValidationInfo
     ) -> _RunSpecFields[_Version, _Prompt]:
+        if self.execution.original_only and (
+            self.schema_version != 3
+            or (self.provider, self.endpoint) not in ORIGINAL_LIVE_ROUTES
+            or self.execution.mode == "batch_native"
+            or self.execution.cache_policy not in (None, "off")
+        ):
+            raise ValueError(
+                "execution.original_only requires a supported V3 live route with cache off"
+            )
         context = cast(dict[str, object], info.context) if info.context else {}
         explicit = (
             isinstance(self.prompt, PromptSpecV3)

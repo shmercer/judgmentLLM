@@ -191,9 +191,12 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
             else None
         )
         if not bulk and (
-            manifest.execution.mode != "live" or occurrence_manifest is None
+            manifest.execution.mode != "live"
+            or not isinstance(manifest, GenerativeTransportManifest)
         ):
-            raise ValueError("generative provenance requires a sealed bulk-live run")
+            raise ValueError(
+                "generative provenance requires a sealed live or bulk-live run"
+            )
         kind = "generative_bulk_live" if bulk else "generative_live"
         directory = "bulk-provenance" if bulk else "live-provenance"
         domain = (

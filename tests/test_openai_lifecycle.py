@@ -15,8 +15,10 @@ from native_transport_fixture import NativeFixtureAdapter, context_for
 
 from judgmentllm.config import RunSpecV3, load_run_spec
 from judgmentllm.execution import execute_run, recover_run
+from judgmentllm.execution.bulk_provenance import BulkProvenanceReport
 from judgmentllm.lifecycle import (
     estimate_run,
+    export_run_provenance,
     export_run_results,
     get_run,
     validate_inputs,
@@ -203,6 +205,23 @@ async def test_production_seal_execute_export_reopen(
             assert evidence[0].usage.reported_model == "reported-fixture-model"
         exported = export_run_results("001", store=store, format="jsonl")
         assert exported.files
+        if not pairwise:
+            report = export_run_provenance("001", store=store)
+            assert isinstance(report, BulkProvenanceReport)
+            assert report.manifest.kind == "generative_live"
+            assert len(report.manifest.files) == 2
+            physical, cells = report.manifest.files
+            assert physical.name == "physical.jsonl" and cells.name == "physical.csv"
+            assert physical.rows == cells.rows == 1
+            relative = physical.artifact.relative_path
+            assert relative is not None
+            path = Path(report.manifest_path).parent.parent / relative
+            (attempt,) = [json.loads(line) for line in path.read_bytes().splitlines()]
+            assert len(attempt["members"]) == result.summary.successful_results == 2
+            assert attempt["selected_usage"]["invocation_kind"] == "live"
+            assert attempt["selected_usage"]["attempt_id"] == attempt["attempt_id"]
+            assert attempt["reservation"] is None
+            assert export_run_provenance("001", store=store) == report
         # Reopening completed work must perform no second request.
         await recover_run("001", store=store, adapter=adapter, spec=spec)
         assert len(bodies) == 1

@@ -79,6 +79,7 @@ from judgmentllm.execution.decisions_retry import (
 from judgmentllm.execution.exports import export_run
 from judgmentllm.execution.retry import (
     authorize_subset_retry,
+    require_additional_attempts,
     require_explicit_retry_account,
 )
 from judgmentllm.lifecycle_models import (
@@ -165,6 +166,7 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.store_identity import (
     PreparationIdentityUnavailable,
     new_preparation_identity,
+    original_live_store_digest,
     require_preparation_identity,
 )
 from judgmentllm.providers import MockAdapter, MockScenario, ProviderError
@@ -769,15 +771,19 @@ def _profile(
             GeminiConfigurationError,
         )
 
-        profile = GeminiAdapter(
+        adapter = GeminiAdapter(
             spec.endpoint, spec.model, concurrency=spec.execution.concurrency
-        ).capabilities(spec)
+        )
+        profile = adapter.capabilities(spec)
         if allow_invalid and not validate_run(spec, capabilities=profile).valid:
             return profile
         try:
-            GeminiAdapter(
-                spec.endpoint, spec.model, concurrency=spec.execution.concurrency
-            ).validate(spec)
+            validate = (
+                adapter.validate_new_run
+                if spec.execution.original_only
+                else adapter.validate
+            )
+            validate(spec)
         except GeminiConfigurationError as error:
             raise LifecycleError("unsupported_capability", str(error)) from None
     if spec.provider == "anthropic" and isinstance(spec, RunSpecV3):
@@ -797,15 +803,19 @@ def _profile(
             AnthropicConfigurationError,
         )
 
-        profile = AnthropicAdapter(
+        adapter = AnthropicAdapter(
             spec.endpoint, spec.model, concurrency=spec.execution.concurrency
-        ).capabilities(spec)
+        )
+        profile = adapter.capabilities(spec)
         if allow_invalid and not validate_run(spec, capabilities=profile).valid:
             return profile
         try:
-            AnthropicAdapter(
-                spec.endpoint, spec.model, concurrency=spec.execution.concurrency
-            ).validate(spec)
+            validate = (
+                adapter.validate_new_run
+                if spec.execution.original_only
+                else adapter.validate
+            )
+            validate(spec)
         except AnthropicConfigurationError as error:
             raise LifecycleError("unsupported_capability", str(error)) from None
     if spec.provider == "openai" and isinstance(spec, RunSpecV3):
@@ -819,9 +829,10 @@ def _profile(
         _production_context(spec)
         from judgmentllm.providers.openai import OpenAIAdapter
 
-        profile = OpenAIAdapter(
+        adapter = OpenAIAdapter(
             spec.endpoint, spec.model, concurrency=spec.execution.concurrency
-        ).capabilities(spec)
+        )
+        profile = adapter.capabilities(spec)
         if spec.cache_policy_version == 3:
             return profile
         if allow_invalid and not validate_run(spec, capabilities=profile).valid:
@@ -829,9 +840,12 @@ def _profile(
         from judgmentllm.providers.openai import OpenAIConfigurationError
 
         try:
-            OpenAIAdapter(
-                spec.endpoint, spec.model, concurrency=spec.execution.concurrency
-            ).validate(spec)
+            validate = (
+                adapter.validate_new_run
+                if spec.execution.original_only
+                else adapter.validate
+            )
+            validate(spec)
         except OpenAIConfigurationError as error:
             raise LifecycleError("unsupported_capability", str(error)) from None
     return profile
@@ -1107,7 +1121,11 @@ def _progress(
 
 
 def _summary(
-    run_id: str, store: Path, *, retry_operation_id: str | None = None
+    run_id: str,
+    store: Path,
+    *,
+    retry_operation_id: str | None = None,
+    peak_physical_concurrency: int | None = None,
 ) -> RunSummary:
     status = get_run(run_id, store=store)
     outcome: Literal["ok", "partial", "error"] = (
@@ -1118,7 +1136,10 @@ def _summary(
         else "error"
     )
     return RunSummary(
-        **status.model_dump(), outcome=outcome, retry_operation_id=retry_operation_id
+        **status.model_dump(),
+        outcome=outcome,
+        retry_operation_id=retry_operation_id,
+        peak_physical_concurrency=peak_physical_concurrency,
     )
 
 
@@ -1138,6 +1159,11 @@ async def _arun(
     """Execute in this process until drained; cancellation preserves durable work."""
     with _errors():
         spec = _checked_spec(spec_or_path)
+        if isinstance(spec, RunSpecV3) and spec.execution.original_only:
+            raise LifecycleError(
+                "validation",
+                "Prepare original-only live execution and start with its saved seal.",
+            )
         if run_id is not None:
             if not isinstance(spec, RunSpecV4):
                 raise LifecycleError(
@@ -1580,6 +1606,43 @@ class PreparationProjectionV1(VersionedModel):
     artifacts: dict[Literal["manifest"], str]
 
 
+def prepare_original_live(
+    config: str | Path, *, run_id: str, store: str | Path
+) -> RunStatus:
+    """Seal an original-only V3 live run without touching provider credentials."""
+    root = Path(store).resolve()
+    with _errors(run_id, root):
+        identifier = TypeAdapter(ID).validate_python(run_id)
+        spec = _checked_spec(config)
+        if (
+            not isinstance(spec, RunSpecV3)
+            or not spec.execution.original_only
+            or directory_uses_authority(root)
+        ):
+            raise LifecycleError(
+                "validation",
+                "Original-only live preparation requires an explicit V3 store and run specification.",
+            )
+        _require_presentation(spec)
+        with prepare_run(
+            config,
+            store=root,
+            run_id=identifier,
+            capabilities=_profile(spec, None),
+            transport_context=_production_context(spec),
+        ) as prepared:
+            seal = prepared.manifest_sha256
+        status = get_run(identifier, store=root)
+        if (
+            status.generative_run is None
+            or status.generative_run.source_manifest_sha256 != seal
+        ):
+            raise IntegrityError(
+                "prepared original live run differs from its committed seal"
+            )
+        return status
+
+
 def export_managed_preparation(run_id: str, *, store: Path) -> PreparationProjectionV1:
     """Emit the original sealed executable manifest as a read-only evidence projection."""
     root = discover_store(store)
@@ -1739,6 +1802,7 @@ async def aresume_run(
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
     expected_manifest_sha256: str | None = None,
+    max_new_requests: int | None = None,
     _preparation_seal: str | None = None,
     _start_prepared: bool = False,
     _bound_progress: LiveProgressReporter | None = None,
@@ -1757,6 +1821,11 @@ async def aresume_run(
 
         identifier = str(run_id)
         with _errors(identifier, managed_root):
+            if max_new_requests is not None:
+                raise LifecycleError(
+                    "validation",
+                    "The new-request limit requires original-only generative live execution.",
+                )
             if retry is not None or mock is not None or use_frozen_snapshot:
                 raise LifecycleError(
                     "unsupported_capability",
@@ -1844,11 +1913,39 @@ async def aresume_run(
                 if sealed is None
                 else isinstance(sealed, ExecutableRunManifestV8)
             )
-        if expected_manifest_sha256 is not None and (
+        original_live = (
+            sealed is not None and sealed.original_live_store_sha256 is not None
+        )
+        if original_live:
+            assert sealed is not None
+            if (
+                store is None
+                or expected_manifest_sha256 is None
+                or run.manifest_sha256 != expected_manifest_sha256
+                or use_frozen_snapshot
+                or sealed.original_live_store_sha256
+                != original_live_store_digest(root, identifier)
+            ):
+                raise LifecycleError(
+                    "validation",
+                    "Original live continuation requires its original V3 store and saved seal.",
+                )
+            if retry is not None:
+                require_additional_attempts(False)
+        elif expected_manifest_sha256 is not None and (
             not isinstance(sealed, ExecutableRunManifestV8)
             or run.manifest_sha256 != expected_manifest_sha256
         ):
             raise LifecycleError("validation", "saved Decisions run seal differs")
+        if max_new_requests is not None and (
+            not original_live
+            or type(max_new_requests) is not int
+            or max_new_requests < 1
+        ):
+            raise LifecycleError(
+                "validation",
+                "The new-request limit requires original-only generative live execution.",
+            )
         if start_prepared and (
             not isinstance(sealed, ExecutableRunManifestV8)
             or sealed.bound_start_identity_sha256 is None
@@ -1932,6 +2029,8 @@ async def aresume_run(
             resume=True,
             concurrency=decisions_manifest.execution.concurrency
             if decisions_manifest is not None
+            else sealed.execution.concurrency
+            if original_live and sealed is not None
             else 4,
             decisions=decisions,
         )
@@ -1996,17 +2095,21 @@ async def aresume_run(
             )
             live_progress = (
                 _bound_progress
-                if _bound_progress is not None
-                and isinstance(sealed, ExecutableRunManifestV8)
-                and sealed.public_bound_rubric_start
-                and sealed.execution.request_grouping.mode == "auto"
+                if original_live
+                or (
+                    isinstance(sealed, ExecutableRunManifestV8)
+                    and sealed.public_bound_rubric_start
+                    and sealed.execution.request_grouping.mode == "auto"
+                )
                 else None
             )
             if live_progress is not None:
+                if original_live and executor_closes:
+                    live_progress.mode = "bulk_live"
                 live_progress.emit("preparing")
                 if not executor_closes:
                     live_progress.emit("executing")
-            await recover_run(
+            report = await recover_run(
                 identifier,
                 store=root,
                 adapter=adapter,
@@ -2016,11 +2119,15 @@ async def aresume_run(
                 bulk_progress=live_progress if executor_closes else None,
                 expected_manifest_sha256=expected_manifest_sha256,
                 resumable_interrupt=decisions,
+                max_new_requests=max_new_requests,
             )
             result = _summary(
                 identifier,
                 root,
                 retry_operation_id=retry.operation_id if retry is not None else None,
+                peak_physical_concurrency=report.peak_physical_concurrency
+                if original_live
+                else None,
             )
             _progress(progress, "finished", identifier, root)
             return result
@@ -2039,12 +2146,14 @@ def resume_run(
     progress: Progress | None = None,
     mock: MockExecutionOptions | None = None,
     expected_manifest_sha256: str | None = None,
+    max_new_requests: int | None = None,
     decisions_progress: DecisionsProgress | None = None,
+    progress_jsonl: LiveProgress | None = None,
 ) -> RunSummary:
     """Synchronous counterpart; use aresume_run from an active event loop."""
     _no_event_loop("resume_run")
     return _run_with_live_progress(
-        lambda _, decisions_reporter: aresume_run(
+        lambda reporter, decisions_reporter: aresume_run(
             run_id,
             store=store,
             spec=spec,
@@ -2053,9 +2162,11 @@ def resume_run(
             progress=progress,
             mock=mock,
             expected_manifest_sha256=expected_manifest_sha256,
+            max_new_requests=max_new_requests,
+            _bound_progress=reporter,
             _decisions_reporter=decisions_reporter,
         ),
-        None,
+        progress_jsonl,
         decisions_progress,
     )
 

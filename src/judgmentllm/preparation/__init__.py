@@ -366,6 +366,14 @@ def _manifest(
             initial_transport_count=0,
             initial_transport_sha256="0" * 64,
         )
+        if spec.execution.original_only:
+            from judgmentllm.preparation.store_identity import (
+                original_live_store_digest,
+            )
+
+            manifest_data["original_live_store_sha256"] = original_live_store_digest(
+                builder.repository.root, builder.run_id
+            )
     if isinstance(spec, RunSpecV3) and manifest_type in (
         ExecutableRunManifestV4,
         ExecutableRunManifestV5,
@@ -1824,6 +1832,20 @@ def _reopen_prepared_run(
             manifest = checked_manifest or _load_manifest(
                 repository, run_id, unsealed=unsealed
             )
+            if manifest.original_live_store_sha256 is not None:
+                from judgmentllm.preparation.store_identity import (
+                    original_live_store_digest,
+                )
+
+                if (
+                    unsealed
+                    or use_frozen_snapshot
+                    or manifest.original_live_store_sha256
+                    != original_live_store_digest(repository.root, run_id)
+                ):
+                    raise PreparationError(
+                        "original live execution requires its committed seal and original store"
+                    )
             if (
                 isinstance(manifest, ExecutableRunManifestV8)
                 and (manifest.task_kind == "rubric" or manifest.requires_bound_seal)

@@ -121,6 +121,13 @@ Read the companion CSV columns as characters and decode each cell with
 `jsonlite::fromJSON`. Reservations identify local debits. Usage belongs to
 the physical attempt even when several assessment rows share it.
 
+For ordinary generative rubric live with a sealed initial transport index,
+`results provenance` publishes a `generative_live` bundle with the same
+physical JSONL and CSV companions. Each attempt links to its trait results
+and carries one usage value, with null for unavailable usage. Ordinary live
+has no bulk reservation. Use the bundle's result high-water mark when
+exporting its linked scientific results.
+
 For V3 comparative runs with an occurrence-enabled provenance bundle, read
 the verified `occurrences.jsonl` and `physical.jsonl` paths from that manifest.
 `jsonlite::fromJSON(line, simplifyVector = FALSE)` retains the opaque IDs as

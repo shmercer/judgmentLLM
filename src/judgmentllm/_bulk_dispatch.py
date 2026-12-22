@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections import deque
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -82,6 +82,9 @@ def scoring_forward(prepared: PreparedRequest, submission_id: str) -> Generator[
         ):
             raise ProviderIntegrityError("bulk-live send permit differs or has closed")
         permit.used = permit.sending = True
+        owner.in_flight += 1
+        owner.peak_in_flight = max(owner.peak_in_flight, owner.in_flight)
+        owner.report_transport()
     try:
         yield
     finally:
@@ -97,6 +100,7 @@ class BulkDispatch:
         limits: BulkLimits | None,
         *,
         prior_debits: bool,
+        transport_progress: Callable[[int, int], None] | None = None,
     ) -> None:
         self.owner_token = owner_token
         self.pid = os.getpid()
@@ -107,6 +111,9 @@ class BulkDispatch:
         self.pending: set[BulkPermit] = set()
         self.open = True
         self.changed = asyncio.Event()
+        self.in_flight = 0
+        self.peak_in_flight = 0
+        self.transport_progress = transport_progress
         self._held_until = (
             monotonic() + _MINUTE if prior_debits and self.capped else 0.0
         )
@@ -179,8 +186,17 @@ class BulkDispatch:
     def end_send(self, permit: BulkPermit) -> None:
         with self.lock:
             permit.sending = False
+            self.in_flight -= 1
+            self.report_transport()
             if permit.retired:
                 self._settle(permit)
+
+    def report_transport(self) -> None:
+        """Queue advisory counts while ordered with the permit's actual send."""
+        if self.transport_progress is not None:
+            self.loop.call_soon_threadsafe(
+                self.transport_progress, self.in_flight, self.peak_in_flight
+            )
 
     def stop(self) -> None:
         with self.lock:
