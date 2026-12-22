@@ -39,6 +39,7 @@ from judgmentllm.lifecycle import (
     RetrySelection,
     RunStatus,
     RunSummary,
+    _get_run_status,  # pyright: ignore[reportPrivateUsage]
     _run_config,  # pyright: ignore[reportPrivateUsage]
     backup_managed_store,
     cancel_run,
@@ -720,7 +721,8 @@ def runs_start(
         return
 
     def operation() -> RunSummary:
-        if get_run(run, store=store).generative_run is not None:
+        status = _get_run_status(run, store=store, control_preflight=True)
+        if status.generative_run is not None:
             if progress_v2:
                 raise LifecycleError(
                     "usage", "Use --progress-jsonl for a generative run."
