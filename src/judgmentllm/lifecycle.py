@@ -106,6 +106,7 @@ from judgmentllm.lifecycle_models import (
     RunStatus,
     RunSummary,
     TypeSafeDecisionsExecutionPlanV2,
+    UsageSummary,
 )
 from judgmentllm.models import ID, VersionedModel
 from judgmentllm.output_commitments import resolve_schema_selection
@@ -1149,11 +1150,68 @@ def _summary(
         if status.results or status.run_status in {"partial", "cancelled"}
         else "error"
     )
+    usage = _generative_usage_summary(run_id, store, status)
     return RunSummary(
-        **status.model_dump(),
+        **status.model_dump(exclude={"usage"}),
+        usage=usage,
         outcome=outcome,
         retry_operation_id=retry_operation_id,
         peak_physical_concurrency=peak_physical_concurrency,
+    )
+
+
+def _generative_usage_summary(
+    run_id: str, store: Path, status: RunStatus
+) -> UsageSummary:
+    from judgmentllm.preparation import _load_manifest  # pyright: ignore[reportPrivateUsage]
+
+    if (status.provider, status.endpoint) not in (
+        ("openai", "responses"),
+        ("openai", "chat.completions"),
+        ("anthropic", "messages"),
+        ("gemini", "models.generate_content"),
+    ):
+        return status.usage
+    with status_repository(store) as repository:
+        if repository.get_run(run_id).manifest_sha256 is None:
+            return status.usage
+        manifest = _load_manifest(repository, run_id, unsealed=False)
+        if manifest.execution.mode not in ("live", "bulk_live"):
+            return status.usage
+        connection = repository.connection
+        connection.execute("BEGIN")
+        try:
+            high = repository.usage_high_water_mark(run_id)
+            physical = input_reported = output_reported = input_tokens = (
+                output_tokens
+            ) = 0
+            for (submission,) in connection.execute(
+                "SELECT submission_id FROM submissions WHERE run_id=? "
+                "AND certainty IN ('accepted','unknown')",
+                (run_id,),
+            ):
+                physical += 1
+                usage = repository.authoritative_usage(
+                    run_id, submission, high_water_mark=high
+                )
+                if usage is None:
+                    continue
+                if usage.input_tokens is not None:
+                    input_reported += 1
+                    input_tokens += usage.input_tokens
+                if usage.output_tokens is not None:
+                    output_reported += 1
+                    output_tokens += usage.output_tokens
+        finally:
+            connection.execute("ROLLBACK")
+    return UsageSummary(
+        physical_submissions=physical,
+        input_tokens_reported=input_reported,
+        output_tokens_reported=output_reported,
+        input_tokens=input_tokens if physical and input_reported == physical else None,
+        output_tokens=output_tokens
+        if physical and output_reported == physical
+        else None,
     )
 
 

@@ -371,6 +371,15 @@ class UsageSummary(PublicModel):
     input_tokens: Count | None = None
     output_tokens: Count | None = None
     cost: float | None = Field(default=None, ge=0)
+    physical_submissions: Count | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    input_tokens_reported: Count | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    output_tokens_reported: Count | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class DecisionsBoundPreparationV1(PublicModel):

@@ -467,6 +467,8 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     assert start["run_status"] == "partial"
     assert start["data"]["peak_physical_concurrency"] == 1
     assert start["data"]["untouched_original_requests"] == 1
+    assert start["data"]["usage"]["physical_submissions"] == 1
+    assert start["data"]["usage"]["input_tokens_reported"] == 1
     wire = tmp_path / "wire.jsonl"
     first_send = wire.read_bytes()
     assert len(first_send.splitlines()) == 1
@@ -522,6 +524,8 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     assert settled["data"]["results"] == 4
     assert settled["data"]["attempts"] == 2
     assert settled["data"]["untouched_original_requests"] == 0
+    assert settled["data"]["usage"]["physical_submissions"] == 2
+    assert settled["data"]["usage"]["input_tokens_reported"] == 2
     assert len(wire.read_bytes().splitlines()) == 2
     _console(tmp_path, "runs", "resume", *ref, "--expected-seal", seal)
     report = _console(tmp_path, "results", "provenance", *ref)["data"]["manifest"]
@@ -578,6 +582,9 @@ def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
         assert recovered["data"]["unresolved_submissions"] == 1
         assert recovered["data"]["results"] == 2
         assert recovered["data"]["untouched_original_requests"] == 0
+        assert recovered["data"]["usage"]["physical_submissions"] == 2
+        assert recovered["data"]["usage"]["input_tokens_reported"] == 1
+        assert recovered["data"]["usage"]["input_tokens"] is None
         first, second = wire.read_bytes().splitlines()
         assert first + b"\n" == original
         assert "A second invented response." in json.loads(second)["body"]

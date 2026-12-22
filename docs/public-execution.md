@@ -106,6 +106,13 @@ once per physical invocation. The route guides describe evidence, diagnostics
 and recovery in detail. [Decisions](openai-decisions.md) ·
 [Native Batch](native-batch.md)
 
+Generative live and bulk-live execution summaries for Responses, Chat
+Completions, Messages and Gemini Developer count accepted and uncertain
+physical submissions. The input and output coverage counts reflect verified
+usage records. A token total is available when every counted submission
+reports that counter. Use the physical usage export to see individual
+submissions and reported values when some counters are missing.
+
 ## Follow-up slices
 
 - **OpenAI Responses Batch.** Use ordinary first-submit intent for supported
