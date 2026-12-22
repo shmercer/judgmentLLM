@@ -724,6 +724,12 @@ when the snapshot includes both the debit and its registered receipt. CSV
 companion cells contain JSON. Reservations are local scheduling evidence,
 separate from reported usage and cost.
 
+For sealed V3 original-only rubric runs, live and bulk-live provenance
+also includes [`assessments.jsonl`](data-contracts.md#original-live-rubric-assessment-schedule).
+Read its full original response-and-trait schedule even when the cut has
+no normalized results. The linked physical companion records the attempts
+as of the same cut.
+
 For sealed V3 comparative runs with an initial transport commitment, the same
 command includes [`occurrences.jsonl`](data-contracts.md#comparative-live-occurrence-crosswalk)
 in the provenance bundle. This also enables provenance for ordinary live runs

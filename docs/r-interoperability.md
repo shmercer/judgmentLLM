@@ -128,6 +128,14 @@ and carries one usage value, with null for unavailable usage. Ordinary live
 has no bulk reservation. Use the bundle's result high-water mark when
 exporting its linked scientific results.
 
+For original-only V3 rubric live or bulk-live, a verified provenance cut
+also includes `assessments.jsonl`. Join its original response and trait
+slots to physical attempts, including those with no result. The public
+rubricLLM reader verifies both links and exposes the plan as assessments
+and coverage. The reader can return the complete result data frame or
+deliver verified chunks in canonical export order. Physical usage is
+still counted once per attempt. [Assessment schedule fields](data-contracts.md#original-live-rubric-assessment-schedule)
+
 For V3 comparative runs with an occurrence-enabled provenance bundle, read
 the verified `occurrences.jsonl` and `physical.jsonl` paths from that manifest.
 `jsonlite::fromJSON(line, simplifyVector = FALSE)` retains the opaque IDs as

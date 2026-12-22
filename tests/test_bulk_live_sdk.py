@@ -416,6 +416,39 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     _console(tmp_path, "runs", "start", *ref, "--preparation-seal", "0" * 64, ok=False)
     assert not (tmp_path / "wire.jsonl").exists()
 
+    def check_assessment_cut(result_high: int) -> str:
+        reply = _console(tmp_path, "results", "provenance", *ref)
+        report = reply["data"]["manifest"]
+        assert report["source_manifest_sha256"] == seal
+        assert report["result_high_water_mark"] == result_high
+        physical, _csv, assessment = report["files"]
+        assert assessment["name"] == "assessments.jsonl"
+        assert assessment["rows"] == 4
+        directory = Path(reply["data"]["manifest_path"]).parent.parent
+        raw = (directory / assessment["artifact"]["relative_path"]).read_bytes()
+        assert bytes_digest(raw) == assessment["artifact"]["sha256"]
+        members = [json.loads(line) for line in raw.splitlines()]
+        assert [row["item_id"] for row in members] == ["001", "001", "009", "009"]
+        assert members[0]["trait_id"] == members[2]["trait_id"]
+        assert members[1]["trait_id"] == members[3]["trait_id"]
+        assert members[0]["trait_id"] != members[1]["trait_id"]
+        assert len({row["task_id"] for row in members}) == 4
+        attempts = [
+            json.loads(line)
+            for line in (directory / physical["artifact"]["relative_path"])
+            .read_bytes()
+            .splitlines()
+        ]
+        assert [
+            (row["request_uid"], member["task_id"])
+            for row in attempts
+            for member in row["members"]
+        ] == [(row["request_uid"], row["task_id"]) for row in members]
+        return assessment["artifact"]["sha256"]
+
+    assessment_sha = check_assessment_cut(0)
+    assert not (tmp_path / "wire.jsonl").exists()
+
     events: list[dict[str, Any]] = []
     start = _console(
         tmp_path,
@@ -438,6 +471,7 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     first_send = wire.read_bytes()
     assert len(first_send.splitlines()) == 1
     assert json.loads(first_send)["body"] == shown["payload_text"]
+    assert check_assessment_cut(2) == assessment_sha
     updates = [event for event in events if event.get("event") == "live_progress"]
     assert any(event.get("physical_in_flight") == 1 for event in updates)
     assert updates[-1]["mode"] == "bulk_live"
@@ -492,6 +526,7 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     _console(tmp_path, "runs", "resume", *ref, "--expected-seal", seal)
     report = _console(tmp_path, "results", "provenance", *ref)["data"]["manifest"]
     assert report["usage_high_water_mark"] == 2 == report["files"][0]["rows"]
+    assert check_assessment_cut(4) == assessment_sha
     assert len(wire.read_bytes().splitlines()) == 2
 
 
