@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
 import pytest
@@ -18,6 +18,7 @@ from judgmentllm.batch_models import (
     OpenAIJobOptionsV1,
     OpenAIOrdinaryPartitionV1,
 )
+from judgmentllm.execution import _batch_processing
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
@@ -136,13 +137,19 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
     install(monkeypatch, service)
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
     if provider_capacity == "rate":
-        from judgmentllm.execution import _batch_processing
-
         monkeypatch.setattr(_batch_processing, "OPENAI_CREATES_PER_HOUR", 2)
     jobs = 3 if provider_capacity else 2 if capture == "full" else 1
     if not provider_capacity:
+
+        def preserve_legacy_admission(
+            partition: OpenAIOrdinaryPartitionV1,
+        ) -> OpenAIOrdinaryPartitionV1:
+            return partition
+
         monkeypatch.setattr(
-            OpenAIOrdinaryPartitionV1, "with_provider_capacity", lambda self: self
+            OpenAIOrdinaryPartitionV1,
+            "with_provider_capacity",
+            preserve_legacy_admission,
         )
     assert (
         prepare_batch(
@@ -255,7 +262,7 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
 
             class NextHour(datetime):
                 @classmethod
-                def now(cls, tz=UTC):
+                def now(cls, tz: tzinfo | None = UTC) -> datetime:
                     return datetime.now(tz) + timedelta(hours=1, seconds=1)
 
             monkeypatch.setattr(_batch_processing, "datetime", NextHour)

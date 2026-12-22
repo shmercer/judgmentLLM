@@ -146,6 +146,7 @@ def generative(root: Path) -> None:
                     overlapping_requests.set()
                 await asyncio.wait_for(overlapping_requests.wait(), timeout=10)
             content = json.dumps(result)
+            envelope: dict[str, object]
             if path == "/v1/responses":
                 envelope = {
                     "id": "resp-synthetic",
@@ -208,9 +209,10 @@ def generative(root: Path) -> None:
             active -= 1
             record("end", digest)
 
-    with patch.object(
-        httpx2, "AsyncHTTPTransport", lambda **_: httpx2.MockTransport(respond)
-    ):
+    def synthetic_transport(**_: object) -> httpx2.MockTransport:
+        return httpx2.MockTransport(respond)
+
+    with patch.object(httpx2, "AsyncHTTPTransport", synthetic_transport):
         app()
 
 
@@ -251,7 +253,7 @@ def batch_scheduling(source: Path, root: Path) -> None:
     service = fixture["Service"](root / "service.sqlite")
     if provider == "openai":
 
-        def respond(request: httpx2.Request) -> httpx2.Response:
+        def openai_response(request: httpx2.Request) -> httpx2.Response:
             assert request.headers.get_list("authorization") == [
                 "Bearer synthetic-batch-key"
             ]
@@ -277,19 +279,24 @@ def batch_scheduling(source: Path, root: Path) -> None:
                     body.update(output_file_id=None, error_file_id=None)
                     return httpx2.Response(200, json=body, headers=response.headers)
             return response
+
+        response_handler = openai_response
     else:
 
-        async def respond(request: httpx2.Request) -> httpx2.Response:
+        async def anthropic_response(request: httpx2.Request) -> httpx2.Response:
             assert request.headers.get_list("authorization") == [
                 "Bearer synthetic-anthropic-original"
             ]
             return await service.request(request)
 
+        response_handler = anthropic_response
+
+    def synthetic_transport(**_: object) -> httpx2.MockTransport:
+        return httpx2.MockTransport(response_handler)
+
     with (
         observe,
-        patch.object(
-            httpx2, "AsyncHTTPTransport", lambda **_: httpx2.MockTransport(respond)
-        ),
+        patch.object(httpx2, "AsyncHTTPTransport", synthetic_transport),
     ):
         app()
 
