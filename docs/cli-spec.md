@@ -1203,6 +1203,11 @@ to files, never to control stdout. Standard exit categories/codes apply.
 
 ### Companion evidence exports and run controls
 
+The following companion export commands describe the proposed interface.
+The current installed CLI uses `results export` for scientific rows.
+For verified per-attempt usage on supported saved generative and Batch
+runs, use the [installed R readers](study-handoff/public-r-execution.md).
+
 ```bash
 judgmentllm usage export --run RUN --store /local/store \
   --format csv --view r --na-string NA --json
