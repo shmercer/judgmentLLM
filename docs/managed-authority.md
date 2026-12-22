@@ -218,6 +218,18 @@ source cursor in the same checked transaction as its retained evidence,
 normalized group and reported usage. Capacity remains reserved until both
 sources are exhausted and the exact membership is settled.
 
+An ordinary managed Batch collector can reuse a checked repository scope
+for locally available records and admit a bounded source prefix in one
+reserved WAL transaction. It releases the repository before waiting for
+provider reads. Each admitted member's cursor step, screened evidence,
+scientific results, usage and reserve debit share the checked commit.
+A rejected member stops the prefix and reports the failure. Recovery reads
+uncommitted members from the original accepted job or verified retained source.
+
+Anthropic duplicate-response checks use a bounded set of response IDs from
+the owned run's checked receipt snapshot and the current prefix. At the
+memory bound they use the catalog receipt query for subsequent members.
+
 Managed OpenAI and Anthropic `batch prepare`, local `batch status` and local
 stop use their scoped adapters and scientific indexes. Local stop records a
 checked scheduling stop and retains the original seal.
