@@ -54,7 +54,8 @@ if (action != "reopen") {
   stopifnot(status$data$unresolved_submissions == 0L)
   if (action == "checkpoint") {
     stopifnot(status$data$untouched_original_requests == remaining - 1L,
-              status$data$attempts == 1L, status$data$peak_physical_concurrency == 1L)
+              status$data$submission_certainty$accepted == 1L,
+              status$data$peak_physical_concurrency == 1L)
   } else {
     stopifnot(status$run_status == "completed", status$data$attempts == witness$requests,
               status$data$untouched_original_requests == 0L)
