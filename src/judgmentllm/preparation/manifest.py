@@ -1286,7 +1286,6 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
                     and (
                         partition.original_admission is None
                         or partition.processing_job_limit != self.execution.concurrency
-                        or self.execution.batch_capacity is None
                     )
                 )
                 or not self.batch_shard_count

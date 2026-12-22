@@ -1006,24 +1006,21 @@ def prepare_run(
                         messages_partition is not None
                         and repository.managed_authority
                         and not managed_explicit
-                        and (
-                            original_concurrency_supplied
-                            or messages_partition.envelope_version == 2
-                        )
                     ):
-                        messages_partition = messages_partition.model_copy(
-                            update=(
-                                {"max_in_flight_jobs": spec.execution.concurrency}
-                                if original_concurrency_supplied
-                                and processing_capacity is None
-                                else {
-                                    "original_admission": "provider_capacity",
-                                    "processing_job_limit": spec.execution.concurrency
+                        if messages_partition.envelope_version == 2:
+                            messages_partition = (
+                                messages_partition.with_provider_capacity(
+                                    spec.execution.concurrency
                                     if original_concurrency_supplied
-                                    else None,
+                                    else None
+                                )
+                            )
+                        elif original_concurrency_supplied:
+                            messages_partition = messages_partition.model_copy(
+                                update={
+                                    "max_in_flight_jobs": spec.execution.concurrency
                                 }
                             )
-                        )
                 if _anthropic_job_targets is not None and messages_partition is None:
                     raise ValueError(
                         "Job targets require ordinary Anthropic Batch preparation"

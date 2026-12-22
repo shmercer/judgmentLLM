@@ -521,6 +521,8 @@ async def _drive_waves(
     assert partition is not None
     slots = partition.original_job_limit
     capacity = manifest.execution.batch_capacity
+    job_limit = partition.processing_job_limit
+    processing_limited = capacity is not None or job_limit is not None
     with owner.repository(read_only=True) as repository:
         account = _account(repository, run_id)
         jobs = _read_jobs(repository, manifest, seal, account, readonly)
@@ -598,7 +600,7 @@ async def _drive_waves(
                         "Managed Anthropic original wave approval changed."
                     )
             adapter.decode_receipt(canonical_bytes(job.receipt), job.intent)
-            capacity_poll = capacity is not None and can_advance
+            capacity_poll = processing_limited and can_advance
             if collect_before_send or capacity_poll:
                 await collect_anthropic_original(
                     owner,
@@ -618,7 +620,7 @@ async def _drive_waves(
                         collect_before_send = (
                             _wave_release(repository, seal, job) is None
                         )
-            if capacity is not None:
+            if processing_limited:
                 with owner.repository(read_only=True) as repository:
                     status = latest(
                         repository,
@@ -781,10 +783,11 @@ async def _drive_waves(
         # concurrently. Do not register a successor once this pass is full.
         result = prior.receipt if prior is not None else None
         for job in jobs[ordinal:]:
-            if capacity is not None and (
-                outstanding_requests + job.shard.member_count > capacity.amount
-                or partition.processing_job_limit is not None
-                and outstanding_jobs >= partition.processing_job_limit
+            if (
+                capacity is not None
+                and outstanding_requests + job.shard.member_count > capacity.amount
+                or job_limit is not None
+                and outstanding_jobs >= job_limit
             ):
                 break
             minimum = budget.payload_steps(job.shard.input.byte_length) + 5
@@ -806,7 +809,7 @@ async def _drive_waves(
         else:
             if budget.scheduled is not None:
                 budget.scheduled.pending = False
-        if capacity is not None and can_advance:
+        if processing_limited and can_advance:
             for job in accepted:
                 assert job.receipt is not None
                 await collect_anthropic_original(
@@ -820,6 +823,7 @@ async def _drive_waves(
                     collect=True,
                     bind_responses=job.scope.bind_responses
                     or manifest.native_comparative,
+                    reuse_status=True,
                 )
         return result
     finally:

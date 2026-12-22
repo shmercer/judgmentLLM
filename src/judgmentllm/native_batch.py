@@ -1171,7 +1171,8 @@ def _batch_status(
                         anthropic_capacity = AnthropicStudyCapacityV1(
                             max_requests=partition.max_requests,
                             max_input_bytes=partition.max_input_bytes,
-                            max_in_flight_jobs=partition.original_job_limit,
+                            max_in_flight_jobs=partition.processing_job_limit
+                            or partition.original_job_limit,
                             result_record_bytes=ORDINARY_RESULT_RECORD_BYTES,
                             max_result_source_bytes=partition.max_result_source_bytes,
                             original_job_count=manifest.batch_shard_count,

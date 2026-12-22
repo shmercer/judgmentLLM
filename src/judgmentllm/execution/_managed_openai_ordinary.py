@@ -14,6 +14,7 @@ from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     BatchSubmitLimitsV1,
+    OpenAIBatchStatusV1,
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution._managed_openai_operations import (
@@ -411,6 +412,8 @@ async def collect_original(
     shard: OpenAIBatchShardV1,
     approval: ManagedBatchApprovalV1,
     intents: list[BatchOperationIntentV1] | tuple[BatchOperationIntentV1, ...],
+    *,
+    prefetched: OpenAIBatchStatusV1 | None = None,
 ) -> BatchOperationReceiptV1 | None:
     accepted_upload = None
     for intent in intents:
@@ -437,7 +440,7 @@ async def collect_original(
                 if action == "wait" and budget.scheduled is None
                 else 1
             )
-            status = await poll_accepted_openai_job(
+            status = prefetched or await poll_accepted_openai_job(
                 owner, adapter, budget, intent, result
             )
             for _ in range(1, polls):

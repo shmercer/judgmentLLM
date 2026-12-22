@@ -14,7 +14,9 @@ from judgmentllm.batch_models import (
     BatchOperationReceiptV1,
     BatchProviderPressureV1,
     OpenAIBatchStatusV1,
+    OpenAIOrdinaryPartitionV1,
 )
+from judgmentllm.config import BatchProcessingCapacity
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.gemini_batch_models import GeminiStudyBatchJobV1
 from judgmentllm.lifecycle_models import LifecycleError
@@ -23,7 +25,6 @@ from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.native_batch import fact, latest
 
 if TYPE_CHECKING:
-    from judgmentllm.config import BatchProcessingCapacity
     from judgmentllm.persistence.authority_repository import AuthorityRepository
 
 
@@ -42,6 +43,23 @@ _STATUS = {
 
 class ProcessingCapacityBusy(Exception):
     """A local capacity check deferred this create before provider contact."""
+
+
+class ProviderProcessingPressure(Exception):
+    """The original remote operation returned checked capacity pressure."""
+
+
+def openai_processing_capacity(
+    configured: BatchProcessingCapacity | None, partition: OpenAIOrdinaryPartitionV1
+) -> BatchProcessingCapacity | None:
+    if (
+        configured is None
+        and partition.original_admission is not None
+        and partition.queue_source == "caller"
+        and partition.queue_budget
+    ):
+        return BatchProcessingCapacity(basis="total", amount=partition.queue_budget)
+    return configured
 
 
 class BatchProcessingReservationV1(EvidenceModel):
@@ -234,11 +252,25 @@ def require_processing_room(
             raise ProcessingCapacityBusy
     if capacity is not None or job_limit is not None or provider == "gemini":
         queued = own_jobs = project_jobs = 0
-        for sibling, entity in repository.connection.execute(
-            "SELECT DISTINCT run_id,entity_id FROM batch_facts "
-            "WHERE kind='cursor' AND entity_id LIKE 'batch-processing:%' "
-            "AND json_extract(record_json,'$.scope_sha256')=?",
-            (scope,),
+        baseline = 0
+        if capacity is not None and capacity.basis == "available":
+            opened = repository.connection.execute(
+                "SELECT event_seq FROM events WHERE run_id=? "
+                "AND entity_kind='run' AND kind='created' ORDER BY event_seq LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if opened is None:
+                raise IntegrityError(
+                    "Batch availability lacks an original preparation baseline"
+                )
+            baseline = opened[0]
+        for sibling, entity, admitted in repository.connection.execute(
+            "SELECT DISTINCT f.run_id,f.entity_id,e.event_seq FROM batch_facts f "
+            "LEFT JOIN events e ON e.run_id=f.run_id AND f.entity_id=?||e.entity_id "
+            "AND e.entity_kind='submission' AND e.kind='transition' AND e.new_state='submitting' "
+            "WHERE f.kind='cursor' AND f.entity_id LIKE ? "
+            "AND json_extract(f.record_json,'$.scope_sha256')=?",
+            (PROCESSING, PROCESSING + "%", scope),
         ):
             reservation = latest(
                 repository,
@@ -248,10 +280,15 @@ def require_processing_room(
                 BatchProcessingReservationV1,
                 require_retained=True,
             )
-            if reservation is None or (
-                reservation.scope_sha256,
-                PROCESSING + reservation.intent_id,
-            ) != (scope, entity):
+            if (
+                admitted is None
+                or reservation is None
+                or (
+                    reservation.scope_sha256,
+                    PROCESSING + reservation.intent_id,
+                )
+                != (scope, entity)
+            ):
                 raise IntegrityError(
                     "Batch processing reservation differs from its intent"
                 )
@@ -286,7 +323,7 @@ def require_processing_room(
             project_jobs += 1
             if (
                 capacity is not None
-                and (sibling == run_id or capacity.basis == "total")
+                and (sibling == run_id or admitted > baseline)
                 and (provider == "anthropic" or reservation.model == model)
             ):
                 queued += demand_remaining

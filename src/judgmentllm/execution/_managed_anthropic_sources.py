@@ -151,6 +151,7 @@ async def collect_anthropic_original(
     *,
     collect: bool,
     bind_responses: bool,
+    reuse_status: bool = False,
 ) -> None:
     run_id, job_id, seal = owner.run_id, receipt.instance_id, prepared.manifest_sha256
     job = AcceptedJob(
@@ -175,8 +176,20 @@ async def collect_anthropic_original(
         )
         if cursor is not None and cursor.exhausted:
             return
-
-    status = await budget.call(partial(adapter.retrieve, job))
+        status = (
+            latest(
+                repository,
+                run_id,
+                "status",
+                job_id,
+                AnthropicBatchStatusV1,
+                require_retained=True,
+            )
+            if reuse_status
+            else None
+        )
+    if status is None:
+        status = await budget.call(partial(adapter.retrieve, job))
     with owner.repository() as repository:
         previous = latest(
             repository,
@@ -201,11 +214,10 @@ async def collect_anthropic_original(
                 raise IntegrityError(
                     "Managed Anthropic Batch changed its terminal status."
                 )
-        if status.archived_at is not None:
-            return
         if (
             ready is None
             and status.provider_state == "ended"
+            and status.archived_at is None
             and status.results_url is not None
         ):
             ready = AnthropicBatchReadyV1(
@@ -250,7 +262,12 @@ async def collect_anthropic_original(
             owner.owner.token,
             project,
         )
-    if not collect or ready is None or status.results_url is None:
+    if (
+        not collect
+        or ready is None
+        or status.results_url is None
+        or status.archived_at is not None
+    ):
         return
 
     initial = BatchCursorV1(

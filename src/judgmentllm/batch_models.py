@@ -925,6 +925,14 @@ class AnthropicOrdinaryPartitionV1(EvidenceModel):
         default=None, gt=0, exclude_if=lambda value: value is None
     )
 
+    def with_provider_capacity(self, job_limit: int | None) -> Self:
+        return self.model_copy(
+            update={
+                "original_admission": "provider_capacity",
+                "processing_job_limit": job_limit,
+            }
+        )
+
     @property
     def original_job_limit(self) -> int | None:
         if self.original_admission == "provider_capacity":

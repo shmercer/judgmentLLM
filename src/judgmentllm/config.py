@@ -128,7 +128,7 @@ class BatchProcessingCapacity(StrictModel):
     """Caller-supplied queue space in physical requests or model input tokens."""
 
     basis: Literal["total", "available"]
-    amount: int = Field(gt=0, le=2**53 - 1)
+    amount: int = Field(gt=0, le=2**63 - 1)
 
 
 class ExecutionSpec(StrictModel):

@@ -12,7 +12,11 @@ import pytest
 from test_managed_decisions_cut import private_directory as private_directory
 
 from judgmentllm.batch_job_plan import BatchJobSizeV1
-from judgmentllm.batch_models import AnthropicBatchContextV1, BatchControlOptionsV1
+from judgmentllm.batch_models import (
+    AnthropicBatchContextV1,
+    AnthropicOrdinaryPartitionV1,
+    BatchControlOptionsV1,
+)
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution.native_batch import CollectWaitPass, Fault, InvocationBudget
 from judgmentllm.lifecycle_models import LifecycleError
@@ -33,6 +37,12 @@ from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
 from scripts.anthropic_batch_fixture import Service, installed, write_case
 
 
+def _serial_wave_seal(
+    partition: AnthropicOrdinaryPartitionV1, job_limit: int | None
+) -> AnthropicOrdinaryPartitionV1:
+    return partition.model_copy(update={"max_in_flight_jobs": job_limit or 1})
+
+
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
 @pytest.mark.parametrize(
     "first_to_finish,lose_second",
@@ -46,6 +56,9 @@ def test_managed_messages_batch_fills_two_sealed_slots(
     first_to_finish: int,
     lose_second: bool,
 ) -> None:
+    monkeypatch.setattr(
+        AnthropicOrdinaryPartitionV1, "with_provider_capacity", _serial_wave_seal
+    )
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
     config = write_case(
@@ -217,12 +230,17 @@ def test_managed_messages_batch_fills_two_sealed_slots(
 
 
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
-@pytest.mark.parametrize("allowance", [None, 2], ids=["uncapped", "two-requests"])
+@pytest.mark.parametrize(
+    "allowance,slots",
+    [(None, None), (2, None), (None, 2)],
+    ids=["uncapped", "two-requests", "two-jobs"],
+)
 def test_managed_messages_submit_uses_provider_capacity_by_default(
     private_directory: Path,
     monkeypatch: pytest.MonkeyPatch,
     comparative: bool,
     allowance: int | None,
+    slots: int | None,
 ) -> None:
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
@@ -252,13 +270,15 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
             "basis": "available",
             "amount": allowance,
         }
+    if slots is not None:
+        data["execution"]["concurrency"] = slots
     data["prompt"].update(
         structured_output="native",
         native_mechanism="anthropic.messages.output_config.format",
     )
     config.write_text(json.dumps(data), encoding="utf-8")
     spec = load_run_spec(config)
-    assert "concurrency" not in spec.execution.model_fields_set
+    assert ("concurrency" in spec.execution.model_fields_set) == (slots is not None)
     prepared = prepare_batch(
         spec,
         store=catalog.root,
@@ -266,7 +286,7 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
         job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
     )
     assert prepared.anthropic_capacity is not None
-    assert prepared.anthropic_capacity.max_in_flight_jobs is None
+    assert prepared.anthropic_capacity.max_in_flight_jobs == slots
     assert prepared.original_jobs is not None
     count = 3 if comparative else 4
     assert [job.state for job in prepared.original_jobs] == ["ready"] * count
@@ -276,20 +296,48 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
     ledger.set("status", "in_progress")
     original = AnthropicBatchAdapter.__init__
 
+    async def forward(request: httpx2.Request) -> httpx2.Response:
+        response = await ledger.request(request)
+        if (
+            slots is not None
+            and request.method == "GET"
+            and request.url.path.endswith(("/msgbatch_1", "/msgbatch_2"))
+        ):
+            status = response.json()
+            if status["processing_status"] == "ended":
+                status["archived_at"] = "2026-11-03T01:00:00Z"
+                status["results_url"] = None
+                headers = dict(response.headers)
+                headers.pop("content-length", None)
+                return httpx2.Response(200, json=status, headers=headers)
+        return response
+
     def initialize(
         self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
     ) -> None:
-        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        kwargs["fixture_transport"] = httpx2.MockTransport(forward)
         original(self, context, **kwargs)
 
     monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
     with installed(ledger, admit_legacy=False):
+        if allowance is not None:
+            prepare_batch(
+                spec,
+                store=catalog.root,
+                run_id="available-peer",
+                job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
+            )
         submitted = submit_batch("default", store=catalog.root)
-        expected = allowance or count
+        expected = allowance or slots or count
         assert submitted.batch.accepted_jobs == expected
         assert ledger.events() == [("POST", "/v1/messages/batches")] * expected
         if allowance is not None:
+            sibling = submit_batch("available-peer", store=catalog.root)
+            assert (
+                sibling.batch.accepted_jobs == sibling.batch.unresolved_operations == 0
+            )
+            assert ledger.events() == [("POST", "/v1/messages/batches")] * expected
             peer = private_directory / "peer.json"
             data["execution"]["batch_capacity"]["basis"] = "total"
             peer.write_text(json.dumps(data), encoding="utf-8")
@@ -318,6 +366,16 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
                 wait_seconds=10,
                 advance_waves=True,
             )
+        elif slots is not None:
+            ledger.set("status_by_job", {"1": "ended", "2": "ended"})
+            collect_batch(
+                "default",
+                store=catalog.root,
+                wait=True,
+                wait_seconds=6,
+                advance_waves=True,
+            )
+            assert not any(path.endswith("/results") for _, path in ledger.events())
         with authority_repository(catalog.root, read_only=True) as repo:
             assert [
                 row[0]
@@ -406,6 +464,9 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
     lose_create: bool,
     expire: int,
 ) -> None:
+    monkeypatch.setattr(
+        AnthropicOrdinaryPartitionV1, "with_provider_capacity", _serial_wave_seal
+    )
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
     root = private_directory / "inputs"

@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypedDict
 
+import httpx2
 import pytest
 from test_managed_decisions_cut import private_directory as private_directory
 
@@ -186,6 +187,55 @@ def test_gemini_file_space_does_not_release_when_processing_finishes(
         monkeypatch.setattr(_batch_processing, "datetime", Later)
         assert submit_batch("001", **kwargs).batch.accepted_jobs == 3
         assert service.calls(2).count("start") == service.calls(2).count("create") == 1
+
+
+def test_managed_gemini_reports_pressure_without_recreating_the_original(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    service.override = lambda stage, _body: (
+        httpx2.Response(
+            429, json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
+        )
+        if stage == "create"
+        else None
+    )
+    with installed(service, developer_wire=True, configured=True):
+        partial = submit_batch("001", **kwargs)
+        assert partial.outcome == "partial" and partial.batch.unresolved_operations == 1
+        (pressure,) = partial.provider_pressure
+        assert pressure.http_status == 429 and pressure.operation == "create"
+        assert partial.batch.accepted_jobs == 0
+        calls = service.calls()
+        service.override = None
+        for control in (submit_batch, resume_batch, collect_batch):
+            assert control("001", **kwargs).provider_pressure == (pressure,)
+        assert service.calls() == calls
+
+
+def test_managed_gemini_can_collect_after_temporary_accepted_job_poll_failure(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    with installed(service, developer_wire=True, configured=True):
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 3
+        service.override = lambda stage, _body: (
+            httpx2.Response(
+                429, json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
+            )
+            if stage == "job"
+            else None
+        )
+        interrupted = resume_batch("001", **kwargs)
+        assert interrupted.outcome == "partial" and interrupted.batch.accepted_jobs == 3
+        service.override = None
+        service.set("hold_job", False, 1)
+        assert resume_batch("001", **kwargs).run_status == "completed"
+        assert service.calls().count("create") == 3
 
 
 @pytest.mark.parametrize("comparative", [False, True])

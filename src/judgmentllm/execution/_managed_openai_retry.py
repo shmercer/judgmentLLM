@@ -361,7 +361,10 @@ async def drive_managed_openai_retry(
             and partition.original_admission is not None
         ):
             from judgmentllm.batch_models import padded_input_tokens
-            from judgmentllm.execution._batch_processing import reserve_processing
+            from judgmentllm.execution._batch_processing import (
+                openai_processing_capacity,
+                reserve_processing,
+            )
 
             key = adapter._key  # pyright: ignore[reportPrivateUsage]
             if key is None:
@@ -380,7 +383,9 @@ async def drive_managed_openai_retry(
                         repository, run, job.shard.shard_id
                     )
                 ),
-                capacity=manifest.execution.batch_capacity,
+                capacity=openai_processing_capacity(
+                    manifest.execution.batch_capacity, partition
+                ),
                 job_limit=None,
             )
 

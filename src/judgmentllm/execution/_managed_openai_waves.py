@@ -22,6 +22,7 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.execution._batch_processing import (
     ProcessingCapacityBusy,
+    openai_processing_capacity,
     require_processing_room,
     reserve_processing,
 )
@@ -140,6 +141,7 @@ async def run_managed_openai_waves(
     adapter.reconcile_uploads = False
     partition = manifest.ordinary_partition
     assert partition is not None
+    capacity = openai_processing_capacity(manifest.execution.batch_capacity, partition)
 
     async def submit(
         candidate: OriginalJob, release: ReleasedJob | None
@@ -157,7 +159,7 @@ async def run_managed_openai_waves(
             release,
             introduced=introduced,
             processing_key=key if partition.original_admission is not None else None,
-            capacity=manifest.execution.batch_capacity,
+            capacity=capacity,
             fault=fault,
         )
         introduced = False
@@ -165,7 +167,6 @@ async def run_managed_openai_waves(
 
     if partition.original_admission == "provider_capacity":
         adapter.publish_diagnostic = partial(record_openai_pressure, owner)
-        capacity = manifest.execution.batch_capacity
         return await _drive_provider_capacity(
             action,
             owner,
@@ -277,6 +278,7 @@ async def _drive_provider_capacity(
         )
     accepted = accepted_jobs[-1].create if accepted_jobs else None
     reserved = 0
+    prefetched: dict[str, OpenAIBatchStatusV1] = {}
     if sends and queue_budget is not None and pending:
         for job in accepted_jobs:
             if action != "submit":
@@ -306,6 +308,8 @@ async def _drive_provider_capacity(
                 raise IntegrityError(
                     "OpenAI processing status differs from its original job"
                 )
+            if status is not None and action != "submit":
+                prefetched[job.shard.shard_id] = status
             if status is None or status.state == "running":
                 reserved += job.estimated_input_tokens
     if sends:
@@ -346,6 +350,7 @@ async def _drive_provider_capacity(
                 job.shard,
                 approval,
                 job.intents,
+                prefetched=prefetched.get(job.shard.shard_id),
             )
             if receipt is not None:
                 originals.append((job.shard, receipt))

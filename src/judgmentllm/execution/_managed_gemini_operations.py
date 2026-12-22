@@ -11,6 +11,9 @@ from tempfile import TemporaryFile
 from typing import Literal
 
 from judgmentllm._gemini_batch_wire import (
+    BatchWireCleanupError,
+    BatchWireError,
+    BatchWirePending,
     acknowledged_resource,
     checked_file,
     checked_job,
@@ -18,6 +21,7 @@ from judgmentllm._gemini_batch_wire import (
 from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchProviderPressureV1,
     BatchShardV1,
     GeminiStudyExecutionShardV1,
     operation_receipt_model,
@@ -25,6 +29,8 @@ from judgmentllm.batch_models import (
 
 # pyright: reportPrivateUsage=false
 from judgmentllm.execution._batch_processing import (
+    PRESSURE,
+    ProviderProcessingPressure,
     require_processing_room,
     reserve_gemini_upload,
     reserve_processing,
@@ -674,14 +680,39 @@ class ManagedGeminiOperations:
             if self.fault is not None:
                 self.fault("after_gemini_managed_receipt", intent.instance_id)
 
-        if isinstance(payload, BatchUpload):
-            await self.transport.upload(
-                intent, payload, guard=guard, acknowledge=acknowledge
-            )
-        else:
-            await self.transport.create(
-                intent, self.model, payload.file, guard=guard, acknowledge=acknowledge
-            )
+        try:
+            if isinstance(payload, BatchUpload):
+                await self.transport.upload(
+                    intent, payload, guard=guard, acknowledge=acknowledge
+                )
+            else:
+                await self.transport.create(
+                    intent,
+                    self.model,
+                    payload.file,
+                    guard=guard,
+                    acknowledge=acknowledge,
+                )
+        except BatchWireCleanupError:
+            raise
+        except (BatchWireError, BatchWirePending):
+            with self.owner.repository(read_only=True) as repository:
+                pressure = latest(
+                    repository,
+                    run_id,
+                    "cursor",
+                    PRESSURE + intent.instance_id,
+                    BatchProviderPressureV1,
+                    require_retained=True,
+                )
+            if (
+                committed is None
+                and pressure is not None
+                and (pressure.operation_id, pressure.operation)
+                == (intent.instance_id, intent.kind)
+            ):
+                raise ProviderProcessingPressure from None
+            raise
         if committed is None:
             raise IntegrityError(
                 "Managed Gemini Batch returned without a checked receipt"

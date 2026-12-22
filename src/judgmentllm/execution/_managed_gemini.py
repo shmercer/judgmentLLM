@@ -17,7 +17,10 @@ from judgmentllm.batch_models import (
     shard_model,
 )
 from judgmentllm.config import RunSpecification, RunSpecV3
-from judgmentllm.execution._batch_processing import ProcessingCapacityBusy
+from judgmentllm.execution._batch_processing import (
+    ProcessingCapacityBusy,
+    ProviderProcessingPressure,
+)
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution._managed_gemini_operations import ManagedGeminiOperations
 from judgmentllm.execution._managed_gemini_results import (
@@ -36,6 +39,7 @@ from judgmentllm.execution.native_batch import (
 from judgmentllm.gemini_batch_models import (
     GeminiBatchCreateReceiptV1,
     GeminiBatchFailureV1,
+    GeminiBatchJobV1,
     GeminiStudyBatchJobV1,
 )
 from judgmentllm.lifecycle_models import LifecycleError
@@ -224,7 +228,9 @@ async def _drive_provider_capacity(
     with owner.repository(read_only=True) as repository:
         shards = tuple(iter_verified_gemini_study_shards(repository, manifest))
         sends = ops.dispatch is not None and not stopped(repository, owner.run_id)
-    existing: list[tuple[BatchShardV1, GeminiBatchCreateReceiptV1]] = []
+    existing: list[
+        tuple[BatchShardV1, GeminiBatchCreateReceiptV1, GeminiBatchJobV1 | None]
+    ] = []
     pending = False
     active_jobs = active_tokens = 0
     for shard in shards:
@@ -238,9 +244,8 @@ async def _drive_provider_capacity(
         if pending and receipt is not None:
             raise LifecycleError("execution", "Gemini original jobs are out of order")
         if receipt is not None:
-            existing.append((shard, receipt))
             with owner.repository(read_only=True) as repository:
-                status = latest(
+                status: GeminiBatchJobV1 | None = latest(
                     repository,
                     owner.run_id,
                     "status",
@@ -248,12 +253,16 @@ async def _drive_provider_capacity(
                     GeminiStudyBatchJobV1,
                     require_retained=True,
                 )
-            if (
+            refreshed = (
                 sends
                 and action != "submit"
                 and (status is None or status.state == "running")
-            ):
+            )
+            if refreshed:
                 status = await poll_gemini_job(ops, receipt)
+            existing.append(
+                (shard, receipt, status if refreshed or action == "collect" else None)
+            )
             if status is None or status.state == "running":
                 active_jobs += 1
                 active_tokens += demand or 0
@@ -280,10 +289,10 @@ async def _drive_provider_capacity(
                 continue
         try:
             receipt = await ops.submit(prepared, shard, uploaded)
-        except ProcessingCapacityBusy:
+        except (ProcessingCapacityBusy, ProviderProcessingPressure):
             pending = True
             continue
-        existing.append((shard, receipt))
+        existing.append((shard, receipt, None))
         active_jobs += 1
         active_tokens += demand or 0
         if scheduled is not None:
@@ -291,7 +300,7 @@ async def _drive_provider_capacity(
 
     failed = False
     if action != "submit":
-        for shard, receipt in existing:
+        for shard, receipt, status in existing:
             with owner.repository(read_only=True) as repository:
                 if (
                     latest(
@@ -319,7 +328,13 @@ async def _drive_provider_capacity(
                     failed = True
                     continue
             collected = await _collect_job(
-                action, ops, prepared, shard, receipt, repeat_polls=False
+                action,
+                ops,
+                prepared,
+                shard,
+                receipt,
+                repeat_polls=False,
+                prefetched=status,
             )
             pending |= collected == "more"
             failed |= collected == "failed"
@@ -336,9 +351,11 @@ async def _collect_job(
     receipt: GeminiBatchCreateReceiptV1,
     *,
     repeat_polls: bool = True,
+    prefetched: GeminiBatchJobV1 | None = None,
 ) -> Literal["released", "more", "failed", "withheld"]:
     owner, budget, job = ops.owner, ops.budget, receipt.instance_id
-    try:
+    status = prefetched
+    if status is None:
         if action == "collect":
             with owner.repository(read_only=True) as repository:
                 status = latest(
@@ -361,11 +378,12 @@ async def _collect_job(
                         lambda: asyncio.sleep(budget.options.poll_interval_seconds)
                     )
                     status = await poll_gemini_job(ops, receipt)
-        if status.state in ("failed", "cancelled"):
-            settle_gemini_terminal_job(ops, receipt, status)
-            return "failed"
-        if status.state == "running" or action == "poll":
-            return "more"
+    if status.state in ("failed", "cancelled"):
+        settle_gemini_terminal_job(ops, receipt, status)
+        return "failed"
+    if status.state == "running" or action == "poll":
+        return "more"
+    try:
         return await collect_gemini_study_file(ops, prepared, shard, receipt, status)
     except BatchWireCleanupError:
         raise

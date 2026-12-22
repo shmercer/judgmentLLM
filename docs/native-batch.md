@@ -139,9 +139,12 @@ processing status distinct from per-job request and file-size targets.
 Provider-side work outside the records the scheduler can verify also uses
 queue space. A total limit accounts for observed outstanding reservations in
 the same managed store matched to the same configured credential. For
-token-based limits the model also has to match. An available allowance is a
-run's share of the currently free pool. The scheduler checks that run's own
-reservations against the share. Unknown creates retain their reservations.
+token-based limits the model also has to match. Enter the space currently
+free when preparing a run with an available allowance. The scheduler
+deducts that run's active reservations and known overlapping reservations
+created since preparation began. Unknown creates retain their reservations.
+Capacity held by another saved run uses its latest verified status. Refresh
+that original to recognize a completion the backend has yet to observe.
 An optional allowance does not reserve capacity at the provider.
 Omit it for ordinary provider admission. Use an explicitly advancing wait
 to start queued originals and a collect-only pass to read accepted work.
@@ -1936,17 +1939,22 @@ and 2,000 new batches per hour. Input accounting includes the exact UTF-8
 JSONL bytes, newline, escaping, prompt and native schema.
 
 The queue estimate rounds twice the complete row size plus 4,096 up to a
-multiple of 1,024, with a floor of 8,192 input tokens per request. Preparation
-splits sooner if the next member would exceed the estimated queue allowance.
-The Build tier fallback is 20 million model input tokens for
+multiple of 1,024, with a floor of 8,192 input tokens per request. An
+explicit allowance can split the job sooner. Supply a known model allowance
+with `batch_capacity` or use the existing `queue_input_tokens` and
+`queue_utilization_percent` controls to set an estimated share of the
+total model pool. New managed runs without an allowance use provider
+acceptance within their invocation bounds. The estimate does not measure
+provider tokenization or all account activity. Other Batch jobs and
+applicable Background requests can share the pool.
+[OpenAI Batch rate limits](https://developers.openai.com/api/docs/guides/batch#rate-limits)
+
+Historical serial seals can retain a Build tier assumption of 20 million model input tokens for
 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) and
 3 million for [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
 At 80 percent utilization this fits at most 1,953 and 292 physical requests
-respectively, with fewer for larger requests. Set the known model queue
-allowance and 1–100 percent utilization when appropriate. This estimate does
-not measure actual provider tokenization or account headroom. Other Batch
-and applicable Background work can share the pool. Dispatch reserves one
-job per saved run and requires no account discovery. [OpenAI Batch rate limits](https://developers.openai.com/api/docs/guides/batch#rate-limits)
+respectively, with fewer for larger requests. Those seals still require
+their predecessor release evidence.
 
 New seals page original job metadata and report the boundary that started a
 new job. Upload verifies the retained physical row commitments and the exact
