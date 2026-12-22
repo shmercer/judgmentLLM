@@ -388,6 +388,18 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
             assert ledger.events() == activity
             return
         if allowance is not None:
+            assert submitted.original_progress is not None
+            assert submitted.original_progress.previously_capacity_deferred == 1
+            pending_audit = export_batch_provenance("default", store=catalog.root)
+            assert pending_audit.manifest.cut.result_high_water_mark == 0
+            assert (
+                export_batch_provenance(
+                    "default",
+                    store=catalog.root,
+                    bundle_id=pending_audit.manifest.bundle_id,
+                ).manifest
+                == pending_audit.manifest
+            )
             sibling = submit_batch("available-peer", store=catalog.root)
             assert (
                 sibling.batch.accepted_jobs == sibling.batch.unresolved_operations == 0

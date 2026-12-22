@@ -1657,9 +1657,11 @@ def _render_audit(
         def controls() -> Iterator[EvidenceModel]:
             from judgmentllm.batch_models import BatchProviderPressureV1
             from judgmentllm.execution._batch_processing import (
+                DEFERRAL,
                 FILE_SPACE,
                 PRESSURE,
                 PROCESSING,
+                BatchCapacityDeferralV1,
                 BatchProcessingReservationV1,
                 GeminiUploadReservationV1,
             )
@@ -1705,6 +1707,8 @@ def _render_audit(
                 )
                 if kind == "cursor" and entity.startswith(PROCESSING):
                     private = BatchProcessingReservationV1
+                if kind == "cursor" and entity.startswith(DEFERRAL):
+                    private = BatchCapacityDeferralV1
                 if kind == "cursor" and entity.startswith(PRESSURE):
                     private = BatchProviderPressureV1
                 if kind == "cursor" and entity.startswith(FILE_SPACE):
@@ -1776,6 +1780,13 @@ def _render_audit(
                     or bytes_digest(canonical_bytes(record)) != digest
                 ):
                     raise IntegrityError("batch control evidence encoding conflicts")
+                if (
+                    isinstance(record, BatchCapacityDeferralV1)
+                    and entity != DEFERRAL + record.shard_id
+                ):
+                    raise IntegrityError(
+                        "Batch capacity deferral differs from its prepared job"
+                    )
                 evidence_store.verify(repository.get_artifact(run_id, digest))
                 if private is not None:
                     continue
