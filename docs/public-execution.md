@@ -51,6 +51,9 @@ keeps the original documented capability digest so the same run can reopen. Olde
 historical preparation identities, retain their original checks. Experimental
 cache qualification and Gemini selected-member retry retain their separate gates.
 
+The first Pop!_OS ordinary native cases passed independent evidence review
+through both installed public R packages. [Accepted case scope and receipts](study-handoff/package-g-pop-native-evidence.md)
+
 ## Prepared Decisions
 
 The first [#113 slice](https://github.com/shmercer/judgmentllm/issues/113)
