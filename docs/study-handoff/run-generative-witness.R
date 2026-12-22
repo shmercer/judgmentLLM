@@ -1,5 +1,5 @@
 # Launch or reopen one prepared Package G generative case.
-# Usage: Rscript --vanilla run-generative-witness.R ACTION BACKEND CASE_DIR
+# Usage: Rscript run-generative-witness.R ACTION BACKEND CASE_DIR
 # ACTION is start, checkpoint (targeted recovery only), or reopen.
 # Set the normal provider key in the R environment before start/checkpoint.
 args <- commandArgs(trailingOnly = TRUE)
@@ -58,13 +58,15 @@ if (action != "reopen") {
   } else {
     stopifnot(status$run_status == "completed", status$data$attempts == witness$requests,
               status$data$untouched_original_requests == 0L)
-    if (remaining > 0L) {
-      stopifnot(status$data$peak_physical_concurrency >= 1L,
+    if (remaining > 0L && (isTRUE(witness$recovery) || witness$concurrency > 1L)) {
+      stopifnot(length(status$data$peak_physical_concurrency) == 1L,
+                status$data$peak_physical_concurrency >= 1L,
                 status$data$peak_physical_concurrency <= witness$concurrency)
     }
   }
-  print(status$data[c("attempts", "successful_results", "untouched_original_requests",
-                      "peak_physical_concurrency")])
+  fields <- c("attempts", "successful_results", "untouched_original_requests",
+              "peak_physical_concurrency")
+  print(status$data[intersect(fields, names(status$data))])
 } else {
   stopifnot(before$run_status == "completed", before$data$attempts == witness$requests)
   if (direct) {

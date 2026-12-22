@@ -548,6 +548,7 @@ def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
         assert "A second invented response." in json.loads(second)["body"]
 
 
+@pytest.mark.parametrize("native", (False, True), ids=("text", "native"))
 @pytest.mark.parametrize(
     "provider,endpoint,model,key_name,wire_path",
     [
@@ -576,11 +577,30 @@ def test_installed_v3_grouped_bulk_live_parity(
     model: str,
     key_name: str,
     wire_path: str,
+    native: bool,
 ) -> None:
     source = specification(tmp_path / "inputs", explanations=False)
     config = json.loads(source.read_text(encoding="utf-8"))
     config.update(schema_version=3, provider=provider, endpoint=endpoint, model=model)
-    config["prompt"]["structured_output"] = "text"
+    if native:
+        model, mechanism = {
+            "openai": ("gpt-6-luna", "openai.responses.text.format"),
+            "anthropic": (
+                "claude-haiku-5-5",
+                "anthropic.messages.output_config.format",
+            ),
+            "gemini": (
+                "gemini-3.5-flash-lite",
+                "gemini.generate_content.response_json_schema",
+            ),
+        }[provider]
+        if provider == "gemini":
+            wire_path = f"/v1beta/models/{model}:generateContent"
+        config["model"] = model
+        config["execution"]["cache_policy"] = "off"
+        config["prompt"].update(structured_output="native", native_mechanism=mechanism)
+    else:
+        config["prompt"]["structured_output"] = "text"
     config["rubric"]["traits"][1]["levels"][0]["numeric_value"] = 3
     task_ids: list[list[str]] = []
     bodies: list[str] = []
@@ -675,19 +695,27 @@ def test_installed_v3_grouped_bulk_live_parity(
         (forward,) = (root / "wire.jsonl").read_text(encoding="utf-8").splitlines()
         wire = json.loads(forward)
         assert wire["path"] == wire_path
-        assert (
-            wire["body"].count("## Rubric")
-            == wire["body"].count("## Output Format")
-            == 1
-        )
+        assert wire["body"].count("## Rubric") == 1
+        if native:
+            body = json.loads(wire["body"])
+            schema = (
+                body["text"]["format"]["schema"]
+                if provider == "openai"
+                else body["output_config"]["format"]["schema"]
+                if provider == "anthropic"
+                else body["generationConfig"]["responseJsonSchema"]
+            )
+            assert len(schema["properties"]["scores"]["items"]["anyOf"]) == 2
+        else:
+            assert wire["body"].count("## Output Format") == 1
         bodies.append(wire["body"])
     assert bodies[0] == bodies[1]
     assert task_ids[0] == task_ids[1]
 
-    if provider == "openai":
+    if provider == "openai" and not native:
         root = tmp_path / "unsupported-native"
         root.mkdir()
-        config["execution"]["mode"] = "live"
+        config["execution"].update(mode="live", grouping="independent")
         config["prompt"].update(
             structured_output="native", native_mechanism="openai.responses.text.format"
         )

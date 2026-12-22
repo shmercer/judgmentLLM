@@ -1,9 +1,9 @@
 # Stage the bounded synthetic generative cases using the installed public APIs.
-# Usage: Rscript --vanilla prepare-generative-witnesses.R PLATFORM ROOT BACKEND STUDY
+# Usage: Rscript --vanilla prepare-generative-witnesses.R PLATFORM ROOT BACKEND STUDY [CASE ...]
 # ROOT is a new directory on the selected local V3 store volume.
 # STUDY is the reviewed examples/study-native directory.
 args <- commandArgs(trailingOnly = TRUE)
-stopifnot(length(args) == 4L, args[[1L]] %in% c("pop-os", "intel-macos", "windows"))
+stopifnot(length(args) >= 4L, args[[1L]] %in% c("pop-os", "intel-macos", "windows"))
 platform <- args[[1L]]
 stopifnot(identical(unname(Sys.info()[["sysname"]]),
                     c("pop-os" = "Linux", "intel-macos" = "Darwin", windows = "Windows")[[platform]]))
@@ -111,18 +111,29 @@ record <- function(...) {
     conditionMessage(e)
   })
 }
+requested <- args[-seq_len(4L)]
+recovery_route <- c("pop-os" = "openai", "intel-macos" = "anthropic", "windows" = "gemini")[[platform]]
+recovery_task <- if (platform == "intel-macos") "comparative" else "direct"
+recovery_name <- paste(recovery_route, "bulk_live", recovery_task, "recovery", sep = "-")
+regular_names <- as.vector(outer(
+  names(routes), c("live-direct", "live-comparative", "bulk_live-direct", "bulk_live-comparative"),
+  paste, sep = "-"
+))
+stopifnot(!anyDuplicated(requested), all(requested %in% c(regular_names, recovery_name)))
+selected <- function(name) !length(requested) || name %in% requested
 failures <- list()
 for (provider in names(routes)) {
   for (mode in c("live", "bulk_live")) {
     for (task in c("direct", "comparative")) {
       count <- if (mode == "live") 1L else if (task == "direct") 2L else 3L
       name <- paste(provider, mode, task, sep = "-")
+      if (!selected(name)) next
       failures[[name]] <- record(provider, mode, task, count, if (mode == "live") 1L else 2L)
     }
   }
 }
-recovery_route <- c("pop-os" = "openai", "intel-macos" = "anthropic", "windows" = "gemini")[[platform]]
-recovery_task <- if (platform == "intel-macos") "comparative" else "direct"
-failures[["recovery"]] <- record(recovery_route, "bulk_live", recovery_task, 3L, 1L, TRUE)
+if (selected(recovery_name)) {
+  failures[[recovery_name]] <- record(recovery_route, "bulk_live", recovery_task, 3L, 1L, TRUE)
+}
 jsonlite::write_json(failures, file.path(root, "preparation-findings.json"), auto_unbox = TRUE)
 if (length(failures)) quit(status = 1L)
