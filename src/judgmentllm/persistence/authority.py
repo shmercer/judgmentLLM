@@ -642,13 +642,18 @@ class ManagedSession:
         return True
 
     def record_reserved_batch_members(
-        self, entries: Sequence[tuple[ReservedEvidence, Callable[[], None]]]
+        self,
+        entries: Sequence[tuple[ReservedEvidence, Callable[[], None]]],
+        *,
+        deadline: float | None = None,
     ) -> tuple[int, IntegrityError | ReservedCapacityExhausted | None]:
         """Admit a checked prefix within one durable reserved transaction."""
         committed = 0
         failure = None
         with self._transaction(reserved=True) as connection:
             for evidence, record in entries:
+                if committed and deadline is not None and monotonic() >= deadline:
+                    break
                 connection.execute("SAVEPOINT batch_member")
                 try:
                     if not evidence.already_recorded(connection):

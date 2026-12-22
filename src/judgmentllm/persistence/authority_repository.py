@@ -184,6 +184,8 @@ class AuthorityRepository(Repository):
         self,
         entries: Sequence[tuple[ReservedEvidence, Callable[[], None]]],
         owner_token: str,
+        *,
+        deadline: float | None = None,
     ) -> tuple[int, IntegrityError | ReservedCapacityExhausted | None]:
         """Commit ordered member facts for a single accepted physical Batch job."""
         if not entries or self._depth or self.connection.in_transaction:
@@ -209,7 +211,8 @@ class AuthorityRepository(Repository):
         self._depth = 1
         try:
             return self._session.record_reserved_batch_members(
-                [(evidence, checked(record)) for evidence, record in entries]
+                [(evidence, checked(record)) for evidence, record in entries],
+                deadline=deadline,
             )
         finally:
             self._depth = 0

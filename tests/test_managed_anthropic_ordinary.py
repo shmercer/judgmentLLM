@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +68,7 @@ def test_managed_messages_rejects_reused_response_id(
     config.write_text(json.dumps(spec), encoding="utf-8")
     ledger = Service(root / "service.sqlite")
     original = AnthropicBatchAdapter.__init__
+    original_content = AnthropicBatchAdapter.content
 
     def initialize(
         self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
@@ -73,7 +76,17 @@ def test_managed_messages_rejects_reused_response_id(
         kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
         original(self, context, **kwargs)
 
+    async def checked_content(
+        self: AnthropicBatchAdapter, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[bytes]:
+        async with aclosing(original_content(self, *args, **kwargs)) as stream:
+            async for chunk in stream:
+                with authority_repository(catalog, read_only=True) as reader:
+                    assert reader.get_run("ordinary").run_id == "ordinary"
+                yield chunk
+
     monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setattr(AnthropicBatchAdapter, "content", checked_content)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
     with installed(ledger, admit_legacy=False):
         prepare_batch(config, store=catalog.root, run_id="ordinary")

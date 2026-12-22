@@ -575,10 +575,18 @@ def test_grouped_reserved_members_preserve_only_the_checked_prefix(
                     "WHERE stage_id IN ('first','second','third') ORDER BY stage_id"
                 )
             ] == ["first"]
+            assert repository.record_reserved_batch_members(
+                [
+                    (evidence("second"), lambda: stage("second")),
+                    (evidence("third"), unexpected),
+                ],
+                executor.owner.token,
+                deadline=0,
+            ) == (1, None)
             count, failure = repository.record_reserved_batch_members(
                 [
                     (evidence("first"), unexpected),
-                    (evidence("second"), lambda: stage("second")),
+                    (evidence("second"), unexpected),
                     (evidence("third"), lambda: stage("third")),
                 ],
                 executor.owner.token,

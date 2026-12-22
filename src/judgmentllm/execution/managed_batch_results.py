@@ -173,18 +173,26 @@ class BatchResultScope:
             return
         entries, self._pending = self._pending, []
         self._pending_bytes = 0
-        self.executor.require_live()
-        repository = self.repository
-        count, failure = repository.record_reserved_batch_members(
-            [
-                (evidence, lambda record=record: record(repository))
-                for evidence, record in entries
-            ],
-            self.executor.owner.token,
-        )
-        self.budget.result_rows += count
-        if failure is not None:
-            raise failure
+        while entries:
+            self.executor.require_live()
+            repository = self.repository
+            count, failure = repository.record_reserved_batch_members(
+                [
+                    (
+                        evidence,
+                        lambda record=record, repository=repository: record(repository),
+                    )
+                    for evidence, record in entries
+                ],
+                self.executor.owner.token,
+                deadline=self._deadline,
+            )
+            self.budget.result_rows += count
+            if failure is not None:
+                raise failure
+            entries = entries[count:]
+            if entries:
+                self._release()
 
     def close(self) -> None:
         try:
