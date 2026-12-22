@@ -514,7 +514,7 @@ async def _drive_waves(
     run_id, seal = owner.run_id, prepared.manifest_sha256
     partition = manifest.ordinary_partition
     assert partition is not None
-    slots = partition.max_in_flight_jobs
+    slots = partition.original_job_limit
     with owner.repository(read_only=True) as repository:
         account = _account(repository, run_id)
         jobs = _read_jobs(repository, manifest, seal, account, readonly)
@@ -570,7 +570,7 @@ async def _drive_waves(
             and candidate.intent is None
         )
         collect_before_send = action not in ("submit", "retry") and not (
-            can_advance and ordinal < slots
+            can_advance and (slots is None or ordinal < slots)
         )
         accepted = jobs[:ordinal]
         predecessors: tuple[OriginalJob, ...] = ()
@@ -636,91 +636,128 @@ async def _drive_waves(
             not sends
             or candidate is None
             or candidate.intent is not None
-            or (action == "submit" and ordinal != 0)
+            or (action == "submit" and slots is not None and ordinal != 0)
         ):
             return prior.receipt if prior is not None else None
-        seal = prepared.manifest_sha256
-        with (
-            owner.repository() as repository,
-            repository.execution_transaction(run_id, owner.owner.token),
-        ):
-            predecessor = None
-            release = None
-            if ordinal >= slots:
-                predecessor, release = _available_wave_release(
-                    repository, seal, predecessors, candidate.claim
-                )
-                if release is None:
-                    return prior.receipt if prior is not None else None
-            if (
-                stopped(repository, run_id)
-                or _direct_store_identity(repository) != store
+
+        async def submit_next(
+            candidate: OriginalJob, introduced: bool
+        ) -> BatchOperationReceiptV1 | None:
+            with (
+                owner.repository() as repository,
+                repository.execution_transaction(run_id, owner.owner.token),
             ):
-                raise IntegrityError(
-                    "Managed Anthropic wave lost its original authority."
-                )
-            if introduced:
-                if _account(repository, run_id) is not None:
-                    raise IntegrityError(
-                        "Managed Anthropic wave already has an original account."
+                predecessor = None
+                release = None
+                if slots is not None and candidate.shard.ordinal >= slots:
+                    predecessor, release = _available_wave_release(
+                        repository, seal, predecessors, candidate.claim
                     )
-                fact(repository, run_id, owner.owner.token, "cursor", _ACCOUNT, account)
-                register_batch_approval(repository, approval)
-            elif _account(repository, run_id) != account:
-                raise IntegrityError("Managed Anthropic wave account changed.")
-            claim = OriginalWaveClaim(
-                source_manifest_sha256=seal,
-                shard_id=candidate.shard.shard_id,
-                account_sha256=bytes_digest(canonical_bytes(account)),
-                requests=candidate.shard.member_count,
-                previous_release=release,
+                    if release is None:
+                        return prior.receipt if prior is not None else None
+                if (
+                    stopped(repository, run_id)
+                    or _direct_store_identity(repository) != store
+                ):
+                    raise IntegrityError(
+                        "Managed Anthropic wave lost its original authority."
+                    )
+                if introduced:
+                    if _account(repository, run_id) is not None:
+                        raise IntegrityError(
+                            "Managed Anthropic wave already has an original account."
+                        )
+                    fact(
+                        repository,
+                        run_id,
+                        owner.owner.token,
+                        "cursor",
+                        _ACCOUNT,
+                        account,
+                    )
+                    register_batch_approval(repository, approval)
+                elif _account(repository, run_id) != account:
+                    raise IntegrityError("Managed Anthropic wave account changed.")
+                claim = OriginalWaveClaim(
+                    source_manifest_sha256=seal,
+                    shard_id=candidate.shard.shard_id,
+                    account_sha256=bytes_digest(canonical_bytes(account)),
+                    requests=candidate.shard.member_count,
+                    previous_release=release,
+                )
+                entity = _CLAIM + candidate.shard.shard_id
+                if candidate.claim is None:
+                    fact(repository, run_id, owner.owner.token, "cursor", entity, claim)
+                elif candidate.claim != claim:
+                    raise IntegrityError("Managed Anthropic wave claim changed.")
+            sender = BatchCredentialSenderV1(
+                owner_token=owner.owner.token,
+                nonce=nonce,
+                key_mac=mac,
+                shard_id=candidate.shard.shard_id if slots is None else None,
             )
-            entity = _CLAIM + candidate.shard.shard_id
-            if candidate.claim is None:
-                fact(repository, run_id, owner.owner.token, "cursor", entity, claim)
-            elif candidate.claim != claim:
-                raise IntegrityError("Managed Anthropic wave claim changed.")
-        sender = BatchCredentialSenderV1(
-            owner_token=owner.owner.token, nonce=nonce, key_mac=mac
-        )
 
-        def bind(
-            repository: AuthorityRepository, intent: BatchOperationIntentV1
-        ) -> None:
-            if (
-                _account(repository, run_id) != account
-                or _owned_fact(repository, run_id, entity, OriginalWaveClaim) != claim
-                or (
-                    predecessor is not None
-                    and _wave_release(repository, seal, predecessor) != release
+            def bind(
+                repository: AuthorityRepository, intent: BatchOperationIntentV1
+            ) -> None:
+                if (
+                    _account(repository, run_id) != account
+                    or _owned_fact(repository, run_id, entity, OriginalWaveClaim)
+                    != claim
+                    or (
+                        predecessor is not None
+                        and _wave_release(repository, seal, predecessor) != release
+                    )
+                ):
+                    raise IntegrityError(
+                        "Managed Anthropic wave release changed before dispatch."
+                    )
+                fact(
+                    repository,
+                    run_id,
+                    owner.owner.token,
+                    "cursor",
+                    _SENDER + intent.shard_id,
+                    sender,
                 )
-            ):
-                raise IntegrityError(
-                    "Managed Anthropic wave release changed before dispatch."
-                )
-            fact(
-                repository,
-                run_id,
-                owner.owner.token,
-                "cursor",
-                _SENDER + intent.shard_id,
+
+            result = await _send(
+                owner,
+                budget,
+                prepared,
+                adapter,
+                candidate.shard,
+                candidate.scope,
+                approval,
                 sender,
+                bind,
+                fault,
             )
+            if result is not None and budget.scheduled is not None:
+                budget.scheduled.local_progress = True
+            return result
 
-        result = await _send(
-            owner,
-            budget,
-            prepared,
-            adapter,
-            candidate.shard,
-            candidate.scope,
-            approval,
-            sender,
-            bind,
-            fault,
-        )
-        if result is not None and budget.scheduled is not None:
-            budget.scheduled.local_progress = True
+        if slots is not None:
+            return await submit_next(candidate, introduced)
+
+        # Local calls stay serial while the provider processes accepted jobs
+        # concurrently. Do not register a successor once this pass is full.
+        result = prior.receipt if prior is not None else None
+        for job in jobs[ordinal:]:
+            minimum = budget.payload_steps(job.shard.input.byte_length) + 5
+            if (
+                budget.options.max_io_steps - budget.steps < minimum
+                and result is not None
+            ):
+                break
+            receipt = await submit_next(job, introduced)
+            if receipt is None or receipt.outcome != "accepted":
+                return receipt
+            introduced = False
+            result = receipt
+        else:
+            if budget.scheduled is not None:
+                budget.scheduled.pending = False
         return result
     finally:
         await budget.close_reader(adapter)

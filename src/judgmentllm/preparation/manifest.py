@@ -1270,6 +1270,14 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
                     partition.envelope_version == 1
                     and self.batch_shard_count > ORDINARY_MAX_JOBS
                 )
+                or (
+                    partition.original_admission is not None
+                    and (
+                        partition.envelope_version != 2
+                        or partition.max_in_flight_jobs != 1
+                        or self.cache_policy_version == 3
+                    )
+                )
                 or not self.batch_shard_count
                 <= self.batch_member_count
                 <= self.batch_shard_count * partition.max_requests

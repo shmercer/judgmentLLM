@@ -175,6 +175,7 @@ class BatchCredentialSenderV1(EvidenceModel):
     owner_token: ID
     nonce: SHA256 = Field(repr=False)
     key_mac: SHA256 = Field(repr=False)
+    shard_id: ID | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class BatchFenceV1(EvidenceModel):
@@ -850,7 +851,7 @@ class OpenAIBatchCollectionV1(EvidenceModel):
 class AnthropicStudyCapacityV1(EvidenceModel):
     max_requests: int = Field(gt=0)
     max_input_bytes: int = Field(gt=0)
-    max_in_flight_jobs: int = Field(
+    max_in_flight_jobs: int | None = Field(
         default=1, gt=0, exclude_if=lambda value: value == 1
     )
     result_record_bytes: int = Field(gt=0)
@@ -861,7 +862,7 @@ class AnthropicStudyCapacityV1(EvidenceModel):
 
 
 class AnthropicOrdinaryPartitionV1(EvidenceModel):
-    """Sealed per-job targets and outstanding slots for original Messages Batch."""
+    """Sealed per-job targets and original Messages Batch admission policy."""
 
     envelope_version: Literal[1, 2] = Field(
         default=1, exclude_if=lambda value: value == 1
@@ -875,6 +876,15 @@ class AnthropicOrdinaryPartitionV1(EvidenceModel):
     max_in_flight_jobs: int = Field(
         default=1, gt=0, exclude_if=lambda value: value == 1
     )
+    original_admission: Literal["provider_capacity"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @property
+    def original_job_limit(self) -> int | None:
+        if self.original_admission == "provider_capacity":
+            return None
+        return self.max_in_flight_jobs
 
 
 class AnthropicBatchContextV1(EvidenceModel):

@@ -216,13 +216,33 @@ def test_managed_messages_batch_fills_two_sealed_slots(
             assert creates == 5 and peak == 2 and not open_jobs
 
 
-def test_typed_managed_messages_batch_defaults_to_one_slot(
+@pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+def test_managed_messages_submit_uses_provider_capacity_by_default(
     private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    comparative: bool,
 ) -> None:
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
-    config = write_case(private_directory / "inputs", capture="full", count=2)
+    config = write_case(
+        private_directory / "inputs", capture="full", pairwise=comparative, count=4
+    )
     data = json.loads(config.read_bytes())
+    if comparative:
+        with Path(data["pairs"]).open("a", encoding="utf-8") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "pair_id": "003",
+                        "pair_uid": "003",
+                        "left_item_id": "001",
+                        "right_item_id": "003",
+                        "trait_id": "01",
+                        "presented_order": ["001", "003"],
+                    }
+                )
+                + "\n"
+            )
     data["model"] = "claude-haiku-5-5"
     data["generation"] = {"max_output_tokens": 1024}
     data["prompt"].update(
@@ -239,12 +259,36 @@ def test_typed_managed_messages_batch_defaults_to_one_slot(
         job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
     )
     assert prepared.anthropic_capacity is not None
-    assert prepared.anthropic_capacity.max_in_flight_jobs == 1
+    assert prepared.anthropic_capacity.max_in_flight_jobs is None
     assert prepared.original_jobs is not None
-    assert [job.state for job in prepared.original_jobs] == [
-        "ready",
-        "capacity_waiting",
-    ]
+    count = 3 if comparative else 4
+    assert [job.state for job in prepared.original_jobs] == ["ready"] * count
+
+    ledger = Service(private_directory / "provider.sqlite")
+    ledger.set("pairwise", comparative)
+    ledger.set("status", "in_progress")
+    original = AnthropicBatchAdapter.__init__
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        original(self, context, **kwargs)
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    with installed(ledger, admit_legacy=False):
+        submitted = submit_batch("default", store=catalog.root)
+        assert submitted.batch.accepted_jobs == count
+        assert ledger.events() == [("POST", "/v1/messages/batches")] * count
+        with authority_repository(catalog.root, read_only=True) as repo:
+            assert [
+                row[0]
+                for row in repo.connection.execute(
+                    "SELECT remote_id FROM submissions WHERE run_id=? ORDER BY remote_id",
+                    ("default",),
+                )
+            ] == [f"msgbatch_{ordinal}" for ordinal in range(1, count + 1)]
 
 
 @pytest.mark.parametrize("explicit_deadline", [False, True], ids=["sized", "explicit"])

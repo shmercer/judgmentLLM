@@ -990,10 +990,17 @@ def prepare_run(
                         messages_partition is not None
                         and repository.managed_authority
                         and not managed_explicit
-                        and original_concurrency_supplied
+                        and (
+                            original_concurrency_supplied
+                            or messages_partition.envelope_version == 2
+                        )
                     ):
                         messages_partition = messages_partition.model_copy(
-                            update={"max_in_flight_jobs": spec.execution.concurrency}
+                            update=(
+                                {"max_in_flight_jobs": spec.execution.concurrency}
+                                if original_concurrency_supplied
+                                else {"original_admission": "provider_capacity"}
+                            )
                         )
                 if _anthropic_job_targets is not None and messages_partition is None:
                     raise ValueError(

@@ -281,7 +281,8 @@ def _iter_jobs(
         claim = _owned_fact(
             repository, run_id, _CLAIM + shard.shard_id, OriginalWaveClaim
         )
-        needs_release = shard.ordinal >= partition.max_in_flight_jobs
+        slots = partition.original_job_limit
+        needs_release = slots is not None and shard.ordinal >= slots
         if claim is not None and (
             account is None
             or unsent
@@ -324,6 +325,7 @@ def _iter_jobs(
                 account is None
                 or claim is None
                 or create is None
+                or sender.shard_id != (shard.shard_id if slots is None else None)
                 or ((sender.nonce, sender.key_mac) != (account.nonce, account.key_mac))
             ):
                 raise IntegrityError("Anthropic wave sender lacks its account or claim")
@@ -545,7 +547,7 @@ STUDY_STATUS_PAGE_SIZE = 128
 
 
 def _original_job_report(
-    job: OriginalJob, seal: str, max_in_flight_jobs: int
+    job: OriginalJob, seal: str, max_in_flight_jobs: int | None
 ) -> AnthropicOriginalJobV1:
     acceptance = job.acceptance(seal)
     return AnthropicOriginalJobV1(
@@ -556,7 +558,11 @@ def _original_job_report(
         else "acceptance_uncertain"
         if job.intent is not None
         else "ready"
-        if job.claim is not None or job.shard.ordinal < max_in_flight_jobs
+        if (
+            job.claim is not None
+            or max_in_flight_jobs is None
+            or job.shard.ordinal < max_in_flight_jobs
+        )
         else "capacity_waiting",
         acceptance=acceptance,
         create_proof_sha256=acceptance.sha256 if acceptance is not None else None,
@@ -569,7 +575,7 @@ def original_jobs(
     partition = manifest.ordinary_partition
     assert partition is not None
     return tuple(
-        _original_job_report(job, seal, partition.max_in_flight_jobs)
+        _original_job_report(job, seal, partition.original_job_limit)
         for job in _iter_jobs(
             repository,
             manifest,
@@ -629,7 +635,7 @@ def original_job_page(
     ):
         accepted += job.receipt is not None
         if offset <= job.shard.ordinal < offset + STUDY_STATUS_PAGE_SIZE:
-            report.append(_original_job_report(job, seal, partition.max_in_flight_jobs))
+            report.append(_original_job_report(job, seal, partition.original_job_limit))
     return tuple(report), accepted
 
 
@@ -1493,7 +1499,7 @@ async def control_original_waves(
         )
     partition = manifest.ordinary_partition
     assert partition is not None
-    if partition.max_in_flight_jobs != 1:
+    if partition.original_job_limit != 1:
         raise LifecycleError(
             "unsupported_capability",
             "Parallel original Anthropic Batch requires its managed store.",

@@ -1348,16 +1348,20 @@ run store. Full capture retains permitted artifacts for later inspection.
 The documented Standard Start tier allows 200,000 queued physical requests
 across models and 1,000 Batch API calls per minute. Evaluation organizations
 and workspaces can have lower limits, and other activity can occupy the same
-queue. Managed original wave execution defaults to one outstanding job per
-run. Set `execution.concurrency` before preparation to seal a different
-per-run limit. An unverified create holds its slot and pauses new submits.
+queue. New managed cache-off study runs with no explicit
+`execution.concurrency` rely on provider acceptance and the bounded local
+invocation to admit original jobs. Set `execution.concurrency` before
+preparation to select an outstanding-job limit for the run. Earlier seals keep
+their recorded scheduling rules. An unverified create preserves its
+reservation and pauses new submits.
 The scheduler uses the original configured credential and store without
 requiring account quota information. The provider's 24-hour processing window and
 29-day result availability period are independent of the invocation deadline.
 [Messages Batch limits](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 [Shared rate and queue limits](https://platform.claude.com/docs/en/api/rate-limits#message-batches-api)
 
-`batch submit` starts the first job. For the managed Messages controller,
+`batch submit` starts eligible jobs within the invocation budget for a new
+provider-capacity run. For the managed Messages controller,
 `batch collect --wait --advance-waves` starts eligible queued jobs within
 the existing overall wait and poll period. Collection without
 `--advance-waves` reads accepted jobs. Historical compatible wave seals
