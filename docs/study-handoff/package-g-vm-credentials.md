@@ -15,3 +15,5 @@ rubricLLM::rubricllm_auth_status(require = c("openai", "anthropic", "gemini"))
 ```
 
 The check records configuration presence without contacting providers. Record only OS/R/backend identity, configured providers and the owner confirmation that these keys belong to the intended account and terms. The named tranche approval controls the first provider call.
+
+Before using an approval with a UTC expiry, compare the guest clock with the trusted host clock. On either VM, run `format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")` in R. Repeat after a restart or resume. If UTC differs materially, synchronize the guest before recording any approval or provider timestamps. The offline Windows test VM has previously reported an eight-hour offset.
