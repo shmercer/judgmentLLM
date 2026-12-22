@@ -158,7 +158,7 @@ def batch_scheduling_witnesses(
     rscript: str,
     env: dict[str, str],
     *,
-    study_scale: bool = False,
+    study_scale: str | None = None,
 ) -> None:
     driver = scratch / "batch-scheduling.R"
     driver.write_bytes((HERE / "batch-scheduling.R").read_bytes())
@@ -272,21 +272,33 @@ def batch_scheduling_witnesses(
         before_reopen = events()
         assert before_reopen.count(create) == 3
         if provider == "gemini":
+            assert before_reopen.count("start") == before_reopen.count("finalize") == 3
             members = [service.get("keys", slot) for slot in range(3)]
+            sizes_bytes = [service.get("size", slot) for slot in range(3)]
         elif provider == "openai":
+            assert before_reopen.count(("POST", "/v1/files")) == 3
             with service.connect() as db:
-                members = [
-                    list(service.input_members(db, json.loads(row[0])["input_file_id"]))
+                uploads = [
+                    json.loads(row[0])["input_file_id"]
                     for row in db.execute("SELECT body FROM jobs ORDER BY id")
                 ]
-        else:
-            members = [
-                [
-                    row["custom_id"]
-                    for row in json.loads(service.body(ordinal))["requests"]
+                assert len(set(uploads)) == 3
+                members = [
+                    list(service.input_members(db, file_id)) for file_id in uploads
                 ]
-                for ordinal in range(1, 4)
+                sizes_bytes = [
+                    db.execute(
+                        "SELECT declared FROM files WHERE id=?", (file_id,)
+                    ).fetchone()[0]
+                    for file_id in uploads
+                ]
+        else:
+            bodies = [service.body(ordinal) for ordinal in range(1, 4)]
+            members = [
+                [row["custom_id"] for row in json.loads(body)["requests"]]
+                for body in bodies
             ]
+            sizes_bytes = list(map(len, bodies))
         sizes = [len(job) for job in members]
         assert sizes == ([5000, 5000, 1] if study_scale else [1, 1, 1])
         assert len({key for job in members for key in job}) == sum(sizes)
@@ -297,7 +309,6 @@ def batch_scheduling_witnesses(
             flush=True,
         )
         if study_scale:
-            sizes_bytes = [len(service.body(ordinal)) for ordinal in range(1, 4)]
             assert max(sizes_bytes) <= 32 * 1024 * 1024
             print(f"Encoded job bytes: {sizes_bytes}", flush=True)
             peak = (
@@ -306,7 +317,7 @@ def batch_scheduling_witnesses(
             print(f"Peak overlapping HTTP handlers: {peak}", flush=True)
 
     if study_scale:
-        run_case("anthropic")
+        run_case(study_scale)
         return
     for provider in providers:
         run_case(provider)
@@ -320,7 +331,16 @@ def main() -> None:
         parser.add_argument(name, type=lambda value: Path(value).resolve())
     parser.add_argument("--require-public-generative", action="store_true")
     parser.add_argument("--require-batch-scheduling", action="store_true")
-    parser.add_argument("--anthropic-batch-study-scale", action="store_true")
+    parser.add_argument(
+        "--batch-study-scale", choices=["openai", "anthropic", "gemini"]
+    )
+    parser.add_argument(
+        "--anthropic-batch-study-scale",
+        dest="batch_study_scale",
+        action="store_const",
+        const="anthropic",
+        help=argparse.SUPPRESS,
+    )
     options = parser.parse_args()
     os.umask(0o077)
     package = options.package
@@ -382,9 +402,15 @@ def main() -> None:
         timeout=420,
     )
 
-    if options.anthropic_batch_study_scale:
+    if options.batch_study_scale:
         batch_scheduling_witnesses(
-            package, stage, source, scratch, rscript, env, study_scale=True
+            package,
+            stage,
+            source,
+            scratch,
+            rscript,
+            env,
+            study_scale=options.batch_study_scale,
         )
         return
 

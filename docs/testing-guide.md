@@ -66,9 +66,10 @@ exit status before the final report.
   These synthetic phases verify three independently keyed jobs per provider,
   remote acceptance before earlier jobs finish, collect-only calls, and
   advancement after an explicit Anthropic processing allowance is freed.
-  The separate `--anthropic-batch-study-scale` runner option uses 10,001
-  physical requests and the default envelopes. It reports the physical and
-  byte allocation, timing, peak child RSS and synthetic HTTP overlap.
+  Use the separate `--batch-study-scale` runner option with `openai`,
+  `anthropic` or `gemini` for 10,001 physical requests under the default
+  envelopes. It reports the physical and byte allocation, timing, peak
+  child RSS and synthetic HTTP overlap.
 - On the affected native OS, run the relevant pytest modules. For the full
   native Python run without coverage, use
   `uv run --offline --no-sync python ci/verify.py python --workers 2`.

@@ -220,9 +220,31 @@ def batch_scheduling(source: Path, root: Path) -> None:
 
     provider = (root / "scheduled-provider").read_text(encoding="ascii").strip()
     fixture = runpy.run_path(str(source / "scripts" / f"{provider}_batch_fixture.py"))
+    peak_file = root / "peak-local-dispatches.txt"
+    peak = int(peak_file.read_text(encoding="ascii")) if peak_file.exists() else 0
+    active = 0
+    handle = httpx2.MockTransport.handle_async_request
+
+    async def observed(
+        transport: httpx2.MockTransport, request: httpx2.Request
+    ) -> httpx2.Response:
+        nonlocal active, peak
+        active += 1
+        try:
+            if active > peak:
+                peak = active
+                peak_file.write_text(f"{peak}\n", encoding="ascii")
+            return await handle(transport, request)
+        finally:
+            active -= 1
+
+    observe = patch.object(httpx2.MockTransport, "handle_async_request", observed)
     if provider == "gemini":
         service = fixture["Service"](root)
-        with fixture["installed"](service, developer_wire=True, configured=True):
+        with (
+            observe,
+            fixture["installed"](service, developer_wire=True, configured=True),
+        ):
             app()
         return
 
@@ -238,8 +260,15 @@ def batch_scheduling(source: Path, root: Path) -> None:
                 output = service.get("scheduling_output")
                 with service.connect() as db:
                     members = list(service.input_members(db, uploaded))
-                    assert len(members) == 1
-                    db.execute("INSERT INTO outputs VALUES (?,?)", (members[0], output))
+                    assert (
+                        1
+                        <= len(members)
+                        <= (5000 if (root / "study-scale").exists() else 1)
+                    )
+                    db.executemany(
+                        "INSERT INTO outputs VALUES (?,?)",
+                        [(key, output) for key in members],
+                    )
             response = service.request(request)
             if request.url.path.startswith("/v1/batches") and response.is_success:
                 response.read()
@@ -249,26 +278,18 @@ def batch_scheduling(source: Path, root: Path) -> None:
                     return httpx2.Response(200, json=body, headers=response.headers)
             return response
     else:
-        peak_file = root / "peak-local-dispatches.txt"
-        peak = int(peak_file.read_text(encoding="ascii")) if peak_file.exists() else 0
-        active = 0
 
         async def respond(request: httpx2.Request) -> httpx2.Response:
-            nonlocal active, peak
             assert request.headers.get_list("authorization") == [
                 "Bearer synthetic-anthropic-original"
             ]
-            active += 1
-            try:
-                if active > peak:
-                    peak = active
-                    peak_file.write_text(f"{peak}\n", encoding="ascii")
-                return await service.request(request)
-            finally:
-                active -= 1
+            return await service.request(request)
 
-    with patch.object(
-        httpx2, "AsyncHTTPTransport", lambda **_: httpx2.MockTransport(respond)
+    with (
+        observe,
+        patch.object(
+            httpx2, "AsyncHTTPTransport", lambda **_: httpx2.MockTransport(respond)
+        ),
     ):
         app()
 
