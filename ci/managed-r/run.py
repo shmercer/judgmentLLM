@@ -273,11 +273,11 @@ def batch_scheduling_witnesses(
             local = {**env, "MANAGED_R_CONSOLE": str(console)}
             if with_key:
                 local[key_variable] = key
-            measure = (
-                ("/usr/bin/time", "-f", "Peak child RSS %M KiB; wall %e s")
-                if study_scale
-                else ()
-            )
+            measure = ()
+            if study_scale and sys.platform == "linux":
+                measure = ("/usr/bin/time", "-f", "Peak child RSS %M KiB; wall %e s")
+            elif study_scale and sys.platform == "darwin":
+                measure = ("/usr/bin/time", "-l")
             execute(
                 *measure,
                 rscript,
