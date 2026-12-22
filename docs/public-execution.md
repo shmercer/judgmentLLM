@@ -9,6 +9,11 @@ refresh or collection is an explicit read of existing provider work.
 
 For installed researcher workflows, see [the public R execution guide](study-handoff/public-r-execution.md).
 
+A reviewed native production profile can admit a specific assessment shape on
+the route's ordinary default service with the tier and account label omitted.
+The exact feature set and separate generation-control checks still apply.
+Explicit tiers retain the applicable reviewed account and service checks.
+
 The first [#113 slice](https://github.com/shmercer/judgmentllm/issues/113)
 applies this rule to prepared OpenAI Decisions rubric runs in `live` and
 `bulk_live`, starting with the grouped #39 rubric. The ordinary scoring

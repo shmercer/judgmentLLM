@@ -52,7 +52,7 @@ NativeFeature = Literal[
 ]
 
 
-class NativeExecutionScopeUnavailable(RuntimeError):
+class NativeExecutionScopeUnavailable(ValueError):
     """Safe admission diagnosis for the production native transport."""
 
     def __init__(self, support: NativeSupport) -> None:

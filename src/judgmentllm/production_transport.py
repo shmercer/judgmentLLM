@@ -709,6 +709,8 @@ def build_output_commitment_v4(
             presentation_version=presentation_version,
             service_policy_version=service_policy_version,
         )
+    except NativeExecutionScopeUnavailable:
+        raise
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
         raise TransportIntegrityError() from None
 
@@ -1274,6 +1276,8 @@ def prepare_production_request(
         ):
             raise TransportIntegrityError()
         return prepared
+    except NativeExecutionScopeUnavailable:
+        raise
     except (
         ValueError,
         TypeError,

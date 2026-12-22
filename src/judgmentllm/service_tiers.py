@@ -32,16 +32,43 @@ _DEFAULTS_V2 = {"openai": "default", "gemini": "standard", "anthropic": "standar
 
 
 class ServiceQualificationScope(NativeModel):
-    """Exact declared account/project binding and tier, within a model profile.
+    """A reviewed account/tier or an exact ordinary default-service scope.
 
     An opaque account scope is descriptive, never proof of authentication. Only
     independently reviewed live evidence can establish a matching profile.
     """
 
     service_policy_version: Literal[2] = 2
-    account_scope: ID
+    account_scope: ID | None
     tier: ServiceClass
     features: tuple[NativeFeature, ...] = ()
+    default_feature_sets: tuple[tuple[NativeFeature, ...], ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+
+    @model_validator(mode="after")
+    def exact_default_scope(self) -> ServiceQualificationScope:
+        if self.account_scope is not None:
+            if self.default_feature_sets:
+                raise ValueError(
+                    "default-service features require an unbound account scope"
+                )
+            return self
+        exact = [frozenset(features) for features in self.default_feature_sets]
+        if (
+            self.tier != "standard"
+            or self.features
+            or not exact
+            or len(set(exact)) != len(exact)
+            or any(
+                not group or len(group) != len(set(group))
+                for group in self.default_feature_sets
+            )
+        ):
+            raise ValueError(
+                "ordinary default service requires exact reviewed feature sets"
+            )
+        return self
 
     @field_validator("features")
     @classmethod
@@ -167,13 +194,21 @@ def qualified_service(
     scopes: tuple[ServiceQualificationScope, ...],
     features: tuple[NativeFeature, ...] = (),
 ) -> bool:
-    """Legacy model evidence never authorizes a new account/tier combination."""
-    return policy is None or any(
-        scope.account_scope == policy.account_scope
-        and scope.tier == policy.tier
-        and set(features) <= set(scope.features)
-        for scope in scopes
-    )
+    """Match ordinary default evidence or the original exact-account rule."""
+    if policy is None:
+        return not any(scope.default_feature_sets for scope in scopes)
+    for scope in scopes:
+        if scope.tier != policy.tier or scope.account_scope != policy.account_scope:
+            continue
+        if scope.account_scope is None:
+            if policy.requested_tier is None and any(
+                set(features) == set(reviewed)
+                for reviewed in scope.default_feature_sets
+            ):
+                return True
+        elif set(features) <= set(scope.features):
+            return True
+    return False
 
 
 def validate_service_support(

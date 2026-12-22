@@ -46,6 +46,7 @@ from judgmentllm.config import (
 from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
 from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.models import PairTask, ResponseItem
+from judgmentllm.native_selection import NativeExecutionScopeUnavailable
 from judgmentllm.output_commitments import resolve_schema_selection
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.generation import build_generation_commitment
@@ -1135,6 +1136,8 @@ def prepare_run(
             prepared.close()
         elif repository is not None:
             repository.close()
+        if isinstance(error, NativeExecutionScopeUnavailable):
+            raise
         if isinstance(error, (OSError, ValueError, yaml.YAMLError)):
             raise PreparationError(
                 "source/configuration validation failed during preparation"

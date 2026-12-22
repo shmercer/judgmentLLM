@@ -811,6 +811,42 @@ def test_qualification_and_observation_ingress_fail_closed(tmp_path: Path) -> No
             ServiceTierObservation.model_validate(dict(original) | changed)
 
 
+@pytest.mark.parametrize(("provider", "endpoint"), [ROUTES[0], *ROUTES[2:]])
+def test_reviewed_default_service_preserves_exact_assessment_shapes(
+    tmp_path: Path, provider: str, endpoint: str
+) -> None:
+    _, spec, _, _ = request(tmp_path, provider, endpoint, None)
+    unbound = spec.model_copy(update={"account_scope": None})
+    policy = service_policy(unbound)
+    assert policy is not None
+    scope = ServiceQualificationScope(
+        account_scope=None,
+        tier="standard",
+        default_feature_sets=(
+            ("rubric_scores", "rubric_grouped", "assessment_presentation_v2"),
+            ("pairwise_forced_choice", "assessment_presentation_v2"),
+        ),
+    )
+    grouped, choice = scope.default_feature_sets
+    assert qualified_service(policy, (scope,), grouped)
+    assert qualified_service(policy, (scope,), choice)
+    assert not qualified_service(
+        policy, (scope,), ("rubric_scores", "assessment_presentation_v2")
+    )
+    assert not qualified_service(policy, (scope,), (*choice, "pairwise_explanations"))
+    assert not qualified_service(
+        policy.model_copy(update={"requested_tier": policy.wire_tier}), (scope,), choice
+    )
+    assert not qualified_service(service_policy(spec), (scope,), choice)
+    assert not qualified_service(None, (scope,), choice)
+    with pytest.raises(ValueError):
+        ServiceQualificationScope(account_scope=None, tier="standard", features=choice)
+    with pytest.raises(ValueError):
+        ServiceQualificationScope(
+            account_scope=None, tier="flex", default_feature_sets=(choice,)
+        )
+
+
 @pytest.mark.parametrize(
     "provider,error",
     [
