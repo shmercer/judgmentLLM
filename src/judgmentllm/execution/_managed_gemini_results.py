@@ -377,7 +377,7 @@ async def collect_gemini_study_file(
         return _settle_job(ops, shard, proof, cursor)
     with (
         TemporaryFile("w+b", buffering=0, dir=owner.root) as local,
-        BatchResultScope(owner) as scope,
+        BatchResultScope(owner, budget) as scope,
     ):
         if proof is None or proof.media.relative_path is None:
             checked = await _scan_source(
@@ -418,7 +418,7 @@ async def collect_gemini_study_file(
             position=cursor.position,
             prefix_sha256=cursor.prefix_sha256,
         ):
-            if budget.result_rows >= budget.options.max_result_rows:
+            if scope.at_limit:
                 break
             budget.physical_step()
             raw = local.readline(ops.transport.max_record_bytes + 1)
@@ -491,7 +491,6 @@ async def collect_gemini_study_file(
                 scope=scope,
             )
             cursor = next_cursor
-            budget.result_rows += 1
     return _settle_job(ops, shard, proof, cursor) if cursor.exhausted else "more"
 
 

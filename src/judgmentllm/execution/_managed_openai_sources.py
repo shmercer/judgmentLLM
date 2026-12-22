@@ -24,7 +24,11 @@ from judgmentllm.execution.managed_batch_results import (
     BatchResultScope,
     commit_managed_batch_row,
 )
-from judgmentllm.execution.native_batch import InvocationBudget, project_batch_finish
+from judgmentllm.execution.native_batch import (
+    BudgetExhausted,
+    InvocationBudget,
+    project_batch_finish,
+)
 from judgmentllm.execution.openai_batch import (
     _IndexedCollectionMembers,  # pyright: ignore[reportPrivateUsage]
     collector_eof_event,
@@ -266,16 +270,14 @@ async def _collect_file(
         if isinstance(members, PreparedRun)
         else {name: row[2] for name, row in members.items()}
     )
-    scope = BatchResultScope(owner)
+    scope = BatchResultScope(owner, budget)
     try:
         eof = False
         while not eof or buffered:
             budget.read_ready()
             if b"\n" in buffered or eof:
-                if (
-                    cursor.position >= current.position
-                    and budget.result_rows >= budget.options.max_result_rows
-                ):
+                if cursor.position >= current.position and scope.at_limit:
+                    scope.close()
                     return False
                 line, separator, tail = buffered.partition(b"\n")
                 if not line.strip() or len(line) + len(separator) > record_limit:
@@ -330,7 +332,6 @@ async def _collect_file(
                         screened,
                         scope=scope,
                     )
-                    budget.result_rows += 1
                 elif (
                     isinstance(screened[1], OpenAIBatchResponse)
                     and screened[1].kind == "provider_error"
@@ -358,8 +359,12 @@ async def _collect_file(
                         "Managed OpenAI Batch source exceeded its advertised length."
                     )
                 buffered.extend(chunk)
-    finally:
         scope.close()
+    except (BudgetExhausted, IntegrityError):
+        scope.flush()
+        raise
+    finally:
+        scope.discard()
         await budget.close_reader(stream)
 
     with adapter.diagnose("file_metadata_final", key):

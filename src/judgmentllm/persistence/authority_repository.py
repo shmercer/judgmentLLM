@@ -180,6 +180,40 @@ class AuthorityRepository(Repository):
 
         return self._record_reserved_write(evidence, commit)
 
+    def record_reserved_batch_members(
+        self,
+        entries: Sequence[tuple[ReservedEvidence, Callable[[], None]]],
+        owner_token: str,
+    ) -> tuple[int, IntegrityError | ReservedCapacityExhausted | None]:
+        """Commit ordered member facts for a single accepted physical Batch job."""
+        if not entries or self._depth or self.connection.in_transaction:
+            raise IntegrityError(
+                "Batch member facts require an idle managed repository."
+            )
+        first = entries[0][0]
+        if any(
+            (evidence.run_id, evidence.operation_id)
+            != (first.run_id, first.operation_id)
+            for evidence, _ in entries
+        ):
+            raise IntegrityError("Batch member facts span more than one job.")
+        self.require_owner(first.run_id, owner_token)
+
+        def checked(record: Callable[[], None]) -> Callable[[], None]:
+            def commit() -> None:
+                with self.execution_transaction(first.run_id, owner_token):
+                    record()
+
+            return commit
+
+        self._depth = 1
+        try:
+            return self._session.record_reserved_batch_members(
+                [(evidence, checked(record)) for evidence, record in entries]
+            )
+        finally:
+            self._depth = 0
+
     def _commit_batch_intent(
         self,
         intent: BatchOperationIntentV1,

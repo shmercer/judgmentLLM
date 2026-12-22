@@ -8,7 +8,7 @@ import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -640,6 +640,28 @@ class ManagedSession:
             evidence.debit(connection)
             record(connection)
         return True
+
+    def record_reserved_batch_members(
+        self, entries: Sequence[tuple[ReservedEvidence, Callable[[], None]]]
+    ) -> tuple[int, IntegrityError | ReservedCapacityExhausted | None]:
+        """Admit a checked prefix within one durable reserved transaction."""
+        committed = 0
+        failure = None
+        with self._transaction(reserved=True) as connection:
+            for evidence, record in entries:
+                connection.execute("SAVEPOINT batch_member")
+                try:
+                    if not evidence.already_recorded(connection):
+                        evidence.debit(connection)
+                        record()
+                except (IntegrityError, ReservedCapacityExhausted) as exc:
+                    connection.execute("ROLLBACK TO batch_member")
+                    failure = exc
+                connection.execute("RELEASE batch_member")
+                if failure is not None:
+                    break
+                committed += 1
+        return committed, failure
 
     @contextmanager
     def _transaction(self, *, reserved: bool) -> Generator[sqlite3.Connection]:

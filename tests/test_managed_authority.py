@@ -514,6 +514,161 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
         )
 
 
+def test_grouped_reserved_members_preserve_only_the_checked_prefix(
+    managed_parent: Path,
+) -> None:
+    from test_evidence_persistence import seed_physical_attempt
+
+    from judgmentllm.persistence.authority import ReservedEvidence
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import authority_repository
+
+    catalog = ManagedCatalog(managed_parent / "active")
+    catalog.bootstrap()
+    with authority_repository(catalog) as repository, repository.transaction():
+        _, _, prepared = seed_physical_attempt(repository, "mock", "judgments")
+
+    def evidence(name: str) -> ReservedEvidence:
+        return ReservedEvidence(
+            "r", "s", hashlib.sha256(name.encode()).hexdigest(), 4096
+        )
+
+    with managed_executor(catalog, "r") as executor:
+        permit = executor.commit_scoring_intent(
+            prepared,
+            evidence_bytes=128 * 1024,
+            admission_limit=512 * 1024,
+            free_space_floor=0,
+        )
+        permit.consume("s")
+        with executor.repository() as repository:
+
+            def stage(name: str) -> None:
+                repository.connection.execute(
+                    "INSERT INTO authority_content_stages(stage_id) VALUES (?)", (name,)
+                )
+
+            def conflict() -> None:
+                stage("second")
+                raise IntegrityError("synthetic member conflict")
+
+            def unexpected() -> None:
+                pytest.fail("A rejected member must stop admission of later rows.")
+
+            count, failure = repository.record_reserved_batch_members(
+                [
+                    (evidence("first"), lambda: stage("first")),
+                    (evidence("second"), conflict),
+                    (evidence("third"), unexpected),
+                ],
+                executor.owner.token,
+            )
+            assert count == 1
+            assert isinstance(failure, IntegrityError)
+            assert str(failure) == "synthetic member conflict"
+
+        with executor.repository() as repository:
+            assert [
+                row[0]
+                for row in repository.connection.execute(
+                    "SELECT stage_id FROM authority_content_stages "
+                    "WHERE stage_id IN ('first','second','third') ORDER BY stage_id"
+                )
+            ] == ["first"]
+            count, failure = repository.record_reserved_batch_members(
+                [
+                    (evidence("first"), unexpected),
+                    (evidence("second"), lambda: stage("second")),
+                    (evidence("third"), lambda: stage("third")),
+                ],
+                executor.owner.token,
+            )
+            assert (count, failure) == (3, None)
+        with executor.repository(read_only=True) as repository:
+            assert [
+                row[0]
+                for row in repository.connection.execute(
+                    "SELECT stage_id FROM authority_content_stages "
+                    "WHERE stage_id IN ('first','second','third') ORDER BY stage_id"
+                )
+            ] == ["first", "second", "third"]
+            assert (
+                repository.connection.execute(
+                    "SELECT remaining FROM authority_reservations WHERE run_id='r' AND operation_id='s'"
+                ).fetchone()[0]
+                == 128 * 1024 - 3 * 4096
+            )
+
+
+@pytest.mark.parametrize("interruption", ["before_commit", "after_commit"])
+def test_grouped_reserved_members_reopen_after_process_termination(
+    managed_parent: Path, interruption: str
+) -> None:
+    from test_evidence_persistence import seed_physical_attempt
+
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import authority_repository
+
+    catalog = ManagedCatalog(managed_parent / "active")
+    catalog.bootstrap()
+    with authority_repository(catalog) as repository, repository.transaction():
+        _, _, prepared = seed_physical_attempt(repository, "mock", "judgments")
+    with managed_executor(catalog, "r") as executor:
+        permit = executor.commit_scoring_intent(
+            prepared,
+            evidence_bytes=128 * 1024,
+            admission_limit=512 * 1024,
+            free_space_floor=0,
+        )
+        permit.consume("s")
+
+    child = """
+import hashlib
+import os
+import sys
+from judgmentllm.persistence.authority import ReservedEvidence
+from judgmentllm.persistence.authority_execution import managed_executor
+
+with managed_executor(sys.argv[1], "r") as executor:
+    with executor.repository() as repository:
+        def stage(number):
+            repository.connection.execute(
+                "INSERT INTO authority_content_stages(stage_id) VALUES (?)", (str(number),)
+            )
+            if number == 2 and sys.argv[2] == "before_commit":
+                os._exit(73)
+
+        entries = [
+            (ReservedEvidence("r", "s", hashlib.sha256(bytes([number])).hexdigest(), 4096),
+             lambda number=number: stage(number))
+            for number in (1, 2)
+        ]
+        assert repository.record_reserved_batch_members(entries, executor.owner.token) == (2, None)
+        os._exit(73)
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", child, str(catalog.root), interruption],
+        capture_output=True,
+        check=False,
+        timeout=20,
+    )
+    assert process.returncode == 73, process.stderr
+    with authority_repository(catalog, read_only=True) as repository:
+        expected = 2 if interruption == "after_commit" else 0
+        assert (
+            repository.connection.execute(
+                "SELECT count(*) FROM authority_content_stages WHERE stage_id IN ('1','2')"
+            ).fetchone()[0]
+            == expected
+        )
+        assert (
+            repository.connection.execute(
+                "SELECT remaining FROM authority_reservations WHERE run_id='r' AND operation_id='s'"
+            ).fetchone()[0]
+            == 128 * 1024 - expected * 4096
+        )
+
+
 def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
     managed_parent: Path,
 ) -> None:

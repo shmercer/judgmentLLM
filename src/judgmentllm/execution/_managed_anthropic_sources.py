@@ -31,6 +31,7 @@ from judgmentllm.execution.managed_batch_results import (
     commit_managed_batch_row,
 )
 from judgmentllm.execution.native_batch import (
+    BudgetExhausted,
     InvocationBudget,
     project_batch_finish,
 )
@@ -321,15 +322,13 @@ async def collect_anthropic_original(
     received = 0
     buffer = bytearray()
     done = False
-    scope = BatchResultScope(owner)
+    scope = BatchResultScope(owner, budget)
     try:
         while not done or buffer:
             budget.read_ready()
             if b"\n" in buffer or done:
-                if (
-                    current.position >= cursor.position
-                    and budget.result_rows >= budget.options.max_result_rows
-                ):
+                if current.position >= cursor.position and scope.at_limit:
+                    scope.close()
                     return
                 line, separator, tail = buffer.partition(b"\n")
                 if (
@@ -399,7 +398,6 @@ async def collect_anthropic_original(
                         anthropic_bind_responses=bind_responses,
                         scope=scope,
                     )
-                    budget.result_rows += 1
                 elif screened[1].kind == "provider_error":
                     scope.close()
                     _compare_failure_replay(owner, job_id, key, screened[1])
@@ -420,8 +418,12 @@ async def collect_anthropic_original(
                     if received > adapter.max_source_bytes:
                         raise SourceError("source_limit")
                     buffer.extend(chunk)
-    finally:
         scope.close()
+    except (BudgetExhausted, IntegrityError, SourceError):
+        scope.flush()
+        raise
+    finally:
+        scope.discard()
         await budget.close_reader(stream)
     if current.position < cursor.position:
         raise SourceError("source_conflict")

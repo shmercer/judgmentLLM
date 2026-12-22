@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from time import monotonic
+from types import TracebackType
 from typing import Literal
 
 from judgmentllm.batch_models import (
@@ -20,6 +22,8 @@ from judgmentllm.batch_models import (
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution import _anthropic_batch_failure, _openai_batch_failure
 from judgmentllm.execution.native_batch import (
+    BudgetExhausted,
+    InvocationBudget,
     ScreenedBatchRow,
     project_batch_finish,
     screened_batch_facts,
@@ -66,22 +70,49 @@ from judgmentllm.providers.openai_batch_response import OpenAIBatchResponse
 from judgmentllm.providers.protocol import ParsedResponse, PreparedRequestV2
 
 _EMPTY_PREFIX = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
+_BATCH_RESULT_TRANSACTION_ROWS = 16
+_BATCH_RESULT_SCOPE_ROWS = 256
 
 
-class BatchResultScope(ExitStack):
-    """Reuse a checked writer for available local rows, without holding a transaction."""
+class BatchResultScope:
+    """Process locally available rows and publish only after a checked commit."""
 
-    def __init__(self, executor: ManagedExecutor) -> None:
-        super().__init__()
+    def __init__(self, executor: ManagedExecutor, budget: InvocationBudget) -> None:
         self.executor = executor
+        self.budget = budget
+        self._transaction_rows: int = _BATCH_RESULT_TRANSACTION_ROWS
+        self._stack = ExitStack()
         self._repository: AuthorityRepository | None = None
+        self._pending: list[tuple[ReservedEvidence, Callable[[], None]]] = []
         self._rows = 0
         self._bytes = 0
         self._deadline = 0.0
 
+    def __enter__(self) -> BatchResultScope:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        try:
+            if exc is None or isinstance(exc, (BudgetExhausted, IntegrityError)):
+                self.flush()
+        finally:
+            self.discard()
+
+    @property
+    def at_limit(self) -> bool:
+        return (
+            self.budget.result_rows + len(self._pending)
+            >= self.budget.options.max_result_rows
+        )
+
     def start_row(self, size: int) -> None:
         if (
-            self._rows >= 64
+            self._rows >= _BATCH_RESULT_SCOPE_ROWS
             or self._bytes + size > 1024 * 1024
             or monotonic() >= self._deadline
         ):
@@ -93,14 +124,48 @@ class BatchResultScope(ExitStack):
     def repository(self) -> AuthorityRepository:
         if self._repository is None:
             self._deadline = monotonic() + 0.05
-            self._repository = self.enter_context(self.executor.repository())
+            self._repository = self._stack.enter_context(self.executor.repository())
         return self._repository
 
+    def admit(
+        self, evidence: ReservedEvidence, record: Callable[[], None]
+    ) -> bool | None:
+        if self._transaction_rows == 1:
+            committed = self.repository.record_reserved_fact(
+                evidence, self.executor.owner.token, record
+            )
+            self.budget.result_rows += 1
+            return committed
+        self._pending.append((evidence, record))
+        if len(self._pending) >= self._transaction_rows:
+            self.flush()
+        return None
+
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        entries, self._pending = self._pending, []
+        self.executor.require_live()
+        repository = self.repository
+        count, failure = repository.record_reserved_batch_members(
+            entries, self.executor.owner.token
+        )
+        self.budget.result_rows += count
+        if failure is not None:
+            raise failure
+
     def close(self) -> None:
+        try:
+            self.flush()
+        finally:
+            self.discard()
+
+    def discard(self) -> None:
+        self._pending.clear()
         self._repository = None
         self._rows = self._bytes = 0
         self._deadline = 0.0
-        super().close()
+        self._stack.close()
 
 
 def _source_id(job: str, label: str, shard: BatchShardV1) -> str:
@@ -296,7 +361,7 @@ def commit_managed_batch_member(
         prefix_sha256=source.index.prefix_sha256[position],
         index_sha256=commitment.index_sha256,
     )
-    return commit_managed_batch_row(
+    committed = commit_managed_batch_row(
         executor,
         manifest,
         spec,
@@ -310,6 +375,8 @@ def commit_managed_batch_member(
         original,
         screened,
     )
+    assert committed is not None
+    return committed
 
 
 def commit_managed_batch_row(
@@ -328,7 +395,7 @@ def commit_managed_batch_row(
     *,
     anthropic_bind_responses: bool = False,
     scope: BatchResultScope | None = None,
-) -> bool:
+) -> bool | None:
     """Atomically advance a provider-verified cursor with screened scientific evidence."""
     if (wire.request_uid, wire.payload_sha256, wire.prompt_sha256) != (
         member.request_uid,
@@ -379,7 +446,7 @@ def commit_screened_batch_row(
     *,
     anthropic_bind_responses: bool = False,
     scope: BatchResultScope | None = None,
-) -> bool:
+) -> bool | None:
     """Commit a screened member, physical usage, science and its source cursor."""
     run_id = executor.run_id
     job = submission.submission_id
@@ -446,10 +513,11 @@ def commit_screened_batch_row(
             }
         )
     inline = retained.relative_path is not None and len(safe) <= CONTENT_CHUNK_BYTES
+    admission_scope = scope
     if retained.relative_path is not None and not inline:
         if scope is not None:
             scope.close()
-            scope = None
+            admission_scope = None
         executor.stage_retained_evidence(job, f"member/{key}", retained, (safe,))
     interpreted = interpret(
         parsed,
@@ -492,14 +560,16 @@ def commit_screened_batch_row(
         )
         + (4096 + 2 * len(safe) if inline else 0),
     )
-    if scope is not None:
-        if scope.executor is not executor:
+    if admission_scope is not None:
+        if admission_scope.executor is not executor:
             raise IntegrityError(
                 "Managed Batch result scope belongs to another execution."
             )
         executor.require_live()
     with (
-        executor.repository() if scope is None else nullcontext(scope.repository)
+        executor.repository()
+        if admission_scope is None
+        else nullcontext(admission_scope.repository)
     ) as repository:
         current = repository.get_submission(run_id, job)
         registered = repository.connection.execute(
@@ -648,7 +718,14 @@ def commit_screened_batch_row(
                 observation_id=observation.observation_id,
             )
 
-        return repository.record_reserved_fact(charged, executor.owner.token, admit)
+        if admission_scope is not None:
+            return admission_scope.admit(charged, admit)
+        committed = repository.record_reserved_fact(
+            charged, executor.owner.token, admit
+        )
+        if scope is not None:
+            scope.budget.result_rows += 1
+        return committed
 
 
 def finish_managed_batch_source(
