@@ -928,14 +928,18 @@ def prepare_decisions_run(
                 assert owner.owner is not None
                 token = owner.owner.token
             else:
+                from judgmentllm.persistence.authority import ManagedCatalog
                 from judgmentllm.persistence.authority_execution import managed_executor
                 from judgmentllm.persistence.authority_repository import (
                     authority_repository,
                 )
 
-                with authority_repository(root) as catalog:
-                    catalog.create_run(run, decisions_version=4)
-                executor = _managed_scope.enter_context(managed_executor(root, run_id))
+                catalog = ManagedCatalog(root, wait_for_scope=True)
+                with authority_repository(catalog) as registry:
+                    registry.create_run(run, decisions_version=4)
+                executor = _managed_scope.enter_context(
+                    managed_executor(catalog, run_id)
+                )
                 repository = _managed_scope.enter_context(executor.repository())
                 token = executor.owner.token
             require_bound_start_identity(
