@@ -609,6 +609,71 @@ def test_grouped_reserved_members_preserve_only_the_checked_prefix(
             )
 
 
+def test_grouped_reserved_members_recycle_the_original_wal(
+    managed_parent: Path,
+) -> None:
+    from test_evidence_persistence import seed_physical_attempt
+
+    from judgmentllm.persistence.authority import ReservedEvidence
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import authority_repository
+
+    catalog = ManagedCatalog(managed_parent / "active", wal_threshold=64 * 1024)
+    catalog.bootstrap()
+    wal = catalog.root / "authority.sqlite3-wal"
+    original = wal.stat().st_ino
+    with authority_repository(catalog) as repository, repository.transaction():
+        _, _, prepared = seed_physical_attempt(repository, "mock", "judgments")
+
+    def record(number: int, size: int) -> int:
+        identifier = f"member-{number}"
+        evidence = ReservedEvidence(
+            "r", "s", hashlib.sha256(identifier.encode()).hexdigest(), size + 4096
+        )
+        with executor.repository() as repository:
+
+            def retain() -> None:
+                repository.connection.execute(
+                    "INSERT INTO authority_content_stages(stage_id) VALUES (?)",
+                    (identifier,),
+                )
+                repository.connection.execute(
+                    "INSERT INTO authority_content_chunks VALUES (?, 0, ?)",
+                    (identifier, b"x" * size),
+                )
+
+            assert repository.record_reserved_batch_members(
+                [(evidence, retain)], executor.owner.token
+            ) == (1, None)
+            return int(
+                repository.connection.execute(
+                    "PRAGMA main.wal_checkpoint(NOOP)"
+                ).fetchone()[1]
+            )
+
+    with managed_executor(catalog, "r") as executor:
+        permit = executor.commit_scoring_intent(
+            prepared,
+            evidence_bytes=512 * 1024,
+            admission_limit=1024 * 1024,
+            free_space_floor=0,
+        )
+        permit.consume("s")
+        expanded = record(1, 256 * 1024)
+        recycled = record(2, 64)
+        assert 0 < recycled < expanded
+
+    assert wal.stat().st_ino == original
+    with authority_repository(catalog, read_only=True) as repository:
+        assert [
+            row[0]
+            for row in repository.connection.execute(
+                    "SELECT length(body) FROM authority_content_chunks "
+                    "WHERE stage_id IN ('member-1','member-2') ORDER BY stage_id"
+            )
+        ] == [256 * 1024, 64]
+
+
 @pytest.mark.parametrize("interruption", ["before_commit", "after_commit"])
 def test_grouped_reserved_members_reopen_after_process_termination(
     managed_parent: Path, interruption: str

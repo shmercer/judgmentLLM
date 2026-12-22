@@ -570,7 +570,9 @@ class ManagedSession:
         self._check_names()
         return os.fstat(self._database).st_size, os.fstat(self._wal).st_size
 
-    def checkpoint(self, mode: CheckpointMode = "PASSIVE") -> Checkpoint:
+    def checkpoint(
+        self, mode: CheckpointMode = "PASSIVE", *, wait_for_readers: bool = True
+    ) -> Checkpoint:
         self._require_active()
         if self._read_only or self._connection.in_transaction:
             raise OwnershipError("Managed checkpoint requires an idle writer.")
@@ -578,10 +580,20 @@ class ManagedSession:
             self._check_names()
             sync_file(self._wal)
             self._connection.set_authorizer(None)
+            timeout_ms = None
             try:
+                if not wait_for_readers:
+                    timeout_ms = int(
+                        self._connection.execute("PRAGMA busy_timeout").fetchone()[0]
+                    )
+                    self._connection.execute("PRAGMA busy_timeout=0")
                 result = tuple(self._connection.execute(_CHECKPOINTS[mode]).fetchone())
             finally:
-                self._connection.set_authorizer(_authorize)
+                try:
+                    if timeout_ms is not None:
+                        self._connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+                finally:
+                    self._connection.set_authorizer(_authorize)
             sync_file(self._database)
             self._check_names()
             return cast(Checkpoint, result)
@@ -606,12 +618,12 @@ class ManagedSession:
         return 32 + frames * (page_size + 24) >= threshold
 
     def checkpoint_batch_collection(self) -> None:
-        """Backfill collected evidence without requiring pinned readers to finish."""
+        """Allow the next reserved write on this connection to recycle the WAL."""
         self._require_active()
         # Backfill before the admission limit so short snapshots can overlap
         # collection without immediately applying new-work backpressure.
         if self._checkpoint_needed(max(4096, self._catalog.wal_threshold // 2)):
-            self.checkpoint()
+            self.checkpoint("RESTART", wait_for_readers=False)
 
     def _admit_write(self) -> None:
         if not self._checkpoint_needed(self._catalog.wal_threshold):
@@ -664,6 +676,7 @@ class ManagedSession:
         """Admit a checked prefix within one durable reserved transaction."""
         committed = 0
         failure = None
+        self.checkpoint_batch_collection()
         with self._transaction(reserved=True) as connection:
             for evidence, record in entries:
                 if committed and deadline is not None and monotonic() >= deadline:

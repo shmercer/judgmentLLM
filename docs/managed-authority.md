@@ -226,10 +226,11 @@ for provider reads. Each admitted member's cursor step, screened evidence,
 scientific results, usage and reserve debit share the checked commit.
 A rejected member stops the prefix and reports the failure. Recovery reads
 uncommitted members from the original accepted job or verified retained source.
-At intervals during collection, the writer checks live WAL size and can run a
-checked passive checkpoint ahead of the new-work admission threshold. Reserved
-writes can continue while a reader pins some of the WAL. New admissions still
-follow the existing restart-checkpoint rule.
+Before a reserved result transaction, the writer checks live WAL size and can
+try a checked non-truncating restart ahead of the new-work admission threshold.
+The next write on the same connection can recycle the WAL. A pinned reader
+can delay recycling while reserved writes continue. New admissions still
+require the existing checked restart to finish.
 
 Anthropic duplicate-response checks use a bounded set of response IDs from
 the owned run's checked receipt snapshot and the current prefix. At the

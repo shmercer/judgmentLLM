@@ -75,7 +75,6 @@ _BATCH_RESULT_TRANSACTION_ROWS = 16
 _BATCH_RESULT_SCOPE_ROWS = 256
 _BATCH_RESULT_BYTES = 1024 * 1024
 _BATCH_RESULT_SECONDS = 0.05
-_BATCH_CHECKPOINT_INTERVAL = 8
 _BATCH_RESPONSE_LOOKUP_ROWS = 128 * 1024
 _BATCH_RESPONSE_LOOKUP_BYTES = 16 * 1024 * 1024
 _RESPONSE_ID_QUERY = (
@@ -91,7 +90,6 @@ class BatchResultScope:
         self.executor = executor
         self.budget = budget
         self._transaction_rows: int = _BATCH_RESULT_TRANSACTION_ROWS
-        self._checkpoint_after = budget.result_rows + 1
         self._stack = ExitStack()
         self._repository: AuthorityRepository | None = None
         self._pending: list[
@@ -181,10 +179,11 @@ class BatchResultScope:
     ) -> bool | None:
         if self._transaction_rows == 1 or size > _BATCH_RESULT_BYTES:
             repository = self.repository
+            repository.checkpoint_batch_collection()
             committed = repository.record_reserved_fact(
                 evidence, self.executor.owner.token, lambda: record(repository)
             )
-            self.note_committed(repository, 1)
+            self.budget.result_rows += 1
             return committed
         if not self._pending:
             self._pending_deadline = monotonic() + _BATCH_RESULT_SECONDS
@@ -213,21 +212,12 @@ class BatchResultScope:
                 self.executor.owner.token,
                 deadline=self._deadline,
             )
+            self.budget.result_rows += count
             if failure is not None:
-                self.budget.result_rows += count
                 raise failure
-            self.note_committed(repository, count)
             entries = entries[count:]
             if entries:
                 self._release()
-
-    def note_committed(self, repository: AuthorityRepository, count: int) -> None:
-        self.budget.result_rows += count
-        if self.budget.result_rows >= self._checkpoint_after:
-            repository.checkpoint_batch_collection()
-            self._checkpoint_after = (
-                self.budget.result_rows + _BATCH_CHECKPOINT_INTERVAL
-            )
 
     def close(self) -> None:
         try:
@@ -859,11 +849,13 @@ def commit_screened_batch_row(
 
         if admission_scope is not None:
             return admission_scope.admit(charged, admit, len(original))
+        if scope is not None:
+            repository.checkpoint_batch_collection()
         committed = repository.record_reserved_fact(
             charged, executor.owner.token, lambda: admit(repository)
         )
         if scope is not None:
-            scope.note_committed(repository, 1)
+            scope.budget.result_rows += 1
         return committed
 
 
