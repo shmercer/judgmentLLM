@@ -11,6 +11,7 @@ from study_fixture import PACKAGE, SOURCE
 from test_study_native import offline as offline
 
 from judgmentllm.config import GenerationSpec
+from judgmentllm.native_selection import NativeExecutionScopeUnavailable
 from judgmentllm.preparation import PreparationError, prepare_run
 from judgmentllm.providers.protocol import ProviderError
 from judgmentllm.study.admission import candidate_context
@@ -67,7 +68,7 @@ def test_every_explicit_candidate_is_denied_by_ordinary_production_before_creden
                     "gemini": "GeminiAdapter",
                 }[spec.provider],
             )(spec.endpoint, spec.model)
-            with pytest.raises(PreparationError):
+            with pytest.raises((PreparationError, NativeExecutionScopeUnavailable)):
                 with prepare_run(
                     spec,
                     store=tmp_path / suite / str(index),

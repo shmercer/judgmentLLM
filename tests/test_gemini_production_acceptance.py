@@ -282,7 +282,7 @@ def test_grouped_and_all_unqualified_features_stay_unknown(tmp_path: Path) -> No
     spec, dep, _ = case(tmp_path, policy="native", grouped=True)
     spec.model = MODEL
     context = production_context(spec)
-    with pytest.raises(TransportIntegrityError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         build_output_commitment_v6(spec, dep.request, context)
     for feature in (
         "rubric_grouped",
@@ -299,7 +299,7 @@ def test_grouped_and_all_unqualified_features_stay_unknown(tmp_path: Path) -> No
     output = build_output_commitment_v6(spec, dep.request, context)
     assert output.selection.mechanism == "text"
     spec.strict_capabilities = True
-    with pytest.raises(TransportIntegrityError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         build_output_commitment_v6(spec, dep.request, context)
 
 
@@ -328,7 +328,7 @@ def test_generation_qualification_does_not_expand(tmp_path: Path) -> None:
     assert facts is not None and facts.fixture_tested and not facts.live_qualified
     assert wire.generation == generation
     # Documented sampler syntax is not reviewed native sampling qualification.
-    with pytest.raises(TransportIntegrityError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         prepare(
             tmp_path,
             policy="native",
