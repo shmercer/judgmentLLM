@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, sleep
 from types import TracebackType
 from typing import Literal
 
@@ -30,6 +30,7 @@ from judgmentllm.execution.native_batch import (
 )
 from judgmentllm.execution.processing import interpret
 from judgmentllm.output_contracts import AssessmentOutputContract
+from judgmentllm.persistence._authority_io import CATALOG_LOCK_RETRY_SECONDS
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ReservedEvidence
 from judgmentllm.persistence.authority_content import CONTENT_CHUNK_BYTES
@@ -99,6 +100,7 @@ class BatchResultScope:
         self._rows = 0
         self._bytes = 0
         self._deadline = 0.0
+        self._next_writer_yield = monotonic() + _BATCH_RESULT_SECONDS
         self._response_ids: set[str] | None = None
         self._response_id_bytes = 0
 
@@ -214,10 +216,15 @@ class BatchResultScope:
             self._release()
 
     def _release(self) -> None:
+        was_open = self._repository is not None
         self._repository = None
         self._rows = self._bytes = 0
         self._deadline = 0.0
         self._stack.close()
+        if was_open and monotonic() >= self._next_writer_yield:
+            # Give existing lock waiters one retry interval between local scopes.
+            sleep(CATALOG_LOCK_RETRY_SECONDS)
+            self._next_writer_yield = monotonic() + _BATCH_RESULT_SECONDS
 
     def load_response_ids(self) -> None:
         """Index receipt IDs in one read snapshot while this collector owns the run."""

@@ -172,6 +172,9 @@ def verified_descriptor(
         os.close(fd)
 
 
+CATALOG_LOCK_RETRY_SECONDS = 0.01
+
+
 @contextmanager
 def catalog_lock(fd: int, *, wait_seconds: float = 0) -> Generator[None]:
     """Acquire the stable store-wide lock for a local checked transition."""
@@ -195,7 +198,7 @@ def catalog_lock(fd: int, *, wait_seconds: float = 0) -> Generator[None]:
                 raise OwnershipError(
                     "Managed store is busy. Retry the local operation."
                 ) from exc
-            sleep(min(0.01, remaining))
+            sleep(min(CATALOG_LOCK_RETRY_SECONDS, remaining))
         else:
             break
     pid = os.getpid()
