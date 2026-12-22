@@ -1935,6 +1935,7 @@ async def aresume_run(
                     "validation",
                     "Original live continuation requires its original V3 store and saved seal.",
                 )
+            require_original_live_store_path(root, identifier)
             if retry is not None:
                 require_additional_attempts(False)
         elif expected_manifest_sha256 is not None and (

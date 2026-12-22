@@ -179,7 +179,6 @@ def _registry_generation(
 def original_live_store_digest(store: Path, run_id: str) -> str:
     if directory_uses_authority(store):
         raise PreparationError("original generative live execution requires a V3 store")
-    require_original_live_store_path(store, run_id)
     return semantic_digest(
         "generative-original-live-store-v1",
         [str(store), run_id, _registry_generation(store)],

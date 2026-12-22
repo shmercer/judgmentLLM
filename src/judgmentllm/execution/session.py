@@ -382,8 +382,10 @@ class ExecutionSession:
         if self.prepared.manifest.original_live_store_sha256 is not None:
             from judgmentllm.preparation.store_identity import (
                 original_live_store_digest,
+                require_original_live_store_path,
             )
 
+            require_original_live_store_path(self.repository.root, self.run_id)
             if (
                 self.prepared.manifest.original_live_store_sha256
                 != original_live_store_digest(self.repository.root, self.run_id)

@@ -369,8 +369,10 @@ def _manifest(
         if spec.execution.original_only:
             from judgmentllm.preparation.store_identity import (
                 original_live_store_digest,
+                require_original_live_store_path,
             )
 
+            require_original_live_store_path(builder.repository.root, builder.run_id)
             manifest_data["original_live_store_sha256"] = original_live_store_digest(
                 builder.repository.root, builder.run_id
             )
