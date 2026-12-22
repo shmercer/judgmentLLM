@@ -39,7 +39,11 @@ from judgmentllm.native_schema_v2 import (
     NativeSchemaProjectionV2,
     project_native_schema_v2,
 )
-from judgmentllm.native_selection import NativeFeature, _features
+from judgmentllm.native_selection import (
+    NativeExecutionScopeUnavailable,
+    NativeFeature,
+    _features,
+)
 from judgmentllm.output_commitments import (
     MemberPropertyOrder,
     _property_orders,
@@ -405,7 +409,7 @@ def _selection(
     elif support == "supported" or (qualifier and support != "unsupported"):
         mechanism = cast(AnthropicMechanism, spec.prompt.native_mechanism)
     elif policy == "native" or (spec.strict_capabilities and support == "unknown"):
-        raise ValueError("Native output requires reviewed exact-scope qualification.")
+        raise NativeExecutionScopeUnavailable(support)
     else:
         mechanism = "text"
     native = mechanism != "text"

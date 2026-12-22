@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import cast
 
 from judgmentllm import gemini_types, vertex_types
+from judgmentllm._auth import _resolve_credentials  # pyright: ignore[reportPrivateUsage]
 from judgmentllm._bulk_dispatch import (
     BulkDispatch,
     BulkPermit,
@@ -75,6 +76,9 @@ from judgmentllm.persistence.models import (
     SubmissionRecord,
     TaskRecord,
     utc_now,
+)
+from judgmentllm.persistence.original_live_account import (
+    verify_original_live_credential,
 )
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.receipts import (
@@ -211,6 +215,7 @@ class ExecutionSession:
         self.fault = fault
         self.retry_policy = DEFAULT_RETRY_POLICY
         self.selected_retry_ids = selected_retry_ids
+        self.original_credential_checked = False
         with ReadOnlyRepository(store) as inspection:
             preflight_run_write(inspection, run_id)
         self.bootstrap = Repository(store)
@@ -906,11 +911,30 @@ class ExecutionSession:
                 tokens=tokens,
             )
         readiness = getattr(self.adapter, "validate_credentials", None)
-        check_before_claim = isinstance(
+        original_live = self.prepared.manifest.original_live_store_sha256 is not None
+        check_before_claim = original_live or isinstance(
             work.prepared, (PreparedDecisionsRequestV3, PreparedDecisionsRequestV4)
         )
         if check_before_claim and readiness is not None:
             readiness()
+        if original_live and not self.original_credential_checked:
+            credentials = getattr(self.adapter, "original_live_credential", None)
+            if credentials is None:
+                raise IntegrityError(
+                    "original live provider cannot bind the execution credential"
+                )
+            key = _resolve_credentials(self.spec.provider)._api_key()  # pyright: ignore[reportPrivateUsage]
+            verify_original_live_credential(
+                self.repository,
+                self.prepared.store,
+                self.run_id,
+                self.token,
+                self.spec.provider,
+                self.prepared.manifest_sha256,
+                key,
+            )
+            credentials.bind_original(key)
+            self.original_credential_checked = True
         if not rearm:
             self.claim(work, attempt)
             self.checkpoint("after_claim", work.prepared.request_uid)

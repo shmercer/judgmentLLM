@@ -301,6 +301,7 @@ def _console(
     root: Path,
     *args: str,
     key_name: str | None = None,
+    key_value: str = "synthetic-key-never-real",
     ok: bool = True,
     stderr_events: list[dict[str, Any]] | None = None,
     crash_after_forward: bool = False,
@@ -331,7 +332,7 @@ def _console(
         GOOGLE_GENAI_HTTP_CLIENT="httpx",
     )
     if key_name is not None:
-        env[key_name] = "synthetic-key-never-real"
+        env[key_name] = key_value
     if crash_after_forward:
         env["JUDGMENTLLM_SDK_FIXTURE_CRASH_AFTER_FORWARD"] = "1"
     result = subprocess.run(
@@ -368,6 +369,30 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     with Path(config["input"]).open("a", encoding="utf-8") as responses:
         responses.write('{"item_id":"009","text":"A second invented response."}\n')
     (tmp_path / "run.json").write_text(json.dumps(config), encoding="utf-8")
+
+    native = dict(config)
+    native["prompt"] = {
+        **config["prompt"],
+        "structured_output": "native",
+        "native_mechanism": "openai.responses.text.format",
+    }
+    (tmp_path / "native.json").write_text(json.dumps(native), encoding="utf-8")
+    refusal = _console(
+        tmp_path,
+        "runs",
+        "prepare",
+        "--run",
+        "native",
+        "--config",
+        "native.json",
+        ok=False,
+    )
+    assert refusal["error"]["category"] == "unsupported_capability"
+    assert (
+        refusal["error"]["message"]
+        == "Native output requires reviewed exact-scope qualification."
+    )
+    assert not (tmp_path / "wire.jsonl").exists()
 
     ref = ("--run", "001")
     prepared = _console(tmp_path, "runs", "prepare", *ref, "--config", "run.json")
@@ -425,6 +450,29 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
     assert _console(tmp_path, "runs", "status", *ref)["data"]["generative_run"] == saved
     _console(tmp_path, "runs", "resume", *ref, ok=False)
     assert wire.read_bytes() == first_send
+
+    rejected = _console(
+        tmp_path,
+        "runs",
+        "resume",
+        *ref,
+        "--expected-seal",
+        seal,
+        key_name="OPENAI_API_KEY",
+        key_value="synthetic-different-credential",
+        ok=False,
+    )
+    assert rejected["status"] == "error"
+    assert rejected["error"]["category"] == "validation"
+    assert "original provider credential" in rejected["error"]["message"]
+    assert "synthetic-different-credential" not in json.dumps(rejected)
+    assert wire.read_bytes() == first_send
+    assert (
+        _console(tmp_path, "runs", "status", *ref)["data"][
+            "untouched_original_requests"
+        ]
+        == 1
+    )
 
     settled = _console(
         tmp_path,

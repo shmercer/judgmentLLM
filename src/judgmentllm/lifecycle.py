@@ -421,6 +421,13 @@ def _checked_spec(spec_or_path: RunSpecification | str | Path) -> RunSpecificati
 
 def _safe_provider_diagnostic(error: BaseException) -> tuple[ErrorCategory, str] | None:
     """Unwrap only fixed adapter diagnostics, never arbitrary exception text."""
+    from judgmentllm._auth import OriginalLiveCredentialMismatch
+    from judgmentllm.native_selection import NativeExecutionScopeUnavailable
+
+    if isinstance(error, OriginalLiveCredentialMismatch):
+        return "validation", str(error)
+    if isinstance(error, NativeExecutionScopeUnavailable):
+        return "unsupported_capability", str(error)
     if (
         isinstance(error, LifecycleError)
         and error.category == "retry_account_unverified"
