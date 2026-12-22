@@ -40,3 +40,17 @@ task. Classify affected study steps as blocking when the researcher cannot
 complete them with the supplied materials. Remediate and repeat the affected
 tasks. Keep the technical offline witness, the human observer records and
 provider qualification linked to the same artifact identity.
+
+## Generative live rehearsal
+
+Add these tasks to the matching rubric or comparative session using the
+installed generative candidate, invented writing and the observer's isolated
+synthetic transport. Record any platform scope still awaiting native approval
+alongside the observer result.
+
+| Task | Evidence to record |
+| --- | --- |
+| Prepare an ordinary live run and review a saved request preview. | The researcher finds the model, exact route, planned work and native output format when admitted. Preview and status make zero provider sends. The documented original V3 store and saved reference are clear. |
+| Execute ordinary live and open its results from a new RStudio session. | One physical send is accounted for. Direct scores retain the expected rubric categories. Comparative winners map to the original essays. The verified result and physical usage open without credentials. |
+| Run the managed bulk case with two allowed concurrent requests. | The researcher can find progress, completion counts and the saved run. The observer records actual peak in-flight physical requests and distinct attempt IDs. Comparative original, reversal and repeat remain distinct even if the winner changes. |
+| Stop admitting new work at a bounded checkpoint and continue from fresh RStudio. | Previously completed work stays complete. Only untouched originals execute. Verify per-attempt usage and result reopening. Use a separate synthetic lost-reply witness to confirm uncertain submissions remain visible without another send. |

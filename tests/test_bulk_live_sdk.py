@@ -494,7 +494,9 @@ def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
         assert recovered["data"]["unresolved_submissions"] == 1
         assert recovered["data"]["results"] == 2
         assert recovered["data"]["untouched_original_requests"] == 0
-        assert len(wire.read_bytes().splitlines()) == 2
+        first, second = wire.read_bytes().splitlines()
+        assert first + b"\n" == original
+        assert "A second invented response." in json.loads(second)["body"]
 
 
 @pytest.mark.parametrize(
