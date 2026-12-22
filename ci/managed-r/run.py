@@ -56,15 +56,17 @@ def sample_batch_storage(store: Path, report: Path, done: threading.Event) -> No
                 return
 
 
-def verify_benchmark_capture(store: Path, capture: str, expected: int) -> None:
+def verify_benchmark_capture(store: Path, capture: str, expected: int) -> str:
     """Reconcile all member capture flags and check representative stored bodies."""
     with ManagedCatalog(store).snapshot_session() as session:
         repository = AuthorityRepository(session)
         rows = repository.connection.execute(
             "SELECT run_id,record_json FROM batch_member_receipts ORDER BY run_id,attempt_id"
         )
+        runs = set()
         count = 0
         for run_id, raw in rows:
+            runs.add(run_id)
             receipt = json.loads(raw)
             retained = ArtifactIdentity.model_validate(receipt["retained"])
             assert receipt["capture"] == capture
@@ -85,6 +87,8 @@ def verify_benchmark_capture(store: Path, capture: str, expected: int) -> None:
                     )
             count += 1
         assert count == expected
+    (run_id,) = runs
+    return run_id
 
 
 def launcher(stage: Path, source: Path, mode: str, root: Path) -> Path:
@@ -473,12 +477,28 @@ def batch_scheduling_witnesses(
         phase("reopen")
         assert events() == before_reopen
         if benchmark_requests is not None:
-            verify_benchmark_capture(
+            run_id = verify_benchmark_capture(
                 work / "batch-store", benchmark_capture, benchmark_requests
             )
             print(
                 f"Verified {benchmark_capture} capture on {benchmark_requests} member receipts."
             )
+            execute(
+                console,
+                "results",
+                "export",
+                "--run",
+                run_id,
+                "--store",
+                "batch-store",
+                "--format",
+                "jsonl",
+                "--json",
+                cwd=work,
+                env=env,
+                timeout=2100,
+            )
+            assert events() == before_reopen
         print(
             f"Batch scheduling {package} {provider}: {expected_outstanding} outstanding before release, collected {sizes} physical requests per job.",
             flush=True,
