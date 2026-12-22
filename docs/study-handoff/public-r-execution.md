@@ -29,7 +29,84 @@ The first admitted send of a saved original V3 run binds the configured credenti
 
 In the installed managed study setup use `prepare_scoring_batch()` followed by `submit_scoring_batch()`, or `prepare_pairwise_batch()` followed by `submit_pairwise_batch()`. Keep the returned run or original reference and schedule. After an accepted job, use the matching `collect_*_batch()` or eligible `resume_*_batch()` on that original work. Local `scoring_status()` and `pairwise_batch_status()` inspect the saved run. Keep the native provider job identity and usage when importing the results.
 
-For the current cache-off managed candidate, the public operations reach the ordinary OpenAI Responses and Anthropic Messages controllers and the original Gemini Developer controller. The Gemini Developer seal is carried by the public R package as preparation identity. Earlier provider-specific approval records still apply to their own historical routes. Explicit cache cases currently use a separate qualification controller. Cache-off ordinary R submission and Gemini Developer selected-member retry retain their existing gates. [Exact Batch case sheets](live-case-sheets.md) · [Cache qualification authority](cache-qualification-authority.md)
+For the current cache-off managed candidate, the public operations reach the ordinary OpenAI Responses and Anthropic Messages controllers and the original Gemini Developer controller. The packages check the original preparation, and dispatch uses the normally configured provider key. Earlier provider-specific approval records apply to their historical routes. Explicit cache cases use a separate qualification controller. Gemini Developer selected-member retry has its own qualification gate. [Exact Batch case sheets](live-case-sheets.md) · [Cache qualification authority](cache-qualification-authority.md)
+
+### Managed Anthropic Messages Batch
+
+Set `concurrency` when building an Anthropic Messages native Batch spec.
+It limits outstanding original jobs in that saved run. The default is one.
+Each job defaults to at most 5,000 physical requests or 32 MiB of encoded
+input, whichever comes first. A grouped rubric request counts once even
+when it scores several traits. The ordinary managed backend accepts larger
+targets of up to 25,000 requests and 128 MiB per job through the public
+preparation functions. Anthropic enforces the provider account's shared
+capacity. You can prepare and run the study without entering those quotas.
+[Batch partitioning, scheduling and recovery](../native-batch.md#ordinary-anthropic-messages-original-waves)
+
+```r
+# Use these execution settings when constructing the two Anthropic specs.
+rubric_exec <- rubricLLM::execution_spec(
+  "batch_native", grouping = "grouped", explanations = FALSE,
+  cache_policy = "off", concurrency = 2L
+)
+pair_exec <- pairwiseLLM::pairwise_execution(
+  "batch_native", grouping = "independent", explanations = FALSE,
+  cache_policy = "off", concurrency = 2L
+)
+
+# Set execution = rubric_exec in scoring_spec() and execution = pair_exec in pairwise_spec().
+# Use the original fixed pair schedule as pairs.
+# Use the default job sizes for the rubric run.
+rubricLLM::prepare_scoring_batch(rubric_spec, rubric_dir)
+# Optional larger job sizes for the independent fixed comparisons.
+prepared <- pairwiseLLM::prepare_pairwise_batch(
+  pair_spec, pairs, run_id, pair_store,
+  max_job_requests = 25000L, max_job_input_bytes = 128L * 1024L^2
+)
+reference <- prepared$reference
+```
+
+Keep the original rubric directory and save the comparative `reference`
+and `pairs`. Submit once with the configured `ANTHROPIC_API_KEY`. Use the
+same key for remote collection, eligible continuation and retry. An
+explicit collection call with `advance_waves = TRUE` can send queued jobs
+and incur charges. It uses the saved concurrency limit, starts queued jobs
+in sealed order and advances as verified slots become available. Use a
+bounded wait and check local status before continuing that same run.
+
+```r
+# Run once when ready to submit each workflow.
+rubricLLM::submit_scoring_batch(rubric_dir)
+pairwiseLLM::submit_pairwise_batch(reference, pairs = pairs)
+
+# Continue the same saved runs until the originals have settled.
+rubric_run <- rubricLLM::read_scoring_run(rubric_dir)
+rubricLLM::scoring_status(rubric_run)
+scoring <- rubricLLM::collect_scoring_batch(
+  rubric_run, wait_seconds = 600, advance_waves = TRUE, save_reference = TRUE
+)
+pairwiseLLM::pairwise_batch_status(reference)
+comparison <- pairwiseLLM::collect_pairwise_batch(
+  reference, pairs = pairs, wait_seconds = 600, advance_waves = TRUE
+)
+if (identical(comparison$status, "ok") && !is.null(comparison$result_cut)) {
+  saveRDS(list(reference = reference, pairs = pairs, result_cut = comparison$result_cut),
+          "comparison-original.rds")
+}
+```
+
+Collection without wave advancement reads accepted work. For managed
+Anthropic Messages, advance queued originals with the timed collection
+call shown above. Use local status to inspect an uncertain create and
+retain its original store. An unverified create holds its slot. When
+`attr(scoring, "result_reference")` is available, a fresh R session can
+read `scoring_batch_coverage(rubric_dir)` after verified settlement.
+For the comparative run, pass the three saved fields from
+`comparison-original.rds` to `import_pairwise_batch_results()` in a fresh
+session. A verified expiration
+can be selected explicitly through `retry_scoring_batch()` or
+`retry_pairwise_batch()`. Keep the original results and usage receipt when
+reopening the cumulative result after retry.
 
 ## Decisions
 

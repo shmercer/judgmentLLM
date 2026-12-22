@@ -1357,10 +1357,12 @@ requiring account quota information. The provider's 24-hour processing window an
 [Messages Batch limits](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 [Shared rate and queue limits](https://platform.claude.com/docs/en/api/rate-limits#message-batches-api)
 
-`batch submit` starts the first job. `batch resume` can advance one sealed
-job. `batch collect --wait --advance-waves` can start and advance the run
-within the existing overall wait and poll period. Collection without
-`--advance-waves` reads accepted jobs. A named per-shard create proof can be
+`batch submit` starts the first job. For the managed Messages controller,
+`batch collect --wait --advance-waves` starts eligible queued jobs within
+the existing overall wait and poll period. Collection without
+`--advance-waves` reads accepted jobs. Historical compatible wave seals
+also support advancing one eligible job with `batch resume`.
+A named per-shard create proof can be
 read offline, including after a receipt is retained and before its job is
 projected. An intent with uncertain acceptance keeps its slot across
 reopens. The original create is issued at most once.
