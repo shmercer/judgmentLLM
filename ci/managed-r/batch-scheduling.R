@@ -115,7 +115,7 @@ if (phase == "prepare") {
     collect(saved)
     check_status(saved, initial_jobs, members)
   } else if (phase == "capacity-freed") {
-    collect(saved)
+    collect(saved, seconds = 15)
     check_status(saved, 2L, 2L)
   } else if (phase == "advance") {
     collect(saved, advance = TRUE)

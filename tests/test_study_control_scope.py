@@ -60,6 +60,7 @@ def test_every_explicit_candidate_is_denied_by_ordinary_production_before_creden
         for index, selection in enumerate(suite_selections(suite)):
             _, spec = selected_configuration(PACKAGE, selection)
             module = importlib.import_module("judgmentllm.providers." + spec.provider)
+            monkeypatch.setattr(module, "_resolve_credentials", deny)
             adapter = getattr(
                 module,
                 {
