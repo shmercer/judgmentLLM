@@ -150,12 +150,177 @@ def generative_witnesses(
         run_case(provider, mode, exercise)
 
 
+def batch_scheduling_witnesses(
+    package: str,
+    stage: Path,
+    source: Path,
+    scratch: Path,
+    rscript: str,
+    env: dict[str, str],
+    *,
+    study_scale: bool = False,
+) -> None:
+    driver = scratch / "batch-scheduling.R"
+    driver.write_bytes((HERE / "batch-scheduling.R").read_bytes())
+    output = (
+        {
+            "scores": [
+                {"trait_id": trait, "category_label": "middle"}
+                for trait in ("01", "02")
+            ]
+        }
+        if package == "rubricLLM"
+        else {"winner_id": "essay_01"}
+    )
+    providers = {
+        "openai": ("OPENAI_API_KEY", "synthetic-batch-key", ("POST", "/v1/batches")),
+        "anthropic": (
+            "ANTHROPIC_API_KEY",
+            "synthetic-anthropic-original",
+            ("POST", "/v1/messages/batches"),
+        ),
+        "gemini": ("GOOGLE_API_KEY", "synthetic-gemini-developer-original", "create"),
+    }
+
+    def run_case(provider: str, *, limited: bool = False) -> None:
+        key_variable, key, create = providers[provider]
+        work = scratch / f"batch-scheduling-{provider}{'-capacity' if limited else ''}"
+        work.mkdir()
+        if limited:
+            (work / "explicit-capacity").touch()
+        if study_scale:
+            (work / "study-scale").touch()
+        (work / "scheduled-provider").write_text(provider + "\n", encoding="ascii")
+        console = launcher(stage, source, "batch-scheduling", work)
+        fixture = runpy.run_path(
+            str(source / "scripts" / f"{provider}_batch_fixture.py")
+        )
+        service = fixture["Service"](
+            work if provider == "gemini" else work / "service.sqlite"
+        )
+        if provider == "gemini":
+            for name, value in {
+                "study_prepare": True,
+                "study_pure_success": True,
+                "shards": 3,
+                "model": "models/gemini-3.5-flash-lite",
+                "pairwise": package == "pairwiseLLM",
+            }.items():
+                service.set(name, value)
+            for slot in range(3):
+                service.set("hold_job", True, slot)
+            events = service.calls
+        elif provider == "openai":
+            service.set("initial_status", "in_progress")
+            service.set("scheduling_output", json.dumps(output))
+            events = service.events
+        else:
+            service.set("status", "in_progress")
+            service.set("message_override", json.dumps(output))
+            events = service.events
+
+        def phase(name: str, *, with_key: bool = False) -> None:
+            local = {**env, "MANAGED_R_CONSOLE": str(console)}
+            if with_key:
+                local[key_variable] = key
+            measure = (
+                ("/usr/bin/time", "-f", "Peak child RSS %M KiB; wall %e s")
+                if study_scale
+                else ()
+            )
+            execute(
+                *measure,
+                rscript,
+                "--vanilla",
+                driver,
+                package,
+                name,
+                provider,
+                cwd=work,
+                env=local,
+                timeout=1800 if study_scale else 180,
+            )
+
+        phase("prepare")
+        assert not events()
+        phase("submit", with_key=True)
+        expected_outstanding = 2 if limited else 3
+        assert events().count(create) == expected_outstanding
+        phase("pending", with_key=True)
+        assert events().count(create) == expected_outstanding
+        if provider == "gemini":
+            assert "media" not in events()
+            for slot in range(3):
+                service.set("hold_job", False, slot)
+        elif provider == "openai":
+            assert not any(
+                method == "GET" and "/content" in path for method, path in events()
+            )
+            with service.connect() as db:
+                db.execute("UPDATE jobs SET body=json_set(body,'$.status','completed')")
+        elif limited:
+            service.set("status_by_job", {"2": "ended"})
+            phase("capacity-freed", with_key=True)
+            assert events().count(create) == 2
+            phase("advance", with_key=True)
+            assert events().count(create) == 3
+            service.set("status", "ended")
+        else:
+            assert not any(path.endswith("/results") for _, path in events())
+            service.set("status", "ended")
+        phase("collect", with_key=True)
+        before_reopen = events()
+        assert before_reopen.count(create) == 3
+        if provider == "gemini":
+            members = [service.get("keys", slot) for slot in range(3)]
+        elif provider == "openai":
+            with service.connect() as db:
+                members = [
+                    list(service.input_members(db, json.loads(row[0])["input_file_id"]))
+                    for row in db.execute("SELECT body FROM jobs ORDER BY id")
+                ]
+        else:
+            members = [
+                [
+                    row["custom_id"]
+                    for row in json.loads(service.body(ordinal))["requests"]
+                ]
+                for ordinal in range(1, 4)
+            ]
+        sizes = [len(job) for job in members]
+        assert sizes == ([5000, 5000, 1] if study_scale else [1, 1, 1])
+        assert len({key for job in members for key in job}) == sum(sizes)
+        phase("reopen")
+        assert events() == before_reopen
+        print(
+            f"Batch scheduling {package} {provider}: {expected_outstanding} outstanding before release, collected {sizes} physical requests per job.",
+            flush=True,
+        )
+        if study_scale:
+            sizes_bytes = [len(service.body(ordinal)) for ordinal in range(1, 4)]
+            assert max(sizes_bytes) <= 32 * 1024 * 1024
+            print(f"Encoded job bytes: {sizes_bytes}", flush=True)
+            peak = (
+                (work / "peak-local-dispatches.txt").read_text(encoding="ascii").strip()
+            )
+            print(f"Peak overlapping HTTP handlers: {peak}", flush=True)
+
+    if study_scale:
+        run_case("anthropic")
+        return
+    for provider in providers:
+        run_case(provider)
+    run_case("anthropic", limited=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", choices=["rubricLLM", "pairwiseLLM"])
     for name in ("checkout", "stage", "scratch", "r_driver", "socket_filter"):
         parser.add_argument(name, type=lambda value: Path(value).resolve())
     parser.add_argument("--require-public-generative", action="store_true")
+    parser.add_argument("--require-batch-scheduling", action="store_true")
+    parser.add_argument("--anthropic-batch-study-scale", action="store_true")
     options = parser.parse_args()
     os.umask(0o077)
     package = options.package
@@ -216,6 +381,12 @@ def main() -> None:
         env=env,
         timeout=420,
     )
+
+    if options.anthropic_batch_study_scale:
+        batch_scheduling_witnesses(
+            package, stage, source, scratch, rscript, env, study_scale=True
+        )
+        return
 
     def phase(name: str, work: Path, **changes: str) -> None:
         execute(
@@ -292,6 +463,8 @@ def main() -> None:
         "Messages Batch collected without submitting another job, then advanced and reopened.",
         flush=True,
     )
+    if options.require_batch_scheduling:
+        batch_scheduling_witnesses(package, stage, source, scratch, rscript, env)
     capabilities = json.loads(
         subprocess.check_output(
             [str(console), "--capabilities"], cwd=scratch, env=env, timeout=30

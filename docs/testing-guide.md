@@ -62,6 +62,13 @@ exit status before the final report.
   on the coordinated Package G workflows with the final common backend pin and
   `sdk-set` set to `study-batch`. Older pins that lack the generative protocol
   still exercise their existing Batch and Decisions witnesses.
+  Set `require-batch-scheduling` on the coordinated capacity-scheduling pin.
+  These synthetic phases verify three independently keyed jobs per provider,
+  remote acceptance before earlier jobs finish, collect-only calls, and
+  advancement after an explicit Anthropic processing allowance is freed.
+  The separate `--anthropic-batch-study-scale` runner option uses 10,001
+  physical requests and the default envelopes. It reports the physical and
+  byte allocation, timing, peak child RSS and synthetic HTTP overlap.
 - On the affected native OS, run the relevant pytest modules. For the full
   native Python run without coverage, use
   `uv run --offline --no-sync python ci/verify.py python --workers 2`.

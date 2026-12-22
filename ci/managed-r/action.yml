@@ -24,6 +24,10 @@ inputs:
     description: Require the Package G public generative saved-run witnesses on the installed pin
     required: false
     default: 'false'
+  require-batch-scheduling:
+    description: Require multi-job provider-capacity scheduling through installed public R functions
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -69,12 +73,16 @@ runs:
         DRIVER: ${{ inputs.driver }}
         FILTER: ${{ inputs.socket-filter }}
         REQUIRE_PUBLIC_GENERATIVE: ${{ inputs.require-public-generative }}
+        REQUIRE_BATCH_SCHEDULING: ${{ inputs.require-batch-scheduling }}
       run: |
         set -euo pipefail
         findmnt -n -o TARGET,FSTYPE,OPTIONS -T "$SCRATCH"
         flags=()
         if [[ "$REQUIRE_PUBLIC_GENERATIVE" == true ]]; then
           flags+=(--require-public-generative)
+        fi
+        if [[ "$REQUIRE_BATCH_SCHEDULING" == true ]]; then
+          flags+=(--require-batch-scheduling)
         fi
         "$STAGE/backend/bin/python" -IB "$GITHUB_ACTION_PATH/run.py" "$PACKAGE" "$CHECKOUT" \
           "$STAGE" "$SCRATCH" "$DRIVER" "$FILTER" "${flags[@]}" 2>&1 | tee "$STAGE/managed-r.log"
