@@ -207,6 +207,10 @@ class ExecutableRunManifest(ExecutionModel):
             raise ValueError(
                 "original live store binding differs from the execution scope"
             )
+        if self.original_live_store_identity_version != 2 and any(
+            source.generation.apfs_volume_id is not None for source in self.sources
+        ):
+            raise ValueError("APFS source binding requires an original APFS live store")
         if self.cache_policy_version == 3 and (
             self.execution.cache_policy != "explicit"
             or not (

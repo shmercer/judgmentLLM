@@ -75,9 +75,10 @@ the original store can publish and reopen a pinned settled result and usage cut.
 New original generative runs on writable local APFS bind the saved run to the
 volume UUID and to the directory and registry file identities. The mount's
 device number can change across a restart. Keep the same directory and registry
-when reopening or continuing a run. File-level copies and replaced registries
-fail the original-store check. Earlier APFS seals still require their original
-mount device assignment.
+when reopening or continuing a run. APFS source files retain their volume, file
+generation and exact-byte commitments across restart. File-level copies and
+replaced registries fail the original-store check. Earlier APFS seals that
+recorded mount device numbers still require the original assignment.
 
 ## Execution gates by route
 

@@ -78,7 +78,9 @@ from judgmentllm.preparation.freezing import (
     FileGenerationWitnesses,
     FileSignature,
     PreparationError,
+    apfs_source_signature,
     chunks,
+    open_original_apfs_source,
     require_signature,
     signature,
     verify_original,
@@ -125,6 +127,9 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.records import index_digest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.session import PreparedRun as PreparedRun
 from judgmentllm.preparation.session import RequestDependency as RequestDependency
+from judgmentllm.preparation.store_identity import (
+    new_original_live_store_identity_version,
+)
 
 if TYPE_CHECKING:
     from judgmentllm.anthropic_transport import AnthropicProductionContext
@@ -138,10 +143,16 @@ def _checkpoint(stage: str, source_id: str | None = None) -> None:
     """Deterministic fault-injection seam; receives identities, never content."""
 
 
-def _memory_source(path: Path) -> tuple[bytes, FileSignature, str]:
+def _memory_source(
+    path: Path, *, apfs_bound: bool = False
+) -> tuple[bytes, FileSignature, str]:
     """Read one assessment document in memory with independent verification."""
-    with path.open("rb") as stream:
-        generation = signature(path, stream)
+    with open_original_apfs_source(path) if apfs_bound else path.open("rb") as stream:
+        generation = (
+            apfs_source_signature(path, stream)
+            if apfs_bound
+            else signature(path, stream)
+        )
         data = bytearray()
         for block in chunks(stream):
             data.extend(block)
@@ -369,7 +380,6 @@ def _manifest(
         )
         if spec.execution.original_only:
             from judgmentllm.preparation.store_identity import (
-                new_original_live_store_identity_version,
                 original_live_store_digest,
                 require_original_live_store_path,
             )
@@ -838,6 +848,11 @@ def prepare_run(
                 checkpoint=_checkpoint,
                 memory_source=_memory_source,
                 record_reader=_read_record,
+                apfs_live_sources=(
+                    isinstance(spec, RunSpecV3)
+                    and spec.execution.original_only
+                    and new_original_live_store_identity_version() == 2
+                ),
             )
             builder.initial_root = initial
             builder.discovered = discovered
@@ -1529,7 +1544,11 @@ def _restore_context(
             source = by_location.get(str(path))
             if source is None:
                 raise PreparationError("configuration discovered an unfrozen source")
-            data, sig, digest = _memory_source(path)
+            data, sig, digest = (
+                _memory_source(path)
+                if source.generation.apfs_volume_id is None
+                else _memory_source(path, apfs_bound=True)
+            )
             if sig != source.generation or digest != source.raw_sha256:
                 raise PreparationError(
                     "configuration source differs from frozen identity"
@@ -1606,7 +1625,12 @@ def _restore_context(
                 ) as stream:
                     template = stream.read()
             else:
-                data, sig, digest = _memory_source(Path(source.original_location))
+                path = Path(source.original_location)
+                data, sig, digest = (
+                    _memory_source(path)
+                    if source.generation.apfs_volume_id is None
+                    else _memory_source(path, apfs_bound=True)
+                )
                 if sig != source.generation or digest != source.raw_sha256:
                     raise PreparationError(
                         "template source differs from frozen identity"

@@ -18,7 +18,7 @@ from pydantic import Field
 
 from judgmentllm.persistence.authority import ManagedCatalog, directory_uses_authority
 from judgmentllm.persistence.hashing import semantic_digest
-from judgmentllm.persistence.namespace import apfs_volume_uuid
+from judgmentllm.persistence.namespace import apfs_volume_uuid, require_local_apfs
 from judgmentllm.persistence.repository import run_directory_path
 from judgmentllm.preparation.freezing import PreparationError, regular_file_stat
 
@@ -208,6 +208,7 @@ def _apfs_registry_generation(store: Path) -> tuple[str, list[list[int]]]:
                 or root.st_dev != registry.st_dev
             ):
                 raise PreparationIdentityUnavailable
+            require_local_apfs(root_fd)
             volume = apfs_volume_uuid(root_fd)
             current_root, current_registry = _store_objects(store)
             if not os.path.samestat(root, current_root) or not os.path.samestat(
