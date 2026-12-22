@@ -668,8 +668,8 @@ def test_grouped_reserved_members_recycle_the_original_wal(
         assert [
             row[0]
             for row in repository.connection.execute(
-                    "SELECT length(body) FROM authority_content_chunks "
-                    "WHERE stage_id IN ('member-1','member-2') ORDER BY stage_id"
+                "SELECT length(body) FROM authority_content_chunks "
+                "WHERE stage_id IN ('member-1','member-2') ORDER BY stage_id"
             )
         ] == [256 * 1024, 64]
 
