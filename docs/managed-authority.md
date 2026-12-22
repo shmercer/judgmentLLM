@@ -220,14 +220,16 @@ sources are exhausted and the exact membership is settled.
 
 An ordinary managed Batch collector can reuse a checked repository scope
 for locally available records and admit a bounded source prefix in one
-reserved WAL transaction. It releases the repository before waiting for
-provider reads. Each admitted member's cursor step, screened evidence,
+reserved WAL transaction. Streaming collectors gather complete rows in
+memory ahead of the checked scope, and release the repository before waiting
+for provider reads. Each admitted member's cursor step, screened evidence,
 scientific results, usage and reserve debit share the checked commit.
 A rejected member stops the prefix and reports the failure. Recovery reads
 uncommitted members from the original accepted job or verified retained source.
 At intervals during collection, the writer checks live WAL size and can run a
-checked passive checkpoint. Reserved writes can continue while a reader pins
-some of the WAL. New admissions still follow the existing restart-checkpoint rule.
+checked passive checkpoint ahead of the new-work admission threshold. Reserved
+writes can continue while a reader pins some of the WAL. New admissions still
+follow the existing restart-checkpoint rule.
 
 Anthropic duplicate-response checks use a bounded set of response IDs from
 the owned run's checked receipt snapshot and the current prefix. At the

@@ -75,7 +75,7 @@ _BATCH_RESULT_TRANSACTION_ROWS = 16
 _BATCH_RESULT_SCOPE_ROWS = 256
 _BATCH_RESULT_BYTES = 1024 * 1024
 _BATCH_RESULT_SECONDS = 0.05
-_BATCH_CHECKPOINT_INTERVAL = 64
+_BATCH_CHECKPOINT_INTERVAL = 8
 _BATCH_RESPONSE_LOOKUP_ROWS = 128 * 1024
 _BATCH_RESPONSE_LOOKUP_BYTES = 16 * 1024 * 1024
 _RESPONSE_ID_QUERY = (
@@ -91,7 +91,7 @@ class BatchResultScope:
         self.executor = executor
         self.budget = budget
         self._transaction_rows: int = _BATCH_RESULT_TRANSACTION_ROWS
-        self._checkpoint_after = budget.result_rows + _BATCH_CHECKPOINT_INTERVAL
+        self._checkpoint_after = budget.result_rows + 1
         self._stack = ExitStack()
         self._repository: AuthorityRepository | None = None
         self._pending: list[
@@ -145,7 +145,8 @@ class BatchResultScope:
                 len(buffer) >= min(record_limit, _BATCH_RESULT_BYTES)
                 or lines >= _BATCH_RESULT_TRANSACTION_ROWS
                 or now >= self._source_deadline
-                or self.budget.result_rows + lines >= self.budget.options.max_result_rows
+                or self.budget.result_rows + lines
+                >= self.budget.options.max_result_rows
             )
         return self._draining_source
 

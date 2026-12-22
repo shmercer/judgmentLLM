@@ -91,6 +91,31 @@ def verify_benchmark_capture(store: Path, capture: str, expected: int) -> str:
     return run_id
 
 
+def write_benchmark_progress(
+    store: Path, run_id: str, expected: int, report: Path
+) -> None:
+    """Summarize admitted observations after collection without sampling the live catalog."""
+    with (
+        ManagedCatalog(store).snapshot_session() as session,
+        report.open("x", encoding="ascii", newline="") as stream,
+    ):
+        writer = csv.writer(stream)
+        writer.writerow(("observations", "local_invocation", "observation_timestamp"))
+        rows = session.connection.execute(
+            "SELECT owner_token,occurred_at FROM events "
+            "WHERE run_id=? AND kind='observation_recorded' ORDER BY event_seq",
+            (run_id,),
+        )
+        owners: dict[str, int] = {}
+        count = 0
+        interval = max(1, expected // 10)
+        for count, (owner, stamp) in enumerate(rows, 1):
+            ordinal = owners.setdefault(owner, len(owners) + 1)
+            if count in (1, expected) or count % interval == 0:
+                writer.writerow((count, ordinal, stamp))
+        assert count == expected
+
+
 def launcher(stage: Path, source: Path, mode: str, root: Path) -> Path:
     path = root / mode / "judgmentllm"
     path.parent.mkdir()
@@ -313,9 +338,17 @@ def batch_scheduling_witnesses(
                 local[key_variable] = key
             measure = ()
             if study_scale and sys.platform == "linux":
-                measure = ("/usr/bin/time", "-f", "Peak child RSS %M KiB; wall %e s")
+                measure = (
+                    "/usr/bin/time",
+                    "-f",
+                    "Peak child RSS %M KiB; wall %e s; user CPU %U s; system CPU %S s",
+                )
             elif study_scale and sys.platform == "darwin":
                 measure = ("/usr/bin/time", "-l")
+            timeout = 2100 if study_scale else 180
+            if benchmark_requests is not None and benchmark_requests > 10_001:
+                # Allow for large preparation and import outside the provider wait.
+                timeout = 10_800 if name != "collect" else 3600
             execute(
                 *measure,
                 rscript,
@@ -326,7 +359,7 @@ def batch_scheduling_witnesses(
                 provider,
                 cwd=work,
                 env=local,
-                timeout=2100 if study_scale else 180,
+                timeout=timeout,
             )
 
         phase("prepare")
@@ -408,6 +441,7 @@ def batch_scheduling_witnesses(
                 args=(work / "batch-store", work / "benchmark-storage.csv", done),
             )
             sampler.start()
+        collection_started = time.monotonic()
         try:
             for _ in range(passes if study_scale else 1):
                 phase("collect", with_key=True)
@@ -419,6 +453,7 @@ def batch_scheduling_witnesses(
                     "Study-scale collection exhausted its bounded public waits"
                 )
         finally:
+            phase_wall = time.monotonic() - collection_started
             if sampler is not None:
                 done.set()
                 sampler.join()
@@ -436,6 +471,9 @@ def batch_scheduling_witnesses(
                 f"Full public R collection: {benchmark_requests} requests in "
                 f"{total:.2f}s ({benchmark_requests / total:.3f} physical results/s).",
                 flush=True,
+            )
+            print(
+                f"Collection phase including local process transitions: {phase_wall:.2f}s"
             )
         before_reopen = events()
         assert before_reopen.count(create) == job_count
@@ -482,6 +520,12 @@ def batch_scheduling_witnesses(
             )
             print(
                 f"Verified {benchmark_capture} capture on {benchmark_requests} member receipts."
+            )
+            write_benchmark_progress(
+                work / "batch-store",
+                run_id,
+                benchmark_requests,
+                work / "benchmark-progress.csv",
             )
             execute(
                 console,
