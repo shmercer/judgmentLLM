@@ -1335,6 +1335,10 @@ the full original and accepted job counts on each page.
 Study submission reconstructs and screens each sealed row, verifies the
 complete POST size and digest, and sends the exact bytes through the guarded
 SDK from an owned temporary stream. SDK and transport retries are disabled.
+Managed study submission defaults to a 30-minute local operation budget.
+Managed scheduled collection uses the same per-pass default within the
+requested overall wait. The backend derives the omitted I/O and result-row
+limits from the seal. Explicit limits still apply.
 Minimal capture keeps the original input and result bodies hash-only in the
 run store. Full capture retains permitted artifacts for later inspection.
 

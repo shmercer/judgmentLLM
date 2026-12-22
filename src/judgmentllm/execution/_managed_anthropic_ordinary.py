@@ -107,6 +107,8 @@ from judgmentllm.providers.batch_protocol import BatchCreateBody
 
 # pyright: reportPrivateUsage=false
 
+_STUDY_SUBMIT_DEADLINE_SECONDS = 1800
+
 
 async def run_managed_anthropic_ordinary(
     action: str,
@@ -160,6 +162,33 @@ async def run_managed_anthropic_ordinary(
                 max_rows = max(max_rows, partition.max_requests)
                 if budget.scheduled is not None:
                     deadline_limit = 86_400
+                elif action == "submit":
+                    deadline_limit = _STUDY_SUBMIT_DEADLINE_SECONDS
+                if action in ("submit", "wait", "collect", "resume"):
+                    max_steps = max(
+                        max_steps, 128 + budget.payload_steps(partition.max_input_bytes)
+                    )
+                    defaults = {
+                        key: value
+                        for key, value in (
+                            ("max_io_steps", max_steps),
+                            ("max_result_rows", max_rows),
+                        )
+                        if key not in options.model_fields_set
+                    }
+                    if (
+                        action in ("submit", "wait")
+                        and "deadline_seconds" not in options.model_fields_set
+                    ):
+                        budget.deadline += (
+                            _STUDY_SUBMIT_DEADLINE_SECONDS - options.deadline_seconds
+                        )
+                        if budget.scheduled is not None:
+                            budget.deadline = min(
+                                budget.deadline, budget.scheduled.deadline
+                            )
+                        defaults["deadline_seconds"] = _STUDY_SUBMIT_DEADLINE_SECONDS
+                    options = budget.options = options.model_copy(update=defaults)
             if (
                 options.deadline_seconds > deadline_limit
                 or options.max_polls > 30

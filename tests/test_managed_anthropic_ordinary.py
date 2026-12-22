@@ -211,6 +211,60 @@ def test_typed_managed_messages_batch_defaults_to_one_slot(
     ]
 
 
+@pytest.mark.parametrize("explicit_deadline", [False, True], ids=["sized", "explicit"])
+def test_managed_messages_study_submit_preserves_explicit_deadline(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    explicit_deadline: bool,
+) -> None:
+    from judgmentllm.execution import _managed_anthropic_ordinary as controller
+
+    catalog = ManagedCatalog(private_directory / "active")
+    catalog.bootstrap()
+    config = write_case(private_directory / "inputs", capture="full")
+    spec = json.loads(config.read_bytes())
+    spec["model"] = "claude-haiku-5-5"
+    spec["generation"] = {"max_output_tokens": 1024}
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="anthropic.messages.output_config.format",
+    )
+    config.write_text(json.dumps(spec), encoding="utf-8")
+    ledger = Service(private_directory / "provider.sqlite")
+    original_init = AnthropicBatchAdapter.__init__
+    original_body = controller._sealed_create_body  # pyright: ignore[reportPrivateUsage]
+
+    def initialize(
+        self: AnthropicBatchAdapter, context: AnthropicBatchContextV1, **kwargs: Any
+    ) -> None:
+        kwargs["fixture_transport"] = httpx2.MockTransport(ledger.request)
+        original_init(self, context, **kwargs)
+
+    def delayed_body(owner: Any, adapter: Any, budget: Any, prepared: Any, shard: Any):
+        assert budget.options.max_io_steps > 1024
+        budget.deadline -= 31
+        return original_body(owner, adapter, budget, prepared, shard)
+
+    monkeypatch.setattr(AnthropicBatchAdapter, "__init__", initialize)
+    monkeypatch.setattr(controller, "_sealed_create_body", delayed_body)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
+    with installed(ledger, admit_legacy=False):
+        prepare_batch(config, store=catalog.root, run_id="bounded")
+        status = submit_batch(
+            "bounded",
+            store=catalog.root,
+            options=BatchControlOptionsV1(deadline_seconds=30)
+            if explicit_deadline
+            else None,
+        )
+        accepted = 0 if explicit_deadline else 1
+        assert status.batch.accepted_jobs == accepted
+        assert status.batch.unresolved_operations == 0
+        assert (
+            len([event for event in ledger.events() if event[0] == "POST"]) == accepted
+        )
+
+
 @pytest.mark.parametrize(
     "comparative,capture,lose_create,expire",
     [
