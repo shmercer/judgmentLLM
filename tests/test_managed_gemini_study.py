@@ -1,7 +1,7 @@
 """Configured Gemini study controls through the public managed backend."""
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import TypedDict
 
@@ -49,6 +49,7 @@ def _case(
     *,
     provider_capacity: bool = False,
     allowance: int | None = None,
+    max_requests: int | None = None,
 ) -> tuple[Service, ManagedCatalog, StoreSeal]:
     config = write_case(
         private_directory,
@@ -88,22 +89,29 @@ def _case(
     catalog = ManagedCatalog(private_directory / "store")
     catalog.bootstrap()
     service.set("study_prepare", True)
-    service.set("shards", 3 if provider_capacity else 2)
+    job_limit = max_requests or (1 if provider_capacity else 2)
+    service.set("shards", (3 + job_limit - 1) // job_limit)
     service.set("hold_job", True, 1)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", CONFIGURED_KEY)
     run = "001"
     if not provider_capacity:
+
+        def preserve_legacy_admission(
+            manifest: ExecutableRunManifestV20,
+        ) -> ExecutableRunManifestV20:
+            return manifest
+
         monkeypatch.setattr(
-            ExecutableRunManifestV20, "with_provider_capacity", lambda self: self
+            ExecutableRunManifestV20,
+            "with_provider_capacity",
+            preserve_legacy_admission,
         )
     prepared = prepare_batch(
         config,
         store=catalog.root,
         run_id=run,
-        job_size=BatchJobSizeV1(
-            max_requests=1 if provider_capacity else 2, max_input_bytes=65536
-        ),
+        job_size=BatchJobSizeV1(max_requests=job_limit, max_input_bytes=65536),
     )
     assert prepared.source_manifest_sha256 is not None
     kwargs: StoreSeal = {
@@ -181,12 +189,49 @@ def test_gemini_file_space_does_not_release_when_processing_finishes(
 
         class Later(datetime):
             @classmethod
-            def now(cls, tz=UTC):
+            def now(cls, tz: tzinfo | None = UTC) -> datetime:
                 return datetime.now(tz) + timedelta(hours=49)
 
         monkeypatch.setattr(_batch_processing, "datetime", Later)
         assert submit_batch("001", **kwargs).batch.accepted_jobs == 3
         assert service.calls(2).count("start") == service.calls(2).count("create") == 1
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (BatchControlOptionsV1(), (1800, 5000)),
+        (BatchControlOptionsV1(deadline_seconds=30, max_result_rows=2), (30, 2)),
+    ],
+)
+def test_managed_gemini_wait_applies_only_omitted_collection_limits(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: BatchControlOptionsV1,
+    expected: tuple[int, int],
+) -> None:
+    from judgmentllm.execution import _managed_gemini
+    from judgmentllm.execution.native_batch import GeminiInvocationBudget
+
+    service, _, kwargs = _case(
+        private_directory, monkeypatch, True, provider_capacity=True, max_requests=5000
+    )
+    with installed(service, developer_wire=True, configured=True):
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 1
+
+        class ObservedBudget(GeminiInvocationBudget):
+            def __init__(
+                self, options: BatchControlOptionsV1, *, waiting: bool, entered: float
+            ) -> None:
+                assert (options.deadline_seconds, options.max_result_rows) == expected
+                super().__init__(options, waiting=waiting, entered=entered)
+
+        monkeypatch.setattr(_managed_gemini, "GeminiInvocationBudget", ObservedBudget)
+        status = collect_batch(
+            "001", wait=True, wait_seconds=10, options=options, **kwargs
+        )
+        assert status.run_status == "completed"
+        assert service.calls().count("create") == 1
 
 
 def test_managed_gemini_reports_pressure_without_recreating_the_original(

@@ -105,24 +105,23 @@ async def run_managed_gemini(
                 )
             prepared.detach_managed_sources()
         settings = options or BatchControlOptionsV1()
-        if "max_io_steps" not in settings.model_fields_set:
-            context = manifest.batch_context
-            settings = settings.model_copy(
-                update={
-                    "max_io_steps": 1024
-                    + context.max_source_bytes // 65_536
-                    + 4 * context.limits.max_members
-                }
-            )
+        context = manifest.batch_context
+        defaults = {
+            "max_io_steps": 1024
+            + context.max_source_bytes // 65_536
+            + 4 * context.limits.max_members
+        }
         if manifest.original_admission == "provider_capacity":
-            defaults = {
-                name: value
-                for name, value in (
-                    ("max_result_rows", manifest.batch_context.limits.max_members),
-                    ("deadline_seconds", 1800 if action in ("submit", "wait") else 30),
-                )
-                if name not in settings.model_fields_set
-            }
+            defaults.update(
+                max_result_rows=max(
+                    settings.max_result_rows, context.limits.max_members
+                ),
+                deadline_seconds=1800 if action in ("submit", "wait") else 30,
+            )
+            settings = BatchControlOptionsV1.model_validate(
+                defaults | settings.model_dump(exclude_unset=True)
+            )
+        elif "max_io_steps" not in settings.model_fields_set:
             settings = settings.model_copy(update=defaults)
         budget = GeminiInvocationBudget(
             settings, waiting=action == "wait", entered=entered
