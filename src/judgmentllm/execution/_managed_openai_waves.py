@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import secrets
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING
 
 from judgmentllm._auth import _resolve_credentials
@@ -27,6 +28,7 @@ from judgmentllm.execution._batch_processing import (
 from judgmentllm.execution._managed_openai_operations import (
     dispatch_openai_original,
     managed_openai_input,
+    record_openai_pressure,
 )
 from judgmentllm.execution._managed_openai_ordinary import (
     collect_original,
@@ -162,6 +164,7 @@ async def run_managed_openai_waves(
         return result
 
     if partition.original_admission == "provider_capacity":
+        adapter.publish_diagnostic = partial(record_openai_pressure, owner)
         capacity = manifest.execution.batch_capacity
         return await _drive_provider_capacity(
             action,

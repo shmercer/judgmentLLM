@@ -26,7 +26,9 @@ from judgmentllm.batch_models import (
 # pyright: reportPrivateUsage=false
 from judgmentllm.execution._batch_processing import (
     require_processing_room,
+    reserve_gemini_upload,
     reserve_processing,
+    retain_provider_pressure,
 )
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution.gemini_batch import (
@@ -213,6 +215,20 @@ class ManagedGeminiOperations:
 
             def publish() -> None:
                 fact(repository, run_id, token, "cursor", entity, record)
+                if (
+                    isinstance(self.manifest, ExecutableRunManifestV20)
+                    and self.manifest.original_admission is not None
+                    and record.stage in ("start", "finalize", "create")
+                    and record.phase == "completion"
+                    and record.status == 429
+                ):
+                    retain_provider_pressure(
+                        repository,
+                        run_id,
+                        token,
+                        record.scope_id,
+                        "create" if record.stage == "create" else "upload",
+                    )
 
             digest = bytes_digest(canonical_bytes(record))
             if (
@@ -546,6 +562,10 @@ class ManagedGeminiOperations:
             if blocked is not None:
                 raise IntegrityError(
                     "Managed Gemini original lacks its required predecessor evidence"
+                )
+            if parallel and kind == "upload":
+                reserve_gemini_upload(
+                    repository, intent, self._processing_key, shard.input.byte_length
                 )
             if uploaded is not None:
                 _, receipt = self._read_operation(repository, shard, "upload")

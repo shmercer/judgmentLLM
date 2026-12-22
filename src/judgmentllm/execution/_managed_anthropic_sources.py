@@ -19,6 +19,7 @@ from judgmentllm.batch_models import (
     BatchMemberV1,
 )
 from judgmentllm.execution import _anthropic_batch_failure
+from judgmentllm.execution._batch_processing import retain_provider_pressure
 from judgmentllm.execution.anthropic_batch import (
     _READY,
     _terminal,
@@ -112,6 +113,22 @@ def publish_anthropic_diagnostic(
                 "anthropic-http:" + diagnostic.call_id,
                 diagnostic,
             )
+            partition = manifest.ordinary_partition
+            if (
+                partition is not None
+                and partition.original_admission is not None
+                and diagnostic.stage == "create"
+                and diagnostic.phase == "completion"
+                and diagnostic.intent_id is not None
+                and diagnostic.http_status == 429
+            ):
+                retain_provider_pressure(
+                    repository,
+                    owner.run_id,
+                    owner.owner.token,
+                    diagnostic.intent_id,
+                    "create",
+                )
 
         repository.record_reserved_fact(
             ReservedEvidence(

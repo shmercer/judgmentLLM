@@ -1655,9 +1655,13 @@ def _render_audit(
         companion("operations", operations(), operation_model)
 
         def controls() -> Iterator[EvidenceModel]:
+            from judgmentllm.batch_models import BatchProviderPressureV1
             from judgmentllm.execution._batch_processing import (
+                FILE_SPACE,
+                PRESSURE,
                 PROCESSING,
                 BatchProcessingReservationV1,
+                GeminiUploadReservationV1,
             )
 
             models = {
@@ -1701,6 +1705,10 @@ def _render_audit(
                 )
                 if kind == "cursor" and entity.startswith(PROCESSING):
                     private = BatchProcessingReservationV1
+                if kind == "cursor" and entity.startswith(PRESSURE):
+                    private = BatchProviderPressureV1
+                if kind == "cursor" and entity.startswith(FILE_SPACE):
+                    private = GeminiUploadReservationV1
                 if (
                     isinstance(manifest, ExecutableRunManifestV13)
                     and manifest.ordinary_partition is not None

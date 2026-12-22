@@ -145,6 +145,19 @@ reservations against the share. Unknown creates retain their reservations.
 An optional allowance does not reserve capacity at the provider.
 Omit it for ordinary provider admission. Use an explicitly advancing wait
 to start queued originals and a collect-only pass to read accepted work.
+For Responses, the scheduler also checks the documented create rate against
+recent managed creates it can attribute to that credential in the same store.
+A recorded HTTP 429 on upload or create is visible in Batch status as
+`provider_pressure`. The scheduler ends that pass and keeps the exact
+operation held when acceptance or nonacceptance is still unresolved.
+Gemini Developer applies the published concurrent-job and File storage limits
+to known work within the same credential scope in the managed store. Uploads
+with uncertain acceptance hold space. Acknowledged upload reservations account
+for the documented File retention period independently of job completion.
+Other clients and generated Files can consume more space. The provider
+enforces actual project limits.
+[Gemini Batch limits](https://aistudio.google.com/docs/rate-limits#batch-api) ·
+[Files API storage and retention](https://aistudio.google.com/docs/files#usage-info)
 
 The private selector takes a V2 plan and an already classified synthetic
 job-state snapshot. State keys include the source seal and ordered member keys

@@ -31,6 +31,7 @@ from judgmentllm.batch_models import (
     BatchOperationReceiptV1,
     BatchOriginalAuditV1,
     BatchProcessingCapacityStatusV1,
+    BatchProviderPressureV1,
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
@@ -1066,10 +1067,34 @@ def _batch_status(
                 ),
             )
             collection = None
+            provider_pressure: tuple[BatchProviderPressureV1, ...] = ()
             original = None
             openai_capacity = None
             gemini_capacity = None
             anthropic_capacity = None
+            if managed and batch_detail.unresolved_operations:
+                from judgmentllm.execution._batch_processing import PRESSURE
+                from judgmentllm.persistence.native_batch import latest
+
+                provider_pressure = tuple(
+                    note
+                    for (entity,) in repository.connection.execute(
+                        "SELECT entity_id FROM batch_facts WHERE run_id=? AND kind='cursor' "
+                        "AND entity_id LIKE ? ORDER BY fact_seq DESC LIMIT 16",
+                        (identifier, PRESSURE + "%"),
+                    )
+                    if (
+                        note := latest(
+                            repository,
+                            identifier,
+                            "cursor",
+                            entity,
+                            BatchProviderPressureV1,
+                            require_retained=True,
+                        )
+                    )
+                    is not None
+                )
             if isinstance(manifest, ExecutableRunManifestV13):
                 if manifest.ordinary_partition is not None:
                     from judgmentllm.execution._openai_original_waves import (
@@ -1235,6 +1260,7 @@ def _batch_status(
             openai_capacity=openai_capacity,
             gemini_capacity=gemini_capacity,
             anthropic_capacity=anthropic_capacity,
+            provider_pressure=provider_pressure,
             processing_capacity=BatchProcessingCapacityStatusV1(
                 basis=capacity.basis,
                 amount=capacity.amount,
@@ -1408,6 +1434,7 @@ async def _control_managed_batch(
             )
             scheduled.local_progress |= budget.result_rows > 0
             scheduled.interrupted |= interrupted
+            scheduled.interrupted |= bool(status.provider_pressure)
         if action == "submit" and receipt is not None:
             status = status.model_copy(update={"create_receipt": receipt})
         if status.outcome == "ok" and (
@@ -1487,6 +1514,7 @@ async def _control_managed_gemini_batch(
         status = _batch_status(identifier, root)
         if scheduled is not None:
             scheduled.pending |= pending
+            scheduled.interrupted |= bool(status.provider_pressure)
         if failed:
             return status.model_copy(update={"outcome": "error"})
         if status.outcome == "ok" and (

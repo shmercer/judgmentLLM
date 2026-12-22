@@ -58,6 +58,9 @@ from judgmentllm.planning import stable_id
         pytest.param(False, "full", False, 0, "two", id="queue-allowance-rubric"),
         pytest.param(True, "full", False, 0, "two", id="queue-allowance-comparative"),
         pytest.param(False, "full", False, 0, "rate", id="job-creation-rate"),
+        pytest.param(
+            False, "full", False, 0, "pressure", id="provider-create-pressure"
+        ),
     ],
 )
 def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
@@ -195,6 +198,18 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         service.set("initial_status", "expired")
     elif provider_capacity:
         service.set("initial_status", "in_progress")
+    if provider_capacity == "pressure":
+        service.set("reject_create_for_capacity", True)
+        partial = submit_batch("ordinary", store=catalog.root)
+        assert partial.outcome == "partial"
+        assert partial.batch.accepted_jobs == 0
+        assert partial.batch.unresolved_operations == 1
+        (pressure,) = partial.provider_pressure
+        assert pressure.http_status == 429 and pressure.operation == "create"
+        service.set("reject_create_for_capacity", False)
+        assert submit_batch("ordinary", store=catalog.root).batch.accepted_jobs == 0
+        assert service.events() == [("POST", "/v1/files"), ("POST", "/v1/batches")]
+        return
     accepted = submit_batch("ordinary", store=catalog.root)
     if provider_capacity:
         admitted = 3 if provider_capacity == "all" else 2

@@ -396,6 +396,13 @@ class BatchProcessingCapacityStatusV1(EvidenceModel):
     unit: Literal["physical_requests", "estimated_model_input_tokens"]
 
 
+class BatchProviderPressureV1(EvidenceModel):
+    record_type: Literal["batch_provider_pressure_v1"] = "batch_provider_pressure_v1"
+    operation_id: SHA256
+    operation: Literal["upload", "create"]
+    http_status: Literal[429] = 429
+
+
 class BatchRunStatusV1(EvidenceModel):
     run_id: ID
     run_status: RunState
@@ -437,6 +444,9 @@ class BatchRunStatusV1(EvidenceModel):
     )
     processing_capacity: BatchProcessingCapacityStatusV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    provider_pressure: tuple[BatchProviderPressureV1, ...] = Field(
+        default=(), exclude_if=lambda value: not value
     )
 
 

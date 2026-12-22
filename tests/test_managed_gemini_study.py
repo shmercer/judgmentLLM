@@ -1,6 +1,7 @@
 """Configured Gemini study controls through the public managed backend."""
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypedDict
 
@@ -151,6 +152,40 @@ def test_managed_gemini_admits_originals_before_any_processing_finishes(
             service.set("hold_job", False, slot)
         assert resume_batch("001", **kwargs).run_status == "completed"
         assert service.calls().count("create") == 3
+
+
+def test_gemini_file_space_does_not_release_when_processing_finishes(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.execution import _batch_processing
+
+    service, catalog, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    with authority_repository(catalog, read_only=True) as repository:
+        sizes = [
+            json.loads(row[0])["input"]["byte_length"]
+            for row in repository.connection.execute(
+                "SELECT record_json FROM batch_preparations ORDER BY ordinal"
+            )
+        ]
+    monkeypatch.setattr(_batch_processing, "GEMINI_FILE_STORAGE_BYTES", sum(sizes[:2]))
+    service.set("hold_job", False, 1)
+    with installed(service, developer_wire=True, configured=True):
+        initial = submit_batch("001", **kwargs)
+        assert initial.batch.accepted_jobs == 2
+        resume_batch("001", **kwargs)
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 2
+        assert not service.calls(2)
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=UTC):
+                return datetime.now(tz) + timedelta(hours=49)
+
+        monkeypatch.setattr(_batch_processing, "datetime", Later)
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 3
+        assert service.calls(2).count("start") == service.calls(2).count("create") == 1
 
 
 @pytest.mark.parametrize("comparative", [False, True])

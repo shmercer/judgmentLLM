@@ -11,12 +11,14 @@ from pydantic import Field
 from judgmentllm.batch_models import (
     AnthropicBatchStatusV1,
     BatchOperationIntentV1,
+    BatchOperationReceiptV1,
+    BatchProviderPressureV1,
     OpenAIBatchStatusV1,
 )
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.gemini_batch_models import GeminiStudyBatchJobV1
 from judgmentllm.lifecycle_models import LifecycleError
-from judgmentllm.persistence.hashing import canonical_bytes
+from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.models import SHA256, IntegrityError
 from judgmentllm.persistence.native_batch import fact, latest
 
@@ -26,7 +28,10 @@ if TYPE_CHECKING:
 
 
 PROCESSING = "batch-processing:"
+PRESSURE = "batch-provider-pressure:"
+FILE_SPACE = "gemini-batch-file-space:"
 OPENAI_CREATES_PER_HOUR = 2000
+GEMINI_FILE_STORAGE_BYTES = 20_000_000_000
 Provider = Literal["openai", "anthropic", "gemini"]
 _STATUS = {
     "openai": OpenAIBatchStatusV1,
@@ -47,6 +52,116 @@ class BatchProcessingReservationV1(EvidenceModel):
     model: str
     intent_id: SHA256
     demand: int = Field(gt=0)
+
+
+class GeminiUploadReservationV1(EvidenceModel):
+    record_type: Literal["gemini_upload_reservation_v1"] = (
+        "gemini_upload_reservation_v1"
+    )
+    scope_sha256: SHA256
+    upload_id: SHA256
+    input_bytes: int = Field(gt=0)
+
+
+def _credential_scope(
+    repository: AuthorityRepository, provider: Provider, key: str
+) -> str:
+    return hmac.digest(
+        key.encode(),
+        canonical_bytes(
+            ["batch-processing-v1", provider, repository.original_generation.hex()]
+        ),
+        "sha256",
+    ).hex()
+
+
+def reserve_gemini_upload(
+    repository: AuthorityRepository, intent: BatchOperationIntentV1, key: str, size: int
+) -> None:
+    if intent.kind != "upload":
+        raise IntegrityError("Only a Gemini Batch upload can reserve File storage")
+    scope = _credential_scope(repository, "gemini", key)
+    used = 0
+    before = datetime.now(UTC) - timedelta(hours=48)
+    for sibling, entity in repository.connection.execute(
+        "SELECT run_id,entity_id FROM batch_facts WHERE kind='cursor' AND entity_id LIKE ? "
+        "AND json_extract(record_json,'$.scope_sha256')=?",
+        (FILE_SPACE + "%", scope),
+    ):
+        reservation = latest(
+            repository,
+            sibling,
+            "cursor",
+            entity,
+            GeminiUploadReservationV1,
+            require_retained=True,
+        )
+        if reservation is None or (
+            reservation.scope_sha256,
+            FILE_SPACE + reservation.upload_id,
+        ) != (scope, entity):
+            raise IntegrityError(
+                "Gemini File reservation differs from its original upload"
+            )
+        receipt = latest(
+            repository,
+            sibling,
+            "operation",
+            reservation.upload_id,
+            BatchOperationReceiptV1,
+            require_retained=True,
+        )
+        if receipt is not None and receipt.outcome == "accepted":
+            if receipt.instance_id != reservation.upload_id:
+                raise IntegrityError(
+                    "Gemini File evidence differs from its original upload"
+                )
+            acknowledged = repository.connection.execute(
+                "SELECT occurred_at FROM events WHERE run_id=? AND kind='artifact_registered' "
+                "AND entity_kind='artifact' AND entity_id=? ORDER BY event_seq LIMIT 1",
+                (sibling, bytes_digest(canonical_bytes(receipt))),
+            ).fetchone()
+            if (
+                acknowledged is not None
+                and datetime.fromisoformat(acknowledged[0]) <= before
+            ):
+                continue
+        used += reservation.input_bytes
+    if used + size > GEMINI_FILE_STORAGE_BYTES:
+        raise ProcessingCapacityBusy
+    fact(
+        repository,
+        intent.run_id,
+        intent.owner_token,
+        "cursor",
+        FILE_SPACE + intent.instance_id,
+        GeminiUploadReservationV1(
+            scope_sha256=scope, upload_id=intent.instance_id, input_bytes=size
+        ),
+    )
+
+
+def retain_provider_pressure(
+    repository: AuthorityRepository,
+    run_id: str,
+    owner_token: str,
+    operation_id: str,
+    operation: Literal["upload", "create"],
+) -> None:
+    """Record observed pressure without inferring that a job was not created."""
+    if not repository.connection.execute(
+        "SELECT 1 FROM batch_operations WHERE run_id=? AND instance_id=? AND kind=?",
+        (run_id, operation_id, operation),
+    ).fetchone():
+        raise IntegrityError("Batch capacity response lacks its durable operation")
+    fact(
+        repository,
+        run_id,
+        owner_token,
+        "cursor",
+        PRESSURE + operation_id,
+        BatchProviderPressureV1(operation_id=operation_id, operation=operation),
+    )
 
 
 def reserve_processing(
@@ -97,13 +212,7 @@ def require_processing_room(
     job_limit: int | None,
 ) -> str:
     """Check known queue and rate limits before starting provider work."""
-    scope = hmac.digest(
-        key.encode(),
-        canonical_bytes(
-            ["batch-processing-v1", provider, repository.original_generation.hex()]
-        ),
-        "sha256",
-    ).hex()
+    scope = _credential_scope(repository, provider, key)
     if capacity is not None and demand > capacity.amount:
         raise LifecycleError(
             "validation",
