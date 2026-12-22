@@ -169,8 +169,13 @@ def _checked_context(context: GeminiProductionContext) -> GeminiProductionContex
     ):
         raise TransportIntegrityError()
     qualifier = context.kind != "gemini-production-v1"
+    package_g = (
+        context.kind == "gemini-study-candidate-v1"
+        and scope.model == "gemini-3.5-flash-lite"
+    )
     if context.google_wire_runtime is not None and (
-        context.google_wire_runtime != GOOGLE_WIRE_RUNTIME or qualifier
+        context.google_wire_runtime != GOOGLE_WIRE_RUNTIME
+        or (qualifier and not package_g)
     ):
         raise TransportIntegrityError()
     if qualifier != (context.source_commit is not None):

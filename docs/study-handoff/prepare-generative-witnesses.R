@@ -28,16 +28,11 @@ routes <- list(
   anthropic = c(endpoint = "messages", model = "claude-haiku-5-5", schema = "anthropic.messages.output_config.format"),
   gemini = c(endpoint = "models.generate_content", model = "gemini-3.5-flash-lite", schema = "gemini.generate_content.response_json_schema")
 )
-essays <- data.frame(item_id = c("001", "002", "003"), text = c(
-  paste("I can see a museum online before breakfast. Still, I do not think the internet makes traveling unnecessary.",
-        "On a trip I have to use another language with real people. When I ordered food abroad, I learned more from a short conversation than from a list of words.",
-        "Travel costs money and online tours are helpful, but a video cannot let me ask the same questions in the place itself.",
-        "In short, the internet helps us prepare and learn from home. It should give us more reasons to travel when we can.", sep = "\n\n"),
-  "Some people say the internet makes traveling unnecessary. I disagree. You can see a city on a screen, but you cannot climb its stairs or talk to people at its train station. Online travel is cheaper, and I use it to look up places. It still feels different. We can use both.",
-  paste("For many journeys the internet is enough. A video call can save a long trip for a meeting, and virtual tours let students see places they cannot afford to visit.",
-        "Of course a video cannot replace the food, weather or conversations on a holiday. That matters to tourists, though it matters less when the goal is simply to share information.",
-        "So the best choice depends on the purpose of the trip. Meet online when you can and travel when being there adds something.", sep = "\n\n")
-))
+essays_file <- file.path(study, "package-g", "responses.jsonl")
+stopifnot(identical(digest::digest(essays_file, algo = "sha256", file = TRUE),
+                    "1d32cfd42d3d211a043c69fe15a7a05a6c0bfe385a2de10f86b8174cb820bef4"))
+essays <- jsonlite::stream_in(file(essays_file), verbose = FALSE)[, c("item_id", "text")]
+stopifnot(identical(essays$item_id, c("001", "002", "003")))
 rubric <- rubricLLM::read_rubric(inputs[[1L]])
 archived_criteria <- yaml::read_yaml(inputs[[3L]])$criteria
 criteria <- do.call(rbind, lapply(Filter(function(entry) identical(entry$trait_id, "support"),

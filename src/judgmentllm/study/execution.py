@@ -26,7 +26,7 @@ from judgmentllm.providers.protocol import PreparedRequest, ProviderIntegrityErr
 from judgmentllm.qualification import _source_commit
 from judgmentllm.study.admission import candidate_context, spec_digest, study_generation
 from judgmentllm.study.budget import BudgetLedger, BudgetStop, immutable
-from judgmentllm.study.definitions import ROUTES
+from judgmentllm.study.definitions import PACKAGE_G_NATIVE_ADMISSION, ROUTES
 from judgmentllm.study.plans import load_proposal, verify_wire
 from judgmentllm.study.records import Authorization, Case, Proposal
 
@@ -51,9 +51,12 @@ class CredentialBinding(NativeModel):
 
 def _proof(root: Path, digest: str) -> bytes:
     path = root / (digest + ".json")
-    if path.is_symlink() or bytes_digest(path.read_bytes()) != digest:
+    if path.is_symlink() or not path.is_file():
         raise ValueError("Independent evidence commitment differs")
-    return path.read_bytes()
+    raw = path.read_bytes()
+    if bytes_digest(raw) != digest:
+        raise ValueError("Independent evidence commitment differs")
+    return raw
 
 
 def _verify_proofs(case: Case, proofs: Path, *, credentials: bool) -> None:
@@ -119,7 +122,12 @@ class _StudyGuard:
             raise ProviderIntegrityError("Study guard authority is unavailable")
         self.spec_sha256 = spec_digest(spec)
         self.source = source
-        self.context = candidate_context(spec, source)
+        self.context = candidate_context(
+            spec,
+            source,
+            package_g=proposal is not None
+            and proposal.suite == PACKAGE_G_NATIVE_ADMISSION,
+        )
         self.proposal, self.case, self.directory, self.ledger, self.proofs = (
             proposal,
             case,
@@ -363,6 +371,13 @@ def case_report(directory: Path, case: Case) -> dict[str, Any]:
             output is not None and output > case.reserved_output_tokens
         ):
             row["reason"] = "token_reservation_exceeded"
+        elif case.selection.package_g and (
+            case.eligibility is None
+            or case.eligibility.billable_input_bound is None
+            or (inputs is not None and inputs > case.eligibility.billable_input_bound)
+            or (output is not None and output > case.eligibility.billable_output_bound)
+        ):
+            row["reason"] = "package_g_billable_bound_review_required"
         elif tier is None or tier.requires_tier_review:
             row["reason"] = "served_tier_review_required"
         elif tier.outcome == "unexpected":
@@ -375,6 +390,13 @@ def case_report(directory: Path, case: Case) -> dict[str, Any]:
             or any(r.status not in {"complete", "invalid"} for r in results)
         ):
             row["reason"] = "terminal_failure_or_unresolved_assessment"
+        elif case.selection.package_g and (
+            diagnostic.canonical_valid is not True
+            or any(result.status != "complete" for result in results)
+            or inputs is None
+            or output is None
+        ):
+            row["reason"] = "package_g_native_admission_evidence_incomplete"
         else:
             row.update(
                 continuation_allowed=True,

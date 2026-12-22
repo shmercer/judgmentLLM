@@ -19,6 +19,9 @@ from judgmentllm.study.definitions import (
     HOLISTIC,
     MODELS,
     ORIGINAL_SUITES,
+    PACKAGE_G_LIMITS,
+    PACKAGE_G_MODELS,
+    PACKAGE_G_NATIVE_ADMISSION,
     SCENARIOS,
     STUDY_VERSION,
     SUITES,
@@ -61,6 +64,13 @@ class StudyRecord(NativeModel):
             ):
                 if key in values and type(values[key]) is not bool:
                     raise ValueError("Study consent requires explicit booleans")
+            if values.get("package_g") is not None and values["package_g"] is not True:
+                raise ValueError("Package G requires an exact true scope flag")
+            if (
+                values.get("billable_input_bound") is not None
+                and type(values["billable_input_bound"]) is not int
+            ):
+                raise ValueError("Billable input bound requires an integer")
         return handler(value)
 
 
@@ -80,9 +90,20 @@ class Selection(StudyRecord):
     control_condition: Literal["A", "B", "T0", "T1"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    package_g: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def control_scope(self) -> Selection:
+        if self.package_g is not None and (
+            (self.provider, self.model, self.tier) not in PACKAGE_G_MODELS
+            or self.scenario not in {"grouped_scores", "cj"}
+            or self.trait_id != ("support" if self.scenario == "cj" else None)
+            or self.reversed
+            or self.control_condition is not None
+        ):
+            raise ValueError("Package G supports only the six fixed admission cases")
         if self.control_condition is not None and (
             (self.provider, self.model) not in MODELS
             or self.scenario not in EXTENSION_CAPS
@@ -116,6 +137,12 @@ class Eligibility(StudyRecord):
     billable_output_bound: int = Field(gt=0, le=8192)
     served_outcomes_verified: Literal[True]
     billable_served_tiers: tuple[ID, ...] = Field(min_length=1)
+    payload_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    billable_input_bound: int | None = Field(
+        default=None, gt=0, le=32768, exclude_if=lambda value: value is None
+    )
 
 
 class OutcomePrice(StudyRecord):
@@ -245,6 +272,17 @@ class Case(StudyRecord):
             or self.eligibility.billable_output_bound < self.max_output_tokens
         ):
             raise ValueError("Eligibility scope differs")
+        if (
+            self.selection.package_g
+            and self.eligibility is not None
+            and (
+                self.eligibility.payload_sha256 != self.payload_sha256
+                or self.eligibility.billable_input_bound is None
+            )
+        ):
+            raise ValueError(
+                "Package G eligibility must bind exact payload and billed input"
+            )
         expected = (
             ()
             if self.eligibility
@@ -282,10 +320,23 @@ class Proposal(StudyRecord):
             != (count, Decimal(dollars), seconds)
             or len(self.calls) != count
             or len({c.case_id for c in self.calls}) != count
+            or any(
+                bool(c.selection.package_g)
+                != (self.suite == PACKAGE_G_NATIVE_ADMISSION)
+                for c in self.calls
+            )
         ):
             raise ValueError("Suite limits or cases differ")
         if self.status == "sealed" and any(c.blockers for c in self.calls):
             raise ValueError("Unresolved gates prevent sealing")
+        if (
+            self.suite == PACKAGE_G_NATIVE_ADMISSION
+            and self.status == "sealed"
+            and (
+                sum(c.reserved_usd or Decimal(0) for c in self.calls) > self.ceiling_usd
+            )
+        ):
+            raise ValueError("Package G ceiling cannot cover all six reservations")
         return self
 
     @property
@@ -302,24 +353,30 @@ class Authorization(StudyRecord):
     maximum_calls: int
     ceiling_usd: Decimal
     elapsed_seconds: int
-    campaign_calls: Literal[66, 98] = 66
-    campaign_usd: Decimal = Field(default=Decimal(10), ge=10, le=16)
-    campaign_seconds: Literal[39600, 68400] = 39600
+    campaign_calls: Literal[6, 66, 98] = 66
+    campaign_usd: Decimal = Field(default=Decimal(10), ge=Decimal("0.10"), le=16)
+    campaign_seconds: Literal[900, 39600, 68400] = 39600
     accept_billable_calls: Literal[True]
     accept_synthetic_capture: Literal[True]
     authorized_by: ID
     authorized_at: datetime
+    expires_at: datetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     def verify(self, proposal: Proposal) -> None:
+        package_g = self.suite == PACKAGE_G_NATIVE_ADMISSION
         limits = (
-            CAMPAIGN_LIMITS
-            if self.suite in ORIGINAL_SUITES
-            else EXTENDED_CAMPAIGN_LIMITS
+            PACKAGE_G_LIMITS
+            if package_g
+            else (
+                CAMPAIGN_LIMITS
+                if self.suite in ORIGINAL_SUITES
+                else EXTENDED_CAMPAIGN_LIMITS
+            )
         )
         if (self.campaign_calls, self.campaign_usd, self.campaign_seconds) != limits:
-            raise ValueError(
-                "Independent original or extended campaign consent differs"
-            )
+            raise ValueError("Independent campaign consent differs")
         if (
             self.accept_billable_calls is not True
             or self.accept_synthetic_capture is not True
@@ -327,6 +384,14 @@ class Authorization(StudyRecord):
             or self.authorized_at > datetime.now(UTC)
         ):
             raise ValueError("Independent dated billable/capture consent is required")
+        if package_g != (self.expires_at is not None) or (
+            self.expires_at is not None
+            and (
+                self.expires_at.utcoffset() is None
+                or self.expires_at <= self.authorized_at
+            )
+        ):
+            raise ValueError("Package G requires an explicit authorization expiry")
         if proposal.status != "sealed" or (
             self.proposal_sha256,
             self.source_commit,

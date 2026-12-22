@@ -9,6 +9,7 @@ from typing import Any
 
 from judgmentllm.config import RunSpecification, RunSpecV3, validate_run_spec
 from judgmentllm.generation import GenerationCapabilities, GenerationParameterCapability
+from judgmentllm.google_sdk import GOOGLE_WIRE_RUNTIME
 from judgmentllm.native_schema import NativeProjectionScopeV1
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.planning import CapabilityProfile
@@ -78,7 +79,7 @@ def study_generation(
     return generation_capabilities(checked, scope, profile) or profile
 
 
-def candidate_context(spec: RunSpecV3, source: str) -> Any:
+def candidate_context(spec: RunSpecV3, source: str, *, package_g: bool = False) -> Any:
     module = importlib.import_module(
         "judgmentllm."
         + {
@@ -91,6 +92,8 @@ def candidate_context(spec: RunSpecV3, source: str) -> Any:
         module._qualification_context(spec, source_commit=source),
         kind=spec.provider + "-study-candidate-v1",
     )
+    if package_g and spec.provider == "gemini":
+        context = replace(context, google_wire_runtime=GOOGLE_WIRE_RUNTIME)
     study_generation(spec, context.scope)
     return module._checked_context(context)
 
