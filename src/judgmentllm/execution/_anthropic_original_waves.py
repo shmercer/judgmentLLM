@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import islice
@@ -241,9 +241,8 @@ def _iter_jobs(
         raise IntegrityError(
             "Anthropic Batch retry differs from the original wave count"
         )
-    slots: deque[OriginalJob] = deque(
-        maxlen=min(partition.max_in_flight_jobs, manifest.batch_shard_count)
-    )
+    occupied: set[str] = set()
+    unsent = False
     remote_ids: set[str] = set()
     shards = iter_verified_batch_shards(
         repository, manifest, through=manifest.batch_shard_count - 1, bounded_reads=True
@@ -282,9 +281,10 @@ def _iter_jobs(
         claim = _owned_fact(
             repository, run_id, _CLAIM + shard.shard_id, OriginalWaveClaim
         )
-        previous = slots[0] if shard.ordinal >= partition.max_in_flight_jobs else None
+        needs_release = shard.ordinal >= partition.max_in_flight_jobs
         if claim is not None and (
             account is None
+            or unsent
             or (
                 claim.source_manifest_sha256,
                 claim.shard_id,
@@ -292,15 +292,10 @@ def _iter_jobs(
                 claim.requests,
             )
             != (seal, shard.shard_id, _digest(account), shard.member_count)
-            or (previous is None) != (claim.previous_release is None)
+            or needs_release != (claim.previous_release is not None)
             or (
-                previous is not None
-                and (
-                    not previous.projected
-                    or previous.receipt is None
-                    or claim.previous_release is None
-                    or claim.previous_release.create_sha256 != _digest(previous.receipt)
-                )
+                claim.previous_release is not None
+                and claim.previous_release.create_sha256 not in occupied
             )
         ):
             raise IntegrityError(
@@ -378,6 +373,10 @@ def _iter_jobs(
             if receipt.remote_id in remote_ids:
                 raise IntegrityError("Anthropic original jobs share a provider job ID")
             remote_ids.add(receipt.remote_id)
+            if claim is not None and claim.previous_release is not None:
+                occupied.remove(claim.previous_release.create_sha256)
+            if create is not None and create.projected:
+                occupied.add(_digest(receipt))
         elif create is None and batch["state"] != "prepared":
             raise IntegrityError("Anthropic unsent wave has a changed job state")
         job = OriginalJob(
@@ -394,7 +393,7 @@ def _iter_jobs(
             raise IntegrityError(
                 "Anthropic Batch retry differs from the original wave creates"
             )
-        slots.append(job)
+        unsent |= receipt is None
         yield job
 
 

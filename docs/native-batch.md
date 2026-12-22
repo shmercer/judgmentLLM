@@ -1362,9 +1362,10 @@ read offline, including after a receipt is retained and before its job is
 projected. An intent with uncertain acceptance keeps its slot across
 reopens. The original create is issued at most once.
 
-Each additional original job uses the slot of the job that preceded it by
-the sealed concurrency limit. Before reusing a slot, the managed controller
-verifies the earlier job's release and binds it to the new job's create claim.
+Once the initial slots fill, each additional original job reuses a slot
+released by any previously accepted job. The managed controller verifies that
+release and binds it to the new job's create claim. Each release can be used
+once. Original jobs still submit in sealed order.
 Historical serial waves retain their cumulative release checks.
 
 The partial collection code

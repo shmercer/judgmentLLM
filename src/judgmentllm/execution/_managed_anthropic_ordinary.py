@@ -563,7 +563,6 @@ async def _drive_waves(
         )
         candidate = jobs[ordinal] if ordinal < len(jobs) else None
         prior = jobs[ordinal - 1] if ordinal else None
-        predecessor = jobs[ordinal - slots] if ordinal >= slots else None
         fill_slot = (
             budget.advances_original_waves
             and sends
@@ -627,13 +626,14 @@ async def _drive_waves(
             owner.repository() as repository,
             repository.execution_transaction(run_id, owner.owner.token),
         ):
-            release = (
-                _wave_release(repository, seal, predecessor)
-                if predecessor is not None
-                else None
-            )
-            if predecessor is not None and release is None:
-                return prior.receipt if prior is not None else None
+            predecessor = None
+            release = None
+            if ordinal >= slots:
+                predecessor, release = _available_wave_release(
+                    repository, seal, jobs[:ordinal], candidate.claim
+                )
+                if release is None:
+                    return prior.receipt if prior is not None else None
             if (
                 stopped(repository, run_id)
                 or _direct_store_identity(repository) != store
@@ -706,6 +706,33 @@ async def _drive_waves(
         return result
     finally:
         await budget.close_reader(adapter)
+
+
+def _available_wave_release(
+    repository: AuthorityRepository,
+    seal: str,
+    accepted: tuple[OriginalJob, ...],
+    claim: OriginalWaveClaim | None,
+) -> tuple[OriginalJob | None, ReleasedJob | None]:
+    used = {
+        job.claim.previous_release.create_sha256
+        for job in accepted
+        if job.claim is not None and job.claim.previous_release is not None
+    }
+    expected = claim.previous_release if claim is not None else None
+    for job in accepted:
+        assert job.receipt is not None
+        digest = bytes_digest(canonical_bytes(job.receipt))
+        if digest in used or (
+            expected is not None and expected.create_sha256 != digest
+        ):
+            continue
+        release = _wave_release(repository, seal, job)
+        if release is not None and (expected is None or release == expected):
+            return job, release
+    if claim is not None:
+        raise IntegrityError("Managed Anthropic wave lost its claimed release.")
+    return None, None
 
 
 def _wave_release(

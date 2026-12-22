@@ -34,35 +34,42 @@ from scripts.anthropic_batch_fixture import Service, installed, write_case
 
 
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
-@pytest.mark.parametrize("lose_second", [False, True], ids=["settled", "uncertain"])
+@pytest.mark.parametrize(
+    "first_to_finish,lose_second",
+    [(1, False), (2, False), (2, True)],
+    ids=["first-settles", "second-settles", "second-uncertain"],
+)
 def test_managed_messages_batch_fills_two_sealed_slots(
     private_directory: Path,
     monkeypatch: pytest.MonkeyPatch,
     comparative: bool,
+    first_to_finish: int,
     lose_second: bool,
 ) -> None:
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
     config = write_case(
-        private_directory / "inputs", capture="full", pairwise=comparative, count=3
+        private_directory / "inputs", capture="full", pairwise=comparative, count=4
     )
     spec = json.loads(config.read_bytes())
     if comparative:
         pairs = Path(spec["pairs"])
         with pairs.open("a", encoding="utf-8") as stream:
-            stream.write(
-                json.dumps(
-                    {
-                        "pair_id": "02",
-                        "pair_uid": "03",
-                        "left_item_id": "001",
-                        "right_item_id": "003",
-                        "trait_id": "01",
-                        "presented_order": ["001", "003"],
-                    }
+            for index in (3, 4):
+                key = f"{index:03}"
+                stream.write(
+                    json.dumps(
+                        {
+                            "pair_id": key,
+                            "pair_uid": key,
+                            "left_item_id": "001",
+                            "right_item_id": key,
+                            "trait_id": "01",
+                            "presented_order": ["001", key],
+                        }
+                    )
+                    + "\n"
                 )
-                + "\n"
-            )
     spec["model"] = "claude-haiku-5-5"
     spec["generation"] = {"max_output_tokens": 1024}
     spec["execution"]["concurrency"] = 2
@@ -83,10 +90,13 @@ def test_managed_messages_batch_fills_two_sealed_slots(
         nonlocal peak, creates
         if request.method == "POST":
             creates += 1
-            if creates == 3:
-                assert ended == {1}
+            if creates in (3, 4):
+                finished = {first_to_finish} if creates == 3 else {first_to_finish, 3}
+                assert ended == finished
+                released = first_to_finish if creates == 3 else 3
                 assert any(
-                    path.endswith("msgbatch_1/results") for _, path in ledger.events()
+                    path.endswith(f"msgbatch_{released}/results")
+                    for _, path in ledger.events()
                 )
             open_jobs.add(creates)
             peak = max(peak, len(open_jobs))
@@ -96,7 +106,11 @@ def test_managed_messages_batch_fills_two_sealed_slots(
             assert job in ended
         else:
             job = int(request.url.path.split("/")[-1].removeprefix("msgbatch_"))
-            terminal = (job == 1 and creates >= 2) or creates >= 3
+            terminal = (
+                (job == first_to_finish and creates >= 2)
+                or (job == 3 and creates >= 3)
+                or creates >= 4
+            )
             ledger.set("status", "ended" if terminal else "in_progress")
             if terminal:
                 open_jobs.discard(job)
@@ -141,6 +155,7 @@ def test_managed_messages_batch_fills_two_sealed_slots(
             "ready",
             "ready",
             "capacity_waiting",
+            "capacity_waiting",
         ]
         submitted = submit_batch("parallel", store=catalog.root)
         assert submitted.batch.accepted_jobs == creates == 1
@@ -153,10 +168,10 @@ def test_managed_messages_batch_fills_two_sealed_slots(
             assert pending.batch.accepted_jobs == 1
             assert peak == creates == 2
         else:
-            settled = advance(10)
+            settled = advance(15)
             assert settled.run_status == "partial"
             assert settled.batch.missing_members == 0
-            assert settled.batch.accepted_jobs == creates == 3
+            assert settled.batch.accepted_jobs == creates == 4
             assert peak == 2
             assert not open_jobs
             provenance = export_batch_provenance("parallel", store=catalog.root)
@@ -177,7 +192,7 @@ def test_managed_messages_batch_fills_two_sealed_slots(
             assert (
                 resume_batch("parallel", store=catalog.root).run_status == "completed"
             )
-            assert creates == 4 and peak == 2 and not open_jobs
+            assert creates == 5 and peak == 2 and not open_jobs
 
 
 def test_typed_managed_messages_batch_defaults_to_one_slot(
