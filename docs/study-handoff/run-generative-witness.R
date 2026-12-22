@@ -78,6 +78,7 @@ if (action != "reopen") {
       }))
     }))
     rows <- results$results
+    scientific <- rows[c("item_id", "trait_id", "category_label")]
     index <- match(expected$task_id, rows$task_id)
     stopifnot(nrow(rows) == nrow(expected), !anyNA(index), !anyDuplicated(index),
               all(rows$status == "complete"), all(!is.na(rows$category_label)),
@@ -88,6 +89,7 @@ if (action != "reopen") {
     results <- pairwiseLLM::read_pairwise_live_run(witness$reference, pairs, backend)
     usage <- pairwiseLLM::pairwise_request_usage(results)
     rows <- results$scientific
+    scientific <- rows[c("pair_uid", "winner_id", "winner_pos")]
     index <- match(pairs$pair_uid, rows$pair_uid)
     stopifnot(nrow(rows) == nrow(pairs), !anyNA(index), !anyDuplicated(index),
               sum(pairwiseLLM::pairwise_coverage(pairs, results)$comparisons$admitted) ==
@@ -101,5 +103,9 @@ if (action != "reopen") {
   stopifnot(nrow(usage) == witness$requests, !anyNA(usage$attempt_id),
             !anyDuplicated(usage$attempt_id), !anyDuplicated(usage$request_uid),
             all(!is.na(usage$input_tokens)), all(!is.na(usage$output_tokens)))
-  print(usage[c("attempt_id", "request_uid", "input_tokens", "output_tokens")])
+  cat(jsonlite::toJSON(list(
+    source_manifest_sha256 = witness$source_manifest_sha256,
+    scientific = scientific,
+    usage = usage[c("attempt_id", "request_uid", "input_tokens", "output_tokens")]
+  ), auto_unbox = TRUE), "\n")
 }
