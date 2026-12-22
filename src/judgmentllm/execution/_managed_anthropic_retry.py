@@ -69,6 +69,10 @@ async def drive_managed_anthropic_retry(
     command: RetryCommand | None,
     fault: Fault | None,
 ) -> AnthropicBatchCreateReceiptV1 | None:
+    from judgmentllm.execution._batch_processing import (
+        ProcessingCapacityBusy,
+        reserve_processing,
+    )
     from judgmentllm.execution._managed_anthropic_ordinary import _send
 
     run, seal = owner.run_id, prepared.manifest_sha256
@@ -255,25 +259,39 @@ async def drive_managed_anthropic_retry(
             raise IntegrityError("Managed Anthropic retry predecessor release changed")
         artifact = put(repository, run, sender, reference=sender_ref)
         register(repository, run, artifact)
+        if partition is not None and partition.original_admission is not None:
+            reserve_processing(
+                repository,
+                intent,
+                provider="anthropic",
+                key=adapter._key,
+                model=shard.context.model,
+                demand=shard.member_count,
+                capacity=manifest.execution.batch_capacity,
+                job_limit=partition.processing_job_limit,
+            )
 
     if (
         budget.options.max_io_steps - budget.steps
         < budget.payload_steps(shard.input.byte_length) + 5
     ):
         return previous
-    receipt = await _send(
-        owner,
-        budget,
-        prepared,
-        adapter,
-        shard,
-        replace(scope, create_binding=create_ref),
-        approval,
-        sender,
-        bind,
-        fault,
-        retry=True,
-    )
+    try:
+        receipt = await _send(
+            owner,
+            budget,
+            prepared,
+            adapter,
+            shard,
+            replace(scope, create_binding=create_ref),
+            approval,
+            sender,
+            bind,
+            fault,
+            retry=True,
+        )
+    except ProcessingCapacityBusy:
+        return previous
     if budget.scheduled is not None and receipt is not None:
         budget.scheduled.local_progress = True
     if receipt is not None and not isinstance(receipt, AnthropicBatchCreateReceiptV1):

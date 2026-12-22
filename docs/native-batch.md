@@ -118,6 +118,34 @@ report is a Python API output.
 
 ### Offline capacity-wave selection (issue #221)
 
+For new managed cache-off native study runs, ordinary submit can start
+multiple original jobs in a single pass. Local operations remain bounded.
+Previously sealed runs use their saved scheduling policy.
+
+An optional `execution.batch_capacity` in the Python run specification or
+CLI configuration supplies a queue allowance. For example,
+`{"basis": "available", "amount": 10000}` states the space available to
+this run. `"total"` states the provider's total pool for the applicable
+account or project, which may contain other work. In R, supply
+`batch_capacity = list(basis = "available", amount = 10000)` when
+preparing the native Batch run. The allowance is measured in queued physical
+requests for Messages and estimated model input tokens for Responses and
+Gemini Developer. Grouped traits in one provider request consume one
+Messages queue unit. The offline token estimator uses padded serialized
+input bytes. Its conservative estimates can yield smaller jobs than the
+provider would accept. Keep the configured allowance and actual provider
+processing status distinct from per-job request and file-size targets.
+
+Provider-side work outside the records the scheduler can verify also uses
+queue space. A total limit accounts for observed outstanding reservations in
+the same managed store matched to the same configured credential. For
+token-based limits the model also has to match. An available allowance is a
+run's share of the currently free pool. The scheduler checks that run's own
+reservations against the share. Unknown creates retain their reservations.
+An optional allowance does not reserve capacity at the provider.
+Omit it for ordinary provider admission. Use an explicitly advancing wait
+to start queued originals and a collect-only pass to read accepted work.
+
 The private selector takes a V2 plan and an already classified synthetic
 job-state snapshot. State keys include the source seal and ordered member keys
 so changing job partitions requires matching state. Only explicitly eligible,

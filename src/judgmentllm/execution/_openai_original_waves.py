@@ -336,6 +336,8 @@ def _read_jobs(
     partition = manifest.ordinary_partition
     assert partition is not None
     previous: BatchOperationReceiptV1 | None = None
+    provider_capacity = partition.original_admission == "provider_capacity"
+    unaccepted = False
     if repository.connection.execute(
         "SELECT 1 FROM batch_operations o LEFT JOIN batch_preparations p "
         "ON p.run_id=o.run_id AND p.shard_id=o.shard_id "
@@ -397,7 +399,11 @@ def _read_jobs(
                     partition.queue_budget is not None
                     and claim.estimated_input_tokens > partition.queue_budget
                 )
-                or (shard.ordinal != 0 and previous is None)
+                or (
+                    (unaccepted or claim.previous_release is not None)
+                    if provider_capacity
+                    else shard.ordinal != 0 and previous is None
+                )
                 or (
                     claim.source_manifest_sha256,
                     claim.shard_id,
@@ -410,7 +416,9 @@ def _read_jobs(
                     seal,
                     shard.shard_id,
                     _digest(account),
-                    _digest(previous) if previous is not None else None,
+                    _digest(previous)
+                    if not provider_capacity and previous is not None
+                    else None,
                 )
             ):
                 raise IntegrityError(
@@ -442,6 +450,7 @@ def _read_jobs(
             )
         yield job
         previous = job.create
+        unaccepted |= job.create is None
 
 
 def _upload_receipt(
@@ -525,7 +534,9 @@ def original_jobs(
                 else "upload_accepted"
                 if job.upload is not None
                 else "ready"
-                if job.claim is not None or job.shard.ordinal == 0
+                if job.claim is not None
+                or job.shard.ordinal == 0
+                or partition.original_admission == "provider_capacity"
                 else "capacity_waiting"
             ),
             acceptance=_direct_create_identity(job.shard, seal, job.create)
@@ -976,10 +987,14 @@ def allow_study_wave_verification(
 
 
 def _require_control_bounds(
-    budget: InvocationBudget, partition: OpenAIOrdinaryPartitionV1 | None = None
+    budget: InvocationBudget,
+    partition: OpenAIOrdinaryPartitionV1 | None = None,
+    *,
+    submit: bool = False,
 ) -> None:
     options = budget.options
     max_steps, max_rows = 1024, 128
+    deadline_limit = 30
     if partition is not None and partition.envelope_version >= 2:
         max_steps = max(
             max_steps, original_source_read_steps(partition.source_bytes) + 128
@@ -991,8 +1006,29 @@ def _require_control_bounds(
                 original_upload_read_steps(partition.max_input_bytes, reconciling=True)
                 + 128,
             )
+        if partition.original_admission is not None:
+            if submit:
+                deadline_limit = 1800
+            elif budget.scheduled is not None:
+                deadline_limit = 86_400
+            defaults = {
+                name: value
+                for name, value in (
+                    ("max_io_steps", max_steps),
+                    ("max_result_rows", max_rows),
+                    ("deadline_seconds", min(1800, deadline_limit)),
+                )
+                if name not in options.model_fields_set
+            }
+            if "deadline_seconds" in defaults:
+                budget.deadline += (
+                    defaults["deadline_seconds"] - options.deadline_seconds
+                )
+                if budget.scheduled is not None:
+                    budget.deadline = min(budget.deadline, budget.scheduled.deadline)
+            options = budget.options = options.model_copy(update=defaults)
     if (
-        options.deadline_seconds > 30
+        options.deadline_seconds > deadline_limit
         or options.max_polls > 30
         or options.max_io_steps > max_steps
         or options.max_result_rows > max_rows

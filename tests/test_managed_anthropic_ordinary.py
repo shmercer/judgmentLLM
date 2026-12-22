@@ -217,10 +217,12 @@ def test_managed_messages_batch_fills_two_sealed_slots(
 
 
 @pytest.mark.parametrize("comparative", [False, True], ids=["rubric", "comparative"])
+@pytest.mark.parametrize("allowance", [None, 2], ids=["uncapped", "two-requests"])
 def test_managed_messages_submit_uses_provider_capacity_by_default(
     private_directory: Path,
     monkeypatch: pytest.MonkeyPatch,
     comparative: bool,
+    allowance: int | None,
 ) -> None:
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
@@ -245,6 +247,11 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
             )
     data["model"] = "claude-haiku-5-5"
     data["generation"] = {"max_output_tokens": 1024}
+    if allowance is not None:
+        data["execution"]["batch_capacity"] = {
+            "basis": "available",
+            "amount": allowance,
+        }
     data["prompt"].update(
         structured_output="native",
         native_mechanism="anthropic.messages.output_config.format",
@@ -279,8 +286,38 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-batch-key")
     with installed(ledger, admit_legacy=False):
         submitted = submit_batch("default", store=catalog.root)
-        assert submitted.batch.accepted_jobs == count
-        assert ledger.events() == [("POST", "/v1/messages/batches")] * count
+        expected = allowance or count
+        assert submitted.batch.accepted_jobs == expected
+        assert ledger.events() == [("POST", "/v1/messages/batches")] * expected
+        if allowance is not None:
+            peer = private_directory / "peer.json"
+            data["execution"]["batch_capacity"]["basis"] = "total"
+            peer.write_text(json.dumps(data), encoding="utf-8")
+            prepare_batch(
+                peer,
+                store=catalog.root,
+                run_id="peer",
+                job_size=BatchJobSizeV1(max_requests=1, max_input_bytes=65536),
+            )
+            deferred = submit_batch("peer", store=catalog.root)
+            assert (
+                deferred.batch.accepted_jobs
+                == deferred.batch.unresolved_operations
+                == 0
+            )
+            assert ledger.events() == [("POST", "/v1/messages/batches")] * expected
+            ledger.set("status", "ended")
+            assert (
+                collect_batch("default", store=catalog.root).batch.accepted_jobs
+                == allowance
+            )
+            collect_batch(
+                "default",
+                store=catalog.root,
+                wait=True,
+                wait_seconds=10,
+                advance_waves=True,
+            )
         with authority_repository(catalog.root, read_only=True) as repo:
             assert [
                 row[0]
@@ -289,6 +326,9 @@ def test_managed_messages_submit_uses_provider_capacity_by_default(
                     ("default",),
                 )
             ] == [f"msgbatch_{ordinal}" for ordinal in range(1, count + 1)]
+        if allowance is not None:
+            resumed = submit_batch("peer", store=catalog.root)
+            assert resumed.batch.accepted_jobs == allowance
 
 
 @pytest.mark.parametrize("explicit_deadline", [False, True], ids=["sized", "explicit"])
@@ -373,6 +413,8 @@ def test_managed_ordinary_messages_batch_uses_one_direct_create_per_job(
     spec = json.loads(config.read_bytes())
     spec["model"] = "claude-haiku-5-5"
     spec["generation"] = {"max_output_tokens": 1024}
+    if capture == "full":
+        spec["execution"]["concurrency"] = 1
     spec["prompt"].update(
         structured_output="native",
         native_mechanism="anthropic.messages.output_config.format",

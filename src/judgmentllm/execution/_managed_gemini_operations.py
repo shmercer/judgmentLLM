@@ -19,8 +19,12 @@ from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     BatchShardV1,
+    GeminiStudyExecutionShardV1,
     operation_receipt_model,
 )
+
+# pyright: reportPrivateUsage=false
+from judgmentllm.execution._batch_processing import reserve_processing
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution.gemini_batch import (
     _CONFIGURED_BINDING,
@@ -81,8 +85,6 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.batch_protocol import BatchUpload
 from judgmentllm.providers.gemini_batch import GeminiBatchAdapter, create_body
-
-# pyright: reportPrivateUsage=false
 
 
 class ManagedGeminiOperations:
@@ -195,6 +197,7 @@ class ManagedGeminiOperations:
                 )
 
         transport._bind_live_key(key, check_credential)
+        self._processing_key = key
         transport.bind(
             budget, self._diagnostic, file_version=manifest.gemini_file_version
         )
@@ -497,24 +500,54 @@ class ManagedGeminiOperations:
                 raise IntegrityError(
                     "Managed Gemini dispatch lacks its sealed partition"
                 )
-            if (
+            parallel = (
+                isinstance(self.manifest, ExecutableRunManifestV20)
+                and self.manifest.original_admission == "provider_capacity"
+            )
+            blocked = (
                 repository.connection.execute(
+                    "SELECT 1 FROM batch_preparations p WHERE p.run_id=? AND p.ordinal<? "
+                    "AND NOT EXISTS (SELECT 1 FROM submissions s "
+                    "WHERE s.run_id=p.run_id AND s.batch_uid=p.shard_id AND s.certainty='accepted') LIMIT 1",
+                    (run_id, shard.ordinal),
+                )
+                if parallel
+                else repository.connection.execute(
                     "SELECT 1 FROM batch_preparations p WHERE p.run_id=? AND p.ordinal<? "
                     "AND NOT EXISTS (SELECT 1 FROM submissions s JOIN batch_facts f "
                     "ON f.run_id=s.run_id AND f.kind='cursor' AND f.entity_id=?||s.submission_id "
                     "WHERE s.run_id=p.run_id AND s.batch_uid=p.shard_id AND s.certainty='accepted') LIMIT 1",
                     (run_id, shard.ordinal, RELEASE),
-                ).fetchone()
-                is not None
-            ):
+                )
+            ).fetchone()
+            if blocked is not None:
                 raise IntegrityError(
-                    "Managed Gemini wave lacks verified predecessor settlement"
+                    "Managed Gemini original lacks its required predecessor evidence"
                 )
             if uploaded is not None:
                 _, receipt = self._read_operation(repository, shard, "upload")
                 if receipt is None or uploaded != self._upload_binding(shard, receipt):
                     raise IntegrityError(
                         "Managed Gemini create lacks its original upload"
+                    )
+                if parallel:
+                    if not isinstance(shard, GeminiStudyExecutionShardV1):
+                        raise IntegrityError(
+                            "Gemini capacity requires a sealed study job"
+                        )
+                    if shard.estimated_input_tokens is None:
+                        raise IntegrityError(
+                            "Gemini study job lacks its processing estimate"
+                        )
+                    reserve_processing(
+                        repository,
+                        intent,
+                        provider="gemini",
+                        key=self._processing_key,
+                        model=self.model,
+                        demand=shard.estimated_input_tokens,
+                        capacity=self.manifest.execution.batch_capacity,
+                        job_limit=None,
                     )
 
         permit = self.owner.commit_batch_intent(

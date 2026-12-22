@@ -39,7 +39,7 @@ from judgmentllm.batch_models import (
     OpenAIStudyCapacityV1,
     padded_input_tokens,
 )
-from judgmentllm.config import RunSpecification, RunSpecV3
+from judgmentllm.config import RunSpecification, RunSpecV3, RunSpecV4
 from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryStatusV1
 from judgmentllm.execution.anthropic_batch_retry import (
     AnthropicBatchRetrySelectionV1,
@@ -391,6 +391,26 @@ def _prepare_batch(
             )
         root = discover_store(store, spec)
         managed = directory_uses_authority(root)
+        if (
+            not isinstance(spec, RunSpecV4)
+            and spec.execution.batch_capacity is not None
+            and (
+                not isinstance(spec, RunSpecV3)
+                or not managed
+                or spec.provider not in ("openai", "anthropic", "gemini")
+                or spec.prompt.structured_output != "native"
+                or spec.execution.cache_policy != "off"
+                or job_targets is not None
+                or (
+                    openai_job_options is not None
+                    and openai_job_options.queue_input_tokens is not None
+                )
+            )
+        ):
+            raise ValueError(
+                "execution.batch_capacity requires a managed cache-off native provider "
+                "route without a separate job-planning queue allowance"
+            )
         if openai:
             from judgmentllm.openai_batch_transport import (
                 ordinary_partition_override,
@@ -1058,15 +1078,7 @@ def _batch_status(
 
                     partition = manifest.ordinary_partition
                     if partition.envelope_version == 3:
-                        assert (
-                            partition.requested is not None
-                            and partition.queue_source is not None
-                        )
-                        assert partition.queue_budget is not None
-                        assert (
-                            partition.queue_input_tokens is not None
-                            and partition.utilization_percent is not None
-                        )
+                        assert partition.requested is not None
                         next_offset = original_job_offset + STUDY_STATUS_PAGE_SIZE
                         openai_capacity = OpenAIStudyCapacityV1(
                             requested_requests=partition.requested.max_requests,
@@ -1080,7 +1092,9 @@ def _batch_status(
                             request_ceiling_at_token_floor=min(
                                 partition.max_requests,
                                 partition.queue_budget // padded_input_tokens(0),
-                            ),
+                            )
+                            if partition.queue_budget is not None
+                            else None,
                             result_record_bytes=OPENAI_ORDINARY_RESULT_RECORD_BYTES,
                             max_result_source_bytes=partition.source_bytes,
                             original_job_count=manifest.batch_shard_count,

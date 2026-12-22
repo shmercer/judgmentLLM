@@ -12,9 +12,12 @@ from judgmentllm.batch_models import (
     GEMINI_BATCH_EXECUTION,
     BatchControlOptionsV1,
     BatchCursorV1,
+    BatchShardV1,
+    GeminiStudyExecutionShardV1,
     shard_model,
 )
 from judgmentllm.config import RunSpecification, RunSpecV3
+from judgmentllm.execution._batch_processing import ProcessingCapacityBusy
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution._managed_gemini_operations import ManagedGeminiOperations
 from judgmentllm.execution._managed_gemini_results import (
@@ -31,15 +34,19 @@ from judgmentllm.execution.native_batch import (
     GeminiInvocationBudget,
 )
 from judgmentllm.gemini_batch_models import (
+    GeminiBatchCreateReceiptV1,
     GeminiBatchFailureV1,
     GeminiStudyBatchJobV1,
 )
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_execution import managed_executor
+from judgmentllm.persistence.models import IntegrityError
 from judgmentllm.persistence.native_batch import latest, rows, stopped
 from judgmentllm.preparation import _load_manifest, _reopen_prepared_run
+from judgmentllm.preparation.batch import iter_verified_gemini_study_shards
 from judgmentllm.preparation.manifest import ExecutableRunManifestV20
+from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.gemini_batch import GeminiBatchAdapter
 
 # pyright: reportPrivateUsage=false
@@ -103,6 +110,16 @@ async def run_managed_gemini(
                     + 4 * context.limits.max_members
                 }
             )
+        if manifest.original_admission == "provider_capacity":
+            defaults = {
+                name: value
+                for name, value in (
+                    ("max_result_rows", manifest.batch_context.limits.max_members),
+                    ("deadline_seconds", 1800 if action in ("submit", "wait") else 30),
+                )
+                if name not in settings.model_fields_set
+            }
+            settings = settings.model_copy(update=defaults)
         budget = GeminiInvocationBudget(
             settings, waiting=action == "wait", entered=entered
         )
@@ -120,6 +137,10 @@ async def run_managed_gemini(
             ops = ManagedGeminiOperations(
                 owner, adapter, budget, manifest, seal, fault, dispatch=dispatch
             )
+            if manifest.original_admission == "provider_capacity":
+                return await _drive_provider_capacity(
+                    action, ops, prepared, manifest, scheduled
+                )
             for ordinal in range(manifest.batch_shard_count):
                 budget.read_ready()
                 with owner.repository(read_only=True) as repository:
@@ -174,50 +195,11 @@ async def run_managed_gemini(
                         return False, True
                 if action == "submit":
                     return False, False
-                try:
-                    if action == "collect":
-                        with owner.repository(read_only=True) as repository:
-                            status = latest(
-                                repository,
-                                identifier,
-                                "status",
-                                job,
-                                GeminiStudyBatchJobV1,
-                                require_retained=True,
-                            )
-                        if status is None:
-                            return True, False
-                    else:
-                        status = await poll_gemini_job(ops, receipt)
-                        if action == "wait":
-                            for _ in range(1, budget.options.max_polls):
-                                if status.state != "running":
-                                    break
-                                await budget.uncharged(
-                                    lambda: asyncio.sleep(
-                                        budget.options.poll_interval_seconds
-                                    )
-                                )
-                                status = await poll_gemini_job(ops, receipt)
-                    if status.state in ("failed", "cancelled"):
-                        settle_gemini_terminal_job(ops, receipt, status)
-                        return False, True
-                    if status.state == "running" or action == "poll":
-                        return True, False
-                    collection = await collect_gemini_study_file(
-                        ops, prepared, shard, receipt, status
-                    )
-                    if scheduled is not None:
-                        scheduled.local_progress |= budget.result_rows > 0
-                    if collection != "released":
-                        return collection == "more", False
-                    if dispatch is None:
-                        return False, False
-                except BatchWireCleanupError:
-                    raise
-                except BatchWireError:
-                    fail_gemini_source(ops, job)
-                    return False, True
+                collected = await _collect_job(action, ops, prepared, shard, receipt)
+                if scheduled is not None:
+                    scheduled.local_progress |= budget.result_rows > 0
+                if collected != "released" or dispatch is None:
+                    return collected == "more", collected == "failed"
             return False, False
         except (BudgetExhausted, OSError):
             if scheduled is not None:
@@ -227,3 +209,166 @@ async def run_managed_gemini(
             raise LifecycleError("execution", str(error)) from None
         finally:
             await budget.close_reader(adapter)
+
+
+async def _drive_provider_capacity(
+    action: str,
+    ops: ManagedGeminiOperations,
+    prepared: PreparedRun,
+    manifest: ExecutableRunManifestV20,
+    scheduled: CollectWaitPass | None,
+) -> tuple[bool, bool]:
+    """Admit original jobs before opening any scientific result source."""
+    owner, budget = ops.owner, ops.budget
+    capacity = manifest.execution.batch_capacity
+    with owner.repository(read_only=True) as repository:
+        shards = tuple(iter_verified_gemini_study_shards(repository, manifest))
+        sends = ops.dispatch is not None and not stopped(repository, owner.run_id)
+    existing: list[tuple[BatchShardV1, GeminiBatchCreateReceiptV1]] = []
+    pending = False
+    active_jobs = active_tokens = 0
+    for shard in shards:
+        budget.read_ready()
+        if not isinstance(shard, GeminiStudyExecutionShardV1):
+            raise IntegrityError("Gemini original differs from its study partition")
+        demand = shard.estimated_input_tokens
+        if capacity is not None and (demand is None or demand > capacity.amount):
+            raise IntegrityError("Gemini job exceeds its sealed processing allowance")
+        uploaded, receipt, uncertain = ops.original(shard)
+        if pending and receipt is not None:
+            raise LifecycleError("execution", "Gemini original jobs are out of order")
+        if receipt is not None:
+            existing.append((shard, receipt))
+            with owner.repository(read_only=True) as repository:
+                status = latest(
+                    repository,
+                    owner.run_id,
+                    "status",
+                    receipt.instance_id,
+                    GeminiStudyBatchJobV1,
+                    require_retained=True,
+                )
+            if (
+                sends
+                and action != "submit"
+                and (status is None or status.state == "running")
+            ):
+                status = await poll_gemini_job(ops, receipt)
+            if status is None or status.state == "running":
+                active_jobs += 1
+                active_tokens += demand or 0
+            continue
+        if pending or uncertain or not sends:
+            pending = True
+            continue
+        # The Developer Batch API permits at most 100 concurrent jobs per
+        # project. Work in other stores and clients remains provider-controlled.
+        if active_jobs >= 100 or (
+            capacity is not None
+            and demand is not None
+            and active_tokens + demand > capacity.amount
+        ):
+            pending = True
+            continue
+        # A new file needs start, finalize and metadata, followed by create.
+        if budget.options.max_io_steps - budget.steps < (4 if uploaded is None else 2):
+            pending = True
+            continue
+        with owner.repository(read_only=True) as repository:
+            if stopped(repository, owner.run_id):
+                pending = True
+                continue
+        try:
+            receipt = await ops.submit(prepared, shard, uploaded)
+        except ProcessingCapacityBusy:
+            pending = True
+            continue
+        existing.append((shard, receipt))
+        active_jobs += 1
+        active_tokens += demand or 0
+        if scheduled is not None:
+            scheduled.local_progress = True
+
+    failed = False
+    if action != "submit":
+        for shard, receipt in existing:
+            with owner.repository(read_only=True) as repository:
+                if (
+                    latest(
+                        repository,
+                        owner.run_id,
+                        "cursor",
+                        RELEASE + receipt.instance_id,
+                        BatchCursorV1,
+                        require_retained=True,
+                    )
+                    is not None
+                ):
+                    continue
+                if (
+                    latest(
+                        repository,
+                        owner.run_id,
+                        "cursor",
+                        FAILURE + receipt.instance_id,
+                        GeminiBatchFailureV1,
+                        require_retained=True,
+                    )
+                    is not None
+                ):
+                    failed = True
+                    continue
+            collected = await _collect_job(
+                action, ops, prepared, shard, receipt, repeat_polls=False
+            )
+            pending |= collected == "more"
+            failed |= collected == "failed"
+        if scheduled is not None:
+            scheduled.local_progress |= budget.result_rows > 0
+    return pending, failed
+
+
+async def _collect_job(
+    action: str,
+    ops: ManagedGeminiOperations,
+    prepared: PreparedRun,
+    shard: BatchShardV1,
+    receipt: GeminiBatchCreateReceiptV1,
+    *,
+    repeat_polls: bool = True,
+) -> Literal["released", "more", "failed", "withheld"]:
+    owner, budget, job = ops.owner, ops.budget, receipt.instance_id
+    try:
+        if action == "collect":
+            with owner.repository(read_only=True) as repository:
+                status = latest(
+                    repository,
+                    owner.run_id,
+                    "status",
+                    job,
+                    GeminiStudyBatchJobV1,
+                    require_retained=True,
+                )
+            if status is None:
+                return "more"
+        else:
+            status = await poll_gemini_job(ops, receipt)
+            if action == "wait" and repeat_polls:
+                for _ in range(1, budget.options.max_polls):
+                    if status.state != "running":
+                        break
+                    await budget.uncharged(
+                        lambda: asyncio.sleep(budget.options.poll_interval_seconds)
+                    )
+                    status = await poll_gemini_job(ops, receipt)
+        if status.state in ("failed", "cancelled"):
+            settle_gemini_terminal_job(ops, receipt, status)
+            return "failed"
+        if status.state == "running" or action == "poll":
+            return "more"
+        return await collect_gemini_study_file(ops, prepared, shard, receipt, status)
+    except BatchWireCleanupError:
+        raise
+    except BatchWireError:
+        fail_gemini_source(ops, job)
+        return "failed"

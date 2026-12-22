@@ -907,6 +907,11 @@ def prepare_run(
                 gemini_stream_result_file=_gemini_stream_result_file,
                 staged_batch_partition=_batch_job_targets is not None,
             )
+            if (
+                isinstance(manifest, ExecutableRunManifestV20)
+                and repository.managed_authority
+            ):
+                manifest = manifest.with_provider_capacity()
             if _batch_adapter is not None:
                 if not isinstance(
                     manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
@@ -951,6 +956,11 @@ def prepare_run(
                 managed_explicit = (
                     repository.managed_authority and manifest.cache_policy_version == 3
                 )
+                processing_capacity = (
+                    spec.execution.batch_capacity
+                    if isinstance(spec, RunSpecV3)
+                    else None
+                )
                 partition = (
                     (
                         _openai_partition_override
@@ -965,6 +975,12 @@ def prepare_run(
                     and manifest.batch_context.limits == BatchLimitsV1()
                     else None
                 )
+                if (
+                    partition is not None
+                    and repository.managed_authority
+                    and not managed_explicit
+                ):
+                    partition = partition.with_provider_capacity()
                 messages_partition = None
                 if (
                     _ordinary_anthropic_batch
@@ -999,12 +1015,29 @@ def prepare_run(
                             update=(
                                 {"max_in_flight_jobs": spec.execution.concurrency}
                                 if original_concurrency_supplied
-                                else {"original_admission": "provider_capacity"}
+                                and processing_capacity is None
+                                else {
+                                    "original_admission": "provider_capacity",
+                                    "processing_job_limit": spec.execution.concurrency
+                                    if original_concurrency_supplied
+                                    else None,
+                                }
                             )
                         )
                 if _anthropic_job_targets is not None and messages_partition is None:
                     raise ValueError(
                         "Job targets require ordinary Anthropic Batch preparation"
+                    )
+                if processing_capacity is not None and (
+                    not isinstance(manifest, ExecutableRunManifestV20)
+                    and (partition is None or partition.original_admission is None)
+                    and (
+                        messages_partition is None
+                        or messages_partition.original_admission is None
+                    )
+                ):
+                    raise ValueError(
+                        "execution.batch_capacity requires the managed study partition"
                     )
                 shard_count, member_count, digest = preseal_batches(
                     builder,
@@ -1029,6 +1062,7 @@ def prepare_run(
                         shard_count > 1
                         or member_count > 32
                         or _openai_partition_override is not None
+                        or processing_capacity is not None
                         or manifest.cache_policy_version == 3
                     )
                     if not wave_run:

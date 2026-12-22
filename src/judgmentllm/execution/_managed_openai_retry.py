@@ -343,6 +343,7 @@ async def drive_managed_openai_retry(
     assert candidate is not None and selected is not None
     job = candidate
     plan = selected
+    partition = manifest.ordinary_partition
 
     def bind(repository: AuthorityRepository, intent: BatchOperationIntentV1) -> None:
         if (
@@ -354,6 +355,34 @@ async def drive_managed_openai_retry(
                 "Managed OpenAI retry lost its checked selection or wave release"
             )
         _verify_selection(repository, run, command, job)
+        if (
+            intent.kind == "create"
+            and partition is not None
+            and partition.original_admission is not None
+        ):
+            from judgmentllm.batch_models import padded_input_tokens
+            from judgmentllm.execution._batch_processing import reserve_processing
+
+            key = adapter._key  # pyright: ignore[reportPrivateUsage]
+            if key is None:
+                raise IntegrityError(
+                    "Managed OpenAI retry lacks its original credential"
+                )
+            reserve_processing(
+                repository,
+                intent,
+                provider="openai",
+                key=key,
+                model=job.shard.context.model,
+                demand=sum(
+                    padded_input_tokens(member.row_bytes)
+                    for member in members_for_manifest(
+                        repository, run, job.shard.shard_id
+                    )
+                ),
+                capacity=manifest.execution.batch_capacity,
+                job_limit=None,
+            )
 
     minimum = budget.payload_steps(job.shard.input.byte_length) + 8
     if budget.options.max_io_steps - budget.steps < minimum:
@@ -375,17 +404,22 @@ async def drive_managed_openai_retry(
             )
     if uploaded is None or uploaded.outcome != "accepted":
         return last
-    receipt = await dispatch_openai_original(
-        owner,
-        adapter,
-        budget,
-        job.shard,
-        approval,
-        uploaded,
-        bind=bind,
-        fault=fault,
-        retry=True,
-    )
+    from judgmentllm.execution._batch_processing import ProcessingCapacityBusy
+
+    try:
+        receipt = await dispatch_openai_original(
+            owner,
+            adapter,
+            budget,
+            job.shard,
+            approval,
+            uploaded,
+            bind=bind,
+            fault=fault,
+            retry=True,
+        )
+    except ProcessingCapacityBusy:
+        return last
     if receipt is not None and budget.scheduled is not None:
         budget.scheduled.local_progress = True
     return receipt or last

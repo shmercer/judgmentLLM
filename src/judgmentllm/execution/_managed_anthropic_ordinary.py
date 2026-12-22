@@ -21,6 +21,7 @@ from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
     AnthropicBatchReadyV1,
     AnthropicBatchShardV1,
+    AnthropicBatchStatusV1,
     BatchCredentialSenderV1,
     BatchCursorV1,
     BatchOperationIntentV1,
@@ -38,6 +39,10 @@ from judgmentllm.execution._anthropic_original_waves import (
     _account,
     _owned_fact,
     _read_jobs,
+)
+from judgmentllm.execution._batch_processing import (
+    ProcessingCapacityBusy,
+    reserve_processing,
 )
 from judgmentllm.execution._managed_anthropic_retry import drive_managed_anthropic_retry
 from judgmentllm.execution._managed_anthropic_sources import (
@@ -515,6 +520,7 @@ async def _drive_waves(
     partition = manifest.ordinary_partition
     assert partition is not None
     slots = partition.original_job_limit
+    capacity = manifest.execution.batch_capacity
     with owner.repository(read_only=True) as repository:
         account = _account(repository, run_id)
         jobs = _read_jobs(repository, manifest, seal, account, readonly)
@@ -583,6 +589,7 @@ async def _drive_waves(
                 )
             collect_before_send = release is None
         eligible_shards = {job.shard.shard_id for job in predecessors}
+        outstanding_requests = outstanding_jobs = 0
         for job in accepted:
             assert job.intent is not None and job.receipt is not None
             with owner.repository(read_only=True) as repository:
@@ -591,7 +598,8 @@ async def _drive_waves(
                         "Managed Anthropic original wave approval changed."
                     )
             adapter.decode_receipt(canonical_bytes(job.receipt), job.intent)
-            if collect_before_send:
+            capacity_poll = capacity is not None and can_advance
+            if collect_before_send or capacity_poll:
                 await collect_anthropic_original(
                     owner,
                     budget,
@@ -600,7 +608,8 @@ async def _drive_waves(
                     adapter,
                     job.shard,
                     job.receipt,
-                    collect=action in ("collect", "resume", "wait"),
+                    collect=not capacity_poll
+                    and action in ("collect", "resume", "wait"),
                     bind_responses=job.scope.bind_responses
                     or manifest.native_comparative,
                 )
@@ -609,6 +618,23 @@ async def _drive_waves(
                         collect_before_send = (
                             _wave_release(repository, seal, job) is None
                         )
+            if capacity is not None:
+                with owner.repository(read_only=True) as repository:
+                    status = latest(
+                        repository,
+                        run_id,
+                        "status",
+                        job.receipt.instance_id,
+                        AnthropicBatchStatusV1,
+                        require_retained=True,
+                    )
+                if status is None or status.provider_state != "ended":
+                    outstanding_requests += (
+                        job.shard.member_count
+                        if status is None
+                        else status.counts.processing
+                    )
+                    outstanding_jobs += 1
         if retry_command is not None and candidate is not None:
             raise LifecycleError(
                 "validation",
@@ -720,6 +746,17 @@ async def _drive_waves(
                     _SENDER + intent.shard_id,
                     sender,
                 )
+                if slots is None:
+                    reserve_processing(
+                        repository,
+                        intent,
+                        provider="anthropic",
+                        key=adapter._key,
+                        model=candidate.shard.context.model,
+                        demand=candidate.shard.member_count,
+                        capacity=capacity,
+                        job_limit=partition.processing_job_limit,
+                    )
 
             result = await _send(
                 owner,
@@ -744,20 +781,46 @@ async def _drive_waves(
         # concurrently. Do not register a successor once this pass is full.
         result = prior.receipt if prior is not None else None
         for job in jobs[ordinal:]:
+            if capacity is not None and (
+                outstanding_requests + job.shard.member_count > capacity.amount
+                or partition.processing_job_limit is not None
+                and outstanding_jobs >= partition.processing_job_limit
+            ):
+                break
             minimum = budget.payload_steps(job.shard.input.byte_length) + 5
             if (
                 budget.options.max_io_steps - budget.steps < minimum
                 and result is not None
             ):
                 break
-            receipt = await submit_next(job, introduced)
+            try:
+                receipt = await submit_next(job, introduced)
+            except ProcessingCapacityBusy:
+                break
             if receipt is None or receipt.outcome != "accepted":
                 return receipt
             introduced = False
             result = receipt
+            outstanding_requests += job.shard.member_count
+            outstanding_jobs += 1
         else:
             if budget.scheduled is not None:
                 budget.scheduled.pending = False
+        if capacity is not None and can_advance:
+            for job in accepted:
+                assert job.receipt is not None
+                await collect_anthropic_original(
+                    owner,
+                    budget,
+                    prepared,
+                    manifest,
+                    adapter,
+                    job.shard,
+                    job.receipt,
+                    collect=True,
+                    bind_responses=job.scope.bind_responses
+                    or manifest.native_comparative,
+                )
         return result
     finally:
         await budget.close_reader(adapter)

@@ -1655,6 +1655,11 @@ def _render_audit(
         companion("operations", operations(), operation_model)
 
         def controls() -> Iterator[EvidenceModel]:
+            from judgmentllm.execution._batch_processing import (
+                PROCESSING,
+                BatchProcessingReservationV1,
+            )
+
             models = {
                 "operation": BatchOperationReceiptV1,
                 "stop": BatchStopV1,
@@ -1694,6 +1699,8 @@ def _render_audit(
                     if openai and kind == "cursor"
                     else None
                 )
+                if kind == "cursor" and entity.startswith(PROCESSING):
+                    private = BatchProcessingReservationV1
                 if (
                     isinstance(manifest, ExecutableRunManifestV13)
                     and manifest.ordinary_partition is not None

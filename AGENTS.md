@@ -102,6 +102,11 @@ experimental qualification distinct. Never require a developer grant or billing
 attestation for ordinary supported execution. Preserve optional enforceable
 limits, preparation identity, credential continuity and duplicate-safe recovery.
 
+Keep native Batch job sizing, local operation bounds and remote queue
+capacity independent. Ordinary routes use provider acceptance when queue
+capacity is omitted. Honor selected limits and preserve historical seals.
+Reserve uncertain operations until authoritative evidence resolves them.
+
 Implement the complete public researcher workflow in both R integrations.
 Prefer actual installed public R requests for researcher-facing live acceptance.
 Use experimental qualification only for its reviewed scope. Once a capability is

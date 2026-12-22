@@ -1140,7 +1140,10 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
                     or self.capture != "full"
                     or (
                         self.cache_policy_version == 3
-                        and self.ordinary_partition.envelope_version != 3
+                        and (
+                            self.ordinary_partition.envelope_version != 3
+                            or self.ordinary_partition.original_admission is not None
+                        )
                     )
                     or (self.task_kind == "pairwise" and not self.native_comparative)
                 )
@@ -1276,6 +1279,14 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
                         partition.envelope_version != 2
                         or partition.max_in_flight_jobs != 1
                         or self.cache_policy_version == 3
+                    )
+                )
+                or (
+                    partition.processing_job_limit is not None
+                    and (
+                        partition.original_admission is None
+                        or partition.processing_job_limit != self.execution.concurrency
+                        or self.execution.batch_capacity is None
                     )
                 )
                 or not self.batch_shard_count
@@ -1535,6 +1546,12 @@ class ExecutableRunManifestV20(ExecutableRunManifestV16):
 
     schema_version: Literal[20] = 20  # pyright: ignore[reportIncompatibleVariableOverride]
     batch_context: GeminiStudyExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+    original_admission: Literal["provider_capacity"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def with_provider_capacity(self) -> Self:
+        return self.model_copy(update={"original_admission": "provider_capacity"})
 
     @property
     def expanded_file_route(self) -> Literal["developer_configured_v1"]:

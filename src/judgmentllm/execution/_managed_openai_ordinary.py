@@ -177,7 +177,9 @@ async def run_managed_openai_ordinary(
                 _require_control_bounds,
             )
 
-            _require_control_bounds(budget, manifest.ordinary_partition)
+            _require_control_bounds(
+                budget, manifest.ordinary_partition, submit=action == "submit"
+            )
             if manifest.ordinary_partition is None and manifest.batch_shard_count != 1:
                 raise IntegrityError(
                     "Managed ordinary OpenAI Batch lacks its sealed wave plan."

@@ -124,6 +124,13 @@ class BulkLimits(StrictModel):
     )
 
 
+class BatchProcessingCapacity(StrictModel):
+    """Caller-supplied queue space in physical requests or model input tokens."""
+
+    basis: Literal["total", "available"]
+    amount: int = Field(gt=0, le=2**53 - 1)
+
+
 class ExecutionSpec(StrictModel):
     """Structural request configuration; no execution is implemented here."""
 
@@ -149,11 +156,16 @@ class ExecutionSpec(StrictModel):
         default=None, exclude_if=lambda value: value is None
     )
     original_only: bool = Field(default=False, exclude_if=lambda value: not value)
+    batch_capacity: BatchProcessingCapacity | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_group_configuration(self) -> ExecutionSpec:
         if self.bulk_limits is not None and self.mode != "bulk_live":
             raise ValueError("execution.bulk_limits requires mode: bulk_live")
+        if self.batch_capacity is not None and self.mode != "batch_native":
+            raise ValueError("execution.batch_capacity requires mode: batch_native")
         if self.groups is not None and self.grouping != "grouped":
             raise ValueError("execution.groups requires grouping: grouped")
         return self

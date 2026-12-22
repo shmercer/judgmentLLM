@@ -338,11 +338,11 @@ class OpenAIStudyCapacityV1(EvidenceModel):
     requested_input_bytes: int
     max_requests: int
     max_input_bytes: int
-    queue_source: Literal["openai_build_2026_12", "caller"]
-    queue_input_tokens: int
-    queue_utilization_percent: int
-    queue_budget: int
-    request_ceiling_at_token_floor: int
+    queue_source: Literal["openai_build_2026_12", "caller"] | None
+    queue_input_tokens: int | None
+    queue_utilization_percent: int | None
+    queue_budget: int | None
+    request_ceiling_at_token_floor: int | None
     result_record_bytes: int
     max_result_source_bytes: int
     original_job_count: int
@@ -512,6 +512,20 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
     requested: OpenAIJobOptionsV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    original_admission: Literal["provider_capacity"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def with_provider_capacity(self) -> Self:
+        unknown = self.queue_source == "openai_build_2026_12"
+        return self.model_copy(
+            update={
+                "original_admission": "provider_capacity",
+                "queue_input_tokens": None if unknown else self.queue_input_tokens,
+                "utilization_percent": None if unknown else self.utilization_percent,
+                "queue_source": None if unknown else self.queue_source,
+            }
+        )
 
     @property
     def source_bytes(self) -> int:
@@ -532,6 +546,7 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
                 self.max_result_source_bytes
                 != self.max_requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES
                 or self.queue_budget is None
+                and self.original_admission is None
             ):
                 raise ValueError(
                     "OpenAI envelope requires exact source and queue bounds"
@@ -555,13 +570,18 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
         ) != (self.queue_input_tokens is None):
             raise ValueError("OpenAI queue limit requires its utilization and source")
         requested = self.requested
+        if self.original_admission is not None and (
+            self.envelope_version != 3 or self.queue_source == "openai_build_2026_12"
+        ):
+            raise ValueError("OpenAI provider capacity requires a study envelope")
         if self.envelope_version == 3:
             if requested is None or (
                 self.max_requests
                 != min(requested.max_requests, OPENAI_STUDY_MAX_REQUESTS)
                 or self.max_input_bytes
                 != min(requested.max_input_bytes, OPENAI_STUDY_MAX_INPUT_BYTES)
-                or self.utilization_percent != requested.utilization_percent
+                or self.queue_input_tokens is not None
+                and self.utilization_percent != requested.utilization_percent
                 or (self.queue_source == "caller")
                 != (requested.queue_input_tokens is not None)
                 or (
@@ -674,6 +694,9 @@ class GeminiStudyExecutionContextV1(GeminiBatchExecutionContextV1):
 
 
 class GeminiStudyExecutionShardV1(GeminiBatchExecutionShardV1):
+    estimated_input_tokens: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
     context: GeminiStudyExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
@@ -878,6 +901,9 @@ class AnthropicOrdinaryPartitionV1(EvidenceModel):
     )
     original_admission: Literal["provider_capacity"] | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    processing_job_limit: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
     )
 
     @property
