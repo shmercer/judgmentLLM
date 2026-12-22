@@ -3486,15 +3486,7 @@ async def _retry_anthropic_batch_pass(
                 "Retry wait requires ordinary Anthropic Messages Batch waves",
             )
     with _errors(identifier, root):
-        budget = InvocationBudget(options, waiting=scheduled is not None)
-        if scheduled is not None:
-            budget.schedule_pass(scheduled)
-            if (
-                manifest.ordinary_partition is not None
-                and manifest.ordinary_partition.envelope_version == 2
-                and "deadline_seconds" not in options.model_fields_set
-            ):
-                budget.deadline = scheduled.deadline
+        budget = _anthropic_retry_budget(manifest, options, scheduled)
         spec = _checked_spec(spec) if spec is not None else None
         if manifest.ordinary_partition is not None:
             result = await control_original_waves(
@@ -3540,6 +3532,24 @@ async def _retry_anthropic_batch_pass(
             )
 
 
+def _anthropic_retry_budget(
+    manifest: ExecutableRunManifestV14,
+    options: BatchControlOptionsV1,
+    scheduled: CollectWaitPass | None,
+) -> InvocationBudget:
+    budget = InvocationBudget(options, waiting=scheduled is not None)
+    if scheduled is not None:
+        budget.schedule_pass(scheduled)
+        partition = manifest.ordinary_partition
+        if (
+            partition is not None
+            and partition.envelope_version == 2
+            and "deadline_seconds" not in options.model_fields_set
+        ):
+            budget.deadline = scheduled.deadline
+    return budget
+
+
 async def _retry_managed_anthropic_batch_pass(
     run_id: str,
     root: Path,
@@ -3572,9 +3582,7 @@ async def _retry_managed_anthropic_batch_pass(
                 "unsupported_capability",
                 "Retry wait requires ordinary Anthropic Messages Batch waves",
             )
-        budget = InvocationBudget(options, waiting=scheduled is not None)
-        if scheduled is not None:
-            budget.schedule_pass(scheduled)
+        budget = _anthropic_retry_budget(manifest, options, scheduled)
         receipt = None
         interrupted = False
         try:

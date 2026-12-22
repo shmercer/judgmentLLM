@@ -14,7 +14,7 @@ from test_managed_decisions_cut import private_directory as private_directory
 from judgmentllm.batch_job_plan import BatchJobSizeV1
 from judgmentllm.batch_models import AnthropicBatchContextV1, BatchControlOptionsV1
 from judgmentllm.config import load_run_spec
-from judgmentllm.execution.native_batch import Fault
+from judgmentllm.execution.native_batch import CollectWaitPass, Fault, InvocationBudget
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     aretry_anthropic_batch,
@@ -186,6 +186,20 @@ def test_managed_messages_batch_fills_two_sealed_slots(
             )
             (expired,) = [row for row in inspected.requests if row.eligible]
             assert expired.reason == "verified_expiration"
+            original_schedule = InvocationBudget.schedule_pass
+
+            def schedule_after_local_work(
+                budget: InvocationBudget, scheduled: CollectWaitPass
+            ) -> None:
+                original_schedule(budget, scheduled)
+                if scheduled.advance_retry:
+                    # Model a study retry whose local validation exhausts the
+                    # short per-pass default while its overall wait remains.
+                    budget.deadline = asyncio.get_running_loop().time() - 1
+
+            monkeypatch.setattr(
+                InvocationBudget, "schedule_pass", schedule_after_local_work
+            )
             retried = retry_anthropic_batch(
                 "parallel",
                 store=catalog.root,
@@ -193,6 +207,7 @@ def test_managed_messages_batch_fills_two_sealed_slots(
                 retry_id="selected",
                 request_uids=(expired.request_uid,),
                 expected_create_proof_sha256=inspected.create_proof_sha256,
+                wait_seconds=45,
             )
             assert retried.retried_requests == 1
             assert (

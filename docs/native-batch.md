@@ -1339,6 +1339,9 @@ Managed study submission defaults to a 30-minute local operation budget.
 Managed scheduled collection uses the same per-pass default within the
 requested overall wait. The backend derives the omitted I/O and result-row
 limits from the seal. Explicit limits still apply.
+An explicitly selected study retry with an overall wait uses that wait
+for local selection verification and dispatch when the per-pass deadline
+is omitted. The same registered selection can continue in the original store.
 Minimal capture keeps the original input and result bodies hash-only in the
 run store. Full capture retains permitted artifacts for later inspection.
 
