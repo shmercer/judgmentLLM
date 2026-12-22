@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -17,6 +19,38 @@ from pathlib import Path
 from judgmentllm.providers.ledger import MockAcceptanceLedger
 
 HERE = Path(__file__).resolve().parent
+
+
+def sample_batch_storage(store: Path, report: Path, done: threading.Event) -> None:
+    """Observe file lengths without opening the active managed database."""
+    started = time.monotonic()
+
+    def size(name: str) -> int:
+        try:
+            return (store / name).stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    with report.open("a", encoding="ascii", newline="") as stream:
+        writer = csv.writer(stream)
+        while True:
+            writer.writerow(
+                (
+                    time.monotonic() - started,
+                    size("authority.sqlite3"),
+                    size("authority.sqlite3-wal"),
+                )
+            )
+            stream.flush()
+            if done.wait(1):
+                writer.writerow(
+                    (
+                        time.monotonic() - started,
+                        size("authority.sqlite3"),
+                        size("authority.sqlite3-wal"),
+                    )
+                )
+                return
 
 
 def launcher(stage: Path, source: Path, mode: str, root: Path) -> Path:
@@ -262,8 +296,9 @@ def batch_scheduling_witnesses(
         phase("submit", with_key=True)
         expected_outstanding = 2 if limited else job_count
         assert events().count(create) == expected_outstanding
-        phase("pending", with_key=True)
-        assert events().count(create) == expected_outstanding
+        if benchmark_requests is None:
+            phase("pending", with_key=True)
+            assert events().count(create) == expected_outstanding
         if benchmark_requests is not None:
             if provider == "gemini":
                 for slot in range(job_count):
@@ -327,14 +362,42 @@ def batch_scheduling_witnesses(
         passes = (
             10 if benchmark_requests is not None and benchmark_requests > 10_001 else 6
         )
-        for _ in range(passes if study_scale else 1):
-            phase("collect", with_key=True)
-            assert events().count(create) == job_count
-            if not study_scale or (work / "study-scale-completed").is_file():
-                break
-        else:
-            raise RuntimeError(
-                "Study-scale collection exhausted its bounded public waits"
+        done = threading.Event()
+        sampler = None
+        if benchmark_requests is not None:
+            sampler = threading.Thread(
+                target=sample_batch_storage,
+                args=(work / "batch-store", work / "benchmark-storage.csv", done),
+            )
+            sampler.start()
+        try:
+            for _ in range(passes if study_scale else 1):
+                phase("collect", with_key=True)
+                assert events().count(create) == job_count
+                if not study_scale or (work / "study-scale-completed").is_file():
+                    break
+            else:
+                raise RuntimeError(
+                    "Study-scale collection exhausted its bounded public waits"
+                )
+        finally:
+            if sampler is not None:
+                done.set()
+                sampler.join()
+        if benchmark_requests is not None:
+            with (work / "benchmark-collection.csv").open(
+                encoding="ascii", newline=""
+            ) as report:
+                measurement = [
+                    (float(seconds), int(count))
+                    for seconds, count in csv.reader(report)
+                ]
+            assert measurement[-1][1] == benchmark_requests
+            total = sum(seconds for seconds, _ in measurement)
+            print(
+                f"Full public R collection: {benchmark_requests} requests in "
+                f"{total:.2f}s ({benchmark_requests / total:.3f} physical results/s).",
+                flush=True,
             )
         before_reopen = events()
         assert before_reopen.count(create) == job_count

@@ -135,12 +135,18 @@ if (phase == "prepare") {
     stopifnot(file.exists("interrupted-collection"))
     check_status(saved, 3L, members - 1L)
   } else if (phase == "collect") {
+    started <- proc.time()[["elapsed"]]
     cut <- collect(saved, final = TRUE)
+    elapsed <- proc.time()[["elapsed"]] - started
     if (study_scale) {
       status <- check_status(saved, jobs_expected)
       missing <- status$data$batch$missing_members
       message(sprintf("Saved study-scale cut has %d of %d physical members.",
                       members - missing, members))
+      if (benchmark) {
+        cat(sprintf("%.6f,%d\n", elapsed, members - missing),
+            file = "benchmark-collection.csv", append = TRUE)
+      }
       if (!is.null(cut)) saveRDS(cut, "saved-cut.rds")
       if (missing == 0L) {
         stopifnot(!is.null(cut))
