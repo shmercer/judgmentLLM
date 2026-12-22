@@ -563,14 +563,27 @@ async def _drive_waves(
         )
         candidate = jobs[ordinal] if ordinal < len(jobs) else None
         prior = jobs[ordinal - 1] if ordinal else None
-        fill_slot = (
+        can_advance = (
             budget.advances_original_waves
             and sends
             and candidate is not None
             and candidate.intent is None
-            and 0 < ordinal < slots
         )
-        for job in jobs[:ordinal]:
+        collect_before_send = action not in ("submit", "retry") and not (
+            can_advance and ordinal < slots
+        )
+        accepted = jobs[:ordinal]
+        predecessors: tuple[OriginalJob, ...] = ()
+        if collect_before_send and can_advance:
+            assert candidate is not None
+            predecessors = _unreused_waves(accepted)
+            with owner.repository(read_only=True) as repository:
+                _, release = _available_wave_release(
+                    repository, seal, predecessors, candidate.claim
+                )
+            collect_before_send = release is None
+        eligible_shards = {job.shard.shard_id for job in predecessors}
+        for job in accepted:
             assert job.intent is not None and job.receipt is not None
             with owner.repository(read_only=True) as repository:
                 if read_batch_dispatch(repository, job.intent).approval != approval:
@@ -578,7 +591,7 @@ async def _drive_waves(
                         "Managed Anthropic original wave approval changed."
                     )
             adapter.decode_receipt(canonical_bytes(job.receipt), job.intent)
-            if action not in ("submit", "retry") and not fill_slot:
+            if collect_before_send:
                 await collect_anthropic_original(
                     owner,
                     budget,
@@ -591,6 +604,11 @@ async def _drive_waves(
                     bind_responses=job.scope.bind_responses
                     or manifest.native_comparative,
                 )
+                if job.shard.shard_id in eligible_shards:
+                    with owner.repository(read_only=True) as repository:
+                        collect_before_send = (
+                            _wave_release(repository, seal, job) is None
+                        )
         if retry_command is not None and candidate is not None:
             raise LifecycleError(
                 "validation",
@@ -630,7 +648,7 @@ async def _drive_waves(
             release = None
             if ordinal >= slots:
                 predecessor, release = _available_wave_release(
-                    repository, seal, jobs[:ordinal], candidate.claim
+                    repository, seal, predecessors, candidate.claim
                 )
                 if release is None:
                     return prior.receipt if prior is not None else None
@@ -708,23 +726,31 @@ async def _drive_waves(
         await budget.close_reader(adapter)
 
 
-def _available_wave_release(
-    repository: AuthorityRepository,
-    seal: str,
-    accepted: tuple[OriginalJob, ...],
-    claim: OriginalWaveClaim | None,
-) -> tuple[OriginalJob | None, ReleasedJob | None]:
+def _unreused_waves(accepted: tuple[OriginalJob, ...]) -> tuple[OriginalJob, ...]:
     used = {
         job.claim.previous_release.create_sha256
         for job in accepted
         if job.claim is not None and job.claim.previous_release is not None
     }
-    expected = claim.previous_release if claim is not None else None
+    eligible: list[OriginalJob] = []
     for job in accepted:
         assert job.receipt is not None
-        digest = bytes_digest(canonical_bytes(job.receipt))
-        if digest in used or (
-            expected is not None and expected.create_sha256 != digest
+        if bytes_digest(canonical_bytes(job.receipt)) not in used:
+            eligible.append(job)
+    return tuple(eligible)
+
+
+def _available_wave_release(
+    repository: AuthorityRepository,
+    seal: str,
+    eligible: tuple[OriginalJob, ...],
+    claim: OriginalWaveClaim | None,
+) -> tuple[OriginalJob | None, ReleasedJob | None]:
+    expected = claim.previous_release if claim is not None else None
+    for job in eligible:
+        assert job.receipt is not None
+        if expected is not None and expected.create_sha256 != bytes_digest(
+            canonical_bytes(job.receipt)
         ):
             continue
         release = _wave_release(repository, seal, job)

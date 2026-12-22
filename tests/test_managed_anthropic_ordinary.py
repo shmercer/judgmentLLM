@@ -98,6 +98,8 @@ def test_managed_messages_batch_fills_two_sealed_slots(
                     path.endswith(f"msgbatch_{released}/results")
                     for _, path in ledger.events()
                 )
+            if creates == 3 and first_to_finish == 1:
+                assert ("GET", "/v1/messages/batches/msgbatch_2") not in ledger.events()
             open_jobs.add(creates)
             peak = max(peak, len(open_jobs))
             assert peak <= 2

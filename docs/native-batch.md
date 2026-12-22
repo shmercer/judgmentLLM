@@ -1365,7 +1365,9 @@ reopens. The original create is issued at most once.
 Once the initial slots fill, each additional original job reuses a slot
 released by any previously accepted job. The managed controller verifies that
 release and binds it to the new job's create claim. Each release can be used
-once. Original jobs still submit in sealed order.
+once. Once a slot is verified, the next create can proceed before the
+controller reads another accepted job's result source. Original jobs still
+submit in sealed order.
 Historical serial waves retain their cumulative release checks.
 
 The partial collection code
