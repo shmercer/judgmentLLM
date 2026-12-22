@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from hashlib import sha256
 from tempfile import TemporaryFile
 from typing import BinaryIO, Literal
@@ -25,7 +26,10 @@ from judgmentllm.execution._gemini_study_file import (
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution._managed_gemini_operations import ManagedGeminiOperations
 from judgmentllm.execution.gemini_batch import FAILURE, SOURCE, read_gemini_job
-from judgmentllm.execution.managed_batch_results import commit_screened_batch_row
+from judgmentllm.execution.managed_batch_results import (
+    BatchResultScope,
+    commit_screened_batch_row,
+)
 from judgmentllm.execution.native_batch import BudgetExhausted, project_batch_finish
 from judgmentllm.gemini_batch_models import (
     GeminiBatchCreateReceiptV1,
@@ -109,10 +113,13 @@ class _IndexPages:
         ops: ManagedGeminiOperations,
         job: str,
         expected: GeminiBatchResultIndexV1 | None = None,
+        *,
+        scope: BatchResultScope | None = None,
     ) -> None:
         self.ops = ops
         self.job = job
         self.expected = iter(expected.pages) if expected is not None else None
+        self.scope = scope
 
     def put_stream(self, pieces: Iterable[bytes], media_type: str) -> ArtifactIdentity:
         raw = b"".join(pieces)
@@ -135,7 +142,11 @@ class _IndexPages:
         )
 
     def read(self, identity: ArtifactIdentity, *, max_bytes: int) -> bytes:
-        with self.ops.owner.repository(read_only=True) as repository:
+        with (
+            self.ops.owner.repository(read_only=True)
+            if self.scope is None
+            else nullcontext(self.scope.repository)
+        ) as repository:
             return repository.read_retained_artifact(
                 self.ops.owner.run_id, identity, max_bytes=max_bytes
             )
@@ -364,7 +375,10 @@ async def collect_gemini_study_file(
         }
     if proof is not None and cursor is not None and cursor.exhausted:
         return _settle_job(ops, shard, proof, cursor)
-    with TemporaryFile("w+b", buffering=0, dir=owner.root) as local:
+    with (
+        TemporaryFile("w+b", buffering=0, dir=owner.root) as local,
+        BatchResultScope(owner) as scope,
+    ):
         if proof is None or proof.media.relative_path is None:
             checked = await _scan_source(
                 ops,
@@ -399,7 +413,7 @@ async def collect_gemini_study_file(
         _check_source(ops, shard, receipt, status, proof, cursor)
         local.seek(cursor.media_offset)
         for position, row, next_prefix in iter_result_index(
-            _IndexPages(ops, job),
+            _IndexPages(ops, job, scope=scope),
             proof.index,
             position=cursor.position,
             prefix_sha256=cursor.prefix_sha256,
@@ -415,6 +429,7 @@ async def collect_gemini_study_file(
                     "Managed Gemini File row differs from its checked index"
                 )
             raw = raw[:-1]
+            scope.start_row(len(raw))
             member = members.get(row.key)
             if member is None:
                 raise IntegrityError("Managed Gemini File contains a foreign member")
@@ -430,10 +445,7 @@ async def collect_gemini_study_file(
                 raise IntegrityError(
                     "Managed Gemini screened evidence differs from its index"
                 )
-            with (
-                owner.repository(read_only=True) as repository,
-                prepared.use_managed_repository(repository),
-            ):
+            with prepared.use_managed_repository(scope.repository):
                 dependency = prepared.dependency_for_request(member.request_uid)
                 compiled = reconstruct_gemini_member(
                     prepared, member, dependency.request
@@ -476,6 +488,7 @@ async def collect_gemini_study_file(
                 SOURCE + job,
                 raw,
                 screened,
+                scope=scope,
             )
             cursor = next_cursor
             budget.result_rows += 1

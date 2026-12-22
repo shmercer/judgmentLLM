@@ -26,7 +26,10 @@ from judgmentllm.execution.anthropic_batch import (
     _verify_ready_identity,
     collector_eof_event,
 )
-from judgmentllm.execution.managed_batch_results import commit_managed_batch_row
+from judgmentllm.execution.managed_batch_results import (
+    BatchResultScope,
+    commit_managed_batch_row,
+)
 from judgmentllm.execution.native_batch import (
     InvocationBudget,
     project_batch_finish,
@@ -318,6 +321,7 @@ async def collect_anthropic_original(
     received = 0
     buffer = bytearray()
     done = False
+    scope = BatchResultScope(owner)
     try:
         while not done or buffer:
             budget.read_ready()
@@ -342,10 +346,9 @@ async def collect_anthropic_original(
                 )
                 if not isinstance(key, str):
                     raise SourceError("source_framing")
-                with (
-                    owner.repository(read_only=True) as repository,
-                    prepared.use_managed_repository(repository),
-                ):
+                scope.start_row(len(raw))
+                repository = scope.repository
+                with prepared.use_managed_repository(repository):
                     indexed = repository.connection.execute(
                         "SELECT receipt_sha256,record_json FROM batch_prepared_members "
                         "WHERE run_id=? AND shard_id=? AND member_key=?",
@@ -394,9 +397,11 @@ async def collect_anthropic_original(
                         raw,
                         screened,
                         anthropic_bind_responses=bind_responses,
+                        scope=scope,
                     )
                     budget.result_rows += 1
                 elif screened[1].kind == "provider_error":
+                    scope.close()
                     _compare_failure_replay(owner, job_id, key, screened[1])
                 current = current.model_copy(
                     update={"position": current.position + 1, "prefix_sha256": after}
@@ -405,6 +410,7 @@ async def collect_anthropic_original(
             else:
                 if len(buffer) >= adapter.max_record_bytes:
                     raise SourceError("source_limit")
+                scope.close()
                 try:
                     chunk = await budget.call(partial(anext, stream))
                 except StopAsyncIteration:
@@ -415,6 +421,7 @@ async def collect_anthropic_original(
                         raise SourceError("source_limit")
                     buffer.extend(chunk)
     finally:
+        scope.close()
         await budget.close_reader(stream)
     if current.position < cursor.position:
         raise SourceError("source_conflict")

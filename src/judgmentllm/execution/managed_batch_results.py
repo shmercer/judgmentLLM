@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from time import monotonic
 from typing import Literal
 
 from judgmentllm.batch_models import (
@@ -28,6 +30,7 @@ from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import ReservedEvidence
 from judgmentllm.persistence.authority_content import CONTENT_CHUNK_BYTES
 from judgmentllm.persistence.authority_execution import ManagedExecutor
+from judgmentllm.persistence.authority_repository import AuthorityRepository
 from judgmentllm.persistence.hashing import (
     bytes_digest,
     canonical_bytes,
@@ -63,6 +66,41 @@ from judgmentllm.providers.openai_batch_response import OpenAIBatchResponse
 from judgmentllm.providers.protocol import ParsedResponse, PreparedRequestV2
 
 _EMPTY_PREFIX = bytes_digest(b"judgmentllm.batch-result-prefix.v1\n")
+
+
+class BatchResultScope(ExitStack):
+    """Reuse a checked writer for available local rows, without holding a transaction."""
+
+    def __init__(self, executor: ManagedExecutor) -> None:
+        super().__init__()
+        self.executor = executor
+        self._repository: AuthorityRepository | None = None
+        self._rows = 0
+        self._bytes = 0
+        self._deadline = 0.0
+
+    def start_row(self, size: int) -> None:
+        if (
+            self._rows >= 64
+            or self._bytes + size > 1024 * 1024
+            or monotonic() >= self._deadline
+        ):
+            self.close()
+        self._rows += 1
+        self._bytes += size
+
+    @property
+    def repository(self) -> AuthorityRepository:
+        if self._repository is None:
+            self._deadline = monotonic() + 0.05
+            self._repository = self.enter_context(self.executor.repository())
+        return self._repository
+
+    def close(self) -> None:
+        self._repository = None
+        self._rows = self._bytes = 0
+        self._deadline = 0.0
+        super().close()
 
 
 def _source_id(job: str, label: str, shard: BatchShardV1) -> str:
@@ -289,6 +327,7 @@ def commit_managed_batch_row(
     screened: ScreenedBatchRow,
     *,
     anthropic_bind_responses: bool = False,
+    scope: BatchResultScope | None = None,
 ) -> bool:
     """Atomically advance a provider-verified cursor with screened scientific evidence."""
     if (wire.request_uid, wire.payload_sha256, wire.prompt_sha256) != (
@@ -319,6 +358,7 @@ def commit_managed_batch_row(
         original,
         screened,
         anthropic_bind_responses=anthropic_bind_responses,
+        scope=scope,
     )
 
 
@@ -338,6 +378,7 @@ def commit_screened_batch_row(
     screened: ScreenedBatchRow,
     *,
     anthropic_bind_responses: bool = False,
+    scope: BatchResultScope | None = None,
 ) -> bool:
     """Commit a screened member, physical usage, science and its source cursor."""
     run_id = executor.run_id
@@ -406,6 +447,9 @@ def commit_screened_batch_row(
         )
     inline = retained.relative_path is not None and len(safe) <= CONTENT_CHUNK_BYTES
     if retained.relative_path is not None and not inline:
+        if scope is not None:
+            scope.close()
+            scope = None
         executor.stage_retained_evidence(job, f"member/{key}", retained, (safe,))
     interpreted = interpret(
         parsed,
@@ -448,7 +492,15 @@ def commit_screened_batch_row(
         )
         + (4096 + 2 * len(safe) if inline else 0),
     )
-    with executor.repository() as repository:
+    if scope is not None:
+        if scope.executor is not executor:
+            raise IntegrityError(
+                "Managed Batch result scope belongs to another execution."
+            )
+        executor.require_live()
+    with (
+        executor.repository() if scope is None else nullcontext(scope.repository)
+    ) as repository:
         current = repository.get_submission(run_id, job)
         registered = repository.connection.execute(
             "SELECT record_json FROM batch_prepared_members WHERE run_id=? AND shard_id=? AND member_key=?",

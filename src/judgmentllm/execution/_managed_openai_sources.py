@@ -20,7 +20,10 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution import _openai_batch_failure
-from judgmentllm.execution.managed_batch_results import commit_managed_batch_row
+from judgmentllm.execution.managed_batch_results import (
+    BatchResultScope,
+    commit_managed_batch_row,
+)
 from judgmentllm.execution.native_batch import InvocationBudget, project_batch_finish
 from judgmentllm.execution.openai_batch import (
     _IndexedCollectionMembers,  # pyright: ignore[reportPrivateUsage]
@@ -263,6 +266,7 @@ async def _collect_file(
         if isinstance(members, PreparedRun)
         else {name: row[2] for name, row in members.items()}
     )
+    scope = BatchResultScope(owner)
     try:
         eof = False
         while not eof or buffered:
@@ -279,12 +283,10 @@ async def _collect_file(
                         "Managed OpenAI Batch source has invalid record framing."
                     )
                 raw = bytes(line)
+                scope.start_row(len(raw))
                 if isinstance(members, PreparedRun):
                     assert indexed is not None
-                    with (
-                        owner.repository(read_only=True) as repository,
-                        members.use_managed_repository(repository),
-                    ):
+                    with members.use_managed_repository(scope.repository):
                         screened = adapter.screen_result(raw, indexed)
                         if screened is None:
                             raise IntegrityError(
@@ -326,12 +328,14 @@ async def _collect_file(
                         prefix,
                         raw,
                         screened,
+                        scope=scope,
                     )
                     budget.result_rows += 1
                 elif (
                     isinstance(screened[1], OpenAIBatchResponse)
                     and screened[1].kind == "provider_error"
                 ):
+                    scope.close()
                     _compare_failure_replay(owner, job, member, screened[1])
                 cursor = following
                 buffered = bytearray(tail)
@@ -340,6 +344,7 @@ async def _collect_file(
                 raise IntegrityError(
                     "Managed OpenAI Batch result record exceeds its byte limit."
                 )
+            scope.close()
             try:
                 read_chunk = partial(anext, stream)
                 with adapter.diagnose("file_content", key):
@@ -354,6 +359,7 @@ async def _collect_file(
                     )
                 buffered.extend(chunk)
     finally:
+        scope.close()
         await budget.close_reader(stream)
 
     with adapter.diagnose("file_metadata_final", key):
