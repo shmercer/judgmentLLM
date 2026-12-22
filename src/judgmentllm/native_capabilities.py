@@ -3,7 +3,7 @@
 from judgmentllm.config import GenerationSpec, RunSpecV3
 from judgmentllm.generation import GenerationCapabilities, GenerationParameterCapability
 from judgmentllm.native_schema import NativeProjectionScopeV1
-from judgmentllm.native_selection import _features
+from judgmentllm.native_selection import _features  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.output_contracts import AssessmentOutputContract, RubricOutputContract
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.service_tiers import ServicePolicyV2
@@ -11,7 +11,7 @@ from judgmentllm.service_tiers import ServicePolicyV2
 # Ordinary V3 live and bulk-live use the same provider request schema. These
 # are the pinned SDK/API scopes checked against the provider documentation and
 # offline wire fixtures. Study acceptance is recorded separately.
-_ROUTES = {
+_ROUTES: dict[tuple[str | None, ...], tuple[str, int]] = {
     ("openai", "responses", "gpt-6-luna", "openai", "3.42.1", None): (
         "openai.responses.text.format",
         128_000,

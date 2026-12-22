@@ -39,4 +39,13 @@ OpenAI has bound grouped live Choice. Gemini Developer and TypeSafe Jev have bou
 
 ## Qualification records
 
+The [preparation script](prepare-generative-witnesses.R) stages the fixed
+synthetic cases offline. The [witness script](run-generative-witness.R) uses
+the installed public R functions to start or reopen one saved case. Run
+`reopen` in a fresh R session with provider credentials unset. Use
+`checkpoint` only for the separately scheduled single-concurrency recovery
+case. It settles one request before exiting. Start the original case in a new
+session to continue its untouched work.
+
+
 The 36-cell generative matrix and three targeted recoveries use the public R functions above. The six Pop!_OS ordinary live cases are the first actual provider tests of the private native capability candidate. Their public R evidence counts toward the matrix if independently accepted. Record once-only physical usage, scientific admission and fresh-session reopening. [Generative case sheets](package-g-generative-cases.md)

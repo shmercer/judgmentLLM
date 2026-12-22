@@ -46,8 +46,8 @@ schema-construct and projector size limits still apply. [OpenAI schema guide](ht
 
 Provider model and schema documentation and exact-wire fixtures establish the
 candidate capability basis. Accepted study qualification requires independent
-review of actual installed public R results. Those receipts belong to the study
-record. Older reviewed scopes, including explicit service and account scopes and
+review of actual installed public R results. Record accepted evidence in the study ledger. Acceptance of an unchanged scope
+keeps the original documented capability digest so the same run can reopen. Older reviewed scopes, including explicit service and account scopes and
 historical preparation identities, retain their original checks. Experimental
 cache qualification and Gemini selected-member retry retain their separate gates.
 
