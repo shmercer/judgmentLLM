@@ -465,6 +465,7 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
                         owner_token=recovery.owner.token,
                         capacity_charge=32 * 1024,
                     )
+                repository.checkpoint_batch_collection()
         content = ManagedContent(store)
         response = b"accepted synthetic response" * 800
         digest = hashlib.sha256(response).hexdigest()

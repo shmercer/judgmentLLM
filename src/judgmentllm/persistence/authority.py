@@ -591,16 +591,25 @@ class ManagedSession:
             self.close()
             raise
 
-    def _admit_write(self) -> None:
+    def _checkpoint_needed(self) -> bool:
         if os.fstat(self._wal).st_size < self._catalog.wal_threshold:
-            return
+            return False
         _, frames, _ = self._connection.execute(
             "PRAGMA main.wal_checkpoint(NOOP)"
         ).fetchone()
         if frames < 0:
             raise AuthorityNotReady("Managed WAL frame accounting is unavailable.")
         page_size = self._connection.execute("PRAGMA page_size").fetchone()[0]
-        if 32 + frames * (page_size + 24) < self._catalog.wal_threshold:
+        return 32 + frames * (page_size + 24) >= self._catalog.wal_threshold
+
+    def checkpoint_batch_collection(self) -> None:
+        """Backfill collected evidence without requiring pinned readers to finish."""
+        self._require_active()
+        if self._checkpoint_needed():
+            self.checkpoint()
+
+    def _admit_write(self) -> None:
+        if not self._checkpoint_needed():
             return
         busy, live, copied = self.checkpoint("RESTART")
         if busy or live < 0 or live != copied:

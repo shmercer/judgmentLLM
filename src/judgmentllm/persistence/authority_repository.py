@@ -84,6 +84,9 @@ class AuthorityRepository(Repository):
     def close(self) -> None:
         """The checked scope owns and closes the SQLite connection."""
 
+    def checkpoint_batch_collection(self) -> None:
+        self._session.checkpoint_batch_collection()
+
     @contextmanager
     def transaction(self) -> Generator[None]:
         if self._depth:
