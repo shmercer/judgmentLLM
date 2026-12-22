@@ -13,10 +13,15 @@ options(rubricllm.backend = console, pairwisellm.backend = console)
 direct <- package == "rubricLLM"
 limited <- file.exists("explicit-capacity")
 study_scale <- file.exists("study-scale")
-members <- if (study_scale) 10001L else 3L
+benchmark <- file.exists("benchmark-requests")
+members <- if (benchmark) {
+  scan("benchmark-requests", integer(), quiet = TRUE)
+} else if (study_scale) 10001L else 3L
+jobs_expected <- if (benchmark) scan("benchmark-jobs", integer(), quiet = TRUE) else 3L
+capture <- if (benchmark) readLines("benchmark-capture", warn = FALSE) else "full"
 job_limit <- if (!study_scale) 1L
 capacity <- if (limited) list(basis = "total", amount = 2L)
-initial_jobs <- if (limited) 2L else 3L
+initial_jobs <- if (limited) 2L else jobs_expected
 store <- "batch-store"
 route <- switch(provider,
   openai = c("responses", "gpt-6-luna", "openai.responses.text.format"),
@@ -35,7 +40,7 @@ create_run <- function() {
       rubric_trait("02", "Support", "Assess the reason.", stats::setNames(c(0, 7), c("low", labels[2L])))))
     spec <- scoring_spec(provider, route[[1L]], route[[2L]],
       rubric_responses(data.frame(ID = ids, text = samples)), rubric,
-      capture = "full", generation = generation_spec(max_output_tokens = 500L),
+      capture = capture, generation = generation_spec(max_output_tokens = 500L),
       execution = execution_spec("batch_native", grouping = "grouped",
                                  explanations = FALSE, cache_policy = "off"),
       prompt = prompt_spec(structured_output = "native", native_mechanism = route[[3L]]))
@@ -55,7 +60,7 @@ create_run <- function() {
   }
   spec <- pairwise_spec(provider, route[[1L]], route[[2L]],
     write_pairwise_responses(data.frame(item_id = ids, text = samples), "essays.jsonl"), criteria,
-    write_pairwise_pairs(pairs, "pairs.jsonl"), capture = "full", allow_ties = FALSE,
+    write_pairwise_pairs(pairs, "pairs.jsonl"), capture = capture, allow_ties = FALSE,
     execution = pairwise_execution("batch_native", grouping = "independent",
                                    explanations = FALSE, cache_policy = "off"),
     generation = pairwise_generation(max_output_tokens = 500L),
@@ -70,10 +75,10 @@ check_status <- function(saved, accepted, missing = NULL) {
   jobs <- status$data$original_progress
   if (!is.null(missing)) stopifnot(status$data$batch$missing_members == missing)
   stopifnot(identical(status$data$source_manifest_sha256, saved$seal),
-            status$data$batch$jobs == 3L, status$data$batch$accepted_jobs == accepted,
+            status$data$batch$jobs == jobs_expected, status$data$batch$accepted_jobs == accepted,
             status$data$batch$unresolved_operations == 0L,
-            jobs$prepared == 3L, jobs$accepted == accepted, jobs$uncertain == 0L,
-            jobs$unsubmitted == 3L - accepted,
+            jobs$prepared == jobs_expected, jobs$accepted == accepted, jobs$uncertain == 0L,
+            jobs$unsubmitted == jobs_expected - accepted,
             jobs$observed_processing + jobs$observed_terminal + jobs$accepted_without_status == accepted)
   if (status$data$batch$missing_members == 0L) {
     stopifnot(jobs$observed_terminal == accepted, !status$data$batch$accepted_collection_pending)
@@ -132,7 +137,7 @@ if (phase == "prepare") {
   } else if (phase == "collect") {
     cut <- collect(saved, final = TRUE)
     if (study_scale) {
-      status <- check_status(saved, 3L)
+      status <- check_status(saved, jobs_expected)
       missing <- status$data$batch$missing_members
       message(sprintf("Saved study-scale cut has %d of %d physical members.",
                       members - missing, members))
@@ -147,7 +152,7 @@ if (phase == "prepare") {
       check_status(saved, 3L, 0L)
     }
   } else if (phase == "reopen") {
-    check_status(saved, 3L, 0L)
+    check_status(saved, jobs_expected, 0L)
     cut <- readRDS("saved-cut.rds")
     if (direct) {
       report <- scoring_batch_coverage(saved$reference, cut)

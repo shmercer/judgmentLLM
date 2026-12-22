@@ -159,6 +159,8 @@ def batch_scheduling_witnesses(
     env: dict[str, str],
     *,
     study_scale: str | None = None,
+    benchmark_requests: int | None = None,
+    benchmark_capture: str = "full",
 ) -> None:
     driver = scratch / "batch-scheduling.R"
     driver.write_bytes((HERE / "batch-scheduling.R").read_bytes())
@@ -183,6 +185,14 @@ def batch_scheduling_witnesses(
     }
 
     def run_case(provider: str, *, limited: bool = False) -> None:
+        if benchmark_requests is None:
+            expected_sizes = [5000, 5000, 1] if study_scale else [1, 1, 1]
+        else:
+            complete, remaining = divmod(benchmark_requests, 5000)
+            expected_sizes = [5000] * complete
+            if remaining:
+                expected_sizes.append(remaining)
+        job_count = len(expected_sizes)
         key_variable, key, create = providers[provider]
         work = scratch / f"batch-scheduling-{provider}{'-capacity' if limited else ''}"
         work.mkdir()
@@ -190,6 +200,12 @@ def batch_scheduling_witnesses(
             (work / "explicit-capacity").touch()
         if study_scale:
             (work / "study-scale").touch()
+        if benchmark_requests is not None:
+            (work / "benchmark-requests").write_text(
+                str(benchmark_requests), encoding="ascii"
+            )
+            (work / "benchmark-capture").write_text(benchmark_capture, encoding="ascii")
+            (work / "benchmark-jobs").write_text(str(job_count), encoding="ascii")
         (work / "scheduled-provider").write_text(provider + "\n", encoding="ascii")
         console = launcher(stage, source, "batch-scheduling", work)
         fixture = runpy.run_path(
@@ -202,12 +218,12 @@ def batch_scheduling_witnesses(
             for name, value in {
                 "study_prepare": True,
                 "study_pure_success": True,
-                "shards": 3,
+                "shards": job_count,
                 "model": "models/gemini-3.5-flash-lite",
                 "pairwise": package == "pairwiseLLM",
             }.items():
                 service.set(name, value)
-            for slot in range(3):
+            for slot in range(job_count):
                 service.set("hold_job", True, slot)
             events = service.calls
         elif provider == "openai":
@@ -244,11 +260,22 @@ def batch_scheduling_witnesses(
         phase("prepare")
         assert not events()
         phase("submit", with_key=True)
-        expected_outstanding = 2 if limited else 3
+        expected_outstanding = 2 if limited else job_count
         assert events().count(create) == expected_outstanding
         phase("pending", with_key=True)
         assert events().count(create) == expected_outstanding
-        if study_scale:
+        if benchmark_requests is not None:
+            if provider == "gemini":
+                for slot in range(job_count):
+                    service.set("hold_job", False, slot)
+            elif provider == "openai":
+                with service.connect() as db:
+                    db.execute(
+                        "UPDATE jobs SET body=json_set(body,'$.status','completed')"
+                    )
+            else:
+                service.set("status", "ended")
+        elif study_scale:
             if provider == "gemini":
                 assert "media" not in events()
                 service.set("hold_job", False, 2)
@@ -297,29 +324,36 @@ def batch_scheduling_witnesses(
         else:
             assert not any(path.endswith("/results") for _, path in events())
             service.set("status", "ended")
-        for _ in range(6 if study_scale else 1):
+        passes = (
+            10 if benchmark_requests is not None and benchmark_requests > 10_001 else 6
+        )
+        for _ in range(passes if study_scale else 1):
             phase("collect", with_key=True)
-            assert events().count(create) == 3
+            assert events().count(create) == job_count
             if not study_scale or (work / "study-scale-completed").is_file():
                 break
         else:
             raise RuntimeError(
-                "Study-scale collection exhausted its six bounded public waits"
+                "Study-scale collection exhausted its bounded public waits"
             )
         before_reopen = events()
-        assert before_reopen.count(create) == 3
+        assert before_reopen.count(create) == job_count
         if provider == "gemini":
-            assert before_reopen.count("start") == before_reopen.count("finalize") == 3
-            members = [service.get("keys", slot) for slot in range(3)]
-            sizes_bytes = [service.get("size", slot) for slot in range(3)]
+            assert (
+                before_reopen.count("start")
+                == before_reopen.count("finalize")
+                == job_count
+            )
+            members = [service.get("keys", slot) for slot in range(job_count)]
+            sizes_bytes = [service.get("size", slot) for slot in range(job_count)]
         elif provider == "openai":
-            assert before_reopen.count(("POST", "/v1/files")) == 3
+            assert before_reopen.count(("POST", "/v1/files")) == job_count
             with service.connect() as db:
                 uploads = [
                     json.loads(row[0])["input_file_id"]
                     for row in db.execute("SELECT body FROM jobs ORDER BY id")
                 ]
-                assert len(set(uploads)) == 3
+                assert len(set(uploads)) == job_count
                 members = [
                     list(service.input_members(db, file_id)) for file_id in uploads
                 ]
@@ -330,14 +364,14 @@ def batch_scheduling_witnesses(
                     for file_id in uploads
                 ]
         else:
-            bodies = [service.body(ordinal) for ordinal in range(1, 4)]
+            bodies = [service.body(ordinal) for ordinal in range(1, job_count + 1)]
             members = [
                 [row["custom_id"] for row in json.loads(body)["requests"]]
                 for body in bodies
             ]
             sizes_bytes = list(map(len, bodies))
         sizes = [len(job) for job in members]
-        assert sizes == ([5000, 5000, 1] if study_scale else [1, 1, 1])
+        assert sizes == expected_sizes
         assert len({key for job in members for key in job}) == sum(sizes)
         phase("reopen")
         assert events() == before_reopen
@@ -371,6 +405,10 @@ def main() -> None:
     parser.add_argument(
         "--batch-study-scale", choices=["openai", "anthropic", "gemini"]
     )
+    parser.add_argument("--batch-benchmark-requests", type=int)
+    parser.add_argument(
+        "--batch-benchmark-capture", choices=["full", "minimal"], default="full"
+    )
     parser.add_argument(
         "--anthropic-batch-study-scale",
         dest="batch_study_scale",
@@ -379,6 +417,18 @@ def main() -> None:
         help=argparse.SUPPRESS,
     )
     options = parser.parse_args()
+    if options.batch_benchmark_requests is not None and (
+        not options.batch_study_scale
+        or not 1 <= options.batch_benchmark_requests <= 100_000
+    ):
+        parser.error(
+            "A benchmark requires a study-scale provider and 1 to 100,000 requests."
+        )
+    if (
+        options.batch_benchmark_capture != "full"
+        and options.batch_benchmark_requests is None
+    ):
+        parser.error("A benchmark capture policy requires a benchmark request count.")
     os.umask(0o077)
     package = options.package
     checkout, stage, scratch = options.checkout, options.stage, options.scratch
@@ -448,6 +498,8 @@ def main() -> None:
             rscript,
             env,
             study_scale=options.batch_study_scale,
+            benchmark_requests=options.batch_benchmark_requests,
+            benchmark_capture=options.batch_benchmark_capture,
         )
         return
 
