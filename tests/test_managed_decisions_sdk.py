@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import httpx2
 import pytest
@@ -160,9 +160,9 @@ def test_managed_unstarted_bulk_cut_regenerates_absent_reservation_cells(
     assert delivered.coverage == cut.coverage and delivered.jsonl == ""
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize("interrupt", ["none", "after-ack", "storage"])
 def test_public_bound_managed_synthetic_recovers_acknowledged_work(
-    private_directory: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch, interrupt: str
 ) -> None:
     from test_decisions_lifecycle import native_spec
 
@@ -193,21 +193,54 @@ def test_public_bound_managed_synthetic_recovers_acknowledged_work(
     assert prepared.exit_code == 0, prepared.output
     seal = json.loads(prepared.stdout)["data"]["preparation"]["source_manifest_sha256"]
     command = ["runs", "start", *args, "--preparation-seal", seal]
-    if interrupt:
+    if interrupt != "none":
         with monkeypatch.context() as interrupted:
 
             def lose_admission(*_args: object, **_kwargs: object) -> None:
                 raise AuthorityNotReady("Interrupted after the checked acknowledgment")
 
-            interrupted.setattr(
-                managed_decisions, "retain_decisions_response", lose_admission
-            )
+            if interrupt == "after-ack":
+                interrupted.setattr(
+                    managed_decisions, "retain_decisions_response", lose_admission
+                )
+            else:
+                commit_response = AuthorityRepository.commit_received_evidence
+
+                def fail_sync(_fd: int) -> None:
+                    raise OSError(
+                        errno.ENOSPC, "synthetic live response storage failure"
+                    )
+
+                def interrupted_response(
+                    self: AuthorityRepository, *args: Any, **kwargs: Any
+                ) -> object:
+                    with monkeypatch.context() as fault:
+                        fault.setattr(authority, "sync_file", fail_sync)
+                        return commit_response(self, *args, **kwargs)
+
+                interrupted.setattr(
+                    AuthorityRepository,
+                    "commit_received_evidence",
+                    interrupted_response,
+                )
             stopped = runner.invoke(app, command)
             assert stopped.exit_code != 0, stopped.output
+            if interrupt == "storage":
+                failure = json.loads(stopped.stdout)["data"]["storage_failure"]
+                assert failure["phase"] == "persisting a received live response"
+                assert failure["location"] == str(catalog.root)
         with authority_repository(catalog, read_only=True) as repository:
-            assert repository.connection.execute(
+            assert len(tuple(repository.iter_attempts(run))) == 1
+            attempt_state = repository.connection.execute(
                 "SELECT state FROM attempts"
-            ).fetchone()[0] in {"acknowledged", "response_saved"}
+            ).fetchone()[0]
+            if interrupt == "storage":
+                # The failure follows COMMIT. A fresh checked scope can prove
+                # the normalized response is already durable.
+                assert attempt_state == "normalized"
+                assert len(tuple(repository.iter_results(run))) == 3
+            else:
+                assert attempt_state in {"acknowledged", "response_saved"}
             assert repository.connection.execute(
                 "SELECT state FROM submissions"
             ).fetchone()[0] in {"acknowledged", "resolved"}

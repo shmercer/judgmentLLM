@@ -17,6 +17,7 @@ from typer.testing import CliRunner
 
 from judgmentllm import storage
 from judgmentllm.cli import app
+from judgmentllm.execution import native_batch as batch_engine
 from judgmentllm.native_batch import collect_batch, get_batch_status, submit_batch
 from judgmentllm.persistence import authority
 from judgmentllm.persistence.authority import ManagedCatalog
@@ -116,6 +117,40 @@ def test_ordinary_batch_storage_advisory_and_recovery(
                 "INSERT INTO outputs VALUES (?,?)",
                 [(key, json.dumps(answer)) for (key,) in keys],
             )
+
+    if available == 50_000_000_000 and not explanations:
+        original_commit = batch_engine.commit_managed_operation_receipt
+
+        def lose_receipt_sync(
+            executor: Any, adapter: Any, intent: Any, receipt: Any, **kwargs: Any
+        ) -> bool:
+            if intent.kind != "create":
+                return original_commit(executor, adapter, intent, receipt, **kwargs)
+            original_fact = AuthorityRepository.record_reserved_fact
+
+            def no_space(_fd: int) -> None:
+                raise OSError(errno.ENOSPC, "synthetic create receipt storage failure")
+
+            def commit_fact(
+                self: AuthorityRepository, *args: Any, **keywords: Any
+            ) -> bool:
+                with monkeypatch.context() as fault:
+                    fault.setattr(authority, "sync_file", no_space)
+                    return original_fact(self, *args, **keywords)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(AuthorityRepository, "record_reserved_fact", commit_fact)
+                return original_commit(executor, adapter, intent, receipt, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(
+                batch_engine, "commit_managed_operation_receipt", lose_receipt_sync
+            )
+            failed = runner.invoke(app, ["batch", "submit", *control])
+        assert failed.exit_code == 1, failed.output
+        failure = json.loads(failed.stdout)["data"]["storage_failure"]
+        assert failure["phase"] == "recording a Batch provider receipt"
+        assert service.events().count(("POST", "/v1/batches")) == 1
 
     accepted = submit_batch("storage-study", store=catalog.root)
     assert accepted.batch.accepted_jobs == 1
