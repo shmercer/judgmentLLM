@@ -130,7 +130,6 @@ def test_earlier_cut_regenerates_after_result_and_usage_admission(
                     submission,
                     evidence_bytes=512 * 1024,
                     admission_limit=1024**2,
-                    free_space_floor=0,
                     fault=lose_acknowledgment,
                 )
             )
@@ -528,7 +527,6 @@ def test_managed_nonacceptance_requires_original_reconciliation(
                     submission,
                     evidence_bytes=512 * 1024,
                     admission_limit=1024**2,
-                    free_space_floor=0,
                 )
             )
     assert get_run(run_id, store=catalog.root).unresolved_submissions == 1

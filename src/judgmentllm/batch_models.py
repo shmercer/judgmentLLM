@@ -7,7 +7,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    model_validator,
+)
 
 from judgmentllm.evidence._base import EvidenceIdentity, EvidenceModel
 from judgmentllm.evidence.usage import ProviderUsage
@@ -26,6 +33,7 @@ from judgmentllm.persistence.models import (
     RunState,
 )
 from judgmentllm.presentation import PresentationVersion
+from judgmentllm.storage import StorageEstimateV1
 
 if TYPE_CHECKING:
     from judgmentllm.vertex_batch_evidence import VertexBatchScope
@@ -425,7 +433,22 @@ class BatchOriginalProgressV1(EvidenceModel):
     previously_capacity_deferred: int = Field(ge=0)
 
 
+class BatchResultExpiryV1(EvidenceModel):
+    """Advisory availability from a verified provider observation or policy."""
+
+    remote_job_id: ID
+    file_id: ID | None
+    expires_at: AwareDatetime
+    basis: Literal["provider_file_metadata", "documented_anthropic_retention"]
+
+
 class BatchRunStatusV1(EvidenceModel):
+    result_expirations: tuple[BatchResultExpiryV1, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     run_id: ID
     run_status: RunState
     outcome: Literal["ok", "partial", "error"]

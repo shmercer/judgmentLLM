@@ -54,6 +54,31 @@ cache qualification and Gemini selected-member retry retain their separate gates
 The first Pop!_OS ordinary native cases passed independent evidence review
 through both installed public R packages. [Accepted case scope and receipts](study-handoff/package-g-pop-native-evidence.md)
 
+## Local storage planning and recovery
+
+Supported managed workflows report an advisory estimate during preparation,
+planning and exact prepared-request preview. Local status can refresh the
+available space and remaining estimate. The estimate uses physical request
+counts, logical task counts, prepared input sizes when available, response
+settings and evidence capture. It reports additional retained and peak bytes
+on the named volume. It is calibrated to short-text offline workloads.
+Longer responses, held SQLite readers, concurrent runs, repeated published
+cuts, separately located scratch files and backups can change actual peaks.
+Plan for those files and destinations separately. APFS volumes in one container
+can draw from the same free-space pool. Evaluate space at each destination
+without adding shared capacity. On Windows the estimate uses space available
+to the calling account, including any applicable disk quota.
+
+A forecast shortage is informational and the requested operation proceeds
+through its ordinary checks. Dispatch still needs a checked durable intent,
+and known imminent local writes need space at their destination. If an
+allocation fails, retain the store, free space on the reported volume, and
+continue with the same saved run using the route's usual collect or resume
+command. Keep any verified remote job IDs. If an acknowledgment or live
+response cannot be recovered, the run retains the unproved operation for
+reconciliation. Repeating an ordinary continuation cannot silently resend
+that operation.
+
 ## Prepared Decisions
 
 The first [#113 slice](https://github.com/shmercer/judgmentllm/issues/113)

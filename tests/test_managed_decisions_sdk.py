@@ -452,7 +452,6 @@ def test_openai_sdk_forward_follows_the_checked_original_account(
                     submission,
                     evidence_bytes=1024**2,
                     admission_limit=4 * 1024**2,
-                    free_space_floor=0,
                     preparation_seal=seal,
                     fault=interrupt_after_result,
                 )
@@ -468,7 +467,6 @@ def test_openai_sdk_forward_follows_the_checked_original_account(
                             submission,
                             evidence_bytes=1024**2,
                             admission_limit=4 * 1024**2,
-                            free_space_floor=0,
                         )
                     return
                 message = (
@@ -665,7 +663,6 @@ def test_managed_provider_admits_its_exact_typed_response(
                     submission,
                     evidence_bytes=1024**2,
                     admission_limit=4 * 1024**2,
-                    free_space_floor=0,
                 )
         finally:
             await adapter.aclose()

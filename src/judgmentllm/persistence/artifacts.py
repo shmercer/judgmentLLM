@@ -21,6 +21,7 @@ from judgmentllm.persistence.models import (
     PersistenceError,
 )
 from judgmentllm.persistence.namespace import sync_directory_path
+from judgmentllm.storage import StorageWriteError, is_storage_full
 
 
 def _fsync_directory(path: Path) -> None:
@@ -134,7 +135,11 @@ class StagedArtifact:
             self.store._sync_directory(destination.parent)  # pyright: ignore[reportPrivateUsage]
             self.store.verify(self.identity)
             return self.identity
-        except OSError:
+        except OSError as error:
+            if is_storage_full(error):
+                raise StorageWriteError(
+                    "publishing retained bytes", self.store.root
+                ) from error
             raise PersistenceError("artifact could not be durably published") from None
 
 
@@ -178,7 +183,11 @@ class ArtifactStore:
             for created in reversed(missing):
                 self._sync_directory(created.parent)
             self._root_identity = self.root.stat()
-        except OSError:
+        except OSError as error:
+            if is_storage_full(error):
+                raise StorageWriteError(
+                    "opening an artifact destination", self.root
+                ) from error
             raise PersistenceError("artifact store could not be opened") from None
 
     def _sync_directory(self, directory: Path) -> None:
@@ -377,7 +386,11 @@ class ArtifactStore:
             staged = StagedArtifact(self, temporary, identity)
             staged.verify()
             yield staged
-        except OSError:
+        except OSError as error:
+            if is_storage_full(error):
+                raise StorageWriteError(
+                    "staging retained bytes", self.root, expected_length
+                ) from error
             raise PersistenceError("artifact could not be durably staged") from None
         finally:
             if temporary is not None:
@@ -434,7 +447,11 @@ class ArtifactStore:
                 raise ArtifactIntegrityError(
                     "fixed manifest failed content verification"
                 )
-        except OSError:
+        except OSError as error:
+            if is_storage_full(error):
+                raise StorageWriteError(
+                    "publishing the sealed manifest", self.root
+                ) from error
             raise PersistenceError(
                 "fixed manifest could not be durably published"
             ) from None
@@ -496,6 +513,10 @@ class ArtifactStore:
                     parent = parent.parent
                     self._sync_directory(parent)
             self._verify_at(target, identity)
-        except OSError:
+        except OSError as error:
+            if is_storage_full(error):
+                raise StorageWriteError(
+                    "publishing an artifact reference", self.root
+                ) from error
             raise PersistenceError("reference could not be durably published") from None
         return target

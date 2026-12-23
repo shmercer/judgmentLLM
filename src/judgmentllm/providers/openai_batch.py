@@ -886,6 +886,17 @@ class OpenAIBatchAdapter:
     async def file_metadata(
         self, file_id: Any, *, purpose: Any = "batch_output"
     ) -> Any:
+        metadata, _ = await self._file_metadata(file_id, purpose)
+        return metadata
+
+    async def result_file_metadata(
+        self, file_id: str
+    ) -> tuple[tuple[str, str, int], int | None]:
+        return await self._file_metadata(file_id, "batch_output")
+
+    async def _file_metadata(
+        self, file_id: str, purpose: str
+    ) -> tuple[tuple[str, str, int], int | None]:
         file_id = self.provider_id(file_id, "file-")
         body = await self._json(
             "GET",
@@ -902,7 +913,10 @@ class OpenAIBatchAdapter:
         self.control_projection(
             {"id": file_id, "purpose": purpose, "bytes": body["bytes"]}
         )
-        return file_id, purpose, body["bytes"]
+        expiry = body.get("expires_at")
+        return (file_id, purpose, body["bytes"]), (
+            expiry if type(expiry) is int and 0 < expiry < 2**34 else None
+        )
 
     async def content(
         self, file_id: str, byte_size: int

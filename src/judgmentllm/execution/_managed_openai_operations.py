@@ -40,6 +40,7 @@ from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.batch_protocol import BatchUpload
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
 from judgmentllm.providers.openai_batch_diagnostics import OpenAIBatchDiagnosticV1
+from judgmentllm.storage import storage_write
 
 
 def record_openai_pressure(
@@ -85,7 +86,14 @@ def managed_openai_input(
     shard: OpenAIBatchShardV1,
 ) -> Generator[BatchUpload]:
     """Stage authenticated bytes in a private stream independent of SQLite."""
-    with TemporaryFile("w+b", buffering=0, dir=owner.root) as spool:
+    with (
+        storage_write(
+            "staging the OpenAI Batch upload",
+            owner.root,
+            required_bytes=shard.input.byte_length,
+        ),
+        TemporaryFile("w+b", buffering=0, dir=owner.root) as spool,
+    ):
         with (
             owner.repository(read_only=True) as repository,
             prepared.use_managed_repository(repository),
@@ -203,7 +211,6 @@ async def dispatch_openai_original(
         body,
         evidence_bytes=reserve,
         admission_limit=2**63 - 1,
-        free_space_floor=64 * 1024**2,
         bind=bind_original,
         fault=fault,
         dispatch=ManagedBatchDispatchV1(

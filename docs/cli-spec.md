@@ -450,6 +450,38 @@ store/registry file creation identity, including ext4.
 [Gemini rubric receipt](data-contracts.md#gemini-decisions-rubric-result-handoff-v3) ·
 [Jev rubric receipt](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)
 
+## Managed storage estimates and failures
+
+Where available, preparation, planning, exact prepared-request preview and
+local status include `data.storage_estimate` with
+`storage_estimate_version: 1`. The `scope` is `run` or `selection`.
+`location` identifies the local destination. `physical_requests`,
+`pending_requests` and `logical_tasks` are counts. All byte fields are
+integers. `prepared_input_bytes` and `available_bytes` are null when
+unavailable. `estimated_retained_growth_bytes` and
+`estimated_peak_additional_bytes` estimate additional use from the reported
+point in the workflow. `forecast_shortage` is null when available space
+is unavailable.
+
+A forecast shortage emits a `storage_forecast_shortage` diagnostic during a
+supported preparation, plan or preview. It keeps the normal exit code and a
+single stdout JSON envelope. Local status exposes the current fields on
+request. Collection does not repeatedly warn about the forecast.
+Estimates describe the selected volume and workload and are subject to
+actual response shapes, concurrency, reader lifetimes and filesystem
+behavior. Inspect actual managed catalog, WAL and free-space figures with
+`runs storage --store <original-store> --json`.
+
+An observed exhaustion may report `data.storage_failure` with `phase`,
+`location`, `available_bytes`, `required_bytes`,
+`accepted_remote_jobs`, `accepted_remote_jobs_truncated` and `recovery`.
+Unavailable byte counts and unverified job lists are null. Check the same
+saved run after freeing space. The narrow scoring receipt retains its
+existing schema and delivers the storage diagnostic on stderr. Batch status
+can report `data.result_expirations` from verified provider file metadata
+or a separately identified published retention policy. An absent entry
+provides no proof of availability or expiry.
+
 ## Offline prepared-request preview
 
 ```console

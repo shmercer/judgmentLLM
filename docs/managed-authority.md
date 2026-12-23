@@ -85,12 +85,13 @@ backup or export must have its own read contract independent of activation.
   threshold require a bounded non-truncating restart checkpoint. A passive
   checkpoint can copy every frame while a reader still pins the WAL
   generation. Open after interruption only through checked recovery.
-- Before new dispatch, reserve storage using the route's bounded evidence
-  and result requirements in the same transaction as intent. Reserved
-  evidence can be recorded under reader pressure while new admissions wait.
-  Charge an immutable local evidence write once and release unused capacity
-  only with the verified disposition. The capacity calculation must include
-  staged fragments, journal headroom and existing reservations.
+- Before dispatch, commit and verify the existing intent in the original
+  catalog. Keep bounded logical evidence accounting in that transaction for
+  operation fencing and evidence writes under reader pressure. Charge each
+  immutable fact once and settle the balance with verified disposition.
+  Existing operation balances remain valid on reopen. Neither their aggregate
+  nor the advisory future-result estimate is compared with free space to
+  issue a dispatch permit.
 - Keep recovery ownership headroom separate from response and result bytes. A
   successor that acquires the original executor lock can charge a bounded
   recovery-only ownership epoch while a reader pins the WAL. That epoch
@@ -116,6 +117,23 @@ rows, attempts, usage revisions, Batch operation and member evidence, and
 historical selections against their pinned snapshot. Projected export files
 travel separately from the detached catalog copy.
 
+## Local storage failures
+
+Validate available bytes at the actual destination for known imminent
+allocation, including upload spools, managed exports and backups. SQLite
+writes consume their existing checked transaction and WAL boundaries. Space
+can change between a check and a write. Filesystem exhaustion, quota failures
+and SQLite FULL stop the affected write. A failure syncing a committed WAL
+invalidates the active scope. A later operation checks the original catalog
+before relying on the outcome. Verified earlier groups and cuts remain intact.
+
+Batch collection reuses the accepted provider job and last verified position.
+Its results are retrievable only while the provider keeps them. A live
+response or provider acknowledgment that could not be persisted may be
+unrecoverable. Preserve the checked intent, reconcile against authoritative
+evidence when available, and keep unproved acceptance explicit. Neither
+freeing space nor repeating a recovery command authorizes resubmission.
+
 ## Staging and detached files
 
 - A reserved stage belongs to one admitted physical operation and one
@@ -140,9 +158,10 @@ travel separately from the detached catalog copy.
   The file sizes and free space are point-in-time measurements. Retained and
   staged bytes are logical counts within the database and WAL. Private scratch
   files are outside these counts. The report performs no reclamation.
-  Allow for the measured WAL, retained data and the larger prospective reservation
-  when sizing study volumes. Compare reports before and after work and record the
-  outstanding reservation against the original operations during recovery.
+  Compare reports before and after work. Outstanding reservations in the
+  report are logical operation accounting. Use the advisory storage estimate
+  alongside observed storage, published copies and other volume use when sizing
+  a study.
 - Select a managed Decisions cut with `results publish-decisions --snapshot
   --destination <directory> --store <original-store> --run <id>`. If output
   publication fails after the retained projection is sealed, use the reported `--cut-id` with the

@@ -208,7 +208,12 @@ def test_public_managed_batch_preparation_and_local_stop(
     path = Path(projection)
     assert bytes_digest(path.read_bytes()) == prepared.source_manifest_sha256
     path.unlink()
-    assert get_batch_status(run_id, store=catalog.root) == prepared
+    reopened = get_batch_status(run_id, store=catalog.root)
+    assert reopened.storage_estimate is not None
+    assert reopened.storage_estimate.physical_requests == prepared.batch.missing_members
+    assert reopened.model_copy(
+        update={"storage_estimate": None}
+    ) == prepared.model_copy(update={"storage_estimate": None})
     assert not path.exists()
     proof = CliRunner().invoke(
         app,
@@ -308,7 +313,6 @@ def test_managed_batch_preparation_preserves_production_seal(
                     ),
                     evidence_bytes=1024**2,
                     admission_limit=2 * 1024**2,
-                    free_space_floor=0,
                 )
             with executor.repository(read_only=True) as repository:
                 assert (
@@ -348,7 +352,12 @@ def test_managed_explicit_cache_prepares_and_reopens_without_dispatch(
     assert status.source_manifest_sha256 is not None
     assert status.batch.jobs == 2
     assert status.batch.accepted_jobs == 0
-    assert get_batch_status("explicit", store=catalog.root) == status
+    reopened = get_batch_status("explicit", store=catalog.root)
+    assert reopened.storage_estimate is not None
+    assert reopened.storage_estimate.physical_requests == 2
+    assert reopened.model_copy(update={"storage_estimate": None}) == status.model_copy(
+        update={"storage_estimate": None}
+    )
     with authority_repository(catalog, read_only=True) as repository:
         seal = repository.get_manifest("explicit").artifact
         manifest = parse_executable_manifest(

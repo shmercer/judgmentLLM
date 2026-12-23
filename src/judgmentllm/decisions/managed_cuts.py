@@ -62,6 +62,7 @@ from judgmentllm.preparation.manifest import (
     parse_executable_manifest,
 )
 from judgmentllm.preparation.store_identity import PreparationIdentity
+from judgmentllm.storage import storage_write
 
 _METADATA_LIMIT = 1_048_576
 _ROWS_LIMIT = 16 * 1024**2
@@ -490,11 +491,16 @@ def _verify_portable_handoff(
 def _publish_expected(
     output: ArtifactStore, path: Path, expected: ArtifactIdentity, max_bytes: int
 ) -> None:
-    actual = output.put_stream(
-        _stream(path, maximum=max_bytes, length=expected.byte_length),
-        expected.media_type,
-        expected_sha256=expected.sha256,
-        expected_length=expected.byte_length,
-    )
+    with storage_write(
+        "publishing a managed Decisions artifact",
+        output.root,
+        required_bytes=expected.byte_length,
+    ):
+        actual = output.put_stream(
+            _stream(path, maximum=max_bytes, length=expected.byte_length),
+            expected.media_type,
+            expected_sha256=expected.sha256,
+            expected_length=expected.byte_length,
+        )
     if actual != expected:
         raise IntegrityError("Regenerated Decisions artifact differs from its cut.")

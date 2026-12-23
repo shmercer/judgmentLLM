@@ -275,7 +275,6 @@ async def run_managed_openai_study(
                         body,
                         evidence_bytes=evidence_bytes,
                         admission_limit=2**63 - 1,
-                        free_space_floor=64 * 1024**2,
                         bind=bind_sender,
                         fault=fault,
                         dispatch=ManagedBatchDispatchV1(

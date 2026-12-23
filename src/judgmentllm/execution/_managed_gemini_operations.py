@@ -96,6 +96,7 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.batch_protocol import BatchUpload
 from judgmentllm.providers.gemini_batch import GeminiBatchAdapter, create_body
+from judgmentllm.storage import storage_write
 
 
 class ManagedGeminiOperations:
@@ -389,7 +390,14 @@ class ManagedGeminiOperations:
     def _input(
         self, prepared: PreparedRun, shard: BatchShardV1
     ) -> Generator[BatchUpload]:
-        with TemporaryFile("w+b", buffering=0, dir=self.owner.root) as spool:
+        with (
+            storage_write(
+                "staging the Gemini Batch upload",
+                self.owner.root,
+                required_bytes=shard.input.byte_length,
+            ),
+            TemporaryFile("w+b", buffering=0, dir=self.owner.root) as spool,
+        ):
             digest = sha256()
 
             def write(piece: bytes) -> None:
@@ -604,7 +612,6 @@ class ManagedGeminiOperations:
             body,
             evidence_bytes=reserve,
             admission_limit=2**63 - 1,
-            free_space_floor=64 * 1024**2,
             bind=bind,
             dispatch=ManagedBatchDispatchV1(
                 approval=self.approval,

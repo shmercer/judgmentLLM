@@ -7,7 +7,8 @@ import re
 from base64 import b64decode, b64encode
 from collections.abc import AsyncIterator, Awaitable, Callable, Set
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from math import isfinite
 from typing import Literal, cast
 
@@ -148,6 +149,7 @@ class FileWire:
     size: int | None = None
     uploaded_digest_matches: Literal[True] | None = None
     provider_sha256: str | None = None
+    expires_at: datetime | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -689,7 +691,23 @@ def checked_generated_file(
             digest = decoded.decode("ascii")
         else:
             raise BatchWireError("Gemini Batch File digest is invalid")
-    return FileWire(name, projected.source, projected.size, provider_sha256=digest)
+    expires_at = None
+    expiration_time = body.get("expirationTime")
+    if isinstance(expiration_time, str):
+        try:
+            parsed = datetime.fromisoformat(expiration_time)
+        except ValueError:
+            pass
+        else:
+            if parsed.utcoffset() is not None:
+                expires_at = parsed
+    return FileWire(
+        name,
+        projected.source,
+        projected.size,
+        provider_sha256=digest,
+        expires_at=expires_at,
+    )
 
 
 def response_length(response: gemini_types.Response) -> int | None:

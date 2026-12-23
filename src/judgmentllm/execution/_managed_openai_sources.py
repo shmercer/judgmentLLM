@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from functools import partial
 
 from judgmentllm.batch_models import (
@@ -12,6 +13,7 @@ from judgmentllm.batch_models import (
     BatchMemberV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchResultExpiryV1,
     OpenAIBatchReadyV1,
     OpenAIBatchRole,
     OpenAIBatchShardV1,
@@ -196,13 +198,13 @@ async def _collect_file(
             "Managed OpenAI Batch result-file identity is unavailable."
         )
     with adapter.diagnose("file_metadata_initial", key):
-        meta = await budget.call(partial(adapter.file_metadata, file_id))
+        meta, expiry = await budget.call(partial(adapter.result_file_metadata, file_id))
     binding = OpenAIBatchSourceBindingV1(
         ready=ready,
         create_receipt_sha256=bytes_digest(canonical_bytes(receipt)),
         job=status,
         file_id=meta[0],
-        purpose=meta[1],
+        purpose="batch_output",
         byte_size=meta[2],
     )
     record_limit = manifest.batch_context.limits.max_record_bytes
@@ -239,6 +241,20 @@ async def _collect_file(
                     binding,
                 )
                 fact(repository, run_id, owner.owner.token, "cursor", key, initial)
+                if expiry is not None:
+                    fact(
+                        repository,
+                        run_id,
+                        owner.owner.token,
+                        "cursor",
+                        "result-expiry:" + key,
+                        BatchResultExpiryV1(
+                            remote_job_id=status.remote_id,
+                            file_id=file_id,
+                            expires_at=datetime.fromtimestamp(expiry, tz=UTC),
+                            basis="provider_file_metadata",
+                        ),
+                    )
 
             repository.record_reserved_fact(
                 ReservedEvidence(

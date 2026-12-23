@@ -776,7 +776,15 @@ def test_terra_preview_resolves_relative_template_symlink(tmp_path: Path) -> Non
     relative = tmp_path / "relative.json"
     relative.write_text(json.dumps(data), encoding="utf-8")
     assert report.availability == "exact"
-    assert preview_prepared_request(relative, item_id=_TERRA_ITEM) == report
+    preview = preview_prepared_request(relative, item_id=_TERRA_ITEM)
+    assert preview.storage_estimate is not None
+    assert report.storage_estimate is not None
+    assert preview.storage_estimate.estimated_peak_additional_bytes == (
+        report.storage_estimate.estimated_peak_additional_bytes
+    )
+    assert preview.model_copy(update={"storage_estimate": None}) == report.model_copy(
+        update={"storage_estimate": None}
+    )
 
 
 @pytest.mark.parametrize("pairwise", [False, True])

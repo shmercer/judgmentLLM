@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
@@ -40,6 +39,7 @@ from judgmentllm.persistence.schema import (
     initialize_authority_schema,
     verify_authority_schema,
 )
+from judgmentllm.storage import StorageWriteError, is_storage_full
 
 _DATABASE = "authority.sqlite3"
 _WAL = _DATABASE + "-wal"
@@ -377,6 +377,10 @@ class ManagedCatalog:
                     )
                     sync_file(wal)
         except OSError as exc:
+            if is_storage_full(exc):
+                raise StorageWriteError(
+                    "initializing the managed catalog", self.root
+                ) from exc
             raise AuthorityNotReady(
                 "Managed catalog could not be durably activated."
             ) from exc
@@ -400,6 +404,10 @@ class ManagedCatalog:
                 sync_file(wal)
                 sync_file(database)
             except OSError as exc:
+                if is_storage_full(exc):
+                    raise StorageWriteError(
+                        "opening the original managed catalog", self.root
+                    ) from exc
                 raise AuthorityNotReady(
                     "Managed recovery storage barrier failed."
                 ) from exc
@@ -460,6 +468,10 @@ class ManagedCatalog:
                     sync_file(wal)
                     sync_file(database)
                 except OSError as exc:
+                    if is_storage_full(exc):
+                        raise StorageWriteError(
+                            "opening the original managed snapshot", self.root
+                        ) from exc
                     raise AuthorityNotReady(
                         "Managed snapshot storage barrier failed."
                     ) from exc
@@ -597,11 +609,17 @@ class ManagedSession:
             sync_file(self._database)
             self._check_names()
             return cast(Checkpoint, result)
-        except OSError as exc:
+        except (OSError, sqlite3.Error) as exc:
             self.close()
-            raise AuthorityNotReady(
-                "Managed checkpoint storage barrier failed."
-            ) from exc
+            if is_storage_full(exc):
+                raise StorageWriteError(
+                    "checkpointing the managed catalog", self._catalog.root
+                ) from exc
+            if isinstance(exc, OSError):
+                raise AuthorityNotReady(
+                    "Managed checkpoint storage barrier failed."
+                ) from exc
+            raise
         except BaseException:
             self.close()
             raise
@@ -725,15 +743,9 @@ class ManagedSession:
                     self.close()
             else:
                 self.close()
-            if (
-                isinstance(exc, sqlite3.Error)
-                and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_FULL
-            ) or (
-                isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}
-            ):
-                raise AuthorityBackpressure(
-                    "Managed run storage is full. Free space on the active local "
-                    "volume and reopen the original store for checked recovery."
+            if is_storage_full(exc):
+                raise StorageWriteError(
+                    "committing the managed catalog", self._catalog.root
                 ) from exc
             if isinstance(exc, OSError):
                 raise AuthorityNotReady(

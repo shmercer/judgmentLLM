@@ -10,7 +10,7 @@ from asyncio import sleep
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, Unpack
 
@@ -28,6 +28,7 @@ from judgmentllm.batch_models import (
     OPENAI_ORDINARY_RESULT_RECORD_BYTES,
     AnthropicBatchContextV1,
     AnthropicBatchCreateProofV1,
+    AnthropicOriginalJobV1,
     AnthropicStudyCapacityV1,
     BatchControlOptionsV1,
     BatchDiagnosticV1,
@@ -36,6 +37,7 @@ from judgmentllm.batch_models import (
     BatchOperationReceiptV1,
     BatchOriginalAuditV1,
     BatchProviderPressureV1,
+    BatchResultExpiryV1,
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
@@ -136,6 +138,7 @@ from judgmentllm.preparation.manifest import (
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
+from judgmentllm.storage import StorageEstimateV1, estimate_manifest_storage
 
 if TYPE_CHECKING:
     from judgmentllm.execution._anthropic_batch_admission import (
@@ -289,6 +292,40 @@ class BatchContinuationV1(TypedDict, total=False):
     original_only: bool
 
 
+def _batch_storage_estimate(
+    repository: Repository,
+    identifier: str,
+    manifest: NativeBatchManifest | ExecutableRunManifestV15,
+    pending: int,
+) -> StorageEstimateV1:
+    prepared_bytes, largest_input = repository.connection.execute(
+        "SELECT sum(json_extract(record_json,'$.input.byte_length')),"
+        "coalesce(max(json_extract(record_json,'$.input.byte_length')),0) "
+        "FROM batch_preparations WHERE run_id=? AND ordinal<?",
+        (identifier, manifest.batch_shard_count),
+    ).fetchone()
+    requests = manifest.batch_member_count
+    tasks = (
+        sum(
+            source.record_count
+            for source in manifest.sources
+            if source.role == "response"
+        )
+        * len(manifest.traits)
+        if manifest.task_kind == "rubric"
+        else requests
+    )
+    return estimate_manifest_storage(
+        repository.root,
+        manifest,
+        requests=requests,
+        tasks=max(requests, tasks),
+        pending_requests=pending,
+        prepared_input_bytes=prepared_bytes,
+        largest_staged_input=largest_input,
+    )
+
+
 def prepare_batch(
     spec_or_path: RunSpecification | str | Path,
     *,
@@ -333,7 +370,11 @@ def _prepare_batch(
     _legacy_gemini_fixture: bool = False,
 ) -> BatchRunStatusV1:
     """Allow targeted partitions only for developer-staged preparation."""
-    with _errors(), preparation_progress(progress) as report, ExitStack() as scope:
+    with (
+        _errors(run_id, Path(store) if store is not None else None),
+        preparation_progress(progress) as report,
+        ExitStack() as scope,
+    ):
         spec = _checked_spec(spec_or_path)
         from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
 
@@ -545,6 +586,7 @@ def get_batch_status(
         root,
         allow_v12_posix_read=True,
         original_job_offset=original_job_offset,
+        include_storage=True,
     )
 
 
@@ -1033,6 +1075,31 @@ def export_batch_rubric_schedule(
         )
 
 
+def _observed_result_expirations(
+    repository: Repository, identifier: str
+) -> tuple[BatchResultExpiryV1, ...]:
+    rows = repository.connection.execute(
+        "SELECT entity_id FROM batch_facts WHERE run_id=? AND kind='cursor' "
+        "AND entity_id LIKE 'result-expiry:%' GROUP BY entity_id ORDER BY max(fact_seq) DESC LIMIT 256",
+        (identifier,),
+    )
+    return tuple(
+        detail
+        for (key,) in rows
+        if (
+            detail := latest(
+                repository,
+                identifier,
+                "cursor",
+                key,
+                BatchResultExpiryV1,
+                require_retained=True,
+            )
+        )
+        is not None
+    )
+
+
 def _batch_status(
     identifier: str,
     root: Path,
@@ -1040,6 +1107,7 @@ def _batch_status(
     allow_v12_posix_read: bool = False,
     preserve_files: bool = False,
     original_job_offset: int = 0,
+    include_storage: bool = False,
 ) -> BatchRunStatusV1:
     with (
         _errors(identifier, root),
@@ -1081,6 +1149,13 @@ def _batch_status(
                     if isinstance(manifest, ExecutableRunManifestV16)
                     else 1
                 ),
+            )
+            storage_estimate = (
+                _batch_storage_estimate(
+                    repository, identifier, manifest, batch_detail.missing_members
+                )
+                if managed and include_storage
+                else None
             )
             collection = None
             provider_pressure: tuple[BatchProviderPressureV1, ...] = ()
@@ -1238,6 +1313,24 @@ def _batch_status(
                 raise ValueError(
                     "Original job offset requires a nonnegative study Batch offset"
                 )
+            expirations = ()
+            if include_storage and managed:
+                expirations = _observed_result_expirations(repository, identifier)
+                if isinstance(manifest, ExecutableRunManifestV14) and original:
+                    expirations += tuple(
+                        BatchResultExpiryV1(
+                            remote_job_id=job.acceptance.create_receipt.remote_id,
+                            file_id=None,
+                            expires_at=datetime.fromisoformat(
+                                job.acceptance.create_receipt.created_at
+                            )
+                            + timedelta(days=29),
+                            basis="documented_anthropic_retention",
+                        )
+                        for job in original
+                        if isinstance(job, AnthropicOriginalJobV1)
+                        and job.acceptance is not None
+                    )
         finally:
             if not managed:
                 repository.connection.execute("ROLLBACK")
@@ -1286,6 +1379,8 @@ def _batch_status(
                     capacity=capacity,
                 )
         return BatchRunStatusV1(
+            result_expirations=expirations,
+            storage_estimate=storage_estimate,
             collection=collection,
             original_jobs=original,
             openai_capacity=openai_capacity,

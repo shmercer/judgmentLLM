@@ -10,7 +10,7 @@ from typing import BinaryIO, Literal
 
 from judgmentllm._batch_progress import managed_collection_progress
 from judgmentllm._gemini_batch_wire import BatchWireError, checked_generated_file
-from judgmentllm.batch_models import BatchCursorV1, BatchShardV1
+from judgmentllm.batch_models import BatchCursorV1, BatchResultExpiryV1, BatchShardV1
 from judgmentllm.config import RunSpecV3
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._gemini_batch_file import DeveloperFileScan, StreamedFile
@@ -53,6 +53,7 @@ from judgmentllm.preparation.batch import (
     verified_gemini_study_members,
 )
 from judgmentllm.preparation.session import PreparedRun
+from judgmentllm.storage import storage_write
 from judgmentllm.transport import _contract
 
 # pyright: reportPrivateUsage=false
@@ -161,7 +162,7 @@ async def _scan_source(
     keys: set[str],
     local: BinaryIO,
     expected: GeminiStudyMediaV1 | None,
-) -> GeminiStudyMediaV1:
+) -> tuple[GeminiStudyMediaV1, BatchResultExpiryV1 | None]:
     budget, adapter = ops.budget, ops.transport
     job, output = receipt.instance_id, status.output_file
     assert output is not None
@@ -200,7 +201,14 @@ async def _scan_source(
         name=output,
         size=metadata.size,
     )
-    with TemporaryFile("w+b", buffering=0, dir=ops.owner.root) as scratch:
+    with (
+        storage_write(
+            "staging the Gemini Batch result file",
+            ops.owner.root,
+            required_bytes=2 * metadata.size if metadata.size is not None else None,
+        ),
+        TemporaryFile("w+b", buffering=0, dir=ops.owner.root) as scratch,
+    ):
         spool = StreamedFile(
             scratch, adapter, diagnostics=False, source_limit=source_limit
         )
@@ -274,7 +282,7 @@ async def _scan_source(
             ops.owner.stage_retained_evidence(
                 job, "gemini-media", media, iter(lambda: local.read(65_536), b"")
             )
-        return GeminiStudyMediaV1(
+        proof = GeminiStudyMediaV1(
             binding=binding,
             media=media,
             wire_sha256=spool.digest.hexdigest() if exact else None,
@@ -284,6 +292,17 @@ async def _scan_source(
             observed_members=index.row_count,
             incomplete=incomplete,
         )
+        expiry = (
+            BatchResultExpiryV1(
+                remote_job_id=receipt.remote_id,
+                file_id=output,
+                expires_at=metadata.expires_at,
+                basis="provider_file_metadata",
+            )
+            if metadata.expires_at is not None
+            else None
+        )
+        return proof, expiry
 
 
 def _initial_cursor(
@@ -303,7 +322,10 @@ def _initial_cursor(
 
 
 def _publish_source(
-    ops: ManagedGeminiOperations, proof: GeminiStudyMediaV1, cursor: GeminiStudyCursorV1
+    ops: ManagedGeminiOperations,
+    proof: GeminiStudyMediaV1,
+    cursor: GeminiStudyCursorV1,
+    expiry: BatchResultExpiryV1 | None,
 ) -> None:
     owner = ops.owner
     run, token, job = owner.run_id, owner.owner.token, cursor.submission_id
@@ -317,6 +339,15 @@ def _publish_source(
                 register(repository, run, artifact)
             fact(repository, run, token, "cursor", MEDIA + job, proof)
             fact(repository, run, token, "cursor", SOURCE + job, cursor)
+            if expiry is not None:
+                fact(
+                    repository,
+                    run,
+                    token,
+                    "cursor",
+                    "result-expiry:" + proof.binding.source_id,
+                    expiry,
+                )
 
         repository.record_reserved_fact(
             ReservedEvidence(
@@ -382,11 +413,18 @@ async def collect_gemini_study_file(
     if proof is not None and cursor is not None and cursor.exhausted:
         return _settle_job(ops, shard, proof, cursor)
     with (
+        storage_write(
+            "staging the screened Gemini Batch result file",
+            owner.root,
+            required_bytes=proof.media.byte_length
+            if proof is not None and proof.media.relative_path is not None
+            else None,
+        ),
         TemporaryFile("w+b", buffering=0, dir=owner.root) as local,
         BatchResultScope(owner, budget) as scope,
     ):
         if proof is None or proof.media.relative_path is None:
-            checked = await _scan_source(
+            checked, expiry = await _scan_source(
                 ops,
                 shard,
                 receipt,
@@ -397,7 +435,7 @@ async def collect_gemini_study_file(
             )
             if proof is None:
                 proof, cursor = checked, _initial_cursor(ops, checked)
-                _publish_source(ops, proof, cursor)
+                _publish_source(ops, proof, cursor, expiry)
             elif proof != checked:
                 raise BatchWireError(
                     "Gemini study replay differs from its original File"

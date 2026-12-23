@@ -27,6 +27,7 @@ from judgmentllm.persistence.models import (
     PersistenceError,
 )
 from judgmentllm.persistence.schema import verify_authority_schema
+from judgmentllm.storage import storage_write
 
 _BLOCK = 1024**2
 _RECEIPT_LIMIT = 4096
@@ -116,7 +117,14 @@ def _copy_snapshot(catalog: ManagedCatalog, target: Path) -> None:
 
     with closing(sqlite3.connect(target)) as destination:
         with catalog.snapshot() as source:
-            source.backup(destination, pages=256, progress=progress, sleep=0.05)
+            (pages,) = source.execute("PRAGMA page_count").fetchone()
+            (page_size,) = source.execute("PRAGMA page_size").fetchone()
+            with storage_write(
+                "copying the managed catalog",
+                target.parent,
+                required_bytes=pages * page_size,
+            ):
+                source.backup(destination, pages=256, progress=progress, sleep=0.05)
             for table, order in _SNAPSHOT_ROWS:
                 query = f"SELECT * FROM {table} ORDER BY {order}"
                 original = map(tuple, source.execute(query))
@@ -140,25 +148,29 @@ def create_verified_backup(
 ) -> AuthorityBackupReport:
     """Copy a consistent checked snapshot and seal it only after verification."""
     require_separate_output(catalog.root, destination)
-    with tempfile.TemporaryDirectory(
-        prefix=".backup-", dir=catalog.root.parent
-    ) as root:
+    with (
+        storage_write("staging the managed backup", catalog.root.parent),
+        tempfile.TemporaryDirectory(prefix=".backup-", dir=catalog.root.parent) as root,
+    ):
         database = Path(root) / "backup.sqlite3"
         _copy_snapshot(catalog, database)
         count, retained_objects, retained_bytes = _database_inventory(database)
         length = database.stat().st_size
-        output = ArtifactStore(destination, bounded_reads=True)
-        identity = output.put_stream(
-            _blocks(database, length), _SQLITE_MEDIA, expected_length=length
-        )
-        receipt = AuthorityBackupV1(
-            database=identity,
-            run_count=count,
-            retained_objects=retained_objects,
-            retained_bytes=retained_bytes,
-        )
-        reference = output.put(canonical_bytes(receipt), "application/json")
-        output.publish_reference(reference, _RECEIPT_NAME)
+        with storage_write(
+            "publishing the managed backup", destination, required_bytes=length
+        ):
+            output = ArtifactStore(destination, bounded_reads=True)
+            identity = output.put_stream(
+                _blocks(database, length), _SQLITE_MEDIA, expected_length=length
+            )
+            receipt = AuthorityBackupV1(
+                database=identity,
+                run_count=count,
+                retained_objects=retained_objects,
+                retained_bytes=retained_bytes,
+            )
+            reference = output.put(canonical_bytes(receipt), "application/json")
+            output.publish_reference(reference, _RECEIPT_NAME)
     return AuthorityBackupReport(receipt_sha256=reference.sha256, backup=receipt)
 
 
@@ -179,7 +191,14 @@ def verify_detached_backup(
     ):
         raise IntegrityError("Detached backup metadata is invalid.")
     assert artifact.relative_path is not None
-    with tempfile.TemporaryDirectory(prefix="judgmentllm-backup-") as root:
+    with (
+        storage_write(
+            "verifying the detached backup",
+            Path(tempfile.gettempdir()),
+            required_bytes=artifact.byte_length,
+        ),
+        tempfile.TemporaryDirectory(prefix="judgmentllm-backup-") as root,
+    ):
         private = Path(root) / "backup.sqlite3"
         digest = hashlib.sha256()
         length = 0

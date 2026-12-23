@@ -24,6 +24,7 @@ from judgmentllm.output_commitments import SchemaSelectionV2
 from judgmentllm.persistence.models import SHA256, ExecutionModel, RunState
 from judgmentllm.planning import CapabilityProfile, ValidationIssue
 from judgmentllm.preparation.store_identity import PreparationIdentity
+from judgmentllm.storage import StorageEstimateV1, StorageWriteError
 
 Count = Annotated[int, Field(ge=0)]
 ProgressCount = Annotated[int, Field(ge=0, le=2**31 - 1)]
@@ -54,6 +55,7 @@ class LifecycleError(RuntimeError):
         run_id: str | None = None,
         store: str | None = None,
         reason: ErrorReason | None = None,
+        storage_failure: StorageWriteError | None = None,
     ) -> None:
         super().__init__(message)
         self.category: ErrorCategory = category
@@ -62,6 +64,7 @@ class LifecycleError(RuntimeError):
         self.run_id = run_id
         self.store = store
         self.reason: ErrorReason | None = reason
+        self.storage_failure = storage_failure
 
 
 class PublicModel(StrictModel):
@@ -277,6 +280,9 @@ class DecisionsExecutionPlanV1(ExecutionModel):
 
     plan_version: Literal[1] = 1
     run_spec_version: Literal[4] = 4
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     task_kind: Literal["rubric", "pairwise"]
     response_count: Count
     pair_count: Count
@@ -321,6 +327,9 @@ class GeminiDecisionsExecutionPlanV3(DecisionsExecutionPlanV1):
 class ExecutionPlan(ExecutionModel):
     """Exact prepared structural counts, with unknown estimates explicit."""
 
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     task_kind: Literal["rubric", "pairwise"]
     response_count: Count
     pair_count: Count
@@ -453,6 +462,9 @@ class RunStatus(ExecutionModel):
 
     run_id: str
     run_status: RunState
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     task_kind: Literal["rubric", "pairwise"]
     provider: str
     endpoint: str

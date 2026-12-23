@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import shutil
 import sqlite3
-from pathlib import Path
 from typing import Literal
 
 from judgmentllm.persistence.authority import AuthorityBackpressure, ManagedCatalog
 from judgmentllm.persistence.hashing import semantic_digest
 from judgmentllm.persistence.models import ExecutionModel, IntegrityError
+from judgmentllm.storage import available_storage
 
 RECOVERY_OWNER_CHARGE = 128 * 1024
 RECOVERY_OWNER_CAPACITY = 2 * RECOVERY_OWNER_CHARGE
@@ -20,7 +19,7 @@ class AuthorityStorageReport(ExecutionModel):
     database_bytes: int
     wal_bytes: int
     database_freelist_bytes: int
-    volume_free_bytes: int
+    volume_free_bytes: int | None
     retained_objects: int
     retained_object_bytes: int
     unsealed_stages: int
@@ -53,7 +52,7 @@ def inspect_authority_storage(catalog: ManagedCatalog) -> AuthorityStorageReport
         database_bytes=database_bytes,
         wal_bytes=wal_bytes,
         database_freelist_bytes=page_size * free_pages,
-        volume_free_bytes=shutil.disk_usage(catalog.root).free,
+        volume_free_bytes=available_storage(catalog.root),
         retained_objects=retained_count,
         retained_object_bytes=retained_bytes,
         unsealed_stages=stages,
@@ -71,32 +70,27 @@ def recovery_reservation_id(operation_id: str) -> str:
 
 def reserve_evidence_capacity(
     database: sqlite3.Connection,
-    root: Path,
     run_id: str,
     operation_id: str,
     *,
     byte_limit: int,
     admission_limit: int,
-    free_space_floor: int,
     recovery_ownership: bool = False,
 ) -> None:
     """Reserve capacity in the same checked transaction as a new send intent.
 
-    The caller supplies the conservative storage bound derived from its existing
-    capture limits. Admission budgets catalog and journal overhead. No operation
-    may use this reservation as a send permit or as proof of acceptance.
+    This ledger bounds charged evidence and preserves checked recovery writes.
+    It does not reserve filesystem space. The checked intent transaction itself
+    must succeed before the caller can issue a send permit.
     """
     if not database.in_transaction:
         raise IntegrityError(
             "Evidence capacity must be reserved with its submission intent."
         )
     if (
-        any(
-            type(limit) is not int
-            for limit in (byte_limit, admission_limit, free_space_floor)
-        )
+        type(byte_limit) is not int
+        or type(admission_limit) is not int
         or not 0 < byte_limit <= admission_limit <= 2**63 - 1
-        or not 0 <= free_space_floor <= 2**63 - 1
     ):
         raise ValueError("Evidence capacity requires bounded integer storage limits.")
     requested = [(operation_id, byte_limit)]
@@ -127,12 +121,6 @@ def reserve_evidence_capacity(
             "Local run storage is holding new submissions to preserve space for "
             "accepted evidence. Recover or settle outstanding operations in "
             "the original store before admitting more work."
-        )
-    if outstanding + added + free_space_floor > shutil.disk_usage(root).free:
-        raise AuthorityBackpressure(
-            "Local run storage lacks free space for the new operation and accepted "
-            "evidence. Free space on the active local volume, then reopen the "
-            "original store."
         )
     database.executemany(
         "INSERT INTO authority_reservations VALUES (?,?,?,?)",
