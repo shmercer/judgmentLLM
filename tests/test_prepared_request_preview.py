@@ -68,7 +68,9 @@ def _config(directory: Path, spec: RunSpecification) -> Path:
     return config
 
 
-def _console(directory: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _console(
+    directory: Path, *args: str, run_home: Path | None = None
+) -> subprocess.CompletedProcess[str]:
     console = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
     )
@@ -79,6 +81,8 @@ def _console(directory: Path, *args: str) -> subprocess.CompletedProcess[str]:
     }
     home = directory / "empty-home"
     home.mkdir(exist_ok=True)
+    if run_home is not None:
+        env["JUDGMENTLLM_RUN_HOME"] = str(run_home)
     return subprocess.run(
         [str(console), *args],
         cwd=directory,
@@ -93,9 +97,13 @@ def _console(directory: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _cli(
-    directory: Path, *args: str, status: int = 0, private: str | None = None
+    directory: Path,
+    *args: str,
+    status: int = 0,
+    private: str | None = None,
+    run_home: Path | None = None,
 ) -> dict[str, Any]:
-    completed = _console(directory, *args, "--json")
+    completed = _console(directory, *args, "--json", run_home=run_home)
     assert completed.returncode == status, (completed.stdout, completed.stderr)
     assert len(completed.stdout.splitlines()) == 1
     report = json.loads(completed.stdout)
@@ -129,8 +137,46 @@ def _preview(
     )
     assert report["command"] == "templates preview"
     assert report["artifacts"] == {} and report["run_id"] is None
-    assert str(config.parent) not in json.dumps(report, ensure_ascii=False)
+    data = report["data"].copy()
+    if (estimate := data.pop("storage_estimate", None)) is not None:
+        assert estimate["scope"] == "selection"
+        assert Path(estimate["location"]) == load_run_spec(config).output_path.resolve()
+    assert str(config.parent) not in json.dumps(
+        report | {"data": data}, ensure_ascii=False
+    )
     return report
+
+
+@pytest.mark.parametrize("choice", ["config", "environment", "explicit"])
+def test_offline_storage_forecast_uses_intended_store(
+    tmp_path: Path, choice: str
+) -> None:
+    spec = _provider(native_spec(tmp_path, traits=2, maximum=None), *_DECISIONS[0])
+    config = _config(tmp_path, spec)
+    configured = load_run_spec(config).output_path.resolve()
+    environment = tmp_path / "environment-volume" / "study"
+    explicit = tmp_path / "explicit-volume" / "study"
+    run_home = None if choice == "config" else environment
+    store_args = ("--store", str(explicit)) if choice == "explicit" else ()
+    expected = {"config": configured, "environment": environment, "explicit": explicit}
+
+    for command, options in (
+        (("templates", "preview"), ("--prepared", "--item-id", "000")),
+        (("plan",), ()),
+    ):
+        report = _cli(
+            tmp_path,
+            *command,
+            "--config",
+            str(config),
+            *options,
+            *store_args,
+            run_home=run_home,
+        )
+        estimate = report["data"]["storage_estimate"]
+        assert Path(estimate["location"]) == expected[choice].resolve()
+        assert estimate["available_bytes"] is not None
+    assert not any(path.exists() for path in expected.values())
 
 
 def _native_batch(directory: Path) -> RunSpecV3:

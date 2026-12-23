@@ -411,6 +411,8 @@ def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
         tmp_path, "runs", "preview", *ref, "--expected-seal", seal, "--item-id", "001"
     )["data"]
     assert preview["availability"] == "exact" and preview["preparation_run_id"] == "001"
+    assert preview["storage_estimate"]["scope"] == "selection"
+    assert preview["storage_estimate"]["location"] == prepared["artifacts"]["store"]
     (shown,) = preview["requests"]
     assert bytes_digest(shown["payload_text"].encode()) == shown["payload"]["sha256"]
     _console(tmp_path, "runs", "start", *ref, "--preparation-seal", "0" * 64, ok=False)

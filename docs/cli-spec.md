@@ -463,6 +463,14 @@ unavailable. `estimated_retained_growth_bytes` and
 point in the workflow. `forecast_shortage` is null when available space
 is unavailable.
 
+Use the same optional `--store` on `plan` and `templates preview --prepared`
+that you intend to use when preparing or running the study. The estimate
+follows the execution precedence of explicit store, `JUDGMENTLLM_RUN_HOME`,
+then configuration `output_path` (default `run-data` beside the configuration).
+`runs preview` measures the original sealed run store. A config-only preview
+cannot anticipate a later store override or the destination of a separate
+export or backup. Planning and preview do not write to the estimated store.
+
 A forecast shortage emits a `storage_forecast_shortage` diagnostic during a
 supported preparation, plan or preview. It keeps the normal exit code and a
 single stdout JSON envelope. Local status exposes the current fields on
@@ -478,9 +486,13 @@ An observed exhaustion may report `data.storage_failure` with `phase`,
 Unavailable byte counts and unverified job lists are null. Check the same
 saved run after freeing space. The narrow scoring receipt retains its
 existing schema and delivers the storage diagnostic on stderr. Batch status
-can report `data.result_expirations` from verified provider file metadata
-or a separately identified published retention policy. An absent entry
-provides no proof of availability or expiry.
+can report `data.result_expirations`. The `provider_file_metadata` basis is
+the observed schedule for a verified OpenAI or Gemini result file.
+`documented_anthropic_retention` is a policy-derived estimate of 29 days from
+the accepted job's creation time. Anthropic's job `expires_at` is its
+processing deadline. Each date is advisory and availability still depends
+on retrieving the result. Missing metadata leaves expiration unknown.
+[Anthropic Batch retention](https://platform.claude.com/docs/en/build-with-claude/batch-processing#batch-storage-and-privacy)
 
 ## Offline prepared-request preview
 

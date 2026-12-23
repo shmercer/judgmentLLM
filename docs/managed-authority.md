@@ -121,8 +121,12 @@ travel separately from the detached catalog copy.
 
 Validate available bytes at the actual destination for known imminent
 allocation, including upload spools, managed exports and backups. SQLite
-writes consume their existing checked transaction and WAL boundaries. Space
-can change between a check and a write. Filesystem exhaustion, quota failures
+writes consume their existing checked transaction and WAL boundaries.
+A verified, identical backup database object or sealed manifest projection
+can be reused on the destination. A fresh backup still needs a private
+snapshot beside the catalog. Upload and collection spools that copy retained
+bytes require space for those new copies.
+Space can change between a check and a write. Filesystem exhaustion, quota failures
 and SQLite FULL stop the affected write. A failure syncing a committed WAL
 invalidates the active scope. A later operation checks the original catalog
 before relying on the outcome. Verified earlier groups and cuts remain intact.

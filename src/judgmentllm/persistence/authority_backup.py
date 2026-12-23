@@ -156,12 +156,20 @@ def create_verified_backup(
         _copy_snapshot(catalog, database)
         count, retained_objects, retained_bytes = _database_inventory(database)
         length = database.stat().st_size
-        with storage_write(
-            "publishing the managed backup", destination, required_bytes=length
-        ):
+        with open_regular_file(database, byte_length=length) as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        identity = ArtifactIdentity(
+            sha256=digest,
+            byte_length=length,
+            media_type=_SQLITE_MEDIA,
+            relative_path=f"objects/{digest[:2]}/{digest}",
+        )
+        with storage_write("publishing the managed backup", destination):
             output = ArtifactStore(destination, bounded_reads=True)
-            identity = output.put_stream(
-                _blocks(database, length), _SQLITE_MEDIA, expected_length=length
+            output.put_expected_stream(
+                _blocks(database, length),
+                identity,
+                phase="publishing the managed backup",
             )
             receipt = AuthorityBackupV1(
                 database=identity,

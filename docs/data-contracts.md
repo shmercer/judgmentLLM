@@ -191,8 +191,10 @@ output, including paths delimited by Markdown backticks or typographic quotes
 and colon-delimited Windows drive and backslash UNC paths. It checks decoded
 JSON values and keys. It does not resolve credentials
 or establish that arbitrary source text is free of secrets. The view omits
-local paths, HTTP headers, runtime credentials and remote or SDK-generated
-envelopes. The Batch previews expose the body and the row commitment.
+source and artifact paths, HTTP headers, runtime credentials and remote or
+SDK-generated envelopes. For exact previews, `storage_estimate.location`
+separately names the intended local run store. The Batch previews expose the
+body and the row commitment.
 Native schema projection and matching wire commitments establish
 offline compilation only. Provider acceptance, usage and output observations
 are outside this evidence. The view inspects initial preparation. Reopening

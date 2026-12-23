@@ -181,12 +181,15 @@ def test_ordinary_batch_storage_advisory_and_recovery(
     reopened = get_batch_status("storage-study", store=catalog.root)
     assert reopened.storage_estimate is not None
     assert reopened.storage_estimate.pending_requests == 0
+    assert {expiry.file_id for expiry in reopened.result_expirations} == {
+        "file-output_1",
+        "file-error_1",
+    }
     assert all(
         expiry.expires_at == datetime.fromtimestamp(2_000_000_000, UTC)
+        and expiry.remote_job_id == "batch_1"
+        and expiry.basis == "provider_file_metadata"
         for expiry in reopened.result_expirations
-    )
-    assert any(
-        expiry.remote_job_id == "batch_1" for expiry in reopened.result_expirations
     )
     with authority_repository(catalog, read_only=True) as repository:
         results = tuple(repository.iter_results("storage-study"))

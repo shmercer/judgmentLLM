@@ -434,11 +434,13 @@ class BatchOriginalProgressV1(EvidenceModel):
 
 
 class BatchResultExpiryV1(EvidenceModel):
-    """Advisory availability from a verified provider observation or policy."""
+    """Observed file expiry or a policy-derived estimate of result retention."""
 
     remote_job_id: ID
     file_id: ID | None
-    expires_at: AwareDatetime
+    expires_at: AwareDatetime = Field(
+        description="Scheduled file expiry or estimated policy cutoff, without proof of retrieval."
+    )
     basis: Literal["provider_file_metadata", "documented_anthropic_retention"]
 
 

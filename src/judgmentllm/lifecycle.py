@@ -984,6 +984,7 @@ def estimate_run(
     *,
     capabilities: CapabilityProfile | None = None,
     include_preparation_binding: bool = False,
+    store: str | Path | None = None,
 ) -> ExecutionPlan | DecisionsExecutionPlanV1:
     """Prepare once privately and derive exact counts without a task product."""
     from judgmentllm.cache_advisory import cache_advisory_report
@@ -1050,7 +1051,7 @@ def estimate_run(
             elif isinstance(manifest, ExecutableRunManifestV15):
                 requests = manifest.batch_member_count
             storage_estimate = estimate_manifest_storage(
-                discover_store(None, spec),
+                discover_store(store, spec),
                 manifest,
                 requests=requests,
                 tasks=tasks,
@@ -1790,16 +1791,12 @@ def export_managed_preparation(run_id: str, *, store: Path) -> PreparationProjec
         )
     with (
         _errors(run_id, root),
-        storage_write(
-            "publishing the preparation manifest", directory, required_bytes=len(raw)
-        ),
+        storage_write("publishing the preparation manifest", directory),
     ):
         output = ArtifactStore(directory, bounded_reads=True)
-        projected = output.put(raw, identity.media_type)
-        if projected != identity:
-            raise IntegrityError(
-                "Preparation projection differs from its original seal"
-            )
+        projected = output.put_expected_stream(
+            (raw,), identity, phase="publishing the preparation manifest"
+        )
         path = output.publish_manifest(projected)
     return PreparationProjectionV1(
         run_id=run_id,

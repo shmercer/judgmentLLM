@@ -199,12 +199,22 @@ def templates_preview(
         bool,
         typer.Option("--prepared", help="Inspect exact prepared artifacts offline."),
     ] = False,
+    store: Annotated[
+        Path | None,
+        typer.Option(
+            "--store", help="Intended run store for the prepared storage estimate."
+        ),
+    ] = None,
 ) -> None:
     """Show a rendered prompt, prepared request, or explicit-cache report offline."""
     if prepared:
         perform(
             lambda: preview_prepared_request(
-                config, item_id=item_id, trait_id=trait_id, pair_uid=pair_uid
+                config,
+                item_id=item_id,
+                trait_id=trait_id,
+                pair_uid=pair_uid,
+                store=store,
             )
         )
         return
@@ -401,10 +411,13 @@ def plan_command(
             help="Include the resolved V4 route and exact configuration SHA-256."
         ),
     ] = False,
+    store: StoreOption = None,
 ) -> None:
     """Count exact tasks/requests and retain unknown token or price estimates."""
     perform(
-        lambda: estimate_run(config, include_preparation_binding=preparation_binding)
+        lambda: estimate_run(
+            config, include_preparation_binding=preparation_binding, store=store
+        )
     )
 
 

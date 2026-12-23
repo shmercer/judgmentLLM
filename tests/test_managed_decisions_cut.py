@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from test_decisions_lifecycle import native_spec
 
+from judgmentllm import storage
 from judgmentllm.cli_controls import ControlEnvelope
 from judgmentllm.decisions.handoff import DecisionsHandoffReportV5
 from judgmentllm.decisions.interpretation import interpret_decisions, outcome_vector
@@ -437,6 +438,20 @@ freeze_decisions_cut(ManagedCatalog(sys.argv[1]), sys.argv[2],
     assert backup.backup.run_count == 1 and backup.backup.retained_objects > 0
     backup_name = backup.backup.database.relative_path
     assert backup_name is not None
+    probe = storage.available_storage
+    fresh_destination = root / "fresh-backup"
+
+    def available(path: Path) -> int | None:
+        return 0 if path in {backup_path, fresh_destination} else probe(path)
+
+    with monkeypatch.context() as shortage:
+        shortage.setattr(storage, "available_storage", available)
+        assert create_verified_backup(catalog, backup_path) == backup
+        with pytest.raises(storage.StorageWriteError) as blocked:
+            create_verified_backup(catalog, fresh_destination)
+        assert blocked.value.location == str(fresh_destination)
+        assert blocked.value.required_bytes == backup.backup.database.byte_length
+    assert not (fresh_destination / "backup.json").exists()
     with (
         catalog.snapshot() as source,
         closing(

@@ -1439,10 +1439,11 @@ def preview_prepared_request(
     item_id: str | None = None,
     trait_id: str | None = None,
     pair_uid: str | None = None,
+    store: str | Path | None = None,
 ) -> PreparedRequestPreviewV1:
     """Expose selected, screened artifacts from offline initial preparation."""
     try:
-        return _preview(config, item_id, trait_id, pair_uid)
+        return _preview(config, item_id, trait_id, pair_uid, store)
     except _Withheld:
         return PreparedRequestPreviewV1(availability="withheld")
     except _PreviewLimitError as error:
@@ -1527,7 +1528,7 @@ def preview_original_live_request(
                         "requests": tuple(_read_entry(prepared, a) for a in artifacts)
                     }
                 )
-                return _with_storage(selected_report, spec, store)
+                return _with_storage(selected_report, spec, store.resolve())
             except _Withheld:
                 return PreparedRequestPreviewV1(availability="withheld")
 
@@ -1594,7 +1595,11 @@ def _with_storage(
 
 
 def _preview(
-    config: Path, item_id: str | None, trait_id: str | None, pair_uid: str | None
+    config: Path,
+    item_id: str | None,
+    trait_id: str | None,
+    pair_uid: str | None,
+    store: str | Path | None,
 ) -> PreparedRequestPreviewV1:
     sources: dict[Path, FileSignature] = {}
     spec, source_bytes = _preview_spec(config.resolve(), sources)
@@ -1630,4 +1635,4 @@ def _preview(
             prepared = prepare_preview_run(spec, store=temporary)
             with prepared:
                 report = _inspect_decisions(prepared, item_id, trait_id, pair_uid)
-    return _with_storage(report, spec, discover_store(None, spec))
+    return _with_storage(report, spec, discover_store(store, spec))

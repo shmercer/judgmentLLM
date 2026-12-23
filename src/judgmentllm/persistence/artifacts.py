@@ -21,7 +21,7 @@ from judgmentllm.persistence.models import (
     PersistenceError,
 )
 from judgmentllm.persistence.namespace import sync_directory_path
-from judgmentllm.storage import StorageWriteError, is_storage_full
+from judgmentllm.storage import StorageWriteError, is_storage_full, storage_write
 
 
 def _fsync_directory(path: Path) -> None:
@@ -425,6 +425,32 @@ class ArtifactStore:
         if type(data) is not bytes:
             raise TypeError("exact byte storage requires bytes")
         return self.put_stream((data,), media_type)
+
+    def put_expected_stream(
+        self, chunks: Iterable[bytes], identity: ArtifactIdentity, *, phase: str
+    ) -> ArtifactIdentity:
+        """Reuse a verified object when the caller already knows the exact bytes."""
+        path = self._path(identity)
+        if path is None:
+            raise ArtifactIntegrityError("expected artifact bytes must be retained")
+        with storage_write(phase, self.root):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                with storage_write(
+                    phase, self.root, required_bytes=identity.byte_length
+                ):
+                    return self.put_stream(
+                        chunks,
+                        identity.media_type,
+                        expected_sha256=identity.sha256,
+                        expected_length=identity.byte_length,
+                    )
+            self._sync_directory(path.parent.parent)
+            self._sync_directory(self.root)
+            self._sync_directory(path.parent)
+            self.verify(identity)
+        return identity
 
     def publish_manifest(self, identity: ArtifactIdentity) -> Path:
         """Publish the fixed manifest name without replacing an earlier file."""
