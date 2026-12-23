@@ -1111,8 +1111,8 @@ removed. It checks the file-backed contract, not large-run preparation speed.
 
 ### Streaming Batch collection progress
 
-A client launching `batch collect --json --progress-jsonl` on POSIX can
-drain its stderr pipe while the process runs and consume the single stdout
+A client launching managed `batch collect --json --progress-jsonl` on Linux,
+macOS or Windows can drain its stderr pipe while the process runs and consume the single stdout
 envelope separately. Recognize `schema_version == 1` and
 `event == "batch_progress"`, then check the exact field names, allowed enum
 values and numeric bounds in the [CLI contract](cli-spec.md#batch-collection-progress)
@@ -1149,9 +1149,9 @@ stdout envelope and exit status for the outcome and the existing bound recovery
 procedure if the envelope is lost. When the capability is absent, use the same
 start invocation with `--json` alone.
 
-Stderr must be a POSIX pipe for these advisory frames. A launcher can expose
-a socket pair as captured stderr. If it does, route stderr through a POSIX
-pipe and keep stdout and the command's exit status separate.
+Use a stderr pipe for advisory frames. Some POSIX launchers expose a socket
+pair as captured stderr. In that case, supply a pipe and keep stdout and the
+command's exit status separate.
 
 Read bounded chunks and keep at most 511 bytes of a candidate line before
 its LF. Discard overlong lines through their delimiter, and ignore malformed,

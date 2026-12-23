@@ -792,9 +792,11 @@ through reader cleanup, which may finish after a deadline.
 The optional Python `progress` callback on `collect_batch` and `acollect_batch`
 receives typed `BatchProgressEventV1` snapshots. It runs on the collection
 event loop and should return promptly. The CLI uses a best-effort pipe writer.
-The reporter uses a single monotonic timer and summaries returned by normal
-passes. It acquires no ownership, performs no status reads and schedules no
-provider work. The waiter uses the same polling cadence, accepted receipt
+The managed reporter takes one local snapshot under the original owner's
+checked scope. It tracks acquisition bytes in the existing source reader and
+adds physical results only after checked durable commits. It uses a monotonic
+timer and the job status summaries from normal passes. The reporter schedules
+no provider work. The waiter uses the same polling cadence, accepted receipt
 scope, deadline and approval checks with or without reporting.
 [Frame contract](cli-spec.md#batch-collection-progress)
 

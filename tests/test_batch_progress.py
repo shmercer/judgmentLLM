@@ -511,3 +511,92 @@ def test_r_consumes_installed_progress_before_control_exit(tmp_path: Path) -> No
     )
     assert completed.returncode == 0, (completed.stdout, completed.stderr)
     assert service_counts(store) == {"forwards": 2, "jobs": 1, "cancelled": 0}
+
+
+def test_managed_progress_seeds_once_and_updates_from_durable_members():
+    import asyncio
+    import sqlite3
+    from types import SimpleNamespace
+
+    from judgmentllm._batch_progress import (
+        BatchProgressReporter,
+        managed_collection_progress,
+        observe_managed_collection,
+        start_managed_collection,
+    )
+    from judgmentllm.cli_controls import _stderr_frame
+    from judgmentllm.execution.managed_batch_results import BatchResultScope
+    from judgmentllm.persistence.models import IntegrityError
+
+    async def exercise():
+        connection = sqlite3.connect(":memory:")
+        connection.executescript("""
+            CREATE TABLE attempts(run_id, attempt_id);
+            CREATE TABLE results(run_id, attempt_id, status);
+            CREATE TABLE batch_member_receipts(run_id, attempt_id, record_json);
+            CREATE TABLE batch_preparations(run_id);
+            CREATE TABLE submissions(run_id, submission_id, batch_uid, certainty);
+            CREATE TABLE batch_facts(run_id, entity_id, kind, record_json);
+            INSERT INTO attempts VALUES ('run', 1), ('run', 2), ('run', 3), ('run', 4);
+            INSERT INTO batch_member_receipts VALUES ('run', 1, '{"kind":"provider_error"}');
+            INSERT INTO results VALUES ('run', 1, 'errored'), ('run', 1, 'invalid');
+            INSERT INTO batch_preparations VALUES ('run');
+            INSERT INTO submissions VALUES ('run', 'job', 'shard', 'accepted');
+            INSERT INTO batch_facts VALUES ('run', 'job', 'status', '{"state":"completed"}');
+        """)
+        frames = []
+        loop = asyncio.get_running_loop()
+        reporter = BatchProgressReporter(
+            frames.append, entered=loop.time(), wait=True, wait_seconds=120
+        )
+        repository = SimpleNamespace(connection=connection)
+        try:
+            with observe_managed_collection(reporter):
+                start_managed_collection(repository, "run")
+                progress = managed_collection_progress()
+                assert progress is not None
+                assert progress.details().model_dump(exclude_none=True) == {
+                    "phase": "waiting", "expected": 4, "saved": 1, "new": 0,
+                    "failed": 1, "jobs": 1, "accepted": 1, "ready": 1,
+                }
+                start_managed_collection(repository, "run")
+                assert len(frames) == 2
+                progress.begin_source("job", 3000)
+                progress.receive(1500)
+                assert frames[-1].collection.source_bytes == 0
+
+                # Use a checked writer seam that tests the order of the reporting
+                # call even though a rejected suffix executed its local callback.
+                def commit(entries, _token, **_kwargs):
+                    for _, record in entries:
+                        record()
+                        assert progress.new == 0
+                    return 1, IntegrityError("Rejected suffix")
+
+                repository.record_reserved_batch_members = commit
+                executor = SimpleNamespace(
+                    require_live=lambda: None, owner=SimpleNamespace(token="token")
+                )
+                scope = BatchResultScope(executor, SimpleNamespace(result_rows=0))
+                scope._repository = repository
+                scope.start_row(2)
+                scope.admit(None, lambda _: None, 1, lambda: (1, 0))
+                scope.admit(None, lambda _: None, 1, lambda: (1, 1))
+                assert progress.details().new == 0
+                with pytest.raises(IntegrityError, match="Rejected suffix"):
+                    scope.flush()
+                assert scope.budget.result_rows == 1
+                assert progress.details().new == 1
+                assert progress.details().failed == 1
+                assert frames[-1].collection.new == 0
+                progress.updated -= 4
+                progress.receive(500)
+                update = frames[-1].collection
+                assert update.new == 1 and update.source_bytes == 2000
+                assert update.rate > 0 and update.eta_seconds > 0
+                assert len(_stderr_frame(frames[-1])) <= 512
+        finally:
+            reporter.timer.cancel()
+            connection.close()
+
+    asyncio.run(exercise())

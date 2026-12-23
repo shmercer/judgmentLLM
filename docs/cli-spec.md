@@ -1530,7 +1530,7 @@ releases the run lock between passes and uses the existing poll interval floor
 when a provider job remains pending. Use the same command and store after exit 3
 or interruption. The run keeps every original receipt. A missing member,
 unverified result source or uncertain send holds the slot. The command sends
-no replacement jobs automatically. For POSIX progress, add `--progress-jsonl`.
+no replacement jobs automatically. For progress, add `--progress-jsonl`.
 
 Prepare with full capture, native structured outputs, cache off and an explicit
 output-token cap. Defaults are 5,000 physical requests or 32 MiB of exact
@@ -1560,8 +1560,9 @@ to use admitted source sizing. Historical seals keep their original bounds.
 ### Batch collection progress
 
 Add `--progress-jsonl` to `batch collect --json` to receive advisory
-`batch_progress` records on a POSIX stderr pipe. The option works for collect,
-short wait and extended wait. `batch prepare --json --progress-jsonl` uses
+`batch_progress` records on a stderr pipe. The option works for collect,
+short wait and extended wait. Managed collection streams on Linux, macOS
+and Windows. `batch prepare --json --progress-jsonl` uses
 the same channel for [local preparation](#batch-preparation-progress).
 Without the option, stderr keeps its existing format.
 Ordinary diagnostics can appear on the same pipe with their existing
@@ -1569,9 +1570,10 @@ Ordinary diagnostics can appear on the same pipe with their existing
 and the process exit and the envelope remain authoritative.
 
 Each progress frame is one ASCII JSON object and LF, at most 512 bytes total.
-All fields are present. Fields marked nullable use JSON null for unavailable
-values. There are no caller-supplied identifiers, provider counters, arbitrary
-strings, paths, usage or costs in this version. Associate the stream with the
+Fields marked nullable use JSON null for unavailable values. Frames omit
+the optional managed `collection` object until a checked snapshot is
+available. Frames contain fixed keys and enums, with no identifiers, paths,
+usage or costs. Associate the stream with the
 original run through the invocation and its final envelope.
 
 | Field | Version 1 contract |
@@ -1583,6 +1585,7 @@ original run through the invocation and its final envelope.
 | `elapsed_seconds` | Whole monotonic seconds since the service started, bounded to the signed 32-bit integer range. |
 | `wait_seconds` | Requested overall extended wait in seconds, finite and in `(0, 86400]`, or null. |
 | `local` | Null or an object with `prepared_jobs`, `accepted_jobs`, and `missing_members`. Each is a nullable nonnegative signed 32-bit integer. |
+| `collection` | Optional managed snapshot. `phase` is `waiting`, `acquiring`, `processing`, `verifying`, `publishing` or `finished`. `expected`, `saved`, `new` and `failed` are physical-result counts. `saved` is the earlier durable count and `new` is the count durably admitted in this invocation. `jobs`, `accepted` and `ready` count prepared, accepted and observed terminal provider jobs. `source_bytes`, `source_total`, `rate` (results per second) and `eta_seconds` may be null. |
 
 `local` comes from a status summary the service already obtained.
 `prepared_jobs` counts durable shards and `accepted_jobs` counts locally
@@ -1593,8 +1596,10 @@ receipts. A zero missing count can coexist with pending source proof.
 
 `started` precedes collection. Elapsed time, the overall wait deadline and the
 first pass budget share the service-entry timestamp, before any observer runs.
-While the event loop can run, the reporter emits at most one intermediate frame
-per 10 seconds, independently of polls and waits. `pending` gives the first or
+Managed snapshots appear about every three seconds and at phase transitions.
+Counts advance after checked durable commits. The estimated time remaining
+uses the recent local collection rate. Earlier routes emit up to one
+intermediate frame per ten seconds, independently of polls and waits. `pending` gives the first or
 changed local snapshot from an extended pass that left actionable work.
 `heartbeat` means the latest snapshot is unchanged or still unavailable. It
 makes no claim about current provider state.
@@ -1610,8 +1615,7 @@ leave the stream empty or without a terminal frame.
 
 Pipe writes are best effort and can drop frames under backpressure. There is
 no event backlog or flush wait. Capture stderr as a pipe for this feature.
-Windows and direct file or terminal redirection currently use the existing
-diagnostics only. [R consumption](r-interoperability.md#streaming-batch-collection-progress)
+Direct file or terminal redirection uses the existing diagnostics only. [R consumption](r-interoperability.md#streaming-batch-collection-progress)
 
 ### Batch preparation progress
 
