@@ -1164,7 +1164,10 @@ def _batch_status(
                 ),
             )
             cache_usage = None
-            if isinstance(manifest, ExecutableRunManifestV20):
+            if (
+                isinstance(manifest, ExecutableRunManifestV20)
+                and manifest.cache_policy_version == 3
+            ):
                 from judgmentllm.execution.gemini_cache import gemini_cache_usage
 
                 cache_usage = gemini_cache_usage(repository, identifier)

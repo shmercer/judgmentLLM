@@ -95,6 +95,12 @@ before widening the supported range. Keep the exact fallback available.
 A startup probe verifies the loaded features. Native fault tests supply the
 durability and recovery evidence for a profile.
 
+XFS and Btrfs need separate native filesystem tests before active use. The
+Linux qualification host had writable ext4 with barriers available. The
+filesystem checks still reject other active Linux volumes. Testing those
+volumes requires native bootstrap, checked WAL commits and crash recovery,
+lock and path identity tests, and verified detached publication.
+
 ## Connection and execution rules
 
 - Open managed stores only with the authority connection factory. Configure

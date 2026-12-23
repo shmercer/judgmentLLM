@@ -511,3 +511,59 @@ def test_installed_original_gemini_named_cache(
     )
     _console(tmp_path, "results", "export", *ref)
     assert wire.read_bytes() == original
+
+
+def test_gemini_request_checkpoint_does_not_prepare_a_second_cohort(
+    tmp_path: Path,
+) -> None:
+    config = specification(tmp_path / "input", capture="full", explanations=False)
+    spec = json.loads(config.read_text())
+    spec.update(
+        schema_version=3,
+        provider="gemini",
+        endpoint="models.generate_content",
+        model="gemini-3.5-flash-lite",
+    )
+    spec["execution"].update(
+        mode="bulk_live",
+        grouping="independent",
+        concurrency=2,
+        original_only=True,
+        cache_policy="explicit",
+    )
+    spec["prompt"].update(
+        structured_output="native",
+        native_mechanism="gemini.generate_content.response_json_schema",
+        cache_breakpoints=[{"after": "assessment"}],
+    )
+    (tmp_path / "run.json").write_text(json.dumps(spec))
+    ref = ("--run", "limited-cache")
+    _console(tmp_path, "runs", "prepare", *ref, "--config", "run.json")
+    preview = _console(tmp_path, "runs", "preview", *ref, "--item-id", "001")
+    requests = preview["data"]["requests"]
+    assert (
+        len(
+            {
+                request["gemini_named_cache"]["protected_prefix"]["sha256"]
+                for request in requests
+            }
+        )
+        == 2
+    )
+    _console(
+        tmp_path,
+        "runs",
+        "start",
+        *ref,
+        "--max-new-requests",
+        "1",
+        key_name="GOOGLE_API_KEY",
+        ok=False,
+    )
+    current = _console(tmp_path, "runs", "status", *ref)["data"]
+    assert current["untouched_original_requests"] == 1
+    assert current["gemini_cache_usage"]["create_intents"] == 1
+    wire = (tmp_path / "wire.jsonl").read_text().splitlines()
+    assert len(wire) == 2
+    assert json.loads(wire[0])["path"] == "/v1beta/cachedContents"
+    assert json.loads(wire[1])["path"].endswith(":generateContent")

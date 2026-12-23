@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -438,46 +439,44 @@ async def execute_run(
         named_cache_gate = asyncio.Lock()
 
         async def gemini_named_dispatch(work: _Work) -> GeminiNamedDispatch | None:
-            async with named_cache_gate:
-                if stop_new_requests or (
-                    max_new_requests is not None
-                    and admitted_requests >= max_new_requests
-                ):
-                    return None
-                if not isinstance(adapter, GeminiAdapter):
-                    raise IntegrityError(
-                        "Named Gemini caching requires its original provider adapter."
-                    )
-                reserved = await call(session.reserve_gemini_cache, work)
-                if reserved is None:
-                    return None
-                plan, intent, receipt, required = reserved
-                cache = session.gemini_cache()
-                if receipt is None:
-                    try:
-                        ack = await adapter.create_named_cache(plan, intent)
-                    except TransportNotSubmitted:
-                        await call(cache.record_rejection, intent)
-                        raise IntegrityError(
-                            "Gemini declined the cache create. Original scoring stays untouched."
-                        ) from None
-                    except SubmissionUncertain:
-                        raise GeminiCacheUnresolved(
-                            "Gemini cache creation is unresolved. Possible charges remain."
-                        ) from None
-                    receipt = await call(
-                        cache.record_acceptance, intent, ack, required_seconds=required
-                    )
-                payload, binding = await call(
-                    cache.seal_dispatch,
-                    plan,
-                    work.prepared.payload,
-                    intent,
-                    receipt,
-                    dispatch_sha256=bytes_digest(work.submission_id.encode("utf-8")),
-                    max_request_bytes=20_000_000,
+            if stop_new_requests or (
+                max_new_requests is not None and admitted_requests >= max_new_requests
+            ):
+                return None
+            if not isinstance(adapter, GeminiAdapter):
+                raise IntegrityError(
+                    "Named Gemini caching requires its original provider adapter."
                 )
-                return GeminiNamedDispatch(binding, receipt, plan.suffix, payload)
+            reserved = await call(session.reserve_gemini_cache, work)
+            if reserved is None:
+                return None
+            plan, intent, receipt, required = reserved
+            cache = session.gemini_cache()
+            if receipt is None:
+                try:
+                    ack = await adapter.create_named_cache(plan, intent)
+                except TransportNotSubmitted:
+                    await call(cache.record_rejection, intent)
+                    raise IntegrityError(
+                        "Gemini declined the cache create. Original scoring stays untouched."
+                    ) from None
+                except SubmissionUncertain:
+                    raise GeminiCacheUnresolved(
+                        "Gemini cache creation is unresolved. Possible charges remain."
+                    ) from None
+                receipt = await call(
+                    cache.record_acceptance, intent, ack, required_seconds=required
+                )
+            payload, binding = await call(
+                cache.seal_dispatch,
+                plan,
+                work.prepared.payload,
+                intent,
+                receipt,
+                dispatch_sha256=bytes_digest(work.submission_id.encode("utf-8")),
+                max_request_bytes=20_000_000,
+            )
+            return GeminiNamedDispatch(binding, receipt, plan.suffix, payload)
 
         def process_result(work: _Work, response: ProviderResponse) -> None:
             nonlocal stop_new_requests
@@ -530,34 +529,38 @@ async def execute_run(
         async def worker() -> None:
             nonlocal stop_new_requests
             while (work := await pending.get()) is not None:
-                cached = None
-                if (
+                named_cache = (
                     isinstance(work.prepared, PreparedRequestV6)
                     and work.prepared.named_cache_prefix is not None
-                ):
-                    cached = await gemini_named_dispatch(work)
-                retained = (
-                    _CancellationWork(work)
-                    if resumable_interrupt
-                    or cancellation_handoff is not None
-                    or bulk is not None
-                    else None
                 )
-                if retained is not None:
-                    cancellation_work[work.submission_id] = retained
+                retained = None
                 permit = None
                 try:
-                    if bulk is None:
-                        admitted = await call(admit, work)
-                    else:
-                        while True:
-                            changed = bulk.changed
-                            try:
-                                admitted = await call(admit, work)
-                            except BulkQuotaDeferred as deferred:
-                                await bulk.wait(deferred.wait, changed)
-                            else:
-                                break
+                    # A cache create and this invocation's local assessment permit
+                    # share the gate. A second worker cannot pay for another cohort
+                    # before the first consumes the final available request slot.
+                    async with named_cache_gate if named_cache else nullcontext():
+                        cached = (
+                            await gemini_named_dispatch(work) if named_cache else None
+                        )
+                        if (
+                            resumable_interrupt
+                            or cancellation_handoff is not None
+                            or bulk is not None
+                        ):
+                            retained = _CancellationWork(work)
+                            cancellation_work[work.submission_id] = retained
+                        if bulk is None:
+                            admitted = await call(admit, work)
+                        else:
+                            while True:
+                                changed = bulk.changed
+                                try:
+                                    admitted = await call(admit, work)
+                                except BulkQuotaDeferred as deferred:
+                                    await bulk.wait(deferred.wait, changed)
+                                else:
+                                    break
                     if admitted is None:
                         cancellation_work.pop(work.submission_id, None)
                         continue

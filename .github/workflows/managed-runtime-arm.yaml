@@ -99,7 +99,8 @@ jobs:
           native=$(uv python find 3.12.15)
           "$native" -IB ci/managed-r/stage-arm-candidate.py "$stage/source" | tee "$stage/policy.json"
           UV_PROJECT_ENVIRONMENT="$stage/backend" uv sync --directory "$stage/source" \
-            --locked --no-editable --group dev --extra openai --extra anthropic --extra google --python "$native"
+            --locked --no-editable --group dev --extra openai --extra anthropic \
+            --extra google --extra typesafe --python "$native"
           "$stage/backend/bin/judgmentllm" installed-identity --managed --json | tee "$stage/identity.json"
           jq -e '.data.managed_installation_version == 2 and .data.runtime_platform == "darwin" and
             .data.runtime_architecture == "arm64" and .data.runtime_filesystem == "apfs"' "$stage/identity.json"
