@@ -5,6 +5,51 @@ merged**. Nothing in this guide authorizes a call. Development proposals and
 synthetic test authorizations cannot authorize later live execution. Use only the
 package's synthetic essays. Never repair or rescore an invalid returned assessment.
 
+## Package G native admission prerequisite
+
+This section records the earlier source-runner proposal. Package G now uses the
+six [installed public R cases](../../docs/study-handoff/package-g-generative-cases.md#price-and-authorization-reconciliation)
+for first native qualification on Pop!_OS.
+
+
+`package_g_native_admission` is a separate ordinary-live qualification suite.
+It compiles one original grouped 12-trait score-only request and one original
+Support comparison for each of GPT-6 Luna Responses, Claude Haiku 5.5 Messages,
+and Gemini 3.5 Flash-Lite GenerateContent. Use the [Package G case sheets](../../docs/study-handoff/package-g-generative-cases.md)
+for the installed public R smoke matrix and targeted recovery.
+
+From the reviewed source checkout, create a private draft beside the other
+evidence. The draft needs neither credentials nor network access.
+
+```bash
+uv run --offline --no-sync python -m judgmentllm.study proposal \
+  --suite package_g_native_admission --output "$LIVE/package-g-admission-draft"
+```
+
+The draft has six case rows, one concurrent physical request, zero retries,
+and zero authorized calls. Compare the six native body hashes to the archived
+ordinary bodies compiled from the public R configurations. Confirm the exact locked SDK identities. Gemini's
+Package G case uses `google-genai` 3.5.0 while the historical study campaign
+retains its original SDK scope.
+
+Treat USD $0.10 as a proposed ceiling for the six prerequisites, separate from
+the approved generative smoke planning allocation. Each case conservatively
+reserves 32,768 input tokens and 8,192 combined billed output tokens. The
+submitted output limits remain 4,096 for the rubric and 2,048 for comparisons.
+Each independent eligibility record also needs the exact `payload_sha256` and
+verified `billable_input_bound`, and must establish `billable_output_bound`
+for the exact model, SDK, endpoint, native schema and default controls. Obtain
+the account and pricing proof described below. A sealed candidate still needs
+the independent authorization with the same proposal digest, a UTC expiry,
+six calls, USD $0.10 and 900 seconds as both suite and dedicated campaign
+limits. Use a new dedicated campaign directory for this suite. The reservation
+ledger blocks further sends after uncertain submission, missing billable usage,
+or a deadline change at handoff.
+
+Review canonical result admission, reported usage, and original-essay winner
+mapping for every case. The guarded runner reports evidence for review. A
+production scope change requires separate repository review.
+
 ## Source and private workspace
 
 From the final checkout, set `ACCEPTED_COMMIT` to the independently reviewed

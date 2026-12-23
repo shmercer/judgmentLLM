@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hmac
 import secrets
+from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING
 
 from judgmentllm._auth import _resolve_credentials
@@ -18,9 +20,18 @@ from judgmentllm.batch_models import (
     OpenAIBatchShardV1,
     OpenAIBatchStatusV1,
 )
+from judgmentllm.execution._batch_processing import (
+    ProcessingCapacityBusy,
+    openai_processing_capacity,
+    record_capacity_deferral,
+    require_processing_room,
+    reserve_processing,
+    unresolved_provider_pressure,
+)
 from judgmentllm.execution._managed_openai_operations import (
     dispatch_openai_original,
     managed_openai_input,
+    record_openai_pressure,
 )
 from judgmentllm.execution._managed_openai_ordinary import (
     collect_original,
@@ -37,6 +48,7 @@ from judgmentllm.execution._openai_batch_wave import require_collector_eof
 from judgmentllm.execution._openai_original_waves import (
     ACCOUNT,
     CLAIM,
+    OriginalJob,
     OriginalWaveClaim,
     ReleasedJob,
     _account,
@@ -66,8 +78,13 @@ from judgmentllm.persistence.native_batch import (
     read_registered_metadata,
     stopped,
 )
+from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
+    from judgmentllm.config import BatchProcessingCapacity
+    from judgmentllm.persistence.authority_batch import ManagedBatchApprovalV1
     from judgmentllm.persistence.authority_execution import ManagedExecutor
     from judgmentllm.persistence.authority_repository import AuthorityRepository
     from judgmentllm.preparation.manifest import ExecutableRunManifestV13
@@ -125,6 +142,51 @@ async def run_managed_openai_waves(
     # As in the historical wave controller, a missing upload ACK cannot be
     # promoted to a wave create by the Files listing.
     adapter.reconcile_uploads = False
+    partition = manifest.ordinary_partition
+    assert partition is not None
+    capacity = openai_processing_capacity(manifest.execution.batch_capacity, partition)
+
+    async def submit(
+        candidate: OriginalJob, release: ReleasedJob | None
+    ) -> BatchOperationReceiptV1 | None:
+        nonlocal introduced
+        result = await _submit_original_wave(
+            owner,
+            budget,
+            adapter,
+            prepared,
+            candidate,
+            approval,
+            account,
+            store,
+            release,
+            introduced=introduced,
+            processing_key=key if partition.original_admission is not None else None,
+            capacity=capacity,
+            fault=fault,
+        )
+        introduced = False
+        return result
+
+    if partition.original_admission == "provider_capacity":
+        adapter.publish_diagnostic = partial(record_openai_pressure, owner)
+        return await _drive_provider_capacity(
+            action,
+            owner,
+            budget,
+            adapter,
+            prepared,
+            manifest,
+            jobs,
+            approval,
+            sends=sends,
+            queue_budget=capacity.amount
+            if capacity is not None
+            else partition.queue_budget,
+            submit=submit,
+            retry_command=retry_command,
+            fault=fault,
+        )
 
     accepted = None
     originals: list[tuple[OpenAIBatchShardV1, BatchOperationReceiptV1]] = []
@@ -189,6 +251,156 @@ async def run_managed_openai_waves(
             return accepted
     if candidate.shard.ordinal and release is None:
         raise IntegrityError("Managed OpenAI wave lacks its original predecessor.")
+    return await submit(candidate, release)
+
+
+async def _drive_provider_capacity(
+    action: str,
+    owner: ManagedExecutor,
+    budget: InvocationBudget,
+    adapter: OpenAIBatchAdapter,
+    prepared: PreparedRun,
+    manifest: ExecutableRunManifestV13,
+    jobs: tuple[OriginalJob, ...],
+    approval: ManagedBatchApprovalV1,
+    *,
+    sends: bool,
+    queue_budget: int | None,
+    submit: Callable[
+        [OriginalJob, ReleasedJob | None], Awaitable[BatchOperationReceiptV1 | None]
+    ],
+    retry_command: OpenAIBatchRetryCommand | None,
+    fault: Fault | None,
+) -> BatchOperationReceiptV1 | None:
+    accepted_jobs = [job for job in jobs if job.create is not None]
+    pending = jobs[len(accepted_jobs) :]
+    if retry_command is not None and pending:
+        raise LifecycleError(
+            "validation",
+            "Collect and verify all original OpenAI Batch waves before retrying",
+        )
+    accepted = accepted_jobs[-1].create if accepted_jobs else None
+    reserved = 0
+    prefetched: dict[str, OpenAIBatchStatusV1] = {}
+    if sends and queue_budget is not None and pending:
+        for job in accepted_jobs:
+            if action != "submit":
+                await collect_original(
+                    "poll",
+                    owner,
+                    budget,
+                    adapter,
+                    prepared,
+                    manifest,
+                    job.shard,
+                    approval,
+                    job.intents,
+                )
+            receipt = job.create
+            assert receipt is not None and job.estimated_input_tokens is not None
+            with owner.repository(read_only=True) as repository:
+                status = latest(
+                    repository,
+                    owner.run_id,
+                    "status",
+                    receipt.instance_id,
+                    OpenAIBatchStatusV1,
+                    require_retained=True,
+                )
+            if status is not None and status.remote_id != receipt.remote_id:
+                raise IntegrityError(
+                    "OpenAI processing status differs from its original job"
+                )
+            if status is not None and action != "submit":
+                prefetched[job.shard.shard_id] = status
+            if status is None or status.state == "running":
+                reserved += job.estimated_input_tokens
+    if sends:
+        for job in pending:
+            estimate = job.estimated_input_tokens
+            assert estimate is not None
+            if job.intents and (len(job.intents) != 1 or job.upload is None):
+                break
+            if queue_budget is not None and reserved + estimate > queue_budget:
+                record_capacity_deferral(owner, job.shard.shard_id)
+                break
+            minimum = budget.payload_steps(job.shard.input.byte_length) + 8
+            if budget.options.max_io_steps - budget.steps < minimum:
+                break
+            with owner.repository(read_only=True) as repository:
+                if stopped(repository, owner.run_id):
+                    break
+            try:
+                result = await submit(job, None)
+            except ProcessingCapacityBusy:
+                record_capacity_deferral(owner, job.shard.shard_id)
+                break
+            except BatchEvidenceWithheld:
+                with owner.repository(read_only=True) as repository:
+                    if not unresolved_provider_pressure(
+                        repository, owner.run_id, shard_id=job.shard.shard_id
+                    ):
+                        raise
+                break
+            if result is None or result.outcome != "accepted":
+                break
+            accepted = result
+            reserved += estimate
+            pending = pending[1:]
+    if budget.scheduled is not None:
+        budget.scheduled.pending = bool(pending)
+    if action != "submit":
+        originals: list[tuple[OpenAIBatchShardV1, BatchOperationReceiptV1]] = []
+        for job in accepted_jobs:
+            receipt = await collect_original(
+                "submit" if action == "retry" else action,
+                owner,
+                budget,
+                adapter,
+                prepared,
+                manifest,
+                job.shard,
+                approval,
+                job.intents,
+                prefetched=prefetched.get(job.shard.shard_id),
+            )
+            if receipt is not None:
+                originals.append((job.shard, receipt))
+        if len(originals) == len(jobs):
+            result = await drive_managed_openai_retry(
+                action,
+                owner,
+                budget,
+                adapter,
+                prepared,
+                manifest,
+                approval,
+                tuple(originals),
+                retry_command,
+                fault,
+            )
+            if retry_command is not None:
+                return result
+    return accepted
+
+
+async def _submit_original_wave(
+    owner: ManagedExecutor,
+    budget: InvocationBudget,
+    adapter: OpenAIBatchAdapter,
+    prepared: PreparedRun,
+    candidate: OriginalJob,
+    approval: ManagedBatchApprovalV1,
+    account: DirectSender,
+    store: str,
+    release: ReleasedJob | None,
+    *,
+    introduced: bool,
+    processing_key: str | None,
+    capacity: BatchProcessingCapacity | None,
+    fault: Fault | None,
+) -> BatchOperationReceiptV1 | None:
+    run_id, seal = owner.run_id, prepared.manifest_sha256
     estimate = candidate.estimated_input_tokens
     if estimate is None:
         raise IntegrityError("Managed OpenAI wave lacks its sealed capacity estimate.")
@@ -213,6 +425,17 @@ async def run_managed_openai_waves(
     ):
         if stopped(repository, run_id) or _direct_store_identity(repository) != store:
             raise IntegrityError("Managed OpenAI wave lost its original authority.")
+        if processing_key is not None:
+            require_processing_room(
+                repository,
+                run_id,
+                provider="openai",
+                key=processing_key,
+                model=candidate.shard.context.model,
+                demand=estimate,
+                capacity=capacity,
+                job_limit=None,
+            )
         if introduced:
             if _account(repository, run_id) is not None:
                 raise IntegrityError("Managed OpenAI wave already has an account.")
@@ -230,6 +453,17 @@ async def run_managed_openai_waves(
             or _owned_fact(repository, run_id, entity, OriginalWaveClaim) != expected
         ):
             raise IntegrityError("Managed OpenAI wave changed before dispatch.")
+        if intent.kind == "create" and processing_key is not None:
+            reserve_processing(
+                repository,
+                intent,
+                provider="openai",
+                key=processing_key,
+                model=candidate.shard.context.model,
+                demand=estimate,
+                capacity=capacity,
+                job_limit=None,
+            )
 
     uploaded = candidate.upload
     if uploaded is None:
@@ -245,7 +479,7 @@ async def run_managed_openai_waves(
                 upload,
                 bind=bind,
                 fault=fault,
-                advancing=advancing,
+                advancing=budget.advances_original_waves,
             )
     if uploaded is None or uploaded.outcome != "accepted":
         return None
@@ -258,7 +492,7 @@ async def run_managed_openai_waves(
         uploaded,
         bind=bind,
         fault=fault,
-        advancing=advancing,
+        advancing=budget.advances_original_waves,
     )
     if result is not None and budget.scheduled is not None:
         budget.scheduled.local_progress = True

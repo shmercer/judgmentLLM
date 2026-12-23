@@ -17,9 +17,9 @@ from contextvars import ContextVar
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from judgmentllm._auth import _resolve_credentials
+from judgmentllm._auth import ExecutionApiKey, _resolve_credentials
 from judgmentllm._bulk_dispatch import scoring_forward
-from judgmentllm.config import RunSpecification
+from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.evidence.reasoning import ReasoningBlockMetadata
 from judgmentllm.evidence.usage import (
     InvocationFailureCode,
@@ -276,6 +276,7 @@ class AnthropicAdapter:
         self._http_transport = http_transport
         self._submission_guard = submission_guard
         self._client: Any = None
+        self.original_live_credential = ExecutionApiKey()
         self._responses: dict[str, tuple[str, bytes, ProviderResponse]] = {}
         self._invoked: deque[str] = deque(maxlen=2 * concurrency)
         self.actual_call_count = 0
@@ -331,9 +332,17 @@ class AnthropicAdapter:
                 self._submission_guard, self.transport_context, spec
             )
 
+        from judgmentllm.native_capabilities import documented_native_grouping
         from judgmentllm.providers.reasoning import generation_capabilities
 
         profile = self.capabilities_for(spec.provider, spec.endpoint, spec.model)
+        if (
+            profile.grouped is None
+            and isinstance(spec, RunSpecV3)
+            and self.transport_context.kind == "anthropic-production-v1"
+            and documented_native_grouping(spec, self.transport_context.scope)
+        ):
+            profile = profile.model_copy(update={"grouped": True})
         return bulk_capabilities(spec, profile).model_copy(
             update={
                 "generation": generation_capabilities(
@@ -454,7 +463,7 @@ class AnthropicAdapter:
             return self._client
         sdk, http = _sdk()
         try:
-            key = _resolve_credentials("anthropic")._api_key()
+            key = self.original_live_credential.for_client("anthropic")
         except ValueError:
             raise TransportNotSubmitted(
                 "Configure a valid ANTHROPIC_API_KEY environment source"
@@ -579,6 +588,7 @@ class AnthropicAdapter:
             raise ProviderIntegrityError(
                 "Anthropic client initialization failed"
             ) from None
+        self.original_live_credential.bind_original(key)
         return self._client
 
     async def submit(
@@ -887,6 +897,7 @@ class AnthropicAdapter:
 
     async def aclose(self) -> None:
         self._responses.clear()
-        if self._client is not None:
-            await self._client.close()
-            self._client = None
+        client, self._client = self._client, None
+        self.original_live_credential.clear()
+        if client is not None:
+            await client.close()

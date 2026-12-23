@@ -114,6 +114,8 @@ def seal(proposal: Proposal, proofs: Path) -> Proposal:
             billable_served_tiers=("standard", "priority")
             if case.selection.provider == "anthropic"
             else ("standard", "flex", "priority"),
+            payload_sha256=case.payload_sha256 if case.selection.package_g else None,
+            billable_input_bound=8192 if case.selection.package_g else None,
         )
         price = Price(
             selection=case.selection,

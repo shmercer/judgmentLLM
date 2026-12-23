@@ -1,5 +1,12 @@
 # Command-line interface
 
+An explicit execution command expresses user intent for supported routes. Set
+normal provider credentials using the selected user credential source.
+Validation, planning, preview, preparation, local status and reopening are
+offline. The same execution contract applies to Python and both R packages.
+[Public execution and capability support](public-execution.md)
+
+
 ## Installed backend identity
 
 ```console
@@ -443,6 +450,59 @@ store/registry file creation identity, including ext4.
 [Gemini rubric receipt](data-contracts.md#gemini-decisions-rubric-result-handoff-v3) ·
 [Jev rubric receipt](data-contracts.md#typesafe-jev-rubric-result-handoff-v4)
 
+## Managed storage estimates and failures
+
+Where available, preparation, planning, exact prepared-request preview and
+local status include `data.storage_estimate` with
+`storage_estimate_version: 1`. The `scope` is `run` or `selection`.
+`location` identifies the local destination. `physical_requests`,
+`pending_requests` and `logical_tasks` are counts. All byte fields are
+integers. `prepared_input_bytes` and `available_bytes` are null when
+unavailable. `estimated_retained_growth_bytes` and
+`estimated_peak_additional_bytes` estimate additional use from the reported
+point in the workflow. `forecast_shortage` is null when available space
+is unavailable.
+
+Use the same optional `--store` on `plan` and `templates preview --prepared`
+that you intend to use when preparing or running the study. The estimate
+follows the execution precedence of explicit store, `JUDGMENTLLM_RUN_HOME`,
+then configuration `output_path` (default `run-data` beside the configuration).
+`runs preview` measures the original sealed run store. A config-only preview
+cannot anticipate a later store override or the destination of a separate
+export or backup. Planning and preview do not write to the estimated store.
+
+A forecast shortage emits a `storage_forecast_shortage` diagnostic during a
+supported preparation, plan or preview. It keeps the normal exit code and a
+single stdout JSON envelope. Local status exposes the current fields on
+request. Collection does not repeatedly warn about the forecast.
+Completed managed Batch status estimates the remaining audit publication
+when the catalog has no named audit for the current result cut, even when
+there are zero pending requests.
+Estimates describe the selected volume and workload and are subject to
+actual response shapes, concurrency, reader lifetimes and filesystem
+behavior. Inspect actual managed catalog, WAL and free-space figures with
+`runs storage --store <original-store> --json`.
+
+An observed exhaustion may report `data.storage_failure` with `phase`,
+`location`, `available_bytes`, `required_bytes`,
+`accepted_remote_jobs`, `accepted_remote_jobs_truncated` and `recovery`.
+Unavailable byte counts and unverified job lists are null. Check the same
+saved run after freeing space. The narrow scoring receipt retains its
+existing schema and delivers the storage diagnostic on stderr. Batch status
+can report `data.result_expirations`. The `provider_file_metadata` basis is
+the observed schedule for a verified OpenAI or Gemini result file.
+`documented_anthropic_retention` is a policy-derived estimate of 29 days from
+the accepted job's creation time. Anthropic's job `expires_at` is its
+processing deadline. Each date is advisory and availability still depends
+on retrieving the result. Missing metadata leaves expiration unknown.
+[Anthropic Batch retention](https://platform.claude.com/docs/en/build-with-claude/batch-processing#batch-storage-and-privacy)
+
+A managed Decisions publication failure after sealing its cut includes
+`storage_failure.cut_id` and the affected volume. Repeat publication with
+that `--cut-id` against the original store after making space or choosing a
+new destination. Verified objects already present at the destination can be
+reused.
+
 ## Offline prepared-request preview
 
 ```console
@@ -673,6 +733,31 @@ judgmentllm batch result-cut --run RUN --store STORE --bundle-id BUNDLE_ID --rea
 
 ## Managed bulk-live
 
+### Original V3 generative runs
+
+For a supported Responses, Messages, or Gemini Developer GenerateContent
+route, set `execution.original_only = true` in a V3 live or bulk-live
+configuration with cache off. Select an original local V3 store explicitly.
+Use `runs prepare --config FILE --run RUN --store STORE --json` without
+credentials. Retain `data.generative_run` and the original sources. For
+full capture, inspect a committed `--item-id` or `--pair-uid` with
+`runs preview --run RUN --store STORE --expected-seal SHA256 --json`.
+
+Use `runs start --run RUN --store STORE --preparation-seal SHA256 --json`
+with the configured credential, or `runs resume --expected-seal SHA256`
+with the same run and store. Only untouched original requests are eligible.
+Optionally limit new admissions in the invocation with `--max-new-requests`.
+This stops new scheduling and lets admitted work settle. A lost or uncertain
+submission remains visible for reconciliation. Keep the original directory
+and registry. Copies do not inherit execution authority.
+
+Bulk progress reports the actual in-flight physical send count and running
+peak observed at the SDK boundary. `--progress-jsonl` sends advisory frames
+to a draining standard-error stream. The final invocation reply also
+includes `peak_physical_concurrency`. Credential-free status reports the
+untouched original count. Reopen the same scientific and physical cut using
+`results provenance` and its linked canonical result export.
+
 `judgmentllm run --config FILE` selects `live` or `bulk_live` from the
 configuration. Bulk-live uses the same scoring requests and route-specific
 controls as live. `execution.bulk_limits.requests_per_minute` is an optional
@@ -691,6 +776,12 @@ retain their question and physical companions. A reservation appears only
 when the snapshot includes both the debit and its registered receipt. CSV
 companion cells contain JSON. Reservations are local scheduling evidence,
 separate from reported usage and cost.
+
+For sealed V3 original-only rubric runs, live and bulk-live provenance
+also includes [`assessments.jsonl`](data-contracts.md#original-live-rubric-assessment-schedule).
+Read its full original response-and-trait schedule even when the cut has
+no normalized results. The linked physical companion records the attempts
+as of the same cut.
 
 For sealed V3 comparative runs with an initial transport commitment, the same
 command includes [`occurrences.jsonl`](data-contracts.md#comparative-live-occurrence-crosswalk)
@@ -1171,6 +1262,11 @@ to files, never to control stdout. Standard exit categories/codes apply.
 
 ### Companion evidence exports and run controls
 
+The following companion export commands describe the proposed interface.
+The current installed CLI uses `results export` for scientific rows.
+For verified per-attempt usage on supported saved generative and Batch
+runs, use the [installed R readers](study-handoff/public-r-execution.md).
+
 ```bash
 judgmentllm usage export --run RUN --store /local/store \
   --format csv --view r --na-string NA --json
@@ -1487,7 +1583,7 @@ releases the run lock between passes and uses the existing poll interval floor
 when a provider job remains pending. Use the same command and store after exit 3
 or interruption. The run keeps every original receipt. A missing member,
 unverified result source or uncertain send holds the slot. The command sends
-no replacement jobs automatically. For POSIX progress, add `--progress-jsonl`.
+no replacement jobs automatically. For progress, add `--progress-jsonl`.
 
 Prepare with full capture, native structured outputs, cache off and an explicit
 output-token cap. Defaults are 5,000 physical requests or 32 MiB of exact
@@ -1517,8 +1613,9 @@ to use admitted source sizing. Historical seals keep their original bounds.
 ### Batch collection progress
 
 Add `--progress-jsonl` to `batch collect --json` to receive advisory
-`batch_progress` records on a POSIX stderr pipe. The option works for collect,
-short wait and extended wait. `batch prepare --json --progress-jsonl` uses
+`batch_progress` records on a stderr pipe. The option works for collect,
+short wait and extended wait. Managed collection streams on Linux, macOS
+and Windows. `batch prepare --json --progress-jsonl` uses
 the same channel for [local preparation](#batch-preparation-progress).
 Without the option, stderr keeps its existing format.
 Ordinary diagnostics can appear on the same pipe with their existing
@@ -1526,9 +1623,10 @@ Ordinary diagnostics can appear on the same pipe with their existing
 and the process exit and the envelope remain authoritative.
 
 Each progress frame is one ASCII JSON object and LF, at most 512 bytes total.
-All fields are present. Fields marked nullable use JSON null for unavailable
-values. There are no caller-supplied identifiers, provider counters, arbitrary
-strings, paths, usage or costs in this version. Associate the stream with the
+Fields marked nullable use JSON null for unavailable values. Frames omit
+the optional managed `collection` object until a checked snapshot is
+available. Frames contain fixed keys and enums, with no identifiers, paths,
+usage or costs. Associate the stream with the
 original run through the invocation and its final envelope.
 
 | Field | Version 1 contract |
@@ -1540,6 +1638,7 @@ original run through the invocation and its final envelope.
 | `elapsed_seconds` | Whole monotonic seconds since the service started, bounded to the signed 32-bit integer range. |
 | `wait_seconds` | Requested overall extended wait in seconds, finite and in `(0, 86400]`, or null. |
 | `local` | Null or an object with `prepared_jobs`, `accepted_jobs`, and `missing_members`. Each is a nullable nonnegative signed 32-bit integer. |
+| `collection` | Optional managed snapshot. `phase` is `waiting`, `acquiring`, `processing`, `verifying`, `publishing` or `finished`. `expected`, `saved`, `new` and `failed` are physical-result counts. `saved` is the earlier durable count and `new` is the count durably admitted in this invocation. `jobs`, `accepted` and `ready` count prepared, accepted and observed terminal provider jobs. `source_bytes`, `source_total`, `rate` (results per second) and `eta_seconds` may be null. |
 
 `local` comes from a status summary the service already obtained.
 `prepared_jobs` counts durable shards and `accepted_jobs` counts locally
@@ -1550,8 +1649,10 @@ receipts. A zero missing count can coexist with pending source proof.
 
 `started` precedes collection. Elapsed time, the overall wait deadline and the
 first pass budget share the service-entry timestamp, before any observer runs.
-While the event loop can run, the reporter emits at most one intermediate frame
-per 10 seconds, independently of polls and waits. `pending` gives the first or
+Managed snapshots appear about every three seconds and at phase transitions.
+Counts advance after checked durable commits. The estimated time remaining
+uses the recent local collection rate. Earlier routes emit up to one
+intermediate frame per ten seconds, independently of polls and waits. `pending` gives the first or
 changed local snapshot from an extended pass that left actionable work.
 `heartbeat` means the latest snapshot is unchanged or still unavailable. It
 makes no claim about current provider state.
@@ -1567,8 +1668,7 @@ leave the stream empty or without a terminal frame.
 
 Pipe writes are best effort and can drop frames under backpressure. There is
 no event backlog or flush wait. Capture stderr as a pipe for this feature.
-Windows and direct file or terminal redirection currently use the existing
-diagnostics only. [R consumption](r-interoperability.md#streaming-batch-collection-progress)
+Direct file or terminal redirection uses the existing diagnostics only. [R consumption](r-interoperability.md#streaming-batch-collection-progress)
 
 ### Batch preparation progress
 
@@ -1827,7 +1927,11 @@ describes the envelopes, account binding, and recovery behavior.
 
 ### OpenAI Responses comparative admission
 
-Use the original #39 V3 comparative setup with independent forced choices,
+For new managed study runs, use the configured OpenAI key and ordinary
+`batch submit` or eligible wave advancement. The archived commands below
+apply to historical sealed V13 qualification. [Public execution routes](public-execution.md#execution-gates-by-route)
+
+The V13 fixture uses the original #39 V3 comparative setup with independent forced choices,
 cache OFF and strict native output on exact `gpt-6-luna` or `gpt-6.1-terra`
 Responses. Prepare and inspect one shard offline. Set an explicit
 `generation.max_output_tokens` and leave sampling omitted. Omit reasoning for
@@ -1866,6 +1970,7 @@ a second upload or create. [Approval and retention contract](native-batch.md#ope
 
 ### OpenAI Responses comparative collection
 
+These keyring controls apply to historical sealed V13 originals.
 For an already admitted original `gpt-6-luna` or `gpt-6.1-terra` V13 native
 comparative job, use the existing installed keyring runner in the approved
 Linux desktop session. Supply the original run ID, private store and manifest

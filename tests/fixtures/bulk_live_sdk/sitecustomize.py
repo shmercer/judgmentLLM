@@ -1,6 +1,7 @@
 """Record only synthetic scoring request bodies after the real SDK transport guard."""
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,8 @@ def respond(request: httpx2.Request) -> httpx2.Response:
             + "\n"
         )
     assert request.method == "POST"
+    if os.environ.get("JUDGMENTLLM_SDK_FIXTURE_CRASH_AFTER_FORWARD") == "1":
+        os._exit(97)
     spec = load_run_spec(Path("run.json"))
     assert isinstance(spec, RunSpecV3)
     if spec.task_kind == "pairwise":

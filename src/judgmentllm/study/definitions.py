@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import stat
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
 from judgmentllm.config import RunSpecV3
+from judgmentllm.google_sdk import GOOGLE_SDK_RUNTIME
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 
 STUDY_VERSION = "original-writing-v3-native-1"
@@ -62,8 +64,19 @@ SCENARIOS = {
 TRAIT9 = "rephrasing_of_the_thesis_statement"
 HOLISTIC = "overall_writing_quality"
 SuiteName = Literal[
-    "native_pilot", "tier_feasibility", "reasoning_comparison", "temperature_acceptance"
+    "native_pilot",
+    "tier_feasibility",
+    "reasoning_comparison",
+    "temperature_acceptance",
+    "package_g_native_admission",
 ]
+PACKAGE_G_NATIVE_ADMISSION = "package_g_native_admission"
+PACKAGE_G_MODELS = (
+    ("openai", "gpt-6-luna", "default"),
+    ("anthropic", "claude-haiku-5-5", "standard_only"),
+    ("gemini", "gemini-3.5-flash-lite", "standard"),
+)
+PACKAGE_G_LIMITS = (6, Decimal("0.10"), 900)
 ORIGINAL_SUITES = ("native_pilot", "tier_feasibility")
 CONTRASTS = {
     "gpt-6-luna": "none",
@@ -76,12 +89,22 @@ CONTRASTS = {
 EXTENSION_CAPS = {"grouped_scores": 8192, "cj": 4096}
 CAMPAIGN_LIMITS = (66, 10, 39600)
 EXTENDED_CAMPAIGN_LIMITS = (98, 16, 68400)
-SUITES: dict[str, tuple[int, int, int]] = {
+SUITES: dict[str, tuple[int, int | Decimal, int]] = {
     "native_pilot": (42, 5, 8 * 3600),
     "tier_feasibility": (24, 5, 3 * 3600),
     "reasoning_comparison": (24, 5, 5 * 3600),
     "temperature_acceptance": (8, 1, 3 * 3600),
+    PACKAGE_G_NATIVE_ADMISSION: PACKAGE_G_LIMITS,
 }
+
+
+def study_route(
+    provider: str, *, package_g: bool = False
+) -> tuple[str, str, str, str, str]:
+    endpoint, mechanism, sdk, version, api = ROUTES[provider]
+    if package_g and provider == "gemini":
+        version = GOOGLE_SDK_RUNTIME
+    return endpoint, mechanism, sdk, version, api
 
 
 def source_manifest(package: Path) -> dict[str, Any]:

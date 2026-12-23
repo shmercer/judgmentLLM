@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import tempfile
 from collections.abc import Iterator
+from itertools import zip_longest
 from pathlib import Path
 from typing import Literal
 
@@ -36,12 +37,18 @@ from judgmentllm.persistence.models import (
     SubmissionState,
 )
 from judgmentllm.persistence.repository import ReadOnlyRepository, Repository
+from judgmentllm.persistence.transport_receipts import read_transport_commitment
 from judgmentllm.planning import stable_id
-from judgmentllm.preparation import _load_manifest, preflight_run_write  # pyright: ignore[reportPrivateUsage]
+from judgmentllm.preparation import (
+    _load_manifest,  # pyright: ignore[reportPrivateUsage]
+    _verify_metadata,  # pyright: ignore[reportPrivateUsage]
+    preflight_run_write,
+)
 from judgmentllm.preparation.live_crosswalk import (
     GenerativeTransportManifest,
     iter_live_occurrences,
 )
+from judgmentllm.preparation.native import InitialTransportDigest
 
 
 class BulkMemberLink(ExecutionModel):
@@ -73,6 +80,29 @@ class OccurrenceCompanion(ExecutionModel):
     rows: int = Field(ge=0)
 
 
+class RubricAssessmentLink(ExecutionModel):
+    item_id: ID
+    trait_id: ID
+    task_id: ID
+    request_uid: ID
+
+
+class RubricAssessmentCompanion(ExecutionModel):
+    name: Literal["assessments.jsonl"] = "assessments.jsonl"
+    artifact: ArtifactIdentity
+    rows: int = Field(ge=0)
+
+
+BulkCompanions = (
+    tuple[CompanionFileV1, CompanionFileV1]
+    | tuple[
+        CompanionFileV1,
+        CompanionFileV1,
+        OccurrenceCompanion | RubricAssessmentCompanion,
+    ]
+)
+
+
 class BulkProvenanceManifest(ExecutionModel):
     kind: Literal["generative_bulk_live", "generative_live"] = "generative_bulk_live"
     run_id: ID
@@ -83,10 +113,7 @@ class BulkProvenanceManifest(ExecutionModel):
     usage_high_water_mark: int = Field(ge=0)
     normalized_result_schema: Literal[1] = 1
     csv_encoding: Literal["json_cells_v1"] = "json_cells_v1"
-    files: (
-        tuple[CompanionFileV1, CompanionFileV1]
-        | tuple[CompanionFileV1, CompanionFileV1, OccurrenceCompanion]
-    )
+    files: BulkCompanions
 
 
 class BulkProvenanceReport(ExecutionModel):
@@ -178,6 +205,74 @@ def _chunks(path: Path) -> Iterator[bytes]:
             yield chunk
 
 
+def _rubric_assessments(
+    repository: Repository, manifest: GenerativeTransportManifest, store: ArtifactStore
+) -> Iterator[RubricAssessmentLink]:
+    """Bind every planned rubric slot to the immutable original transport index."""
+    run_id = manifest.run_id
+    _verify_metadata(repository, manifest)
+    digest = InitialTransportDigest()
+    ordinal = 0
+    groups = (
+        (record.record_id, group)
+        for record in repository.iter_input_records(run_id, "response")
+        for group in manifest.trait_groups
+    )
+    for planned, request in zip_longest(groups, repository.iter_requests(run_id)):
+        if planned is None or request is None:
+            raise IntegrityError("Rubric assessment count differs from its preparation")
+        item_id, group = planned
+        members = tuple(stable_id("task", "rubric", item_id, trait) for trait in group)
+        request_uid = request.request_uid
+        attempt_id = stable_id("attempt", run_id, request_uid, 1)
+        attempt = repository.get_attempt(run_id, attempt_id)
+        receipt = read_transport_commitment(store, attempt_id)
+        if (
+            request.scheduling_ordinal != digest.count
+            or repository.request_task_ids(run_id, request_uid) != members
+            or repository.attempt_task_ids(run_id, attempt_id) != members
+            or attempt.request_uid != request_uid
+            or attempt.attempt_number != 1
+            or attempt.authorization_id is not None
+            or attempt.membership_sha256
+            != semantic_digest("attempt-membership", list(members))
+            or receipt is None
+            or receipt.parent_commitment_sha256 is not None
+        ):
+            raise IntegrityError(
+                "Rubric assessment differs from its prepared membership"
+            )
+        receipt_sha = bytes_digest(canonical_bytes(receipt))
+        repository.get_artifact(run_id, receipt_sha)
+        digest.add(request.scheduling_ordinal, request, attempt, receipt_sha)
+        for task_id, trait_id in zip(members, group, strict=True):
+            task = repository.get_task(run_id, task_id)
+            if (task.item_id, task.trait_id, task.scheduling_ordinal) != (
+                item_id,
+                trait_id,
+                ordinal,
+            ):
+                raise IntegrityError(
+                    "Rubric task identity differs from its preparation"
+                )
+            ordinal += 1
+            yield RubricAssessmentLink(
+                item_id=item_id,
+                trait_id=trait_id,
+                task_id=task_id,
+                request_uid=request_uid,
+            )
+    if (
+        digest.count != manifest.initial_transport_count
+        or digest.hexdigest() != manifest.initial_transport_sha256
+        or repository.connection.execute(
+            "SELECT count(*) FROM tasks WHERE run_id=?", (run_id,)
+        ).fetchone()[0]
+        != ordinal
+    ):
+        raise IntegrityError("Rubric assessment transport index differs from the seal")
+
+
 def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
     with ReadOnlyRepository(root) as inspection:
         preflight_run_write(inspection, run_id)
@@ -190,10 +285,20 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
             and manifest.task_kind == "pairwise"
             else None
         )
+        rubric_manifest = (
+            manifest
+            if isinstance(manifest, GenerativeTransportManifest)
+            and manifest.task_kind == "rubric"
+            and getattr(manifest.execution, "original_only", False)
+            else None
+        )
         if not bulk and (
-            manifest.execution.mode != "live" or occurrence_manifest is None
+            manifest.execution.mode != "live"
+            or not isinstance(manifest, GenerativeTransportManifest)
         ):
-            raise ValueError("generative provenance requires a sealed bulk-live run")
+            raise ValueError(
+                "generative provenance requires a sealed live or bulk-live run"
+            )
         kind = "generative_bulk_live" if bulk else "generative_live"
         directory = "bulk-provenance" if bulk else "live-provenance"
         domain = (
@@ -205,6 +310,9 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
         if occurrence_manifest is not None:
             domain = f"{domain}-occurrences-v1"
             names += ("occurrences.jsonl",)
+        elif rubric_manifest is not None:
+            domain = f"{domain}-assessments-v1"
+            names += ("assessments.jsonl",)
         manifest_sha = repository.get_manifest(run_id).artifact.sha256
         store = ArtifactStore(repository.run_directory(run_id), create=False)
         connection = repository.connection
@@ -305,7 +413,7 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
                             for value in row.model_dump(mode="json").values()
                         )
                         count += 1
-                files = (
+                files: BulkCompanions = (
                     CompanionFileV1(
                         name="physical.jsonl",
                         artifact=store.put_stream(
@@ -335,6 +443,24 @@ def export_bulk_provenance(run_id: str, *, root: Path) -> BulkProvenanceReport:
                                 _chunks(occurrence_path), "application/x-ndjson"
                             ),
                             rows=occurrence_count,
+                        ),
+                    )
+                elif rubric_manifest is not None:
+                    assessment_path = Path(work) / "assessments.jsonl"
+                    assessment_count = 0
+                    with assessment_path.open("wb") as lines:
+                        for assessment in _rubric_assessments(
+                            repository, rubric_manifest, store
+                        ):
+                            lines.write(canonical_bytes(assessment) + b"\n")
+                            assessment_count += 1
+                    files = (
+                        *files,
+                        RubricAssessmentCompanion(
+                            artifact=store.put_stream(
+                                _chunks(assessment_path), "application/x-ndjson"
+                            ),
+                            rows=assessment_count,
                         ),
                     )
         finally:

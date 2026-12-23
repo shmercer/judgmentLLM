@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import os
 import runpy
 import sys
@@ -76,12 +79,253 @@ def decisions(root: Path, *, interrupt: bool) -> None:
         app()
 
 
+def generative(root: Path) -> None:
+    """Observe physical SDK sends on the verified backend using synthetic replies."""
+    import httpx2
+
+    assert Path.cwd() == root
+    log = root / "generative-wire.jsonl"
+    active = 0
+    checkpoint = (root / "concurrent-checkpoint").exists()
+    overlapping_requests = asyncio.Event()
+
+    def record(event: str, digest: str) -> None:
+        with log.open("a", encoding="ascii") as stream:
+            print(
+                json.dumps(dict(event=event, sha256=digest, active=active)), file=stream
+            )
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal active
+        assert request.method == "POST"
+        key = "synthetic-managed-r-generative"
+        assert (
+            request.headers.get("authorization") == f"Bearer {key}"
+            or request.headers.get("x-api-key") == key
+            or request.headers.get("x-goog-api-key") == key
+        )
+        wire = json.loads(request.content)
+        path = request.url.path
+        if path == "/v1/responses":
+            schema = wire["text"]["format"]["schema"]
+        elif path == "/v1/messages":
+            schema = wire["output_config"]["format"]["schema"]
+        else:
+            assert path.endswith(":generateContent")
+            schema = wire["generationConfig"]["responseJsonSchema"]
+        properties = schema["properties"]
+        prior = (
+            log.read_text(encoding="ascii").count('"event": "send"')
+            if log.exists()
+            else 0
+        )
+        if "winner_id" in properties:
+            assert properties["winner_id"]["enum"] == ["essay_01", "essay_02"]
+            result = {"winner_id": "essay_02" if prior == 2 else "essay_01"}
+        else:
+            branches = properties["scores"]["items"]["anyOf"]
+            assert len(branches) == 2
+            result = {
+                "scores": [
+                    {
+                        "trait_id": group["properties"]["trait_id"]["enum"][0],
+                        "category_label": "middle",
+                    }
+                    for group in branches
+                ]
+            }
+        digest = hashlib.sha256(request.content).hexdigest()
+        active += 1
+        record("send", digest)
+        if (root / "lose-response").exists():
+            record("lost", digest)
+            os._exit(77)
+        try:
+            if checkpoint:
+                if active == 2:
+                    overlapping_requests.set()
+                await asyncio.wait_for(overlapping_requests.wait(), timeout=10)
+            content = json.dumps(result)
+            envelope: dict[str, object]
+            if path == "/v1/responses":
+                envelope = {
+                    "id": "resp-synthetic",
+                    "object": "response",
+                    "created_at": 1,
+                    "model": "gpt-6-luna",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "msg-synthetic",
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": content,
+                                    "annotations": [],
+                                }
+                            ],
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 20,
+                        "output_tokens": 10,
+                        "total_tokens": 30,
+                        "input_tokens_details": {"cached_tokens": 0},
+                        "output_tokens_details": {"reasoning_tokens": 1},
+                    },
+                }
+            elif path == "/v1/messages":
+                envelope = {
+                    "id": "msg-synthetic",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-5-5",
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "content": [{"type": "text", "text": content}],
+                    "usage": {"input_tokens": 20, "output_tokens": 10},
+                }
+            else:
+                envelope = {
+                    "responseId": "synthetic-result",
+                    "modelVersion": "gemini-3.5-flash-lite",
+                    "candidates": [
+                        {
+                            "content": {"role": "model", "parts": [{"text": content}]},
+                            "finishReason": "STOP",
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": 20,
+                        "candidatesTokenCount": 10,
+                        "totalTokenCount": 30,
+                    },
+                }
+            return httpx2.Response(200, json=envelope, request=request)
+        finally:
+            active -= 1
+            record("end", digest)
+
+    def synthetic_transport(**_: object) -> httpx2.MockTransport:
+        return httpx2.MockTransport(respond)
+
+    with patch.object(httpx2, "AsyncHTTPTransport", synthetic_transport):
+        app()
+
+
+def batch_scheduling(source: Path, root: Path) -> None:
+    """Supply only the synthetic HTTP boundary for ordinary Batch scheduling."""
+    import httpx2
+
+    provider = (root / "scheduled-provider").read_text(encoding="ascii").strip()
+    fixture = runpy.run_path(str(source / "scripts" / f"{provider}_batch_fixture.py"))
+    peak_file = root / "peak-local-dispatches.txt"
+    peak = int(peak_file.read_text(encoding="ascii")) if peak_file.exists() else 0
+    active = 0
+    handle = httpx2.MockTransport.handle_async_request
+
+    async def observed(
+        transport: httpx2.MockTransport, request: httpx2.Request
+    ) -> httpx2.Response:
+        nonlocal active, peak
+        interrupt = root / "interrupt-collection"
+        if (
+            interrupt.is_file()
+            and request.method == "GET"
+            and (
+                request.url.path.endswith(("/content", "/results"))
+                or request.url.params.get("alt") == "media"
+            )
+        ):
+            interrupt.rename(root / "interrupted-collection")
+            os._exit(77)
+        active += 1
+        try:
+            if active > peak:
+                peak = active
+                peak_file.write_text(f"{peak}\n", encoding="ascii")
+            return await handle(transport, request)
+        finally:
+            active -= 1
+
+    observe = patch.object(httpx2.MockTransport, "handle_async_request", observed)
+    if provider == "gemini":
+        service = fixture["Service"](root)
+        with (
+            observe,
+            fixture["installed"](service, developer_wire=True, configured=True),
+        ):
+            app()
+        return
+
+    service = fixture["Service"](root / "service.sqlite")
+    if provider == "openai":
+
+        def openai_response(request: httpx2.Request) -> httpx2.Response:
+            assert request.headers.get_list("authorization") == [
+                "Bearer synthetic-batch-key"
+            ]
+            if request.method == "POST" and request.url.path == "/v1/batches":
+                uploaded = json.loads(request.content)["input_file_id"]
+                output = service.get("scheduling_output")
+                with service.connect() as db:
+                    members = list(service.input_members(db, uploaded))
+                    assert (
+                        1
+                        <= len(members)
+                        <= (5000 if (root / "study-scale").exists() else 1)
+                    )
+                    db.executemany(
+                        "INSERT INTO outputs VALUES (?,?)",
+                        [(key, output) for key in members],
+                    )
+            response = service.request(request)
+            if request.url.path.startswith("/v1/batches") and response.is_success:
+                response.read()
+                body = response.json()
+                if body.get("status") == "in_progress":
+                    body.update(output_file_id=None, error_file_id=None)
+                    return httpx2.Response(200, json=body, headers=response.headers)
+            return response
+
+        response_handler = openai_response
+    else:
+
+        async def anthropic_response(request: httpx2.Request) -> httpx2.Response:
+            assert request.headers.get_list("authorization") == [
+                "Bearer synthetic-anthropic-original"
+            ]
+            return await service.request(request)
+
+        response_handler = anthropic_response
+
+    def synthetic_transport(**_: object) -> httpx2.MockTransport:
+        return httpx2.MockTransport(response_handler)
+
+    with (
+        observe,
+        patch.object(httpx2, "AsyncHTTPTransport", synthetic_transport),
+    ):
+        app()
+
+
 def main() -> None:
     console, source, root, mode, *args = sys.argv[1:]
     sys.argv = [console, *args]
     scratch = Path(root)
     if mode in {"interrupt", "observe"} and args[:2] == ["runs", "start"]:
         decisions(scratch, interrupt=mode == "interrupt")
+    elif mode == "generative" and args[:2] == ["runs", "start"]:
+        generative(scratch)
+    elif (
+        mode == "batch-scheduling"
+        and args[:1] == ["batch"]
+        and args[1:2] in (["submit"], ["collect"], ["resume"])
+    ):
+        batch_scheduling(Path(source), scratch)
     elif (
         mode == "batch"
         and args[:1] == ["batch"]

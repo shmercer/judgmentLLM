@@ -24,8 +24,11 @@ Implemented generative routes require V3 and accept `live` and `bulk_live`: Open
 Decisions are offline. V3 private synthetic transports are fixture infrastructure.
 The eight implemented production routes support managed bulk-live with optional
 per-run request caps. All reject production token caps before credentials.
-OpenAI generative native Batch is implemented with offline SDK/recovery/R fixtures;
-other eligible batch endpoints remain M5 targets. Batch qualification is separate from live.
+Managed cache-off native Batch supports admitted OpenAI Responses, Anthropic
+Messages and Gemini Developer study configurations through the installed
+public R packages and CLI. Earlier sealed paths retain their original scope.
+Actual-provider Batch qualification is separate from generative live qualification.
+[Public execution routes](public-execution.md#execution-gates-by-route)
 
 New generative preparations use [presentation revision 2](renderer-revision-2.md).
 Retained original-contract live acceptance does not supply its required
@@ -51,10 +54,10 @@ and the intended all-provider qualification requirement.
 | Adapter | Live | Native provider batch | Managed bulk-live | Rubric | Pairwise | Notes |
 |---|---|---|---|---|---|---|
 | OpenAI Chat Completions | implemented; reviewed live scope accepted | implemented; offline evidence | implemented with RPM | generative | generative | Phase 5A, SDK 3.42.1; exact-model capability unknown until qualified |
-| OpenAI Responses | implemented; reviewed live scope accepted | implemented; offline evidence | implemented with RPM | generative | generative | Phase 5A, SDK 3.42.1; exact-model capability unknown until qualified. [Explicit-cache evidence](prompt-caching.md#scoped-transport-report-and-offline-verification) remains separate; production explicit caching is denied. |
+| OpenAI Responses | implemented; reviewed live scope accepted | ordinary managed cache-off on admitted study configurations; earlier sealed V13 scope retained | implemented with RPM | generative | generative | Phase 5A, SDK 3.42.1; exact-model capability unknown until qualified. [Explicit-cache evidence](prompt-caching.md#scoped-transport-report-and-offline-verification) remains separate; production explicit caching is denied. |
 | OpenAI Decisions | implemented, offline fixtures and bounded `gpt-6-luna` smoke | unsupported | implemented with RPM | typed score, 2–10 levels | forced choice | `/v1/decisions`, 1–400 ordered named questions. Cache OFF uses explicit mode without breakpoints. |
-| Anthropic Messages | implemented; live acceptance pending | target | implemented with RPM | generative | generative | Phase 5B; SDK 2.3.0 / API 2026-10-21; text JSON and controlled native output_config.format |
-| Gemini Developer | implemented, historical four-case live scope accepted | V15 offline preparation. V16 installed one-shard Linux GNOME Keyring approval and sealed controls tested offline. Live qualification pending. | implemented with RPM | generative | generative | The [historical single-call scope](gemini-live-qualification-acceptance.md) used 2.34.0/v1beta. |
+| Anthropic Messages | implemented; see exact-scope admission | ordinary managed cache-off on admitted study configurations; intended-size timing qualification tracked separately | implemented with RPM | generative | generative | Phase 5B; SDK 2.3.0 / API 2026-10-21; text JSON and controlled native output_config.format |
+| Gemini Developer | implemented, historical four-case live scope accepted | ordinary managed cache-off on admitted study configurations; V15 offline and V16 keyring scopes are historical; selected-member retry separately gated | implemented with RPM | generative | generative | The [historical single-call scope](gemini-live-qualification-acceptance.md) used 2.34.0/v1beta. |
 | Gemini Decisions (Developer only) | implemented, offline fixtures and live grid at 2, 3, 4, 5 and 10 levels plus both Choice orientations | unsupported | implemented with RPM | typed score, 2–255 levels | forced choice, two presented options | [Developer v1beta](gemini-decisions.md), `gemini-decision-1`, 1–1,000 named keys, 256 KiB local body cap and unverified token fit. |
 | Vertex AI Gemini | implemented, historical exact-route live scope accepted | M5 target (Google Cloud setup required) | implemented with RPM | generative | generative | Offline parity with Google SDK 3.5.0. The [historical ADC/API-key live scopes](vertex-live-qualification-acceptance.md) used 2.34.0/v1beta1. |
 | Together AI | lower-priority live target | target, subject to current API qualification | M5/deferred live target | generative | generative | Use official Together Python SDK v3 (`together>=3,<4`); endpoint/model feature coverage must be tested |

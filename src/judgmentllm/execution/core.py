@@ -82,6 +82,9 @@ class ExecutionReport(ExecutionModel):
     worker_count: int = Field(ge=1)
     request_queue_high_water: int = Field(ge=0)
     result_queue_high_water: int = Field(ge=0)
+    peak_physical_concurrency: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
 
 async def execute_run(
@@ -98,6 +101,7 @@ async def execute_run(
     expected_manifest_sha256: str | None = None,
     resumable_interrupt: bool = False,
     selected_retry_ids: frozenset[str] | None = None,
+    max_new_requests: int | None = None,
 ) -> ExecutionReport:
     """Execute/recover prepared work and durable eligible retry operations.
 
@@ -352,13 +356,27 @@ async def execute_run(
 
     try:
         session = await call(initialize)
+        assert session.prepared is not None
+        original_only = session.prepared.manifest.original_live_store_sha256 is not None
+        if max_new_requests is not None and (
+            not original_only
+            or type(max_new_requests) is not int
+            or max_new_requests < 1
+        ):
+            raise ValueError(
+                "a positive new-request limit requires original-only live execution"
+            )
+        resumable_interrupt = resumable_interrupt or original_only
         if session.bulk_live:
             bulk = BulkDispatch(
                 session.token,
                 session.spec.execution.bulk_limits,
                 prior_debits=session.prior_debits,
+                transport_progress=bulk_progress.transport_activity
+                if original_only and bulk_progress is not None
+                else None,
             )
-        if bulk_progress is not None and session.prepared is not None:
+        if bulk_progress is not None:
             manifest = session.prepared.manifest
             if isinstance(manifest, ExecutableRunManifestV8):
                 bulk_progress.bulk_started(
@@ -366,15 +384,56 @@ async def execute_run(
                     manifest.initial_transport_count,
                     prior_debits=session.prior_debits,
                 )
+            elif original_only:
+                count = next(
+                    source.record_count
+                    for source in manifest.sources
+                    if source.role
+                    == ("pair" if manifest.task_kind == "pairwise" else "response")
+                )
+                bulk_progress.bulk_started(
+                    count
+                    if manifest.task_kind == "pairwise"
+                    else count * len(manifest.traits),
+                    count
+                    if manifest.task_kind == "pairwise"
+                    else count * len(manifest.trait_groups),
+                    prior_debits=session.prior_debits,
+                )
 
-        def process_with_progress(work: _Work, response: ProviderResponse) -> None:
+        admitted_requests = 0
+        stop_new_requests = False
+
+        def admit(work: _Work) -> bool | BulkPermit | None:
+            # Called on the serialized I/O thread before the durable send intent.
+            nonlocal admitted_requests
+            if not original_only:
+                return session.boundary(work, bulk)
+            within_limit = (
+                max_new_requests is None or admitted_requests < max_new_requests
+            )
+            admitted = session.boundary(
+                work, bulk, admit_original=within_limit and not stop_new_requests
+            )
+            if admitted:
+                admitted_requests += 1
+            return admitted
+
+        def process_result(work: _Work, response: ProviderResponse) -> None:
+            nonlocal stop_new_requests
             results = session.process(work, response)
+            if original_only and any(result.status != "complete" for result in results):
+                stop_new_requests = True
             if bulk_progress is not None and results:
                 bulk_progress.after_bulk_result(
                     sum(r.status == "complete" for r in results)
                 )
 
-        process = session.process if bulk_progress is None else process_with_progress
+        process = (
+            process_result
+            if original_only or bulk_progress is not None
+            else session.process
+        )
         session.retry_policy = retry_policy
         count = session.concurrency
         pending: asyncio.Queue[_Work | None] = asyncio.Queue(maxsize=2 * count)
@@ -395,9 +454,13 @@ async def execute_run(
             nonlocal result_high
             tier = response.evidence.service_tier if response.evidence else None
             # Persist and interpret this observation before admitting more work.
-            if session.tier_review_required or (
-                tier is not None
-                and (tier.requires_tier_review or tier.outcome == "unexpected")
+            if (
+                original_only
+                or session.tier_review_required
+                or (
+                    tier is not None
+                    and (tier.requires_tier_review or tier.outcome == "unexpected")
+                )
             ):
                 await call(process, work, response)
             else:
@@ -405,6 +468,7 @@ async def execute_run(
                 result_high = max(result_high, responses.qsize())
 
         async def worker() -> None:
+            nonlocal stop_new_requests
             while (work := await pending.get()) is not None:
                 retained = (
                     _CancellationWork(work)
@@ -418,16 +482,19 @@ async def execute_run(
                 permit = None
                 try:
                     if bulk is None:
-                        admitted = await call(session.boundary, work)
+                        admitted = await call(admit, work)
                     else:
                         while True:
                             changed = bulk.changed
                             try:
-                                admitted = await call(session.boundary, work, bulk)
+                                admitted = await call(admit, work)
                             except BulkQuotaDeferred as deferred:
                                 await bulk.wait(deferred.wait, changed)
                             else:
                                 break
+                    if admitted is None:
+                        cancellation_work.pop(work.submission_id, None)
+                        continue
                     if retained is not None:
                         retained.forward_not_started = False
                     if admitted:
@@ -535,6 +602,7 @@ async def execute_run(
                         execution_task.cancel()
                     raise
                 except TransportNotSubmitted as exc:
+                    stop_new_requests |= original_only
                     write = queue_rejection(
                         session,
                         work,
@@ -551,11 +619,13 @@ async def execute_run(
                         await write
                     cancellation_work.pop(work.submission_id, None)
                 except SubmissionUncertain as exc:
+                    stop_new_requests |= original_only
                     await call(
                         session.uncertain, work, invoked=exc.invoked, usage=exc.usage
                     )
                     cancellation_work.pop(work.submission_id, None)
                 except (RetrievalUnavailable, TimeoutError):
+                    stop_new_requests |= original_only
                     await call(session.uncertain, work)
                     cancellation_work.pop(work.submission_id, None)
                 except asyncio.CancelledError:
@@ -602,6 +672,7 @@ async def execute_run(
             worker_count=count,
             request_queue_high_water=request_high,
             result_queue_high_water=result_high,
+            peak_physical_concurrency=bulk.peak_in_flight if bulk is not None else None,
         )
     except asyncio.CancelledError:
         await settle_bulk()
@@ -653,6 +724,7 @@ async def recover_run(
     bulk_progress: LiveProgressReporter | None = None,
     expected_manifest_sha256: str | None = None,
     resumable_interrupt: bool = False,
+    max_new_requests: int | None = None,
 ) -> ExecutionReport:
     """Reconcile original work and authorized retries; never resubmit uncertainty."""
     return await execute_run(
@@ -667,4 +739,5 @@ async def recover_run(
         bulk_progress=bulk_progress,
         expected_manifest_sha256=expected_manifest_sha256,
         resumable_interrupt=resumable_interrupt,
+        max_new_requests=max_new_requests,
     )

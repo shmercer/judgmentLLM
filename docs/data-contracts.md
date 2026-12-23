@@ -191,8 +191,10 @@ output, including paths delimited by Markdown backticks or typographic quotes
 and colon-delimited Windows drive and backslash UNC paths. It checks decoded
 JSON values and keys. It does not resolve credentials
 or establish that arbitrary source text is free of secrets. The view omits
-local paths, HTTP headers, runtime credentials and remote or SDK-generated
-envelopes. The Batch previews expose the body and the row commitment.
+source and artifact paths, HTTP headers, runtime credentials and remote or
+SDK-generated envelopes. For exact previews, `storage_estimate.location`
+separately names the intended local run store. The Batch previews expose the
+body and the row commitment.
 Native schema projection and matching wire commitments establish
 offline compilation only. Provider acceptance, usage and output observations
 are outside this evidence. The view inspects initial preparation. Reopening
@@ -374,6 +376,26 @@ result against the plan only when the plan requested it. Keep each
 physical member's usage once, including for grouped scores. A reported
 zero is a known value and a null counter has no reported value at that cut.
 An unresolved member supplies no retry eligibility evidence.
+
+## Original live rubric assessment schedule
+
+For a sealed V3 original-only rubric run in ordinary or managed bulk-live,
+`results provenance` adds `assessments.jsonl`. Each `schema_version: 1` row links `item_id`,
+`trait_id`, `task_id` and `request_uid` in original preparation order. The
+backend verifies the source index, each original request and membership,
+and the initial transport digest. The file includes planned work with no
+result. Use the `artifact` digest, byte length and `rows` count in the
+provenance manifest to verify the file. Its distinct bundle identity keeps
+previously published two-file bundles intact.
+
+Join this schedule to the ordered `physical.jsonl` members using
+`request_uid` and `task_id` within the same bundle. Keep `attempt_id` for
+the join to canonical results selected at the manifest's result high-water
+mark. Verify both response and trait identity against the plan and compare
+the member's `result_sha256` with the normalized-result digest. A missing
+result link represents an assessment with no recorded result at that cut.
+Unsuccessful result records remain available. Physical-attempt usage and
+submission evidence stay separate from the scientific assessment rows.
 
 ## Comparative live occurrence crosswalk
 

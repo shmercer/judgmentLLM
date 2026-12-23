@@ -121,6 +121,21 @@ Read the companion CSV columns as characters and decode each cell with
 `jsonlite::fromJSON`. Reservations identify local debits. Usage belongs to
 the physical attempt even when several assessment rows share it.
 
+For ordinary generative rubric live with a sealed initial transport index,
+`results provenance` publishes a `generative_live` bundle with the same
+physical JSONL and CSV companions. Each attempt links to its trait results
+and carries one usage value, with null for unavailable usage. Ordinary live
+has no bulk reservation. Use the bundle's result high-water mark when
+exporting its linked scientific results.
+
+For original-only V3 rubric live or bulk-live, a verified provenance cut
+also includes `assessments.jsonl`. Join its original response and trait
+slots to physical attempts, including those with no result. The public
+rubricLLM reader verifies both links and exposes the plan as assessments
+and coverage. The reader can return the complete result data frame or
+deliver verified chunks in canonical export order. Physical usage is
+still counted once per attempt. [Assessment schedule fields](data-contracts.md#original-live-rubric-assessment-schedule)
+
 For V3 comparative runs with an occurrence-enabled provenance bundle, read
 the verified `occurrences.jsonl` and `physical.jsonl` paths from that manifest.
 `jsonlite::fromJSON(line, simplifyVector = FALSE)` retains the opaque IDs as
@@ -1096,8 +1111,8 @@ removed. It checks the file-backed contract, not large-run preparation speed.
 
 ### Streaming Batch collection progress
 
-A client launching `batch collect --json --progress-jsonl` on POSIX can
-drain its stderr pipe while the process runs and consume the single stdout
+A client launching managed `batch collect --json --progress-jsonl` on Linux,
+macOS or Windows can drain its stderr pipe while the process runs and consume the single stdout
 envelope separately. Recognize `schema_version == 1` and
 `event == "batch_progress"`, then check the exact field names, allowed enum
 values and numeric bounds in the [CLI contract](cli-spec.md#batch-collection-progress)
@@ -1134,9 +1149,9 @@ stdout envelope and exit status for the outcome and the existing bound recovery
 procedure if the envelope is lost. When the capability is absent, use the same
 start invocation with `--json` alone.
 
-Stderr must be a POSIX pipe for these advisory frames. A launcher can expose
-a socket pair as captured stderr. If it does, route stderr through a POSIX
-pipe and keep stdout and the command's exit status separate.
+Use a stderr pipe for advisory frames. Some POSIX launchers expose a socket
+pair as captured stderr. In that case, supply a pipe and keep stdout and the
+command's exit status separate.
 
 Read bounded chunks and keep at most 511 bytes of a candidate line before
 its LF. Discard overlong lines through their delimiter, and ignore malformed,

@@ -368,7 +368,6 @@ def test_pinned_reader_blocks_new_work_but_preserves_reserved_evidence(
     capacity = {
         "evidence_bytes": 128 * 1024,
         "admission_limit": 512 * 1024,
-        "free_space_floor": 0,
     }
     send_and_exit = r"""
 import json
@@ -465,6 +464,7 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
                         owner_token=recovery.owner.token,
                         capacity_charge=32 * 1024,
                     )
+                repository.checkpoint_batch_collection()
         content = ManagedContent(store)
         response = b"accepted synthetic response" * 800
         digest = hashlib.sha256(response).hexdigest()
@@ -514,6 +514,231 @@ with ManagedCatalog(sys.argv[1]).snapshot() as snapshot:
         )
 
 
+def test_grouped_reserved_members_preserve_only_the_checked_prefix(
+    managed_parent: Path,
+) -> None:
+    from test_evidence_persistence import seed_physical_attempt
+
+    from judgmentllm.persistence.authority import ReservedEvidence
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import authority_repository
+
+    catalog = ManagedCatalog(managed_parent / "active")
+    catalog.bootstrap()
+    with authority_repository(catalog) as repository, repository.transaction():
+        _, _, prepared = seed_physical_attempt(repository, "mock", "judgments")
+
+    def evidence(name: str) -> ReservedEvidence:
+        return ReservedEvidence(
+            "r", "s", hashlib.sha256(name.encode()).hexdigest(), 4096
+        )
+
+    with managed_executor(catalog, "r") as executor:
+        permit = executor.commit_scoring_intent(
+            prepared,
+            evidence_bytes=128 * 1024,
+            admission_limit=512 * 1024,
+        )
+        permit.consume("s")
+        with executor.repository() as repository:
+
+            def stage(name: str) -> None:
+                repository.connection.execute(
+                    "INSERT INTO authority_content_stages(stage_id) VALUES (?)", (name,)
+                )
+
+            def conflict() -> None:
+                stage("second")
+                raise IntegrityError("synthetic member conflict")
+
+            def unexpected() -> None:
+                pytest.fail("A rejected member must stop admission of later rows.")
+
+            count, failure = repository.record_reserved_batch_members(
+                [
+                    (evidence("first"), lambda: stage("first")),
+                    (evidence("second"), conflict),
+                    (evidence("third"), unexpected),
+                ],
+                executor.owner.token,
+            )
+            assert count == 1
+            assert isinstance(failure, IntegrityError)
+            assert str(failure) == "synthetic member conflict"
+
+        with executor.repository() as repository:
+            assert [
+                row[0]
+                for row in repository.connection.execute(
+                    "SELECT stage_id FROM authority_content_stages "
+                    "WHERE stage_id IN ('first','second','third') ORDER BY stage_id"
+                )
+            ] == ["first"]
+            assert repository.record_reserved_batch_members(
+                [
+                    (evidence("second"), lambda: stage("second")),
+                    (evidence("third"), unexpected),
+                ],
+                executor.owner.token,
+                deadline=0,
+            ) == (1, None)
+            count, failure = repository.record_reserved_batch_members(
+                [
+                    (evidence("first"), unexpected),
+                    (evidence("second"), unexpected),
+                    (evidence("third"), lambda: stage("third")),
+                ],
+                executor.owner.token,
+            )
+            assert (count, failure) == (3, None)
+        with executor.repository(read_only=True) as repository:
+            assert [
+                row[0]
+                for row in repository.connection.execute(
+                    "SELECT stage_id FROM authority_content_stages "
+                    "WHERE stage_id IN ('first','second','third') ORDER BY stage_id"
+                )
+            ] == ["first", "second", "third"]
+            assert (
+                repository.connection.execute(
+                    "SELECT remaining FROM authority_reservations WHERE run_id='r' AND operation_id='s'"
+                ).fetchone()[0]
+                == 128 * 1024 - 3 * 4096
+            )
+
+
+def test_grouped_reserved_members_recycle_the_original_wal(
+    managed_parent: Path,
+) -> None:
+    from test_evidence_persistence import seed_physical_attempt
+
+    from judgmentllm.persistence.authority import ReservedEvidence
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import authority_repository
+
+    catalog = ManagedCatalog(managed_parent / "active", wal_threshold=64 * 1024)
+    catalog.bootstrap()
+    wal = catalog.root / "authority.sqlite3-wal"
+    original = wal.stat().st_ino
+    with authority_repository(catalog) as repository, repository.transaction():
+        _, _, prepared = seed_physical_attempt(repository, "mock", "judgments")
+
+    def record(number: int, size: int) -> int:
+        identifier = f"member-{number}"
+        evidence = ReservedEvidence(
+            "r", "s", hashlib.sha256(identifier.encode()).hexdigest(), size + 4096
+        )
+        with executor.repository() as repository:
+
+            def retain() -> None:
+                repository.connection.execute(
+                    "INSERT INTO authority_content_stages(stage_id) VALUES (?)",
+                    (identifier,),
+                )
+                repository.connection.execute(
+                    "INSERT INTO authority_content_chunks VALUES (?, 0, ?)",
+                    (identifier, b"x" * size),
+                )
+
+            assert repository.record_reserved_batch_members(
+                [(evidence, retain)], executor.owner.token
+            ) == (1, None)
+            return int(
+                repository.connection.execute(
+                    "PRAGMA main.wal_checkpoint(NOOP)"
+                ).fetchone()[1]
+            )
+
+    with managed_executor(catalog, "r") as executor:
+        permit = executor.commit_scoring_intent(
+            prepared,
+            evidence_bytes=512 * 1024,
+            admission_limit=1024 * 1024,
+        )
+        permit.consume("s")
+        expanded = record(1, 256 * 1024)
+        recycled = record(2, 64)
+        assert 0 < recycled < expanded
+
+    assert wal.stat().st_ino == original
+    with authority_repository(catalog, read_only=True) as repository:
+        assert [
+            row[0]
+            for row in repository.connection.execute(
+                "SELECT length(body) FROM authority_content_chunks "
+                "WHERE stage_id IN ('member-1','member-2') ORDER BY stage_id"
+            )
+        ] == [256 * 1024, 64]
+
+
+@pytest.mark.parametrize("interruption", ["before_commit", "after_commit"])
+def test_grouped_reserved_members_reopen_after_process_termination(
+    managed_parent: Path, interruption: str
+) -> None:
+    from test_evidence_persistence import seed_physical_attempt
+
+    from judgmentllm.persistence.authority_execution import managed_executor
+    from judgmentllm.persistence.authority_repository import authority_repository
+
+    catalog = ManagedCatalog(managed_parent / "active")
+    catalog.bootstrap()
+    with authority_repository(catalog) as repository, repository.transaction():
+        _, _, prepared = seed_physical_attempt(repository, "mock", "judgments")
+    with managed_executor(catalog, "r") as executor:
+        permit = executor.commit_scoring_intent(
+            prepared,
+            evidence_bytes=128 * 1024,
+            admission_limit=512 * 1024,
+        )
+        permit.consume("s")
+
+    child = """
+import hashlib
+import os
+import sys
+from judgmentllm.persistence.authority import ReservedEvidence
+from judgmentllm.persistence.authority_execution import managed_executor
+
+with managed_executor(sys.argv[1], "r") as executor:
+    with executor.repository() as repository:
+        def stage(number):
+            repository.connection.execute(
+                "INSERT INTO authority_content_stages(stage_id) VALUES (?)", (str(number),)
+            )
+            if number == 2 and sys.argv[2] == "before_commit":
+                os._exit(73)
+
+        entries = [
+            (ReservedEvidence("r", "s", hashlib.sha256(bytes([number])).hexdigest(), 4096),
+             lambda number=number: stage(number))
+            for number in (1, 2)
+        ]
+        assert repository.record_reserved_batch_members(entries, executor.owner.token) == (2, None)
+        os._exit(73)
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", child, str(catalog.root), interruption],
+        capture_output=True,
+        check=False,
+        timeout=20,
+    )
+    assert process.returncode == 73, process.stderr
+    with authority_repository(catalog, read_only=True) as repository:
+        expected = 2 if interruption == "after_commit" else 0
+        assert (
+            repository.connection.execute(
+                "SELECT count(*) FROM authority_content_stages WHERE stage_id IN ('1','2')"
+            ).fetchone()[0]
+            == expected
+        )
+        assert (
+            repository.connection.execute(
+                "SELECT remaining FROM authority_reservations WHERE run_id='r' AND operation_id='s'"
+            ).fetchone()[0]
+            == 128 * 1024 - expected * 4096
+        )
+
+
 def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
     managed_parent: Path,
 ) -> None:
@@ -543,12 +768,10 @@ def test_managed_evidence_usage_and_batch_facts_reopen_without_files(
             # scoring admission test.
             reserve_evidence_capacity(
                 repository.connection,
-                store.root,
                 "r",
                 "s",
                 byte_limit=128 * 1024,
                 admission_limit=128 * 1024,
-                free_space_floor=0,
             )
     with managed_executor(store.root, "r") as lease:
         with lease.repository() as repository:
@@ -707,7 +930,6 @@ def test_only_checked_live_intent_can_issue_one_permit(
     capacity = {
         "evidence_bytes": 128 * 1024,
         "admission_limit": 512 * 1024,
-        "free_space_floor": 0,
     }
     sync_file = authority.sync_file
     calls = 0
@@ -729,12 +951,6 @@ def test_only_checked_live_intent_can_issue_one_permit(
                 prepared,
                 evidence_bytes=capacity["evidence_bytes"],
                 admission_limit=256 * 1024,
-                free_space_floor=0,
-            )
-        with pytest.raises(AuthorityBackpressure, match="Free space on the active"):
-            executor.commit_scoring_intent(
-                prepared,
-                **(capacity | {"free_space_floor": 2**63 - 1}),
             )
         with executor.repository(read_only=True) as repository:
             assert repository.get_submission("r", "s") == prepared
@@ -907,7 +1123,6 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
             body,
             evidence_bytes=16 * 1024**2,
             admission_limit=20 * 1024**2,
-            free_space_floor=0,
             bind=lambda _repository, _intent: None,
         )
         asyncio.run(
@@ -927,7 +1142,6 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
             body,
             evidence_bytes=128 * 1024,
             admission_limit=20 * 1024**2,
-            free_space_floor=0,
             bind=lambda _repository, _intent: None,
         )
         asyncio.run(
@@ -952,7 +1166,6 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 body,
                 evidence_bytes=128 * 1024,
                 admission_limit=512 * 1024,
-                free_space_floor=0,
                 bind=lambda _repository, _intent: pytest.fail(
                     "recovery reached a send binding"
                 ),
@@ -1006,7 +1219,6 @@ def test_managed_batch_intent_cannot_reopen_as_a_new_permit(
                 body,
                 evidence_bytes=16 * 1024**2,
                 admission_limit=20 * 1024**2,
-                free_space_floor=0,
                 bind=lambda _repository, _intent: pytest.fail(
                     "duplicate intent reached binding"
                 ),
@@ -1132,7 +1344,6 @@ def test_managed_native_batch_preparation_preserves_exact_members(
                 bind=lambda _repository, _intent: None,
                 evidence_bytes=1024**2,
                 admission_limit=4 * 1024**2,
-                free_space_floor=0,
             )
             assert uploaded is not None and uploaded.outcome == "accepted"
             assert uploaded.remote_id is not None
@@ -1175,7 +1386,6 @@ def test_managed_native_batch_preparation_preserves_exact_members(
                     fault=lose_receipt,
                     evidence_bytes=1024**2,
                     admission_limit=4 * 1024**2,
-                    free_space_floor=0,
                 )
                 is None
             )

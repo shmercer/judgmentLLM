@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import cast
 
 from judgmentllm import gemini_types, vertex_types
+from judgmentllm._auth import _resolve_credentials  # pyright: ignore[reportPrivateUsage]
 from judgmentllm._bulk_dispatch import (
     BulkDispatch,
     BulkPermit,
@@ -75,6 +76,9 @@ from judgmentllm.persistence.models import (
     SubmissionRecord,
     TaskRecord,
     utc_now,
+)
+from judgmentllm.persistence.original_live_account import (
+    verify_original_live_credential,
 )
 from judgmentllm.persistence.ownership import ExecutorOwnership
 from judgmentllm.persistence.receipts import (
@@ -211,6 +215,7 @@ class ExecutionSession:
         self.fault = fault
         self.retry_policy = DEFAULT_RETRY_POLICY
         self.selected_retry_ids = selected_retry_ids
+        self.original_credential_checked = False
         with ReadOnlyRepository(store) as inspection:
             preflight_run_write(inspection, run_id)
         self.bootstrap = Repository(store)
@@ -224,7 +229,7 @@ class ExecutionSession:
                 expected_manifest_sha256 is not None
                 and expected_manifest_sha256 != run.manifest_sha256
             ):
-                raise PreparationError("saved Decisions run seal differs")
+                raise PreparationError("saved run seal differs")
             if preparation_seal is not None and (
                 preparation_seal != run.manifest_sha256
                 or spec is not None
@@ -245,6 +250,13 @@ class ExecutionSession:
             self.repository = self.prepared.repository
             self.spec = self.prepared.spec
             manifest = self.prepared.manifest
+            if (
+                manifest.original_live_store_sha256 is not None
+                and expected_manifest_sha256 != self.prepared.manifest_sha256
+            ):
+                raise PreparationError(
+                    "original live execution requires the saved seal"
+                )
             self.bound_start = (
                 isinstance(manifest, ExecutableRunManifestV8)
                 and manifest.bound_start_identity_sha256 is not None
@@ -277,7 +289,10 @@ class ExecutionSession:
                                 "served tier conflicts with the sealed service policy"
                             )
                         self.tier_review_required |= tier.requires_tier_review
-            adapter.validate(self.spec)
+            if manifest.original_live_store_sha256 is not None:
+                getattr(adapter, "validate_new_run", adapter.validate)(self.spec)
+            else:
+                adapter.validate(self.spec)
             self.ordinal = self.repository.get_execution_checkpoint(run_id)
             self.dependencies: Iterator[RequestDependency] = (
                 self.prepared.iter_request_dependencies(start_ordinal=self.ordinal)
@@ -369,6 +384,22 @@ class ExecutionSession:
             valid = False
         if not valid or bytes_digest(raw) != self.prepared.manifest_sha256:
             raise IntegrityError("sealed manifest changed during execution")
+        if self.prepared.manifest.original_live_store_sha256 is not None:
+            from judgmentllm.preparation.store_identity import (
+                original_live_store_digest,
+                require_original_live_store_path,
+            )
+
+            require_original_live_store_path(self.repository.root, self.run_id)
+            if (
+                self.prepared.manifest.original_live_store_sha256
+                != original_live_store_digest(
+                    self.repository.root,
+                    self.run_id,
+                    version=self.prepared.manifest.original_live_store_identity_version,
+                )
+            ):
+                raise IntegrityError("original live store changed during execution")
         current = self.adapter.capabilities(self.spec)
         self.prepared.verify_compatibility(capabilities=current)
         self.prepared.capabilities = current
@@ -817,8 +848,12 @@ class ExecutionSession:
             raise IntegrityError("committed group membership differs from attempt")
 
     def boundary(
-        self, work: ExecutionWork, bulk: BulkDispatch | None = None
-    ) -> bool | BulkPermit:
+        self,
+        work: ExecutionWork,
+        bulk: BulkDispatch | None = None,
+        *,
+        admit_original: bool = True,
+    ) -> bool | BulkPermit | None:
         """Admit untouched work and reconcile everything else."""
         assert self.prepared is not None
         attempt = self.repository.get_attempt(self.run_id, work.attempt_id)
@@ -830,6 +865,9 @@ class ExecutionSession:
         )
         if not rearm and attempt.state not in {"prepared", "claimed"}:
             return False
+        if not admit_original:
+            # Reconciliation may continue. Unsent work keeps its original intent.
+            return None
         if attempt.attempt_number > 1:
             require_additional_attempts(
                 allows_additional_attempts(self.prepared.manifest)
@@ -877,11 +915,30 @@ class ExecutionSession:
                 tokens=tokens,
             )
         readiness = getattr(self.adapter, "validate_credentials", None)
-        check_before_claim = isinstance(
+        original_live = self.prepared.manifest.original_live_store_sha256 is not None
+        check_before_claim = original_live or isinstance(
             work.prepared, (PreparedDecisionsRequestV3, PreparedDecisionsRequestV4)
         )
         if check_before_claim and readiness is not None:
             readiness()
+        if original_live and not self.original_credential_checked:
+            credentials = getattr(self.adapter, "original_live_credential", None)
+            if credentials is None:
+                raise IntegrityError(
+                    "original live provider cannot bind the execution credential"
+                )
+            key = _resolve_credentials(self.spec.provider)._api_key()  # pyright: ignore[reportPrivateUsage]
+            verify_original_live_credential(
+                self.repository,
+                self.prepared.store,
+                self.run_id,
+                self.token,
+                self.spec.provider,
+                self.prepared.manifest_sha256,
+                key,
+            )
+            credentials.bind_original(key)
+            self.original_credential_checked = True
         if not rearm:
             self.claim(work, attempt)
             self.checkpoint("after_claim", work.prepared.request_uid)

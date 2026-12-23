@@ -6,6 +6,7 @@ import ctypes
 import errno
 import os
 import platform
+import struct
 import sys
 from collections.abc import Callable
 from functools import cache
@@ -45,14 +46,58 @@ def _darwin_fstatfs() -> Callable[[int, object], int]:
     return query
 
 
-def require_local_apfs(descriptor: int) -> None:
+def is_local_apfs(descriptor: int, *, writable: bool) -> bool:
     info = _DarwinStatFS()
     if _darwin_fstatfs()(descriptor, ctypes.byref(info)):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code))
     # Darwin <sys/mount.h>: MNT_LOCAL, MNT_RDONLY.
-    if info.filesystem != b"apfs" or not info.flags & 0x1000 or info.flags & 1:
+    return (
+        info.filesystem == b"apfs"
+        and bool(info.flags & 0x1000)
+        and not (writable and info.flags & 1)
+    )
+
+
+def require_local_apfs(descriptor: int) -> None:
+    if not is_local_apfs(descriptor, writable=True):
         raise OSError(errno.ENOTSUP, "durable publication requires writable local APFS")
+
+
+@cache
+def _darwin_fgetattrlist() -> Callable[[int, object, object, int, int], int]:
+    try:
+        query = ctypes.CDLL(None, use_errno=True).fgetattrlist
+    except AttributeError:
+        raise OSError(
+            errno.ENOTSUP, "APFS volume UUID inspection is unavailable"
+        ) from None
+    query.argtypes = [
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_ulong,
+    ]
+    query.restype = ctypes.c_int
+    return query
+
+
+def apfs_volume_uuid(descriptor: int) -> str:
+    """Read the stable UUID of the checked APFS volume backing the descriptor."""
+    # Darwin <sys/attr.h>: attrlist has five bitmaps and the volume query
+    # requires ATTR_VOL_INFO alongside ATTR_VOL_UUID.
+    attributes = ctypes.create_string_buffer(
+        struct.pack("=HHIIIII", 5, 0, 0, 0x80040000, 0, 0, 0)
+    )
+    response = ctypes.create_string_buffer(20)
+    if _darwin_fgetattrlist()(descriptor, attributes, response, len(response), 0):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    length, volume = struct.unpack("=I16s", response.raw)
+    if length != len(response) or volume == bytes(16):
+        raise OSError(errno.ENOTSUP, "APFS volume UUID is unavailable")
+    return volume.hex()
 
 
 def sync_directory(descriptor: int) -> None:

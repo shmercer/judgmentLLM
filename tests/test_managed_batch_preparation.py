@@ -16,7 +16,11 @@ from typer.testing import CliRunner
 
 from judgmentllm.anthropic_batch_transport import batch_context as anthropic_context
 from judgmentllm.batch_job_plan import BatchJobSizeV1
-from judgmentllm.batch_models import BatchControlOptionsV1, BatchOperationIntentV1
+from judgmentllm.batch_models import (
+    BatchControlOptionsV1,
+    BatchOperationIntentV1,
+    GeminiStudyExecutionShardV1,
+)
 from judgmentllm.cli import app
 from judgmentllm.config import load_run_spec
 from judgmentllm.execution.native_batch import (
@@ -35,12 +39,14 @@ from judgmentllm.persistence.authority import ManagedCatalog
 from judgmentllm.persistence.authority_execution import managed_executor
 from judgmentllm.persistence.authority_repository import authority_repository
 from judgmentllm.persistence.hashing import bytes_digest, semantic_digest
+from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.preparation import prepare_managed_batch_run, prepare_run
 from judgmentllm.preparation.batch import iter_verified_batch_shards
 from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV13,
     ExecutableRunManifestV14,
     ExecutableRunManifestV16,
+    ExecutableRunManifestV20,
     parse_executable_manifest,
 )
 from judgmentllm.providers.anthropic_batch import AnthropicBatchAdapter
@@ -104,9 +110,10 @@ def test_managed_gemini_developer_preparation_reuses_its_exact_seal(
         job_size = BatchJobSizeV1(max_requests=1, max_input_bytes=65536)
     catalog = ManagedCatalog(private_directory / "active")
     catalog.bootstrap()
+    historical_root = private_directory / "historical"
     historical = prepare_batch(
         config,
-        store=private_directory / "historical",
+        store=historical_root,
         run_id="gemini",
         enable_remote=True,
         job_size=job_size,
@@ -118,8 +125,12 @@ def test_managed_gemini_developer_preparation_reuses_its_exact_seal(
         enable_remote=True,
         job_size=job_size,
     )
-    assert managed.source_manifest_sha256 == historical.source_manifest_sha256
     assert managed.source_manifest_sha256 is not None
+    assert historical.source_manifest_sha256 is not None
+    assert (
+        get_batch_status("gemini", store=catalog.root).source_manifest_sha256
+        == managed.source_manifest_sha256
+    )
     with authority_repository(catalog, read_only=True) as repository:
         manifest = parse_executable_manifest(
             repository.read_retained_artifact(
@@ -134,7 +145,39 @@ def test_managed_gemini_developer_preparation_reuses_its_exact_seal(
             (shard.input.relative_path is not None) == (capture == "full")
             for shard, _ in shards
         )
-    if not comparative:
+    if comparative:
+        assert isinstance(manifest, ExecutableRunManifestV20)
+        assert manifest.original_admission == "provider_capacity"
+        assert managed.source_manifest_sha256 != historical.source_manifest_sha256
+        historical_projection = historical.artifacts["manifest"]
+        assert historical_projection is not None
+        historical_manifest = parse_executable_manifest(
+            Path(historical_projection).read_bytes()
+        )
+        assert isinstance(historical_manifest, ExecutableRunManifestV20)
+        assert historical_manifest.original_admission is None
+        scheduling_fields = {"original_admission", "batch_index_sha256"}
+        assert manifest.model_dump(exclude=scheduling_fields) == (
+            historical_manifest.model_dump(exclude=scheduling_fields)
+        )
+        with ReadOnlyRepository(historical_root) as repository:
+            historical_shards = tuple(
+                iter_verified_batch_shards(repository, historical_manifest)
+            )
+        for (shard, members), (older, older_members) in zip(
+            shards, historical_shards, strict=True
+        ):
+            assert isinstance(shard, GeminiStudyExecutionShardV1)
+            assert isinstance(older, GeminiStudyExecutionShardV1)
+            assert members == older_members
+            assert older.estimated_input_tokens is None
+            assert shard.estimated_input_tokens is not None
+            assert shard.estimated_input_tokens > 0
+            assert shard.model_dump(exclude={"estimated_input_tokens"}) == (
+                older.model_dump(exclude={"estimated_input_tokens"})
+            )
+    else:
+        assert managed.source_manifest_sha256 == historical.source_manifest_sha256
         with pytest.raises(LifecycleError, match="qualified provider controller"):
             submit_batch(
                 "gemini",
@@ -165,7 +208,12 @@ def test_public_managed_batch_preparation_and_local_stop(
     path = Path(projection)
     assert bytes_digest(path.read_bytes()) == prepared.source_manifest_sha256
     path.unlink()
-    assert get_batch_status(run_id, store=catalog.root) == prepared
+    reopened = get_batch_status(run_id, store=catalog.root)
+    assert reopened.storage_estimate is not None
+    assert reopened.storage_estimate.physical_requests == prepared.batch.missing_members
+    assert reopened.model_copy(
+        update={"storage_estimate": None}
+    ) == prepared.model_copy(update={"storage_estimate": None})
     assert not path.exists()
     proof = CliRunner().invoke(
         app,
@@ -265,7 +313,6 @@ def test_managed_batch_preparation_preserves_production_seal(
                     ),
                     evidence_bytes=1024**2,
                     admission_limit=2 * 1024**2,
-                    free_space_floor=0,
                 )
             with executor.repository(read_only=True) as repository:
                 assert (
@@ -305,7 +352,12 @@ def test_managed_explicit_cache_prepares_and_reopens_without_dispatch(
     assert status.source_manifest_sha256 is not None
     assert status.batch.jobs == 2
     assert status.batch.accepted_jobs == 0
-    assert get_batch_status("explicit", store=catalog.root) == status
+    reopened = get_batch_status("explicit", store=catalog.root)
+    assert reopened.storage_estimate is not None
+    assert reopened.storage_estimate.physical_requests == 2
+    assert reopened.model_copy(update={"storage_estimate": None}) == status.model_copy(
+        update={"storage_estimate": None}
+    )
     with authority_repository(catalog, read_only=True) as repository:
         seal = repository.get_manifest("explicit").artifact
         manifest = parse_executable_manifest(

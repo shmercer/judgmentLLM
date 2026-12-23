@@ -209,11 +209,11 @@ def test_local_status_does_not_fall_through_when_output_handler_returns(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from collections.abc import Callable
+    from unittest.mock import Mock
 
     from typer.testing import CliRunner
 
-    from judgmentllm import batch_cli, cli
+    from judgmentllm import batch_cli, cli, cli_controls
 
     config = configuration(tmp_path)
     root = tmp_path / "store"
@@ -229,13 +229,23 @@ def test_local_status_does_not_fall_through_when_output_handler_returns(
             "001",
         ]
     )
-    observed: list[object] = []
-
-    def perform(function: Callable[[], object]) -> None:
-        observed.append(function())
-
-    monkeypatch.setattr(batch_cli, "perform", perform)
+    local_status = Mock(wraps=batch_cli.get_batch_status)
+    poll = Mock(side_effect=AssertionError("Offline status must not poll"))
+    emit = Mock(return_value=None)
+    monkeypatch.setattr(batch_cli, "get_batch_status", local_status)
+    monkeypatch.setattr(batch_cli, "poll_batch", poll)
+    monkeypatch.setattr(cli_controls, "_emit", emit)
     result = CliRunner().invoke(
         cli.app, ["batch", "status", "--run", "001", "--store", str(root)]
     )
-    assert result.exit_code == 0 and len(observed) == 1
+    assert result.exit_code == 0, (result.output, result.exception)
+    local_status.assert_called_once_with("001", store=root, original_job_offset=0)
+    poll.assert_not_called()
+    emit.assert_called_once()
+    envelope, code = emit.call_args.args
+    assert code == 0
+    assert (envelope.command, envelope.status, envelope.run_id) == (
+        "batch status",
+        "ok",
+        "001",
+    )

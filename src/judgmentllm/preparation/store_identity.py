@@ -1,4 +1,4 @@
-"""Filesystem bindings for grouped Decisions preparation and start."""
+"""Filesystem bindings for prepared execution and start."""
 
 from __future__ import annotations
 
@@ -8,15 +8,18 @@ import re
 import stat
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import Field
 
 from judgmentllm.persistence.authority import ManagedCatalog, directory_uses_authority
 from judgmentllm.persistence.hashing import semantic_digest
+from judgmentllm.persistence.namespace import apfs_volume_uuid, require_local_apfs
+from judgmentllm.persistence.repository import run_directory_path
 from judgmentllm.preparation.freezing import PreparationError, regular_file_stat
 
 _IDENTITY_PATTERN = r"v1\.[0-9a-f]{32}\.[0-9a-f]{64}"
@@ -25,6 +28,28 @@ PreparationIdentity = Annotated[str, Field(pattern=f"^{_IDENTITY_PATTERN}$")]
 
 class PreparationIdentityUnavailable(PreparationError):
     """The runtime filesystem cannot establish the stronger store binding."""
+
+
+class OriginalLiveStorePathTooLong(PreparationError):
+    """The original store cannot publish its Windows receipt names."""
+
+
+class OriginalLiveStoreIdentityUnavailable(PreparationError):
+    """A new APFS original cannot use a transient mount identifier."""
+
+
+def require_original_live_store_path(store: Path, run_id: str) -> None:
+    if sys.platform != "win32":
+        return
+    # V3 publishes receipts with native hard links, which must work with the
+    # qualified runtime's Windows path limit including the terminating NUL.
+    receipt = (
+        run_directory_path(store, run_id) / "usage-revisions" / ("0" * 64 + ".json")
+    )
+    if len(os.fspath(receipt).encode("utf-16-le")) // 2 >= 260:
+        raise OriginalLiveStorePathTooLong(
+            "Choose a shorter original V3 store path for durable Windows live receipts."
+        )
 
 
 def _store_objects(store: Path) -> tuple[os.stat_result, os.stat_result]:
@@ -132,6 +157,91 @@ def _birth_time(path: Path, current: os.stat_result) -> int:
     return birth
 
 
+def _registry_generation(
+    store: Path, opened_registry: os.stat_result | None = None
+) -> list[list[int]]:
+    root, registry = _store_objects(store)
+    if opened_registry is not None:
+        # The snapshot source stays open, so its file ID cannot be recycled
+        # while the birth time is checked against the same object.
+        if not stat.S_ISREG(opened_registry.st_mode) or not os.path.samestat(
+            registry, opened_registry
+        ):
+            raise PreparationError("opened registry differs from the original store")
+        registry = opened_registry
+    try:
+        return [
+            [root.st_dev, root.st_ino, _birth_time(store, root)],
+            [
+                registry.st_dev,
+                registry.st_ino,
+                _birth_time(store / "registry.sqlite3", registry),
+            ],
+        ]
+    except (AttributeError, OSError, OverflowError):
+        raise PreparationIdentityUnavailable from None
+
+
+def new_original_live_store_identity_version() -> Literal[2] | None:
+    """Select the durable APFS binding for newly sealed macOS originals."""
+    return 2 if sys.platform == "darwin" else None
+
+
+def _apfs_registry_generation(store: Path) -> tuple[str, list[list[int]]]:
+    if sys.platform != "darwin":
+        raise OriginalLiveStoreIdentityUnavailable(
+            "original live APFS identity requires macOS"
+        )
+    registry_path = store / "registry.sqlite3"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        with ExitStack() as descriptors:
+            root_fd = os.open(store, flags | os.O_DIRECTORY)
+            descriptors.callback(os.close, root_fd)
+            registry_fd = os.open(registry_path.name, flags, dir_fd=root_fd)
+            descriptors.callback(os.close, registry_fd)
+            root, registry = os.fstat(root_fd), os.fstat(registry_fd)
+            if (
+                not stat.S_ISREG(registry.st_mode)
+                or not root.st_ino
+                or not registry.st_ino
+                or root.st_dev != registry.st_dev
+            ):
+                raise PreparationIdentityUnavailable
+            require_local_apfs(root_fd)
+            volume = apfs_volume_uuid(root_fd)
+            current_root, current_registry = _store_objects(store)
+            if not os.path.samestat(root, current_root) or not os.path.samestat(
+                registry, current_registry
+            ):
+                raise PreparationIdentityUnavailable
+            return volume, [
+                [root.st_ino, _birth_time(store, root)],
+                [registry.st_ino, _birth_time(registry_path, registry)],
+            ]
+    except (AttributeError, OSError, OverflowError, PreparationError):
+        raise OriginalLiveStoreIdentityUnavailable(
+            "original live APFS store identity is unavailable"
+        ) from None
+
+
+def original_live_store_digest(
+    store: Path, run_id: str, *, version: Literal[2] | None = None
+) -> str:
+    if directory_uses_authority(store):
+        raise PreparationError("original generative live execution requires a V3 store")
+    if version == 2:
+        volume, generation = _apfs_registry_generation(store)
+        return semantic_digest(
+            "generative-original-live-store-v2",
+            [str(store), run_id, volume, generation],
+        )
+    return semantic_digest(
+        "generative-original-live-store-v1",
+        [str(store), run_id, _registry_generation(store)],
+    )
+
+
 def _preparation_identity(
     store: Path, run_id: str, nonce: str, opened_registry: os.stat_result | None = None
 ) -> str:
@@ -143,26 +253,7 @@ def _preparation_identity(
             [str(store), run_id, nonce, ManagedCatalog(store).generation_digest()],
         )
         return f"v1.{nonce}.{digest}"
-    root, registry = _store_objects(store)
-    if opened_registry is not None:
-        # The snapshot source stays open, so its file ID cannot be recycled
-        # while the birth time is checked against the same object.
-        if not stat.S_ISREG(opened_registry.st_mode) or not os.path.samestat(
-            registry, opened_registry
-        ):
-            raise PreparationError("opened registry differs from the original store")
-        registry = opened_registry
-    try:
-        generation = [
-            [root.st_dev, root.st_ino, _birth_time(store, root)],
-            [
-                registry.st_dev,
-                registry.st_ino,
-                _birth_time(store / "registry.sqlite3", registry),
-            ],
-        ]
-    except (AttributeError, OSError, OverflowError):
-        raise PreparationIdentityUnavailable from None
+    generation = _registry_generation(store, opened_registry)
     digest = semantic_digest(
         "decisions-prepare-identity-v1", [str(store), run_id, nonce, generation]
     )

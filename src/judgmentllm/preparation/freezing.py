@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from functools import lru_cache
@@ -12,8 +13,15 @@ from io import BufferedReader
 from pathlib import Path
 from typing import BinaryIO
 
+from pydantic import Field
+
 from judgmentllm.persistence.artifacts import open_regular_file
-from judgmentllm.persistence.models import ExecutionModel, IntegrityError
+from judgmentllm.persistence.models import (
+    ArtifactIntegrityError,
+    ExecutionModel,
+    IntegrityError,
+)
+from judgmentllm.persistence.namespace import apfs_volume_uuid, is_local_apfs
 
 CHUNK_SIZE = 1024 * 1024
 _WINDOWS = os.name == "nt"
@@ -35,6 +43,9 @@ class FileSignature(ExecutionModel):
     size: int
     mtime_ns: int
     ctime_ns: int
+    apfs_volume_id: int | None = Field(
+        default=None, gt=0, lt=2**128, exclude_if=lambda value: value is None
+    )
 
     @classmethod
     def from_stat(cls, value: os.stat_result) -> FileSignature:
@@ -133,10 +144,53 @@ def regular_file_stat(path: Path) -> os.stat_result:
     return current
 
 
+@contextmanager
+def open_original_apfs_source(path: Path) -> Generator[BufferedReader]:
+    """Open the regular target safely while callers verify the original path."""
+    try:
+        with open_regular_file(path.resolve(strict=True)) as stream:
+            yield stream
+    except (ArtifactIntegrityError, OSError):
+        raise PreparationError(
+            "original APFS source is missing or unreadable"
+        ) from None
+
+
+def apfs_source_signature(
+    path: Path, stream: BinaryIO | None = None, *, allow_other_filesystems: bool = False
+) -> FileSignature:
+    """Bind a source generation to APFS volume identity across mount assignments."""
+    if sys.platform != "darwin":
+        raise PreparationError("the original APFS source requires macOS")
+    try:
+        if stream is None:
+            with open_original_apfs_source(path) as probe:
+                return apfs_source_signature(
+                    path, probe, allow_other_filesystems=allow_other_filesystems
+                )
+        current = signature(path, stream)
+        descriptor = stream.fileno()
+        if not is_local_apfs(descriptor, writable=False):
+            if allow_other_filesystems:
+                return current
+            raise PreparationError("original source is no longer on local APFS")
+        volume = int(apfs_volume_uuid(descriptor), 16)
+        if signature(path, stream) != current:
+            raise PreparationError("source generation changed during APFS verification")
+        return current.model_copy(update={"device": 0, "apfs_volume_id": volume})
+    except OSError:
+        raise PreparationError("original APFS source identity is unavailable") from None
+
+
 def require_signature(
     path: Path, expected: FileSignature, stream: BinaryIO | None = None
 ) -> None:
-    if signature(path, stream) != expected:
+    observed = (
+        signature(path, stream)
+        if expected.apfs_volume_id is None
+        else apfs_source_signature(path, stream)
+    )
+    if observed != expected:
         raise PreparationError("source generation changed; start a new preparation")
 
 
@@ -159,7 +213,11 @@ def verify_original(
 ) -> None:
     """Independently reopen/hash bytes between descriptor/path generation checks."""
     try:
-        with path.open("rb") as stream:
+        with (
+            path.open("rb")
+            if expected.apfs_volume_id is None
+            else open_original_apfs_source(path)
+        ) as stream:
             require_signature(path, expected, stream)
             actual = hash_stream(stream)
             require_signature(path, expected, stream)

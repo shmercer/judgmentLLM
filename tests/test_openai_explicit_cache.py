@@ -21,6 +21,7 @@ from test_openai_lifecycle import envelope, production_spec
 from typer.testing import CliRunner
 
 from judgmentllm import (
+    _auth,
     cache_advisory,
     lifecycle,
     production_prompts,
@@ -62,6 +63,10 @@ _RUN_ID = "exact-advisory-fixture"
 
 def _forbidden(*_args: Any, **_kwargs: Any) -> Any:
     raise AssertionError("test must never reach credentials or the external network")
+
+
+def _synthetic_credentials(_provider: str) -> SimpleNamespace:
+    return SimpleNamespace(_api_key=lambda: "synthetic-sdk-key")
 
 
 @pytest.fixture(autouse=True)
@@ -107,6 +112,7 @@ def blocked_network_and_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.setattr(socket, name, _forbidden)
     monkeypatch.setattr(openai, "_resolve_credentials", _forbidden)
+    monkeypatch.setattr(_auth, "_resolve_credentials", _forbidden)
     monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
 
 
@@ -130,9 +136,10 @@ def test_network_guard_limits_connect_to_stdlib_socketpair() -> None:
 
     with pytest.raises(AssertionError, match="external network"):
         socket.getaddrinfo("127.0.0.1", 0, flags=socket.AI_NUMERICHOST)
-    assert openai._resolve_credentials is _forbidden
-    with pytest.raises(AssertionError, match="credentials"):
-        openai._resolve_credentials("openai")
+    for resolve in (openai._resolve_credentials, _auth._resolve_credentials):
+        assert resolve is _forbidden
+        with pytest.raises(AssertionError, match="credentials"):
+            resolve("openai")
 
 
 def _config(
@@ -291,10 +298,8 @@ def _sdk_fixture(
         lifecycle, "uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=_RUN_ID))
     )
 
-    def synthetic_credentials(_provider: str) -> SimpleNamespace:
-        return SimpleNamespace(_api_key=lambda: "synthetic-sdk-key")
-
-    monkeypatch.setattr(openai, "_resolve_credentials", synthetic_credentials)
+    monkeypatch.setattr(openai, "_resolve_credentials", _synthetic_credentials)
+    monkeypatch.setattr(_auth, "_resolve_credentials", _synthetic_credentials)
     # Tests alone can exercise the exact SDK boundary while the shipped deny is intact.
     monkeypatch.setattr(openai, "_require_explicit_cache_authority", lambda: None)
     return sdk_calls
@@ -1305,10 +1310,8 @@ async def test_sdk_final_transport_guard_denies_explicit_send(
             )
         assert adapter._client is None
 
-        def synthetic_credentials(_provider: str) -> SimpleNamespace:
-            return SimpleNamespace(_api_key=lambda: "synthetic-sdk-key")
-
-        monkeypatch.setattr(openai, "_resolve_credentials", synthetic_credentials)
+        monkeypatch.setattr(openai, "_resolve_credentials", _synthetic_credentials)
+        monkeypatch.setattr(_auth, "_resolve_credentials", _synthetic_credentials)
         # Exercise the SDK transport directly, leaving the real deny installed.
         client = await adapter._execution_client()
         state: dict[str, Any] = {"invoked": False}

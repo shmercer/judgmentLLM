@@ -39,6 +39,7 @@ from judgmentllm.preparation.freezing import (
     FileSignature,
     HashingReader,
     PreparationError,
+    apfs_source_signature,
     chunks,
     hash_stream,
     require_signature,
@@ -94,10 +95,12 @@ class SourceBuilder:
         checkpoint: Callable[[str, str | None], None],
         memory_source: Callable[[Path], tuple[bytes, FileSignature, str]],
         record_reader: RecordReader,
+        apfs_live_sources: bool = False,
     ) -> None:
         self._checkpoint = checkpoint
         self._memory_source = memory_source
         self._read_record = record_reader
+        self._apfs_live_sources = apfs_live_sources
         self.repository = repository
         self.run_id = run_id
         self.capture = capture
@@ -157,6 +160,12 @@ class SourceBuilder:
                 digest, length = hash_stream(stream)
             self._checkpoint("source_copied", source_id)
             require_signature(path, generation, stream)
+            if self._apfs_live_sources:
+                mounted = apfs_source_signature(
+                    path, stream, allow_other_filesystems=True
+                )
+                require_signature(path, generation, stream)
+                generation = mounted
         if initial is not None and digest != initial[1]:
             raise PreparationError("source content changed during discovery")
         self._checkpoint("independent_hash", source_id)

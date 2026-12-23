@@ -173,9 +173,44 @@ class ExecutableRunManifest(ExecutionModel):
     serializer_version: Literal[1] = 1
     index_version: Literal[1] = 1
     request_identity_version: Literal[1] = 1
+    original_live_store_sha256: SHA256 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    original_live_store_identity_version: Literal[2] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def complete(self) -> ExecutableRunManifest:
+        if (
+            bool(getattr(self.execution, "original_only", False))
+            != (self.original_live_store_sha256 is not None)
+            or (
+                self.original_live_store_identity_version is not None
+                and self.original_live_store_sha256 is None
+            )
+            or (
+                self.original_live_store_sha256 is not None
+                and (
+                    not isinstance(
+                        self,
+                        (
+                            ExecutableRunManifestV4,
+                            ExecutableRunManifestV5,
+                            ExecutableRunManifestV6,
+                        ),
+                    )
+                    or self.execution.mode == "batch_native"
+                )
+            )
+        ):
+            raise ValueError(
+                "original live store binding differs from the execution scope"
+            )
+        if self.original_live_store_identity_version != 2 and any(
+            source.generation.apfs_volume_id is not None for source in self.sources
+        ):
+            raise ValueError("APFS source binding requires an original APFS live store")
         if self.cache_policy_version == 3 and (
             self.execution.cache_policy != "explicit"
             or not (
@@ -1105,7 +1140,10 @@ class ExecutableRunManifestV13(ExecutableRunManifest):
                     or self.capture != "full"
                     or (
                         self.cache_policy_version == 3
-                        and self.ordinary_partition.envelope_version != 3
+                        and (
+                            self.ordinary_partition.envelope_version != 3
+                            or self.ordinary_partition.original_admission is not None
+                        )
                     )
                     or (self.task_kind == "pairwise" and not self.native_comparative)
                 )
@@ -1224,8 +1262,31 @@ class ExecutableRunManifestV14(ExecutableRunManifest):
                 (self.capture != "full" and partition.envelope_version == 1)
                 or self.batch_shard_count < 1
                 or (
+                    partition.max_in_flight_jobs != 1
+                    and (
+                        partition.envelope_version != 2
+                        or self.cache_policy_version == 3
+                        or partition.max_in_flight_jobs != self.execution.concurrency
+                    )
+                )
+                or (
                     partition.envelope_version == 1
                     and self.batch_shard_count > ORDINARY_MAX_JOBS
+                )
+                or (
+                    partition.original_admission is not None
+                    and (
+                        partition.envelope_version != 2
+                        or partition.max_in_flight_jobs != 1
+                        or self.cache_policy_version == 3
+                    )
+                )
+                or (
+                    partition.processing_job_limit is not None
+                    and (
+                        partition.original_admission is None
+                        or partition.processing_job_limit != self.execution.concurrency
+                    )
                 )
                 or not self.batch_shard_count
                 <= self.batch_member_count
@@ -1484,6 +1545,12 @@ class ExecutableRunManifestV20(ExecutableRunManifestV16):
 
     schema_version: Literal[20] = 20  # pyright: ignore[reportIncompatibleVariableOverride]
     batch_context: GeminiStudyExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
+    original_admission: Literal["provider_capacity"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def with_provider_capacity(self) -> Self:
+        return self.model_copy(update={"original_admission": "provider_capacity"})
 
     @property
     def expanded_file_route(self) -> Literal["developer_configured_v1"]:

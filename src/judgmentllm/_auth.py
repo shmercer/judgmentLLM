@@ -6,6 +6,7 @@ The default endpoint scope is part of each fixed registration, not RunSpec.
 
 from __future__ import annotations
 
+import hmac
 import os
 import unicodedata
 from collections.abc import Sequence
@@ -286,3 +287,32 @@ def _resolve_credentials(  # pyright: ignore[reportUnusedFunction]
             cast(DiagnosticCode, resolved.diagnostic_code)
         ) from None
     return resolved
+
+
+class OriginalLiveCredentialMismatch(ValueError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Continue this original generative live run with its original provider credential."
+        )
+
+
+class ExecutionApiKey:
+    """Keep an admitted original credential and the SDK client on the same key."""
+
+    def __init__(self) -> None:
+        self._key: str | None = None
+
+    def bind_original(self, key: str) -> None:
+        if self._key is not None and not hmac.compare_digest(
+            self._key.encode("utf-8"), key.encode("utf-8")
+        ):
+            raise OriginalLiveCredentialMismatch()
+        self._key = key
+
+    def for_client(self, provider: str) -> str:
+        if self._key is None:
+            return _resolve_credentials(provider)._api_key()  # pyright: ignore[reportPrivateUsage]
+        return self._key
+
+    def clear(self) -> None:
+        self._key = None

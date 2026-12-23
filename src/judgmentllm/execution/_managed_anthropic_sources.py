@@ -19,14 +19,19 @@ from judgmentllm.batch_models import (
     BatchMemberV1,
 )
 from judgmentllm.execution import _anthropic_batch_failure
+from judgmentllm.execution._batch_processing import retain_provider_pressure
 from judgmentllm.execution.anthropic_batch import (
     _READY,
     _terminal,
     _verify_ready_identity,
     collector_eof_event,
 )
-from judgmentllm.execution.managed_batch_results import commit_managed_batch_row
+from judgmentllm.execution.managed_batch_results import (
+    BatchResultScope,
+    commit_managed_batch_row,
+)
 from judgmentllm.execution.native_batch import (
+    BudgetExhausted,
     InvocationBudget,
     project_batch_finish,
 )
@@ -112,6 +117,22 @@ def publish_anthropic_diagnostic(
                 "anthropic-http:" + diagnostic.call_id,
                 diagnostic,
             )
+            partition = manifest.ordinary_partition
+            if (
+                partition is not None
+                and partition.original_admission is not None
+                and diagnostic.stage == "create"
+                and diagnostic.phase == "completion"
+                and diagnostic.intent_id is not None
+                and diagnostic.http_status == 429
+            ):
+                retain_provider_pressure(
+                    repository,
+                    owner.run_id,
+                    owner.owner.token,
+                    diagnostic.intent_id,
+                    "create",
+                )
 
         repository.record_reserved_fact(
             ReservedEvidence(
@@ -134,6 +155,7 @@ async def collect_anthropic_original(
     *,
     collect: bool,
     bind_responses: bool,
+    reuse_status: bool = False,
 ) -> None:
     run_id, job_id, seal = owner.run_id, receipt.instance_id, prepared.manifest_sha256
     job = AcceptedJob(
@@ -158,8 +180,20 @@ async def collect_anthropic_original(
         )
         if cursor is not None and cursor.exhausted:
             return
-
-    status = await budget.call(partial(adapter.retrieve, job))
+        status = (
+            latest(
+                repository,
+                run_id,
+                "status",
+                job_id,
+                AnthropicBatchStatusV1,
+                require_retained=True,
+            )
+            if reuse_status
+            else None
+        )
+    if status is None:
+        status = await budget.call(partial(adapter.retrieve, job))
     with owner.repository() as repository:
         previous = latest(
             repository,
@@ -184,11 +218,10 @@ async def collect_anthropic_original(
                 raise IntegrityError(
                     "Managed Anthropic Batch changed its terminal status."
                 )
-        if status.archived_at is not None:
-            return
         if (
             ready is None
             and status.provider_state == "ended"
+            and status.archived_at is None
             and status.results_url is not None
         ):
             ready = AnthropicBatchReadyV1(
@@ -233,7 +266,12 @@ async def collect_anthropic_original(
             owner.owner.token,
             project,
         )
-    if not collect or ready is None or status.results_url is None:
+    if (
+        not collect
+        or ready is None
+        or status.results_url is None
+        or status.archived_at is not None
+    ):
         return
 
     initial = BatchCursorV1(
@@ -284,14 +322,17 @@ async def collect_anthropic_original(
     received = 0
     buffer = bytearray()
     done = False
+    scope = BatchResultScope(owner, budget)
+    if scope.progress is not None:
+        scope.progress.begin_source(job_id, None)
     try:
+        if bind_responses:
+            scope.load_response_ids()
         while not done or buffer:
             budget.read_ready()
-            if b"\n" in buffer or done:
-                if (
-                    current.position >= cursor.position
-                    and budget.result_rows >= budget.options.max_result_rows
-                ):
+            if done or scope.source_rows_ready(buffer, adapter.max_record_bytes):
+                if current.position >= cursor.position and scope.at_limit:
+                    scope.close()
                     return
                 line, separator, tail = buffer.partition(b"\n")
                 if (
@@ -308,10 +349,9 @@ async def collect_anthropic_original(
                 )
                 if not isinstance(key, str):
                     raise SourceError("source_framing")
-                with (
-                    owner.repository(read_only=True) as repository,
-                    prepared.use_managed_repository(repository),
-                ):
+                scope.start_row(len(raw))
+                repository = scope.repository
+                with prepared.use_managed_repository(repository):
                     indexed = repository.connection.execute(
                         "SELECT receipt_sha256,record_json FROM batch_prepared_members "
                         "WHERE run_id=? AND shard_id=? AND member_key=?",
@@ -360,9 +400,10 @@ async def collect_anthropic_original(
                         raw,
                         screened,
                         anthropic_bind_responses=bind_responses,
+                        scope=scope,
                     )
-                    budget.result_rows += 1
                 elif screened[1].kind == "provider_error":
+                    scope.close()
                     _compare_failure_replay(owner, job_id, key, screened[1])
                 current = current.model_copy(
                     update={"position": current.position + 1, "prefix_sha256": after}
@@ -371,6 +412,7 @@ async def collect_anthropic_original(
             else:
                 if len(buffer) >= adapter.max_record_bytes:
                     raise SourceError("source_limit")
+                scope.before_source_read()
                 try:
                     chunk = await budget.call(partial(anext, stream))
                 except StopAsyncIteration:
@@ -380,7 +422,14 @@ async def collect_anthropic_original(
                     if received > adapter.max_source_bytes:
                         raise SourceError("source_limit")
                     buffer.extend(chunk)
+                    if scope.progress is not None:
+                        scope.progress.receive(len(chunk))
+        scope.close()
+    except (BudgetExhausted, IntegrityError, OSError):
+        scope.flush()
+        raise
     finally:
+        scope.discard()
         await budget.close_reader(stream)
     if current.position < cursor.position:
         raise SourceError("source_conflict")

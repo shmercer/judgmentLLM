@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from judgmentllm._auth import _resolve_credentials
+from judgmentllm._batch_progress import start_managed_collection
 from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
     BatchSubmitLimitsV1,
+    OpenAIBatchStatusV1,
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution._managed_openai_operations import (
@@ -158,7 +160,7 @@ async def run_managed_openai_ordinary(
         managed_executor(ManagedCatalog(root, wait_for_scope=True), run_id) as owner,
         ExitStack() as sources,
     ):
-        with owner.repository(read_only=True) as repository:
+        with owner.snapshot_repository() as repository:
             manifest = _load_manifest(repository, run_id, unsealed=False)
             if (
                 not isinstance(manifest, ExecutableRunManifestV13)
@@ -177,12 +179,14 @@ async def run_managed_openai_ordinary(
                 _require_control_bounds,
             )
 
-            _require_control_bounds(budget, manifest.ordinary_partition)
+            _require_control_bounds(
+                budget, manifest.ordinary_partition, submit=action == "submit"
+            )
             if manifest.ordinary_partition is None and manifest.batch_shard_count != 1:
                 raise IntegrityError(
                     "Managed ordinary OpenAI Batch lacks its sealed wave plan."
                 )
-            require_sdk()
+            start_managed_collection(repository, run_id)
             adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
             prepared = sources.enter_context(
                 _reopen_prepared_run(
@@ -205,6 +209,7 @@ async def run_managed_openai_ordinary(
                 _require_direct_generation(manifest)
             prepared.detach_managed_sources()
         try:
+            require_sdk()
             if manifest.ordinary_partition is not None:
                 from judgmentllm.execution._managed_openai_waves import (
                     run_managed_openai_waves,
@@ -409,6 +414,8 @@ async def collect_original(
     shard: OpenAIBatchShardV1,
     approval: ManagedBatchApprovalV1,
     intents: list[BatchOperationIntentV1] | tuple[BatchOperationIntentV1, ...],
+    *,
+    prefetched: OpenAIBatchStatusV1 | None = None,
 ) -> BatchOperationReceiptV1 | None:
     accepted_upload = None
     for intent in intents:
@@ -435,7 +442,7 @@ async def collect_original(
                 if action == "wait" and budget.scheduled is None
                 else 1
             )
-            status = await poll_accepted_openai_job(
+            status = prefetched or await poll_accepted_openai_job(
                 owner, adapter, budget, intent, result
             )
             for _ in range(1, polls):

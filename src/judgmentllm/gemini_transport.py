@@ -37,12 +37,17 @@ from judgmentllm.google_sdk import (
     GoogleWireRuntime,
 )
 from judgmentllm.models import PairTask, ResponseItem
+from judgmentllm.native_capabilities import ordinary_native_authority
 from judgmentllm.native_schema import NativeProjectionScopeV1
 from judgmentllm.native_schema_v2 import (
     NativeSchemaProjectionV2,
     project_native_schema_v2,
 )
-from judgmentllm.native_selection import NativeFeature, _features
+from judgmentllm.native_selection import (
+    NativeExecutionScopeUnavailable,
+    NativeFeature,
+    _features,
+)
 from judgmentllm.output_commitments import (
     MemberPropertyOrder,
     _property_orders,
@@ -134,6 +139,10 @@ class GeminiProductionContext:
         )
 
     @property
+    def capability_scope(self) -> NativeProjectionScopeV1:
+        return self.scope.model_copy(update={"sdk_version": self.required_sdk_version})
+
+    @property
     def api_scope(self) -> Literal["gemini-developer-generate-content-v1beta-v1"]:
         return "gemini-developer-generate-content-v1beta-v1"
 
@@ -169,8 +178,13 @@ def _checked_context(context: GeminiProductionContext) -> GeminiProductionContex
     ):
         raise TransportIntegrityError()
     qualifier = context.kind != "gemini-production-v1"
+    package_g = (
+        context.kind == "gemini-study-candidate-v1"
+        and scope.model == "gemini-3.5-flash-lite"
+    )
     if context.google_wire_runtime is not None and (
-        context.google_wire_runtime != GOOGLE_WIRE_RUNTIME or qualifier
+        context.google_wire_runtime != GOOGLE_WIRE_RUNTIME
+        or (qualifier and not package_g)
     ):
         raise TransportIntegrityError()
     if qualifier != (context.source_commit is not None):
@@ -288,7 +302,9 @@ class GeminiSelectionV1(_TransportModel):
     requested_mechanism: NativeTransportMechanism | None
     mechanism: GeminiMechanism | Literal["text"]
     native_support: Literal["supported", "unsupported", "unknown"]
-    authority_kind: Literal["reviewed", "unqualified", "qualification_probe"]
+    authority_kind: Literal[
+        "reviewed", "documented", "unqualified", "qualification_probe"
+    ]
     features: tuple[NativeFeature, ...]
     authority_sha256: SHA256
     parent_commitment_sha256: SHA256 | None = None
@@ -358,9 +374,17 @@ def _verify_selection(
 ) -> None:
     expected_route = spec.prompt.native_mechanism
     qualifier = context.kind != "gemini-production-v1"
+    documented = (
+        ordinary_native_authority(spec, context.capability_scope, contract, service)
+        if not qualifier
+        and _reviewed_profile(context, spec.prompt.native_mechanism) is None
+        else None
+    )
     authority_kind = (
         "qualification_probe"
         if qualifier
+        else "documented"
+        if documented is not None
         else "reviewed"
         if _reviewed_profile(context, spec.prompt.native_mechanism) is not None
         else "unqualified"
@@ -369,7 +393,7 @@ def _verify_selection(
         selection.policy != spec.prompt.structured_output
         or selection.requested_mechanism != spec.prompt.native_mechanism
         or selection.features != _features(contract)
-        or selection.authority_sha256 != _authority_sha256(context)
+        or selection.authority_sha256 != (documented or _authority_sha256(context))
         or selection.authority_kind != authority_kind
         or selection.mechanism not in {"text", expected_route}
         or (parent is None) != (selection.parent_commitment_sha256 is None)
@@ -391,6 +415,8 @@ def _verify_selection(
         service,
         spec.generation,
     )
+    if documented is not None:
+        support = "supported"
     if selection.native_support != support:
         raise TransportIntegrityError()
     if selection.mechanism != "text":
@@ -422,6 +448,14 @@ def _selection(
         context, features, spec.prompt.native_mechanism, service, spec.generation
     )
     qualifier = context.kind != "gemini-production-v1"
+    documented = (
+        ordinary_native_authority(spec, context.capability_scope, contract, service)
+        if not qualifier
+        and _reviewed_profile(context, spec.prompt.native_mechanism) is None
+        else None
+    )
+    if documented is not None:
+        support = "supported"
     if parent is not None:
         mechanism = parent.mechanism
     elif policy == "text":
@@ -429,7 +463,7 @@ def _selection(
     elif support == "supported" or (qualifier and support != "unsupported"):
         mechanism = cast(GeminiMechanism, spec.prompt.native_mechanism)
     elif policy == "native" or (spec.strict_capabilities and support == "unknown"):
-        raise ValueError("Native output requires reviewed exact-scope qualification.")
+        raise NativeExecutionScopeUnavailable(support)
     else:
         mechanism = "text"
     native = mechanism != "text"
@@ -447,11 +481,13 @@ def _selection(
         native_support=support,
         authority_kind="qualification_probe"
         if qualifier
+        else "documented"
+        if documented is not None
         else "reviewed"
         if _reviewed_profile(context, spec.prompt.native_mechanism) is not None
         else "unqualified",
         features=features,
-        authority_sha256=_authority_sha256(context),
+        authority_sha256=documented or _authority_sha256(context),
         parent_commitment_sha256=None if parent is None else parent.commitment_sha256,
     )
     _verify_selection(result, spec, contract, context, parent, service)
@@ -698,6 +734,8 @@ def build_output_commitment_v6(
             presentation_version=presentation_version,
             service_policy_version=service_policy_version,
         )
+    except NativeExecutionScopeUnavailable:
+        raise
     except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
         raise TransportIntegrityError() from None
 
@@ -1224,6 +1262,8 @@ def prepare_production_request(
         ):
             raise TransportIntegrityError()
         return prepared
+    except NativeExecutionScopeUnavailable:
+        raise
     except (
         ValueError,
         TypeError,

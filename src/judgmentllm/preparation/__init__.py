@@ -46,6 +46,7 @@ from judgmentllm.config import (
 from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
 from judgmentllm.io import _revalidate_record  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.models import PairTask, ResponseItem
+from judgmentllm.native_selection import NativeExecutionScopeUnavailable
 from judgmentllm.output_commitments import resolve_schema_selection
 from judgmentllm.persistence.artifacts import ArtifactStore, open_regular_file
 from judgmentllm.persistence.generation import build_generation_commitment
@@ -77,7 +78,9 @@ from judgmentllm.preparation.freezing import (
     FileGenerationWitnesses,
     FileSignature,
     PreparationError,
+    apfs_source_signature,
     chunks,
+    open_original_apfs_source,
     require_signature,
     signature,
     verify_original,
@@ -124,6 +127,9 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.records import index_digest  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.preparation.session import PreparedRun as PreparedRun
 from judgmentllm.preparation.session import RequestDependency as RequestDependency
+from judgmentllm.preparation.store_identity import (
+    new_original_live_store_identity_version,
+)
 
 if TYPE_CHECKING:
     from judgmentllm.anthropic_transport import AnthropicProductionContext
@@ -137,10 +143,16 @@ def _checkpoint(stage: str, source_id: str | None = None) -> None:
     """Deterministic fault-injection seam; receives identities, never content."""
 
 
-def _memory_source(path: Path) -> tuple[bytes, FileSignature, str]:
+def _memory_source(
+    path: Path, *, apfs_bound: bool = False
+) -> tuple[bytes, FileSignature, str]:
     """Read one assessment document in memory with independent verification."""
-    with path.open("rb") as stream:
-        generation = signature(path, stream)
+    with open_original_apfs_source(path) if apfs_bound else path.open("rb") as stream:
+        generation = (
+            apfs_source_signature(path, stream)
+            if apfs_bound
+            else signature(path, stream)
+        )
         data = bytearray()
         for block in chunks(stream):
             data.extend(block)
@@ -366,6 +378,19 @@ def _manifest(
             initial_transport_count=0,
             initial_transport_sha256="0" * 64,
         )
+        if spec.execution.original_only:
+            from judgmentllm.preparation.store_identity import (
+                original_live_store_digest,
+                require_original_live_store_path,
+            )
+
+            require_original_live_store_path(builder.repository.root, builder.run_id)
+            version = new_original_live_store_identity_version()
+            if version is not None:
+                manifest_data["original_live_store_identity_version"] = version
+            manifest_data["original_live_store_sha256"] = original_live_store_digest(
+                builder.repository.root, builder.run_id, version=version
+            )
     if isinstance(spec, RunSpecV3) and manifest_type in (
         ExecutableRunManifestV4,
         ExecutableRunManifestV5,
@@ -547,8 +572,12 @@ def prepare_run(
         )
         initial: tuple[FileSignature, str] | None = None
         discovered: dict[str, tuple[FileSignature, str]] = {}
+        concurrency_supplied: bool | None = None
         if origin is None:
             assert isinstance(spec_or_path, (RunSpec, RunSpecV2, RunSpecV3))
+            concurrency_supplied = (
+                "concurrency" in spec_or_path.execution.model_fields_set
+            )
             spec = validate_run_spec(
                 spec_or_path,
                 _cache_policy_version=2
@@ -823,6 +852,11 @@ def prepare_run(
                 checkpoint=_checkpoint,
                 memory_source=_memory_source,
                 record_reader=_read_record,
+                apfs_live_sources=(
+                    isinstance(spec, RunSpecV3)
+                    and spec.execution.original_only
+                    and new_original_live_store_identity_version() == 2
+                ),
             )
             builder.initial_root = initial
             builder.discovered = discovered
@@ -873,6 +907,11 @@ def prepare_run(
                 gemini_stream_result_file=_gemini_stream_result_file,
                 staged_batch_partition=_batch_job_targets is not None,
             )
+            if (
+                isinstance(manifest, ExecutableRunManifestV20)
+                and repository.managed_authority
+            ):
+                manifest = manifest.with_provider_capacity()
             if _batch_adapter is not None:
                 if not isinstance(
                     manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
@@ -917,6 +956,11 @@ def prepare_run(
                 managed_explicit = (
                     repository.managed_authority and manifest.cache_policy_version == 3
                 )
+                processing_capacity = (
+                    spec.execution.batch_capacity
+                    if isinstance(spec, RunSpecV3)
+                    else None
+                )
                 partition = (
                     (
                         _openai_partition_override
@@ -931,6 +975,12 @@ def prepare_run(
                     and manifest.batch_context.limits == BatchLimitsV1()
                     else None
                 )
+                if (
+                    partition is not None
+                    and repository.managed_authority
+                    and not managed_explicit
+                ):
+                    partition = partition.with_provider_capacity()
                 messages_partition = None
                 if (
                     _ordinary_anthropic_batch
@@ -947,9 +997,44 @@ def prepare_run(
                         )
                     else:
                         messages_partition = anthropic_partition(spec)
+                    original_concurrency_supplied = (
+                        concurrency_supplied
+                        if concurrency_supplied is not None
+                        else "concurrency" in spec.execution.model_fields_set
+                    )
+                    if (
+                        messages_partition is not None
+                        and repository.managed_authority
+                        and not managed_explicit
+                    ):
+                        if messages_partition.envelope_version == 2:
+                            messages_partition = (
+                                messages_partition.with_provider_capacity(
+                                    spec.execution.concurrency
+                                    if original_concurrency_supplied
+                                    else None
+                                )
+                            )
+                        elif original_concurrency_supplied:
+                            messages_partition = messages_partition.model_copy(
+                                update={
+                                    "max_in_flight_jobs": spec.execution.concurrency
+                                }
+                            )
                 if _anthropic_job_targets is not None and messages_partition is None:
                     raise ValueError(
                         "Job targets require ordinary Anthropic Batch preparation"
+                    )
+                if processing_capacity is not None and (
+                    not isinstance(manifest, ExecutableRunManifestV20)
+                    and (partition is None or partition.original_admission is None)
+                    and (
+                        messages_partition is None
+                        or messages_partition.original_admission is None
+                    )
+                ):
+                    raise ValueError(
+                        "execution.batch_capacity requires the managed study partition"
                     )
                 shard_count, member_count, digest = preseal_batches(
                     builder,
@@ -974,6 +1059,7 @@ def prepare_run(
                         shard_count > 1
                         or member_count > 32
                         or _openai_partition_override is not None
+                        or processing_capacity is not None
                         or manifest.cache_policy_version == 3
                     )
                     if not wave_run:
@@ -1125,6 +1211,8 @@ def prepare_run(
             prepared.close()
         elif repository is not None:
             repository.close()
+        if isinstance(error, NativeExecutionScopeUnavailable):
+            raise
         if isinstance(error, (OSError, ValueError, yaml.YAMLError)):
             raise PreparationError(
                 "source/configuration validation failed during preparation"
@@ -1512,7 +1600,11 @@ def _restore_context(
             source = by_location.get(str(path))
             if source is None:
                 raise PreparationError("configuration discovered an unfrozen source")
-            data, sig, digest = _memory_source(path)
+            data, sig, digest = (
+                _memory_source(path)
+                if source.generation.apfs_volume_id is None
+                else _memory_source(path, apfs_bound=True)
+            )
             if sig != source.generation or digest != source.raw_sha256:
                 raise PreparationError(
                     "configuration source differs from frozen identity"
@@ -1589,7 +1681,12 @@ def _restore_context(
                 ) as stream:
                     template = stream.read()
             else:
-                data, sig, digest = _memory_source(Path(source.original_location))
+                path = Path(source.original_location)
+                data, sig, digest = (
+                    _memory_source(path)
+                    if source.generation.apfs_volume_id is None
+                    else _memory_source(path, apfs_bound=True)
+                )
                 if sig != source.generation or digest != source.raw_sha256:
                     raise PreparationError(
                         "template source differs from frozen identity"
@@ -1824,6 +1921,24 @@ def _reopen_prepared_run(
             manifest = checked_manifest or _load_manifest(
                 repository, run_id, unsealed=unsealed
             )
+            if manifest.original_live_store_sha256 is not None:
+                from judgmentllm.preparation.store_identity import (
+                    original_live_store_digest,
+                )
+
+                if (
+                    unsealed
+                    or use_frozen_snapshot
+                    or manifest.original_live_store_sha256
+                    != original_live_store_digest(
+                        repository.root,
+                        run_id,
+                        version=manifest.original_live_store_identity_version,
+                    )
+                ):
+                    raise PreparationError(
+                        "original live execution requires its committed seal and original store"
+                    )
             if (
                 isinstance(manifest, ExecutableRunManifestV8)
                 and (manifest.task_kind == "rubric" or manifest.requires_bound_seal)

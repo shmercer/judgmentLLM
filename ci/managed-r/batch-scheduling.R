@@ -1,0 +1,186 @@
+# Run the same saved public R workflow for each synthetic Batch provider.
+args <- commandArgs(TRUE)
+stopifnot(length(args) == 3L)
+package <- args[[1L]]
+phase <- args[[2L]]
+provider <- args[[3L]]
+library(package, character.only = TRUE)
+console <- normalizePath(Sys.getenv("MANAGED_R_CONSOLE"), mustWork = TRUE)
+stopifnot(identical(normalizePath(getNamespaceInfo(asNamespace(package), "path")),
+                    normalizePath(file.path(Sys.getenv("MANAGED_R_LIBRARY"), package))))
+options(rubricllm.backend = console, pairwisellm.backend = console)
+
+direct <- package == "rubricLLM"
+limited <- file.exists("explicit-capacity")
+study_scale <- file.exists("study-scale")
+benchmark <- file.exists("benchmark-requests")
+members <- if (benchmark) {
+  scan("benchmark-requests", integer(), quiet = TRUE)
+} else if (study_scale) 10001L else 3L
+jobs_expected <- if (benchmark) scan("benchmark-jobs", integer(), quiet = TRUE) else 3L
+capture <- if (benchmark) readLines("benchmark-capture", warn = FALSE) else "full"
+job_limit <- if (!study_scale) 1L
+capacity <- if (limited) list(basis = "total", amount = 2L)
+initial_jobs <- if (limited) 2L else jobs_expected
+store <- "batch-store"
+route <- switch(provider,
+  openai = c("responses", "gpt-6-luna", "openai.responses.text.format"),
+  anthropic = c("messages", "claude-haiku-5-5", "anthropic.messages.output_config.format"),
+  gemini = c("models.generate_content", "gemini-3.5-flash-lite",
+             "gemini.generate_content.response_json_schema"))
+ids <- sprintf(if (study_scale) "%05d" else "%03d", seq_len(members))
+samples <- rep(c("Add a bench by the gate.", "Plant a maple for shade.", "Leave room to walk."),
+               length.out = members)
+labels <- if (provider == "gemini") c("top", "001") else rep("middle", 2L)
+
+create_run <- function() {
+  if (direct) {
+    rubric <- rubric_spec("park", "Support a change to the park.", list(
+      rubric_trait("01", "Clarity", "Identify a change.", stats::setNames(c(0, 4), c("low", labels[1L]))),
+      rubric_trait("02", "Support", "Assess the reason.", stats::setNames(c(0, 7), c("low", labels[2L])))))
+    spec <- scoring_spec(provider, route[[1L]], route[[2L]],
+      rubric_responses(data.frame(ID = ids, text = samples)), rubric,
+      capture = capture, generation = generation_spec(max_output_tokens = 500L),
+      execution = execution_spec("batch_native", grouping = "grouped",
+                                 explanations = FALSE, cache_policy = "off"),
+      prompt = prompt_spec(structured_output = "native", native_mechanism = route[[3L]]))
+    run <- prepare_scoring_batch(spec, store, max_job_requests = job_limit, batch_capacity = capacity)
+    return(list(reference = store, seal = run$batch$manifest_sha256))
+  }
+  criteria <- data.frame(trait_id = "02", name = "Support", description = "Prefer a specific reason.")
+  if (study_scale) {
+    base_pair <- data.frame(ID1 = "anchor", ID2 = ids)
+    pairs <- make_pairwise_batch_schedule(base_pair, criteria, include_reversals = FALSE)
+    ids <- c("anchor", ids)
+    samples <- c("Repair the walking path.", samples)
+  } else {
+    base_pair <- data.frame(ID1 = ids[1L], ID2 = ids[2L])
+    pairs <- make_pairwise_batch_schedule(base_pair, criteria, repetitions = 2L, include_reversals = TRUE)
+    pairs <- pairs[seq_len(3L), , drop = FALSE]
+  }
+  spec <- pairwise_spec(provider, route[[1L]], route[[2L]],
+    write_pairwise_responses(data.frame(item_id = ids, text = samples), "essays.jsonl"), criteria,
+    write_pairwise_pairs(pairs, "pairs.jsonl"), capture = capture, allow_ties = FALSE,
+    execution = pairwise_execution("batch_native", grouping = "independent",
+                                   explanations = FALSE, cache_policy = "off"),
+    generation = pairwise_generation(max_output_tokens = 500L),
+    prompt = pairwise_prompt(structured_output = "native", native_mechanism = route[[3L]]))
+  run <- prepare_pairwise_batch(spec, pairs, "park", store, max_job_requests = job_limit,
+                                batch_capacity = capacity, progress = FALSE)
+  list(reference = run$reference, pairs = pairs, seal = run$reference$source_manifest_sha256)
+}
+
+check_status <- function(saved, accepted, missing = NULL) {
+  status <- if (direct) scoring_status(saved$reference) else pairwise_batch_status(saved$reference)
+  jobs <- status$data$original_progress
+  if (!is.null(missing)) stopifnot(status$data$batch$missing_members == missing)
+  stopifnot(identical(status$data$source_manifest_sha256, saved$seal),
+            status$data$batch$jobs == jobs_expected, status$data$batch$accepted_jobs == accepted,
+            status$data$batch$unresolved_operations == 0L,
+            jobs$prepared == jobs_expected, jobs$accepted == accepted, jobs$uncertain == 0L,
+            jobs$unsubmitted == jobs_expected - accepted,
+            jobs$observed_processing + jobs$observed_terminal + jobs$accepted_without_status == accepted)
+  if (status$data$batch$missing_members == 0L) {
+    stopifnot(jobs$observed_terminal == accepted, !status$data$batch$accepted_collection_pending)
+  }
+  if (limited && accepted == initial_jobs) {
+    stopifnot(jobs$previously_capacity_deferred == 3L - accepted,
+              status$data$processing_capacity$basis == "total",
+              status$data$processing_capacity$unit == "physical_requests",
+              status$data$processing_capacity$known_remaining >= 0L)
+  }
+  invisible(status)
+}
+
+collect <- function(saved, advance = FALSE, final = FALSE, seconds = NULL) {
+  wait <- if (!is.null(seconds)) seconds else if (final && study_scale) 1800 else if (final || advance) 7 else 2
+  if (direct) {
+    result <- collect_scoring_batch(saved$reference, advance_waves = advance, progress = FALSE,
+                                    save_reference = final, wait_seconds = wait,
+                                    poll_interval_seconds = 0.5)
+    return(attr(result, "bundle_id"))
+  }
+  result <- collect_pairwise_batch(saved$reference, advance_waves = advance, progress = FALSE,
+                                   wait_seconds = wait, poll_interval_seconds = 0.5)
+  result$result_cut
+}
+
+if (phase == "prepare") {
+  saved <- create_run()
+  saveRDS(saved, "saved-run.rds")
+  check_status(saved, 0L, members)
+} else {
+  saved <- readRDS("saved-run.rds")
+  if (phase == "submit") {
+    check_status(saved, 0L, members)
+    if (direct) submit_scoring_batch(saved$reference)
+    else submit_pairwise_batch(saved$reference, progress = FALSE)
+    check_status(saved, initial_jobs, members)
+  } else if (phase == "pending") {
+    collect(saved)
+    check_status(saved, initial_jobs, members)
+  } else if (phase == "capacity-freed") {
+    collect(saved, seconds = 15)
+    check_status(saved, 2L, 2L)
+  } else if (phase == "advance") {
+    collect(saved, advance = TRUE)
+    check_status(saved, 3L, 2L)
+  } else if (phase == "third-finished") {
+    stopifnot(study_scale)
+    collect(saved, seconds = 90)
+    check_status(saved, 3L, members - 1L)
+  } else if (phase == "interrupt-collection") {
+    stopifnot(study_scale)
+    tryCatch(collect(saved, seconds = 120), error = function(e) message(conditionMessage(e)))
+    stopifnot(file.exists("interrupted-collection"))
+    check_status(saved, 3L, members - 1L)
+  } else if (phase == "collect") {
+    started <- proc.time()[["elapsed"]]
+    cut <- collect(saved, final = TRUE)
+    elapsed <- proc.time()[["elapsed"]] - started
+    if (study_scale) {
+      status <- check_status(saved, jobs_expected)
+      missing <- status$data$batch$missing_members
+      message(sprintf("Saved study-scale cut has %d of %d physical members.",
+                      members - missing, members))
+      if (benchmark) {
+        cat(sprintf("%.6f,%d\n", elapsed, members - missing),
+            file = "benchmark-collection.csv", append = TRUE)
+      }
+      if (!is.null(cut)) saveRDS(cut, "saved-cut.rds")
+      if (missing == 0L) {
+        stopifnot(!is.null(cut))
+        file.create("study-scale-completed")
+      }
+    } else {
+      stopifnot(!is.null(cut))
+      saveRDS(cut, "saved-cut.rds")
+      check_status(saved, 3L, 0L)
+    }
+  } else if (phase == "reopen") {
+    check_status(saved, jobs_expected, 0L)
+    cut <- readRDS("saved-cut.rds")
+    if (direct) {
+      report <- scoring_batch_coverage(saved$reference, cut)
+      results <- report$results
+      usage <- report$usage
+      stopifnot(report$overall$planned_scores == 2L * members, report$overall$admitted_scores == 2L * members,
+                nrow(results) == 2L * members,
+                setequal(paste(results$item_id, results$trait_id),
+                         as.vector(outer(ids, c("01", "02"), paste))),
+                all(results$category_label == labels[match(results$trait_id, c("01", "02"))]))
+    } else {
+      report <- import_pairwise_batch_results(saved$pairs, reference = saved$reference, result_cut = cut)
+      results <- report$scientific
+      usage <- pairwise_request_usage(report)
+      stopifnot(identical(results$pair_uid, saved$pairs$pair_uid), all(results$status == "accepted"),
+                identical(results$winner_id, vapply(saved$pairs$presented_order, `[[`, "", 1L)))
+    }
+    input_tokens <- if (provider == "openai") 20L else 7L
+    output_tokens <- if (provider == "openai") 10L else 3L
+    stopifnot(nrow(usage) == members, !anyDuplicated(usage$attempt_id),
+              setequal(usage$attempt_id, results$attempt_id),
+              all(usage$input_tokens == input_tokens), all(usage$output_tokens == output_tokens))
+  } else stop("Unknown installed Batch scheduling phase.")
+}
+cat("Verified installed Batch scheduling", package, provider, phase, "\n")

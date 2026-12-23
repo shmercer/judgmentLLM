@@ -15,7 +15,7 @@ from typing import Literal, TypeGuard, cast
 
 from pydantic import Field
 
-from judgmentllm.config import RunSpecification
+from judgmentllm.config import ORIGINAL_LIVE_ROUTES, RunSpecification
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.persistence.artifacts import ArtifactStore
 from judgmentllm.persistence.authority import directory_uses_authority
@@ -164,7 +164,8 @@ def require_explicit_retry_account(manifest: ExecutableManifest) -> None:
 def allows_additional_attempts(manifest: ExecutableManifest) -> bool:
     """Check whether the verified preparation permits attempts beyond the originals."""
     return not (
-        type(manifest) is ExecutableRunManifestV8
+        manifest.original_live_store_sha256 is not None
+        or type(manifest) is ExecutableRunManifestV8
         and manifest.task_kind == "pairwise"
         and manifest.requires_bound_seal
     )
@@ -172,10 +173,10 @@ def allows_additional_attempts(manifest: ExecutableManifest) -> bool:
 
 def run_allows_additional_attempts(repository: Repository, run: RunRecord) -> bool:
     """Resolve the sealed capability for callers without an open preparation."""
-    if run.manifest_sha256 is None or (run.task_kind, run.provider, run.endpoint) != (
-        "pairwise",
-        "mock",
-        "synthetic",
+    route = (run.provider, run.endpoint)
+    if run.manifest_sha256 is None or (
+        route not in ORIGINAL_LIVE_ROUTES
+        and (run.task_kind, *route) != ("pairwise", "mock", "synthetic")
     ):
         return True
     return allows_additional_attempts(
@@ -187,7 +188,7 @@ def require_additional_attempts(allowed: bool) -> None:
     if not allowed:
         raise LifecycleError(
             "unsupported_capability",
-            "Bound synthetic Decisions comparisons support original continuation only.",
+            "This sealed run supports original continuation only.",
         )
 
 

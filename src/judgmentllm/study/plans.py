@@ -14,6 +14,7 @@ from judgmentllm.config import (
     RunSpecV3,
     validate_run_spec_json,
 )
+from judgmentllm.google_sdk import GOOGLE_SDK_RUNTIME, GOOGLE_WIRE_RUNTIME
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.planning import stable_id
 from judgmentllm.preparation import open_prepared_run, prepare_run
@@ -24,13 +25,15 @@ from judgmentllm.study.definitions import (
     EXTENSION_CAPS,
     HOLISTIC,
     MODELS,
-    ROUTES,
+    PACKAGE_G_MODELS,
+    PACKAGE_G_NATIVE_ADMISSION,
     STUDY_VERSION,
     SUITES,
     TRAIT9,
     configuration,
     library,
     source_inventory,
+    study_route,
 )
 from judgmentllm.study.records import (
     Case,
@@ -44,6 +47,19 @@ from judgmentllm.transport import physical_identity
 
 
 def suite_selections(suite: SuiteName) -> tuple[Selection, ...]:
+    if suite == PACKAGE_G_NATIVE_ADMISSION:
+        return tuple(
+            Selection(
+                provider=cast(Any, provider),
+                model=model,
+                scenario=cast(Literal["grouped_scores", "cj"], scenario),
+                tier=tier,
+                trait_id=trait,
+                package_g=True,
+            )
+            for provider, model, tier in PACKAGE_G_MODELS
+            for scenario, trait in (("grouped_scores", None), ("cj", "support"))
+        )
     selections: list[Selection] = []
     for provider, model in MODELS:
         if suite in {"reasoning_comparison", "temperature_acceptance"}:
@@ -118,6 +134,27 @@ def selected_configuration(
         account_scope,
         capture,
     )
+    if selection.package_g:
+        root = package.resolve() / "package-g"
+        inputs = {
+            "responses.jsonl": "1d32cfd42d3d211a043c69fe15a7a05a6c0bfe385a2de10f86b8174cb820bef4",
+            "pairs.jsonl": "011dd8c26874fe392229066f825f793bdb662a7c754a4cb358bb2038b0c4fb16",
+        }
+        if root.is_symlink() or any(
+            (root / name).is_symlink()
+            or bytes_digest((root / name).read_bytes()) != digest
+            for name, digest in inputs.items()
+        ):
+            raise ValueError("Package G admission source bytes differ")
+        spec.input = InputSpec(path=root / "responses.jsonl", format="jsonl")
+        spec.execution.tier = None
+        if selection.scenario == "cj":
+            spec.pairs = InputSpec(path=root / "pairs.jsonl", format="jsonl")
+            spec.criteria = [row for row in spec.criteria if row.trait_id == "support"]
+        identity = "package-g-native-" + bytes_digest(
+            canonical_bytes({"original_configuration_id": identity, "inputs": inputs})
+        )
+        spec.output_path = Path("study-output") / identity
     if selection.control_condition is not None:
         generation: dict[str, Any] = {
             "max_output_tokens": EXTENSION_CAPS[selection.scenario]
@@ -145,11 +182,13 @@ def selected_configuration(
     return identity, spec
 
 
-def prepare(spec: RunSpecV3, source: str, store: Path, run_id: str) -> Any:
-    _, _, sdk, version, _ = ROUTES[spec.provider]
+def prepare(
+    spec: RunSpecV3, source: str, store: Path, run_id: str, *, package_g: bool = False
+) -> Any:
+    _, _, sdk, version, _ = study_route(spec.provider, package_g=package_g)
     if importlib.metadata.version(sdk) != version:
         raise ValueError("Pinned candidate SDK differs")
-    context = candidate_context(spec, source)
+    context = candidate_context(spec, source, package_g=package_g)
     from judgmentllm.planning import CapabilityProfile
 
     profile = CapabilityProfile(
@@ -186,7 +225,8 @@ def request_for(prepared: Any, selection: Selection | None = None) -> Any:
             )
             or (
                 request.response is not None
-                and request.response.item_id != "essay_demo_001"
+                and request.response.item_id
+                != ("001" if selection.package_g else "essay_demo_001")
             )
         ):
             continue
@@ -222,6 +262,9 @@ def build_proposal(
     directory.mkdir(parents=True, exist_ok=False)
     calls: list[Case] = []
     for index, selection in enumerate(suite_selections(suite)):
+        _, _, _, sdk_version, api_version = study_route(
+            selection.provider, package_g=bool(selection.package_g)
+        )
         config_id, spec = selected_configuration(
             package,
             selection,
@@ -233,7 +276,11 @@ def build_proposal(
             "study-run", source, suite, config_id, selection.model_dump(mode="json")
         )
         with prepare(
-            spec, source, directory / "preparation" / case_id, run_id
+            spec,
+            source,
+            directory / "preparation" / case_id,
+            run_id,
+            package_g=bool(selection.package_g),
         ) as prepared:
             wires = list(request_for(prepared, selection))
             if len(wires) != 1:
@@ -284,8 +331,8 @@ def build_proposal(
                     transport_sha256=transport.commitment_sha256,
                     dependency_sha256=wire.dependency_sha256,
                     features=output.selection.features,
-                    sdk_version=ROUTES[spec.provider][3],
-                    api_version=ROUTES[spec.provider][4],
+                    sdk_version=sdk_version,
+                    api_version=api_version,
                     mechanism=transport.mechanism,
                     account_scope=account_scope,
                     max_output_tokens=cast(int, spec.generation.max_output_tokens),
@@ -357,7 +404,10 @@ def load_proposal(directory: Path, digest: str) -> Proposal:
         )
         if case.case_id != f"case-{index + 1:02d}" or case.run_id != expected_run:
             raise ValueError("Case or physical run identity differs")
-        _, _, sdk, version, _ = ROUTES[case.selection.provider]
+        package_g = bool(case.selection.package_g)
+        _, _, sdk, version, _ = study_route(
+            case.selection.provider, package_g=package_g
+        )
         if importlib.metadata.version(sdk) != version:
             raise ValueError("Pinned SDK differs")
         spec = validate_run_spec_json(case.specification_json)
@@ -378,6 +428,7 @@ def load_proposal(directory: Path, digest: str) -> Proposal:
             proposal.source_commit,
             directory / "preparation" / case.case_id,
             case.run_id,
+            package_g=package_g,
         ) as prepared:
             matching = list(request_for(prepared, case.selection))
             if len(matching) != 1:
@@ -390,21 +441,30 @@ def verify_wire(case: Case, wire: Any) -> None:
     output = wire.output_commitment
     identity = wire.transport_commitment.identity
     scope = output.scope
+    endpoint, _, sdk, _, api = study_route(
+        case.selection.provider, package_g=bool(case.selection.package_g)
+    )
+    runtime = getattr(wire.transport_commitment, "google_wire_runtime", None)
+    modern_google = case.selection.provider == "gemini" and bool(
+        case.selection.package_g
+    )
+    if runtime != (GOOGLE_WIRE_RUNTIME if modern_google else None):
+        raise ValueError("Case SDK wire runtime differs")
     if (
         scope.provider,
         scope.model,
         scope.endpoint,
         scope.sdk_package,
-        scope.sdk_version,
+        GOOGLE_SDK_RUNTIME if modern_google else scope.sdk_version,
         scope.api_version,
-        ROUTES[scope.provider][4],
+        api,
         output.service_policy.account_scope,
         wire.generation.max_output_tokens,
     ) != (
         case.selection.provider,
         case.selection.model,
-        ROUTES[case.selection.provider][0],
-        ROUTES[case.selection.provider][2],
+        endpoint,
+        sdk,
         case.sdk_version,
         None if case.selection.provider == "openai" else case.api_version,
         case.api_version,

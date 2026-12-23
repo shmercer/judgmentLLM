@@ -31,7 +31,7 @@ from judgmentllm.gemini_transport import (
     production_context_digest,
 )
 from judgmentllm.models import PairTask, ResponseItem
-from judgmentllm.native_selection import NativeFeature
+from judgmentllm.native_selection import NativeExecutionScopeUnavailable, NativeFeature
 from judgmentllm.persistence.hashing import bytes_digest, canonical_bytes
 from judgmentllm.persistence.repository import ReadOnlyRepository
 from judgmentllm.planning import plan_record
@@ -171,7 +171,7 @@ def test_exact_profile_and_provenance() -> None:
 
 def test_historical_profile_cannot_authorize_new_service_policy(tmp_path: Path) -> None:
     for policy, strict in (("native", False), ("auto", True)):
-        with pytest.raises(TransportIntegrityError):
+        with pytest.raises(NativeExecutionScopeUnavailable):
             prepare(tmp_path, policy=policy, strict=strict, service_policy_version=2)
     fresh, _, _, _ = prepare(tmp_path, policy="auto", service_policy_version=2)
     assert fresh.output_commitment.service_policy is not None
@@ -282,7 +282,7 @@ def test_grouped_and_all_unqualified_features_stay_unknown(tmp_path: Path) -> No
     spec, dep, _ = case(tmp_path, policy="native", grouped=True)
     spec.model = MODEL
     context = production_context(spec)
-    with pytest.raises(TransportIntegrityError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         build_output_commitment_v6(spec, dep.request, context)
     for feature in (
         "rubric_grouped",
@@ -299,7 +299,7 @@ def test_grouped_and_all_unqualified_features_stay_unknown(tmp_path: Path) -> No
     output = build_output_commitment_v6(spec, dep.request, context)
     assert output.selection.mechanism == "text"
     spec.strict_capabilities = True
-    with pytest.raises(TransportIntegrityError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         build_output_commitment_v6(spec, dep.request, context)
 
 
@@ -328,7 +328,7 @@ def test_generation_qualification_does_not_expand(tmp_path: Path) -> None:
     assert facts is not None and facts.fixture_tested and not facts.live_qualified
     assert wire.generation == generation
     # Documented sampler syntax is not reviewed native sampling qualification.
-    with pytest.raises(TransportIntegrityError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         prepare(
             tmp_path,
             policy="native",
@@ -456,7 +456,7 @@ async def test_current_native_runtime_requires_its_own_profile_at_forwarding(
     from judgmentllm.providers import gemini as provider
 
     historical = registry._QUALIFIED_PROFILES
-    with pytest.raises(TransportIntegrityError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         prepare(tmp_path, policy="native", current_runtime=True)
     text, _, _, context = prepare(tmp_path, policy="auto", current_runtime=True)
     assert text.output_commitment.selection.authority_kind == "unqualified"

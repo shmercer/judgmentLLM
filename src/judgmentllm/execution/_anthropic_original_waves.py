@@ -41,6 +41,7 @@ from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._anthropic_batch_retry_evidence import (
     committed_member_receipt,
 )
+from judgmentllm.execution._batch_processing import was_capacity_deferred
 from judgmentllm.execution._openai_batch_admission import _direct_store_identity
 from judgmentllm.execution._original_batch_operation import operation_is_unsent
 from judgmentllm.execution.anthropic_batch import (
@@ -241,7 +242,8 @@ def _iter_jobs(
         raise IntegrityError(
             "Anthropic Batch retry differs from the original wave count"
         )
-    previous = None
+    occupied: set[str] = set()
+    unsent = False
     remote_ids: set[str] = set()
     shards = iter_verified_batch_shards(
         repository, manifest, through=manifest.batch_shard_count - 1, bounded_reads=True
@@ -280,8 +282,11 @@ def _iter_jobs(
         claim = _owned_fact(
             repository, run_id, _CLAIM + shard.shard_id, OriginalWaveClaim
         )
+        slots = partition.original_job_limit
+        needs_release = slots is not None and shard.ordinal >= slots
         if claim is not None and (
             account is None
+            or unsent
             or (
                 claim.source_manifest_sha256,
                 claim.shard_id,
@@ -289,15 +294,10 @@ def _iter_jobs(
                 claim.requests,
             )
             != (seal, shard.shard_id, _digest(account), shard.member_count)
-            or (previous is None) != (claim.previous_release is None)
+            or needs_release != (claim.previous_release is not None)
             or (
-                previous is not None
-                and (
-                    not previous.projected
-                    or previous.receipt is None
-                    or claim.previous_release is None
-                    or claim.previous_release.create_sha256 != _digest(previous.receipt)
-                )
+                claim.previous_release is not None
+                and claim.previous_release.create_sha256 not in occupied
             )
         ):
             raise IntegrityError(
@@ -326,6 +326,7 @@ def _iter_jobs(
                 account is None
                 or claim is None
                 or create is None
+                or sender.shard_id != (shard.shard_id if slots is None else None)
                 or ((sender.nonce, sender.key_mac) != (account.nonce, account.key_mac))
             ):
                 raise IntegrityError("Anthropic wave sender lacks its account or claim")
@@ -375,6 +376,10 @@ def _iter_jobs(
             if receipt.remote_id in remote_ids:
                 raise IntegrityError("Anthropic original jobs share a provider job ID")
             remote_ids.add(receipt.remote_id)
+            if claim is not None and claim.previous_release is not None:
+                occupied.remove(claim.previous_release.create_sha256)
+            if create is not None and create.projected:
+                occupied.add(_digest(receipt))
         elif create is None and batch["state"] != "prepared":
             raise IntegrityError("Anthropic unsent wave has a changed job state")
         job = OriginalJob(
@@ -391,7 +396,7 @@ def _iter_jobs(
             raise IntegrityError(
                 "Anthropic Batch retry differs from the original wave creates"
             )
-        previous = job
+        unsent |= receipt is None
         yield job
 
 
@@ -542,7 +547,9 @@ def wave_create_receipts_at_cut(
 STUDY_STATUS_PAGE_SIZE = 128
 
 
-def _original_job_report(job: OriginalJob, seal: str) -> AnthropicOriginalJobV1:
+def _original_job_report(
+    repository: Repository, job: OriginalJob, seal: str, max_in_flight_jobs: int | None
+) -> AnthropicOriginalJobV1:
     acceptance = job.acceptance(seal)
     return AnthropicOriginalJobV1(
         ordinal=job.shard.ordinal,
@@ -551,8 +558,14 @@ def _original_job_report(job: OriginalJob, seal: str) -> AnthropicOriginalJobV1:
         if acceptance is not None
         else "acceptance_uncertain"
         if job.intent is not None
+        else "capacity_waiting"
+        if was_capacity_deferred(repository, job.shard.run_id, job.shard.shard_id)
         else "ready"
-        if job.claim is not None or job.shard.ordinal == 0
+        if (
+            job.claim is not None
+            or max_in_flight_jobs is None
+            or job.shard.ordinal < max_in_flight_jobs
+        )
         else "capacity_waiting",
         acceptance=acceptance,
         create_proof_sha256=acceptance.sha256 if acceptance is not None else None,
@@ -562,8 +575,10 @@ def _original_job_report(job: OriginalJob, seal: str) -> AnthropicOriginalJobV1:
 def original_jobs(
     repository: Repository, manifest: ExecutableRunManifestV14, seal: str
 ) -> tuple[AnthropicOriginalJobV1, ...]:
+    partition = manifest.ordinary_partition
+    assert partition is not None
     return tuple(
-        _original_job_report(job, seal)
+        _original_job_report(repository, job, seal, partition.original_job_limit)
         for job in _iter_jobs(
             repository,
             manifest,
@@ -612,6 +627,8 @@ def original_job_page(
         )
     accepted = 0
     report: list[AnthropicOriginalJobV1] = []
+    partition = manifest.ordinary_partition
+    assert partition is not None
     for job in _iter_jobs(
         repository,
         manifest,
@@ -621,7 +638,11 @@ def original_job_page(
     ):
         accepted += job.receipt is not None
         if offset <= job.shard.ordinal < offset + STUDY_STATUS_PAGE_SIZE:
-            report.append(_original_job_report(job, seal))
+            report.append(
+                _original_job_report(
+                    repository, job, seal, partition.original_job_limit
+                )
+            )
     return tuple(report), accepted
 
 
@@ -1485,6 +1506,11 @@ async def control_original_waves(
         )
     partition = manifest.ordinary_partition
     assert partition is not None
+    if partition.original_job_limit != 1:
+        raise LifecycleError(
+            "unsupported_capability",
+            "Parallel original Anthropic Batch requires its managed store.",
+        )
     options = budget.options
     source_bytes = partition.max_result_source_bytes
     max_steps, max_rows = 1024, 128

@@ -24,6 +24,7 @@ from judgmentllm.output_commitments import SchemaSelectionV2
 from judgmentllm.persistence.models import SHA256, ExecutionModel, RunState
 from judgmentllm.planning import CapabilityProfile, ValidationIssue
 from judgmentllm.preparation.store_identity import PreparationIdentity
+from judgmentllm.storage import StorageEstimateV1, StorageWriteError
 
 Count = Annotated[int, Field(ge=0)]
 ProgressCount = Annotated[int, Field(ge=0, le=2**31 - 1)]
@@ -54,6 +55,7 @@ class LifecycleError(RuntimeError):
         run_id: str | None = None,
         store: str | None = None,
         reason: ErrorReason | None = None,
+        storage_failure: StorageWriteError | None = None,
     ) -> None:
         super().__init__(message)
         self.category: ErrorCategory = category
@@ -62,6 +64,7 @@ class LifecycleError(RuntimeError):
         self.run_id = run_id
         self.store = store
         self.reason: ErrorReason | None = reason
+        self.storage_failure = storage_failure
 
 
 class PublicModel(StrictModel):
@@ -128,6 +131,27 @@ BatchProgressStage = Literal[
 ]
 BatchProgressMode = Literal["prepare", "collect", "wait", "extended_wait"]
 
+BatchCollectionPhase = Literal[
+    "waiting", "acquiring", "processing", "verifying", "publishing", "finished"
+]
+
+
+class BatchCollectionProgressV1(PublicModel):
+    """Checked local results and advisory acquisition and timing counters."""
+
+    phase: BatchCollectionPhase
+    expected: ProgressCount
+    saved: ProgressCount
+    new: ProgressCount
+    failed: ProgressCount
+    jobs: ProgressCount
+    accepted: ProgressCount
+    ready: ProgressCount
+    source_bytes: Annotated[int, Field(ge=0, le=2**53 - 1)] | None
+    source_total: Annotated[int, Field(ge=0, le=2**53 - 1)] | None
+    rate: Annotated[float, Field(gt=0)] | None
+    eta_seconds: ProgressCount | None
+
 
 class BatchProgressEventV1(VersionedModel):
     """Bounded, advisory Batch progress frame, scoped to one invocation."""
@@ -140,6 +164,9 @@ class BatchProgressEventV1(VersionedModel):
     elapsed_seconds: ProgressCount
     wait_seconds: Annotated[float, Field(gt=0, le=86400)] | None
     local: BatchProgressCountsV1 | None
+    collection: BatchCollectionProgressV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 BatchProgress = Callable[[BatchProgressEventV1], None]
@@ -166,10 +193,16 @@ class LiveProgressEventV1(VersionedModel):
     model_config = ConfigDict(frozen=True)
 
     event: Literal["live_progress"] = "live_progress"
-    mode: Literal["live"] = "live"
+    mode: Literal["live", "bulk_live"] = "live"
     stage: LiveProgressStage
     elapsed_seconds: ProgressCount
     local: LiveProgressCountsV1 | None
+    physical_in_flight: ProgressCount | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    peak_physical_concurrency: ProgressCount | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 LiveProgress = Callable[[LiveProgressEventV1], None]
@@ -247,6 +280,9 @@ class DecisionsExecutionPlanV1(ExecutionModel):
 
     plan_version: Literal[1] = 1
     run_spec_version: Literal[4] = 4
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     task_kind: Literal["rubric", "pairwise"]
     response_count: Count
     pair_count: Count
@@ -291,6 +327,9 @@ class GeminiDecisionsExecutionPlanV3(DecisionsExecutionPlanV1):
 class ExecutionPlan(ExecutionModel):
     """Exact prepared structural counts, with unknown estimates explicit."""
 
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     task_kind: Literal["rubric", "pairwise"]
     response_count: Count
     pair_count: Count
@@ -365,6 +404,15 @@ class UsageSummary(PublicModel):
     input_tokens: Count | None = None
     output_tokens: Count | None = None
     cost: float | None = Field(default=None, ge=0)
+    physical_submissions: Count | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    input_tokens_reported: Count | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    output_tokens_reported: Count | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class DecisionsBoundPreparationV1(PublicModel):
@@ -398,11 +446,25 @@ class DecisionsRunReferenceV1(PublicModel):
     continuation: Literal["resume", "start"]
 
 
+class GenerativeRunReferenceV1(PublicModel):
+    """A committed address for original-only generative execution."""
+
+    reference_version: Literal[1] = 1
+    run_id: ID
+    store: str
+    mode: Literal["live", "bulk_live"]
+    source_manifest_sha256: SHA256
+    configuration_file_sha256: SHA256 | None
+
+
 class RunStatus(ExecutionModel):
     """Bounded persisted inspection; historical outcomes differ from tasks."""
 
     run_id: str
     run_status: RunState
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     task_kind: Literal["rubric", "pairwise"]
     provider: str
     endpoint: str
@@ -440,6 +502,12 @@ class RunStatus(ExecutionModel):
         default=None, exclude_if=lambda value: value is None
     )
     saved_run: DecisionsRunReferenceV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    generative_run: GenerativeRunReferenceV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    untouched_original_requests: Count | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     decisions_progress: DecisionsProgressCountsV1 | None = Field(
@@ -490,6 +558,9 @@ class RunSummary(RunStatus):
 
     outcome: Literal["ok", "partial", "error"]
     retry_operation_id: str | None = None
+    peak_physical_concurrency: Count | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RunPage(ExecutionModel):

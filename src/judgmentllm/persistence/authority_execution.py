@@ -44,6 +44,7 @@ from judgmentllm.persistence.models import (
 )
 from judgmentllm.persistence.namespace import sync_directory_path
 from judgmentllm.persistence.repository import run_directory_path
+from judgmentllm.storage import StorageWriteError, storage_write
 
 
 def _require_lock(path: Path, descriptor: int, generation: FileIdentity) -> None:
@@ -144,6 +145,20 @@ class ManagedExecutor:
             repository.require_owner(self.run_id, self.owner.token)
             yield repository
 
+    @contextmanager
+    def snapshot_repository(self) -> Generator[AuthorityRepository]:
+        """Read the owned run from its original checked snapshot without blocking writers."""
+        self.require_live()
+        with self._catalog.snapshot_session() as session:
+            repository = AuthorityRepository(session)
+            if repository.original_generation != self._binding:
+                raise AuthorityNotReady(
+                    "Managed execution requires the original store."
+                )
+            repository.require_owner(self.run_id, self.owner.token)
+            yield repository
+        self.require_live()
+
     def commit_scoring_intent(
         self,
         prepared: SubmissionRecord,
@@ -152,19 +167,20 @@ class ManagedExecutor:
         *,
         evidence_bytes: int,
         admission_limit: int,
-        free_space_floor: int,
     ) -> _DispatchPermit:
         """Issue a live permit only after reserving capacity and checking commit."""
         self.require_dispatch_scope()
         if prepared.run_id != self.run_id:
             raise OwnershipError("Managed scoring intent belongs to another run.")
-        with self.repository() as repository:
+        with (
+            storage_write("recording the checked scoring intent", self.root),
+            self.repository() as repository,
+        ):
             repository._commit_scoring_intent(  # pyright: ignore[reportPrivateUsage]
                 prepared,
                 owner_token=self.owner.token,
                 evidence_bytes=evidence_bytes,
                 admission_limit=admission_limit,
-                free_space_floor=free_space_floor,
                 bulk_reservation=bulk_reservation,
             )
         self.require_live()
@@ -177,7 +193,6 @@ class ManagedExecutor:
         *,
         evidence_bytes: int,
         admission_limit: int,
-        free_space_floor: int,
         bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
         dispatch: ManagedBatchDispatchV1 | None = None,
     ) -> _DispatchPermit:
@@ -185,14 +200,16 @@ class ManagedExecutor:
         self.require_dispatch_scope()
         if intent.run_id != self.run_id:
             raise OwnershipError("Managed Batch intent belongs to another run.")
-        with self.repository() as repository:
+        with (
+            storage_write("recording the checked Batch intent", self.root),
+            self.repository() as repository,
+        ):
             repository._commit_batch_intent(  # pyright: ignore[reportPrivateUsage]
                 intent,
                 body,
                 owner_token=self.owner.token,
                 evidence_bytes=evidence_bytes,
                 admission_limit=admission_limit,
-                free_space_floor=free_space_floor,
                 bind=bind,
                 dispatch=dispatch,
             )
@@ -213,7 +230,10 @@ class ManagedExecutor:
         pieces: Iterable[bytes],
     ) -> ArtifactIdentity:
         """Retain an already approved local capture using its operation's reserve."""
-        with self.repository() as repository:
+        with (
+            storage_write("retaining received evidence", self.root),
+            self.repository() as repository,
+        ):
             return repository.stage_reserved_content(
                 self.run_id,
                 operation_id,
@@ -233,7 +253,7 @@ class ManagedExecutor:
         try:
             with authority_repository(self._catalog) as repository:
                 repository.clear_owner(self.run_id, self.owner.token)
-        except AuthorityBackpressure:
+        except (AuthorityBackpressure, StorageWriteError):
             # Owner metadata is diagnostic once the physical lock releases.
             # Preserve the journal headroom for accepted evidence.
             pass

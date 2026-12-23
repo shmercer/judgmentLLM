@@ -11,6 +11,9 @@ from tempfile import TemporaryFile
 from typing import Literal
 
 from judgmentllm._gemini_batch_wire import (
+    BatchWireCleanupError,
+    BatchWireError,
+    BatchWirePending,
     acknowledged_resource,
     checked_file,
     checked_job,
@@ -18,8 +21,20 @@ from judgmentllm._gemini_batch_wire import (
 from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchProviderPressureV1,
     BatchShardV1,
+    GeminiStudyExecutionShardV1,
     operation_receipt_model,
+)
+
+# pyright: reportPrivateUsage=false
+from judgmentllm.execution._batch_processing import (
+    PRESSURE,
+    ProviderProcessingPressure,
+    require_processing_room,
+    reserve_gemini_upload,
+    reserve_processing,
+    retain_provider_pressure,
 )
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution.gemini_batch import (
@@ -81,8 +96,7 @@ from judgmentllm.preparation.manifest import (
 from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.batch_protocol import BatchUpload
 from judgmentllm.providers.gemini_batch import GeminiBatchAdapter, create_body
-
-# pyright: reportPrivateUsage=false
+from judgmentllm.storage import storage_write
 
 
 class ManagedGeminiOperations:
@@ -195,6 +209,7 @@ class ManagedGeminiOperations:
                 )
 
         transport._bind_live_key(key, check_credential)
+        self._processing_key = key
         transport.bind(
             budget, self._diagnostic, file_version=manifest.gemini_file_version
         )
@@ -207,6 +222,20 @@ class ManagedGeminiOperations:
 
             def publish() -> None:
                 fact(repository, run_id, token, "cursor", entity, record)
+                if (
+                    isinstance(self.manifest, ExecutableRunManifestV20)
+                    and self.manifest.original_admission is not None
+                    and record.stage in ("start", "finalize", "create")
+                    and record.phase == "completion"
+                    and record.status == 429
+                ):
+                    retain_provider_pressure(
+                        repository,
+                        run_id,
+                        token,
+                        record.scope_id,
+                        "create" if record.stage == "create" else "upload",
+                    )
 
             digest = bytes_digest(canonical_bytes(record))
             if (
@@ -361,7 +390,14 @@ class ManagedGeminiOperations:
     def _input(
         self, prepared: PreparedRun, shard: BatchShardV1
     ) -> Generator[BatchUpload]:
-        with TemporaryFile("w+b", buffering=0, dir=self.owner.root) as spool:
+        with (
+            storage_write(
+                "staging the Gemini Batch upload",
+                self.owner.root,
+                required_bytes=shard.input.byte_length,
+            ),
+            TemporaryFile("w+b", buffering=0, dir=self.owner.root) as spool,
+        ):
             digest = sha256()
 
             def write(piece: bytes) -> None:
@@ -411,6 +447,26 @@ class ManagedGeminiOperations:
             raise IntegrityError(
                 "Managed Gemini Batch requires an explicit submit or wave advance"
             )
+        if (
+            isinstance(self.manifest, ExecutableRunManifestV20)
+            and self.manifest.original_admission is not None
+        ):
+            if (
+                not isinstance(shard, GeminiStudyExecutionShardV1)
+                or shard.estimated_input_tokens is None
+            ):
+                raise IntegrityError("Gemini study job lacks its processing estimate")
+            with self.owner.repository(read_only=True) as repository:
+                require_processing_room(
+                    repository,
+                    self.owner.run_id,
+                    provider="gemini",
+                    key=self._processing_key,
+                    model=self.model,
+                    demand=shard.estimated_input_tokens,
+                    capacity=self.manifest.execution.batch_capacity,
+                    job_limit=None,
+                )
         if uploaded is None:
             self.transport._prepare_upload()
             with self._input(prepared, shard) as payload:
@@ -497,18 +553,33 @@ class ManagedGeminiOperations:
                 raise IntegrityError(
                     "Managed Gemini dispatch lacks its sealed partition"
                 )
-            if (
+            parallel = (
+                isinstance(self.manifest, ExecutableRunManifestV20)
+                and self.manifest.original_admission == "provider_capacity"
+            )
+            blocked = (
                 repository.connection.execute(
+                    "SELECT 1 FROM batch_preparations p WHERE p.run_id=? AND p.ordinal<? "
+                    "AND NOT EXISTS (SELECT 1 FROM submissions s "
+                    "WHERE s.run_id=p.run_id AND s.batch_uid=p.shard_id AND s.certainty='accepted') LIMIT 1",
+                    (run_id, shard.ordinal),
+                )
+                if parallel
+                else repository.connection.execute(
                     "SELECT 1 FROM batch_preparations p WHERE p.run_id=? AND p.ordinal<? "
                     "AND NOT EXISTS (SELECT 1 FROM submissions s JOIN batch_facts f "
                     "ON f.run_id=s.run_id AND f.kind='cursor' AND f.entity_id=?||s.submission_id "
                     "WHERE s.run_id=p.run_id AND s.batch_uid=p.shard_id AND s.certainty='accepted') LIMIT 1",
                     (run_id, shard.ordinal, RELEASE),
-                ).fetchone()
-                is not None
-            ):
+                )
+            ).fetchone()
+            if blocked is not None:
                 raise IntegrityError(
-                    "Managed Gemini wave lacks verified predecessor settlement"
+                    "Managed Gemini original lacks its required predecessor evidence"
+                )
+            if parallel and kind == "upload":
+                reserve_gemini_upload(
+                    repository, intent, self._processing_key, shard.input.byte_length
                 )
             if uploaded is not None:
                 _, receipt = self._read_operation(repository, shard, "upload")
@@ -516,13 +587,31 @@ class ManagedGeminiOperations:
                     raise IntegrityError(
                         "Managed Gemini create lacks its original upload"
                     )
+                if parallel:
+                    if not isinstance(shard, GeminiStudyExecutionShardV1):
+                        raise IntegrityError(
+                            "Gemini capacity requires a sealed study job"
+                        )
+                    if shard.estimated_input_tokens is None:
+                        raise IntegrityError(
+                            "Gemini study job lacks its processing estimate"
+                        )
+                    reserve_processing(
+                        repository,
+                        intent,
+                        provider="gemini",
+                        key=self._processing_key,
+                        model=self.model,
+                        demand=shard.estimated_input_tokens,
+                        capacity=self.manifest.execution.batch_capacity,
+                        job_limit=None,
+                    )
 
         permit = self.owner.commit_batch_intent(
             intent,
             body,
             evidence_bytes=reserve,
             admission_limit=2**63 - 1,
-            free_space_floor=64 * 1024**2,
             bind=bind,
             dispatch=ManagedBatchDispatchV1(
                 approval=self.approval,
@@ -598,14 +687,39 @@ class ManagedGeminiOperations:
             if self.fault is not None:
                 self.fault("after_gemini_managed_receipt", intent.instance_id)
 
-        if isinstance(payload, BatchUpload):
-            await self.transport.upload(
-                intent, payload, guard=guard, acknowledge=acknowledge
-            )
-        else:
-            await self.transport.create(
-                intent, self.model, payload.file, guard=guard, acknowledge=acknowledge
-            )
+        try:
+            if isinstance(payload, BatchUpload):
+                await self.transport.upload(
+                    intent, payload, guard=guard, acknowledge=acknowledge
+                )
+            else:
+                await self.transport.create(
+                    intent,
+                    self.model,
+                    payload.file,
+                    guard=guard,
+                    acknowledge=acknowledge,
+                )
+        except BatchWireCleanupError:
+            raise
+        except (BatchWireError, BatchWirePending):
+            with self.owner.repository(read_only=True) as repository:
+                pressure = latest(
+                    repository,
+                    run_id,
+                    "cursor",
+                    PRESSURE + intent.instance_id,
+                    BatchProviderPressureV1,
+                    require_retained=True,
+                )
+            if (
+                committed is None
+                and pressure is not None
+                and (pressure.operation_id, pressure.operation)
+                == (intent.instance_id, intent.kind)
+            ):
+                raise ProviderProcessingPressure from None
+            raise
         if committed is None:
             raise IntegrityError(
                 "Managed Gemini Batch returned without a checked receipt"

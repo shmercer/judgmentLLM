@@ -8,6 +8,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from judgmentllm._batch_progress import start_managed_collection
 from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
@@ -103,6 +104,7 @@ async def run_managed_openai_study(
                         "Managed OpenAI Batch operation lacks its original sender."
                     )
                 return None
+            start_managed_collection(repository, run_id)
             require_sdk()
         adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
         try:
@@ -273,7 +275,6 @@ async def run_managed_openai_study(
                         body,
                         evidence_bytes=evidence_bytes,
                         admission_limit=2**63 - 1,
-                        free_space_floor=64 * 1024**2,
                         bind=bind_sender,
                         fault=fault,
                         dispatch=ManagedBatchDispatchV1(

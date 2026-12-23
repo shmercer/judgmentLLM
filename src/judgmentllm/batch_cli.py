@@ -884,7 +884,7 @@ def register_commands(app: typer.Typer) -> None:
             bool,
             typer.Option(
                 "--progress-jsonl",
-                help="Stream bounded Batch progress on POSIX stderr (collect --json only).",
+                help="Stream Batch progress on stderr (collect --json only). Managed collection also supports Windows.",
             ),
         ] = False,
         expected_create_proof_sha256: Annotated[
@@ -1019,7 +1019,7 @@ def register_commands(app: typer.Typer) -> None:
                         )
                 return result
 
-            perform(local_status)
+            perform(local_status, human_summary=_batch_status_summary)
             return
 
         def run_control() -> BatchRunStatusV1:
@@ -1102,6 +1102,50 @@ def register_commands(app: typer.Typer) -> None:
 
     for name in ("submit", "status", "collect", "resume", "cancel"):
         group.command(name)(control)
+
+
+def _batch_status_summary(status: BatchRunStatusV1) -> tuple[str, ...]:
+    jobs = status.original_progress
+    if jobs is None:
+        return ()
+    lines = [
+        f"Run {status.run_id}: {status.run_status}",
+        f"Original jobs: {jobs.prepared} prepared, {jobs.accepted} accepted, "
+        f"{jobs.unsubmitted} unsubmitted, {jobs.uncertain} uncertain.",
+        f"Accepted jobs: {jobs.observed_processing} observed processing, "
+        f"{jobs.observed_terminal} observed terminal, "
+        f"{jobs.accepted_without_status} awaiting provider status.",
+        f"Physical attempts without a local result: {status.batch.missing_members}.",
+    ]
+    capacity = status.processing_capacity
+    if capacity is not None:
+        lines.append(
+            f"Configured {capacity.basis} allowance: {capacity.amount} {capacity.unit.replace('_', ' ')}."
+        )
+        lines.append(
+            f"Known local reservations: {capacity.known_reserved}. Known local remaining: {capacity.known_remaining}."
+            if capacity.known_reserved is not None
+            else "The local credential scope has no verified reservation yet."
+        )
+    if jobs.previously_capacity_deferred:
+        lines.append(
+            f"Still unsubmitted after a recorded local capacity deferral: {jobs.previously_capacity_deferred}."
+        )
+    if status.batch.accepted_collection_pending:
+        lines.append("Accepted jobs still have results to collect locally.")
+    if status.provider_pressure:
+        lines.append(
+            "A rate-limit response was recorded for an unresolved provider operation. Acceptance remains uncertain."
+        )
+    if jobs.uncertain:
+        lines.append(
+            "Keep this original. Collect accepted jobs and reconcile the uncertain operation before submitting replacement work."
+        )
+    elif jobs.unsubmitted:
+        lines.append(
+            "Use batch collect --wait --advance-waves on this run when capacity is available. Collect-only leaves unsubmitted jobs queued."
+        )
+    return tuple(lines)
 
 
 def _mock_supplied(ctx: typer.Context) -> bool:

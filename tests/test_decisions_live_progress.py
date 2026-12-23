@@ -12,6 +12,7 @@ from time import monotonic, sleep
 import pytest
 from click.utils import strip_ansi  # pyright: ignore[reportPrivateImportUsage]
 from pydantic import JsonValue
+from run_status_assertions import assert_same_decisions_status
 from test_batch_progress import fill_pipe
 from test_bound_decisions_cli import offline, prepare
 from test_openai_decisions_processes import HOOK, OFFLINE_LAUNCHER, cli, control
@@ -19,7 +20,7 @@ from test_openai_decisions_sdk import spec_for
 from typer.testing import CliRunner
 
 import judgmentllm
-from judgmentllm import get_run
+from judgmentllm import get_run, storage
 from judgmentllm._live_progress import LiveProgressReporter
 from judgmentllm.cli import app
 from judgmentllm.cli_controls import ControlEnvelope
@@ -308,12 +309,54 @@ def _assert_summary(envelope: ControlEnvelope, store: Path) -> None:
     assert status.executor_active is False
     assert envelope.run_status == status.run_status
     assert envelope.artifacts == status.artifacts.model_dump()
-    assert envelope.data == {
-        **status.model_dump(
-            mode="json", exclude={"schema_version", "run_id", "run_status", "artifacts"}
-        ),
-        "retry_operation_id": None,
-    }
+    assert_same_decisions_status(
+        envelope.data,
+        {
+            **status.model_dump(
+                mode="json",
+                exclude={"schema_version", "run_id", "run_status", "artifacts"},
+            ),
+            "retry_operation_id": None,
+        },
+        store=store,
+    )
+
+
+def test_saved_decisions_status_resamples_available_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = spec_for(tmp_path / "inputs", sources=1, maximum=3)
+    config = tmp_path / "private-config.json"
+    config.write_text(spec.model_dump_json(), encoding="utf-8")
+    store = tmp_path / "private-store"
+    prepare(tmp_path, config, "--run", "001", "--store", str(store))
+
+    readings = iter((8 * 1024**3, 0, None))
+
+    def sample_space(_location: Path) -> int | None:
+        return next(readings)
+
+    monkeypatch.setattr(storage, "available_storage", sample_space)
+    enough, shortage, unavailable = [get_run("001", store=store) for _ in range(3)]
+    probes = (enough, shortage, unavailable)
+    for status, free, forecast in zip(
+        probes, (8 * 1024**3, 0, None), (False, True, None), strict=True
+    ):
+        estimate = status.storage_estimate
+        assert estimate is not None
+        assert estimate.pending_requests == status.planned_requests == 1
+        assert status.attempts == 1
+        assert status.decisions is not None
+        assert (
+            status.decisions.known_invocations
+            == status.decisions.invocation_unknown
+            == 0
+        )
+        assert estimate.available_bytes == free
+        assert estimate.forecast_shortage is forecast
+        assert_same_decisions_status(
+            status.model_dump(mode="json"), enough.model_dump(mode="json"), store=store
+        )
 
 
 def _run_control(
@@ -461,6 +504,7 @@ def test_progress_capabilities_and_bound_start_help(tmp_path: Path) -> None:
         "decisions-saved-run-v1",
         "decisions-verified-delivery-v1",
         "decisions-retry-selection-v1",
+        "generative-original-live-v1",
     ]
     help_result = CliRunner().invoke(
         app, ["runs", "start", "--help"], terminal_width=120
@@ -533,6 +577,7 @@ def test_bound_start_progress_recovers_original_attempts(
     assert recovered.returncode == 3 and envelope["command"] == "runs start"
     assert envelope["run_id"] == "001" and envelope["run_status"] == "partial"
     data = envelope["data"]
+    assert data["updated_at"] == get_run("001", store=store).updated_at
     assert data["preparation"] == prepared["data"]["preparation"]
     assert data["submission_certainty"]["unknown"] == 1
     assert data["decisions"]["known_invocations"] == 1
@@ -563,7 +608,11 @@ def test_bound_start_progress_recovers_original_attempts(
     artifacts = {p: p.read_bytes() for p in run_dir.rglob("*") if p.is_file()}
     assert list((run_dir / "receipts").glob("*.json"))
     quiet = offline(tmp_path, *start)
+    quiet_result = control(quiet)
+    assert quiet_result["data"]["updated_at"] == get_run("001", store=store).updated_at
     replay = offline(tmp_path, *opt_in)
+    replay_result = control(replay)
+    assert replay_result["data"]["updated_at"] == get_run("001", store=store).updated_at
     assert quiet.returncode == replay.returncode == 3
     assert [json.loads(line)["category"] for line in quiet.stderr.splitlines()] == [
         "started",
@@ -575,11 +624,11 @@ def test_bound_start_progress_recovers_original_attempts(
         for line in replay.stderr.splitlines()
         if json.loads(line)["event"] != "live_progress"
     ] == quiet.stderr.splitlines()
-    quiet_result, replay_result = control(quiet), control(replay)
-    # A start can refresh the run's status timestamp.
-    for result in (envelope, quiet_result, replay_result):
-        result["data"].pop("updated_at")
-    assert quiet_result == replay_result == envelope
+    for result in (quiet_result, replay_result):
+        assert {**result, "data": data} == envelope
+        assert_same_decisions_status(
+            result["data"] | {"updated_at": data["updated_at"]}, data, store=store
+        )
     assert log.read_bytes() == forwarded
     assert {p: p.read_bytes() for p in run_dir.rglob("*") if p.is_file()} == artifacts
     assert manifest.read_bytes() == sealed_bytes

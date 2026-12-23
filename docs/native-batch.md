@@ -118,6 +118,56 @@ report is a Python API output.
 
 ### Offline capacity-wave selection (issue #221)
 
+For new managed cache-off native study runs, ordinary submit can start
+multiple original jobs in a single pass. Local operations remain bounded.
+Previously sealed runs use their saved scheduling policy.
+
+An optional `execution.batch_capacity` in the Python run specification or
+CLI configuration supplies a queue allowance. For example,
+`{"basis": "available", "amount": 10000}` states the space available to
+this run. `"total"` states the provider's total pool for the applicable
+account or project, which may contain other work. In R, supply
+`batch_capacity = list(basis = "available", amount = 10000)` when
+preparing the native Batch run. The allowance is measured in queued physical
+requests for Messages and estimated model input tokens for Responses and
+Gemini Developer. Grouped traits in one provider request consume one
+Messages queue unit. The offline token estimator uses padded serialized
+input bytes. Its conservative estimates can yield smaller jobs than the
+provider would accept. Keep the configured allowance and actual provider
+processing status distinct from per-job request and file-size targets.
+
+Provider-side work outside the records the scheduler can verify also uses
+queue space. A total limit accounts for observed outstanding reservations in
+the same managed store matched to the same configured credential. For
+token-based limits the model also has to match. Enter the space currently
+free when preparing a run with an available allowance. The scheduler
+deducts that run's active reservations and known overlapping reservations
+created since preparation began. Unknown creates retain their reservations.
+Capacity held by another saved run uses its latest verified status. Refresh
+that original to recognize a completion the backend has yet to observe.
+The optional allowance describes local scheduling. The provider determines
+whether to accept each new job. Omit the allowance for ordinary provider
+admission. Use an explicitly advancing wait to start queued originals and a
+collect-only pass to read accepted work. A local time or work limit can end
+either kind of pass while jobs or results remain pending. Continue from the
+same saved run. Status describes locally retained provider observations and
+reports any verified local reservations within the configured scope.
+For Responses, the scheduler also checks the documented create rate against
+recent managed creates it can attribute to that credential in the same store.
+A recorded HTTP 429 on upload or create is visible in Batch status as
+`provider_pressure`. The scheduler stops further submissions in that pass
+and keeps the exact operation held when acceptance or nonacceptance is still
+unresolved. Collection can continue for verified accepted jobs. Keep the
+original run and reconcile the uncertain operation before replacing its work.
+Gemini Developer applies the published concurrent-job and File storage limits
+to known work within the same credential scope in the managed store. Uploads
+with uncertain acceptance hold space. Acknowledged upload reservations account
+for the documented File retention period independently of job completion.
+Other clients and generated Files can consume more space. The provider
+enforces actual project limits.
+[Gemini Batch limits](https://aistudio.google.com/docs/rate-limits#batch-api) ·
+[Files API storage and retention](https://aistudio.google.com/docs/files#usage-info)
+
 The private selector takes a V2 plan and an already classified synthetic
 job-state snapshot. State keys include the source seal and ordered member keys
 so changing job partitions requires matching state. Only explicitly eligible,
@@ -742,9 +792,11 @@ through reader cleanup, which may finish after a deadline.
 The optional Python `progress` callback on `collect_batch` and `acollect_batch`
 receives typed `BatchProgressEventV1` snapshots. It runs on the collection
 event loop and should return promptly. The CLI uses a best-effort pipe writer.
-The reporter uses a single monotonic timer and summaries returned by normal
-passes. It acquires no ownership, performs no status reads and schedules no
-provider work. The waiter uses the same polling cadence, accepted receipt
+The managed reporter takes one local snapshot under the original owner's
+checked scope. It tracks acquisition bytes in the existing source reader and
+adds physical results only after checked durable commits. It uses a monotonic
+timer and the job status summaries from normal passes. The reporter schedules
+no provider work. The waiter uses the same polling cadence, accepted receipt
 scope, deadline and approval checks with or without reporting.
 [Frame contract](cli-spec.md#batch-collection-progress)
 
@@ -756,9 +808,6 @@ sequence of local phase transitions, and `prepared` follows the durable seal
 and existing status read. The callback runs without a timer, extra status read,
 or provider work. Exceptions from observers are ignored.
 [Preparation frame contract](cli-spec.md#batch-preparation-progress)
-
-Upload, submission, individual downloads, collection validation and import,
-provider counters, ordinary live and managed bulk-live remain follow-up work.
 
 ## Contract-first acceptance
 
@@ -1335,32 +1384,49 @@ the full original and accepted job counts on each page.
 Study submission reconstructs and screens each sealed row, verifies the
 complete POST size and digest, and sends the exact bytes through the guarded
 SDK from an owned temporary stream. SDK and transport retries are disabled.
+Managed study submission defaults to a 30-minute local operation budget.
+Managed scheduled collection uses the same per-pass default within the
+requested overall wait. The backend derives the omitted I/O and result-row
+limits from the seal. Explicit limits still apply.
+An explicitly selected study retry with an overall wait uses that wait
+for local selection verification and dispatch when the per-pass deadline
+is omitted. The same registered selection can continue in the original store.
 Minimal capture keeps the original input and result bodies hash-only in the
 run store. Full capture retains permitted artifacts for later inspection.
 
 The documented Standard Start tier allows 200,000 queued physical requests
 across models and 1,000 Batch API calls per minute. Evaluation organizations
 and workspaces can have lower limits, and other activity can occupy the same
-queue. Original wave execution uses one outstanding job per run, with no
-tier or headroom assumption from the local ledger. It uses the original
-configured credential and store. The provider's 24-hour processing window and
+queue. New managed cache-off study runs with no explicit
+`execution.concurrency` rely on provider acceptance and the bounded local
+invocation to admit original jobs. Set `execution.concurrency` before
+preparation to select an outstanding-job limit for the run. Earlier seals keep
+their recorded scheduling rules. An unverified create preserves its
+reservation and pauses new submits.
+The scheduler uses the original configured credential and store without
+requiring account quota information. The provider's 24-hour processing window and
 29-day result availability period are independent of the invocation deadline.
 [Messages Batch limits](https://platform.claude.com/docs/en/build-with-claude/batch-processing)
 [Shared rate and queue limits](https://platform.claude.com/docs/en/api/rate-limits#message-batches-api)
 
-`batch submit` starts the first job. `batch resume` can advance one sealed
-job. `batch collect --wait --advance-waves` can start and advance the run
-within the existing overall wait and poll period. Collection without
-`--advance-waves` reads accepted jobs. A named per-shard create proof can be
+`batch submit` starts eligible jobs within the invocation budget for a new
+provider-capacity run. For the managed Messages controller,
+`batch collect --wait --advance-waves` starts eligible queued jobs within
+the existing overall wait and poll period. Collection without
+`--advance-waves` reads accepted jobs. Historical compatible wave seals
+also support advancing one eligible job with `batch resume`.
+A named per-shard create proof can be
 read offline, including after a receipt is retained and before its job is
 projected. An intent with uncertain acceptance keeps its slot across
 reopens. The original create is issued at most once.
 
-Advancement and final completion require a cumulative verified release.
-Each owned collection or advancement pass rechecks earlier releases against
-their stored claims before provider interaction. At the create boundary, opt-in
-wait rereads every predecessor's named create binding and operation receipt
-and rechecks the cumulative release before checking the remaining deadline.
+Once the initial slots fill, each additional original job reuses a slot
+released by any previously accepted job. The managed controller verifies that
+release and binds it to the new job's create claim. Each release can be used
+once. Once a slot is verified, the next create can proceed before the
+controller reads another accepted job's result source. Original jobs still
+submit in sealed order.
+Historical serial waves retain their cumulative release checks.
 
 The partial collection code
 `original_wave_release_unverified` means the run lacks the evidence needed
@@ -1878,17 +1944,22 @@ and 2,000 new batches per hour. Input accounting includes the exact UTF-8
 JSONL bytes, newline, escaping, prompt and native schema.
 
 The queue estimate rounds twice the complete row size plus 4,096 up to a
-multiple of 1,024, with a floor of 8,192 input tokens per request. Preparation
-splits sooner if the next member would exceed the estimated queue allowance.
-The Build tier fallback is 20 million model input tokens for
+multiple of 1,024, with a floor of 8,192 input tokens per request. An
+explicit allowance can split the job sooner. Supply a known model allowance
+with `batch_capacity` or use the existing `queue_input_tokens` and
+`queue_utilization_percent` controls to set an estimated share of the
+total model pool. New managed runs without an allowance use provider
+acceptance within their invocation bounds. The estimate does not measure
+provider tokenization or all account activity. Other Batch jobs and
+applicable Background requests can share the pool.
+[OpenAI Batch rate limits](https://developers.openai.com/api/docs/guides/batch#rate-limits)
+
+Historical serial seals can retain a Build tier assumption of 20 million model input tokens for
 [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna) and
 3 million for [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra).
 At 80 percent utilization this fits at most 1,953 and 292 physical requests
-respectively, with fewer for larger requests. Set the known model queue
-allowance and 1–100 percent utilization when appropriate. This estimate does
-not measure actual provider tokenization or account headroom. Other Batch
-and applicable Background work can share the pool. Dispatch reserves one
-job per saved run and requires no account discovery. [OpenAI Batch rate limits](https://developers.openai.com/api/docs/guides/batch#rate-limits)
+respectively, with fewer for larger requests. Those seals still require
+their predecessor release evidence.
 
 New seals page original job metadata and report the boundary that started a
 new job. Upload verifies the retained physical row commitments and the exact

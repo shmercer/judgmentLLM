@@ -27,6 +27,29 @@ billed reasoning cannot be bounded using the verified provider contract, the
 cost ceiling is unresolved. For this reason no dollar ceiling or study-scale
 count is implied by this document.
 
+## Retained Batch preparation on Pop!_OS
+
+The [offline preparation script](prepare-retained-batch.R) prepares the
+default-control 24 rubric conditions and six 13-criterion comparison schedules
+through the installed public R interfaces. It uses the archived study rubric,
+criteria and prompt templates with invented writing. Each comparison has an
+original, a reversal and an intentional repeat. Record separately reviewed
+exemplar sets, explanation orders and non-default controls in their own cases.
+
+Use an isolated offline session with the reviewed R libraries and backend.
+For each provider (`openai`, `anthropic` or `gemini`), use a new output folder
+under a private local ext4 directory with trusted ancestry.
+
+```bash
+Rscript --vanilla docs/study-handoff/prepare-retained-batch.R \
+  PROVIDER NEW_OUTPUT_FOLDER REVIEWED_BACKEND examples/study-native
+```
+
+The script prepares, inspects and previews original work without submitting
+it. It records a failure if a required preparation or preview stops. Retain
+the case manifests and original stores for same-reference verification.
+Measure the sealed wire bytes separately from provider billable tokens.
+
 ## Ordinary direct scoring cases
 
 Use the matrix's exact applicable model/endpoint and original rubric trait
@@ -126,12 +149,37 @@ reopening. No invented confidence or selected-attempt production retry.
 
 ## Anthropic intended-size acceptance and recovery
 
-Create a separate exact case for each required unmocked native Messages size
-condition. Use the frozen intended rows, bytes, physical requests, in-flight
-and budget limit and exact task-aligned synthetic material outside production.
-Record the acceptance receipt at the approved size and recover the same
-original accepted jobs after a deliberate client interruption. Confirm no
-duplicate creates, admitted and unresolved observations, size and timing,
-and per-attempt usage. Small exact-mode receipts and offline size tests
-retain their narrower scopes. Handle any separate paid lost-acknowledgment or
-retry test under its own bounded approval.
+For Package G, combine offline study-scale evidence with a separately
+authorized representative Messages Batch pilot. Use synthetic writing and
+the installed public rubricLLM and pairwiseLLM functions for both.
+
+- Offline, exercise 10,001 physical requests per workflow on each of the
+  selected Haiku and Sonnet study models. Verify the default split of
+  5,000 + 5,000 + 1 when the encoded body fits, and exercise the 32 MiB
+  default byte limit and the configurable 25,000-request and 128 MiB targets.
+  At concurrency two, observe two outstanding originals and verify
+  automatic advancement when a slot becomes available. Verify multi-job
+  admission with the setting omitted and continued support for earlier
+  sealed single-job scheduling. Check keyed collection, interruption
+  recovery, eligible retry, per-attempt usage and fresh-session result reopening.
+- For the actual provider pilot, use two sequential jobs with the reviewed
+  task-aligned native cases. The proposed cases are one Haiku grouped
+  rubric request and three Sonnet comparisons for the original, reversed
+  and repeated presentations. Record the exact installed artifacts,
+  models, request counts, job counts, limits and spend before seeking
+  authorization. Interrupt the client after verified acceptance, then
+  collect from the same originals in a fresh R session. Verify no duplicate
+  creates, correct rubric scores and original essay mapping, one usage
+  record per physical attempt and credential-free result reopening.
+
+A larger paid workload requires a specific unresolved provider behavior
+and separate approval. Preserve any ambiguous create for review on its
+original run. The pilot scope excludes paid retries and token-count calls.
+
+Track intended-size provider submission and recovery timings separately.
+The existing study-readiness criterion calls for these timings at the
+planned job sizes with verified same-original recovery. Keep it open until
+equivalent retained live evidence is accepted or the maintainer explicitly
+changes the criterion. The offline scale rehearsal and compact pilot each
+retain their own scope. [Study-readiness criterion](https://github.com/shmercer/judgmentLLM/issues/112#issuecomment-7761761701) ·
+[Integrated Batch acceptance](https://github.com/shmercer/judgmentLLM/issues/221)

@@ -39,6 +39,7 @@ from judgmentllm.lifecycle import (
     RetrySelection,
     RunStatus,
     RunSummary,
+    _get_run_status,  # pyright: ignore[reportPrivateUsage]
     _run_config,  # pyright: ignore[reportPrivateUsage]
     backup_managed_store,
     cancel_run,
@@ -54,6 +55,7 @@ from judgmentllm.lifecycle import (
     list_runs,
     open_decisions_results,
     prepare_grouped_decisions,
+    prepare_original_live,
     prove_grouped_decisions_preparation,
     publish_decisions_results,
     read_decisions_results,
@@ -66,7 +68,10 @@ from judgmentllm.lifecycle import (
 )
 from judgmentllm.native_batch import export_batch_provenance
 from judgmentllm.planning import validate_run
-from judgmentllm.prepared_preview import preview_prepared_request
+from judgmentllm.prepared_preview import (
+    preview_original_live_request,
+    preview_prepared_request,
+)
 from judgmentllm.preview import preview_prompt
 from judgmentllm.prompts import init_template, list_templates
 from judgmentllm.providers.openai_cli import (
@@ -133,6 +138,7 @@ def main(
                 "decisions-saved-run-v1",
                 "decisions-verified-delivery-v1",
                 "decisions-retry-selection-v1",
+                "generative-original-live-v1",
             )
         )
         typer.echo(json.dumps(protocols))
@@ -193,12 +199,22 @@ def templates_preview(
         bool,
         typer.Option("--prepared", help="Inspect exact prepared artifacts offline."),
     ] = False,
+    store: Annotated[
+        Path | None,
+        typer.Option(
+            "--store", help="Intended run store for the prepared storage estimate."
+        ),
+    ] = None,
 ) -> None:
     """Show a rendered prompt, prepared request, or explicit-cache report offline."""
     if prepared:
         perform(
             lambda: preview_prepared_request(
-                config, item_id=item_id, trait_id=trait_id, pair_uid=pair_uid
+                config,
+                item_id=item_id,
+                trait_id=trait_id,
+                pair_uid=pair_uid,
+                store=store,
             )
         )
         return
@@ -395,10 +411,13 @@ def plan_command(
             help="Include the resolved V4 route and exact configuration SHA-256."
         ),
     ] = False,
+    store: StoreOption = None,
 ) -> None:
     """Count exact tasks/requests and retain unknown token or price estimates."""
     perform(
-        lambda: estimate_run(config, include_preparation_binding=preparation_binding)
+        lambda: estimate_run(
+            config, include_preparation_binding=preparation_binding, store=store
+        )
     )
 
 
@@ -517,10 +536,22 @@ def resume_command(
     json_output: JsonOption = False,
     expected_manifest_sha256: Annotated[
         str | None,
+        typer.Option("--expected-seal", help="Seal from the saved run reference."),
+    ] = None,
+    max_new_requests: Annotated[
+        int | None,
         typer.Option(
-            "--expected-seal", help="Seal from the saved Decisions run reference."
+            min=1,
+            help="Pause an original-only live run after at most this many new admissions.",
         ),
     ] = None,
+    progress_jsonl: Annotated[
+        bool,
+        typer.Option(
+            "--progress-jsonl",
+            help="Stream generative live progress to a draining stderr pipe.",
+        ),
+    ] = False,
     progress_v2: Annotated[
         bool,
         typer.Option(
@@ -530,6 +561,9 @@ def resume_command(
     ] = False,
 ) -> None:
     """Recover original work or execute a durably authorized exact subset retry."""
+    if progress_jsonl and (not json_output or progress_v2):
+        fail("usage", "--progress-jsonl requires --json and its own stream.")
+        return
     if progress_v2 and not json_output:
         fail("usage", "--decisions-progress requires --json.")
         return
@@ -558,6 +592,8 @@ def resume_command(
             retry=retry,
             progress=progress,
             expected_manifest_sha256=expected_manifest_sha256,
+            max_new_requests=max_new_requests,
+            progress_jsonl=live_progress if progress_jsonl else None,
             decisions_progress=decisions_progress if progress_v2 else None,
             mock=_mock(
                 mock_ledger, mock_fixture, mock_no_retrieval, mock_no_reconciliation
@@ -590,13 +626,17 @@ def runs_prepare(
         ),
     ] = None,
 ) -> None:
-    """Prepare eligible V4 Decisions rubric or comparative scoring offline."""
+    """Prepare eligible Decisions or original-only generative scoring offline."""
     guarded = any(
         value is not None
         for value in (expect_provider, expect_endpoint, expect_config_sha256)
     )
 
     def operation() -> RunStatus:
+        if not guarded and preparation_identity is None:
+            spec = load_run_spec(config)
+            if isinstance(spec, RunSpecV3) and spec.execution.original_only:
+                return prepare_original_live(config, run_id=run, store=store)
         binding = (
             DecisionsPreparationBindingV1.model_validate(
                 dict(
@@ -661,6 +701,13 @@ def runs_start(
             help="Check the original source_manifest_sha256. Optional for OpenAI rubric runs."
         ),
     ] = None,
+    max_new_requests: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help="Pause an original-only live run after at most this many new admissions.",
+        ),
+    ] = None,
     json_output: JsonOption = False,
     progress_jsonl: Annotated[
         bool,
@@ -678,15 +725,34 @@ def runs_start(
         ),
     ] = False,
 ) -> None:
-    """Start or recover an eligible Decisions preparation in its original store."""
+    """Start or recover an eligible preparation in its original store."""
     if progress_jsonl and not json_output:
         fail("usage", "--progress-jsonl requires --json.")
         return
     if progress_v2 and (not json_output or progress_jsonl):
         fail("usage", "--decisions-progress requires --json and its own stream.")
         return
-    perform(
-        lambda: start_grouped_decisions(
+
+    def operation() -> RunSummary:
+        status = _get_run_status(run, store=store, control_preflight=True)
+        if status.generative_run is not None:
+            if progress_v2:
+                raise LifecycleError(
+                    "usage", "Use --progress-jsonl for a generative run."
+                )
+            return resume_run(
+                run,
+                store=store,
+                expected_manifest_sha256=preparation_seal,
+                max_new_requests=max_new_requests,
+                progress=progress,
+                progress_jsonl=live_progress if progress_jsonl else None,
+            )
+        if max_new_requests is not None:
+            raise LifecycleError(
+                "usage", "The new-request limit requires an original-only live run."
+            )
+        return start_grouped_decisions(
             run,
             store=store,
             preparation_seal=preparation_seal,
@@ -695,8 +761,37 @@ def runs_start(
             if progress_jsonl and os.name == "posix"
             else None,
             decisions_progress=decisions_progress if progress_v2 else None,
-        ),
-        processing=True,
+        )
+
+    perform(operation, processing=True)
+
+
+@runs_app.command("preview")
+def runs_preview(
+    run: Annotated[str, typer.Option("--run", help="Original prepared run ID.")],
+    store: Annotated[Path, typer.Option("--store", help="Original V3 store.")],
+    expected_seal: Annotated[
+        str, typer.Option(help="Original generative preparation seal.")
+    ],
+    item_id: Annotated[str | None, typer.Option(help="Rubric response ID.")] = None,
+    trait_id: Annotated[
+        str | None, typer.Option("--trait", help="Trait identifying the request group.")
+    ] = None,
+    pair_uid: Annotated[
+        str | None, typer.Option(help="Scheduled pair occurrence ID.")
+    ] = None,
+    json_output: JsonOption = False,
+) -> None:
+    """Inspect the exact screened payload of a sealed generative preparation."""
+    perform(
+        lambda: preview_original_live_request(
+            run,
+            store=store,
+            seal=expected_seal,
+            item_id=item_id,
+            trait_id=trait_id,
+            pair_uid=pair_uid,
+        )
     )
 
 

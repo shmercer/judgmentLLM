@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -40,6 +39,7 @@ from judgmentllm.persistence.schema import (
     initialize_authority_schema,
     verify_authority_schema,
 )
+from judgmentllm.storage import StorageWriteError, is_storage_full
 
 _DATABASE = "authority.sqlite3"
 _WAL = _DATABASE + "-wal"
@@ -48,6 +48,7 @@ _BINDING = "authority-v1.json"
 _LEGACY = "registry.sqlite3"
 _FILES = (_DATABASE, _WAL, _LOCK)
 _FORMAT = "judgmentllm-managed-authority-v1"
+_CATALOG_SCOPE_WAIT_SECONDS = 0.5
 _CHECKPOINTS = {
     "PASSIVE": "PRAGMA main.wal_checkpoint(PASSIVE)",
     "RESTART": "PRAGMA main.wal_checkpoint(RESTART)",
@@ -226,7 +227,9 @@ class ManagedCatalog:
         self.root = Path(root).absolute()
         self.wal_threshold = wal_threshold
         self._timeout = busy_timeout_ms / 1000
-        self._scope_wait = self._timeout if wait_for_scope else 0
+        self._scope_wait = (
+            max(self._timeout, _CATALOG_SCOPE_WAIT_SECONDS) if wait_for_scope else 0
+        )
         self._database = self.root / _DATABASE
 
     def _connect(
@@ -374,6 +377,10 @@ class ManagedCatalog:
                     )
                     sync_file(wal)
         except OSError as exc:
+            if is_storage_full(exc):
+                raise StorageWriteError(
+                    "initializing the managed catalog", self.root
+                ) from exc
             raise AuthorityNotReady(
                 "Managed catalog could not be durably activated."
             ) from exc
@@ -397,6 +404,10 @@ class ManagedCatalog:
                 sync_file(wal)
                 sync_file(database)
             except OSError as exc:
+                if is_storage_full(exc):
+                    raise StorageWriteError(
+                        "opening the original managed catalog", self.root
+                    ) from exc
                 raise AuthorityNotReady(
                     "Managed recovery storage barrier failed."
                 ) from exc
@@ -457,6 +468,10 @@ class ManagedCatalog:
                     sync_file(wal)
                     sync_file(database)
                 except OSError as exc:
+                    if is_storage_full(exc):
+                        raise StorageWriteError(
+                            "opening the original managed snapshot", self.root
+                        ) from exc
                     raise AuthorityNotReady(
                         "Managed snapshot storage barrier failed."
                     ) from exc
@@ -567,7 +582,9 @@ class ManagedSession:
         self._check_names()
         return os.fstat(self._database).st_size, os.fstat(self._wal).st_size
 
-    def checkpoint(self, mode: CheckpointMode = "PASSIVE") -> Checkpoint:
+    def checkpoint(
+        self, mode: CheckpointMode = "PASSIVE", *, wait_for_readers: bool = True
+    ) -> Checkpoint:
         self._require_active()
         if self._read_only or self._connection.in_transaction:
             raise OwnershipError("Managed checkpoint requires an idle writer.")
@@ -575,32 +592,59 @@ class ManagedSession:
             self._check_names()
             sync_file(self._wal)
             self._connection.set_authorizer(None)
+            timeout_ms = None
             try:
+                if not wait_for_readers:
+                    timeout_ms = int(
+                        self._connection.execute("PRAGMA busy_timeout").fetchone()[0]
+                    )
+                    self._connection.execute("PRAGMA busy_timeout=0")
                 result = tuple(self._connection.execute(_CHECKPOINTS[mode]).fetchone())
             finally:
-                self._connection.set_authorizer(_authorize)
+                try:
+                    if timeout_ms is not None:
+                        self._connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+                finally:
+                    self._connection.set_authorizer(_authorize)
             sync_file(self._database)
             self._check_names()
             return cast(Checkpoint, result)
-        except OSError as exc:
+        except (OSError, sqlite3.Error) as exc:
             self.close()
-            raise AuthorityNotReady(
-                "Managed checkpoint storage barrier failed."
-            ) from exc
+            if is_storage_full(exc):
+                raise StorageWriteError(
+                    "checkpointing the managed catalog", self._catalog.root
+                ) from exc
+            if isinstance(exc, OSError):
+                raise AuthorityNotReady(
+                    "Managed checkpoint storage barrier failed."
+                ) from exc
+            raise
         except BaseException:
             self.close()
             raise
 
-    def _admit_write(self) -> None:
-        if os.fstat(self._wal).st_size < self._catalog.wal_threshold:
-            return
+    def _checkpoint_needed(self, threshold: int) -> bool:
+        if os.fstat(self._wal).st_size < threshold:
+            return False
         _, frames, _ = self._connection.execute(
             "PRAGMA main.wal_checkpoint(NOOP)"
         ).fetchone()
         if frames < 0:
             raise AuthorityNotReady("Managed WAL frame accounting is unavailable.")
         page_size = self._connection.execute("PRAGMA page_size").fetchone()[0]
-        if 32 + frames * (page_size + 24) < self._catalog.wal_threshold:
+        return 32 + frames * (page_size + 24) >= threshold
+
+    def checkpoint_batch_collection(self) -> None:
+        """Allow the next reserved write on this connection to recycle the WAL."""
+        self._require_active()
+        # Backfill before the admission limit so short snapshots can overlap
+        # collection without immediately applying new-work backpressure.
+        if self._checkpoint_needed(max(4096, self._catalog.wal_threshold // 2)):
+            self.checkpoint("RESTART", wait_for_readers=False)
+
+    def _admit_write(self) -> None:
+        if not self._checkpoint_needed(self._catalog.wal_threshold):
             return
         busy, live, copied = self.checkpoint("RESTART")
         if busy or live < 0 or live != copied:
@@ -641,6 +685,34 @@ class ManagedSession:
             record(connection)
         return True
 
+    def record_reserved_batch_members(
+        self,
+        entries: Sequence[tuple[ReservedEvidence, Callable[[], None]]],
+        *,
+        deadline: float | None = None,
+    ) -> tuple[int, IntegrityError | ReservedCapacityExhausted | None]:
+        """Admit a checked prefix within one durable reserved transaction."""
+        committed = 0
+        failure = None
+        self.checkpoint_batch_collection()
+        with self._transaction(reserved=True) as connection:
+            for evidence, record in entries:
+                if committed and deadline is not None and monotonic() >= deadline:
+                    break
+                connection.execute("SAVEPOINT batch_member")
+                try:
+                    if not evidence.already_recorded(connection):
+                        evidence.debit(connection)
+                        record()
+                except (IntegrityError, ReservedCapacityExhausted) as exc:
+                    connection.execute("ROLLBACK TO batch_member")
+                    failure = exc
+                connection.execute("RELEASE batch_member")
+                if failure is not None:
+                    break
+                committed += 1
+        return committed, failure
+
     @contextmanager
     def _transaction(self, *, reserved: bool) -> Generator[sqlite3.Connection]:
         self._require_active()
@@ -671,15 +743,9 @@ class ManagedSession:
                     self.close()
             else:
                 self.close()
-            if (
-                isinstance(exc, sqlite3.Error)
-                and (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_FULL
-            ) or (
-                isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}
-            ):
-                raise AuthorityBackpressure(
-                    "Managed run storage is full. Free space on the active local "
-                    "volume and reopen the original store for checked recovery."
+            if is_storage_full(exc):
+                raise StorageWriteError(
+                    "committing the managed catalog", self._catalog.root
                 ) from exc
             if isinstance(exc, OSError):
                 raise AuthorityNotReady(

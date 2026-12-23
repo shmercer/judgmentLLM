@@ -1,9 +1,11 @@
 """Configured Gemini study controls through the public managed backend."""
 
 import json
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import TypedDict
 
+import httpx2
 import pytest
 from test_managed_decisions_cut import private_directory as private_directory
 
@@ -15,6 +17,7 @@ from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
     export_batch_provenance,
+    get_batch_status,
     inspect_gemini_batch_retry,
     prepare_batch,
     resume_batch,
@@ -27,7 +30,16 @@ from judgmentllm.persistence.authority_repository import (
     AuthorityRepository,
     authority_repository,
 )
-from scripts.gemini_batch_fixture import CONFIGURED_KEY, Service, installed, write_case
+from judgmentllm.preparation.manifest import ExecutableRunManifestV20
+from scripts.gemini_batch_fixture import (
+    CONFIGURED_KEY,
+    JOB,
+    OUTPUT,
+    Service,
+    installed,
+    shard_resource,
+    write_case,
+)
 
 
 class StoreSeal(TypedDict):
@@ -43,6 +55,10 @@ def _case(
     private_directory: Path,
     monkeypatch: pytest.MonkeyPatch,
     comparative: bool,
+    *,
+    provider_capacity: bool = False,
+    allowance: int | None = None,
+    max_requests: int | None = None,
 ) -> tuple[Service, ManagedCatalog, StoreSeal]:
     config = write_case(
         private_directory,
@@ -57,6 +73,11 @@ def _case(
         "native_mechanism": "gemini.generate_content.response_json_schema",
     }
     values["generation"] = {"max_output_tokens": 1024}
+    if allowance is not None:
+        values["execution"]["batch_capacity"] = {
+            "basis": "available",
+            "amount": allowance,
+        }
     if comparative:
         pairs = Path(values["pairs"])
         originals = [
@@ -77,16 +98,29 @@ def _case(
     catalog = ManagedCatalog(private_directory / "store")
     catalog.bootstrap()
     service.set("study_prepare", True)
-    service.set("shards", 2)
+    job_limit = max_requests or (1 if provider_capacity else 2)
+    service.set("shards", (3 + job_limit - 1) // job_limit)
     service.set("hold_job", True, 1)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", CONFIGURED_KEY)
     run = "001"
+    if not provider_capacity:
+
+        def preserve_legacy_admission(
+            manifest: ExecutableRunManifestV20,
+        ) -> ExecutableRunManifestV20:
+            return manifest
+
+        monkeypatch.setattr(
+            ExecutableRunManifestV20,
+            "with_provider_capacity",
+            preserve_legacy_admission,
+        )
     prepared = prepare_batch(
         config,
         store=catalog.root,
         run_id=run,
-        job_size=BatchJobSizeV1(max_requests=2, max_input_bytes=65536),
+        job_size=BatchJobSizeV1(max_requests=job_limit, max_input_bytes=65536),
     )
     assert prepared.source_manifest_sha256 is not None
     kwargs: StoreSeal = {
@@ -95,6 +129,245 @@ def _case(
     }
 
     return service, catalog, kwargs
+
+
+@pytest.mark.parametrize("comparative", [False, True])
+@pytest.mark.parametrize("allowance", [None, 16_384], ids=["uncapped", "two-estimates"])
+def test_managed_gemini_admits_originals_before_any_processing_finishes(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    comparative: bool,
+    allowance: int | None,
+) -> None:
+    service, catalog, kwargs = _case(
+        private_directory,
+        monkeypatch,
+        comparative,
+        provider_capacity=True,
+        allowance=allowance,
+    )
+    for slot in range(3):
+        service.set("hold_job", True, slot)
+    config = private_directory / "config.json"
+    target = BatchJobSizeV1(max_requests=1, max_input_bytes=65536)
+    available = (
+        prepare_batch(
+            config, store=catalog.root, run_id="available-peer", job_size=target
+        )
+        if allowance is not None
+        else None
+    )
+    with installed(service, developer_wire=True, configured=True):
+        status = submit_batch("001", **kwargs)
+        jobs = 3 if allowance is None else 2
+        assert status.batch.accepted_jobs == jobs
+        assert service.calls() == ["start", "finalize", "input", "create"] * jobs
+        if allowance is not None:
+            assert available is not None
+            peer_config = private_directory / "total.json"
+            total_spec = json.loads(config.read_bytes())
+            total_spec["execution"]["batch_capacity"]["basis"] = "total"
+            peer_config.write_text(json.dumps(total_spec), encoding="utf-8")
+            total = prepare_batch(
+                peer_config, store=catalog.root, run_id="total-peer", job_size=target
+            )
+            for peer in (available, total):
+                assert peer.source_manifest_sha256 is not None
+                deferred = submit_batch(
+                    peer.run_id,
+                    store=catalog.root,
+                    gemini_developer_seal=peer.source_manifest_sha256,
+                )
+                assert (
+                    deferred.batch.accepted_jobs
+                    == deferred.batch.unresolved_operations
+                    == 0
+                )
+                assert deferred.original_progress is not None
+                assert deferred.original_progress.previously_capacity_deferred == 1
+                assert deferred.processing_capacity is not None
+                assert deferred.processing_capacity.known_remaining is None
+            assert service.calls() == ["start", "finalize", "input", "create"] * jobs
+        service.set("hold_job", False, 1)
+        service.set("result_expiration_time", "2026-12-24T01:02:03.123456Z", 1)
+        partial = resume_batch("001", **kwargs)
+        assert partial.original_jobs is not None
+        assert [job.state for job in partial.original_jobs] == [
+            "submitted",
+            "completed",
+            "submitted" if allowance is None else "pending",
+        ]
+        if allowance is not None:
+            collect_batch(
+                "001", wait=True, advance_waves=True, wait_seconds=4, **kwargs
+            )
+            assert service.calls(2).count("create") == 1
+        for slot in (0, 2):
+            service.set("hold_job", False, slot)
+        assert resume_batch("001", **kwargs).run_status == "completed"
+        assert service.calls().count("create") == 3
+        (expiry,) = get_batch_status("001", store=catalog.root).result_expirations
+        assert expiry.basis == "provider_file_metadata"
+        assert expiry.remote_job_id == shard_resource(JOB, 1)
+        assert expiry.file_id == shard_resource(OUTPUT, 1)
+        assert expiry.expires_at == datetime(2026, 12, 24, 1, 2, 3, 123456, UTC)
+        audit = export_batch_provenance("001", store=catalog.root)
+        assert audit.manifest.cut.member_receipt_count == 3
+        assert (
+            export_batch_provenance(
+                "001", store=catalog.root, bundle_id=audit.manifest.bundle_id
+            ).manifest
+            == audit.manifest
+        )
+        assert service.calls().count("create") == 3
+
+
+def test_gemini_file_space_does_not_release_when_processing_finishes(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.execution import _batch_processing
+
+    service, catalog, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    with authority_repository(catalog, read_only=True) as repository:
+        sizes = [
+            json.loads(row[0])["input"]["byte_length"]
+            for row in repository.connection.execute(
+                "SELECT record_json FROM batch_preparations ORDER BY ordinal"
+            )
+        ]
+    monkeypatch.setattr(_batch_processing, "GEMINI_FILE_STORAGE_BYTES", sum(sizes[:2]))
+    service.set("hold_job", False, 1)
+    with installed(service, developer_wire=True, configured=True):
+        initial = submit_batch("001", **kwargs)
+        assert initial.batch.accepted_jobs == 2
+        resume_batch("001", **kwargs)
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 2
+        assert not service.calls(2)
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = UTC) -> datetime:
+                return datetime.now(tz) + timedelta(hours=49)
+
+        monkeypatch.setattr(_batch_processing, "datetime", Later)
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 3
+        assert service.calls(2).count("start") == service.calls(2).count("create") == 1
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        (BatchControlOptionsV1(), (1800, 5000)),
+        (BatchControlOptionsV1(deadline_seconds=30, max_result_rows=2), (30, 2)),
+    ],
+)
+def test_managed_gemini_wait_applies_only_omitted_collection_limits(
+    private_directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: BatchControlOptionsV1,
+    expected: tuple[int, int],
+) -> None:
+    from judgmentllm.execution import _managed_gemini
+    from judgmentllm.execution.native_batch import GeminiInvocationBudget
+
+    service, _, kwargs = _case(
+        private_directory, monkeypatch, True, provider_capacity=True, max_requests=5000
+    )
+    with installed(service, developer_wire=True, configured=True):
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 1
+
+        class ObservedBudget(GeminiInvocationBudget):
+            def __init__(
+                self, options: BatchControlOptionsV1, *, waiting: bool, entered: float
+            ) -> None:
+                assert (options.deadline_seconds, options.max_result_rows) == expected
+                super().__init__(options, waiting=waiting, entered=entered)
+
+        monkeypatch.setattr(_managed_gemini, "GeminiInvocationBudget", ObservedBudget)
+        status = collect_batch(
+            "001", wait=True, wait_seconds=10, options=options, **kwargs
+        )
+        assert status.run_status == "completed"
+        assert service.calls().count("create") == 1
+
+
+def test_managed_gemini_reports_pressure_without_recreating_the_original(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    service.override = lambda stage, _body: (
+        httpx2.Response(
+            429, json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
+        )
+        if stage == "create"
+        else None
+    )
+    with installed(service, developer_wire=True, configured=True):
+        partial = submit_batch("001", **kwargs)
+        assert partial.outcome == "partial" and partial.batch.unresolved_operations == 1
+        (pressure,) = partial.provider_pressure
+        assert pressure.http_status == 429 and pressure.operation == "create"
+        assert partial.batch.accepted_jobs == 0
+        calls = service.calls()
+        service.override = None
+        for control in (submit_batch, resume_batch, collect_batch):
+            assert control("001", **kwargs).provider_pressure == (pressure,)
+        assert service.calls() == calls
+
+
+def test_managed_gemini_can_collect_after_temporary_accepted_job_poll_failure(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    with installed(service, developer_wire=True, configured=True):
+        assert submit_batch("001", **kwargs).batch.accepted_jobs == 3
+        service.override = lambda stage, _body: (
+            httpx2.Response(
+                429, json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
+            )
+            if stage == "job"
+            else None
+        )
+        interrupted = resume_batch("001", **kwargs)
+        assert interrupted.outcome == "partial" and interrupted.batch.accepted_jobs == 3
+        service.override = None
+        service.set("hold_job", False, 1)
+        assert resume_batch("001", **kwargs).run_status == "completed"
+        assert service.calls().count("create") == 3
+
+
+def test_managed_gemini_collects_an_accepted_original_after_later_create_pressure(
+    private_directory: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _, kwargs = _case(
+        private_directory, monkeypatch, False, provider_capacity=True
+    )
+    service.set("hold_job", True, 0)
+
+    def pressure(slot: int, stage: str, _: bytes) -> httpx2.Response | None:
+        if slot == 1 and stage == "create":
+            return httpx2.Response(
+                429, json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}
+            )
+        return None
+
+    service.override_shard = pressure
+    with installed(service, developer_wire=True, configured=True):
+        partial = submit_batch("001", **kwargs)
+        assert partial.batch.accepted_jobs == partial.batch.unresolved_operations == 1
+        assert partial.batch.accepted_collection_pending
+        service.set("hold_job", False, 0)
+        settled = collect_batch("001", wait=True, wait_seconds=10, **kwargs)
+        assert settled.batch.accepted_jobs == settled.batch.unresolved_operations == 1
+        assert settled.batch.missing_members == 2
+        assert not settled.batch.accepted_collection_pending
+        assert service.calls().count("create") == 2
 
 
 @pytest.mark.parametrize("comparative", [False, True])

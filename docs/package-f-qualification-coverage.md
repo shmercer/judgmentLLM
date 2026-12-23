@@ -155,8 +155,13 @@ capability checks, not additional assigned study conditions.
 For each proposed live case save inputs and sealed row commitments, exact
 package/payload identities, omission/setting record, expected schema,
 maximum request count/cost and time, observed usage and recovery steps.
-The [unmocked Anthropic requirement](https://github.com/shmercer/judgmentLLM/issues/112#issuecomment-7761761701)
-needs intended-size acceptance and original receipt recovery without a duplicate
-create. Hold paid work until the exact case and budget are independently
-reviewed and authorized. Hold any required unsupported or unqualified cell
-open until evidence or explicit maintainer approval resolves it.
+Package G's [Anthropic acceptance plan](study-handoff/live-case-sheets.md#anthropic-intended-size-acceptance-and-recovery)
+combines offline study-scale execution and recovery with a compact actual
+provider submission, collection and original-receipt recovery pilot.
+The separate intended-size submission and recovery timing criterion
+remains open pending equivalent retained live evidence or an explicit
+maintainer decision. Hold paid work until the exact case and budget are
+independently reviewed and authorized. Hold any required unsupported or
+unqualified cell open until evidence or explicit maintainer approval
+resolves it. [Anthropic timing criterion](https://github.com/shmercer/judgmentLLM/issues/112#issuecomment-7761761701) ·
+[Integrated Batch acceptance](https://github.com/shmercer/judgmentLLM/issues/221)

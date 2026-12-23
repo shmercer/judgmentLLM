@@ -818,7 +818,8 @@ def test_sampling_without_reasoning_requires_its_own_native_scope(
     temperature: float | None,
     top_p: float | None,
 ) -> None:
-    from judgmentllm.preparation import PreparationError, prepare_run
+    from judgmentllm.native_selection import NativeExecutionScopeUnavailable
+    from judgmentllm.preparation import prepare_run
 
     spec, dep, module, context, _ = case(
         tmp_path / "inputs",
@@ -839,11 +840,11 @@ def test_sampling_without_reasoning_requires_its_own_native_scope(
         )
         == "unknown"
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         wire(spec, dep, module, production)
     strict = spec.model_copy(update={"strict_capabilities": True})
     adapter = adapter_for(strict, production, None)
-    with pytest.raises(PreparationError):
+    with pytest.raises(NativeExecutionScopeUnavailable):
         prepare_run(
             strict,
             run_id="001",

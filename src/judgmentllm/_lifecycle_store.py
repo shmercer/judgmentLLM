@@ -21,6 +21,7 @@ from judgmentllm.lifecycle_models import (
     DecisionsBoundPreparationV1,
     DecisionsProgressCountsV1,
     DecisionsRunReferenceV1,
+    GenerativeRunReferenceV1,
     LifecycleError,
     RunStatus,
     SubmissionCounts,
@@ -42,6 +43,8 @@ from judgmentllm.preparation.manifest import (
     ExecutableRunManifestV2,
     ExecutableRunManifestV8,
 )
+from judgmentllm.preparation.store_identity import original_live_store_digest
+from judgmentllm.storage import estimate_manifest_storage
 
 
 class _Cursor(VersionedModel):
@@ -78,6 +81,18 @@ def status_repository(root: Path, *, preserve: bool = False) -> Generator[Reposi
             root, preserve_files=preserve, allow_wal_appends=preserve
         ) as repository:
             yield repository
+
+
+def accepted_batch_remote_jobs(run_id: str, store: Path) -> tuple[list[str], bool]:
+    """Read a bounded page of accepted provider job IDs for recovery."""
+    with status_repository(store, preserve=True) as repository:
+        rows = repository.connection.execute(
+            "SELECT DISTINCT remote_id FROM submissions WHERE run_id=? "
+            "AND batch_uid IS NOT NULL AND certainty='accepted' AND remote_id IS NOT NULL "
+            "ORDER BY remote_id LIMIT 101",
+            (run_id,),
+        ).fetchall()
+    return [str(row[0]) for row in rows[:100]], len(rows) > 100
 
 
 def _directory_id(
@@ -305,6 +320,35 @@ def inspect_run(
             if isinstance(manifest, ExecutableRunManifestV8)
             else None
         )
+        generative_run = None
+        if manifest is not None and manifest.original_live_store_sha256 is not None:
+            if (
+                run.manifest_sha256 is None
+                or manifest.execution.mode == "batch_native"
+                or manifest.original_live_store_sha256
+                != original_live_store_digest(
+                    repository.root,
+                    run_id,
+                    version=manifest.original_live_store_identity_version,
+                )
+            ):
+                raise IntegrityError(
+                    "original live reference differs from its sealed store"
+                )
+            generative_run = GenerativeRunReferenceV1(
+                run_id=run_id,
+                store=str(repository.root),
+                mode=manifest.execution.mode,
+                source_manifest_sha256=run.manifest_sha256,
+                configuration_file_sha256=next(
+                    (
+                        source.raw_sha256
+                        for source in manifest.sources
+                        if source.role == "configuration"
+                    ),
+                    None,
+                ),
+            )
         untouched = (
             repository.connection.execute(
                 "SELECT COUNT(*) FROM attempts a LEFT JOIN submissions s "
@@ -315,7 +359,7 @@ def inspect_run(
                 (run_id,),
             ).fetchone()[0]
             + repository.local_untouched_requests(run_id)
-            if decisions is not None
+            if decisions is not None or generative_run is not None
             else None
         )
         from judgmentllm.persistence.native_batch import detail
@@ -435,7 +479,22 @@ def inspect_run(
         and manifest.bound_start_identity_sha256 is not None
         else None
     )
+    storage_estimate = (
+        estimate_manifest_storage(
+            repository.root,
+            manifest,
+            requests=planned_requests,
+            tasks=planned_tasks,
+            pending_requests=(untouched or 0) + summary.unresolved_submissions,
+        )
+        if manifest is not None
+        and planned_requests is not None
+        and planned_tasks is not None
+        and (decisions is not None or generative_run is not None)
+        else None
+    )
     return RunStatus(
+        storage_estimate=storage_estimate,
         run_id=run_id,
         run_status=run.state,
         task_kind=run.task_kind,
@@ -467,6 +526,11 @@ def inspect_run(
             summary.unresolved_submissions
             or (batch is not None and batch.recovery_required)
             or (
+                generative_run is not None
+                and run.state in {"running", "partial", "failed"}
+                and untouched
+            )
+            or (
                 active is False
                 and (
                     run.state == "running"
@@ -476,6 +540,8 @@ def inspect_run(
             )
         ),
         decisions=decisions,
+        generative_run=generative_run,
+        untouched_original_requests=untouched if generative_run is not None else None,
         preparation=preparation,
         saved_run=DecisionsRunReferenceV1(
             run_id=run_id,

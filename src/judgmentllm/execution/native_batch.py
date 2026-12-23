@@ -98,6 +98,7 @@ from judgmentllm.providers.batch_protocol import (
     result_index_scope,
 )
 from judgmentllm.providers.protocol import ProviderResponse
+from judgmentllm.storage import storage_write
 
 if TYPE_CHECKING:
     from judgmentllm.persistence.authority_execution import ManagedExecutor
@@ -1977,7 +1978,6 @@ async def invoke_managed_batch_operation(
     *,
     evidence_bytes: int,
     admission_limit: int,
-    free_space_floor: int,
     bind: Callable[[AuthorityRepository, BatchOperationIntentV1], None],
     fault: Fault | None = None,
     dispatch: ManagedBatchDispatchV1 | None = None,
@@ -2018,7 +2018,6 @@ async def invoke_managed_batch_operation(
         body,
         evidence_bytes=evidence_bytes,
         admission_limit=admission_limit,
-        free_space_floor=free_space_floor,
         bind=bind,
         dispatch=dispatch,
     )
@@ -2059,7 +2058,10 @@ def commit_managed_operation_receipt(
         return False
     run_id = executor.run_id
     raw = canonical_bytes(receipt)
-    with executor.repository() as repository:
+    with (
+        storage_write("recording a Batch provider receipt", executor.root),
+        executor.repository() as repository,
+    ):
         if repository.get_run(run_id).provider != "mock":
             read_batch_dispatch(repository, intent)
         record = repository.connection.execute(

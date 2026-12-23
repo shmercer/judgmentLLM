@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from functools import partial
 
 from judgmentllm.batch_models import (
@@ -12,6 +13,7 @@ from judgmentllm.batch_models import (
     BatchMemberV1,
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
+    BatchResultExpiryV1,
     OpenAIBatchReadyV1,
     OpenAIBatchRole,
     OpenAIBatchShardV1,
@@ -20,8 +22,15 @@ from judgmentllm.batch_models import (
 )
 from judgmentllm.config import RunSpecification
 from judgmentllm.execution import _openai_batch_failure
-from judgmentllm.execution.managed_batch_results import commit_managed_batch_row
-from judgmentllm.execution.native_batch import InvocationBudget, project_batch_finish
+from judgmentllm.execution.managed_batch_results import (
+    BatchResultScope,
+    commit_managed_batch_row,
+)
+from judgmentllm.execution.native_batch import (
+    BudgetExhausted,
+    InvocationBudget,
+    project_batch_finish,
+)
 from judgmentllm.execution.openai_batch import (
     _IndexedCollectionMembers,  # pyright: ignore[reportPrivateUsage]
     collector_eof_event,
@@ -112,7 +121,7 @@ async def collect_openai_sources(
     )
     if indexed is not None and isinstance(members, PreparedRun):
         with (
-            owner.repository(read_only=True) as repository,
+            owner.snapshot_repository() as repository,
             members.use_managed_repository(repository),
         ):
             indexed.verify_roster(budget.read_ready)
@@ -145,9 +154,13 @@ async def collect_openai_sources(
             )
             if ready is None or not source_done(repository, run_id, ready):
                 return
+        # The result's foreign key binds it to an attempt task. Start there so
+        # both lookups use the existing keys, including for grouped attempts.
         missing = repository.connection.execute(
             "SELECT 1 FROM batch_members AS m WHERE m.run_id=? AND m.batch_uid=? AND "
-            "NOT EXISTS (SELECT 1 FROM results AS r WHERE r.run_id=m.run_id AND r.attempt_id=m.attempt_id) LIMIT 1",
+            "NOT EXISTS (SELECT 1 FROM attempt_tasks AS a CROSS JOIN results AS r "
+            "WHERE a.run_id=m.run_id AND a.attempt_id=m.attempt_id "
+            "AND r.run_id=a.run_id AND r.task_id=a.task_id AND r.attempt_id=a.attempt_id) LIMIT 1",
             (run_id, shard.shard_id),
         ).fetchone()
         if missing is None:
@@ -189,13 +202,13 @@ async def _collect_file(
             "Managed OpenAI Batch result-file identity is unavailable."
         )
     with adapter.diagnose("file_metadata_initial", key):
-        meta = await budget.call(partial(adapter.file_metadata, file_id))
+        meta, expiry = await budget.call(partial(adapter.result_file_metadata, file_id))
     binding = OpenAIBatchSourceBindingV1(
         ready=ready,
         create_receipt_sha256=bytes_digest(canonical_bytes(receipt)),
         job=status,
         file_id=meta[0],
-        purpose=meta[1],
+        purpose="batch_output",
         byte_size=meta[2],
     )
     record_limit = manifest.batch_context.limits.max_record_bytes
@@ -232,6 +245,20 @@ async def _collect_file(
                     binding,
                 )
                 fact(repository, run_id, owner.owner.token, "cursor", key, initial)
+                if expiry is not None:
+                    fact(
+                        repository,
+                        run_id,
+                        owner.owner.token,
+                        "cursor",
+                        "result-expiry:" + key,
+                        BatchResultExpiryV1(
+                            remote_job_id=status.remote_id,
+                            file_id=file_id,
+                            expires_at=datetime.fromtimestamp(expiry, tz=UTC),
+                            basis="provider_file_metadata",
+                        ),
+                    )
 
             repository.record_reserved_fact(
                 ReservedEvidence(
@@ -263,15 +290,16 @@ async def _collect_file(
         if isinstance(members, PreparedRun)
         else {name: row[2] for name, row in members.items()}
     )
+    scope = BatchResultScope(owner, budget)
+    if scope.progress is not None:
+        scope.progress.begin_source(job, binding.byte_size)
     try:
         eof = False
         while not eof or buffered:
             budget.read_ready()
-            if b"\n" in buffered or eof:
-                if (
-                    cursor.position >= current.position
-                    and budget.result_rows >= budget.options.max_result_rows
-                ):
+            if eof or scope.source_rows_ready(buffered, record_limit):
+                if cursor.position >= current.position and scope.at_limit:
+                    scope.close()
                     return False
                 line, separator, tail = buffered.partition(b"\n")
                 if not line.strip() or len(line) + len(separator) > record_limit:
@@ -279,12 +307,10 @@ async def _collect_file(
                         "Managed OpenAI Batch source has invalid record framing."
                     )
                 raw = bytes(line)
+                scope.start_row(len(raw))
                 if isinstance(members, PreparedRun):
                     assert indexed is not None
-                    with (
-                        owner.repository(read_only=True) as repository,
-                        members.use_managed_repository(repository),
-                    ):
+                    with members.use_managed_repository(scope.repository):
                         screened = adapter.screen_result(raw, indexed)
                         if screened is None:
                             raise IntegrityError(
@@ -326,12 +352,13 @@ async def _collect_file(
                         prefix,
                         raw,
                         screened,
+                        scope=scope,
                     )
-                    budget.result_rows += 1
                 elif (
                     isinstance(screened[1], OpenAIBatchResponse)
                     and screened[1].kind == "provider_error"
                 ):
+                    scope.close()
                     _compare_failure_replay(owner, job, member, screened[1])
                 cursor = following
                 buffered = bytearray(tail)
@@ -340,6 +367,7 @@ async def _collect_file(
                 raise IntegrityError(
                     "Managed OpenAI Batch result record exceeds its byte limit."
                 )
+            scope.before_source_read()
             try:
                 read_chunk = partial(anext, stream)
                 with adapter.diagnose("file_content", key):
@@ -353,7 +381,14 @@ async def _collect_file(
                         "Managed OpenAI Batch source exceeded its advertised length."
                     )
                 buffered.extend(chunk)
+                if scope.progress is not None:
+                    scope.progress.receive(len(chunk))
+        scope.close()
+    except (BudgetExhausted, IntegrityError, OSError):
+        scope.flush()
+        raise
     finally:
+        scope.discard()
         await budget.close_reader(stream)
 
     with adapter.diagnose("file_metadata_final", key):

@@ -69,6 +69,7 @@ class SourceRecord(ExecutionModel):
         except ValueError:
             raise ValueError("source generation is invalid") from None
         permitted = {
+            "apfs_volume_id",
             "dev",
             "ino",
             "device",

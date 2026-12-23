@@ -328,10 +328,12 @@ class Service:
             elif stage == "file":
                 declared = self.get("declared_result_size", slot)
                 digest = self.get("result_checksum", slot)
+                expiry = self.get("result_expiration_time", slot)
                 body = json.dumps(
                     {
                         "name": output_name,
                         "source": "GENERATED",
+                        **({"expirationTime": expiry} if expiry is not None else {}),
                         **(
                             {
                                 "sha256Hash": b64encode(

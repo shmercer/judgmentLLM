@@ -50,6 +50,19 @@ NativeFeature = Literal[
     "pairwise_ties",
     "pairwise_explanations",
 ]
+
+
+class NativeExecutionScopeUnavailable(ValueError):
+    """Safe admission diagnosis for the production native transport."""
+
+    def __init__(self, support: NativeSupport) -> None:
+        super().__init__(
+            "The reviewed native output scope excludes this assessment shape."
+            if support == "unsupported"
+            else "Native output is unavailable for this provider, model, schema and settings."
+        )
+
+
 NativeSelectionReason = Literal[
     "compatible_native",
     "translator_unavailable",

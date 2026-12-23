@@ -13,6 +13,7 @@ from judgmentllm.batch_models import (
     BatchOperationReceiptV1,
     OpenAIBatchShardV1,
 )
+from judgmentllm.execution._batch_processing import retain_provider_pressure
 from judgmentllm.execution.native_batch import (
     Fault,
     InvocationBudget,
@@ -20,6 +21,7 @@ from judgmentllm.execution.native_batch import (
     original_operation_id,
 )
 from judgmentllm.persistence.artifacts import ArtifactStore
+from judgmentllm.persistence.authority import ReservedEvidence
 from judgmentllm.persistence.authority_batch import (
     ManagedBatchApprovalV1,
     ManagedBatchDispatchV1,
@@ -37,6 +39,42 @@ from judgmentllm.preparation.batch import encode_row, members_for, reconstruct
 from judgmentllm.preparation.session import PreparedRun
 from judgmentllm.providers.batch_protocol import BatchUpload
 from judgmentllm.providers.openai_batch import OpenAIBatchAdapter
+from judgmentllm.providers.openai_batch_diagnostics import OpenAIBatchDiagnosticV1
+from judgmentllm.storage import storage_write
+
+
+def record_openai_pressure(
+    owner: ManagedExecutor, diagnostic: OpenAIBatchDiagnosticV1
+) -> None:
+    if diagnostic.http_status != 429 or diagnostic.reason != "http_status":
+        return
+    if diagnostic.operation == "upload_post":
+        operation = "upload"
+    elif diagnostic.operation == "create_post":
+        operation = "create"
+    else:
+        return
+    with owner.repository() as repository:
+
+        def publish() -> None:
+            retain_provider_pressure(
+                repository,
+                owner.run_id,
+                owner.owner.token,
+                diagnostic.binding_id,
+                operation,
+            )
+
+        repository.record_reserved_fact(
+            ReservedEvidence(
+                owner.run_id,
+                diagnostic.binding_id,
+                bytes_digest(canonical_bytes(diagnostic)),
+                8192,
+            ),
+            owner.owner.token,
+            publish,
+        )
 
 
 @contextmanager
@@ -48,7 +86,14 @@ def managed_openai_input(
     shard: OpenAIBatchShardV1,
 ) -> Generator[BatchUpload]:
     """Stage authenticated bytes in a private stream independent of SQLite."""
-    with TemporaryFile("w+b", buffering=0, dir=owner.root) as spool:
+    with (
+        storage_write(
+            "staging the OpenAI Batch upload",
+            owner.root,
+            required_bytes=shard.input.byte_length,
+        ),
+        TemporaryFile("w+b", buffering=0, dir=owner.root) as spool,
+    ):
         with (
             owner.repository(read_only=True) as repository,
             prepared.use_managed_repository(repository),
@@ -166,7 +211,6 @@ async def dispatch_openai_original(
         body,
         evidence_bytes=reserve,
         admission_limit=2**63 - 1,
-        free_space_floor=64 * 1024**2,
         bind=bind_original,
         fault=fault,
         dispatch=ManagedBatchDispatchV1(

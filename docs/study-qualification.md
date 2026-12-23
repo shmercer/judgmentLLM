@@ -270,16 +270,26 @@ qualification.
    evidence and unresolved cells explicitly. An unqualified required cell
    holds the gate pending qualification or an approved design change.
 
-`rubricLLM` covers direct rubric scoring. The comparative-judgment study uses
-`pairwiseLLM` as a separate, read-only dependency for this workstream.
+`rubricLLM` covers direct rubric scoring. The study uses `pairwiseLLM` for
+fixed comparative execution and verified result reopening.
 JudgmentLLM retains its comparative-judgment support and general regressions.
-CJ qualification, unrelated providers, optional FastAPI, PyPI publication and
+Broader comparative qualification, unrelated providers, optional FastAPI, PyPI publication and
 CRAN acceptance remain outside the study gate. Broader provider and mode parity
 continues under the [general roadmap](implementation-plan.md).
 
 ## Study-critical work
 
-The OpenAI comparative slice for #155 exercises both exact Responses models
+For new managed cache-off Responses, Messages and Gemini Developer Batch runs
+on admitted study configurations, the installed public R packages prepare,
+submit and explicitly continue eligible original work using the configured
+provider key. Preparation and local status are offline. Continuation checks
+the original preparation and credential binding. Uncertain acceptance holds
+the affected operation for reconciliation. Collection reads accepted jobs
+unless the caller explicitly requests wave advancement.
+[Public R workflow](study-handoff/public-r-execution.md#native-batch) ·
+[Current execution gates](public-execution.md#execution-gates-by-route)
+
+The historical OpenAI comparative slice for #155 exercises both exact Responses models
 with the #39 V3 forced-choice prompts and native schema through the installed
 CLI and a synthetic Batch transport. The test covers all 13 independent
 criteria, original and reversed presentations, an intentional repeat and
@@ -287,29 +297,32 @@ collection from the original accepted job receipt. Probabilities and confidence
 remain unknown on the winner-only wire. The installed synthetic CLI records
 separate owner consent, an explicit spend ceiling and an independent exact
 budget commitment, then consumes the approval for one explicit submit.
-Production approval and submit require a trusted OpenAI Responses Batch
+Approval and submit on that historical sealed route require a trusted OpenAI Responses Batch
 issuer for the conservative billable input bound, pricing and retention.
 Public `batch status --refresh`, `batch collect` and `batch resume` use
 the original keyring approval and receipts. Comparative scientific retry and
-remote cancellation remain gated. The receipt-backed collector in #181 must
-merge before this admission change can be promoted. Independent review of the
-admission change and separate exact-job operational authorization and live
-qualification remain open.
+remote cancellation remain gated for that historical scope. The receipt-backed
+collector in #181 supplied collection evidence. The bounded managed workflow
+is tracked by #112. Exact-job operational authorization and applicable live
+qualification remain separate gates.
 [OpenAI comparative Batch scope](native-batch.md#receipt-backed-comparative-collection)
 
 The Anthropic Messages slice for #159 adds bounded ordinary comparative
 submission and receipt-backed reads on Haiku 5.5 and Sonnet 5.5. Installed
 synthetic checks use an original #39 criterion with original, reversed
 and repeated occurrences. The original job receipt and named audit cut
-bind the results for R consumption. Independent review, installed public R
-adoption and actual provider qualification remain separate.
+bind the results for R consumption. Record actual-provider qualification
+separately, including the intended-size unmocked submission and recovery
+timing criterion in [#221](https://github.com/shmercer/judgmentllm/issues/221).
 [Anthropic comparative Batch scope](native-batch.md#ordinary-comparative-submission-and-collection)
 
-Gemini Developer GenerateContent can prepare the original #39 comparisons
-offline for `gemini-3.5-flash-lite` and `gemini-3.8-flash`. The installed
+The historical Gemini Developer V15/V16 seals prepare the original #39
+comparisons offline for `gemini-3.5-flash-lite` and `gemini-3.8-flash`. The installed
 synthetic fixture checks the archived native winner schema, reversed and
 repeated occurrences, original receipt recovery and R exports. The comparative
-scope has no keyring or remote operation admission.
+scope on those seals has no keyring or remote operation admission. Managed
+ordinary Developer Batch uses its admitted original-job controller. Selected-member
+retry retains its separate qualification gate.
 [Gemini comparative Batch scope](native-batch.md#native-comparative-preparation)
 
 OpenAI has scoped offline Batch compilers for strict native output and explicit
@@ -326,7 +339,7 @@ study-mode results still need qualification.
 [Native Batch route boundaries](native-batch.md) ·
 [Installed parity fixture](../tests/test_bulk_live_sdk.py)
 
-For Anthropic, the private carrier and installed CLI synthetic tests exercise each exact model
+For Anthropic, the qualification-only private carrier and installed CLI synthetic tests exercise each exact model
 with a native rubric schema. The offline admission fixture binds one-time
 consent and the selected synthetic credential to the exact seal for one shard.
 The submitting owner commits the link from that approval to the exact create
@@ -338,8 +351,9 @@ header. The collector retains valid rows and their usage across a withheld row
 and replay. The installed bridge binds a synthetic one-job policy including
 explicit spend, output and retention bounds. Its production policy issuer
 requires separate approval of the exact credential, scope and permitted
-operations. Live qualification requires separate authorization for the exact
-Batch scope.
+operations in that carrier. Native explicit-cache cases retain their separate
+qualification controller. Live qualification requires separate authorization
+for the exact Batch scope.
 [Installed Anthropic CLI tests](../tests/test_anthropic_study_batch_cli.py) ·
 [Native Batch admission fixture](native-batch.md#submission-cancellation-and-recovery) ·
 [Study credential review workflow](../examples/study-native/live-qualification.md#review-evidence-and-bind-the-account)

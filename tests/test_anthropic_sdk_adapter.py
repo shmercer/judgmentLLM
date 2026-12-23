@@ -23,6 +23,7 @@ from judgmentllm.anthropic_transport import (
 )
 from judgmentllm.config import GenerationSpec
 from judgmentllm.evidence.scope import EvidenceProvenance
+from judgmentllm.native_selection import NativeExecutionScopeUnavailable
 from judgmentllm.providers.anthropic import (
     AnthropicAdapter,
     AnthropicReadinessError,
@@ -322,7 +323,7 @@ async def test_ambient_identity_routing_headers_logging_isolated(
 @pytest.mark.parametrize("policy", ["native", "auto"])
 def test_native_authority_cannot_be_borrowed(tmp_path: Path, policy: str) -> None:
     if policy == "native":
-        with pytest.raises(TransportIntegrityError):
+        with pytest.raises(NativeExecutionScopeUnavailable):
             wire_for(tmp_path, policy=policy)
     else:
         wire, *_ = wire_for(tmp_path, policy=policy)

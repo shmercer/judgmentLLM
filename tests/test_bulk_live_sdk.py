@@ -8,6 +8,7 @@ import csv
 import json
 import multiprocessing
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -297,7 +298,13 @@ def _response(
 
 
 def _console(
-    root: Path, *args: str, key_name: str | None = None, ok: bool = True
+    root: Path,
+    *args: str,
+    key_name: str | None = None,
+    key_value: str = "synthetic-key-never-real",
+    ok: bool = True,
+    stderr_events: list[dict[str, Any]] | None = None,
+    crash_after_forward: bool = False,
 ) -> dict[str, Any]:
     executable = Path(sys.executable).with_name(
         "judgmentllm.exe" if os.name == "nt" else "judgmentllm"
@@ -325,7 +332,9 @@ def _console(
         GOOGLE_GENAI_HTTP_CLIENT="httpx",
     )
     if key_name is not None:
-        env[key_name] = "synthetic-key-never-real"
+        env[key_name] = key_value
+    if crash_after_forward:
+        env["JUDGMENTLLM_SDK_FIXTURE_CRASH_AFTER_FORWARD"] = "1"
     result = subprocess.run(
         [str(executable), *args, "--store", str(root / "store"), "--json"],
         cwd=root,
@@ -335,11 +344,255 @@ def _console(
         timeout=30,
     )
     assert "Error in sitecustomize" not in result.stderr
+    if crash_after_forward:
+        assert result.returncode == 97
+        return {}
     assert (result.returncode == 0) is ok, (result.stdout, result.stderr)
     assert "synthetic-key-never-real" not in result.stdout + result.stderr
+    if stderr_events is not None:
+        stderr_events.extend(
+            json.loads(line)
+            for line in result.stderr.splitlines()
+            if line.startswith("{")
+        )
     return json.loads(result.stdout)
 
 
+def test_original_live_reopens_only_untouched_requests(tmp_path: Path) -> None:
+    source = specification(tmp_path / "inputs", capture="full", explanations=False)
+    config = json.loads(source.read_text(encoding="utf-8"))
+    config.update(
+        schema_version=3, provider="openai", endpoint="responses", model="gpt-6-luna"
+    )
+    config["prompt"]["structured_output"] = "text"
+    config["execution"].update(mode="bulk_live", concurrency=1, original_only=True)
+    with Path(config["input"]).open("a", encoding="utf-8") as responses:
+        responses.write('{"item_id":"009","text":"A second invented response."}\n')
+    (tmp_path / "run.json").write_text(json.dumps(config), encoding="utf-8")
+
+    native = dict(config)
+    native["prompt"] = {
+        **config["prompt"],
+        "structured_output": "native",
+        "native_mechanism": "openai.responses.text.format",
+    }
+    native["execution"] = {**config["execution"], "grouping": "independent"}
+    (tmp_path / "native.json").write_text(json.dumps(native), encoding="utf-8")
+    refusal = _console(
+        tmp_path,
+        "runs",
+        "prepare",
+        "--run",
+        "native",
+        "--config",
+        "native.json",
+        ok=False,
+    )
+    assert refusal["error"]["category"] == "unsupported_capability"
+    assert (
+        refusal["error"]["message"]
+        == "Native output is unavailable for this provider, model, schema and settings."
+    )
+    assert not (tmp_path / "wire.jsonl").exists()
+
+    ref = ("--run", "001")
+    prepared = _console(tmp_path, "runs", "prepare", *ref, "--config", "run.json")
+    saved = prepared["data"]["generative_run"]
+    assert saved["run_id"] == "001"
+    assert saved["configuration_file_sha256"] == bytes_digest(
+        (tmp_path / "run.json").read_bytes()
+    )
+    assert not (tmp_path / "wire.jsonl").exists()
+    status = _console(tmp_path, "runs", "status", *ref)["data"]
+    assert status["generative_run"] == saved
+    assert status["untouched_original_requests"] == 2
+    seal = saved["source_manifest_sha256"]
+    preview = _console(
+        tmp_path, "runs", "preview", *ref, "--expected-seal", seal, "--item-id", "001"
+    )["data"]
+    assert preview["availability"] == "exact" and preview["preparation_run_id"] == "001"
+    assert preview["storage_estimate"]["scope"] == "selection"
+    assert preview["storage_estimate"]["location"] == prepared["artifacts"]["store"]
+    (shown,) = preview["requests"]
+    assert bytes_digest(shown["payload_text"].encode()) == shown["payload"]["sha256"]
+    _console(tmp_path, "runs", "start", *ref, "--preparation-seal", "0" * 64, ok=False)
+    assert not (tmp_path / "wire.jsonl").exists()
+
+    def check_assessment_cut(result_high: int) -> str:
+        reply = _console(tmp_path, "results", "provenance", *ref)
+        report = reply["data"]["manifest"]
+        assert report["source_manifest_sha256"] == seal
+        assert report["result_high_water_mark"] == result_high
+        physical, _csv, assessment = report["files"]
+        assert assessment["name"] == "assessments.jsonl"
+        assert assessment["rows"] == 4
+        directory = Path(reply["data"]["manifest_path"]).parent.parent
+        raw = (directory / assessment["artifact"]["relative_path"]).read_bytes()
+        assert bytes_digest(raw) == assessment["artifact"]["sha256"]
+        members = [json.loads(line) for line in raw.splitlines()]
+        assert [row["item_id"] for row in members] == ["001", "001", "009", "009"]
+        assert members[0]["trait_id"] == members[2]["trait_id"]
+        assert members[1]["trait_id"] == members[3]["trait_id"]
+        assert members[0]["trait_id"] != members[1]["trait_id"]
+        assert len({row["task_id"] for row in members}) == 4
+        attempts = [
+            json.loads(line)
+            for line in (directory / physical["artifact"]["relative_path"])
+            .read_bytes()
+            .splitlines()
+        ]
+        assert [
+            (row["request_uid"], member["task_id"])
+            for row in attempts
+            for member in row["members"]
+        ] == [(row["request_uid"], row["task_id"]) for row in members]
+        return assessment["artifact"]["sha256"]
+
+    assessment_sha = check_assessment_cut(0)
+    assert not (tmp_path / "wire.jsonl").exists()
+
+    events: list[dict[str, Any]] = []
+    start = _console(
+        tmp_path,
+        "runs",
+        "start",
+        *ref,
+        "--preparation-seal",
+        seal,
+        "--max-new-requests",
+        "1",
+        "--progress-jsonl",
+        key_name="OPENAI_API_KEY",
+        ok=False,
+        stderr_events=events,
+    )
+    assert start["run_status"] == "partial"
+    assert start["data"]["peak_physical_concurrency"] == 1
+    assert start["data"]["untouched_original_requests"] == 1
+    assert start["data"]["usage"]["physical_submissions"] == 1
+    assert start["data"]["usage"]["input_tokens_reported"] == 1
+    wire = tmp_path / "wire.jsonl"
+    first_send = wire.read_bytes()
+    assert len(first_send.splitlines()) == 1
+    assert json.loads(first_send)["body"] == shown["payload_text"]
+    assert check_assessment_cut(2) == assessment_sha
+    updates = [event for event in events if event.get("event") == "live_progress"]
+    assert any(event.get("physical_in_flight") == 1 for event in updates)
+    assert updates[-1]["mode"] == "bulk_live"
+    assert updates[-1]["peak_physical_concurrency"] == 1
+
+    moved = tmp_path / "another-location"
+    moved.mkdir()
+    shutil.copytree(tmp_path / "store", moved / "store")
+    _console(moved, "runs", "resume", *ref, "--expected-seal", seal, ok=False)
+    assert not (moved / "wire.jsonl").exists()
+    assert _console(tmp_path, "runs", "status", *ref)["data"]["generative_run"] == saved
+    _console(tmp_path, "runs", "resume", *ref, ok=False)
+    assert wire.read_bytes() == first_send
+
+    rejected = _console(
+        tmp_path,
+        "runs",
+        "resume",
+        *ref,
+        "--expected-seal",
+        seal,
+        key_name="OPENAI_API_KEY",
+        key_value="synthetic-different-credential",
+        ok=False,
+    )
+    assert rejected["status"] == "error"
+    assert rejected["error"]["category"] == "validation"
+    assert "original provider credential" in rejected["error"]["message"]
+    assert "synthetic-different-credential" not in json.dumps(rejected)
+    assert wire.read_bytes() == first_send
+    assert (
+        _console(tmp_path, "runs", "status", *ref)["data"][
+            "untouched_original_requests"
+        ]
+        == 1
+    )
+
+    settled = _console(
+        tmp_path,
+        "runs",
+        "resume",
+        *ref,
+        "--expected-seal",
+        seal,
+        key_name="OPENAI_API_KEY",
+    )
+    assert settled["run_status"] == "completed"
+    assert settled["data"]["results"] == 4
+    assert settled["data"]["attempts"] == 2
+    assert settled["data"]["untouched_original_requests"] == 0
+    assert settled["data"]["usage"]["physical_submissions"] == 2
+    assert settled["data"]["usage"]["input_tokens_reported"] == 2
+    assert len(wire.read_bytes().splitlines()) == 2
+    _console(tmp_path, "runs", "resume", *ref, "--expected-seal", seal)
+    report = _console(tmp_path, "results", "provenance", *ref)["data"]["manifest"]
+    assert report["usage_high_water_mark"] == 2 == report["files"][0]["rows"]
+    assert check_assessment_cut(4) == assessment_sha
+    assert len(wire.read_bytes().splitlines()) == 2
+
+
+def test_original_live_process_loss_does_not_resubmit_uncertain_attempt(
+    tmp_path: Path,
+) -> None:
+    source = specification(tmp_path / "inputs", capture="full", explanations=False)
+    config = json.loads(source.read_text(encoding="utf-8"))
+    config.update(
+        schema_version=3, provider="openai", endpoint="responses", model="gpt-6-luna"
+    )
+    config["prompt"]["structured_output"] = "text"
+    config["execution"].update(mode="bulk_live", concurrency=1, original_only=True)
+    with Path(config["input"]).open("a", encoding="utf-8") as responses:
+        responses.write('{"item_id":"009","text":"A second invented response."}\n')
+    (tmp_path / "run.json").write_text(json.dumps(config), encoding="utf-8")
+    run = ("--run", "001")
+    prepared = _console(tmp_path, "runs", "prepare", *run, "--config", "run.json")
+    seal = prepared["data"]["generative_run"]["source_manifest_sha256"]
+    _console(
+        tmp_path,
+        "runs",
+        "start",
+        *run,
+        "--preparation-seal",
+        seal,
+        key_name="OPENAI_API_KEY",
+        crash_after_forward=True,
+    )
+    wire = tmp_path / "wire.jsonl"
+    original = wire.read_bytes()
+    assert len(original.splitlines()) == 1
+    status = _console(tmp_path, "runs", "status", *run)["data"]
+    assert not status["executor_active"] and status["unresolved_submissions"] == 1
+    assert status["untouched_original_requests"] == 1
+    assert wire.read_bytes() == original
+    for _ in range(2):
+        recovered = _console(
+            tmp_path,
+            "runs",
+            "resume",
+            *run,
+            "--expected-seal",
+            seal,
+            key_name="OPENAI_API_KEY",
+            ok=False,
+        )
+        assert recovered["run_status"] == "partial"
+        assert recovered["data"]["unresolved_submissions"] == 1
+        assert recovered["data"]["results"] == 2
+        assert recovered["data"]["untouched_original_requests"] == 0
+        assert recovered["data"]["usage"]["physical_submissions"] == 2
+        assert recovered["data"]["usage"]["input_tokens_reported"] == 1
+        assert recovered["data"]["usage"]["input_tokens"] is None
+        first, second = wire.read_bytes().splitlines()
+        assert first + b"\n" == original
+        assert "A second invented response." in json.loads(second)["body"]
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("text", "native"))
 @pytest.mark.parametrize(
     "provider,endpoint,model,key_name,wire_path",
     [
@@ -368,11 +621,30 @@ def test_installed_v3_grouped_bulk_live_parity(
     model: str,
     key_name: str,
     wire_path: str,
+    native: bool,
 ) -> None:
     source = specification(tmp_path / "inputs", explanations=False)
     config = json.loads(source.read_text(encoding="utf-8"))
     config.update(schema_version=3, provider=provider, endpoint=endpoint, model=model)
-    config["prompt"]["structured_output"] = "text"
+    if native:
+        model, mechanism = {
+            "openai": ("gpt-6-luna", "openai.responses.text.format"),
+            "anthropic": (
+                "claude-haiku-5-5",
+                "anthropic.messages.output_config.format",
+            ),
+            "gemini": (
+                "gemini-3.5-flash-lite",
+                "gemini.generate_content.response_json_schema",
+            ),
+        }[provider]
+        if provider == "gemini":
+            wire_path = f"/v1beta/models/{model}:generateContent"
+        config["model"] = model
+        config["execution"]["cache_policy"] = "off"
+        config["prompt"].update(structured_output="native", native_mechanism=mechanism)
+    else:
+        config["prompt"]["structured_output"] = "text"
     config["rubric"]["traits"][1]["levels"][0]["numeric_value"] = 3
     task_ids: list[list[str]] = []
     bodies: list[str] = []
@@ -467,19 +739,27 @@ def test_installed_v3_grouped_bulk_live_parity(
         (forward,) = (root / "wire.jsonl").read_text(encoding="utf-8").splitlines()
         wire = json.loads(forward)
         assert wire["path"] == wire_path
-        assert (
-            wire["body"].count("## Rubric")
-            == wire["body"].count("## Output Format")
-            == 1
-        )
+        assert wire["body"].count("## Rubric") == 1
+        if native:
+            body = json.loads(wire["body"])
+            schema = (
+                body["text"]["format"]["schema"]
+                if provider == "openai"
+                else body["output_config"]["format"]["schema"]
+                if provider == "anthropic"
+                else body["generationConfig"]["responseJsonSchema"]
+            )
+            assert len(schema["properties"]["scores"]["items"]["anyOf"]) == 2
+        else:
+            assert wire["body"].count("## Output Format") == 1
         bodies.append(wire["body"])
     assert bodies[0] == bodies[1]
     assert task_ids[0] == task_ids[1]
 
-    if provider == "openai":
+    if provider == "openai" and not native:
         root = tmp_path / "unsupported-native"
         root.mkdir()
-        config["execution"]["mode"] = "live"
+        config["execution"].update(mode="live", grouping="independent")
         config["prompt"].update(
             structured_output="native", native_mechanism="openai.responses.text.format"
         )
@@ -808,6 +1088,38 @@ async def test_sdk_send_delay_stays_charged_past_one_minute(
             run.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["responses", "anthropic", "gemini"])
+async def test_generative_bulk_sdk_reports_actual_transport_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    spec = _bulk(_case(tmp_path / "inputs", route, monkeypatch))
+    assert isinstance(spec, RunSpecV3)
+    spec.execution.concurrency = 2
+    with spec.input.path.open("a", encoding="utf-8") as source:
+        source.write(
+            json.dumps({"item_id": "9999", "text": "Second synthetic input."}) + "\n"
+        )
+    both = asyncio.Event()
+    forwarded = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal forwarded
+        forwarded += 1
+        if forwarded == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), timeout=10)
+        return _response(spec, request, partial=False)
+
+    root = tmp_path / "runtime"
+    adapter = _adapter(spec, httpx2.MockTransport(respond))
+    _prepare(spec, root, adapter)
+    report = await execute_run("001", spec=spec, store=root, adapter=adapter)
+    assert forwarded == report.peak_physical_concurrency == 2
+    assert report.summary.successful_results == 4
+    assert not report.recovery_required
 
 
 @pytest.mark.asyncio

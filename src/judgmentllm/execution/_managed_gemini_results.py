@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from hashlib import sha256
 from tempfile import TemporaryFile
 from typing import BinaryIO, Literal
 
+from judgmentllm._batch_progress import managed_collection_progress
 from judgmentllm._gemini_batch_wire import BatchWireError, checked_generated_file
-from judgmentllm.batch_models import BatchCursorV1, BatchShardV1
+from judgmentllm.batch_models import BatchCursorV1, BatchResultExpiryV1, BatchShardV1
 from judgmentllm.config import RunSpecV3
 from judgmentllm.evidence._base import EvidenceModel
 from judgmentllm.execution._gemini_batch_file import DeveloperFileScan, StreamedFile
@@ -25,7 +27,10 @@ from judgmentllm.execution._gemini_study_file import (
 from judgmentllm.execution._gemini_study_release import RELEASE
 from judgmentllm.execution._managed_gemini_operations import ManagedGeminiOperations
 from judgmentllm.execution.gemini_batch import FAILURE, SOURCE, read_gemini_job
-from judgmentllm.execution.managed_batch_results import commit_screened_batch_row
+from judgmentllm.execution.managed_batch_results import (
+    BatchResultScope,
+    commit_screened_batch_row,
+)
 from judgmentllm.execution.native_batch import BudgetExhausted, project_batch_finish
 from judgmentllm.gemini_batch_models import (
     GeminiBatchCreateReceiptV1,
@@ -48,6 +53,7 @@ from judgmentllm.preparation.batch import (
     verified_gemini_study_members,
 )
 from judgmentllm.preparation.session import PreparedRun
+from judgmentllm.storage import storage_write
 from judgmentllm.transport import _contract
 
 # pyright: reportPrivateUsage=false
@@ -109,10 +115,13 @@ class _IndexPages:
         ops: ManagedGeminiOperations,
         job: str,
         expected: GeminiBatchResultIndexV1 | None = None,
+        *,
+        scope: BatchResultScope | None = None,
     ) -> None:
         self.ops = ops
         self.job = job
         self.expected = iter(expected.pages) if expected is not None else None
+        self.scope = scope
 
     def put_stream(self, pieces: Iterable[bytes], media_type: str) -> ArtifactIdentity:
         raw = b"".join(pieces)
@@ -135,7 +144,11 @@ class _IndexPages:
         )
 
     def read(self, identity: ArtifactIdentity, *, max_bytes: int) -> bytes:
-        with self.ops.owner.repository(read_only=True) as repository:
+        with (
+            self.ops.owner.repository(read_only=True)
+            if self.scope is None
+            else nullcontext(self.scope.repository)
+        ) as repository:
             return repository.read_retained_artifact(
                 self.ops.owner.run_id, identity, max_bytes=max_bytes
             )
@@ -149,7 +162,7 @@ async def _scan_source(
     keys: set[str],
     local: BinaryIO,
     expected: GeminiStudyMediaV1 | None,
-) -> GeminiStudyMediaV1:
+) -> tuple[GeminiStudyMediaV1, BatchResultExpiryV1 | None]:
     budget, adapter = ops.budget, ops.transport
     job, output = receipt.instance_id, status.output_file
     assert output is not None
@@ -167,6 +180,9 @@ async def _scan_source(
         return checked_generated_file(raw, output, max_source_bytes=source_limit)
 
     metadata = await adapter.metadata("file", job, output, check_metadata)
+    progress = managed_collection_progress()
+    if progress is not None:
+        progress.begin_source(job, metadata.size)
     if (
         metadata.size if metadata.size is not None else source_limit
     ) + 2 * adapter.context().max_control_bytes > budget.byte_limit - budget.bytes:
@@ -185,7 +201,14 @@ async def _scan_source(
         name=output,
         size=metadata.size,
     )
-    with TemporaryFile("w+b", buffering=0, dir=ops.owner.root) as scratch:
+    with (
+        storage_write(
+            "staging the Gemini Batch result file",
+            ops.owner.root,
+            required_bytes=2 * metadata.size if metadata.size is not None else None,
+        ),
+        TemporaryFile("w+b", buffering=0, dir=ops.owner.root) as scratch,
+    ):
         spool = StreamedFile(
             scratch, adapter, diagnostics=False, source_limit=source_limit
         )
@@ -207,6 +230,8 @@ async def _scan_source(
                     "Gemini study result exceeds the sealed source limit"
                 )
             spool.receive(piece, scanner.frame)
+            if progress is not None:
+                progress.receive(len(piece))
 
         await adapter.read(
             "media",
@@ -257,7 +282,7 @@ async def _scan_source(
             ops.owner.stage_retained_evidence(
                 job, "gemini-media", media, iter(lambda: local.read(65_536), b"")
             )
-        return GeminiStudyMediaV1(
+        proof = GeminiStudyMediaV1(
             binding=binding,
             media=media,
             wire_sha256=spool.digest.hexdigest() if exact else None,
@@ -267,6 +292,17 @@ async def _scan_source(
             observed_members=index.row_count,
             incomplete=incomplete,
         )
+        expiry = (
+            BatchResultExpiryV1(
+                remote_job_id=receipt.remote_id,
+                file_id=output,
+                expires_at=metadata.expires_at,
+                basis="provider_file_metadata",
+            )
+            if metadata.expires_at is not None
+            else None
+        )
+        return proof, expiry
 
 
 def _initial_cursor(
@@ -286,7 +322,10 @@ def _initial_cursor(
 
 
 def _publish_source(
-    ops: ManagedGeminiOperations, proof: GeminiStudyMediaV1, cursor: GeminiStudyCursorV1
+    ops: ManagedGeminiOperations,
+    proof: GeminiStudyMediaV1,
+    cursor: GeminiStudyCursorV1,
+    expiry: BatchResultExpiryV1 | None,
 ) -> None:
     owner = ops.owner
     run, token, job = owner.run_id, owner.owner.token, cursor.submission_id
@@ -300,6 +339,15 @@ def _publish_source(
                 register(repository, run, artifact)
             fact(repository, run, token, "cursor", MEDIA + job, proof)
             fact(repository, run, token, "cursor", SOURCE + job, cursor)
+            if expiry is not None:
+                fact(
+                    repository,
+                    run,
+                    token,
+                    "cursor",
+                    "result-expiry:" + proof.binding.source_id,
+                    expiry,
+                )
 
         repository.record_reserved_fact(
             ReservedEvidence(
@@ -326,7 +374,7 @@ async def collect_gemini_study_file(
     run, job = owner.run_id, receipt.instance_id
     assert isinstance(prepared.spec, RunSpecV3)
     with (
-        owner.repository(read_only=True) as repository,
+        owner.snapshot_repository() as repository,
         prepared.use_managed_repository(repository),
     ):
         submission = repository.get_submission(run, job)
@@ -364,9 +412,19 @@ async def collect_gemini_study_file(
         }
     if proof is not None and cursor is not None and cursor.exhausted:
         return _settle_job(ops, shard, proof, cursor)
-    with TemporaryFile("w+b", buffering=0, dir=owner.root) as local:
+    with (
+        storage_write(
+            "staging the screened Gemini Batch result file",
+            owner.root,
+            required_bytes=proof.media.byte_length
+            if proof is not None and proof.media.relative_path is not None
+            else None,
+        ),
+        TemporaryFile("w+b", buffering=0, dir=owner.root) as local,
+        BatchResultScope(owner, budget) as scope,
+    ):
         if proof is None or proof.media.relative_path is None:
-            checked = await _scan_source(
+            checked, expiry = await _scan_source(
                 ops,
                 shard,
                 receipt,
@@ -377,14 +435,16 @@ async def collect_gemini_study_file(
             )
             if proof is None:
                 proof, cursor = checked, _initial_cursor(ops, checked)
-                _publish_source(ops, proof, cursor)
+                _publish_source(ops, proof, cursor, expiry)
             elif proof != checked:
                 raise BatchWireError(
                     "Gemini study replay differs from its original File"
                 )
         else:
+            if scope.progress is not None:
+                scope.progress.begin_source(job, proof.media.byte_length)
             with (
-                owner.repository(read_only=True) as repository,
+                owner.snapshot_repository() as repository,
                 repository.open_retained_artifact(
                     run, proof.media, max_bytes=proof.media.byte_length
                 ) as source,
@@ -395,16 +455,18 @@ async def collect_gemini_study_file(
                         raise OSError(
                             "Managed Gemini result spool write was incomplete"
                         )
+                    if scope.progress is not None:
+                        scope.progress.receive(len(piece))
         assert cursor is not None
         _check_source(ops, shard, receipt, status, proof, cursor)
         local.seek(cursor.media_offset)
         for position, row, next_prefix in iter_result_index(
-            _IndexPages(ops, job),
+            _IndexPages(ops, job, scope=scope),
             proof.index,
             position=cursor.position,
             prefix_sha256=cursor.prefix_sha256,
         ):
-            if budget.result_rows >= budget.options.max_result_rows:
+            if scope.at_limit:
                 break
             budget.physical_step()
             raw = local.readline(ops.transport.max_record_bytes + 1)
@@ -415,6 +477,7 @@ async def collect_gemini_study_file(
                     "Managed Gemini File row differs from its checked index"
                 )
             raw = raw[:-1]
+            scope.start_row(len(raw))
             member = members.get(row.key)
             if member is None:
                 raise IntegrityError("Managed Gemini File contains a foreign member")
@@ -430,10 +493,7 @@ async def collect_gemini_study_file(
                 raise IntegrityError(
                     "Managed Gemini screened evidence differs from its index"
                 )
-            with (
-                owner.repository(read_only=True) as repository,
-                prepared.use_managed_repository(repository),
-            ):
+            with prepared.use_managed_repository(scope.repository):
                 dependency = prepared.dependency_for_request(member.request_uid)
                 compiled = reconstruct_gemini_member(
                     prepared, member, dependency.request
@@ -476,9 +536,9 @@ async def collect_gemini_study_file(
                 SOURCE + job,
                 raw,
                 screened,
+                scope=scope,
             )
             cursor = next_cursor
-            budget.result_rows += 1
     return _settle_job(ops, shard, proof, cursor) if cursor.exhausted else "more"
 
 

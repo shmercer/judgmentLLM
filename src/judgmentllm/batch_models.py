@@ -7,7 +7,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import AfterValidator, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    model_validator,
+)
 
 from judgmentllm.evidence._base import EvidenceIdentity, EvidenceModel
 from judgmentllm.evidence.usage import ProviderUsage
@@ -26,6 +33,7 @@ from judgmentllm.persistence.models import (
     RunState,
 )
 from judgmentllm.presentation import PresentationVersion
+from judgmentllm.storage import StorageEstimateV1
 
 if TYPE_CHECKING:
     from judgmentllm.vertex_batch_evidence import VertexBatchScope
@@ -175,6 +183,7 @@ class BatchCredentialSenderV1(EvidenceModel):
     owner_token: ID
     nonce: SHA256 = Field(repr=False)
     key_mac: SHA256 = Field(repr=False)
+    shard_id: ID | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class BatchFenceV1(EvidenceModel):
@@ -289,6 +298,9 @@ class BatchDetailV1(EvidenceModel):
     missing_members: int = Field(ge=0)
     conflicts: int = Field(ge=0)
     recovery_required: bool
+    accepted_collection_pending: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class BatchSettledCutV1(EvidenceModel):
@@ -337,11 +349,11 @@ class OpenAIStudyCapacityV1(EvidenceModel):
     requested_input_bytes: int
     max_requests: int
     max_input_bytes: int
-    queue_source: Literal["openai_build_2026_12", "caller"]
-    queue_input_tokens: int
-    queue_utilization_percent: int
-    queue_budget: int
-    request_ceiling_at_token_floor: int
+    queue_source: Literal["openai_build_2026_12", "caller"] | None
+    queue_input_tokens: int | None
+    queue_utilization_percent: int | None
+    queue_budget: int | None
+    request_ceiling_at_token_floor: int | None
     result_record_bytes: int
     max_result_source_bytes: int
     original_job_count: int
@@ -389,7 +401,56 @@ class GeminiStudyCapacityStatusV1(EvidenceModel):
     next_job_ordinal: int | None = Field(default=None, ge=0)
 
 
+class BatchProcessingCapacityStatusV1(EvidenceModel):
+    basis: Literal["total", "available"]
+    amount: int = Field(gt=0)
+    unit: Literal["physical_requests", "estimated_model_input_tokens"]
+    known_reserved: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    known_remaining: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+
+
+class BatchProviderPressureV1(EvidenceModel):
+    record_type: Literal["batch_provider_pressure_v1"] = "batch_provider_pressure_v1"
+    operation_id: SHA256
+    operation: Literal["upload", "create"]
+    http_status: Literal[429] = 429
+
+
+class BatchOriginalProgressV1(EvidenceModel):
+    """Original jobs as described by locally retained provider evidence."""
+
+    prepared: int = Field(ge=0)
+    accepted: int = Field(ge=0)
+    observed_processing: int = Field(ge=0)
+    observed_terminal: int = Field(ge=0)
+    accepted_without_status: int = Field(ge=0)
+    unsubmitted: int = Field(ge=0)
+    uncertain: int = Field(ge=0)
+    previously_capacity_deferred: int = Field(ge=0)
+
+
+class BatchResultExpiryV1(EvidenceModel):
+    """Observed file expiry or a policy-derived estimate of result retention."""
+
+    remote_job_id: ID
+    file_id: ID | None
+    expires_at: AwareDatetime = Field(
+        description="Scheduled file expiry or estimated policy cutoff, without proof of retrieval."
+    )
+    basis: Literal["provider_file_metadata", "documented_anthropic_retention"]
+
+
 class BatchRunStatusV1(EvidenceModel):
+    result_expirations: tuple[BatchResultExpiryV1, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     run_id: ID
     run_status: RunState
     outcome: Literal["ok", "partial", "error"]
@@ -426,6 +487,15 @@ class BatchRunStatusV1(EvidenceModel):
         default=None, exclude_if=lambda value: value is None
     )
     gemini_capacity: GeminiStudyCapacityStatusV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    processing_capacity: BatchProcessingCapacityStatusV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    provider_pressure: tuple[BatchProviderPressureV1, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    original_progress: BatchOriginalProgressV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -511,6 +581,20 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
     requested: OpenAIJobOptionsV1 | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    original_admission: Literal["provider_capacity"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def with_provider_capacity(self) -> Self:
+        unknown = self.queue_source == "openai_build_2026_12"
+        return self.model_copy(
+            update={
+                "original_admission": "provider_capacity",
+                "queue_input_tokens": None if unknown else self.queue_input_tokens,
+                "utilization_percent": None if unknown else self.utilization_percent,
+                "queue_source": None if unknown else self.queue_source,
+            }
+        )
 
     @property
     def source_bytes(self) -> int:
@@ -531,6 +615,7 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
                 self.max_result_source_bytes
                 != self.max_requests * OPENAI_ORDINARY_RESULT_RECORD_BYTES
                 or self.queue_budget is None
+                and self.original_admission is None
             ):
                 raise ValueError(
                     "OpenAI envelope requires exact source and queue bounds"
@@ -554,13 +639,18 @@ class OpenAIOrdinaryPartitionV1(EvidenceModel):
         ) != (self.queue_input_tokens is None):
             raise ValueError("OpenAI queue limit requires its utilization and source")
         requested = self.requested
+        if self.original_admission is not None and (
+            self.envelope_version != 3 or self.queue_source == "openai_build_2026_12"
+        ):
+            raise ValueError("OpenAI provider capacity requires a study envelope")
         if self.envelope_version == 3:
             if requested is None or (
                 self.max_requests
                 != min(requested.max_requests, OPENAI_STUDY_MAX_REQUESTS)
                 or self.max_input_bytes
                 != min(requested.max_input_bytes, OPENAI_STUDY_MAX_INPUT_BYTES)
-                or self.utilization_percent != requested.utilization_percent
+                or self.queue_input_tokens is not None
+                and self.utilization_percent != requested.utilization_percent
                 or (self.queue_source == "caller")
                 != (requested.queue_input_tokens is not None)
                 or (
@@ -673,6 +763,9 @@ class GeminiStudyExecutionContextV1(GeminiBatchExecutionContextV1):
 
 
 class GeminiStudyExecutionShardV1(GeminiBatchExecutionShardV1):
+    estimated_input_tokens: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
     context: GeminiStudyExecutionContextV1  # pyright: ignore[reportIncompatibleVariableOverride]
 
 
@@ -850,6 +943,9 @@ class OpenAIBatchCollectionV1(EvidenceModel):
 class AnthropicStudyCapacityV1(EvidenceModel):
     max_requests: int = Field(gt=0)
     max_input_bytes: int = Field(gt=0)
+    max_in_flight_jobs: int | None = Field(
+        default=1, gt=0, exclude_if=lambda value: value == 1
+    )
     result_record_bytes: int = Field(gt=0)
     max_result_source_bytes: int = Field(gt=0)
     original_job_count: int = Field(gt=0)
@@ -858,7 +954,7 @@ class AnthropicStudyCapacityV1(EvidenceModel):
 
 
 class AnthropicOrdinaryPartitionV1(EvidenceModel):
-    """Sealed per-job targets for serial original Messages Batch waves."""
+    """Sealed per-job targets and original Messages Batch admission policy."""
 
     envelope_version: Literal[1, 2] = Field(
         default=1, exclude_if=lambda value: value == 1
@@ -869,6 +965,29 @@ class AnthropicOrdinaryPartitionV1(EvidenceModel):
     max_result_source_bytes: int | None = Field(
         default=None, gt=0, exclude_if=lambda value: value is None
     )
+    max_in_flight_jobs: int = Field(
+        default=1, gt=0, exclude_if=lambda value: value == 1
+    )
+    original_admission: Literal["provider_capacity"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    processing_job_limit: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
+
+    def with_provider_capacity(self, job_limit: int | None) -> Self:
+        return self.model_copy(
+            update={
+                "original_admission": "provider_capacity",
+                "processing_job_limit": job_limit,
+            }
+        )
+
+    @property
+    def original_job_limit(self) -> int | None:
+        if self.original_admission == "provider_capacity":
+            return None
+        return self.max_in_flight_jobs
 
 
 class AnthropicBatchContextV1(EvidenceModel):

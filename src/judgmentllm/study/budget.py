@@ -23,6 +23,8 @@ from judgmentllm.study.definitions import (
     CAMPAIGN_LIMITS,
     EXTENDED_CAMPAIGN_LIMITS,
     ORIGINAL_SUITES,
+    PACKAGE_G_LIMITS,
+    PACKAGE_G_NATIVE_ADMISSION,
     SUITES,
 )
 from judgmentllm.study.records import Authorization, Case, Proposal
@@ -215,6 +217,10 @@ class BudgetLedger:
         )
         authorization.verify(proposal)
         started_at = now or datetime.now(UTC)
+        package_g = proposal.suite == PACKAGE_G_NATIVE_ADMISSION
+        base_calls, base_usd, base_seconds = (
+            PACKAGE_G_LIMITS if package_g else CAMPAIGN_LIMITS
+        )
         source_marker = (
             _global_lock_path().parent
             / "study-campaign-bindings"
@@ -222,7 +228,9 @@ class BudgetLedger:
                 bytes_digest(
                     canonical_bytes(
                         [
-                            "original-study-campaign-v1",
+                            "package-g-native-admission-v1"
+                            if package_g
+                            else "original-study-campaign-v1",
                             proposal.source_commit,
                             proposal.study_version,
                         ]
@@ -254,11 +262,17 @@ class BudgetLedger:
                 "Previously authorized campaign state is missing; reconciliation required"
             )
         prior = self.events()
-        immutable(source_marker, identity)
-        immutable(self._root_marker, identity)
         starting = not any(
             e.kind == "start" and e.suite == proposal.suite for e in prior
         )
+        if (
+            starting
+            and authorization.expires_at is not None
+            and started_at >= authorization.expires_at
+        ):
+            raise BudgetStop("Package G authorization has expired")
+        immutable(source_marker, identity)
+        immutable(self._root_marker, identity)
         if starting:
             self._publish(
                 "suite-intents/" + proposal.suite + ".json",
@@ -279,15 +293,15 @@ class BudgetLedger:
                 {
                     "campaign_version": 1,
                     "source_commit": proposal.source_commit,
-                    "max_calls": 66,
-                    "usd": "10",
-                    "active_seconds": 39600,
+                    "max_calls": base_calls,
+                    "usd": str(base_usd),
+                    "active_seconds": base_seconds,
                     "concurrency": 1,
                     "retries": 0,
                 }
             ),
         )
-        if proposal.suite not in ORIGINAL_SUITES:
+        if not package_g and proposal.suite not in ORIGINAL_SUITES:
             self._publish(
                 "campaign-extension.json",
                 canonical_bytes(
@@ -497,11 +511,21 @@ class BudgetLedger:
             raise BudgetStop("Prior submission remains uncertain")
         suite = [e for e in reserved if e.suite == proposal.suite]
         original = [e for e in reserved if e.suite in ORIGINAL_SUITES]
-        campaign_calls, campaign_usd, campaign_seconds = (
-            EXTENDED_CAMPAIGN_LIMITS
-            if (self.root / "campaign-extension.json").exists()
-            else CAMPAIGN_LIMITS
-        )
+        package_g = proposal.suite == PACKAGE_G_NATIVE_ADMISSION
+        if package_g:
+            campaign_calls, campaign_usd, campaign_seconds = PACKAGE_G_LIMITS
+            assert authorization.expires_at is not None
+            if (
+                now + timedelta(seconds=case.operation_deadline_seconds)
+                > authorization.expires_at
+            ):
+                raise BudgetStop("Package G expiry cannot cover the next request")
+        else:
+            campaign_calls, campaign_usd, campaign_seconds = (
+                EXTENDED_CAMPAIGN_LIMITS
+                if (self.root / "campaign-extension.json").exists()
+                else CAMPAIGN_LIMITS
+            )
         if (
             len(suite) >= len(proposal.calls)
             or case != proposal.calls[len(suite)]
@@ -511,9 +535,9 @@ class BudgetLedger:
         started = next(
             e.at for e in events if e.kind == "start" and e.suite == proposal.suite
         )
-        if now + timedelta(
-            seconds=case.operation_deadline_seconds
-        ) > started + timedelta(seconds=proposal.elapsed_seconds):
+        case_duration = timedelta(seconds=case.operation_deadline_seconds)
+        suite_deadline = started + timedelta(seconds=proposal.elapsed_seconds)
+        if now + case_duration > suite_deadline:
             raise BudgetStop("Suite deadline cannot cover the next request")
         limits: tuple[tuple[int | Decimal, int | Decimal, str], ...] = (
             (len(reserved) + 1, campaign_calls, "Campaign calls"),
@@ -560,13 +584,23 @@ class BudgetLedger:
                 raise BudgetStop(label + " ceiling cannot cover the next request")
         if not commit:
             return None
-        return self._append(
+        event = self._append(
             proposal=proposal,
             case=case,
             kind="reserve",
             reason="handoff_reserved",
             now=now,
         )
+        if package_g:
+            assert authorization.expires_at is not None
+            fresh = datetime.now(UTC)
+            if fresh < now or fresh + case_duration > min(
+                suite_deadline, authorization.expires_at
+            ):
+                raise BudgetStop(
+                    "Package G dispatch deadline changed after reservation"
+                )
+        return event
 
     def finish(
         self,

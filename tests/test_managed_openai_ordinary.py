@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 
 import pytest
@@ -11,11 +12,14 @@ from test_managed_decisions_cut import private_directory as private_directory
 from test_openai_batch_retry_selection import error_row
 from test_openai_comparative_batch_cli import study_config
 
+from judgmentllm.batch_cli import _batch_status_summary  # pyright: ignore[reportPrivateUsage]
 from judgmentllm.batch_models import (
     BatchControlOptionsV1,
     BatchMockOptions,
     OpenAIJobOptionsV1,
+    OpenAIOrdinaryPartitionV1,
 )
+from judgmentllm.execution import _batch_processing
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.native_batch import (
     collect_batch,
@@ -41,16 +45,28 @@ from judgmentllm.planning import stable_id
 
 
 @pytest.mark.parametrize(
-    "comparative,capture,lose_create,expire",
+    "comparative,capture,lose_create,expire,provider_capacity",
     [
-        (False, "minimal", False, 0),
-        (True, "minimal", False, 0),
-        (False, "full", False, 0),
-        (True, "full", False, 0),
-        pytest.param(False, "minimal", True, 0, id="unknown-create"),
-        pytest.param(True, "minimal", False, 1, id="comparative-expired-retry"),
-        pytest.param(False, "full", False, 1, id="wave-expired-retry"),
-        pytest.param(False, "full", False, 3, id="two-expired-retry-waves"),
+        (False, "minimal", False, 0, False),
+        (True, "minimal", False, 0, False),
+        (False, "full", False, 0, False),
+        (True, "full", False, 0, False),
+        pytest.param(False, "minimal", True, 0, False, id="unknown-create"),
+        pytest.param(True, "minimal", False, 1, False, id="comparative-expired-retry"),
+        pytest.param(False, "full", False, 1, False, id="wave-expired-retry"),
+        pytest.param(False, "full", False, 3, False, id="two-expired-retry-waves"),
+        pytest.param(False, "full", False, 0, "all", id="provider-capacity-rubric"),
+        pytest.param(True, "full", False, 0, "all", id="provider-capacity-comparative"),
+        pytest.param(False, "full", False, 0, "two", id="queue-allowance-rubric"),
+        pytest.param(True, "full", False, 0, "two", id="queue-allowance-comparative"),
+        pytest.param(False, "full", False, 0, "rate", id="job-creation-rate"),
+        pytest.param(False, "full", False, 0, "queue-limit", id="legacy-queue-limit"),
+        pytest.param(
+            False, "full", False, 0, "pressure", id="provider-create-pressure"
+        ),
+        pytest.param(
+            False, "full", False, 0, "later-pressure", id="pressure-after-acceptance"
+        ),
     ],
 )
 def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
@@ -60,6 +76,7 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
     capture: str,
     lose_create: bool,
     expire: int,
+    provider_capacity: bool | str,
 ) -> None:
     root = private_directory
     catalog = ManagedCatalog(root / "active")
@@ -117,19 +134,40 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
             ]
         }
     spec = root / "spec.json"
+    if provider_capacity in ("two", "later-pressure"):
+        config["execution"]["batch_capacity"] = {"basis": "available", "amount": 16_384}
     spec.write_text(json.dumps(config), encoding="utf-8")
     service = Service(root / "synthetic.sqlite")
     service.set("stream_uploads", True)
     install(monkeypatch, service)
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-batch-key")
-    jobs = 2 if capture == "full" else 1
+    if provider_capacity == "rate":
+        monkeypatch.setattr(_batch_processing, "OPENAI_CREATES_PER_HOUR", 2)
+    jobs = 3 if provider_capacity else 2 if capture == "full" else 1
+    if not provider_capacity:
+
+        def preserve_legacy_admission(
+            partition: OpenAIOrdinaryPartitionV1,
+        ) -> OpenAIOrdinaryPartitionV1:
+            return partition
+
+        monkeypatch.setattr(
+            OpenAIOrdinaryPartitionV1,
+            "with_provider_capacity",
+            preserve_legacy_admission,
+        )
     assert (
         prepare_batch(
             spec,
             store=catalog.root,
             run_id="ordinary",
-            openai_job_options=OpenAIJobOptionsV1(max_requests=2)
-            if jobs == 2
+            openai_job_options=OpenAIJobOptionsV1(
+                max_requests=1 if provider_capacity else 2,
+                queue_input_tokens=32_768
+                if provider_capacity == "queue-limit"
+                else None,
+            )
+            if jobs > 1
             else None,
         ).batch.jobs
         == jobs
@@ -157,6 +195,13 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
     with pytest.raises(LifecycleError, match="qualified provider controller"):
         submit_batch("ordinary", store=catalog.root, mock=BatchMockOptions())
     assert service.events() == []
+    if provider_capacity == "two":
+        prepare_batch(
+            spec,
+            store=catalog.root,
+            run_id="available-peer",
+            openai_job_options=OpenAIJobOptionsV1(max_requests=1),
+        )
     if lose_create:
         service.set("lose_create_ack", True)
         first = submit_batch("ordinary", store=catalog.root)
@@ -173,7 +218,142 @@ def test_managed_ordinary_openai_collects_and_advances_only_explicitly(
         return
     if expire:
         service.set("initial_status", "expired")
+    elif provider_capacity:
+        service.set("initial_status", "in_progress")
+    if provider_capacity == "pressure":
+        service.set("reject_create_for_capacity", True)
+        partial = submit_batch("ordinary", store=catalog.root)
+        assert partial.outcome == "partial"
+        assert partial.batch.accepted_jobs == 0
+        assert partial.batch.unresolved_operations == 1
+        (pressure,) = partial.provider_pressure
+        assert pressure.http_status == 429 and pressure.operation == "create"
+        message = "\n".join(_batch_status_summary(partial))
+        assert (
+            "rate-limit response" in message
+            and "Acceptance remains uncertain" in message
+        )
+        service.set("reject_create_for_capacity", False)
+        assert submit_batch("ordinary", store=catalog.root).batch.accepted_jobs == 0
+        assert service.events() == [("POST", "/v1/files"), ("POST", "/v1/batches")]
+        return
     accepted = submit_batch("ordinary", store=catalog.root)
+    if provider_capacity:
+        admitted = 3 if provider_capacity in ("all", "queue-limit") else 2
+        assert accepted.batch.accepted_jobs == admitted
+        assert (
+            service.events()
+            == [("POST", "/v1/files"), ("POST", "/v1/batches")] * admitted
+        )
+        if provider_capacity == "queue-limit":
+            capacity = accepted.processing_capacity
+            assert capacity is not None and capacity.basis == "total"
+            assert capacity.amount == 26_214 and capacity.known_reserved == 24_576
+            assert accepted.original_progress is not None
+            assert not accepted.original_progress.previously_capacity_deferred
+            message = "\n".join(_batch_status_summary(accepted))
+            assert (
+                "Known local reservations: 24576. Known local remaining: 1638."
+                in message
+            )
+        if provider_capacity in ("two", "later-pressure"):
+            if provider_capacity == "two":
+                before = service.events()
+                for peer in ("available-peer", "total-peer"):
+                    if peer == "total-peer":
+                        config["execution"]["batch_capacity"]["basis"] = "total"
+                        peer_config = root / "peer.json"
+                        peer_config.write_text(json.dumps(config), encoding="utf-8")
+                        prepare_batch(
+                            peer_config,
+                            store=catalog.root,
+                            run_id=peer,
+                            openai_job_options=OpenAIJobOptionsV1(max_requests=1),
+                        )
+                    deferred = submit_batch(peer, store=catalog.root)
+                    assert (
+                        deferred.batch.accepted_jobs
+                        == deferred.batch.unresolved_operations
+                        == 0
+                    )
+                    assert deferred.original_progress is not None
+                    assert deferred.original_progress.previously_capacity_deferred == 1
+                    assert deferred.processing_capacity is not None
+                    assert deferred.processing_capacity.known_remaining is None
+                assert service.events() == before
+            with service.connect() as ledger:
+                job = json.loads(
+                    ledger.execute(
+                        "SELECT body FROM jobs WHERE id='batch_2'"
+                    ).fetchone()[0]
+                )
+                job["status"] = "completed"
+                ledger.execute(
+                    "UPDATE jobs SET body=? WHERE id='batch_2'", (json.dumps(job),)
+                )
+            if provider_capacity == "later-pressure":
+                service.set("reject_create_for_capacity", True)
+            # Releasing a processing allowance requires a terminal provider
+            # status. Scientific result collection can happen later.
+            advanced = collect_batch(
+                "ordinary",
+                store=catalog.root,
+                wait=True,
+                wait_seconds=4,
+                advance_waves=True,
+            )
+            if provider_capacity == "later-pressure":
+                assert advanced.batch.accepted_jobs == 2
+                assert advanced.batch.unresolved_operations == 1
+                assert advanced.provider_pressure[0].operation == "create"
+                assert advanced.original_progress is not None
+                assert advanced.original_progress.observed_terminal == 1
+                with service.connect() as ledger:
+                    job = json.loads(
+                        ledger.execute(
+                            "SELECT body FROM jobs WHERE id='batch_1'"
+                        ).fetchone()[0]
+                    )
+                    job["status"] = "completed"
+                    ledger.execute(
+                        "UPDATE jobs SET body=? WHERE id='batch_1'", (json.dumps(job),)
+                    )
+                settled = collect_batch(
+                    "ordinary", store=catalog.root, wait=True, wait_seconds=4
+                )
+                assert settled.batch.accepted_jobs == 2
+                assert not settled.batch.accepted_collection_pending
+                assert settled.batch.missing_members == 1
+                assert service.events().count(("POST", "/v1/batches")) == 3
+                return
+            assert advanced.batch.accepted_jobs == 3
+            events = service.events()
+            third_create = [
+                i for i, event in enumerate(events) if event == ("POST", "/v1/batches")
+            ][2]
+            assert not any(
+                path.endswith("/content") for _, path in events[:third_create]
+            )
+        if provider_capacity == "rate":
+            assert accepted.processing_capacity is None
+            assert "recorded local capacity deferral: 1" in "\n".join(
+                _batch_status_summary(accepted)
+            )
+            assert (
+                submit_batch("ordinary", store=catalog.root).batch.accepted_jobs
+                == admitted
+            )
+            assert service.events().count(("POST", "/v1/files")) == admitted
+
+            class NextHour(datetime):
+                @classmethod
+                def now(cls, tz: tzinfo | None = UTC) -> datetime:
+                    return datetime.now(tz) + timedelta(hours=1, seconds=1)
+
+            monkeypatch.setattr(_batch_processing, "datetime", NextHour)
+            assert submit_batch("ordinary", store=catalog.root).batch.accepted_jobs == 3
+            assert service.events().count(("POST", "/v1/batches")) == 3
+        return
     assert accepted.batch.accepted_jobs == 1 and accepted.create_receipt is not None
 
     def expire_members(ordinal: int, all_members: bool) -> None:

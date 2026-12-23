@@ -29,7 +29,7 @@ from judgmentllm.batch_models import (
     shard_model,
 )
 from judgmentllm.cache_policy import OPENAI_RESPONSES_BATCH_NATIVE_MODELS
-from judgmentllm.config import RunSpecification
+from judgmentllm.config import RunSpecification, RunSpecV3
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import ResponseItem
 from judgmentllm.output_commitments import SchemaSelectionV2
@@ -344,6 +344,19 @@ def _preseal_batches(
         if isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
         else None
     )
+    estimate_queue = isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1) and (
+        ordinary_partition.envelope_version == 3 or queue_budget is not None
+    )
+    estimate_queue |= (
+        isinstance(manifest, ExecutableRunManifestV20)
+        and manifest.original_admission is not None
+    )
+    processing_capacity = (
+        spec.execution.batch_capacity if isinstance(spec, RunSpecV3) else None
+    )
+    if processing_capacity is not None and spec.provider in ("openai", "gemini"):
+        queue_budget = processing_capacity.amount
+        estimate_queue = True
     job_limit = (
         ORDINARY_MAX_JOBS
         if isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
@@ -353,11 +366,11 @@ def _preseal_batches(
         and ordinary_partition.envelope_version < 3
         else None
     )
-    route = (
-        "Anthropic Messages"
-        if isinstance(ordinary_partition, AnthropicOrdinaryPartitionV1)
-        else "OpenAI Responses"
-    )
+    route = {
+        "anthropic": "Anthropic Messages",
+        "gemini": "Gemini Developer",
+        "openai": "OpenAI Responses",
+    }.get(spec.provider, spec.provider)
     shard_members: list[BatchMemberV1] = []
     limits = manifest.batch_context.limits
     target = ordinary_partition or targets
@@ -392,6 +405,10 @@ def _preseal_batches(
                 "max_members": min(limits.max_members, target.max_requests),
                 "max_input_bytes": min(limits.max_input_bytes, target.max_input_bytes),
             }
+        )
+    if processing_capacity is not None and spec.provider == "anthropic":
+        limits = limits.model_copy(
+            update={"max_members": min(limits.max_members, processing_capacity.amount)}
         )
 
     def flush(
@@ -445,6 +462,8 @@ def _preseal_batches(
             {"estimated_input_tokens": queued_tokens, "split_reason": reason}
             if isinstance(ordinary_partition, OpenAIOrdinaryPartitionV1)
             and ordinary_partition.envelope_version == 3
+            else {"estimated_input_tokens": queued_tokens}
+            if isinstance(manifest, ExecutableRunManifestV20) and estimate_queue
             else {}
         )
         shard = shard_model(manifest.batch_context).model_validate(
@@ -586,11 +605,11 @@ def _preseal_batches(
                         f"encoded bytes, above the {limits.max_input_bytes}-byte Batch job limit",
                     )
                 raise IntegrityError("one batch member exceeds the sealed input limit")
-            demand = padded_input_tokens(len(row)) if queue_budget is not None else 0
+            demand = padded_input_tokens(len(row)) if estimate_queue else 0
             if queue_budget is not None and demand > queue_budget:
                 raise LifecycleError(
                     "validation",
-                    f"One OpenAI Responses request has an estimated demand of {demand} "
+                    f"One {route} request has an estimated demand of {demand} "
                     f"input tokens, above the {queue_budget}-token Batch planning allowance",
                 )
             if starts_shard(

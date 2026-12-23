@@ -124,6 +124,7 @@ from judgmentllm.providers.protocol import (
 )
 from judgmentllm.providers.typesafe_decisions import TypeSafeDecisionsAdapter
 from judgmentllm.providers.typesafe_decisions_response import matches_rounded_score
+from judgmentllm.storage import storage_write
 from judgmentllm.transport import physical_identity
 
 _LiveDecisions = (
@@ -149,7 +150,6 @@ _MOCK_OUTSTANDING = (
     "AND r.scheduling_ordinal>? ORDER BY r.scheduling_ordinal LIMIT ?"
 )
 
-_FREE_SPACE_FLOOR = 64 * 1024**2
 
 _RECEIPTS = {
     AcknowledgmentReceiptV2: DecisionsEvidenceReceiptV2,
@@ -401,7 +401,6 @@ async def execute_managed_decisions(
                         + 8 * len(work.prepared.payload)
                         + 128 * 1024 * (len(work.prepared.task_ids) + 1),
                         admission_limit=2**63 - 1,
-                        free_space_floor=_FREE_SPACE_FLOOR,
                         preparation_seal=expected_seal,
                         bulk=bulk,
                     )
@@ -690,7 +689,6 @@ async def forward_managed_decisions(
     *,
     evidence_bytes: int,
     admission_limit: int,
-    free_space_floor: int,
     fault: Fault | None = None,
     preparation_seal: str | None = None,
     bulk: BulkDispatch | None = None,
@@ -757,7 +755,6 @@ async def forward_managed_decisions(
         reservation,
         evidence_bytes=evidence_bytes,
         admission_limit=admission_limit,
-        free_space_floor=free_space_floor,
     )
     permit.consume(work.submission_id)
 
@@ -1026,7 +1023,10 @@ def _commit_acknowledgment(
     accepted: ProviderAcknowledgmentV2,
 ) -> AcknowledgmentReceipt:
     acknowledgment = acknowledgment_receipt(executor.run_id, work, accepted)
-    with executor.repository() as repository:
+    with (
+        storage_write("recording a live provider acknowledgment", executor.root),
+        executor.repository() as repository,
+    ):
         repository.commit_accepted_acknowledgment(
             acknowledgment,
             owner_token=executor.owner.token,
@@ -1260,7 +1260,10 @@ def retain_decisions_response(
         inline = retained
     elif raw.relative_path is not None:
         executor.stage_retained_evidence(submission_id, "response", raw, (retained,))
-    with executor.repository() as repository:
+    with (
+        storage_write("persisting a received live response", executor.root),
+        executor.repository() as repository,
+    ):
         repository.commit_received_evidence(
             evidence,
             owner_token=executor.owner.token,

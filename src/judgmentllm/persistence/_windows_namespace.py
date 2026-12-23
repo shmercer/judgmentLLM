@@ -46,6 +46,8 @@ def _file_api() -> ctypes.CDLL:
         word,
     ]
     kernel.GetVolumeInformationByHandleW.restype = ctypes.c_int
+    kernel.GetDiskFreeSpaceExW.argtypes = [string, pointer, pointer, pointer]
+    kernel.GetDiskFreeSpaceExW.restype = ctypes.c_int
     kernel.FlushFileBuffers.argtypes = [handle]
     kernel.FlushFileBuffers.restype = ctypes.c_int
     return kernel
@@ -53,6 +55,16 @@ def _file_api() -> ctypes.CDLL:
 
 def _win_error() -> OSError:
     return getattr(ctypes, "WinError")()  # noqa: B009
+
+
+def caller_available_bytes(directory: Path) -> int:
+    """Read the first Win32 output, which accounts for the caller's quota."""
+    available = ctypes.c_uint64()
+    if not _file_api().GetDiskFreeSpaceExW(
+        str(directory), ctypes.byref(available), None, None
+    ):
+        raise _win_error()
+    return available.value
 
 
 def _require_local_ntfs(kernel: ctypes.CDLL, handle: int) -> None:

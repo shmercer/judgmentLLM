@@ -496,6 +496,8 @@ class Service:
                 bytes=row[3],
                 created_at=1,
             )
+            if row[0] == "batch_output" and (expiry := self.get("result_expires_at")):
+                response["expires_at"] = expiry
         return httpx2.Response(
             200,
             stream=httpx2.ByteStream(

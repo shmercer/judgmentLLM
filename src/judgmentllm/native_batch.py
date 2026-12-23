@@ -10,11 +10,16 @@ from asyncio import sleep
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, Unpack
 
-from judgmentllm._batch_progress import BatchProgressReporter, preparation_progress
+from judgmentllm._batch_progress import (
+    BatchProgressReporter,
+    managed_collection_progress,
+    observe_managed_collection,
+    preparation_progress,
+)
 from judgmentllm._lifecycle_store import discover_store, status_repository
 from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
 from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
@@ -23,6 +28,7 @@ from judgmentllm.batch_models import (
     OPENAI_ORDINARY_RESULT_RECORD_BYTES,
     AnthropicBatchContextV1,
     AnthropicBatchCreateProofV1,
+    AnthropicOriginalJobV1,
     AnthropicStudyCapacityV1,
     BatchControlOptionsV1,
     BatchDiagnosticV1,
@@ -30,6 +36,8 @@ from judgmentllm.batch_models import (
     BatchOccurrenceCrosswalkV1,
     BatchOperationReceiptV1,
     BatchOriginalAuditV1,
+    BatchProviderPressureV1,
+    BatchResultExpiryV1,
     BatchRunStatusV1,
     BatchSubmitLimitsV1,
     GeminiBatchExecutionContextV1,
@@ -39,7 +47,7 @@ from judgmentllm.batch_models import (
     OpenAIStudyCapacityV1,
     padded_input_tokens,
 )
-from judgmentllm.config import RunSpecification, RunSpecV3
+from judgmentllm.config import RunSpecification, RunSpecV3, RunSpecV4
 from judgmentllm.execution._openai_batch_retry_dispatch import OpenAIBatchRetryStatusV1
 from judgmentllm.execution.anthropic_batch_retry import (
     AnthropicBatchRetrySelectionV1,
@@ -130,6 +138,7 @@ from judgmentllm.preparation.manifest import (
 )
 from judgmentllm.providers.batch_mock import MockBatchAdapter, require_mock_batch
 from judgmentllm.providers.batch_protocol import BatchEvidenceWithheld
+from judgmentllm.storage import StorageEstimateV1, estimate_manifest_storage
 
 if TYPE_CHECKING:
     from judgmentllm.execution._anthropic_batch_admission import (
@@ -283,6 +292,46 @@ class BatchContinuationV1(TypedDict, total=False):
     original_only: bool
 
 
+def _batch_storage_estimate(
+    repository: Repository,
+    identifier: str,
+    manifest: NativeBatchManifest | ExecutableRunManifestV15,
+    pending: int,
+) -> StorageEstimateV1:
+    from judgmentllm.execution.managed_batch_exports import (
+        has_unpublished_batch_projection,
+    )
+
+    prepared_bytes, largest_input = repository.connection.execute(
+        "SELECT sum(json_extract(record_json,'$.input.byte_length')),"
+        "coalesce(max(json_extract(record_json,'$.input.byte_length')),0) "
+        "FROM batch_preparations WHERE run_id=? AND ordinal<?",
+        (identifier, manifest.batch_shard_count),
+    ).fetchone()
+    requests = manifest.batch_member_count
+    tasks = (
+        sum(
+            source.record_count
+            for source in manifest.sources
+            if source.role == "response"
+        )
+        * len(manifest.traits)
+        if manifest.task_kind == "rubric"
+        else requests
+    )
+    return estimate_manifest_storage(
+        repository.root,
+        manifest,
+        requests=requests,
+        tasks=max(requests, tasks),
+        pending_requests=pending,
+        prepared_input_bytes=prepared_bytes,
+        largest_staged_input=largest_input,
+        unpublished_projection=pending == 0
+        and has_unpublished_batch_projection(repository, identifier, manifest),
+    )
+
+
 def prepare_batch(
     spec_or_path: RunSpecification | str | Path,
     *,
@@ -327,7 +376,11 @@ def _prepare_batch(
     _legacy_gemini_fixture: bool = False,
 ) -> BatchRunStatusV1:
     """Allow targeted partitions only for developer-staged preparation."""
-    with _errors(), preparation_progress(progress) as report, ExitStack() as scope:
+    with (
+        _errors(run_id, Path(store) if store is not None else None),
+        preparation_progress(progress) as report,
+        ExitStack() as scope,
+    ):
         spec = _checked_spec(spec_or_path)
         from judgmentllm.gemini_batch_capacity import GeminiBatchStudyCapacityV1
 
@@ -391,6 +444,26 @@ def _prepare_batch(
             )
         root = discover_store(store, spec)
         managed = directory_uses_authority(root)
+        if (
+            not isinstance(spec, RunSpecV4)
+            and spec.execution.batch_capacity is not None
+            and (
+                not isinstance(spec, RunSpecV3)
+                or not managed
+                or spec.provider not in ("openai", "anthropic", "gemini")
+                or spec.prompt.structured_output != "native"
+                or spec.execution.cache_policy != "off"
+                or job_targets is not None
+                or (
+                    openai_job_options is not None
+                    and openai_job_options.queue_input_tokens is not None
+                )
+            )
+        ):
+            raise ValueError(
+                "execution.batch_capacity requires a managed cache-off native provider "
+                "route without a separate job-planning queue allowance"
+            )
         if openai:
             from judgmentllm.openai_batch_transport import (
                 ordinary_partition_override,
@@ -519,6 +592,7 @@ def get_batch_status(
         root,
         allow_v12_posix_read=True,
         original_job_offset=original_job_offset,
+        include_storage=True,
     )
 
 
@@ -1007,6 +1081,31 @@ def export_batch_rubric_schedule(
         )
 
 
+def _observed_result_expirations(
+    repository: Repository, identifier: str
+) -> tuple[BatchResultExpiryV1, ...]:
+    rows = repository.connection.execute(
+        "SELECT entity_id FROM batch_facts WHERE run_id=? AND kind='cursor' "
+        "AND entity_id LIKE 'result-expiry:%' GROUP BY entity_id ORDER BY max(fact_seq) DESC LIMIT 256",
+        (identifier,),
+    )
+    return tuple(
+        detail
+        for (key,) in rows
+        if (
+            detail := latest(
+                repository,
+                identifier,
+                "cursor",
+                key,
+                BatchResultExpiryV1,
+                require_retained=True,
+            )
+        )
+        is not None
+    )
+
+
 def _batch_status(
     identifier: str,
     root: Path,
@@ -1014,6 +1113,7 @@ def _batch_status(
     allow_v12_posix_read: bool = False,
     preserve_files: bool = False,
     original_job_offset: int = 0,
+    include_storage: bool = False,
 ) -> BatchRunStatusV1:
     with (
         _errors(identifier, root),
@@ -1034,21 +1134,47 @@ def _batch_status(
             if not isinstance(manifest, NativeBatchManifest | ExecutableRunManifestV15):
                 raise ValueError("run has no native batch manifest")
             run = repository.get_run(identifier)
+            capacity_scheduled = (
+                isinstance(
+                    manifest, (ExecutableRunManifestV13, ExecutableRunManifestV14)
+                )
+                and manifest.ordinary_partition is not None
+                and manifest.ordinary_partition.original_admission
+                == "provider_capacity"
+            ) or (
+                isinstance(manifest, ExecutableRunManifestV20)
+                and manifest.original_admission == "provider_capacity"
+            )
             batch_detail = detail(
                 repository,
                 identifier,
                 manifest.batch_shard_count,
+                report_accepted_collection=managed and capacity_scheduled,
                 gemini_file_version=(
                     manifest.gemini_file_version
                     if isinstance(manifest, ExecutableRunManifestV16)
                     else 1
                 ),
             )
+            storage_estimate = (
+                _batch_storage_estimate(
+                    repository, identifier, manifest, batch_detail.missing_members
+                )
+                if managed and include_storage
+                else None
+            )
             collection = None
+            provider_pressure: tuple[BatchProviderPressureV1, ...] = ()
             original = None
             openai_capacity = None
             gemini_capacity = None
             anthropic_capacity = None
+            if managed and batch_detail.unresolved_operations:
+                from judgmentllm.execution._batch_processing import (
+                    unresolved_provider_pressure,
+                )
+
+                provider_pressure = unresolved_provider_pressure(repository, identifier)
             if isinstance(manifest, ExecutableRunManifestV13):
                 if manifest.ordinary_partition is not None:
                     from judgmentllm.execution._openai_original_waves import (
@@ -1058,15 +1184,7 @@ def _batch_status(
 
                     partition = manifest.ordinary_partition
                     if partition.envelope_version == 3:
-                        assert (
-                            partition.requested is not None
-                            and partition.queue_source is not None
-                        )
-                        assert partition.queue_budget is not None
-                        assert (
-                            partition.queue_input_tokens is not None
-                            and partition.utilization_percent is not None
-                        )
+                        assert partition.requested is not None
                         next_offset = original_job_offset + STUDY_STATUS_PAGE_SIZE
                         openai_capacity = OpenAIStudyCapacityV1(
                             requested_requests=partition.requested.max_requests,
@@ -1080,7 +1198,9 @@ def _batch_status(
                             request_ceiling_at_token_floor=min(
                                 partition.max_requests,
                                 partition.queue_budget // padded_input_tokens(0),
-                            ),
+                            )
+                            if partition.queue_budget is not None
+                            else None,
                             result_record_bytes=OPENAI_ORDINARY_RESULT_RECORD_BYTES,
                             max_result_source_bytes=partition.source_bytes,
                             original_job_count=manifest.batch_shard_count,
@@ -1131,6 +1251,8 @@ def _batch_status(
                         anthropic_capacity = AnthropicStudyCapacityV1(
                             max_requests=partition.max_requests,
                             max_input_bytes=partition.max_input_bytes,
+                            max_in_flight_jobs=partition.processing_job_limit
+                            or partition.original_job_limit,
                             result_record_bytes=ORDINARY_RESULT_RECORD_BYTES,
                             max_result_source_bytes=partition.max_result_source_bytes,
                             original_job_count=manifest.batch_shard_count,
@@ -1197,16 +1319,82 @@ def _batch_status(
                 raise ValueError(
                     "Original job offset requires a nonnegative study Batch offset"
                 )
+            expirations = ()
+            if include_storage and managed:
+                expirations = _observed_result_expirations(repository, identifier)
+                if isinstance(manifest, ExecutableRunManifestV14) and original:
+                    expirations += tuple(
+                        BatchResultExpiryV1(
+                            remote_job_id=job.acceptance.create_receipt.remote_id,
+                            file_id=None,
+                            expires_at=datetime.fromisoformat(
+                                job.acceptance.create_receipt.created_at
+                            )
+                            + timedelta(days=29),
+                            basis="documented_anthropic_retention",
+                        )
+                        for job in original
+                        if isinstance(job, AnthropicOriginalJobV1)
+                        and job.acceptance is not None
+                    )
         finally:
             if not managed:
                 repository.connection.execute("ROLLBACK")
         directory = repository.run_directory(identifier)
+        capacity = (
+            manifest.execution.batch_capacity
+            if isinstance(
+                manifest,
+                (
+                    ExecutableRunManifestV13,
+                    ExecutableRunManifestV14,
+                    ExecutableRunManifestV20,
+                ),
+            )
+            else None
+        )
+        processing_capacity = None
+        original_progress = None
+        if (
+            managed
+            and capacity_scheduled
+            and run.provider in ("openai", "anthropic", "gemini")
+        ):
+            from judgmentllm.execution._batch_processing import (
+                openai_processing_capacity,
+                original_processing_progress,
+                processing_capacity_report,
+            )
+
+            if (
+                isinstance(manifest, ExecutableRunManifestV13)
+                and manifest.ordinary_partition is not None
+            ):
+                capacity = openai_processing_capacity(
+                    capacity, manifest.ordinary_partition
+                )
+            original_progress = original_processing_progress(
+                repository, identifier, run.provider, manifest.batch_shard_count
+            )
+            if capacity is not None:
+                processing_capacity = processing_capacity_report(
+                    repository,
+                    identifier,
+                    provider=run.provider,
+                    model=run.model,
+                    capacity=capacity,
+                )
         return BatchRunStatusV1(
+            result_expirations=expirations,
+            storage_estimate=storage_estimate,
             collection=collection,
             original_jobs=original,
             openai_capacity=openai_capacity,
             gemini_capacity=gemini_capacity,
             anthropic_capacity=anthropic_capacity,
+            provider_pressure=provider_pressure,
+            original_progress=original_progress,
+            processing_capacity=processing_capacity,
             run_id=identifier,
             run_status=run.state,
             source_manifest_sha256=run.manifest_sha256,
@@ -1361,6 +1549,8 @@ async def _control_managed_batch(
                 )
         except (BudgetExhausted, OSError, BatchEvidenceWithheld):
             interrupted = True
+        if (progress := managed_collection_progress()) is not None:
+            progress.verifying()
         status = _batch_status(identifier, root)
         scheduled = budget.scheduled
         if scheduled is not None:
@@ -1371,6 +1561,10 @@ async def _control_managed_batch(
             )
             scheduled.local_progress |= budget.result_rows > 0
             scheduled.interrupted |= interrupted
+            scheduled.interrupted |= bool(
+                status.provider_pressure
+                and not status.batch.accepted_collection_pending
+            )
         if action == "submit" and receipt is not None:
             status = status.model_copy(update={"create_receipt": receipt})
         if status.outcome == "ok" and (
@@ -1405,6 +1599,8 @@ def _managed_original_anthropic_audit(
             return status
     if not status.batch.accepted_jobs or status.outcome == "error":
         return status
+    if (progress := managed_collection_progress()) is not None:
+        progress.transition("publishing")
     audit = export_managed_batch_audit(identifier, root, bundle_id=None)
     if (
         not isinstance(audit, BatchAuditReportV3)
@@ -1447,9 +1643,15 @@ async def _control_managed_gemini_batch(
             scheduled=scheduled,
             fault=fault,
         )
+        if (progress := managed_collection_progress()) is not None:
+            progress.verifying()
         status = _batch_status(identifier, root)
         if scheduled is not None:
             scheduled.pending |= pending
+            scheduled.interrupted |= bool(
+                status.provider_pressure
+                and not status.batch.accepted_collection_pending
+            )
         if failed:
             return status.model_copy(update={"outcome": "error"})
         if status.outcome == "ok" and (
@@ -3025,6 +3227,8 @@ async def acollect_batch(
             store = status.artifacts["store"]
             assert store is not None
             root = Path(store)
+            if reporter is not None and reporter.collection is not None:
+                reporter.collection.transition("publishing")
             with _errors(status.run_id, root):
                 report = export_batch_audit(
                     status.run_id,
@@ -3041,7 +3245,8 @@ async def acollect_batch(
         progress, entered=entered, wait=wait, wait_seconds=wait_seconds
     )
     try:
-        result = await collect(reporter)
+        with observe_managed_collection(reporter):
+            result = await collect(reporter)
     except (asyncio.CancelledError, KeyboardInterrupt):
         reporter.emit("interrupted")
         raise
@@ -3485,15 +3690,7 @@ async def _retry_anthropic_batch_pass(
                 "Retry wait requires ordinary Anthropic Messages Batch waves",
             )
     with _errors(identifier, root):
-        budget = InvocationBudget(options, waiting=scheduled is not None)
-        if scheduled is not None:
-            budget.schedule_pass(scheduled)
-            if (
-                manifest.ordinary_partition is not None
-                and manifest.ordinary_partition.envelope_version == 2
-                and "deadline_seconds" not in options.model_fields_set
-            ):
-                budget.deadline = scheduled.deadline
+        budget = _anthropic_retry_budget(manifest, options, scheduled)
         spec = _checked_spec(spec) if spec is not None else None
         if manifest.ordinary_partition is not None:
             result = await control_original_waves(
@@ -3539,6 +3736,24 @@ async def _retry_anthropic_batch_pass(
             )
 
 
+def _anthropic_retry_budget(
+    manifest: ExecutableRunManifestV14,
+    options: BatchControlOptionsV1,
+    scheduled: CollectWaitPass | None,
+) -> InvocationBudget:
+    budget = InvocationBudget(options, waiting=scheduled is not None)
+    if scheduled is not None:
+        budget.schedule_pass(scheduled)
+        partition = manifest.ordinary_partition
+        if (
+            partition is not None
+            and partition.envelope_version == 2
+            and "deadline_seconds" not in options.model_fields_set
+        ):
+            budget.deadline = scheduled.deadline
+    return budget
+
+
 async def _retry_managed_anthropic_batch_pass(
     run_id: str,
     root: Path,
@@ -3571,9 +3786,7 @@ async def _retry_managed_anthropic_batch_pass(
                 "unsupported_capability",
                 "Retry wait requires ordinary Anthropic Messages Batch waves",
             )
-        budget = InvocationBudget(options, waiting=scheduled is not None)
-        if scheduled is not None:
-            budget.schedule_pass(scheduled)
+        budget = _anthropic_retry_budget(manifest, options, scheduled)
         receipt = None
         interrupted = False
         try:

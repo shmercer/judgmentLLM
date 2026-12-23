@@ -11,12 +11,14 @@ from typing import Any
 
 import pytest
 from fixture_artifacts import snapshot
+from run_status_assertions import assert_same_decisions_status
 from test_bound_decisions_cli import config_for, occurrences, refusal
 from test_decisions_contracts import pair_spec
 from test_gemini_bound_rubric_cli import RUN, handoff_files, prepare_bound
 from test_gemini_decisions import gemini_spec
 from test_gemini_decisions_processes import cli, config_path, control
 
+from judgmentllm import get_run
 from judgmentllm.config import RunSpecV4
 from judgmentllm.decisions.outcomes import read_outcomes
 from judgmentllm.persistence.artifacts import ArtifactStore
@@ -500,6 +502,8 @@ def recover_independent_comparative(
     recovered = control(cli(root, *start, credentials=False))
     assert recovered["run_id"] == "001" and recovered["run_status"] == "partial"
     data = recovered["data"]
+    store = root / "store"
+    assert data["updated_at"] == get_run("001", store=store).updated_at
     assert data["preparation"] == status["data"]["preparation"]
     assert data["attempts"] == 4 and data["results"] == 3
     assert data["successful_results"] == 2 and data["retry_operations"] == 0
@@ -531,7 +535,12 @@ def recover_independent_comparative(
         for identity in identities
     ]
     replayed = control(cli(root, *start, credentials=False))["data"]
-    assert replayed | {"updated_at": data["updated_at"]} == data
+    # Explicit replay can update the run timestamp; each reply must match the
+    # corresponding persisted timestamp. The rest of the saved state is stable.
+    assert replayed["updated_at"] == get_run("001", store=store).updated_at
+    assert_same_decisions_status(
+        replayed | {"updated_at": data["updated_at"]}, data, store=store
+    )
     assert ledger.read_bytes() == forwards
     assert occurrences(occurrence_bundle(root)) == planned
     return seal, planned

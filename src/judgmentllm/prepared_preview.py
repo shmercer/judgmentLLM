@@ -16,6 +16,7 @@ from typing import Literal, cast
 
 from pydantic import Field
 
+from judgmentllm._lifecycle_store import discover_store
 from judgmentllm.cache_policy import (
     ANTHROPIC_CACHE_MECHANISM,
     ANTHROPIC_EXPLICIT_BATCH_MODELS,
@@ -34,6 +35,7 @@ from judgmentllm.config import (
     read_document,
 )
 from judgmentllm.decisions.records import QuestionCommitmentV1
+from judgmentllm.decisions.transport import DecisionsCommitmentV1
 from judgmentllm.lifecycle_models import LifecycleError
 from judgmentllm.models import PairTask, ResponseItem, StrictModel, VersionedModel
 from judgmentllm.output_commitments import WireByteLimitError, ordered_json_bytes
@@ -69,6 +71,7 @@ from judgmentllm.preparation.session import (
 from judgmentllm.presentation import ESSAY_ALIASES
 from judgmentllm.prompts import PromptError, validate_prompt_template
 from judgmentllm.providers.protocol import ProviderError
+from judgmentllm.storage import StorageEstimateV1, estimate_storage
 
 _PREVIEW_RUN_ID = "preview"
 _PREVIEW_BYTE_LIMIT = 16 * 1024 * 1024
@@ -202,7 +205,7 @@ class PreparedRequestEntry(StrictModel):
     prompt: ByteCommitment
     payload: ByteCommitment
     payload_text: str = Field(repr=False)
-    output_format: Literal["native_questions", "native_json_schema"]
+    output_format: Literal["native_questions", "native_json_schema", "text"]
     batch_member: BatchPreviewMember | None
     decisions: DecisionsPreviewPartition | None
     batch_choice: BatchChoicePreview | None = Field(
@@ -227,6 +230,9 @@ class PreparedRequestPreviewV1(VersionedModel):
     task_kind: str | None = None
     wire_format: str | None = None
     requests: tuple[PreparedRequestEntry, ...] = ()
+    storage_estimate: StorageEstimateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def _selected(
@@ -275,6 +281,8 @@ def _entry(
     decisions: DecisionsPreviewPartition | None = None,
     batch_member: BatchPreviewMember | None = None,
     batch_choice: BatchChoicePreview | None = None,
+    output_format: Literal["native_questions", "native_json_schema", "text"]
+    | None = None,
 ) -> PreparedRequestEntry:
     return PreparedRequestEntry(
         request_uid=dependency.request.request_uid,
@@ -290,7 +298,8 @@ def _entry(
         payload=payload,
         payload_text="",
         output_format=(
-            "native_questions" if batch_member is None else "native_json_schema"
+            output_format
+            or ("native_questions" if batch_member is None else "native_json_schema")
         ),
         decisions=decisions,
         batch_member=batch_member,
@@ -1430,10 +1439,11 @@ def preview_prepared_request(
     item_id: str | None = None,
     trait_id: str | None = None,
     pair_uid: str | None = None,
+    store: str | Path | None = None,
 ) -> PreparedRequestPreviewV1:
     """Expose selected, screened artifacts from offline initial preparation."""
     try:
-        return _preview(config, item_id, trait_id, pair_uid)
+        return _preview(config, item_id, trait_id, pair_uid, store)
     except _Withheld:
         return PreparedRequestPreviewV1(availability="withheld")
     except _PreviewLimitError as error:
@@ -1448,8 +1458,148 @@ def preview_prepared_request(
         ) from None
 
 
+def preview_original_live_request(
+    run_id: str,
+    *,
+    store: Path,
+    seal: str,
+    item_id: str | None = None,
+    trait_id: str | None = None,
+    pair_uid: str | None = None,
+) -> PreparedRequestPreviewV1:
+    """Read selected original live payloads from a verified preparation."""
+    from judgmentllm.config import load_run_spec
+    from judgmentllm.lifecycle import _errors, _production_context  # pyright: ignore[reportPrivateUsage]
+    from judgmentllm.persistence.repository import ReadOnlyRepository
+    from judgmentllm.preparation import _load_manifest, open_prepared_run  # pyright: ignore[reportPrivateUsage]
+
+    with _errors(run_id, store):
+        with ReadOnlyRepository(store) as repository:
+            run = repository.get_run(run_id)
+            manifest = _load_manifest(repository, run_id, unsealed=False)
+            if (
+                run.manifest_sha256 != seal
+                or manifest.original_live_store_sha256 is None
+                or manifest.configuration_location is None
+            ):
+                raise ValueError(
+                    "preview requires the exact original live preparation seal"
+                )
+            if (
+                run.task_kind == "rubric"
+                and (item_id is None or pair_uid is not None)
+                or run.task_kind == "pairwise"
+                and (pair_uid is None or item_id is not None)
+            ):
+                raise ValueError(
+                    "select item_id for rubric or an exact pair_uid for pairwise"
+                )
+            if manifest.capture == "minimal":
+                return PreparedRequestPreviewV1(availability="minimal_capture")
+        spec = load_run_spec(manifest.configuration_location)
+        with open_prepared_run(
+            run_id, store=store, spec=spec, transport_context=_production_context(spec)
+        ) as prepared:
+            if prepared.manifest_sha256 != seal:
+                raise IntegrityError("original live preparation changed before preview")
+            protocol = {
+                "openai": "openai-responses-live-v1",
+                "anthropic": "anthropic-messages-live-v1",
+                "gemini": "gemini-developer-live-v1",
+            }[spec.provider]
+            report = _report(spec, protocol).model_copy(
+                update={"preparation_run_id": run_id}
+            )
+            selected = _selected(prepared, item_id, trait_id, pair_uid)
+            artifacts = _bounded_artifacts(
+                report, _original_live_entries(prepared, selected)
+            )
+            if not artifacts:
+                raise LifecycleError(
+                    "not_found", "Selection is absent from prepared membership."
+                )
+            try:
+                if private_preview_content(report.model_dump()) or any(
+                    private_preview_content(a.entry.model_dump()) for a in artifacts
+                ):
+                    raise _Withheld
+                selected_report = report.model_copy(
+                    update={
+                        "requests": tuple(_read_entry(prepared, a) for a in artifacts)
+                    }
+                )
+                return _with_storage(selected_report, spec, store.resolve())
+            except _Withheld:
+                return PreparedRequestPreviewV1(availability="withheld")
+
+
+def _original_live_entries(
+    prepared: PreparedRun, selected: Iterator[RequestDependency]
+) -> Iterator[_SelectedArtifacts]:
+    run_id = prepared.manifest.run_id
+    assert isinstance(prepared.spec, RunSpecV3)
+    for dependency in selected:
+        first = prepared.repository.get_attempt_for_request(
+            run_id, dependency.request.request_uid, attempt_number=1
+        )
+        if first is None:
+            raise IntegrityError("prepared request has no initial attempt")
+        receipt = prepared.transport_for_attempt(first.attempt_id)
+        if isinstance(receipt, DecisionsCommitmentV1):
+            raise IntegrityError(
+                "original generative request has a Decisions commitment"
+            )
+        prompt = prepared.repository.get_artifact(run_id, receipt.prompt_sha256)
+        payload = prepared.repository.get_artifact(run_id, receipt.payload_sha256)
+        if (
+            receipt.dependency_sha256,
+            receipt.prompt_bytes,
+            receipt.payload_bytes,
+        ) != (dependency.dependency_sha256, prompt.byte_length, payload.byte_length):
+            raise IntegrityError(
+                "original live preview differs from the sealed payload"
+            )
+        entry = _entry(
+            dependency,
+            attempt_id=first.attempt_id,
+            membership_sha256=first.membership_sha256,
+            prompt=ByteCommitment(sha256=prompt.sha256, byte_length=prompt.byte_length),
+            payload=ByteCommitment(
+                sha256=payload.sha256, byte_length=payload.byte_length
+            ),
+            output_format="text"
+            if receipt.mechanism == "text"
+            else "native_json_schema",
+        )
+        yield _SelectedArtifacts(entry, prompt, payload)
+
+
+def _with_storage(
+    report: PreparedRequestPreviewV1, spec: RunSpecification, location: Path
+) -> PreparedRequestPreviewV1:
+    if report.availability != "exact":
+        return report
+    body_bytes = sum(entry.payload.byte_length for entry in report.requests)
+    estimate = estimate_storage(
+        location,
+        scope="selection",
+        requests=len(report.requests),
+        tasks=sum(len(entry.tasks) for entry in report.requests),
+        capture=spec.capture,
+        output_tokens=spec.generation.max_output_tokens if spec.generation else None,
+        explanations=spec.execution.explanations,
+        prepared_input_bytes=body_bytes,
+        unprepared_input_bytes=body_bytes,
+    )
+    return report.model_copy(update={"storage_estimate": estimate})
+
+
 def _preview(
-    config: Path, item_id: str | None, trait_id: str | None, pair_uid: str | None
+    config: Path,
+    item_id: str | None,
+    trait_id: str | None,
+    pair_uid: str | None,
+    store: str | Path | None,
 ) -> PreparedRequestPreviewV1:
     sources: dict[Path, FileSignature] = {}
     spec, source_bytes = _preview_spec(config.resolve(), sources)
@@ -1462,22 +1612,27 @@ def _preview(
         raise ValueError("select item_id for rubric or an exact pair_uid for pairwise")
     if isinstance(spec, RunSpecV3):
         if is_gemini_developer_batch(spec):
-            return _gemini_batch_preview(
+            report = _gemini_batch_preview(
                 spec, source_bytes, sources, item_id, pair_uid, trait_id
             )
-        if (
+        elif (
             spec.provider == "openai"
             and spec.task_kind == "rubric"
             and spec.execution.cache_policy == "off"
         ):
             assert item_id is not None
-            return _openai_batch_preview(spec, source_bytes, sources, item_id, trait_id)
-        return _responses_or_messages_batch_preview(
-            spec, source_bytes, sources, item_id, pair_uid, trait_id
-        )
-    with tempfile.TemporaryDirectory(
-        prefix="judgmentllm-prepared-preview-"
-    ) as temporary:
-        prepared = prepare_preview_run(spec, store=temporary)
-        with prepared:
-            return _inspect_decisions(prepared, item_id, trait_id, pair_uid)
+            report = _openai_batch_preview(
+                spec, source_bytes, sources, item_id, trait_id
+            )
+        else:
+            report = _responses_or_messages_batch_preview(
+                spec, source_bytes, sources, item_id, pair_uid, trait_id
+            )
+    else:
+        with tempfile.TemporaryDirectory(
+            prefix="judgmentllm-prepared-preview-"
+        ) as temporary:
+            prepared = prepare_preview_run(spec, store=temporary)
+            with prepared:
+                report = _inspect_decisions(prepared, item_id, trait_id, pair_uid)
+    return _with_storage(report, spec, discover_store(store, spec))
