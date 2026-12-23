@@ -337,9 +337,7 @@ def test_stderr_pipe_failure_preserves_installed_control(
     )
     assert healthy.returncode == exit_code
     records = [json.loads(line) for line in healthy.stderr.splitlines()]
-    assert any(record["event"] == "batch_progress" for record in records) == (
-        os.name == "posix" and opt_in
-    )
+    assert any(record["event"] == "batch_progress" for record in records) == opt_in
     diagnostic = records[-1]
     assert diagnostic["event"] == "diagnostic"
     assert diagnostic["category"] == (
