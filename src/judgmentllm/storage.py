@@ -137,8 +137,9 @@ def estimate_storage(
     )
     # Allow for one prepared upload or for the collection/publication stage,
     # whichever is larger. The WAL allowance follows measured recycled WAL sizes.
+    # Publication can include rows from earlier collection windows.
     wal = max(16 * _MIB, min(144 * _MIB, pending * 6 * _KIB)) if pending else 0
-    scratch = max(largest_staged_input, remaining_tasks * 12 * _KIB) if pending else 0
+    scratch = max(largest_staged_input, tasks * 12 * _KIB) if pending else 0
     peak = retained + wal + scratch
     free = available_storage(location)
     return StorageEstimateV1(

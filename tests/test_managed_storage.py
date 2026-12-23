@@ -237,3 +237,22 @@ def test_windows_space_probe_can_report_unavailable(
         probe.setattr(Path, "is_file", inaccessible)
         probe.setattr(_windows_namespace, "caller_available_bytes", unexpected_probe)
         assert storage.available_storage(tmp_path) is None
+
+
+def test_remaining_estimate_allows_publication_of_previously_collected_rows(
+    tmp_path: Path,
+) -> None:
+    report = storage.estimate_storage(
+        tmp_path,
+        requests=10_000,
+        tasks=20_000,
+        pending_requests=200,
+        capture="full",
+        output_tokens=500,
+        explanations=False,
+    )
+    assert report.pending_requests == 200
+    assert (
+        report.estimated_peak_additional_bytes - report.estimated_retained_growth_bytes
+        == (20_000 * 12 * 1024 + 16 * 1024**2)
+    )
