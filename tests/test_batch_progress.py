@@ -513,11 +513,15 @@ def test_r_consumes_installed_progress_before_control_exit(tmp_path: Path) -> No
     assert service_counts(store) == {"forwards": 2, "jobs": 1, "cancelled": 0}
 
 
-def test_managed_progress_seeds_once_and_updates_from_durable_members():
+def test_managed_progress_seeds_once_and_updates_from_durable_members(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     import asyncio
     import sqlite3
-    from contextlib import nullcontext
-    from types import SimpleNamespace
+    from collections.abc import Callable, Generator, Sequence
+    from contextlib import contextmanager
 
     from judgmentllm._batch_progress import (
         BatchProgressReporter,
@@ -525,11 +529,19 @@ def test_managed_progress_seeds_once_and_updates_from_durable_members():
         observe_managed_collection,
         start_managed_collection,
     )
-    from judgmentllm.cli_controls import _stderr_frame
+    from judgmentllm.batch_models import BatchControlOptionsV1
     from judgmentllm.execution.managed_batch_results import BatchResultScope
-    from judgmentllm.persistence.models import IntegrityError
+    from judgmentllm.execution.native_batch import InvocationBudget
+    from judgmentllm.persistence.authority import (
+        ManagedCatalog,
+        ManagedSession,
+        ReservedEvidence,
+    )
+    from judgmentllm.persistence.authority_execution import ManagedExecutor
+    from judgmentllm.persistence.authority_repository import AuthorityRepository
+    from judgmentllm.persistence.models import IntegrityError, OwnerInfo, utc_now
 
-    async def exercise():
+    async def exercise() -> None:
         connection = sqlite3.connect(":memory:")
         connection.executescript("""
             CREATE TABLE attempts(run_id, attempt_id);
@@ -545,12 +557,47 @@ def test_managed_progress_seeds_once_and_updates_from_durable_members():
             INSERT INTO submissions VALUES ('run', 'job', 'shard', 'accepted');
             INSERT INTO batch_facts VALUES ('run', 'job', 'status', '{"state":"completed"}');
         """)
-        frames = []
+        frames: list[BatchProgressEventV1] = []
         loop = asyncio.get_running_loop()
         reporter = BatchProgressReporter(
             frames.append, entered=loop.time(), wait=True, wait_seconds=120
         )
-        repository = SimpleNamespace(connection=connection)
+        catalog = ManagedCatalog(tmp_path)
+        # Keep the SQLite snapshot real while substituting the checked writer.
+        # This in-memory fixture never opens a managed catalog or acquires a lease.
+        session = ManagedSession(catalog, connection, b"fixture", -1, -1, -1, False)
+        repository = AuthorityRepository(session)
+        now = utc_now()
+        owner = OwnerInfo(
+            token="token",
+            pid=os.getpid(),
+            host="fixture",
+            acquired_at=now,
+            heartbeat_at=now,
+        )
+        executor = ManagedExecutor(
+            catalog,
+            "run",
+            owner,
+            tmp_path / "executor.lock",
+            -1,
+            (0, 0),
+            b"fixture",
+            False,
+        )
+
+        def require_live() -> None:
+            assert executor.owner == owner
+
+        @contextmanager
+        def checked_repository(
+            *, read_only: bool = False
+        ) -> Generator[AuthorityRepository]:
+            assert not read_only
+            yield repository
+
+        monkeypatch.setattr(executor, "require_live", require_live)
+        monkeypatch.setattr(executor, "repository", checked_repository)
         try:
             with observe_managed_collection(reporter):
                 start_managed_collection(repository, "run")
@@ -570,39 +617,54 @@ def test_managed_progress_seeds_once_and_updates_from_durable_members():
                 assert len(frames) == 2
                 progress.begin_source("job", 3000)
                 progress.receive(1500)
-                assert frames[-1].collection.source_bytes == 0
+                initial = frames[-1].collection
+                assert initial is not None and initial.source_bytes == 0
 
                 # Use a checked writer seam that tests the order of the reporting
                 # call even though a rejected suffix executed its local callback.
-                def commit(entries, _token, **_kwargs):
+                def commit(
+                    entries: Sequence[tuple[ReservedEvidence, Callable[[], None]]],
+                    owner_token: str,
+                    *,
+                    deadline: float | None = None,
+                ) -> tuple[int, IntegrityError]:
+                    assert owner_token == owner.token and deadline is not None
                     for _, record in entries:
                         record()
                         assert progress.new == 0
                     return 1, IntegrityError("Rejected suffix")
 
-                repository.record_reserved_batch_members = commit
-                executor = SimpleNamespace(
-                    require_live=lambda: None,
-                    owner=SimpleNamespace(token="token"),
-                    repository=lambda: nullcontext(repository),
+                monkeypatch.setattr(repository, "record_reserved_batch_members", commit)
+                scope = BatchResultScope(
+                    executor, InvocationBudget(BatchControlOptionsV1())
                 )
-                scope = BatchResultScope(executor, SimpleNamespace(result_rows=0))
                 scope.start_row(2)
-                scope.admit(None, lambda _: None, 1, lambda: (1, 0))
-                scope.admit(None, lambda _: None, 1, lambda: (1, 1))
+                for member, failed in ((b"first", 0), (b"second", 1)):
+                    evidence = ReservedEvidence(
+                        "run", "job", sha256(member).hexdigest(), 1
+                    )
+                    scope.admit(
+                        evidence, lambda _: None, 1, lambda failed=failed: (1, failed)
+                    )
                 assert progress.details().new == 0
                 with pytest.raises(IntegrityError, match="Rejected suffix"):
                     scope.flush()
                 assert scope.budget.result_rows == 1
                 assert progress.details().new == 1
                 assert progress.details().failed == 1
-                assert frames[-1].collection.new == 0
+                last = frames[-1].collection
+                assert last is not None and last.new == 0
                 progress.updated -= 4
                 progress.receive(500)
                 update = frames[-1].collection
+                assert update is not None
                 assert update.new == 1 and update.source_bytes == 2000
-                assert update.rate > 0 and update.eta_seconds > 0
-                assert len(_stderr_frame(frames[-1])) <= 512
+                assert update.rate is not None and update.rate > 0
+                assert update.eta_seconds is not None and update.eta_seconds > 0
+                batch_progress(frames[-1])
+                frame = capsys.readouterr().err
+                assert frame.endswith("\n") and len(frame.encode("ascii")) <= 512
+                assert BatchProgressEventV1.model_validate_json(frame) == frames[-1]
         finally:
             reporter.timer.cancel()
             connection.close()
