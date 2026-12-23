@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from judgmentllm._auth import _resolve_credentials
+from judgmentllm._batch_progress import start_managed_collection
 from judgmentllm.batch_models import (
     BatchOperationIntentV1,
     BatchOperationReceiptV1,
@@ -185,6 +186,7 @@ async def run_managed_openai_ordinary(
                 raise IntegrityError(
                     "Managed ordinary OpenAI Batch lacks its sealed wave plan."
                 )
+            start_managed_collection(repository, run_id)
             adapter = OpenAIBatchAdapter(manifest.batch_context, budget=budget)
             prepared = sources.enter_context(
                 _reopen_prepared_run(

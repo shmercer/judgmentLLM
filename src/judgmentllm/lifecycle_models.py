@@ -128,6 +128,27 @@ BatchProgressStage = Literal[
 ]
 BatchProgressMode = Literal["prepare", "collect", "wait", "extended_wait"]
 
+BatchCollectionPhase = Literal[
+    "waiting", "acquiring", "processing", "verifying", "publishing", "finished"
+]
+
+
+class BatchCollectionProgressV1(PublicModel):
+    """Checked local results and advisory acquisition and timing counters."""
+
+    phase: BatchCollectionPhase
+    expected: ProgressCount
+    saved: ProgressCount
+    new: ProgressCount
+    failed: ProgressCount
+    jobs: ProgressCount
+    accepted: ProgressCount
+    ready: ProgressCount
+    source_bytes: Annotated[int, Field(ge=0, le=2**53 - 1)] | None
+    source_total: Annotated[int, Field(ge=0, le=2**53 - 1)] | None
+    rate: Annotated[float, Field(gt=0)] | None
+    eta_seconds: ProgressCount | None
+
 
 class BatchProgressEventV1(VersionedModel):
     """Bounded, advisory Batch progress frame, scoped to one invocation."""
@@ -140,6 +161,9 @@ class BatchProgressEventV1(VersionedModel):
     elapsed_seconds: ProgressCount
     wait_seconds: Annotated[float, Field(gt=0, le=86400)] | None
     local: BatchProgressCountsV1 | None
+    collection: BatchCollectionProgressV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 BatchProgress = Callable[[BatchProgressEventV1], None]

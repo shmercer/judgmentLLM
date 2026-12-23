@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from judgmentllm._gemini_batch_wire import BatchWireCleanupError, BatchWireError
+from judgmentllm._batch_progress import start_managed_collection
 from judgmentllm.batch_models import (
     GEMINI_BATCH_EXECUTION,
     BatchControlOptionsV1,
@@ -87,6 +88,7 @@ async def run_managed_gemini(
                     "validation",
                     "Gemini Developer Batch requires its original configured seal",
                 )
+            start_managed_collection(repository, identifier)
             prepared = cleanup.enter_context(
                 _reopen_prepared_run(
                     repository,

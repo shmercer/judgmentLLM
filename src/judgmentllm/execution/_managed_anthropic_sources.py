@@ -323,6 +323,8 @@ async def collect_anthropic_original(
     buffer = bytearray()
     done = False
     scope = BatchResultScope(owner, budget)
+    if scope.progress is not None:
+        scope.progress.begin_source(job_id, None)
     try:
         if bind_responses:
             scope.load_response_ids()
@@ -420,6 +422,8 @@ async def collect_anthropic_original(
                     if received > adapter.max_source_bytes:
                         raise SourceError("source_limit")
                     buffer.extend(chunk)
+                    if scope.progress is not None:
+                        scope.progress.receive(len(chunk))
         scope.close()
     except (BudgetExhausted, IntegrityError, OSError):
         scope.flush()

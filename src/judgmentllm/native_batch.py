@@ -14,7 +14,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypedDict, TypeVar, Unpack
 
-from judgmentllm._batch_progress import BatchProgressReporter, preparation_progress
+from judgmentllm._batch_progress import (
+    BatchProgressReporter,
+    managed_collection_progress,
+    observe_managed_collection,
+    preparation_progress,
+)
 from judgmentllm._lifecycle_store import discover_store, status_repository
 from judgmentllm._lifecycle_store import resolve_control_run as resolve_run
 from judgmentllm._lifecycle_store import resolve_run as resolve_run_for_inspection
@@ -1443,6 +1448,8 @@ async def _control_managed_batch(
                 )
         except (BudgetExhausted, OSError, BatchEvidenceWithheld):
             interrupted = True
+        if (progress := managed_collection_progress()) is not None:
+            progress.verifying()
         status = _batch_status(identifier, root)
         scheduled = budget.scheduled
         if scheduled is not None:
@@ -1491,6 +1498,8 @@ def _managed_original_anthropic_audit(
             return status
     if not status.batch.accepted_jobs or status.outcome == "error":
         return status
+    if (progress := managed_collection_progress()) is not None:
+        progress.transition("publishing")
     audit = export_managed_batch_audit(identifier, root, bundle_id=None)
     if (
         not isinstance(audit, BatchAuditReportV3)
@@ -1533,6 +1542,8 @@ async def _control_managed_gemini_batch(
             scheduled=scheduled,
             fault=fault,
         )
+        if (progress := managed_collection_progress()) is not None:
+            progress.verifying()
         status = _batch_status(identifier, root)
         if scheduled is not None:
             scheduled.pending |= pending
@@ -3115,6 +3126,8 @@ async def acollect_batch(
             store = status.artifacts["store"]
             assert store is not None
             root = Path(store)
+            if reporter is not None and reporter.collection is not None:
+                reporter.collection.transition("publishing")
             with _errors(status.run_id, root):
                 report = export_batch_audit(
                     status.run_id,
@@ -3131,7 +3144,8 @@ async def acollect_batch(
         progress, entered=entered, wait=wait, wait_seconds=wait_seconds
     )
     try:
-        result = await collect(reporter)
+        with observe_managed_collection(reporter):
+            result = await collect(reporter)
     except (asyncio.CancelledError, KeyboardInterrupt):
         reporter.emit("interrupted")
         raise

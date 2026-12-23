@@ -271,6 +271,8 @@ async def _collect_file(
         else {name: row[2] for name, row in members.items()}
     )
     scope = BatchResultScope(owner, budget)
+    if scope.progress is not None:
+        scope.progress.begin_source(job, binding.byte_size)
     try:
         eof = False
         while not eof or buffered:
@@ -359,6 +361,8 @@ async def _collect_file(
                         "Managed OpenAI Batch source exceeded its advertised length."
                     )
                 buffered.extend(chunk)
+                if scope.progress is not None:
+                    scope.progress.receive(len(chunk))
         scope.close()
     except (BudgetExhausted, IntegrityError, OSError):
         scope.flush()

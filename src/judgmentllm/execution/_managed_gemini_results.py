@@ -8,6 +8,7 @@ from hashlib import sha256
 from tempfile import TemporaryFile
 from typing import BinaryIO, Literal
 
+from judgmentllm._batch_progress import managed_collection_progress
 from judgmentllm._gemini_batch_wire import BatchWireError, checked_generated_file
 from judgmentllm.batch_models import BatchCursorV1, BatchShardV1
 from judgmentllm.config import RunSpecV3
@@ -178,6 +179,9 @@ async def _scan_source(
         return checked_generated_file(raw, output, max_source_bytes=source_limit)
 
     metadata = await adapter.metadata("file", job, output, check_metadata)
+    progress = managed_collection_progress()
+    if progress is not None:
+        progress.begin_source(job, metadata.size)
     if (
         metadata.size if metadata.size is not None else source_limit
     ) + 2 * adapter.context().max_control_bytes > budget.byte_limit - budget.bytes:
@@ -218,6 +222,8 @@ async def _scan_source(
                     "Gemini study result exceeds the sealed source limit"
                 )
             spool.receive(piece, scanner.frame)
+            if progress is not None:
+                progress.receive(len(piece))
 
         await adapter.read(
             "media",
@@ -397,6 +403,8 @@ async def collect_gemini_study_file(
                     "Gemini study replay differs from its original File"
                 )
         else:
+            if scope.progress is not None:
+                scope.progress.begin_source(job, proof.media.byte_length)
             with (
                 owner.snapshot_repository() as repository,
                 repository.open_retained_artifact(
@@ -409,6 +417,8 @@ async def collect_gemini_study_file(
                         raise OSError(
                             "Managed Gemini result spool write was incomplete"
                         )
+                    if scope.progress is not None:
+                        scope.progress.receive(len(piece))
         assert cursor is not None
         _check_source(ops, shard, receipt, status, proof, cursor)
         local.seek(cursor.media_offset)

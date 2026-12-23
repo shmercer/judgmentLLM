@@ -884,7 +884,7 @@ def register_commands(app: typer.Typer) -> None:
             bool,
             typer.Option(
                 "--progress-jsonl",
-                help="Stream bounded Batch progress on POSIX stderr (collect --json only).",
+                help="Stream Batch progress on stderr (collect --json only). Managed collection also supports Windows.",
             ),
         ] = False,
         expected_create_proof_sha256: Annotated[

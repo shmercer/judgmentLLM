@@ -18,6 +18,7 @@ from judgmentllm.anthropic_batch_transport import (
     ordinary_result_limits,
     require_anthropic_batch,
 )
+from judgmentllm._batch_progress import start_managed_collection
 from judgmentllm.batch_models import (
     AnthropicBatchCreateReceiptV1,
     AnthropicBatchReadyV1,
@@ -207,6 +208,7 @@ async def run_managed_anthropic_ordinary(
                     "validation",
                     "Ordinary Anthropic Batch exceeds its invocation bounds",
                 )
+            start_managed_collection(repository, run_id)
             readonly = AnthropicBatchAdapter(manifest.batch_context)
             prepared = cleanup.enter_context(
                 _reopen_prepared_run(

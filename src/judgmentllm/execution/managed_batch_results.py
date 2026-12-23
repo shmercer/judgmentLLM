@@ -9,6 +9,7 @@ from time import monotonic, sleep
 from types import TracebackType
 from typing import Literal
 
+from judgmentllm._batch_progress import managed_collection_progress
 from judgmentllm.batch_models import (
     AnthropicBatchMemberReceiptV1,
     BatchCursorV1,
@@ -89,11 +90,16 @@ class BatchResultScope:
     def __init__(self, executor: ManagedExecutor, budget: InvocationBudget) -> None:
         self.executor = executor
         self.budget = budget
+        self.progress = managed_collection_progress()
         self._transaction_rows: int = _BATCH_RESULT_TRANSACTION_ROWS
         self._stack = ExitStack()
         self._repository: AuthorityRepository | None = None
         self._pending: list[
-            tuple[ReservedEvidence, Callable[[AuthorityRepository], None]]
+            tuple[
+                ReservedEvidence,
+                Callable[[AuthorityRepository], None],
+                Callable[[], tuple[int, int]] | None,
+            ]
         ] = []
         self._pending_bytes = 0
         self._pending_deadline = 0.0
@@ -149,6 +155,8 @@ class BatchResultScope:
         return self._draining_source
 
     def start_row(self, size: int) -> None:
+        if self.progress is not None:
+            self.progress.transition("processing")
         now = monotonic()
         if self._pending and (
             self._pending_bytes + size > _BATCH_RESULT_BYTES
@@ -176,6 +184,7 @@ class BatchResultScope:
         evidence: ReservedEvidence,
         record: Callable[[AuthorityRepository], None],
         size: int,
+        admitted: Callable[[], tuple[int, int]] | None = None,
     ) -> bool | None:
         if self._transaction_rows == 1 or size > _BATCH_RESULT_BYTES:
             repository = self.repository
@@ -184,10 +193,12 @@ class BatchResultScope:
                 evidence, self.executor.owner.token, lambda: record(repository)
             )
             self.budget.result_rows += 1
+            if committed and admitted is not None and self.progress is not None:
+                self.progress.committed(*admitted())
             return committed
         if not self._pending:
             self._pending_deadline = monotonic() + _BATCH_RESULT_SECONDS
-        self._pending.append((evidence, record))
+        self._pending.append((evidence, record, admitted))
         self._pending_bytes += size
         if len(self._pending) >= self._transaction_rows:
             self.flush()
@@ -207,12 +218,20 @@ class BatchResultScope:
                         evidence,
                         lambda record=record, repository=repository: record(repository),
                     )
-                    for evidence, record in entries
+                    for evidence, record, _ in entries
                 ],
                 self.executor.owner.token,
                 deadline=self._deadline,
             )
             self.budget.result_rows += count
+            if self.progress is not None:
+                added = failed = 0
+                for _, _, admitted in entries[:count]:
+                    if admitted is not None:
+                        results, unsuccessful = admitted()
+                        added += results
+                        failed += unsuccessful
+                self.progress.committed(added, failed)
             if failure is not None:
                 raise failure
             entries = entries[count:]
@@ -244,6 +263,8 @@ class BatchResultScope:
         self._rows = self._bytes = 0
         self._deadline = 0.0
         self._stack.close()
+        if self.progress is not None:
+            self.progress.update()
         if was_open and monotonic() >= self._next_writer_yield:
             # Give existing lock waiters one retry interval between local scopes.
             sleep(CATALOG_LOCK_RETRY_SECONDS)
@@ -690,6 +711,15 @@ def commit_screened_batch_row(
                 "Managed Batch result scope belongs to another execution."
             )
         executor.require_live()
+    progress = scope.progress if scope is not None else managed_collection_progress()
+    unsuccessful = progress is not None and (
+        not results or any(row.status != "complete" for row in results)
+    )
+    inserted = False
+
+    def admitted() -> tuple[int, int]:
+        return int(inserted), int(inserted and unsuccessful)
+
     with (
         executor.repository()
         if admission_scope is None
@@ -711,6 +741,7 @@ def commit_screened_batch_row(
             raise IntegrityError("Managed Batch member differs from its checked job.")
 
         def admit(repository: AuthorityRepository) -> None:
+            nonlocal inserted
             cursor = latest(
                 repository,
                 run_id,
@@ -768,6 +799,7 @@ def commit_screened_batch_row(
                 cursor_entity,
                 next_cursor,
             )
+            inserted = prior is None
 
         def commit_member(repository: AuthorityRepository) -> None:
             message = None
@@ -848,7 +880,9 @@ def commit_screened_batch_row(
                 scope.note_response_id(message)
 
         if admission_scope is not None:
-            return admission_scope.admit(charged, admit, len(original))
+            return admission_scope.admit(
+                charged, admit, len(original), admitted if progress is not None else None
+            )
         if scope is not None:
             repository.checkpoint_batch_collection()
         committed = repository.record_reserved_fact(
@@ -856,7 +890,10 @@ def commit_screened_batch_row(
         )
         if scope is not None:
             scope.budget.result_rows += 1
-        return committed
+    if committed and progress is not None:
+        progress.committed(*admitted())
+        progress.update()
+    return committed
 
 
 def finish_managed_batch_source(
