@@ -219,3 +219,21 @@ def test_imminent_storage_preserves_actual_sqlite_full(tmp_path: Path) -> None:
         assert isinstance(error.value.__cause__, sqlite3.Error)
         assert error.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_FULL
         assert connection.execute("SELECT count(*) FROM evidence").fetchone() == (0,)
+
+
+def test_windows_space_probe_can_report_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from judgmentllm.persistence import _windows_namespace
+
+    def inaccessible(_path: Path) -> bool:
+        raise PermissionError(errno.EACCES, "synthetic inaccessible export path")
+
+    def unexpected_probe(_path: Path) -> int:
+        pytest.fail("The caller quota probe should not receive an inaccessible path")
+
+    with monkeypatch.context() as probe:
+        probe.setattr(storage.sys, "platform", "win32")
+        probe.setattr(Path, "is_file", inaccessible)
+        probe.setattr(_windows_namespace, "caller_available_bytes", unexpected_probe)
+        assert storage.available_storage(tmp_path) is None

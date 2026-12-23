@@ -60,8 +60,6 @@ class StorageWriteError(PersistenceError):
 def available_storage(location: Path) -> int | None:
     """Read free bytes at the intended destination or its nearest existing parent."""
     path = location.absolute()
-    if sys.platform == "win32" and path.is_file():
-        path = path.parent
     while True:
         try:
             if sys.platform == "win32":
@@ -69,7 +67,8 @@ def available_storage(location: Path) -> int | None:
                     caller_available_bytes,
                 )
 
-                return caller_available_bytes(path)
+                directory = path.parent if path.is_file() else path
+                return caller_available_bytes(directory)
             return shutil.disk_usage(path).free
         except FileNotFoundError:
             if path.parent == path:
